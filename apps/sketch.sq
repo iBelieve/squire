@@ -63,7 +63,7 @@ fn blank() -> Bytes {
     while page.len() < WIDTH * HEIGHT * 4 {
         page = page + page
     }
-    page.slice(0, WIDTH * HEIGHT * 4)
+    page.slice(start: 0, end: WIDTH * HEIGHT * 4)
 }
 
 // Ink a brush's square at `at`.
@@ -120,7 +120,7 @@ fn Sketch.pointer(self, at: Spot, down: Bool) {
         }
         Some(last) => {
             if last != at {
-                self.line(last, at)
+                self.line(from: last, to: at)
                 self.points += 1
             }
             if down {
@@ -164,7 +164,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     window.paint(u32(CANVAS), sketch.page)?
     print("ready: a {WIDTH}x{HEIGHT} page")
     while true {
-        for event in window.next_events(u64(1_000_000_000))? {
+        for event in await window.next_events(u64(1_000_000_000))? {
             sketch.handle(event)
         }
         if sketch.changed {
@@ -172,5 +172,4 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
             window.paint(u32(CANVAS), sketch.page)?
         }
     }
-    Ok(nil)
 }

@@ -19,7 +19,7 @@ interface keyboard {
 
   /// The keys that came since the last call, or if none has, those that
   /// come within `timeout_ns` nanoseconds: none if nothing came by then.
-  read: func(timeout-ns: u64) -> result<list<key-event>, string>;
+  read: async func(timeout-ns: u64) -> result<list<key-event>, string>;
 }
 
 /// A pointer that knows where it is: a tablet, or a touch screen.
@@ -40,5 +40,5 @@ interface pointer {
 
   /// The pointer's states since the last call, oldest first, or if none
   /// has come, those that come within `timeout_ns` nanoseconds.
-  read: func(timeout-ns: u64) -> result<list<pointer-event>, string>;
+  read: async func(timeout-ns: u64) -> result<list<pointer-event>, string>;
 }

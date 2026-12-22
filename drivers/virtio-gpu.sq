@@ -69,7 +69,7 @@ provide squire:gfx/Display {
     }
 
     fn draw(x: U32, y: U32, width: U32, height: U32, pixels: Bytes) -> Result<Nil, Str> {
-        screen.draw(int(x), int(y), int(width), int(height), pixels)
+        screen.draw(x: int(x), y: int(y), width: int(width), height: int(height), pixels)
     }
 }
 
@@ -84,7 +84,7 @@ fn open() -> Result<Screen, Str> {
         queue: queues.pop(),
         buffers: [Dma.allocate(u32(256))?, Dma.allocate(u32(DISPLAY_INFO))?],
     }
-    let info = control.send(request(GET_DISPLAY_INFO, []), DISPLAY_INFO, OK_DISPLAY_INFO)?
+    let info = control.send(request(GET_DISPLAY_INFO, []), reply_len: DISPLAY_INFO, expected: OK_DISPLAY_INFO)?
     // The first screen: x, y, width, height, enabled.
     let width = int(info.u32_le(32))
     let height = int(info.u32_le(36))
@@ -96,7 +96,7 @@ fn open() -> Result<Screen, Str> {
     Gpu.attach_backing(u32(RESOURCE), backing)?
     control.ok(SET_SCANOUT, [0, 0, width, height, 0, RESOURCE])?
     let screen = Screen { control: control, backing: backing, width: width, height: height }
-    screen.show(0, 0, width, height)?
+    screen.show(x: 0, y: 0, width, height)?
     print("virtio-gpu driver ready: {width}x{height}")
     Ok(screen)
 }
@@ -128,7 +128,7 @@ fn Control.send(self, sent: Bytes, reply_len: Int, expected: Int) -> Result<Byte
     let used = self.queue.wait()
     var back = used.buffers
     let reply_back = back.pop()
-    let reply_bytes = reply_back.read(u32(0), u32(reply_len))
+    let reply_bytes = reply_back.read(offset: u32(0), len: u32(reply_len))
     self.buffers = [back.pop(), reply_back]
     let kind = int(reply_bytes.u32_le(0))
     if kind != expected {
@@ -139,7 +139,7 @@ fn Control.send(self, sent: Bytes, reply_len: Int, expected: Int) -> Result<Byte
 
 // Send `fields` as a request of type `kind` whose reply is just OK.
 fn Control.ok(self, kind: Int, fields: List<Int>) -> Result<Nil, Str> {
-    let _ = self.send(request(kind, fields), HEADER, OK_NODATA)?
+    let _ = self.send(request(kind, fields), reply_len: HEADER, expected: OK_NODATA)?
     Ok(nil)
 }
 
@@ -160,6 +160,6 @@ fn Screen.draw(self, x: Int, y: Int, width: Int, height: Int, pixels: Bytes) -> 
         return Err("{pixels.len()} bytes for a {width}x{height} rectangle (4 bytes a pixel)")
     }
     let stride = self.width * BPP
-    self.backing.write_rows(u32((y * self.width + x) * BPP), u32(stride), u32(width * BPP), pixels)
+    self.backing.write_rows(offset: u32((y * self.width + x) * BPP), stride: u32(stride), row_len: u32(width * BPP), pixels)
     self.show(x, y, width, height)
 }

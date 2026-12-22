@@ -86,7 +86,7 @@ let tablet = open_tablet(first_is_pointer)?
 provide squire:input/Keyboard {
     fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
         var keys = []
-        for e in keyboard.read(timeout_ns) {
+        for e in await keyboard.read(timeout_ns) {
             if e.kind == EV_KEY {
                 keys.push(KeyEvent { code: u16(e.code), value: u8(min(e.value, 2)) })
             }
@@ -97,7 +97,7 @@ provide squire:input/Keyboard {
 
 provide squire:input/Pointer {
     fn read(timeout_ns: U64) -> Result<List<PointerEvent>, Str> {
-        Ok(tablet.read(timeout_ns))
+        Ok(await tablet.read(timeout_ns))
     }
 }
 
@@ -124,14 +124,14 @@ fn write_config(first: Bool, offset: Int, value: Int) {
 // Show `what`/`sub` in the device's configuration space, and return its
 // size.
 fn select(first: Bool, what: Int, sub: Int) -> Int {
-    write_config(first, SELECT, what)
-    write_config(first, SUBSEL, sub)
-    read_config(first, SIZE, 1)
+    write_config(first, offset: SELECT, value: what)
+    write_config(first, offset: SUBSEL, value: sub)
+    read_config(first, offset: SIZE, width: 1)
 }
 
 // Whether the device has absolute axes: a tablet's.
 fn has_axes(first: Bool) -> Bool {
-    select(first, EV_BITS, EV_ABS) > 0
+    select(first, what: EV_BITS, sub: EV_ABS) > 0
 }
 
 // Whether the first device is the pointer: it has absolute axes, and the
@@ -147,8 +147,8 @@ fn pointer_is_first() -> Result<Bool, Str> {
 // The device's name.
 fn name(first: Bool) -> Str {
     var text = bytes(0)
-    for i in 0..select(first, ID_NAME, 0) {
-        let b = read_config(first, DATA + i, 1)
+    for i in 0..select(first, what: ID_NAME, sub: 0) {
+        let b = read_config(first, offset: DATA + i, width: 1)
         // QEMU counts the name's closing NUL.
         if b == 0 {
             break
@@ -181,11 +181,11 @@ fn open_tablet(first: Bool) -> Result<Tablet, Str> {
 // The range of the absolute axis `code`: ABS_INFO gives its min, max,
 // fuzz, flat and resolution.
 fn axis(first: Bool, code: Int) -> Result<Axis, Str> {
-    if select(first, ABS_INFO, code) < 8 {
+    if select(first, what: ABS_INFO, sub: code) < 8 {
         return Err("the pointer has no axis {code}")
     }
-    let low = signed32(read_config(first, DATA, 4))
-    let high = signed32(read_config(first, DATA + 4, 4))
+    let low = signed32(read_config(first, offset: DATA, width: 4))
+    let high = signed32(read_config(first, offset: DATA + 4, width: 4))
     if high <= low {
         return Err("the pointer's axis {code} goes from {low} to {high}")
     }
@@ -202,7 +202,7 @@ fn Events.give(self, own buffer: Buffer) {
 fn Events.read(self, timeout_ns: U64) -> List<Event> {
     var events = self.arrived()
     if events.len() == 0 && timeout_ns > u64(0) {
-        match self.queue.wait_up_to(min(timeout_ns, MAX_WAIT_NS)) {
+        match await self.queue.wait_up_to(min(timeout_ns, MAX_WAIT_NS)) {
             Some(used) => { events = self.take(used) + self.arrived() }
             None => {}
         }
@@ -229,7 +229,7 @@ fn Events.take(self, own used: Used) -> List<Event> {
     var buffers = used.buffers
     let buffer = buffers.pop()
     let events = if written >= u32(EVENT) {
-        let b = buffer.read(u32(0), u32(EVENT))
+        let b = buffer.read(offset: u32(0), len: u32(EVENT))
         [Event { kind: int(b.u16_le(0)), code: int(b.u16_le(2)), value: signed32(int(b.u32_le(4))) }]
     } else {
         []
@@ -241,7 +241,7 @@ fn Events.take(self, own used: Used) -> List<Event> {
 // The tablet's state after each group of events that came.
 fn Tablet.read(self, timeout_ns: U64) -> List<PointerEvent> {
     var states = []
-    for e in self.events.read(timeout_ns) {
+    for e in await self.events.read(timeout_ns) {
         if e.kind == EV_ABS && e.code == ABS_X {
             self.x = scale(e.value, self.x_axis)
         } else if e.kind == EV_ABS && e.code == ABS_Y {

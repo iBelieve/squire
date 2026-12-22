@@ -5,20 +5,22 @@
 // window holds as a tree of nodes: columns and rows of text, buttons, text
 // fields and canvases. The compositor lays the tree out (layout.sq), and
 // draws the windows together on the screen, with a pointer over them
-// (screen.sq): it says what goes where, as shapes and text, and the paint
-// component (components/paint, Rust) turns that into pixels, which the GPU
-// driver shows. It reads the keyboard and the pointer itself, so an app
+// (screen.sq): it says what goes where, as shapes and text, and paint (a
+// Rust crate joined into this package, components/paint) turns that into
+// pixels, which the GPU driver shows. It reads the keyboard and the pointer itself, so an app
 // learns only what the person did in its own windows: buttons clicked,
 // text typed into its fields, the pointer over its canvases. Text fields
 // are edited here (keys.sq), not in the app.
 //
-// It has no loop of its own: everything happens in calls from apps. The
-// kernel runs one call at a time, so while an app waits in `next_events`,
-// the compositor reads the devices for every window, and returns after a
-// short slice so that the next app's call can run.
+// It has no loop of its own: everything happens in calls from apps. While
+// an app waits in `next_events`, the compositor reads the devices for every
+// window, for a short slice at most. Calls overlap while they wait, but
+// only one reads the devices at a time: the others wait for it, in steps,
+// and take what it found for their windows.
 use @/layout/{Box, Tree, Spec, Given, Look, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
 use @/screen/{Screen, Drawn, Size, Spot, screen_size, keys, spots, window_shapes, SLICE_NS}
+use squire:clock/Timer
 
 // The most windows on the screen at once.
 let MAX_WINDOWS = 16
@@ -66,6 +68,10 @@ var next_id = 1
 var buttons = 0
 var dragging: Option<Drag> = None
 let keyboard = Keys.new()
+// Whether a call is reading the devices, and how long the others wait
+// between looks at whether it is done.
+var pumping = false
+let STEP_NS = u64(5_000_000)
 
 print("showing windows on a {size.width}x{size.height} screen")
 screen.flush([])?
@@ -81,7 +87,7 @@ provide squire:ui/Windows {
 
     fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str> {
         // The call only lends the pixels: the canvas keeps a copy.
-        let painted = paint(self.id, int(id), bytes(pixels))
+        let painted = paint(id: self.id, canvas_id: int(id), bytes(pixels))
         flush()?
         painted
     }
@@ -89,7 +95,18 @@ provide squire:ui/Windows {
     fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str> {
         let i = index(self.id)?
         let wait = if windows[i].events.len() == 0 { min(timeout_ns, SLICE_NS) } else { u64(0) }
-        pump(wait)?
+        if pumping {
+            var waited = u64(0)
+            while pumping && windows[index(self.id)?].events.len() == 0 && waited < wait {
+                await Timer.wait_for(STEP_NS)
+                waited += STEP_NS
+            }
+        } else {
+            pumping = true
+            let pumped = await pump(wait)
+            pumping = false
+            pumped?
+        }
         flush()?
         // Pumping may have moved it.
         let win = windows[index(self.id)?]
@@ -190,7 +207,7 @@ fn redraw(i: Int) -> Result<Nil, Str> {
     let focused = i == windows.len() - 1
     // Only the window with the keyboard shows which field it types into.
     let focus = if focused { win.focus } else { None }
-    let shapes = window_shapes(win.x, win.y, win.title, win.tree, focused, focus, win.pressed)?
+    let shapes = window_shapes(x: win.x, y: win.y, win.title, win.tree, focused, focus, pressed: win.pressed)?
     win.drawn = Drawn { place: win.place(), shapes: shapes }
     screen.add_damage(win.place())
     Ok(nil)
@@ -222,8 +239,8 @@ fn show(id: Int, nodes: List<Node>) -> Result<Nil, Str> {
     let tree = lay_out(specs, Some(win.tree))?
     // Keep the focus and the press on the same node if the new tree still
     // has one like it there.
-    win.focus = same_node(win.focus, win.tree, tree)
-    win.pressed = same_node(win.pressed, win.tree, tree)
+    win.focus = same_node(win.focus, old: win.tree, new: tree)
+    win.pressed = same_node(win.pressed, old: win.tree, new: tree)
     screen.add_damage(win.place())
     win.tree = tree
     redraw(i)
@@ -287,12 +304,12 @@ fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
 // event with those buttons says where they went down or up.
 fn send(win: Win, event: Event) {
     let n = win.events.len()
-    if n >= 2 && same_pointer(win.events[n - 1], event) && same_pointer(win.events[n - 2], event) {
+    if n >= 2 && same_pointer(a: win.events[n - 1], b: event) && same_pointer(a: win.events[n - 2], b: event) {
         win.events[n - 1] = event
         return
     }
     if n == MAX_EVENTS {
-        win.events = win.events.slice(1, n)
+        win.events = win.events.slice(start: 1, end: n)
     }
     win.events.push(event)
 }
@@ -310,18 +327,18 @@ fn same_pointer(a: Event, b: Event) -> Bool {
 // Read the pointer for up to `timeout_ns`, then the keyboard, and act on
 // what came.
 fn pump(timeout_ns: U64) -> Result<Nil, Str> {
-    for spot in spots(timeout_ns, Size { width: size.width, height: size.height })? {
+    for spot in await spots(timeout_ns, Size { width: size.width, height: size.height })? {
         pointer(spot)?
     }
-    for key in keys()? {
-        key_event(key.code, key.value)?
+    for key in await keys()? {
+        key_event(code: key.code, value: key.value)?
     }
     Ok(nil)
 }
 
 fn pointer(spot: Spot) -> Result<Nil, Str> {
     if spot.x != screen.pointer_x || spot.y != screen.pointer_y {
-        screen.move_pointer(spot.x, spot.y)
+        screen.move_pointer(x: spot.x, y: spot.y)
         moved()
     }
     let was = buttons
@@ -339,7 +356,7 @@ fn pointer(spot: Spot) -> Result<Nil, Str> {
 // The topmost window under the pointer, by index.
 fn window_at() -> Option<Int> {
     for i in (0..windows.len()).rev() {
-        if windows[i].place().contains(screen.pointer_x, screen.pointer_y) {
+        if windows[i].place().contains(x: screen.pointer_x, y: screen.pointer_y) {
             return Some(i)
         }
     }
@@ -385,7 +402,7 @@ fn canvas_pointer() {
         match window_at() {
             Some(i) => {
                 let win = windows[i]
-                match win.tree.node_at(screen.pointer_x - win.x, screen.pointer_y - win.y) {
+                match win.tree.node_at(x: screen.pointer_x - win.x, y: screen.pointer_y - win.y) {
                     Some(p) => {
                         if win.tree.nodes[p].is_canvas() {
                             target = Some(win)
@@ -462,7 +479,7 @@ fn left_up() -> Result<Nil, Str> {
                 win.pressed = None
                 let x = screen.pointer_x - win.x
                 let y = screen.pointer_y - win.y
-                if win.place().contains(screen.pointer_x, screen.pointer_y) && win.tree.node_at(x, y) == Some(place) {
+                if win.place().contains(x: screen.pointer_x, y: screen.pointer_y) && win.tree.node_at(x, y) == Some(place) {
                     send(win, Clicked(u32(item.id)))
                 }
                 return redraw(i)
@@ -520,7 +537,7 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
                 return Ok(nil)
             }
             if field.sent.len() == MAX_SENT {
-                field.sent = field.sent.slice(1, MAX_SENT)
+                field.sent = field.sent.slice(start: 1, end: MAX_SENT)
             }
             field.sent.push(field.text)
             send(win, Changed { id: u32(item.id), text: field.text })
@@ -544,7 +561,7 @@ fn edit(field: Field, action: Action) -> Bool {
             if n == 0 {
                 return false
             }
-            field.text = field.text.substring(0, n - 1)
+            field.text = field.text.substring(start: 0, end: n - 1)
             true
         }
         _ => false,

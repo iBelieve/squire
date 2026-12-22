@@ -81,7 +81,7 @@ interface Windows {
     /// What the person did in this window since the last call, after
     /// waiting up to `timeout_ns` nanoseconds (at most 50 ms) for
     /// something.
-    fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str>
+    async fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str>
 
     /// Open a window with this title, empty until it shows a tree.
     fn open(title: Str) -> Result<Window, Str>

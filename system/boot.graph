@@ -92,6 +92,7 @@ instance compositor = compositor restart
     display <- virtio-gpu
     keyboard <- virtio-input
     pointer <- virtio-input
+    timer <- kernel
 
 component sketch = services/sketch/sketch.wasm
 instance sketch = sketch

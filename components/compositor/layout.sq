@@ -285,23 +285,23 @@ pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
 fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
     let id = spec.id
     match spec.given {
-        GivenColumn => Ok(item(id, ColumnLook, 0, 0)),
-        GivenRow => Ok(item(id, RowLook, 0, 0)),
+        GivenColumn => Ok(item(id, ColumnLook, width: 0, height: 0)),
+        GivenRow => Ok(item(id, RowLook, width: 0, height: 0)),
         GivenText(text) => {
             check_text(id, text)?
             let size = measure(text, false)?
-            Ok(item(id, TextLook(text), int(size.width), int(size.height)))
+            Ok(item(id, TextLook(text), width: int(size.width), height: int(size.height)))
         }
         GivenButton(label) => {
             check_text(id, label)?
             let size = measure(label, false)?
-            Ok(item(id, ButtonLook(label), int(size.width) + 2 * BUTTON_MARGIN_X, int(size.height) + 2 * BUTTON_MARGIN_Y))
+            Ok(item(id, ButtonLook(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
         }
         GivenField(given) => {
             check_text(id, given)?
             let line = measure("", false)?
             let field = field_like(id, given, old)
-            Ok(item(id, FieldLook(field), FIELD_WIDTH, int(line.height) + 2 * FIELD_MARGIN_Y))
+            Ok(item(id, FieldLook(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
         }
         GivenCanvas { width, height } => {
             if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
@@ -345,7 +345,7 @@ fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
         if was.sent[i] == given {
             // An echo: keep what was typed, and only what was sent after
             // the text echoed.
-            return Field { text: was.text, given: given, sent: was.sent.slice(i + 1, was.sent.len()) }
+            return Field { text: was.text, given: given, sent: was.sent.slice(start: i + 1, end: was.sent.len()) }
         }
     }
     fresh

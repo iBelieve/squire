@@ -17,7 +17,7 @@ interface Keyboard {
 
     /// The keys that came since the last call, or if none has, those that
     /// come within `timeout_ns` nanoseconds: none if nothing came by then.
-    fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
+    async fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
 }
 
 /// A pointer that knows where it is: a tablet, or a touch screen.
@@ -38,5 +38,5 @@ interface Pointer {
 
     /// The pointer's states since the last call, oldest first, or if none
     /// has come, those that come within `timeout_ns` nanoseconds.
-    fn read(timeout_ns: U64) -> Result<List<PointerEvent>, Str>
+    async fn read(timeout_ns: U64) -> Result<List<PointerEvent>, Str>
 }

@@ -36,7 +36,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     window.show(tree(count, name))?
     print("ready")
     while true {
-        let events = window.next_events(u64(1_000_000_000))?
+        let events = await window.next_events(u64(1_000_000_000))?
         if events.len() > 0 {
             for event in events {
                 match event {
@@ -63,5 +63,4 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
             }
         }
     }
-    Ok(nil)
 }

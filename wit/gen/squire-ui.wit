@@ -97,7 +97,7 @@ interface windows {
     /// What the person did in this window since the last call, after
     /// waiting up to `timeout_ns` nanoseconds (at most 50 ms) for
     /// something.
-    next-events: func(timeout-ns: u64) -> result<list<event>, string>;
+    next-events: async func(timeout-ns: u64) -> result<list<event>, string>;
   }
 
   /// Open a window with this title, empty until it shows a tree.
