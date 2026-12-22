@@ -1,0 +1,14 @@
+// package.sqd: the manifest of a package's folder (lang/src/package.rs).
+record Package {
+    /// Its name and version: "squire:fetch@0.1.0".
+    package: Str
+    library: List<Library> = []
+}
+
+/// A library it uses.
+record Library {
+    /// What its use lines call it.
+    name: Str
+    /// Its folder, from this one.
+    path: Str
+}

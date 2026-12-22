@@ -1710,7 +1710,8 @@ interface points {
     x: s32,
     y: s32,
     label: option<string>,
-    hue: hue,
+    /// What it is for: a field can be named like a keyword.
+    %use: hue,
   }
 
   /// A new point.

@@ -1,7 +1,7 @@
 # Packages, run both ways
 
 Squire programs in more than one file (`lang/src/package.rs`): folders with
-a file named `package`. The tests in `lang/src/compile/tests.rs` run them
+a `package.sqd`. The tests in `lang/src/compile/tests.rs` run them
 interpreted and compiled, as they do the files in `lang/worlds`, whose WIT
 they use, and check that both print the same.
 
