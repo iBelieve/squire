@@ -45,6 +45,9 @@
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
 //!
+//! The checker also works out which functions are pure, when something asks:
+//! `:pure f` in the REPL does ([`purity`]).
+//!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`].
 //!
@@ -69,6 +72,7 @@ pub mod lexer;
 pub mod module;
 pub mod package;
 pub mod parser;
+pub mod purity;
 pub mod session;
 pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.

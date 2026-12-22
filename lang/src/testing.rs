@@ -140,7 +140,7 @@ impl Suite {
         let read = source
             .read(&HashSet::new())
             .map_err(|wrong| source.locate(Wrong::message(wrong)))?;
-        let mut checker = Checker::recording();
+        let mut checker = Checker::default();
         let prelude = prelude();
         checker
             .check_program(&prelude)
@@ -155,7 +155,7 @@ impl Suite {
     /// The tests of a world's file.
     pub fn of_world(mut desc: Descriptor) -> Result<Suite, String> {
         desc.source = desc.source.for_tests();
-        let mut checker = Checker::recording();
+        let mut checker = Checker::default();
         let checked = crate::module::check_world(&desc, &mut checker).map_err(|e| desc.source.locate(e))?;
         let read = desc.source.read(&desc.world_names()).map_err(Wrong::message)?;
         let imports = desc
