@@ -1,0 +1,83 @@
+// Extended attributes: names and values a file has besides its contents.
+// They are in the rest of its inode, and in a block of their own when they
+// do not all fit there. In both, entries with the names come first, up to
+// four zero bytes, and say where their values are.
+
+/// An extended attribute, such as `user.squire.labels`.
+pub record Attribute {
+    name: Str,
+    value: Bytes,
+}
+
+let MAGIC = u32(0xea020000)
+
+/// The size of an entry without its name.
+let HEAD = 16
+
+/// The header of a block of attributes, and of those in an inode.
+let BLOCK_HEADER = 32
+let INODE_HEADER = 4
+
+/// What a name starts with is a number on the disk.
+let PREFIXES = [
+    "",
+    "user.",
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "trusted.",
+    "",
+    "security.",
+    "system.",
+    "system.richacl",
+]
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: a file's attributes make no sense")
+}
+
+/// The attributes in `rest`, the part of an inode after its fields.
+pub fn in_inode(rest: Bytes) -> Result<List<Attribute>, Str> {
+    if rest.len() < INODE_HEADER || rest.u32_le(0) != MAGIC {
+        return Ok([])
+    }
+    // The values' places are counted from the first entry.
+    parse(rest.slice(INODE_HEADER, rest.len()), 0)
+}
+
+/// The attributes in `block`, a block of them.
+pub fn in_block(block: Bytes) -> Result<List<Attribute>, Str> {
+    if block.u32_le(0) != MAGIC {
+        return damaged()
+    }
+    parse(block, BLOCK_HEADER)
+}
+
+/// The attributes whose entries start at byte `first` of `area`, from whose
+/// start the values' places are counted.
+fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
+    var found = []
+    var at = first
+    while at + 4 <= area.len() && area.u32_le(at) != 0 {
+        if at + HEAD > area.len() {
+            return damaged()
+        }
+        let prefix = PREFIXES.get(int(area[at + 1]))
+        let name_end = at + HEAD + int(area[at])
+        let value_at = int(area.u16_le(at + 2))
+        let in_other_inode = area.u32_le(at + 4) != 0
+        let value_end = value_at + int(area.u32_le(at + 8))
+        if name_end > area.len() || value_end > area.len() || in_other_inode {
+            return damaged()
+        }
+        match (prefix, area.slice(at + HEAD, name_end).utf8()) {
+            (Some(start), Some(rest)) => found.push(Attribute {
+                name: start + rest,
+                value: area.slice(value_at, value_end),
+            }),
+            _ => { return damaged() }
+        }
+        // Entries start at multiples of 4.
+        at = (name_end + 3) / 4 * 4
+    }
+    Ok(found)
+}

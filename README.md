@@ -299,7 +299,7 @@ wit/         The Squire WIT worlds: system interfaces, resources and labels (tod
 components/  Base components: on-device compiler, pong, the network stack, egress and HTTP (in Squire), the to-do service in Squire, the WASI adapter (today); console (planned)
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store)
-lib/         Squire libraries, compiled into the packages that use them (today: HTTP)
+lib/         Squire libraries, compiled into the packages that use them (today: HTTP, and ext4, which reads the file system, so far only in tests)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
 services/    What each service provides (NAME/service.sqd); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello, spinner, ping and fetch, written in Squire; beat, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)

@@ -2003,7 +2003,10 @@ name = "squire-store"
 version = "0.1.0"
 dependencies = [
  "ext4plus",
+ "lang",
  "sha2 0.11.3",
+ "squire-engine",
+ "wasmtime",
 ]
 
 [[package]]
