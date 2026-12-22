@@ -265,7 +265,7 @@ This is a hobby project, built for fun and curiosity.
 
 ## Getting started
 
-You need [rustup](https://rustup.rs), QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`) and e2fsprogs (`brew install e2fsprogs`; most Linux systems have it). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`). The TypeScript apps need [Node.js](https://nodejs.org) and StarlingMonkey's componentizer: run `tools/js/install-starling.sh` once (it builds it from source, about 6 minutes).
+You need [rustup](https://rustup.rs), QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`) and e2fsprogs (`brew install e2fsprogs`; most Linux systems have it). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`). The TypeScript apps need [Node.js](https://nodejs.org) and StarlingMonkey's componentizer, which the first build makes from source with `tools/js/install-starling.sh` (about 6 minutes; it downloads WASI-SDK, just and wasm-tools for Linux or macOS if they're missing).
 
 ```sh
 cd kernel
