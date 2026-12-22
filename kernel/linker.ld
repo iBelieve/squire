@@ -1,20 +1,24 @@
 /*
- * Squire kernel layout for QEMU's aarch64 `virt` machine.
+ * Squire kernel layout.
  *
- * RAM starts at 0x4000_0000. The kernel boots as a Linux arm64 Image (see
- * boot.s), which boot loaders place 2 MiB into RAM, so it is linked there.
+ * The kernel boots as a Linux arm64 Image (see boot.s), which boot loaders
+ * place 2 MiB into RAM. It is linked for QEMU's `virt` machine, where RAM
+ * starts at 0x4000_0000, so that a debugger finds its symbols there, but as
+ * a position-independent executable: elsewhere it relocates itself.
  *
  * Sections are page aligned so the MMU can map code read-only and
  * executable and everything else non-executable (see mmu.rs).
  */
 ENTRY(_start)
 
+__link_address = 0x40200000;
+
 STACK_SIZE = 512K;
 EXCEPTION_STACK_SIZE = 64K;
 
 SECTIONS
 {
-    . = 0x40200000;
+    . = __link_address;
     __kernel_start = .;
 
     .text : {
@@ -28,6 +32,18 @@ SECTIONS
         __rodata_start = .;
         *(.rodata .rodata.*)
     }
+    /* Where the kernel's data holds addresses, for boot.s to relocate. */
+    .rela.dyn : ALIGN(8) {
+        __rela_start = .;
+        *(.rela .rela.*)
+        __rela_end = .;
+    }
+    /* What else the linker writes for a dynamic loader; nothing reads it. */
+    .dynamic : { *(.dynamic) }
+    .dynsym : { *(.dynsym) }
+    .dynstr : { *(.dynstr) }
+    .hash : { *(.hash) }
+    .gnu.hash : { *(.gnu.hash) }
     . = ALIGN(4096);
     __rodata_end = .;
 

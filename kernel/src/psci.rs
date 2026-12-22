@@ -3,14 +3,9 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU8, Ordering};
+use squire_kernel::machine::Conduit;
 
 const SYSTEM_OFF: u64 = 0x8400_0008;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Conduit {
-    Hvc = 1,
-    Smc = 2,
-}
 
 static CONDUIT: AtomicU8 = AtomicU8::new(0);
 
