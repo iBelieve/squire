@@ -151,12 +151,11 @@ impl Model {
     }
 }
 
-/// Changes picked at random, and what is on the disk before each and after
-/// the last one.
-fn script(seed: u64, count: usize) -> (Vec<String>, Vec<Model>) {
+/// `count` changes picked at random.
+fn script(seed: u64, count: usize) -> Vec<String> {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1));
     let mut model = Model::default();
-    let (mut lines, mut states) = (Vec::new(), vec![model.clone()]);
+    let mut lines = Vec::new();
     while lines.len() < count {
         let line = if lines.len() % 7 == 0 {
             format!("time|{}", 1_000_000_000 + lines.len() * 86_402)
@@ -167,9 +166,19 @@ fn script(seed: u64, count: usize) -> (Vec<String>, Vec<Model>) {
         };
         model.change(&line);
         lines.push(line);
-        states.push(model.clone());
     }
-    (lines, states)
+    lines
+}
+
+/// What is on a disk before each of `lines`, and after the last one.
+fn states(lines: &[String]) -> Vec<Model> {
+    let mut states = vec![Model::default()];
+    for line in lines {
+        let mut model = states[states.len() - 1].clone();
+        model.change(line);
+        states.push(model);
+    }
+    states
 }
 
 fn change(disk: &Arc<Vec<u8>>, lines: &[String], what: &str) -> Machine {
@@ -232,9 +241,10 @@ fn it_writes_what_it_is_told() {
         let empty = tools.empty(kind);
         for seed in 0..3 {
             let what = format!("{}, changes {seed}", kind.name);
-            let (lines, states) = script(seed * 10 + i as u64, 80);
+            let lines = script(seed * 10 + i as u64, 80);
             let machine = change(&empty, &lines, &what);
             tools.check(&machine.data, &what);
+            let states = states(&lines);
             let last = states.last().unwrap();
             assert_lines(&walk(&machine.data, &what), &last.lines(), &what);
             tools.compare(&machine.data, last, &what);
@@ -357,17 +367,28 @@ fn it_fills_folders() {
 
 #[test]
 fn a_crash_leaves_the_old_file_or_the_new_one_on_fat12() {
-    crash("fat-crash-12", &FAT12, 40);
+    crash("fat-crash-12", &FAT12, &script(12, 40), 2);
 }
 
 #[test]
 fn a_crash_leaves_the_old_file_or_the_new_one_on_fat16() {
-    crash("fat-crash-16", &FAT16, 40);
+    crash("fat-crash-16", &FAT16, &script(16, 40), 2);
 }
 
 #[test]
 fn a_crash_leaves_the_old_file_or_the_new_one_on_fat32() {
-    crash("fat-crash-32", &FAT32, 60);
+    crash("fat-crash-32", &FAT32, &script(32, 60), 2);
+}
+
+/// Each file takes 6 slots, and a cluster has 32.
+#[test]
+fn a_crash_leaves_a_folder_that_grows_whole() {
+    let make = |i| format!("save|/sub/a name that takes some slots, for a folder that grows {i}|0|0");
+    let lines: Vec<String> = ["time|1000000000".into(), "folder|/sub".into()]
+        .into_iter()
+        .chain((0..11).map(make))
+        .collect();
+    crash("fat-crash-folder", &FAT16, &lines, 8);
 }
 
 /// Write some of `ops`, which were not made durable: each sector of them,
@@ -385,13 +406,13 @@ fn torn(disk: &mut [u8], ops: &[Op], rng: &mut Rng) {
     }
 }
 
-/// Cut some changes short after each flush, with any of the sectors after it
-/// written: there is what was there before the change, or after it.
-fn crash(test: &str, kind: &Kind, count: usize) {
+/// Cut some changes short after each flush, `times` times, with any of the
+/// sectors after it written: there is what was there before the change, or after it.
+fn crash(test: &str, kind: &Kind, lines: &[String], times: usize) {
     let Some(tools) = fat_tools(test) else { return };
     let empty = tools.empty(kind);
-    let (lines, states) = script(1000 + kind.kib as u64, count);
-    let machine = change(&empty, &lines, kind.name);
+    let states = states(lines);
+    let machine = change(&empty, lines, kind.name);
     // How long the log was after each change.
     let done: Vec<usize> = machine.lines.iter().map(|(_, at)| *at).collect();
     let mut rng = Rng(77);
@@ -402,7 +423,7 @@ fn crash(test: &str, kind: &Kind, count: usize) {
         let end = from + flush.expect("a flush at the end");
         let now = done.iter().filter(|&&at| at <= from).count();
         let what = format!("{}, a crash at {from} in {}", kind.name, lines[now]);
-        for _ in 0..2 {
+        for _ in 0..times {
             let mut torn_disk = disk.clone();
             torn(&mut torn_disk, &machine.log[from..end], &mut rng);
             tools.check_crashed(torn_disk, &states[now], &states[now + 1], &lines[now], &what);

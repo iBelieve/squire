@@ -74,8 +74,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: Install mtools and dosfstools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools
       - name: host tools and apps
-        # The store's tests check its disks with e2fsprogs (on the runner).
+        # The tests of disks and file systems check them with e2fsprogs and
+        # fdisk (on the runner), mtools and dosfstools.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel

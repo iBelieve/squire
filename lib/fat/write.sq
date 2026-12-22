@@ -377,10 +377,10 @@ fn Volume<D>.extend(self, folder: Entry, slots: Slots) -> Result<Slots, Str> {
     self.disk.write(self.layout.sector_of(cluster), bytes(size))?
     self.table.write()?
     self.disk.flush()?
-    // Only now is there something to lead to.
+    // Only now is there something to lead to. This need not be on the disk
+    // before what goes there is: that cannot be found without it.
     self.table.link(last: before, next: cluster)?
     self.table.write()?
-    self.disk.flush()?
     self.slots(folder)
 }
 
