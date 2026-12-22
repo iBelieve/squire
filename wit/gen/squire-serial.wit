@@ -1,0 +1,17 @@
+// Generated from system/serial.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/serial.sq and run it again.
+package squire:serial@0.1.0;
+
+/// A serial port: bytes in and out, as a driver serves them.
+///
+/// Both functions return a `Result` with a message as the error: a caller
+/// linked to the driver through the kernel gets an error, not a trap, if
+/// the driver traps, and calls after that reach the driver the kernel
+/// restarted (if the graph says to restart it).
+interface port {
+  /// Wait for bytes from the other end, and return them: at least one.
+  read: func() -> result<list<u8>, string>;
+
+  /// Send `bytes`.
+  write: func(bytes: list<u8>) -> result<_, string>;
+}

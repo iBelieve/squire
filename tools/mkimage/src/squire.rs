@@ -165,6 +165,7 @@ mod tests {
             "apps/spinner.sq",
             "apps/ping.sq",
             "components/pong.sq",
+            "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
             "drivers/virtio-blk.sq",
         ] {

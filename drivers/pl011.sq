@@ -1,0 +1,99 @@
+// The PL011 UART driver, written in Squire: an ordinary untrusted
+// component.
+//
+// All it gets from the kernel is the console to log on and a device (its
+// `use` line: `squire:hw/device` in wit/hw.wit), which init's graph links
+// to the UART (`device <- kernel uart`). The line says which device it is
+// for, `dt:arm,pl011`, and the kernel links it to no other. The device is
+// the UART's registers, as many of them as the kernel shares (it keeps
+// the line setup for its own console), and its interrupt line. With them
+// it serves `squire:serial/port` (system/serial.sq) through its `provide`
+// block: `read` waits for the interrupt and returns what was typed,
+// `write` sends bytes.
+//
+// It sets the UART up as it starts: the kernel runs a Squire file's
+// top-level code before anyone can call it (wit/lifecycle.wit).
+//
+// A driver that crashes must not take the system down, so this one can
+// crash on purpose: typing Ctrl-\ makes it trap. The kernel then restarts
+// it, if the graph says so, and its caller (the shell) gets an error for
+// the read that was in progress and carries on with the fresh driver.
+package squire:pl011@0.1.0
+use squire:hw/Device for "dt:arm,pl011"
+
+// PL011 registers (ARM PrimeCell UART, DDI 0183): data, flags, interrupt
+// mask, interrupt clear.
+let DR = u32(0x00)
+let FR = u32(0x18)
+let IMSC = u32(0x38)
+let ICR = u32(0x44)
+
+// The flag that says the receive FIFO is empty.
+let FR_RXFE = u32(1) << 4
+// Framing, parity, break and overrun errors, which come with a byte in DR.
+let DR_ERRORS = u32(0xf00)
+
+// Interrupts: bytes received, bytes left waiting in the FIFO, and the four
+// receive errors.
+let RXIM = u32(1) << 4
+let RTIM = u32(1) << 6
+let ERRORS_IM = u32(0b1111) << 7
+
+// The most values the kernel writes for one `write32_each`.
+let MAX_EACH = 4096
+
+// The byte that makes the driver trap on purpose: Ctrl-\ (ASCII FS), which
+// makes a Unix program quit with a core dump.
+let CRASH = u8(0x1c)
+
+// The UART, with its receive interrupts turned on.
+let registers = Device.mmio()
+let interrupt = Device.interrupt()
+registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
+registers.write32(IMSC, RXIM | RTIM)
+print("PL011 driver ready")
+
+provide squire:serial/Port {
+    /// Wait for bytes, and return them.
+    fn read() -> Result<Bytes, Str> {
+        var typed = received()
+        while typed.len() == 0 {
+            interrupt.wait()
+            typed = received()
+        }
+        Ok(typed)
+    }
+
+    /// Send `bytes`. The kernel shares the UART's output with its own
+    /// console, so it waits for room in the FIFO for each byte, and sends
+    /// each `write32_each` in one go, without other output in between.
+    fn write(bytes: Bytes) -> Result<Nil, Str> {
+        var values: List<U32> = []
+        for byte in bytes {
+            values.push(u32(byte))
+            if values.len() == MAX_EACH {
+                registers.write32_each(DR, values)
+                values = []
+            }
+        }
+        registers.write32_each(DR, values)
+        Ok(nil)
+    }
+}
+
+// The bytes in the receive FIFO, without those that came with an error.
+fn received() -> Bytes {
+    // Clear the interrupt before emptying the FIFO: a byte that comes
+    // after that raises it again, so it cannot sit unseen.
+    registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
+    var out = bytes(0)
+    while registers.read32(FR) & FR_RXFE == 0 {
+        let data = registers.read32(DR)
+        if data & DR_ERRORS == 0 {
+            let byte = u8(data & 0xff)
+            assert(byte != CRASH, "Ctrl-\\ typed")
+            out.push(byte)
+        }
+    }
+    out
+}
