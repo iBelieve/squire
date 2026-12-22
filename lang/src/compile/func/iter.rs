@@ -490,7 +490,7 @@ impl FnGen {
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args.iter().map(|a| &a.node));
         let bound = self.bind_args(c, &all, &params)?;
-        if self.count_at_once(c, name, &bound)? || self.to_list_at_once(c, name, &bound)? {
+        if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             return Ok(());
         }
         self.inlining(name)?;
@@ -548,7 +548,7 @@ impl FnGen {
     /// `to_list` of the integers of a list or Bytes, or of all of them
     /// made bigger (`bytes.iter().map(u32)`): the whole array at once.
     /// Whether it was one.
-    fn to_list_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
+    fn collect_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
         let [Binding::Iter(call)] = bound else {
             return Ok(false);
         };
