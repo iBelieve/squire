@@ -31,13 +31,16 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 | `src/main.rs` | `kernel_main`: the boot sequence, the scheduler and the kernel's own task |
 | `src/mmu.rs` | Identity map, turning on the MMU (tables built by `paging.rs`), executable pages for native code |
 | `src/wasm.rs` | Wasmtime: platform hooks, the engines, executable code memory, and the console and clock for `squire-runtime` |
-| `src/output.rs` | `print!` and `println!`, to the serial console and the display |
+| `src/output.rs` | `print!` and `println!`, to the serial console, the display and the network |
 | `src/uart.rs` | PL011 serial console |
 | `src/framebuffer.rs` | The display of a Raspberry Pi |
 | `src/mailbox.rs` | Requests to the Raspberry Pi's firmware |
 | `src/pcie.rs` | The Raspberry Pi 4's PCI Express bridge, and the USB controller behind it |
-| `src/uncached.rs` | Memory without caching, for that controller: it does not see the CPU's caches |
-| `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt, the virtio devices in the device tree, with DMA memory from the frame allocator, and the USB controller |
+| `src/network.rs`, `src/netlog.rs` | The Raspberry Pi 4's Ethernet port, for its driver and for sending the log |
+| `src/restart.rs` | The Raspberry Pi 4's watchdog, and restarting |
+| `src/window.rs` | A device's registers, for the crates that drive the USB and Ethernet controllers |
+| `src/uncached.rs` | Memory without caching, for those controllers: they do not see the CPU's caches |
+| `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt, the virtio devices in the device tree, with DMA memory from the frame allocator, and the Raspberry Pi 4's USB controller, Ethernet port and random number generator |
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
@@ -60,13 +63,23 @@ SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/
 
 ### On a Raspberry Pi 4
 
-`../tools/make-pi-card.sh` makes an image of an SD card, `target/pi/squire-pi4.img` (it needs mtools). Write it to a card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom"), connect a display to the HDMI port next to the USB-C one, plug a keyboard into any USB port, and power the board. The kernel's log shows on the display, and then the shell, which takes what is typed on the keyboard. There is no driver for the SD card or the network yet, so nothing is saved, and commands for files or web pages fail.
+`../tools/make-pi-card.sh` makes an image of an SD card, `target/pi/squire-pi4.img` (it needs mtools). Write it to a card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom"), connect a display to the HDMI port next to the USB-C one, plug a keyboard into any USB port, and power the board. The kernel's log shows on the display, and then the shell, which takes what is typed on the keyboard. There is no driver for the SD card yet, so nothing is saved, and commands for files fail.
+
+With an Ethernet cable, another computer on the same network can show the kernel's log, from early boot to after a panic, and restart the board. The kernel only does this if its command line says so, because anyone on that network can then do it too:
+
+```sh
+SQUIRE_CMDLINE="log-to-network restart-from-network watchdog" ../tools/make-pi-card.sh
+../tools/pi-log.py             # shows the log; needs only Python
+../tools/pi-log.py --restart   # restarts the board first
+```
+
+`watchdog` has the board restart by itself 15 seconds after the kernel panics or hangs.
 
 ## Testing
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
 - **End-to-end test:** `../tools/qemu-test.sh` boots the release build and the boot image with `test-exit-after=5` and checks the serial output: init compiled on the device follows `system/demos.graph` (`hello` greets the argument the graph gives it, `ping` calls `pong` over both kinds of link and prints a complete timing table each way, two `spinner`s start looping forever, and `beat`'s ticks and tocks interleave), then `system/tests/no-console.graph`, where `hello` has no console link and so cannot start, then `system/boot.graph`, the drivers and the shell, and `system/tests/virtio.graph`, where a virtio driver that misbehaves on purpose is refused every way it tries to misuse DMA. After init, the test types commands at the serial console and checks the shell's answers (one of them reads entropy through the virtio-rng driver), then types Ctrl-\ to crash the driver and checks that the kernel restarted it and the shell still answers. It also types storage commands (the machine has a fresh virtio disk): it saves and reverts a file, and runs `hello.wasm` and spawns and stops `spinner.wasm` from the disk; then e2fsck checks the disk, and a second boot from the same disk must load the drivers and the shell from it. Both spinners must keep making progress for the seconds the kernel counts. The kernel powers off through PSCI when done, or as soon as it panics.
-- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, types commands into the shell on a USB keyboard behind a hub, and checks that the display shows what the serial console does. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
+- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, types commands into the shell on a USB keyboard behind a hub, and checks that the display and `../tools/pi-log.py` show what the serial console does. The board's Ethernet port is connected to a small network (`../tools/pi-net-peer.py`), where Squire must get an address. A second machine hangs and a third panics, and both must restart. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

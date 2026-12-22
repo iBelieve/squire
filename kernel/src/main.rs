@@ -23,6 +23,16 @@
 //!   panic. Used by the end-to-end test in `tools/qemu-test.sh`, which
 //!   presses the power button sooner, once its typing is through. Before
 //!   powering off, the kernel prints what the timer did meanwhile.
+//! - `log-to-network`: broadcast the log on the local network, for
+//!   `tools/pi-log.py` (`network.rs`). Anyone on that network can read it.
+//! - `restart-from-network`: restart when `tools/pi-log.py --restart` says
+//!   so. Anyone on the local network can.
+//! - `watchdog` or `watchdog=N`: restart after a panic, or when tasks have
+//!   not run, for N seconds (`restart.rs`; default and at most 15).
+//! - `test-hang-after=N`: hang N seconds after init has finished, for
+//!   testing the watchdog.
+//!
+//! The first three need a Raspberry Pi 4.
 //!
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
 //! the work in the background is done: once what the kernel optimized is
@@ -48,15 +58,18 @@ mod gic;
 mod heap;
 mod mailbox;
 mod mmu;
+mod network;
 mod panic;
 mod pcie;
 mod power_button;
 mod psci;
+mod restart;
 mod rtc;
 mod timer;
 mod uart;
 mod uncached;
 mod wasm;
+mod window;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
@@ -87,6 +100,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     // Nothing else can print, or take a lock, before the MMU is on (`output.rs`).
     let framebuffer = framebuffer::init(&machine);
     mmu::init(&machine, framebuffer.as_ref().map(|f| f.memory()));
+    network::set_options(machine.bootargs);
     output::init(framebuffer);
     println!();
     println!("hello from squire");
@@ -141,6 +155,22 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     gic::init(machine.gic.as_ref().expect("the device tree has no GICv2"));
     rtc::init(machine.rtc.as_ref());
     power_button::init(machine.power_button.as_ref());
+    restart::init(machine.power_manager.as_ref());
+    let watchdog = cmdline::get(machine.bootargs, "watchdog").map(|seconds| match seconds {
+        "" => restart::MAX_SECONDS,
+        n => n.parse().expect("bad watchdog"),
+    });
+    if let Some(seconds) = watchdog {
+        assert!(
+            (2..=restart::MAX_SECONDS).contains(&seconds),
+            "watchdog takes 2 to {} seconds",
+            restart::MAX_SECONDS
+        );
+        match restart::start_watchdog(seconds) {
+            true => println!("watchdog: restarts after {seconds} s without a sign of life"),
+            false => println!("watchdog: this machine has none"),
+        }
+    }
     devices::init(&machine);
     timer::init(TICK_HZ);
     arch::enable_irqs();
@@ -165,12 +195,26 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             None
         }
     };
+    if let Some(seconds) = watchdog {
+        let handle = scheduler.handle();
+        handle.spawn(restart::keep_from_restarting(handle.clone(), seconds));
+    }
+    let hang_after = cmdline::get(machine.bootargs, "test-hang-after");
+    let hang_after: Option<u64> = hang_after.map(|s| s.parse().expect("bad test-hang-after"));
     let handle = scheduler.handle();
     scheduler.handle().spawn(async move {
         if let Some(boot) = boot
             && let Err(e) = boot.await
         {
             panic!("running the boot image failed: {e:?}");
+        }
+        if let Some(seconds) = hang_after {
+            handle.sleep(seconds * 1_000_000_000).await;
+            println!("hanging, as test-hang-after says");
+            // With interrupts, so that this last line gets out.
+            loop {
+                arch::wait_for_interrupt();
+            }
         }
         if exit_after.is_some() || power_button::present() {
             power_off_when_done(handle, exit_after).await;

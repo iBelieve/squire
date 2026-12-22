@@ -9,7 +9,7 @@
 //! instance NAME = COMPONENT [restart]        start an instance of COMPONENT
 //!     IMPORT <- kernel                       link one of its imports to the kernel
 //!     IMPORT <- kernel DEVICE                or to the kernel with a device
-//!     IMPORT <- INSTANCE                     or to an instance started above
+//!     IMPORT <- INSTANCE [or INSTANCE]...    or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
 //! keep-compiled INSTANCE                     keep compiled code on disk through it
@@ -29,6 +29,10 @@
 //! interrupt (`device <- kernel uart`), or a virtio device with its queues
 //! (`device <- kernel virtio-rng`). If the machine has no such device, the
 //! instance is left out, and calls to it return errors.
+//!
+//! A link to several instances (`link <- virtio-net or pi-ethernet`) is to
+//! the first of them that is not left out: drivers for the same thing in
+//! different machines.
 //!
 //! `run` waits for the instance's `run` export to return before the next
 //! step; `spawn` does not wait, and the instance keeps running, alongside
@@ -113,7 +117,8 @@ pub enum Provider<'a> {
     Kernel,
     /// The kernel, with the device of this name.
     Device(&'a str),
-    Instance(&'a str),
+    /// The first of these that is not left out; there is at least one.
+    Instances(Vec<&'a str>),
 }
 
 impl fmt::Display for Link<'_> {
@@ -121,7 +126,7 @@ impl fmt::Display for Link<'_> {
         match &self.provider {
             Provider::Kernel => write!(f, "{} <- kernel", self.import),
             Provider::Device(device) => write!(f, "{} <- kernel {device}", self.import),
-            Provider::Instance(name) => write!(f, "{} <- {name}", self.import),
+            Provider::Instances(names) => write!(f, "{} <- {}", self.import, names.join(" or ")),
         }
     }
 }
@@ -164,23 +169,27 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     "an indented line is a link, which belongs under an instance".into(),
                 ));
             };
-            let (import, provider) = match *words.as_slice() {
-                [import, "<-", "kernel", device] => (import, Provider::Device(device)),
-                [import, "<-", provider] => (import, Provider::Instance(provider)),
-                _ => {
-                    return Err(error(
-                        "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE".into(),
-                    ));
+            let malformed = || {
+                error(
+                    "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE [or INSTANCE]..."
+                        .into(),
+                )
+            };
+            let (import, provider) = match words.as_slice() {
+                [import, "<-", "kernel"] => (*import, Provider::Kernel),
+                [import, "<-", "kernel", device] => (*import, Provider::Device(device)),
+                [import, "<-", names @ ..] => {
+                    let names = alternatives(names).ok_or_else(malformed)?;
+                    for provider in &names {
+                        check_provider(provider, name, &instances).map_err(error)?;
+                    }
+                    (*import, Provider::Instances(names))
                 }
+                _ => return Err(malformed()),
             };
             if links.iter().any(|l| l.import == import) {
                 return Err(error(format!("{import} is linked twice")));
             }
-            let provider = match provider {
-                Provider::Instance("kernel") => Provider::Kernel,
-                Provider::Instance(provider) => provider_named(provider, name, &instances).map_err(error)?,
-                device => device,
-            };
             links.push(Link { import, provider });
             continue;
         }
@@ -260,15 +269,26 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
     Ok(Graph { steps })
 }
 
-/// The instance `provider`, for a link of the instance `name`'s.
-fn provider_named<'a>(provider: &'a str, name: &str, instances: &[&str]) -> Result<Provider<'a>, String> {
+/// The names in `A or B or C`.
+fn alternatives<'a>(words: &[&'a str]) -> Option<Vec<&'a str>> {
+    let (first, rest) = words.split_first()?;
+    let mut names = vec![*first];
+    for pair in rest.chunks(2) {
+        let ["or", name] = *pair else { return None };
+        names.push(name);
+    }
+    (!names.contains(&"kernel")).then_some(names)
+}
+
+/// Whether the instance `name` can have a link to `provider`.
+fn check_provider(provider: &str, name: &str, instances: &[&str]) -> Result<(), String> {
     if provider == name {
         return Err(format!("{name} cannot be linked to itself"));
     }
     if !instances.contains(&provider) {
         return Err(format!("no instance {provider} is started above"));
     }
-    Ok(Provider::Instance(provider))
+    Ok(())
 }
 
 /// Add `name` to `names`, unless it is there already.
@@ -311,7 +331,7 @@ mod tests {
             import,
             provider: match provider {
                 None => Provider::Kernel,
-                Some(name) => Provider::Instance(name),
+                Some(name) => Provider::Instances(vec![name]),
             },
         }
     }
@@ -437,6 +457,24 @@ mod tests {
     }
 
     #[test]
+    fn a_link_can_have_alternatives() {
+        let text = "component a = a.wasm\ninstance x = a\ninstance y = a\ninstance z = a\n  i <- x or y";
+        let graph = parse(text).unwrap();
+        let StepKind::Instance { links, .. } = &graph.steps[3].kind else {
+            panic!("not an instance: {:?}", graph.steps[3]);
+        };
+        assert_eq!(links[0].provider, Provider::Instances(vec!["x", "y"]));
+        assert_eq!(links[0].to_string(), "i <- x or y");
+
+        let link = |link: &str| error(&text.replace("x or y", link));
+        assert_eq!(link("x or w"), "line 5: no instance w is started above");
+        assert_eq!(link("x or z"), "line 5: z cannot be linked to itself");
+        for malformed in ["x or", "x y", "x and y", "kernel or x", "x or kernel"] {
+            assert!(link(malformed).starts_with("line 5: a link is"), "{malformed}");
+        }
+    }
+
+    #[test]
     fn an_empty_graph_has_no_steps() {
         assert_eq!(parse("\n# nothing\n").unwrap(), Graph { steps: Vec::new() });
     }
@@ -492,7 +530,7 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  console kernel"),
-            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE [or INSTANCE]..."
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  c <- kernel\n  c <- kernel"),
@@ -516,7 +554,7 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
-            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE [or INSTANCE]..."
         );
     }
 

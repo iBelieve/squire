@@ -1,8 +1,10 @@
 //! What the kernel prints: [`print!`] and [`println!`], to the serial
-//! console and to the screen, whichever there are. What the UART's driver
+//! console, to the screen and to the network (`network.rs`), whichever there
+//! are. What the UART's driver
 //! sends, such as the shell's text, shows on both too.
 
 use crate::framebuffer::Framebuffer;
+use crate::network;
 use crate::uart::Pl011;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,6 +34,7 @@ impl Write for Console {
         if let Some(screen) = &mut self.screen {
             s.chars().for_each(|c| screen.put(c));
         }
+        network::log(s);
         Ok(())
     }
 }
@@ -90,6 +93,7 @@ pub fn send_for_driver(byte: u8) {
     if let Some(screen) = &mut console.screen {
         screen.put(byte as char);
     }
+    network::log((byte as char).encode_utf8(&mut [0; 4]));
     console.driver_mid_line = byte != b'\n';
 }
 
@@ -112,6 +116,8 @@ pub unsafe fn emergency_print(args: fmt::Arguments) {
         // SAFETY: whatever has the lock never runs again, says the caller.
         unsafe { CONSOLE.force_unlock() };
     }
+    // SAFETY: as above.
+    unsafe { network::free_log() };
     let mut console = CONSOLE.lock();
     if PANICKED.swap(true, Ordering::Relaxed) {
         // Showing the first panic panicked. The screen does more to go wrong.

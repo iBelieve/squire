@@ -36,6 +36,10 @@
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
 //!
+//! Drivers of one service that export the same interface are for the same
+//! thing in different machines: what uses it is linked to all of them, and
+//! init picks the one whose device the machine has.
+//!
 //! Anything else is an error, and so no image: an import nobody provides,
 //! one that two could, or one its component may not have. What the graph
 //! starts is what the init file's services need, and the compile cache,
@@ -47,7 +51,8 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, TIMER, USB_HOST, VIRTIO_DEVICE, VIRTIO_TYPES, WALL_CLOCK,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, NETWORK_CARD, TIMER, USB_HOST, VIRTIO_DEVICE,
+    VIRTIO_TYPES, WALL_CLOCK,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -334,8 +339,9 @@ impl Component {
 #[derive(Debug)]
 struct Service {
     name: String,
-    /// By full name, each with the number of the component that exports it.
-    provides: Vec<(Provides, usize)>,
+    /// By full name, each with the number of the component that exports it,
+    /// or those of the drivers that do.
+    provides: Vec<(Provides, Vec<usize>)>,
     components: Vec<Component>,
 }
 
@@ -349,8 +355,15 @@ impl Service {
                 .flat_map(|(i, c)| c.exports.iter().map(move |e| (i, e)))
                 .filter(|(_, e)| is_named(e, &p.interface))
                 .collect::<Vec<_>>();
-            let (component, interface) = match *exported.as_slice() {
-                [one] => one,
+            let (exporters, interface) = match *exported.as_slice() {
+                [(one, interface)] => (vec![one], interface),
+                [(_, interface), ..]
+                    if exported
+                        .iter()
+                        .all(|&(c, e)| components[c].driver && e == interface) =>
+                {
+                    (exported.iter().map(|&(c, _)| c).collect(), interface)
+                }
                 [] => bail!(
                     "the service {name} provides {}, but none of its components exports it",
                     p.interface
@@ -367,14 +380,15 @@ impl Service {
                     interface: interface.clone(),
                     ..*p
                 },
-                component,
+                exporters,
             ));
         }
-        for (p, component) in &resolved {
-            if let Some((q, _)) = resolved
-                .iter()
-                .find(|(q, c)| c == component && q.per_app != p.per_app)
-            {
+        for (p, exporters) in &resolved {
+            let clash = resolved.iter().find_map(|(q, others)| {
+                let component = exporters.iter().find(|c| others.contains(c))?;
+                (q.per_app != p.per_app).then_some((q, component))
+            });
+            if let Some((q, component)) = clash {
                 bail!(
                     "the service {name} provides {} and {} from {}: both have to be per app, or neither",
                     squire_name(&p.interface),
@@ -392,7 +406,9 @@ impl Service {
 
     /// Whether each service that uses the component gets an instance of it.
     fn is_per_app(&self, component: usize) -> bool {
-        self.provides.iter().any(|(p, c)| *c == component && p.per_app)
+        self.provides
+            .iter()
+            .any(|(p, exporters)| exporters.contains(&component) && p.per_app)
     }
 }
 
@@ -432,6 +448,8 @@ fn is_version_of(interface: &str, unversioned: &str) -> bool {
 fn device_name(id: &str) -> Option<String> {
     match id {
         "dt:arm,pl011" => Some("uart".into()),
+        "dt:brcm,bcm2711-rng200" => Some("rng".into()),
+        "dt:brcm,bcm2711-genet-v5" => Some("ethernet".into()),
         "usb:xhci" => Some("usb".into()),
         _ => id.strip_prefix("virtio:").map(|kind| format!("virtio-{kind}")),
     }
@@ -442,6 +460,12 @@ fn device_name(id: &str) -> Option<String> {
 struct Place {
     service: usize,
     component: usize,
+}
+
+/// The components of the service `service` with these numbers.
+fn places(service: usize, components: &[usize]) -> Vec<Place> {
+    let place = |&component| Place { service, component };
+    components.iter().map(place).collect()
 }
 
 /// Who an instance of a per-app component is for: the service that uses it,
@@ -526,8 +550,11 @@ impl<'a> Linker<'a> {
         // The compile cache first, so that what is compiled after it can
         // come from the disk.
         let caches = self.providers(|interface| is_version_of(interface, COMPILE_CACHE));
-        if let Some((_, place)) = self.only(COMPILE_CACHE, &caches)? {
-            let cache = self.provided(place, &[])?;
+        if let Some((_, places)) = self.only(COMPILE_CACHE, caches)? {
+            let [place] = *places.as_slice() else {
+                bail!("drivers cannot provide {COMPILE_CACHE}");
+            };
+            let cache = self.provided(&[place], &[])?;
             writeln!(self.graph, "keep-compiled {cache}")?;
         }
         for place in self.started.clone() {
@@ -578,14 +605,14 @@ impl<'a> Linker<'a> {
         &self.services[place.service].components[place.component]
     }
 
-    /// Who provides an interface that `wanted` accepts.
-    fn providers(&self, wanted: impl Fn(&str) -> bool) -> Vec<(&'a Provides, Place)> {
+    /// Who provides an interface that `wanted` accepts, for each service
+    /// that does.
+    fn providers(&self, wanted: impl Fn(&str) -> bool) -> Vec<(&'a Provides, Vec<Place>)> {
         let mut found = Vec::new();
         for (service, s) in self.services.iter().enumerate() {
-            for (provides, component) in &s.provides {
+            for (provides, exporters) in &s.provides {
                 if wanted(&provides.interface) {
-                    let component = *component;
-                    found.push((provides, Place { service, component }));
+                    found.push((provides, places(service, exporters)));
                 }
             }
         }
@@ -596,17 +623,16 @@ impl<'a> Linker<'a> {
     fn only(
         &self,
         interface: &str,
-        providers: &[(&'a Provides, Place)],
-    ) -> Result<Option<(&'a Provides, Place)>> {
-        match *providers {
-            [] => Ok(None),
-            [one] => Ok(Some(one)),
-            [(_, a), (_, b), ..] => bail!(
+        mut providers: Vec<(&'a Provides, Vec<Place>)>,
+    ) -> Result<Option<(&'a Provides, Vec<Place>)>> {
+        if let [(_, a), (_, b), ..] = providers.as_slice() {
+            bail!(
                 "the services {} and {} both provide {interface}: only one may",
-                self.services[a.service].name,
-                self.services[b.service].name
-            ),
+                self.services[a[0].service].name,
+                self.services[b[0].service].name
+            );
         }
+        Ok(providers.pop())
     }
 
     /// Put an instance of the component at `place` in the graph, for
@@ -723,6 +749,7 @@ impl<'a> Linker<'a> {
             (DEVICE, &DEVICE_TYPES[..]),
             (VIRTIO_DEVICE, &VIRTIO_TYPES),
             (USB_HOST, &[]),
+            (NETWORK_CARD, &[]),
         ] {
             // The types of a device's resources come with the device.
             if types.contains(&interface) && component.imports.iter().any(|i| i.interface == device) {
@@ -747,28 +774,27 @@ impl<'a> Linker<'a> {
                 .collect();
             match *inside.as_slice() {
                 [] => {}
-                [component] => {
-                    let service = place.service;
+                [a, b, ..] if !inside.iter().all(|&c| own.components[c].driver) => bail!(
+                    "{} and {} of its service both export {short}",
+                    own.components[a].name,
+                    own.components[b].name
+                ),
+                _ => {
                     // One that is per app itself uses the same app's.
                     let user = match user {
                         [client @ .., _] if !client.is_empty() => client,
                         _ => user,
                     };
-                    return self.provided(Place { service, component }, user).map(Some);
+                    return self.provided(&places(place.service, &inside), user).map(Some);
                 }
-                [a, b, ..] => bail!(
-                    "{} and {} of its service both export {short}",
-                    own.components[a].name,
-                    own.components[b].name
-                ),
             }
         }
         let providers = self.providers(|i| i == interface);
-        if let Some((provides, provider)) = self.only(&short, &providers)? {
+        if let Some((provides, provider)) = self.only(&short, providers)? {
             if provides.restricted {
                 self.check_given(place, interface)?;
             }
-            return self.provided(provider, user).map(Some);
+            return self.provided(&provider, user).map(Some);
         }
         let private = self.services.iter().find(|s| {
             s.components
@@ -784,16 +810,21 @@ impl<'a> Linker<'a> {
         }
     }
 
-    /// The instance at `provider`, for `user` if it is per app.
-    fn provided(&mut self, provider: Place, user: &[usize]) -> Result<String> {
-        if self.started.contains(&provider) {
-            bail!(
-                "{} runs from boot on, so it cannot serve calls",
-                self.component(provider).name
-            );
+    /// The instances at `providers`, for `user` if they are per app, as a
+    /// link names them.
+    fn provided(&mut self, providers: &[Place], user: &[usize]) -> Result<String> {
+        let mut names = Vec::new();
+        for &provider in providers {
+            if self.started.contains(&provider) {
+                bail!(
+                    "{} runs from boot on, so it cannot serve calls",
+                    self.component(provider).name
+                );
+            }
+            let per_app = self.services[provider.service].is_per_app(provider.component);
+            names.push(self.instance(provider, if per_app { user.to_vec() } else { Vec::new() })?);
         }
-        let per_app = self.services[provider.service].is_per_app(provider.component);
-        self.instance(provider, if per_app { user.to_vec() } else { Vec::new() })
+        Ok(names.join(" or "))
     }
 
     /// The kernel's device for `import`, a device import of `component`.
@@ -968,6 +999,62 @@ instance shell = shell
     launcher <- kernel
     zones <- store
 spawn shell
+"
+        );
+    }
+
+    /// Drivers for the same thing in different machines: init picks one.
+    #[test]
+    fn drivers_of_a_service_are_alternatives() {
+        let entropy = "squire:entropy/entropy@0.1.0";
+        let random = service(
+            "random",
+            "provide Entropy",
+            vec![
+                component(
+                    "random/drivers/virtio-rng",
+                    &["squire:virtio/device@0.1.0 for virtio:rng"],
+                    &[entropy],
+                ),
+                component(
+                    "random/drivers/pi-rng",
+                    &["squire:hw/device@0.1.0 for dt:brcm,bcm2711-rng200"],
+                    &[entropy],
+                ),
+            ],
+        );
+        let disks = service(
+            "disks",
+            "",
+            vec![
+                component("disks/disks", &[BLOCK, entropy], &["run"]),
+                component("disks/drivers/virtio-blk", &[DISK], &[BLOCK]),
+                component("disks/drivers/other", &[], &[BLOCK]),
+            ],
+        );
+        assert_eq!(
+            graph(&[random, disks], "start disks").unwrap(),
+            "
+component virtio-blk = services/disks/drivers/virtio-blk.wasm
+instance virtio-blk = virtio-blk restart
+    device <- kernel virtio-blk
+
+component other = services/disks/drivers/other.wasm
+instance other = other restart
+
+component virtio-rng = services/random/drivers/virtio-rng.wasm
+instance virtio-rng = virtio-rng restart
+    device <- kernel virtio-rng
+
+component pi-rng = services/random/drivers/pi-rng.wasm
+instance pi-rng = pi-rng restart
+    device <- kernel rng
+
+component disks = services/disks/disks.wasm
+instance disks = disks
+    block-device <- virtio-blk or other
+    entropy <- virtio-rng or pi-rng
+spawn disks
 "
         );
     }
@@ -1427,7 +1514,7 @@ spawn chat
         capabilities.sort();
         let mut known = [
             &KERNEL[..],
-            &[LAUNCHER, DEVICE, VIRTIO_DEVICE, USB_HOST],
+            &[LAUNCHER, DEVICE, VIRTIO_DEVICE, USB_HOST, NETWORK_CARD],
             &DEVICE_TYPES,
             &VIRTIO_TYPES,
         ]

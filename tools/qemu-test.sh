@@ -566,9 +566,9 @@ expected_boot=(
     "[virtio-net] virtio-net driver ready: MAC "
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
-    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
+    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng or pi-rng, link <- virtio-net or pi-ethernet"
     "wasm: egress ("
-    "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng or pi-rng, sockets <- netstack, wall-clock <- kernel"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
     "[init] started shell-http (restarts if it traps): clock <- kernel, egress <- shell-egress"
@@ -576,7 +576,7 @@ expected_boot=(
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, keyboard <- usb-keyboard, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng or pi-rng, files <- store, http <- shell-http, keyboard <- usb-keyboard, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
 )
 

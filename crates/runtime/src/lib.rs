@@ -54,6 +54,7 @@ pub mod devices;
 mod init;
 mod instances;
 mod launch;
+pub mod nic;
 pub mod precompiled;
 pub mod shared;
 mod table;
@@ -94,6 +95,7 @@ mod capabilities {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/usb.wit",
+            "../../wit/nic.wit",
             "../../wit/launch.wit",
             "../../wit/init.wit",
         ],
@@ -104,6 +106,7 @@ mod capabilities {
             "squire:hw/device": crate::devices::Slot,
             "squire:virtio/device": crate::devices::Slot,
             "squire:usb/host": crate::devices::Slot,
+            "squire:nic/card": crate::devices::Slot,
         },
         imports: {
             "squire:clock/timer.wait-for": trappable,
@@ -111,6 +114,7 @@ mod capabilities {
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": async | trappable,
             "squire:usb/host": async | trappable,
+            "squire:nic/card.receive": async | trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
         },
@@ -209,6 +213,10 @@ const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
 /// The USB host interface, which the kernel provides with a USB controller.
 /// It hands out no resources.
 pub const USB_HOST: &str = "squire:usb/host@0.1.0";
+
+/// The network card interface, which the kernel provides with a network
+/// card that is not a virtio device. It hands out no resources either.
+pub const NETWORK_CARD: &str = "squire:nic/card@0.1.0";
 
 /// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
 /// that it stays stopped: a component that traps whenever it starts would
@@ -476,7 +484,9 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
-        DEVICE | VIRTIO_DEVICE | USB_HOST => bail!("the kernel provides {interface} only with a device"),
+        DEVICE | VIRTIO_DEVICE | USB_HOST | NETWORK_CARD => {
+            bail!("the kernel provides {interface} only with a device")
+        }
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
         }
@@ -485,15 +495,15 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
 }
 
 /// Link the import `name` to `device`, which is in `slot` of the guest's, in
-/// `linker`: `squire:hw/device`, `squire:virtio/device` or `squire:usb/host`, whichever the
-/// device provides.
+/// `linker`: whichever interface the device provides
+/// ([`devices::Device::interface`]).
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
     device: &devices::Device,
     slot: devices::Slot,
 ) -> Result<()> {
-    use capabilities::named_imports::squire::{hw, usb, virtio};
+    use capabilities::named_imports::squire::{hw, nic, usb, virtio};
     let linker = &mut linker.instance(name)?;
     match device.kind {
         devices::Kind::Registers { .. } => {
@@ -503,6 +513,9 @@ fn link_to_device(
             virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
         }
         devices::Kind::Usb { .. } => usb::host::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        devices::Kind::NetworkCard(_) => {
+            nic::card::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
+        }
     }
 }
 

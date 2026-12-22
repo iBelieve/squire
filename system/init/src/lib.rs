@@ -27,7 +27,8 @@
 //! with no network card boots to a shell whose `fetch` says why it cannot.
 //! An instance that fails to start leaves its place empty in the same way,
 //! but its step failed. Steps that run or use an instance that was left out
-//! are left out too.
+//! are left out too. A link that names several drivers is to the one that was
+//! not left out.
 //!
 //! A step that fails is reported and the others still run (one that names a
 //! component that did not load, or an instance whose links were wrong,
@@ -45,6 +46,7 @@ wit_bindgen::generate!({
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
         "../../wit/usb.wit",
+        "../../wit/nic.wit",
         "../../wit/launch.wit",
         "../../wit/init.wit",
     ],
@@ -249,12 +251,10 @@ fn start(
     for link in links {
         let import =
             graph::resolve(link.import, &imports).map_err(|e| format!("cannot start {name}: {e}"))?;
-        let provider = match link.provider {
+        let provider = match &link.provider {
             Provider::Kernel => kernel::Provider::Kernel,
             Provider::Device(device) => kernel::Provider::Device(device.to_string()),
-            Provider::Instance(instance) => {
-                kernel::Provider::Instance(&find(instances, instance, "instance")?.instance)
-            }
+            Provider::Instances(names) => kernel::Provider::Instance(&present(names, instances)?.instance),
         };
         resolved.push(kernel::Link {
             name: import.to_string(),
@@ -266,6 +266,17 @@ fn start(
         false => kernel::OnTrap::Stop,
     };
     Instance::start(name, component, &resolved, on_trap).map_err(|e| format!("cannot start {name}: {e}"))
+}
+
+/// The first of the instances `names` that was not left out, or the first if
+/// they all were.
+fn present<'a>(names: &[&str], instances: &'a [(&str, Place)]) -> Result<&'a Place, String> {
+    let places = names
+        .iter()
+        .map(|name| find(instances, name, "instance"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let there = places.iter().find(|place| !place.absent);
+    Ok(there.unwrap_or(&places[0]))
 }
 
 /// Run the instance `name` with `args` after its name, and wait for it.

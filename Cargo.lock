@@ -1914,12 +1914,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-genet"
+version = "0.1.0"
+dependencies = [
+ "squire-virtio",
+]
+
+[[package]]
 name = "squire-kernel"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "spin 0.12.3",
  "squire-engine",
+ "squire-genet",
  "squire-runtime",
  "squire-sched",
  "squire-usb",

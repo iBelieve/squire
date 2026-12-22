@@ -51,6 +51,7 @@ mod bindings {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/usb.wit",
+            "../../wit/nic.wit",
             "../../wit/launch.wit",
             "../../wit/init.wit",
         ],

@@ -46,7 +46,7 @@ jobs:
       - name: clippy (WebAssembly)
         run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-genet -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -78,13 +78,13 @@ jobs:
         # The store's tests check its disks with e2fsprogs (on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
+        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-genet -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
         run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
-        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
+        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-genet -p squire-usb -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
       - name: Prune old builds from the cache
         if: github.ref == 'refs/heads/master'
         run: tools/prune-target.sh prune
@@ -102,7 +102,7 @@ jobs:
       - name: scheduler
         run: cargo +nightly miri test -p squire-sched
       - name: virtqueues and DMA buffers
-        run: cargo +nightly miri test -p squire-usb -p squire-virtio
+        run: cargo +nightly miri test -p squire-genet -p squire-usb -p squire-virtio
 
   deny:
     name: cargo deny

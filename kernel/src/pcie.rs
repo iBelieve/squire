@@ -6,10 +6,9 @@
 use crate::mailbox::{Mailbox, Message};
 use crate::timer;
 use crate::uncached::UncachedDma;
-use core::ops::Range;
+use crate::window::Window;
 use core::ptr::{read_volatile, write_volatile};
 use squire_kernel::machine::{Machine, Pcie};
-use squire_usb::Registers;
 use squire_virtio::Dma;
 
 // The bridge's registers. The first 4 KiB are its configuration space as a
@@ -68,36 +67,6 @@ const LOAD_USB_FIRMWARE: u32 = 0x0003_0058;
 /// Bus 1, device 0, function 0.
 const USB_PLACE: u32 = 1 << 20;
 
-/// The USB controller's registers.
-pub struct UsbController(Range<usize>);
-
-impl UsbController {
-    fn at(&self, offset: usize) -> usize {
-        assert!(
-            offset.is_multiple_of(4) && offset < self.0.len(),
-            "USB controller register {offset:#x} is outside its window"
-        );
-        self.0.start + offset
-    }
-}
-
-impl Registers for UsbController {
-    fn read32(&self, offset: usize) -> u32 {
-        // SAFETY: a register in the controller's window (checked by `at`),
-        // which is mapped as device memory.
-        let value = unsafe { read_volatile(self.at(offset) as *const u32) };
-        crate::arch::data_sync_barrier();
-        value
-    }
-
-    fn write32(&self, offset: usize, value: u32) {
-        crate::arch::data_sync_barrier();
-        // SAFETY: as in `read32`. Only the kernel's own USB code writes these
-        // registers.
-        unsafe { write_volatile(self.at(offset) as *mut u32, value) }
-    }
-}
-
 struct Bridge(usize);
 
 impl Bridge {
@@ -119,7 +88,7 @@ impl Bridge {
 
 /// Bring the link up and find the USB controller. An error says why there is
 /// none. Takes about 100 ms.
-pub fn init(machine: &Machine, pcie: &Pcie) -> Result<UsbController, &'static str> {
+pub fn init(machine: &Machine, pcie: &Pcie) -> Result<Window, &'static str> {
     let bridge = Bridge(pcie.registers.start);
     start_bridge(&bridge, pcie)?;
 
@@ -151,7 +120,9 @@ pub fn init(machine: &Machine, pcie: &Pcie) -> Result<UsbController, &'static st
     bridge.write(CONFIG_DATA + BAR0, pcie.window_target as u32);
     bridge.write(CONFIG_DATA + BAR1, (pcie.window_target >> 32) as u32);
     bridge.change(CONFIG_DATA + COMMAND, 0, COMMAND_MEMORY | COMMAND_MASTER);
-    Ok(UsbController(registers.start..registers.start + size))
+    // SAFETY: the controller's registers are there now, in the memory map's
+    // room for them, and the caller gets the only way to them.
+    Ok(unsafe { Window::new(registers.start..registers.start + size) })
 }
 
 /// Reset the bridge, set up its windows, and wait for the link.

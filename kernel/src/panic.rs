@@ -5,7 +5,8 @@ static POWER_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Power the machine off on panic instead of halting, so automated test runs
 /// end right away. Interactive runs halt, which leaves the state for a
-/// debugger to inspect.
+/// debugger to inspect, or go on sending the log over the network, until the
+/// watchdog restarts the machine if it is on.
 pub fn power_off_on_panic(enabled: bool) {
     POWER_OFF.store(enabled, Ordering::Relaxed);
 }
@@ -18,5 +19,7 @@ fn panic(info: &PanicInfo) -> ! {
     if POWER_OFF.load(Ordering::Relaxed) {
         crate::psci::system_off();
     }
+    // SAFETY: as above.
+    unsafe { crate::network::run_after_panic() };
     crate::arch::halt()
 }

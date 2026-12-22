@@ -1,0 +1,74 @@
+// The driver of the Raspberry Pi 4's random number generator, written in
+// Squire: an ordinary untrusted component.
+//
+// The generator is a few registers (`squire:hw/device` in wit/hw.wit): it
+// puts random words in a queue, whose length is in one register and whose
+// next word is in another. It has no public documentation: the registers
+// are those that Linux's `iproc-rng200` names. With them the driver serves
+// `squire:random/entropy` (system/random.sq).
+package squire:pi-rng@0.1.0
+use squire:hw/Device for "dt:brcm,bcm2711-rng200"
+
+let CONTROL = u32(0x00)
+let BITS_SO_FAR = u32(0x0c)
+let BITS_THROWN_AWAY = u32(0x10)
+let WORD = u32(0x20)
+let WORDS = u32(0x24)
+
+// In the control register: the bits that turn it on, and what divides its
+// clock, for a million samples a second.
+let ON = u32(0x1fff)
+let CLOCK_DIVIDER = u32(3) << 13
+
+// The first bits after it starts are less random, so it throws this many
+// away, and has made more than 16 once it is through with that.
+let WARM_UP = u32(0x40000)
+let WARM = u32(16)
+
+// The most bytes one `read` returns.
+let MAX_READ = 4096
+
+// How often to look for a word before giving up, and the pause between: it
+// makes one in some microseconds, but takes longer to warm up.
+let MAX_LOOKS = 1_000
+let PAUSE_NS = u64(1_000_000)
+
+let registers = Device.mmio()
+let interrupt = Device.interrupt()
+
+// The firmware can have turned it on already.
+if registers.read32(CONTROL) & ON == 0 {
+    registers.write32(BITS_THROWN_AWAY, WARM_UP)
+    registers.write32(CONTROL, CLOCK_DIVIDER | ON)
+}
+print("random number generator ready")
+
+provide squire:random/Entropy {
+    /// `len` bytes of entropy, 1 to 4096.
+    fn read(len: U32) -> Result<Bytes, Str> {
+        let n = int(len)
+        if n < 1 || n > MAX_READ {
+            return Err("entropy comes 1 to {MAX_READ} bytes at a time, not {len}")
+        }
+        var out = bytes(0)
+        while out.len() < n {
+            let word = next_word()?
+            for shift in 0..min(4, n - out.len()) {
+                out.push(u8(word >> (shift * 8) & 0xff))
+            }
+        }
+        Ok(out)
+    }
+}
+
+// The next random word, once there is one.
+fn next_word() -> Result<U32, Str> {
+    for _ in 0..MAX_LOOKS {
+        if registers.read32(BITS_SO_FAR) > WARM && registers.read32(WORDS) & 0xff != 0 {
+            return Ok(registers.read32(WORD))
+        }
+        // Nothing raises the interrupt: this only waits.
+        let _ = interrupt.wait_up_to(PAUSE_NS)
+    }
+    Err("the random number generator makes no numbers")
+}

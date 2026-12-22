@@ -40,7 +40,8 @@ interface kernel {
     /// The kernel, with the device of this name, such as `uart`: for a
     /// driver's `squire:hw/device` import (milestone 8), or its
     /// `squire:virtio/device` import for a virtio device such as
-    /// `virtio-rng`, or its `squire:usb/host` import for a USB controller.
+    /// `virtio-rng`, or its `squire:usb/host` import for a USB controller, or
+    /// its `squire:nic/card` import for a network card.
     /// The import has to say it is for that device, by one of its IDs (see
     /// `squire:virtio/device`). A device has one driver at a time: an
     /// instance holds it from its start until it is gone. If the machine has
@@ -151,5 +152,6 @@ world capabilities {
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
   import squire:usb/host@0.1.0;
+  import squire:nic/card@0.1.0;
   import squire:launch/launcher@0.1.0;
 }

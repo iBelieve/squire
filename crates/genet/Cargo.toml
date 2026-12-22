@@ -1,0 +1,17 @@
+[package]
+name = "squire-genet"
+version = "0.1.0"
+description = "The Raspberry Pi 4's Ethernet controller with the kernel in charge of its memory: frames go in and out as copies"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+squire-virtio.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

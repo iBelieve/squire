@@ -30,23 +30,33 @@ instance virtio-rng = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng
 
+component pi-rng = services/random/drivers/pi-rng.wasm
+instance pi-rng = pi-rng restart
+    console <- kernel
+    device <- kernel rng
+
 component virtio-net = services/network/drivers/virtio-net.wasm
 instance virtio-net = virtio-net restart
     console <- kernel
     device <- kernel virtio-net
 
+component pi-ethernet = services/network/drivers/pi-ethernet.wasm
+instance pi-ethernet = pi-ethernet restart
+    card <- kernel ethernet
+    console <- kernel
+
 component netstack = services/network/netstack.wasm
 instance netstack = netstack restart
     clock <- kernel
     console <- kernel
-    entropy <- virtio-rng
-    link <- virtio-net
+    entropy <- virtio-rng or pi-rng
+    link <- virtio-net or pi-ethernet
 
 component egress = services/network/egress.wasm
 instance shell-egress = egress
     clock <- kernel
     console <- kernel
-    entropy <- virtio-rng
+    entropy <- virtio-rng or pi-rng
     sockets <- netstack
     wall-clock <- kernel
 run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
@@ -71,7 +81,7 @@ instance shell = shell
     clock <- kernel
     compiler <- lang
     console <- kernel
-    entropy <- virtio-rng
+    entropy <- virtio-rng or pi-rng
     files <- store
     http <- shell-http
     keyboard <- usb-keyboard
