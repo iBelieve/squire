@@ -510,6 +510,8 @@ pub struct Compiler<'a> {
     pub wit_helpers: HashMap<(&'static str, String), u32>,
     /// How many closures so far, to name each (`f.fn#3`).
     pub closures: u32,
+    /// Each function looked at, if it is small enough to compile in place.
+    small: HashMap<*const FnDef, Option<Rc<func::Small>>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -595,6 +597,7 @@ impl<'a> Compiler<'a> {
             host_imports: Vec::new(),
             wit_helpers: HashMap::new(),
             closures: 0,
+            small: HashMap::new(),
         }
     }
 
@@ -953,17 +956,23 @@ impl<'a> Compiler<'a> {
         effs
     }
 
+    /// What each type parameter in the body of the top-level function
+    /// `name` stands for, with type arguments `args`.
+    fn body_types(&self, name: &str, args: &[Ty]) -> Vec<Ty> {
+        match self.defaults.get(name) {
+            // A trait's default: its body's first type parameter is `Self`.
+            Some((target, n)) => std::iter::once(concrete(target, &args[..*n]))
+                .chain(args[*n..].iter().cloned())
+                .collect(),
+            None => args.to_vec(),
+        }
+    }
+
     fn generate(&mut self, job: Job) -> Result<(), String> {
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);
-        // A trait's default: its body's first type parameter is `Self`.
-        let subst: Vec<Ty> = match self.defaults.get(&job.name) {
-            Some((target, n)) => std::iter::once(concrete(target, &job.args[..*n]))
-                .chain(job.args[*n..].iter().cloned())
-                .collect(),
-            None => job.args,
-        };
+        let subst = self.body_types(&job.name, &job.args);
         let mut f = FnGen::new(
             subst.into(),
             params.iter().map(|p| self.val(p)).collect(),
@@ -971,6 +980,7 @@ impl<'a> Compiler<'a> {
             false,
         );
         f.name = name;
+        f.is_code_of(&job.name);
         f.effs = job.effs.into();
         f.function_body(self, &def, &params, None)?;
         f.define(self, job.index)?;

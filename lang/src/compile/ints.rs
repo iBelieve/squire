@@ -105,6 +105,23 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
         f.close();
     };
     match (op, known) {
+        (BinOp::Add | BinOp::Sub, _) if let Some(k) = f.take_constant() => {
+            if k == 0 {
+                return true;
+            }
+            let (a, out) = (f.scratch(ValType::I64, 0), f.scratch(ValType::I64, 1));
+            f.emit(I::LocalTee(a));
+            f.emit(I::I64Const(k));
+            f.emit(if op == BinOp::Add { I::I64Add } else { I::I64Sub });
+            f.emit(I::LocalTee(out));
+            f.emit(I::LocalGet(a));
+            // It overflowed if it went the other way.
+            let up = (op == BinOp::Add) == (k > 0);
+            f.emit(if up { I::I64LtS } else { I::I64GtS });
+            fail(f, if op == BinOp::Add { 0 } else { 1 });
+            f.emit(I::LocalGet(out));
+            true
+        }
         (BinOp::Add | BinOp::Sub, _) => {
             // Both operands are on the stack already.
             let (a, b, out) = (
