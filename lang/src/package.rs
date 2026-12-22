@@ -2369,6 +2369,18 @@ mod tests {
         );
     }
 
+    /// What a message says to write is what the file can write.
+    #[test]
+    fn copies_are_asked_for_by_the_file_s_own_names() {
+        assert_eq!(
+            one(
+                "use @/a/all\nprint(all())",
+                "var xs = [1]\npub fn all() -> List<Int> { xs }"
+            ),
+            "p/a.sq:2:29: xs is a global var, so what it holds stays in it: keep a copy: list(xs)"
+        );
+    }
+
     /// A service's errors are all listed too, where they are.
     #[test]
     fn a_service_s_errors_are_all_listed() {

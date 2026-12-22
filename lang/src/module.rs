@@ -1565,7 +1565,7 @@ fn add(text: Str) -> Item {
     item
 }
 
-fn all() -> List<Item> { items }
+fn all() -> List<Item> { list(items) }
 ";
 
     #[test]
@@ -1598,7 +1598,7 @@ fn all() -> List<Item> { items }
 
     #[test]
     fn a_module_must_define_its_exports_with_their_types() {
-        let source = TODO.replace("fn all() -> List<Item> { items }", "fn all() -> Int { 1 }");
+        let source = TODO.replace("fn all() -> List<Item> { list(items) }", "fn all() -> Int { 1 }");
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert_eq!(
             err,
@@ -1614,7 +1614,7 @@ fn all() -> List<Item> { items }
     #[test]
     fn a_module_cannot_call_the_host_itself() {
         let source = TODO.replace(
-            "fn all() -> List<Item> { items }",
+            "fn all() -> List<Item> { list(items) }",
             "fn all() -> List<Item> { __host(0, \"hi\") }",
         );
         let err = Module::check(&todo_world(&source)).err().unwrap();
@@ -1632,14 +1632,14 @@ fn all() -> List<Item> { items }
     #[test]
     fn a_module_drops_the_resources_it_does_not_keep() {
         let source = TODO.replace(
-            "fn all() -> List<Item> { items }",
+            "fn all() -> List<Item> { list(items) }",
             "resource File { name: Str }
 fn File.drop(self) { print(\"closing {self.name}\") }
 File { name: \"made\" }
 var kept = File { name: \"first\" }
 kept = File { name: \"second\" }
 fn swap() { kept = File { name: \"third\" } }
-fn all() -> List<Item> { swap(); items }",
+fn all() -> List<Item> { swap(); list(items) }",
         );
         let mut module = Module::check(&todo_world(&source)).unwrap();
         let printed = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1660,8 +1660,8 @@ fn all() -> List<Item> { swap(); items }",
     #[test]
     fn an_imported_interface_is_not_a_value() {
         let source = TODO.replace(
-            "fn all() -> List<Item> { items }",
-            "let c = console\nfn all() -> List<Item> { items }",
+            "fn all() -> List<Item> { list(items) }",
+            "let c = console\nfn all() -> List<Item> { list(items) }",
         );
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert!(err.contains("console"), "{err}");

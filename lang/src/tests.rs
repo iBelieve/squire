@@ -1347,12 +1347,11 @@ fn bytes() {
         eval(&["var t = 0", "for x in bytes([1, 2, 3]) { t += int(x) }", "t"]),
         ["6 : Int"]
     );
-    // Bytes can change, like lists, so a second name copies them.
+    // Bytes can change, like lists, so they have one name at a time: a
+    // global keeps them, and a second name copies them.
     assert_eq!(
         eval(&["var a = bytes(1)", "var b = a"]),
-        [
-            "type error: b would share its list with a, so changing one would change both: copy it with bytes(a)"
-        ]
+        ["type error: a is a global var, so what it holds stays in it: keep a copy: bytes(a)"]
     );
     assert_eq!(
         eval(&["let a = bytes(1)", "var b = bytes(a)", "b[0] = 1", "a"]),
@@ -3173,19 +3172,18 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
         eval(&["{ let xs = [1, 2]; var ys = []; for x in xs { ys.push(x) }; print(ys) }"]),
         ["[1, 2]"]
     );
-    // What other names for it do (a function can give one back) fails as
-    // it runs, and once the loop has ended (even by failing), the list can
-    // change again.
+    // What other names for it do (a copy of a list of lists shares its
+    // lists) fails as it runs, and once the loop has ended (even by
+    // failing), the list can change again.
     let inputs = [
-        "fn same(xs: List<Int>) -> List<Int> { xs }",
-        "var xs = [1, 2]",
-        "var alias = same(xs)",
-        "for x in xs { alias.push(x) }",
-        "alias.push(3)",
-        "print(xs)",
+        "var xss = [[1, 2]]",
+        "var alias = list(xss)",
+        "for x in xss[0] { alias[0].push(x) }",
+        "alias[0].push(3)",
+        "print(xss[0])",
     ];
     assert_eq!(
-        eval(&inputs[..4]),
+        eval(&inputs[..3]),
         ["error: push: the list cannot change while a loop walks it"]
     );
     assert_eq!(eval(&inputs), ["[1, 2, 3]"]);
@@ -3606,14 +3604,15 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
             "record Q { xs: List<Int> }\nfn f(q: Q) { q.xs.push(1) }",
             "type error: line 2: a record's fields do not change, so neither does the list in .xs: build a new record with a new list",
         ),
-        // Two names for one list would see each other's changes.
+        // Two names for one list would see each other's changes, so a
+        // list that can change moves to its new name.
         (
             "fn f() -> Int { var xs = [1]; var ys = xs; ys.push(2); xs.len() }",
-            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
         ),
         (
             "fn f() -> Int { var xs = [1]; var ys = [2]; ys = xs; ys.push(2); xs.len() }",
-            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
         ),
         (
             "fn f() -> Int { let xs = [1]; var ys = list(xs); ys.push(2); xs.len() }",
@@ -3622,11 +3621,11 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
         // A frozen name for a list that can change would see it change.
         (
             "fn f() -> Int { var xs = [1]; let ys = xs; xs.push(2); ys.len() }",
-            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
         ),
         (
             "fn f(xs: List<Int>) -> Int { let ys = xs; ys.len() }",
-            "f : fn(List<Int>) -> Int",
+            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
         ),
         // Whichever branch or line gives the list.
         (
@@ -3679,6 +3678,202 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
         // The last line: earlier ones show what the input defined first.
         assert_eq!(eval(&[input]).last().map(String::as_str), Some(*out), "{input}");
     }
+}
+
+#[test]
+fn a_list_that_can_change_moves_to_its_new_name() {
+    let foo = "record Foo { items: List<Int> }";
+    let cases: &[(&str, &str)] = &[
+        // A var's list moves into a record: the var is done with.
+        (
+            "fn f() -> Foo { var out = [1]; out.push(2); let r = Foo { items: out }; out.push(3); r }",
+            "type error: out was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(out)",
+        ),
+        // Handing a built list back is the usual way to use one.
+        (
+            "fn f() -> Foo { var out = []; out.push(1); Foo { items: out } }",
+            "f : fn() -> Foo",
+        ),
+        // Into a tuple, a case, a list, a push, an own parameter.
+        (
+            "fn f() -> Int { var b = bytes(2); b[0] = 1; let t = (b, 1); b.len() + t.1 }",
+            "type error: b was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: bytes(b)",
+        ),
+        (
+            "fn f() -> Int { var xs = [1]; xs.push(2); let o = Some(xs); xs.len() + o.unwrap_or([]).len() }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        (
+            "fn f() -> Int { var xs = [1]; xs.push(2); var all = [[0]]; all.push(xs); xs.len() + all.len() }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        (
+            "fn keep(own xs: List<Int>) -> List<Int> { xs }\nfn m() -> Int { var ys = [1]; ys.push(2); let zs = keep(ys); ys.len() + zs.len() }",
+            "type error: line 2: ys was moved on line 2, so it cannot be used after that: to keep using it, move a copy there: list(ys)",
+        ),
+        // Assigning the var again gives it a new list to use.
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; row.push(2); rows.push(row); row = [3]; row.push(4); rows.push(row); rows }",
+            "f : fn() -> List<List<Int>>",
+        ),
+        (
+            "fn f(xs: List<Int>) -> List<List<Int>> { var rows = []; var row = []; for x in xs { row.push(x); if row.len() == 2 { rows.push(row); row = [] } }; rows.push(row); rows }",
+            "f : fn(List<Int>) -> List<List<Int>>",
+        ),
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; for i in 0..2 { row.push(i); rows.push(row) }; rows }",
+            "type error: row is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after",
+        ),
+        // A list that never changes may have many names.
+        (
+            "fn f() -> Int { let xs = [1]; let r = Foo { items: xs }; xs.len() + r.items.len() }",
+            "f : fn() -> Int",
+        ),
+        (
+            "fn f() -> List<List<Int>> { let xss = [[1], [2]]; var out = []; for row in xss { out.push(row) }; out }",
+            "f : fn() -> List<List<Int>>",
+        ),
+        // A list in any other place that can change stays there.
+        (
+            "fn f() -> List<Int> { var xss = [[1]]; xss[0].push(2); xss[0] }",
+            "type error: xss[_] is an item of a list that can change, so it stays there: keep a copy: list(...)",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn f(k: K) -> List<Int> { k.xs }",
+            "type error: line 2: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs)",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn f(k: K) -> List<Int> { list(k.xs) }",
+            "f : fn(K) -> List<Int>",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn grow(own xs: List<Int>) { xs.push(1) }\nfn f(k: K) { grow(k.xs) }",
+            "type error: line 3: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs)",
+        ),
+        (
+            "fn f() -> List<Int> { var out = [1]; let add = fn() { out.push(2) }; add(); out }",
+            "type error: out is used by the function on line 1, which could still change it, so the list cannot move out of out: keep a copy: list(out)",
+        ),
+        (
+            "fn f() -> List<List<Int>> { var xss = [[1]]; xss[0].push(2); var out = []; for row in xss { out.push(row) }; out }",
+            "type error: row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+        ),
+        // A function cannot keep a list it is lent: it takes it with own,
+        // or keeps a copy.
+        (
+            "fn same(xs: List<Int>) -> List<Int> { xs }",
+            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+        ),
+        (
+            "fn wrap(xs: List<Int>) -> Foo { Foo { items: xs } }",
+            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+        ),
+        (
+            "fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }",
+            "wrap : fn(List<Int>) -> Foo",
+        ),
+        (
+            "fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
+            "wrap : fn(List<Int>) -> Foo",
+        ),
+        (
+            "fn first(xss: List<List<Int>>) -> List<Int> { xss[0] }",
+            "type error: xss[_] is lent to this function, which cannot keep the list or give it a second name: take it with own xss, or keep a copy: list(...)",
+        ),
+        (
+            "fn List<Int>.me(self) -> List<Int> { self }",
+            "type error: self is lent to this function, which cannot keep the list or give it a second name: take it with own self, or keep a copy: list(self)",
+        ),
+        (
+            "fn f(b: Bytes) -> Bytes { b }",
+            "type error: b is lent to this function, which cannot keep the Bytes or give it a second name: take it with own b, or keep a copy: bytes(b)",
+        ),
+        (
+            "fn f(xss: List<List<Int>>) -> List<List<Int>> { xss.iter().map(fn(xs) { xs }).to_list() }",
+            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+        ),
+        (
+            "fn f(xss: List<List<Int>>) -> List<List<Int>> { var out = []; for row in xss { out.push(row) }; out }",
+            "type error: row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+        ),
+        // Reading a lent list, and lending it on, is fine.
+        (
+            "fn f(xs: List<Int>) -> Int { xs.len() + list(xs).len() + g(xs) }\nfn g(xs: List<Int>) -> Int { xs[0] }",
+            "g : fn(List<Int>) -> Int",
+        ),
+        // Only a list that gets a name moves: one a branch only gives
+        // to be read stays where it is.
+        (
+            "fn f(c: Bool) -> Int { var xs = [1]; xs.push(2); var ys = [3]; ys.push(4); (if c { xs } else { ys }).len() + xs.len() }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f(c: Bool, xs: List<Int>, ys: List<Int>) -> Int { print(if c { xs } else { ys }); xs.len() }",
+            "f : fn(Bool, List<Int>, List<Int>) -> Int",
+        ),
+        (
+            "fn f(c: Bool) -> List<Int> { var xs = [1]; xs.push(2); let r = if c { xs } else { [] }; xs.push(3); r }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        // x op= v only reads v.
+        (
+            "fn f(c: Bytes) -> Int { var a = bytes(1); a[0] = 1; var d = bytes(2); d[0] = 2; a += d; a += c; d[1] = 3; a.len() + d.len() }",
+            "f : fn(Bytes) -> Int",
+        ),
+        // A move a continue goes round again from is a move in a loop.
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; for x in 0..3 { if x < 2 { rows.push(row); continue }; row = [x] }; rows }",
+            "type error: row is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after",
+        ),
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; for x in 0..3 { if x < 2 { rows.push(row); row = []; continue }; row = [x] }; rows }",
+            "f : fn() -> List<List<Int>>",
+        ),
+        // A function using a lent list may run during the call, but not be
+        // kept.
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { fn() -> Int { xs.len() } }",
+            "type error: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { let g = fn() -> Int { xs.len() }; g }",
+            "type error: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { fn g() -> Int { xs.len() }\ng }",
+            "type error: line 2: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>, ys: List<Int>) -> Int { let g = fn(y: Int) -> Int { y + xs.len() }; ys.iter().map(fn(y) { y * xs.len() }).sum() + g(1) }",
+            "f : fn(List<Int>, List<Int>) -> Int",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { let copy = list(xs); fn() -> Int { copy.len() } }",
+            "f : fn(List<Int>) -> fn() -> Int",
+        ),
+        // The session's globals keep their lists.
+        (
+            "var out = [1]\nlet r = Foo { items: out }",
+            "type error: line 2: out is a global var, so what it holds stays in it: keep a copy: list(out)",
+        ),
+    ];
+    for (input, out) in cases {
+        // The last line: earlier ones show what the input defined first.
+        assert_eq!(
+            eval(&[foo, input]).last().map(String::as_str),
+            Some(*out),
+            "{input}"
+        );
+    }
+    // What moved runs the same: each name sees only its own list.
+    assert_eq!(
+        eval(&[
+            foo,
+            "fn chunks(xs: List<Int>) -> List<Foo> { var out = []; var row = []; for x in xs { row.push(x); if row.len() == 2 { out.push(Foo { items: row }); row = [] } }; out }",
+            "chunks([1, 2, 3, 4, 5]).iter().map(fn(f) { f.items }).to_list()"
+        ]),
+        ["[[1, 2], [3, 4]] : List<List<Int>>"]
+    );
 }
 
 #[test]

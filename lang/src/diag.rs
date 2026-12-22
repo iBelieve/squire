@@ -483,11 +483,51 @@ static CODES: &[Code] = &[
     },
     Code {
         name: "shared-list",
-        title: "two names for one list that can change",
-        explain: "A list is one object: two names for it see each other's changes. A list that can change\n\
-                  has one name; copy it to get a second.\n\n\
+        title: "a frozen list given a name that could change it",
+        explain: "A list is one object: two names for it see each other's changes. A list held by let never\n\
+                  changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
+                  let xs = [1]\n\
                   var ys = list(xs)   // not: var ys = xs",
         patterns: &["would share its list"],
+    },
+    Code {
+        name: "list-moved",
+        title: "a list used after it moved to a new name",
+        explain: "A list (or Bytes) that can change has one name at a time. Giving the list in a var or an\n\
+                  own parameter a second name (let, a field, a push, an own argument, a return) moves it:\n\
+                  the old name cannot be used until it is assigned again. Move a copy to keep using it.\n\n\
+                  out.push(Chunk { items: row })\n\
+                  row = []            // a new list for row\n\
+                  let r = Foo { items: list(out) }   // out stays usable",
+        patterns: &["move a copy there"],
+    },
+    Code {
+        name: "list-stays",
+        title: "a list moved out of a place that keeps it",
+        explain: "A list (or Bytes) in a global var, a class's var field, an item of a list that can change,\n\
+                  or a var a function uses can still change there, so it cannot get a second name: keep a\n\
+                  copy.\n\n\
+                  fn all() -> List<Item> { list(items) }   // items is a global var",
+        patterns: &[
+            "so what it holds stays in it",
+            "so it stays there: keep a copy",
+            "which could still change it, so the",
+        ],
+    },
+    Code {
+        name: "list-lent",
+        title: "a lent list kept or given a second name",
+        explain: "A plain parameter's list (or Bytes) is lent for the call: the caller may change it after.\n\
+                  So is an item of a list of lists that can change, in a loop over it. The function can\n\
+                  read it and lend it on, but not keep it: take it with own, or keep a copy.\n\n\
+                  fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
+                  fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
+        patterns: &[
+            "which cannot keep the list",
+            "which cannot keep the Bytes",
+            "so it cannot be kept or given a second name",
+            "a list lent to the function around it",
+        ],
     },
     Code {
         name: "loop-walk",
@@ -840,6 +880,22 @@ mod tests {
             (
                 "f was moved on line 1, so it cannot be used after that",
                 "resource-moved",
+            ),
+            (
+                "xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+                "list-moved",
+            ),
+            (
+                "k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs)",
+                "list-stays",
+            ),
+            (
+                "xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+                "list-lent",
+            ),
+            (
+                "row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+                "list-lent",
             ),
             (
                 "this match does not cover None: add an arm for it",
