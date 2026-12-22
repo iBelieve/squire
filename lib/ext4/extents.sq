@@ -108,3 +108,57 @@ fn next_start(node: Bytes, at: Int) -> Int {
 
 /// More than the number of any block of a file.
 let NO_BLOCK = 1 << 32
+
+/// For the tests: a disk of zeros.
+record Zeros { sectors: Int }
+
+impl Disk for Zeros {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.sectors) }
+    fn read(self, _sector: Int, count: Int) -> Result<Bytes, Str> { Ok(bytes(count * 512)) }
+}
+
+/// For the tests: a leaf of extents, each the file's block it starts at,
+/// its length as the disk has it, and where it is.
+fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
+    var node = bytes(60)
+    node.set_le(0, u16(MAGIC))
+    node.set_le(2, u16(extents.len()))
+    for (i, (block, length, start)) in extents.iter().enumerate() {
+        let at = (i + 1) * ENTRY
+        node.set_le(at, u32(block))
+        node.set_le(at + 4, u16(length))
+        node.set_le(at + 8, u32(start))
+    }
+    node
+}
+
+test "blocks are found in extents, and between them are holes" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    // Blocks 2 to 4, and 10 and 11, which were never written.
+    let root = leaf([(2, 3, 100), (10, UNWRITTEN + 2, 200)])
+    for (block, start, count) in [
+        (0, None, 2),
+        (2, Some(100), 3),
+        (4, Some(102), 1),
+        (5, None, 5),
+        (10, None, 2),
+        (11, None, 1),
+        (12, None, 8),
+    ] {
+        assert_eq(find_run(blocks, root, block, end: 20)?, Run { start: start, count: count })
+    }
+    // The file may end in the middle of an extent.
+    assert_eq(find_run(blocks, root, block: 2, end: 4)?.count, 2)
+    assert_eq(find_run(blocks, leaf([]), block: 0, end: 7)?, Run { start: None, count: 7 })
+}
+
+test "an extent past the end of the disk, or a node that is none, is damage" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    var crowded = leaf([])
+    crowded.set_le(2, u16(5))
+    var deep = leaf([])
+    deep.set_le(6, u16(MAX_DEPTH + 1))
+    for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
+        assert_eq(find_run(blocks, root, block: 0, end: 10), damaged())
+    }
+}

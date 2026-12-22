@@ -114,6 +114,13 @@ fn world_of(
     }
 }
 
+/// The tests in a component's file `source`, checked against the WIT files
+/// in `wit_dir`.
+pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::Suite::of_world(desc)
+}
+
 /// Every error in a component's file `source` (one with a `world`, `use`
 /// or `package` line), with the WIT files in `wit_dir`, for `squire
 /// check`: every type error in its code, or else the one error there is
@@ -548,6 +555,8 @@ fn package_file_in(
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
         desc.defined = exports.type_names();
+        let contracts = exports.interfaces.iter().filter(|b| b.generated());
+        desc.contracts = contracts.map(|b| b.name.clone()).collect();
         cases_keep_their_fields(&program, &desc)?;
         // A provide block for another package's interface has its functions
         // and resources, no more.
@@ -653,8 +662,10 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
     let Some(tokens) = crate::export::code_tokens(&file.code) else {
         return Ok(());
     };
+    // What only a test calls, the component does not need.
+    let program = crate::export::program_tokens(&file.code).unwrap_or_default();
     let called = |ty: &str| {
-        tokens
+        program
             .windows(2)
             .any(|w| matches!(&w[0].tok, Tok::Ident(name) if **name == *ty) && w[1].tok == Tok::Dot)
     };
@@ -981,7 +992,7 @@ pub fn describe_as(
                         f.name
                     ));
                 }
-                let params: Vec<String> = f
+                let param_names: Vec<String> = f
                     .params
                     .iter()
                     .enumerate()
@@ -991,16 +1002,18 @@ pub fn describe_as(
                     })
                     .collect();
                 let docs = f.docs.contents.as_deref().unwrap_or_default();
-                let notes = Notes::read(docs, &params).map_err(|e| format!("{}: {e}", f.name))?;
+                let params: Vec<AbiType> = f
+                    .params
+                    .iter()
+                    .map(|p| types.abi(&p.ty))
+                    .collect::<Result<_, _>>()?;
+                let notes =
+                    Notes::read(docs, &param_names, &params).map_err(|e| format!("{}: {e}", f.name))?;
                 let func = Func {
                     interface: interface.clone(),
                     name,
-                    params: f
-                        .params
-                        .iter()
-                        .map(|p| types.abi(&p.ty))
-                        .collect::<Result<_, _>>()?,
-                    names: params,
+                    params,
+                    names: param_names,
                     notes,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                     kind,

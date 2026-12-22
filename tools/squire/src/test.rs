@@ -1,0 +1,588 @@
+//! `squire test`: run the tests of Squire files ([`lang::testing`]).
+//!
+//! Each test runs twice, in the interpreter and compiled, as the program
+//! itself would be, and must print the same and end the same: a
+//! difference is a bug of the language's, and fails the test too. A test
+//! that runs into a limit of the interpreter's (steps, nesting, output)
+//! fails there, and does not run compiled, where it might never end.
+//!
+//! It prints a line for each test, and for one that failed the error, the
+//! line it is on and what the test printed; with `--json`, one JSON object
+//! a line for each test. A file with errors shows them, as `check` does,
+//! and none of its tests run. It exits with 1 if a test failed, a file has
+//! errors or there was no test to run.
+
+use crate::{Options, checked_source, is_data};
+use lang::diag::json_str;
+use lang::package::{MANIFEST, Source, sources};
+use lang::testing::{Failure, Ran, Suite};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store};
+
+/// How much a compiled test may do, in WebAssembly instructions, and
+/// print, in bytes: far more than one that the interpreter's limits let
+/// end, so only a wrongly compiled one runs into them.
+const FUEL: u64 = 50_000_000_000;
+const MAX_PRINTED: usize = 16 << 20;
+
+/// The stack tests run on: the interpreter recurses deeply.
+const STACK: usize = 256 << 20;
+
+pub fn run(options: Options, only: Option<String>) -> ExitCode {
+    let tests = move || {
+        let mut totals = Totals::default();
+        for file in programs(&options.files)? {
+            test_file(&file, &options, only.as_deref(), &mut totals)?;
+        }
+        Ok(totals.finish(options.json))
+    };
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(tests);
+    let result: Result<ExitCode, String> = thread.expect("a thread").join().expect("no panic");
+    result.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        ExitCode::from(2)
+    })
+}
+
+/// The programs `files` name: a folder that is no package stands for those
+/// in it.
+fn programs(files: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for file in files {
+        let path = Path::new(file);
+        if path.is_dir() && !path.join(MANIFEST).exists() {
+            out.extend(sources(path, &|_| false)?);
+        } else if is_data(file) {
+            return Err(format!("{file} is a data file, with no code in it"));
+        } else {
+            out.push(path.to_path_buf());
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Totals {
+    passed: usize,
+    failed: usize,
+    /// Files whose tests could not run.
+    broken: usize,
+}
+
+impl Totals {
+    fn finish(&self, json: bool) -> ExitCode {
+        if !json {
+            let broken = match self.broken {
+                0 => String::new(),
+                n => format!(", {n} file(s) with errors"),
+            };
+            println!("{} passed, {} failed{broken}", self.passed, self.failed);
+        }
+        if self.passed + self.failed + self.broken == 0 {
+            eprintln!("there was no test to run");
+        }
+        match self.passed > 0 && self.failed + self.broken == 0 {
+            true => ExitCode::SUCCESS,
+            false => ExitCode::from(1),
+        }
+    }
+}
+
+fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut Totals) -> Result<(), String> {
+    let source = Source::load(path)?;
+    let in_file = |e: String| format!("{}: {e}", path.display());
+    if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
+        totals.broken += 1;
+        for error in &errors {
+            let (path, error) = source.place(error);
+            match options.json {
+                true => println!("{}", error.json(path)),
+                false => println!("{}", error.show(path)),
+            }
+        }
+        return Ok(());
+    }
+    let suite = suite(&source, &options.wit).map_err(in_file)?;
+    let chosen: Vec<usize> = suite
+        .tests()
+        .enumerate()
+        .filter(|(_, (name, _))| only.is_none_or(|text| name.contains(text)))
+        .map(|(i, _)| i)
+        .collect();
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let compiled = Compiled::new(&suite).map_err(in_file)?;
+    for i in chosen {
+        let result = run_test(&suite, &compiled, i);
+        match result.why.is_empty() {
+            true => totals.passed += 1,
+            false => totals.failed += 1,
+        }
+        match options.json {
+            true => println!("{}", result.json()),
+            false => println!("{}", result.text()),
+        }
+    }
+    Ok(())
+}
+
+fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
+    match source.header()? {
+        lang::module::Header::Program => Suite::of_program(source),
+        _ => lang::wit::suite(source, wit),
+    }
+}
+
+/// How a test went.
+struct Outcome {
+    name: String,
+    file: String,
+    /// The line it failed on, or else its own.
+    line: u32,
+    /// Why it failed, a line each; empty if it passed.
+    why: Vec<String>,
+    printed: Vec<String>,
+}
+
+impl Outcome {
+    fn text(&self) -> String {
+        if self.why.is_empty() {
+            return format!("ok    {}: {}", self.file, self.name);
+        }
+        let mut out = format!("FAIL  {}:{}: {}", self.file, self.line, self.name);
+        for line in self.why.iter().flat_map(|w| w.lines()) {
+            out.push_str(&format!("\n      {line}"));
+        }
+        if !self.printed.is_empty() {
+            out.push_str("\n      it printed:");
+            for line in &self.printed {
+                out.push_str(&format!("\n        {line}"));
+            }
+        }
+        out
+    }
+
+    fn json(&self) -> String {
+        let strings = |all: &[String]| all.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(",");
+        format!(
+            "{{\"file\":{},\"line\":{},\"test\":{},\"passed\":{},\"why\":[{}],\"printed\":[{}]}}",
+            json_str(&self.file),
+            self.line,
+            json_str(&self.name),
+            self.why.is_empty(),
+            strings(&self.why),
+            strings(&self.printed)
+        )
+    }
+}
+
+/// Run test `i` both ways.
+fn run_test(suite: &Suite, compiled: &Compiled, i: usize) -> Outcome {
+    let (name, line) = suite.tests().nth(i).expect("a test");
+    let interpreted = suite.interpret(i);
+    let mut why = Vec::new();
+    let mut at = line;
+    if let Some(failure) = &interpreted.failure {
+        at = failure.line;
+        why.push(failure.message.clone());
+        why.extend(failure.within.iter().map(|(name, line)| match line {
+            Some(line) => {
+                let (file, line) = suite.source().place_line(*line);
+                format!("in {name}, {file}:{line}")
+            }
+            None => format!("in {name}"),
+        }));
+        why.extend(failure.note.clone());
+    }
+    if !interpreted.failure.as_ref().is_some_and(|f| f.limit) {
+        why.extend(difference(&interpreted, &compiled.run(i)));
+    }
+    let (file, line) = suite.source().place_line(at);
+    Outcome {
+        name: name.into(),
+        file: file.into(),
+        line,
+        why,
+        printed: interpreted.printed,
+    }
+}
+
+/// How a test's compiled run, what it printed and its error, differs from
+/// the interpreter's.
+fn difference(interpreted: &Ran, compiled: &(Vec<String>, Option<String>)) -> Option<String> {
+    let ended = |error: Option<&String>| match error {
+        Some(error) => format!("failed: {error}"),
+        None => "passed".into(),
+    };
+    let expected = interpreted.failure.as_ref().map(|f: &Failure| &f.message);
+    let what = if expected != compiled.1.as_ref() {
+        format!(
+            "interpreted, it {}; compiled, it {}",
+            ended(expected),
+            ended(compiled.1.as_ref())
+        )
+    } else if interpreted.printed != compiled.0 {
+        format!("compiled, it printed: {}", compiled.0.join("\n"))
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the interpreter and the compiler differ, a bug in Squire itself: {what}"
+    ))
+}
+
+/// A suite's tests, compiled.
+struct Compiled {
+    engine: Engine,
+    module: Module,
+}
+
+impl Compiled {
+    fn new(suite: &Suite) -> Result<Compiled, String> {
+        let wasm = suite.compile()?;
+        let mut config = Config::new();
+        config.wasm_gc(true);
+        config.wasm_function_references(true);
+        config.wasm_exceptions(true);
+        config.wasm_multibyte_array_access(true);
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|e| format!("{e:?}"))?;
+        let module = Module::new(&engine, &wasm).map_err(|e| format!("compiling the tests: {e:?}"))?;
+        Ok(Compiled { engine, module })
+    }
+
+    /// Run test `i` in an instance of its own: what it printed, and its
+    /// error.
+    fn run(&self, i: usize) -> (Vec<String>, Option<String>) {
+        let mut store = Store::new(&self.engine, Printed::default());
+        let result = self.call(i, &mut store);
+        let error = result.unwrap_or_else(|trap| Some(format!("trap: {trap:?}")));
+        (store.into_data().lines, error)
+    }
+
+    fn call(&self, i: usize, store: &mut Store<Printed>) -> wasmtime::Result<Option<String>> {
+        let mut linker = Linker::new(&self.engine);
+        linker.func_wrap("squire:console/console@0.1.0", "print", print)?;
+        store.set_fuel(FUEL)?;
+        let instance = linker.instantiate(&mut *store, &self.module)?;
+        let name = lang::compile::test_export(i);
+        let test = instance.get_typed_func::<(u32, u32), u32>(&mut *store, &name)?;
+        let result = test.call(&mut *store, (0, 0))?;
+        read_result(store, &instance, result)
+    }
+}
+
+/// What a compiled test printed.
+#[derive(Default)]
+struct Printed {
+    lines: Vec<String>,
+    bytes: usize,
+}
+
+/// The console's `print`.
+fn print(mut caller: Caller<'_, Printed>, ptr: u32, len: u32) -> wasmtime::Result<()> {
+    let memory = caller.get_export("memory").and_then(|m| m.into_memory());
+    let memory = memory.expect("its memory");
+    let mut bytes = vec![0; len as usize];
+    memory.read(&caller, ptr as usize, &mut bytes)?;
+    let printed = caller.data_mut();
+    printed.bytes += bytes.len() + 1;
+    if printed.bytes > MAX_PRINTED {
+        return Err(wasmtime::Error::msg("the compiled test prints without end"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    printed.lines.extend(text.split('\n').map(String::from));
+    Ok(())
+}
+
+/// The error in the `result<_, string>` at `ptr`, if it is one.
+fn read_result(
+    store: &mut Store<Printed>,
+    instance: &Instance,
+    ptr: u32,
+) -> wasmtime::Result<Option<String>> {
+    let memory = instance.get_memory(&mut *store, "memory").expect("its memory");
+    let mut result = [0; 12];
+    memory.read(&*store, ptr as usize, &mut result)?;
+    if result[0] == 0 {
+        return Ok(None);
+    }
+    let word = |at: usize| u32::from_le_bytes(result[at..at + 4].try_into().expect("four bytes")) as usize;
+    let mut text = vec![0; word(8)];
+    memory.read(&*store, word(4), &mut text)?;
+    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each test of `source`, as `squire test` shows it.
+    fn run(source: Source) -> Vec<String> {
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        let tests = move || {
+            assert_eq!(crate::check_source(&source, &wit), Ok(vec![]));
+            let suite = suite(&source, &wit).unwrap();
+            let compiled = Compiled::new(&suite).unwrap();
+            (0..suite.tests().count())
+                .map(|i| run_test(&suite, &compiled, i).text())
+                .collect()
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn(tests);
+        thread.unwrap().join().unwrap()
+    }
+
+    /// The one test of a program, `body` after `code`: how it went. Its
+    /// file's path is empty.
+    fn one(code: &str, body: &str) -> String {
+        let shown = run(Source::from(
+            format!("{code}\ntest \"t\" {{\n{body}\n}}\n").as_str(),
+        ));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        shown[0].clone()
+    }
+
+    #[test]
+    fn a_test_passes_if_its_body_ends() {
+        let code = "record P { x: Int, name: Str }\nfn half(x: Int) -> Result<Int, Str> {\n    if x % 2 == 0 { Ok(x / 2) } else { Err(\"odd: {x}\") }\n}";
+        for body in [
+            "",
+            "print(half(2))",
+            "assert_eq(half(4)?, 2)",
+            "assert_eq([Some(\"a\")], [Some(\"a\")])",
+            "assert_eq(P { x: 1, name: \"a\" }, P { x: 1, name: \"a\" })",
+            "assert_eq(await at_once([fn() { await yield_now(); 1 }, fn() { 2 }]), [1, 2])",
+        ] {
+            assert_eq!(one(code, body), "ok    : t", "{body}");
+        }
+        assert_eq!(
+            one(code, "print(\"a\\nb\")\nassert_eq(\"1\", \"2\")"),
+            "FAIL  :7: t\n      assert: got [\"1\"], want [\"2\"]\n      it printed:\n        a\n        b"
+        );
+        assert_eq!(one(code, "\nprint(half(3)?)"), "FAIL  :7: t\n      odd: 3");
+    }
+
+    #[test]
+    fn a_failure_says_where_it_is() {
+        assert_eq!(
+            one(
+                "fn part(x: Int) -> Int {\n    12 / x\n}",
+                "print([1, 0].iter().map(part).to_list())"
+            ),
+            "FAIL  :5: t\n      division by zero\n      in part, :2\n      in Iter.map\n      in Iter.to_list"
+        );
+    }
+
+    #[test]
+    fn each_test_starts_anew() {
+        let source = "let start = 1\nvar n = start\nfn bump() { n += 1 }\nprint(\"the program\")\nbump()\ntest \"a\" { bump(); assert_eq(n, 2) }\ntest \"b\" { bump(); assert_eq(n, 2) }\ntest \"c\" { print(n); assert(false, \"no\") }\n";
+        assert_eq!(
+            run(Source::from(source)),
+            [
+                "ok    : a",
+                "ok    : b",
+                "FAIL  :8: c\n      assert: no\n      it printed:\n        1"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_endless_test_is_stopped() {
+        let shown = one("", "while true { }");
+        assert!(shown.contains("is there an endless loop?"), "{shown}");
+        let shown = one("fn f(x: Int) -> Int { f(x + 1) + 1 }", "print(f(0))");
+        assert!(shown.contains("is there endless recursion?"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+        let shown = one("", "while true { print(\"still going\") }");
+        assert!(shown.contains("printed more than 64 KiB"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+    }
+
+    #[test]
+    fn a_limit_on_comparing_is_no_difference() {
+        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { End } else { More([deep(n - 1)]) } }";
+        let shown = one(code, "assert(deep(150) == deep(150), \"not equal\")");
+        assert!(shown.contains("nested too deeply to compare"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+    }
+
+    #[test]
+    fn a_test_has_no_other_components() {
+        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
+        let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
+        let refused = "a test cannot call Clock.now: it is another component's";
+        assert_eq!(
+            run(Source::from(source.as_str())),
+            [
+                format!("FAIL  :8: beside it\n      {refused}\n      in since, :3\n      in run, :5"),
+                format!(
+                    "FAIL  :9: uses it\n      start has no value yet (its definition has not run)\n      the let that sets it could not run: {refused}"
+                ),
+                "ok    : needs none".into(),
+            ]
+        );
+    }
+
+    /// A `let` that needs one that is unset for want of an import is
+    /// unset too, and fails no test beside it; one that fails for another
+    /// reason does.
+    #[test]
+    fn lets_that_need_an_import_stay_unset() {
+        let file = |lets: &str| {
+            let source = format!(
+                "use squire:clock/Clock\nlet start = Clock.now()\nfn after(n: Int) -> U64 {{ start + u64(n) }}\n{lets}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    print(later)\n    Ok(nil)\n}}\ntest \"uses it\" {{ print(later) }}\ntest \"needs none\" {{ assert_eq(1 + 1, 2) }}\n"
+            );
+            run(Source::from(source.as_str()))
+        };
+        let refused = "a test cannot call Clock.now: it is another component's";
+        for lets in [
+            "let (later, last) = (after(1), 2)\nlet _both = u64(last) + later",
+            "let first = after(1)\nlet later = first + 1",
+        ] {
+            let shown = file(lets);
+            assert!(shown[0].contains("later has no value yet"), "{shown:?}");
+            assert!(
+                shown[0].contains(&format!("the let that sets it could not run: {refused}")),
+                "{shown:?}"
+            );
+            assert!(!shown[0].contains("differ"), "{shown:?}");
+            assert_eq!(shown[1], "ok    : needs none");
+        }
+        let shown = file("let xs = [1]\nlet later = xs[3]");
+        for shown in shown {
+            assert!(shown.contains("index 3 is out of range"), "{shown}");
+            assert!(!shown.contains("differ"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_let_that_fails_fails_the_test() {
+        let shown = one("let first = [1][4]", "print(first)");
+        assert!(
+            shown.starts_with("FAIL  :1: t\n      index 4 is out of range"),
+            "{shown}"
+        );
+    }
+
+    /// A package's tests are its modules' and its root's, not its
+    /// libraries', which are run with the library.
+    #[test]
+    fn a_package_s_tests_are_its_modules() {
+        let dir = std::env::temp_dir().join(format!("squire-test-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("geometry/package.sqd", "package: \"test:geometry@0.1.0\"\n");
+        write(
+            "geometry/lib.sq",
+            "pub record Point { x: Int, y: Int }\npub fn Point.norm(self) -> Int { self.x + self.y }\ntest \"library\" { assert_eq(Point { x: 1, y: 2 }.norm(), 3) }\n",
+        );
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary geometry { path: \"../geometry\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use @/far/far\nuse geometry/Point\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(far(Point { x: 1, y: 2 }))\n    Ok(nil)\n}\ntest \"root\" { assert(far(Point { x: 9, y: 9 }), \"near\") }\n",
+        );
+        write(
+            "p/far.sq",
+            "use geometry/Point\nlet limit = 5\npub fn far(p: Point) -> Bool { p.norm() > limit }\ntest \"module\" {\n    assert_eq(limit, 5)\n    assert_eq(far(Point { x: 1, y: 2 }), true)\n}\n",
+        );
+        let shown = |package: &str| -> Vec<String> {
+            run(Source::load(&dir.join(package)).unwrap())
+                .iter()
+                .map(|s| s.replace(&format!("{}/", dir.display()), ""))
+                .collect()
+        };
+        let (package, library) = (shown("p"), shown("geometry"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(package.len(), 2, "{package:?}");
+        assert!(package.contains(&"ok    p/main.sq: root".into()), "{package:?}");
+        assert!(
+            package.contains(&"FAIL  p/far.sq:6: module\n      assert: got [false], want [true]".into()),
+            "{package:?}"
+        );
+        assert_eq!(library, ["ok    geometry/lib.sq: library"]);
+    }
+
+    /// What the globals and the test hold ends with it, both ways.
+    #[test]
+    fn resources_end_with_the_test() {
+        let code = "resource R { name: Str }\nfn R.drop(self) { print(\"drop {self.name}\") }\nlet global = R { name: \"global\" }";
+        let shown = one(
+            code,
+            "let _r = R { name: \"local\" }\nprint(global.name)\nassert(false, \"no\")",
+        );
+        assert!(!shown.contains("differ"), "{shown}");
+        let shown = one(code, "let _r = R { name: \"local\" }\nprint(global.name)");
+        assert_eq!(shown, "ok    : t");
+        // `?` leaves the test as `return` does: what it holds is dropped.
+        let code = format!("{code}\nfn bad() -> Result<Int, Str> {{ Err(\"bad\") }}");
+        for body in [
+            "let _r = R { name: \"local\" }\nlet _ = bad()?",
+            "for i in 0..3 {\n    let _r = R { name: \"{i}\" }\n    print(bad()?)\n}",
+        ] {
+            let shown = one(&code, body);
+            assert!(shown.contains("bad\n") && shown.contains("drop "), "{shown}");
+            assert!(!shown.contains("differ"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_difference_between_the_two_is_told() {
+        let ran = |printed: &[&str], error: Option<&str>| Ran {
+            printed: printed.iter().map(|s| s.to_string()).collect(),
+            failure: error.map(|message| Failure {
+                message: message.into(),
+                line: 1,
+                within: Vec::new(),
+                note: None,
+                limit: false,
+            }),
+        };
+        let compiled = |printed: &[&str], error: Option<&str>| {
+            (
+                printed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                error.map(String::from),
+            )
+        };
+        assert_eq!(difference(&ran(&["a"], None), &compiled(&["a"], None)), None);
+        assert_eq!(difference(&ran(&[], Some("e")), &compiled(&[], Some("e"))), None);
+        let told = |a, b| difference(&a, &b).expect("they differ");
+        assert!(
+            told(ran(&[], None), compiled(&[], Some("trap")))
+                .ends_with("it passed; compiled, it failed: trap")
+        );
+        assert!(told(ran(&["a"], None), compiled(&["b"], None)).ends_with("compiled, it printed: b"));
+    }
+
+    #[test]
+    fn json_is_one_line_a_test() {
+        let outcome = Outcome {
+            name: "a \"b\"".into(),
+            file: "x.sq".into(),
+            line: 3,
+            why: vec!["assert: no".into(), "in f, x.sq:1".into()],
+            printed: vec!["hi".into()],
+        };
+        assert_eq!(
+            outcome.json(),
+            r#"{"file":"x.sq","line":3,"test":"a \"b\"","passed":false,"why":["assert: no","in f, x.sq:1"],"printed":["hi"]}"#
+        );
+    }
+
+    #[test]
+    fn folders_stand_for_the_programs_in_them() {
+        let lang = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
+        let found = |path: &str| programs(&[lang.join(path).display().to_string()]).unwrap().len();
+        assert_eq!(found("packages/text"), 1);
+        assert_eq!(found("examples"), 1);
+        assert!(found("packages") >= 4);
+        assert!(programs(&["a/service.sqd".into()]).is_err());
+    }
+}

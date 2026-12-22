@@ -7,7 +7,7 @@
 //! stack bounded.
 
 use crate::ast::{
-    BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
     TypeBody, UnOp,
 };
 use crate::builtins;
@@ -92,8 +92,29 @@ pub struct Error {
     pub message: String,
     /// The line it stopped on, in the source of the function it was in.
     pub line: u32,
-    /// Where it was: the functions it was in, innermost first, with lines.
-    pub frames: Vec<String>,
+    /// Where it was: the functions it was in, innermost first.
+    pub frames: Vec<Frame>,
+}
+
+/// A call an error happened in.
+#[derive(Debug)]
+pub struct Frame {
+    pub def: Rc<FnDef>,
+    /// The line it was on, in the source the function is in.
+    pub line: u32,
+}
+
+impl Frame {
+    pub fn name(&self) -> &str {
+        self.def.name.as_deref().unwrap_or("fn")
+    }
+
+    /// The function, and its line counted from its first: in the REPL,
+    /// where a line of the source says little.
+    fn report(&self) -> String {
+        let line = self.line.saturating_sub(self.def.pos.line) + 1;
+        format!("{} line {line}", self.name())
+    }
 }
 
 impl Error {
@@ -101,7 +122,8 @@ impl Error {
     pub fn report(&self, multiline: bool) -> String {
         let mut text = format!("error: {}", self.message);
         if !self.frames.is_empty() {
-            text.push_str(&format!(" (in {}", self.frames.join(", called from ")));
+            let frames: Vec<String> = self.frames.iter().map(Frame::report).collect();
+            text.push_str(&format!(" (in {}", frames.join(", called from ")));
             if multiline {
                 text.push_str(&format!(", called from line {}", self.line));
             }
@@ -111,6 +133,30 @@ impl Error {
         }
         text
     }
+}
+
+/// What leaving top-level code by `flow` says.
+fn message(flow: Flow) -> String {
+    match flow {
+        Flow::Error(e) => e.message,
+        _ => "return, break or continue outside where it belongs".into(),
+    }
+}
+
+/// Whether `message` is the error of running into one of the
+/// interpreter's limits, which compiled code does not have: on steps,
+/// output and nesting, and on comparing and hashing (`crate::value`). A
+/// program's own error may read the same.
+pub fn is_limit(message: &str) -> bool {
+    [
+        "stopped after ",
+        "printed more than ",
+        "nested too deeply",
+        "too big to compare",
+        "too big to hash",
+    ]
+    .iter()
+    .any(|limit| message.contains(limit))
 }
 
 /// How evaluation leaves an expression early.
@@ -393,16 +439,18 @@ impl Interp {
     pub fn run_program(&mut self, program: &Block) -> Result<(), String> {
         self.start();
         self.hoist_globals(program);
-        let message = |flow: Flow| match flow {
-            Flow::Error(e) => e.message,
-            _ => "return, break or continue outside where it belongs".into(),
-        };
         for stmt in &program.stmts {
             let value = self.run_top(stmt).map_err(|e| e.message)?;
             if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
                 self.drop_value(value).map_err(message)?;
             }
         }
+        self.end_program()
+    }
+
+    /// Drop what the globals held before they were defined again, then
+    /// what they hold, as a program ends.
+    pub fn end_program(&self) -> Result<(), String> {
         let mut values = self.retired.take();
         values.extend(self.held_globals());
         let mut first = Ok(());
@@ -578,7 +626,18 @@ impl Interp {
 
     /// Run one top-level statement, for its value.
     pub fn run_top(&self, stmt: &Stmt) -> Result<Value, Box<Error>> {
-        let mut result = self.drive(self.stmt(stmt, None));
+        self.settle_top(self.drive(self.stmt(stmt, None)))
+    }
+
+    /// Run a test's body, as [`run_top`](Self::run_top) does a statement.
+    pub fn run_test(&self, body: &At<Expr>) -> Result<(), Box<Error>> {
+        self.line.set(body.pos.line);
+        self.settle_top(self.drive(async { self.expr(body, &None).await }))
+            .map(|_| ())
+    }
+
+    /// End a top-level statement that gave `result`.
+    fn settle_top(&self, mut result: Eval) -> Result<Value, Box<Error>> {
         let replaced = self.deferred.take();
         if !matches!(result, Err(Flow::Error(_)))
             && let Err(e) = self.drop_all(replaced)
@@ -588,7 +647,8 @@ impl Interp {
         match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
-            // A module's top-level `?` on an Err: its start fails.
+            // A module's top-level `?` on an Err: its start fails. A
+            // test's: it does.
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
                 Err(self.error(e.value().display()))
             }
@@ -903,6 +963,8 @@ impl Interp {
             }
             // Defined when the block started.
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
+            // No part of the program: `run_test` runs it.
+            StmtKind::Test(..) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.take(value, env).await?;
                 let old = self.lookup(name, env);
@@ -1891,9 +1953,10 @@ impl Interp {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Error(mut e)) => {
                 if e.frames.len() < 8 {
-                    let name = def.name.as_deref().unwrap_or("fn");
-                    e.frames
-                        .push(format!("{name} line {}", e.line.saturating_sub(def.pos.line) + 1));
+                    e.frames.push(Frame {
+                        def: def.clone(),
+                        line: e.line,
+                    });
                 }
                 e.line = caller_line;
                 Err(Flow::Error(e))

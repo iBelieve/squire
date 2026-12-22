@@ -8,7 +8,8 @@ a DNS server on the host's loopback, which QEMU's user networking puts at
 CERT and KEY (PEM) are the HTTPS server's certificate for squire.test. The
 server writes its two ports to DIR/ports ("HTTPS DNS"), each DNS question
 it gets to DIR/dns.log, and each HTTP request line and header to
-DIR/http.log. It serves until killed.
+DIR/http.log, with a line "connected" before each connection's. It serves
+until killed.
 
 DNS: squire.test and wrong-name.test are 10.0.2.2; every other name does
 not exist. HTTPS: GET /hello answers a few lines of text, and POST /echo what
@@ -36,6 +37,13 @@ def main():
             f.write(line + "\n")
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        # Connections stay open for more requests.
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            log("http.log", "connected")
+
         def do_GET(self):
             log("http.log", self.requestline)
             for name, value in self.headers.items():

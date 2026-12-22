@@ -362,6 +362,7 @@ static CODES: &[Code] = &[
             "has no parameter",
             "gets its argument",
             "needs its argument",
+            "calls go by the",
         ],
     },
     Code {

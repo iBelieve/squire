@@ -55,9 +55,9 @@
 //! types, and a resource there gets no fields: whoever serves it has them.
 //! Line numbers stay the same.
 
-use crate::ast::{Block, Constant, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{Args, At, Block, Constant, Expr, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
-use crate::module::{Package, Use};
+use crate::module::{Package, Use, field_name, type_name};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -202,6 +202,34 @@ pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
             }
             _ => out.push(token),
         }
+    }
+    Some(out)
+}
+
+/// [`code_tokens`] without those of `test` blocks, which are not in what
+/// the file builds to: what the program itself calls.
+pub(crate) fn program_tokens(body: &str) -> Option<Vec<Token>> {
+    let tokens = code_tokens(body)?;
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
+            Tok::Ident(word)
+                if depth == 0
+                    && &**word == "test"
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Str(_)))
+                    && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::LBrace)) =>
+            {
+                i = closing(&tokens, i + 2).map_or(tokens.len(), |end| end + 1);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(tokens[i].clone());
+        i += 1;
     }
     Some(out)
 }
@@ -1239,6 +1267,44 @@ impl<'a> Contract<'a> {
         Ok((params.join(", "), result))
     }
 
+    /// The constant `value` as the contract's importers know it: with its
+    /// names as they come back from WIT, and every field of its records, as
+    /// WIT has no defaults for those.
+    fn wit_constant(&self, value: &Expr) -> Result<Expr, String> {
+        let name = |name: &str| -> Result<Rc<str>, String> { Ok(type_name(&wit_name(name)?).into()) };
+        let at = |e: &At<Expr>| Ok::<_, String>(At::new(e.pos, self.wit_constant(e)?));
+        let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Result<Vec<_>, _>>();
+        Ok(match value {
+            Expr::Var(case) => Expr::Var(name(case)?),
+            Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
+            Expr::Tuple(items) => Expr::Tuple(all(items)?),
+            Expr::Call(case, args, _) => Expr::Call(
+                Box::new(at(case)?),
+                Args::plain(all(&args.given)?),
+                Default::default(),
+            ),
+            Expr::Record(record, fields, None, _) => {
+                let defaults = self.types.get(&**record).map_or(&[][..], |def| &def.defaults);
+                let left_out = defaults
+                    .iter()
+                    .filter(|(d, _)| !fields.iter().any(|(f, _)| f == d));
+                let fields = fields
+                    .iter()
+                    .chain(left_out)
+                    .map(|(field, value)| Ok((field_name(&wit_name(field)?).into(), at(value)?)));
+                Expr::Record(
+                    name(record)?,
+                    fields.collect::<Result<_, String>>()?,
+                    None,
+                    Default::default(),
+                )
+            }
+            other => other
+                .constant(&|_| true)
+                .ok_or("a parameter's default is a constant")?,
+        })
+    }
+
     /// What WIT cannot say of the parameters of `def` (documented as `key`),
     /// for its Squire callers: those a call can leave out and what they are
     /// then (callers in other languages pass them all), and those it
@@ -1247,7 +1313,12 @@ impl<'a> Contract<'a> {
         let mut notes = Vec::new();
         for p in &def.params {
             if let Some(default) = &p.default {
-                notes.push(format!("@default {} = {}", wit_name(&p.name)?, Constant(default)));
+                let default = self.wit_constant(default)?;
+                notes.push(format!(
+                    "@default {} = {}",
+                    wit_name(&p.name)?,
+                    Constant(&default)
+                ));
             }
         }
         if !def.symmetric.is_empty() {

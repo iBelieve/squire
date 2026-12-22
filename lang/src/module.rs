@@ -75,8 +75,8 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, StmtKind};
-use crate::check::{Checker, Kind};
+use crate::ast::{Block, Constant, StmtKind};
+use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
 use crate::package::{Read, Source, Wrong};
@@ -110,6 +110,9 @@ pub struct Descriptor {
     /// In a package file, the types of [`Descriptor::types`] the file defines:
     /// those in its `interface` and `provide` blocks.
     pub defined: Vec<String>,
+    /// In a package file, the interfaces it defines: those whose WIT is
+    /// generated from it.
+    pub contracts: Vec<String>,
 }
 
 /// A function the world imports or exports.
@@ -152,40 +155,96 @@ pub struct Func {
 /// /// @symmetric a, b
 /// mix: func(a: u32, b: u32) -> u32;
 /// ```
+///
+/// A line of another form is only documentation.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Notes {
     /// The parameters a call can leave out, by Squire name, and what each
-    /// is then: a constant, as Squire code.
+    /// is then: a constant, as [`Constant`] shows it.
     pub defaults: Vec<(String, String)>,
     /// The parameters it treats alike.
     pub symmetric: Vec<String>,
 }
 
 impl Notes {
-    /// The notes in `docs`, a function's whose parameters are `names`.
-    pub fn read(docs: &str, names: &[String]) -> Result<Notes, String> {
+    /// The notes in `docs`, a function's whose parameters are `names`, of
+    /// types `types`.
+    pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
+        let is_name = |s: &str| {
+            let s = s.strip_prefix('%').unwrap_or(s);
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
         let param = |wit: &str| {
-            let name = param_name(wit.trim().trim_start_matches('%'));
-            match names.contains(&name) {
-                true => Ok(name),
-                false => Err(format!(
-                    "its documentation names a parameter {name}, which it does not have"
+            let name = param_name(wit.trim_start_matches('%'));
+            match names.iter().position(|n| *n == name) {
+                Some(at) => Ok(at),
+                None => Err(format!(
+                    "its documentation names a parameter {wit}, which it does not have"
                 )),
             }
         };
         let mut notes = Notes::default();
+        let mut optional = BTreeSet::new();
         for line in docs.lines().map(str::trim) {
-            if let Some(note) = line.strip_prefix("@default ") {
-                let (name, value) = note
-                    .split_once('=')
-                    .ok_or("its @default line is not like `@default headers = []`")?;
-                notes.defaults.push((param(name)?, value.trim().to_string()));
-            } else if let Some(note) = line.strip_prefix("@symmetric ") {
-                notes.symmetric = note.split(',').map(param).collect::<Result<_, _>>()?;
+            if let Some(note) = line.strip_prefix("@default ")
+                && let Some((name, value)) = note.split_once('=')
+                && is_name(name.trim())
+            {
+                let at = param(name.trim())?;
+                let value = constant(value).ok_or_else(|| {
+                    format!("the default its documentation gives {} is no constant", names[at])
+                })?;
+                optional.insert(at);
+                notes.defaults.push((names[at].clone(), value));
+            } else if let Some(note) = line.strip_prefix("@symmetric ")
+                && note.contains(',')
+                && note.split(',').all(|name| is_name(name.trim()))
+            {
+                let alike: Vec<usize> = note
+                    .split(',')
+                    .map(|n| param(n.trim()))
+                    .collect::<Result<_, _>>()?;
+                if alike
+                    .windows(2)
+                    .any(|w| w[1] != w[0] + 1 || types[w[0]] != types[w[1]])
+                {
+                    return Err(format!(
+                        "@symmetric is for parameters of one type side by side, in order: {note} are not"
+                    ));
+                }
+                notes.symmetric = alike.iter().map(|at| names[*at].clone()).collect();
             }
+        }
+        if let Some(first) = optional.first()
+            && let Some(at) = (*first..names.len()).find(|at| !optional.contains(at))
+        {
+            return Err(format!(
+                "{} is required, so it goes before {}, which has a default",
+                names[at], names[*first]
+            ));
+        }
+        if let Some(name) = notes.symmetric.iter().find(|n| notes.default_of(n).is_some()) {
+            return Err(format!("{name} has a default, so leave it out of @symmetric"));
         }
         Ok(notes)
     }
+
+    /// The default of the parameter `name`, if it has one.
+    pub fn default_of(&self, name: &str) -> Option<&str> {
+        let found = self.defaults.iter().find(|(n, _)| n == name);
+        found.map(|(_, value)| value.as_str())
+    }
+}
+
+/// The constant that `text` is, as [`Constant`] shows it.
+fn constant(text: &str) -> Option<String> {
+    let block = parse(text.trim()).ok()?;
+    let [stmt] = &block.stmts[..] else { return None };
+    let StmtKind::Expr(value) = &stmt.kind else {
+        return None;
+    };
+    let is_case = |name: &Rc<str>| name.starts_with(|c: char| c.is_ascii_uppercase());
+    Some(Constant(&value.constant(&is_case)?).to_string())
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -217,6 +276,27 @@ impl FuncKind {
 }
 
 impl Func {
+    /// Whether a call has to name the parameter `at`, as
+    /// [`crate::check::Slot::named`]: it is optional, or beside another of
+    /// its type.
+    fn is_named(&self, at: usize) -> bool {
+        let required = |at: usize| {
+            let name = self.names.get(at)?;
+            (name != "self" && self.notes.default_of(name).is_none()).then_some(name)
+        };
+        let Some(name) = required(at) else {
+            return true;
+        };
+        let alike = |name| self.notes.symmetric.contains(name);
+        [Some(at + 1), at.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .any(|other| {
+                required(other)
+                    .is_some_and(|o| self.params[other] == self.params[at] && !(alike(name) && alike(o)))
+            })
+    }
+
     /// Its name in Squire: `wait_for`, or `Counter.add`.
     pub fn squire_name(&self, desc: &Descriptor) -> String {
         match self.kind.resource() {
@@ -1038,8 +1118,8 @@ impl Descriptor {
                 .skip(usize::from(method))
                 .map(|(t, p)| {
                     let own = if self.moves(t) { "own " } else { "" };
-                    let default = func.notes.defaults.iter().find(|(name, _)| name == p);
-                    let default = default.map_or(String::new(), |(_, value)| format!(" = {value}"));
+                    let default = func.notes.default_of(p);
+                    let default = default.map_or(String::new(), |value| format!(" = {value}"));
                     format!("{own}{p}: {}{default}", self.squire_type(t))
                 })
                 .collect();
@@ -1430,20 +1510,28 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
                 }));
             }
         }
-        // Its callers go by the contract, so that is where a default is.
-        for slot in defined
-            .and_then(|g| g.slots.as_ref())
-            .into_iter()
-            .flat_map(|s| s.iter())
+        // Its callers go by the contract, so its names and defaults are
+        // those (the contracts the file defines are made from it).
+        let own = func.interface.as_deref().map(type_name);
+        let slots = defined.and_then(|g| g.slots.clone());
+        if !own.is_some_and(|own| desc.contracts.contains(&own))
+            && let Some(slots) = slots
         {
-            let Some(default) = &slot.default else { continue };
-            let default = crate::ast::Constant(default).to_string();
-            let known = func.notes.defaults.iter().find(|(p, _)| **p == *slot.name);
-            if known.is_none_or(|(_, value)| *value != default) {
-                return Err(Found::Message(format!(
-                    "the world exports {name}, and its callers go by the world: {} has no default {default} there, so leave it out",
-                    slot.name
-                )));
+            let names = func.names.iter().enumerate().filter(|(_, n)| *n != "self");
+            for (slot, (at, wanted)) in slots.iter().zip(names) {
+                if func.is_named(at) && !same_param(wanted, &slot.name) {
+                    return Err(Found::Message(format!(
+                        "the world exports {name} with {wanted} where the file has {}: calls go by the world's names, so use them here too",
+                        slot.name
+                    )));
+                }
+                let Some(default) = &slot.default else { continue };
+                let default = Constant(default).to_string();
+                if func.notes.default_of(wanted) != Some(&default) {
+                    return Err(Found::Message(format!(
+                        "the world exports {name}, and its callers go by the world: {wanted} has no default {default} there, so leave it out"
+                    )));
+                }
             }
         }
         if !func.is_async

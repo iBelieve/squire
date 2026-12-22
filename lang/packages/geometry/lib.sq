@@ -14,3 +14,16 @@ pub fn Point.parse(text: Str) -> Point {
         _ => origin,
     }
 }
+
+test "a point is parsed, and what is none is the origin" {
+    assert_eq(Point.parse("4,5"), Point { x: 4, y: 5 })
+    assert_eq(Point.parse("4,x"), origin)
+}
+
+// A module's variable names the parameter it has the name of, as a local does.
+let x = 2
+let y = 5
+
+test "a point at a module's variables" {
+    assert_eq(Point.at(x, y), Point.at(x: 2, y: 5))
+}

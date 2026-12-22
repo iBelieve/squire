@@ -1,6 +1,16 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
+// Tests.
+
+// In a test: stop with an error showing both unless got == want.
+// Which is which matters only to the error.
+fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {
+    // In a list, a Str shows its quotes.
+    let shown = "got {[got]}, want {[want]}"
+    assert(got == want, shown)
+}
+
 // Lists.
 
 fn List<T: Eq>.contains(self, item: T) -> Bool {

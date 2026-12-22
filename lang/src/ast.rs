@@ -93,6 +93,9 @@ pub struct Args {
     pub given: Vec<At<Expr>>,
     /// The parameter each of them names, and where, if it does.
     pub names: Vec<Option<At<Rc<str>>>>,
+    /// Those that are just a variable: its name, as written (a package's
+    /// names change as it is read). It names the parameter of that name.
+    pub variables: Vec<Option<Rc<str>>>,
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
     pub defaults: OnceCell<Vec<(usize, At<Expr>)>>,
@@ -101,8 +104,19 @@ pub struct Args {
 impl Args {
     /// `(a, b)`: arguments that name no parameters.
     pub fn plain(given: Vec<At<Expr>>) -> Box<Args> {
+        let names = given.iter().map(|_| None).collect();
+        Args::new(given, names)
+    }
+
+    /// Arguments, and the parameters they name.
+    pub fn new(given: Vec<At<Expr>>, names: Vec<Option<At<Rc<str>>>>) -> Box<Args> {
+        let variable = |e: &At<Expr>| match &e.node {
+            Expr::Var(name) => Some(name.clone()),
+            _ => None,
+        };
         Box::new(Args {
-            names: given.iter().map(|_| None).collect(),
+            names,
+            variables: given.iter().map(variable).collect(),
             given,
             defaults: OnceCell::new(),
         })
@@ -329,7 +343,16 @@ impl fmt::Display for Constant<'_> {
                 write!(f, "{text}{point}")
             }
             Expr::Char(c) => f.write_str(&crate::value::quote_char(*c)),
-            Expr::Str(s) => f.write_str(&crate::value::quote(s).replace('{', "{{").replace('}', "}}")),
+            Expr::Str(s) => {
+                f.write_str("\"")?;
+                for part in s.split_inclusive(['{', '}']) {
+                    let text = part.strip_suffix(['{', '}']).unwrap_or(part);
+                    let brace = &part[text.len()..];
+                    let quoted = crate::value::quote(text);
+                    write!(f, "{}{brace}{brace}", &quoted[1..quoted.len() - 1])?;
+                }
+                f.write_str("\"")
+            }
             Expr::List(items, _) => {
                 f.write_str("[")?;
                 list(f, items)?;
@@ -428,6 +451,10 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(At<Expr>),
+    /// `test "name" { ... }`, at the top level: a unit test, its body an
+    /// [`Expr::Block`]. It is checked with the program, but is no part of
+    /// it: only [`crate::testing`] and the REPL run it.
+    Test(Rc<str>, At<Expr>),
 }
 
 /// Whether a variable can be assigned: defined by `var`, not `let`.
@@ -741,7 +768,8 @@ pub enum Node<'a> {
 }
 
 /// Visit every statement and expression in `block`, and (if `into_fns`)
-/// in the functions defined in it.
+/// in the functions defined in it. A test's code is not the program's: it
+/// is left out.
 pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     for stmt in &block.stmts {
         walk_stmt(&stmt.kind, into_fns, visit);
@@ -775,6 +803,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         StmtKind::Type(_)
         | StmtKind::Trait(_)
         | StmtKind::Impl(_)
+        | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
         | StmtKind::Continue => {}

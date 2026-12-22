@@ -231,6 +231,7 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Break => "stmt break",
         StmtKind::Continue => "stmt continue",
         StmtKind::Expr(_) => "stmt expr",
+        StmtKind::Test(..) => "stmt test",
     }
 }
 

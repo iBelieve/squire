@@ -403,6 +403,10 @@ fn calls_name_their_arguments() {
             "Int.f takes its arguments as trait T says: leave out what it says of a, its symmetric",
         ),
         (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; impl T for Int { fn f(self, b: Int, a: Int) -> Int { self + a - b } }",
+            "Int.f has b where trait T has a: calls go by the trait's names, so use them here too",
+        ),
+        (
             "trait T { fn f(self, a: Int, b: Int) -> Int }; fn g<X: T>(x: X) -> Int { x.f(1, 2) }",
             "name this argument of T.f, as a: ...",
         ),
@@ -494,6 +498,8 @@ fn constants_show_as_code() {
     for text in [
         "nil",
         "true",
+        "\"\\u{200d}{{\\u{1b}}}\"",
+        "'\\u{7d}'",
         "-3",
         "9223372036854775807",
         "1.0",
@@ -2132,7 +2138,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -5051,5 +5057,79 @@ fn nothing_else_changes_how_a_map_works() {
         [
             "type error: Id does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself (Idx needs it)"
         ]
+    );
+}
+
+#[test]
+fn tests_run_as_they_are_entered() {
+    let double = "fn double(x: Int) -> Int { x * 2 }";
+    let test = |body: &str| eval(&[double, &format!("test \"doubles\" {{ {body} }}")]);
+    assert_eq!(test("assert_eq(double(2), 4)"), ["test \"doubles\" passed"]);
+    assert_eq!(
+        test("print(1); assert_eq(double(2), 5)"),
+        ["1", "error: assert: got [4], want [5] (in assert_eq line 4)"]
+    );
+    assert_eq!(
+        test("assert_eq(\"4x\".parse_int()?, 4)"),
+        ["error: \"4x\" is not an Int"]
+    );
+    assert_eq!(
+        test("await yield_now(); assert_eq([double(1)], [2])"),
+        ["test \"doubles\" passed"]
+    );
+    // It does not last, so its name can come again, and it uses nothing.
+    assert_eq!(
+        eval(&[
+            double,
+            "test \"a\" { assert_eq(double(1), 2) }",
+            "fn double(x: Str) -> Str { x + x }",
+            "test \"a\" { assert_eq(double(\"b\"), \"bb\") }"
+        ]),
+        ["test \"a\" passed"]
+    );
+}
+
+#[test]
+fn tests_are_checked_as_code_is() {
+    assert_eq!(
+        one("test \"a\" { let x = 1 }"),
+        "type error: x is never used: use it, delete it, or name it _x"
+    );
+    assert_eq!(
+        one("test \"a\" { 1 == 1 }"),
+        "type error: the Bool this gives is not used: use it, or drop it on purpose with let _ = ..."
+    );
+    assert_eq!(
+        one("test \"a\" { assert_eq(1, \"1\") }"),
+        "type error: argument 2 of assert_eq should be Int, not Str"
+    );
+    assert_eq!(
+        one("test \"a\" { let _ = Some(1)? }"),
+        "type error: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Option<Int>"
+    );
+    assert_eq!(
+        one("test \"a\" { return }"),
+        "type error: return outside a function"
+    );
+}
+
+#[test]
+fn test_is_only_a_word_before_a_name_in_quotes() {
+    assert_eq!(
+        eval(&["fn test(x: Str) -> Str { x }", "test(\"a\")"]),
+        ["\"a\" : Str"]
+    );
+    assert_eq!(eval(&["let test = 1", "test + 1"]), ["2 : Int"]);
+    assert_eq!(
+        one("fn f() { test \"a\" { } }"),
+        "syntax error: tests are defined at the top level, not inside a block"
+    );
+    assert_eq!(
+        one("test \"a {1}\" { }"),
+        "syntax error: a test's name is plain text, with no code in it"
+    );
+    assert_eq!(
+        one("test \"a\" { }\ntest \"a\" { }"),
+        "syntax error: line 2: the file has two tests named \"a\""
     );
 }

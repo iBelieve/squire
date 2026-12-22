@@ -108,6 +108,8 @@ const HELP: &[&str] = &[
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
     "  fn f<T: Hash>(x: T)             built-in traits, which a type has if all it holds does:",
     "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
+    "  test \"sums\" { assert_eq([1, 2].iter().sum(), 3) }    a unit test: runs here at once, and in a",
+    "                                  file with squire test (builds leave it out)",
     "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
     "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
@@ -173,7 +175,10 @@ impl Session {
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
         for (stmt, shown) in program.stmts.iter().zip(shown) {
-            let result = self.interp.run_top(stmt);
+            let result = match &stmt.kind {
+                StmtKind::Test(_, body) => self.interp.run_test(body).map(|()| Value::Nil),
+                _ => self.interp.run_top(stmt),
+            };
             // A resource made and not kept ends after it is shown.
             let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
@@ -192,6 +197,7 @@ impl Session {
                         .collect();
                     self.interp.print(&lines.join("\n"))
                 }
+                (Ok(_), Shown::Test(name)) => self.interp.print(&format!("test {name:?} passed")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };

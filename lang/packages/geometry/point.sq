@@ -17,3 +17,7 @@ pub fn half_way(a: Point, b: Point) -> Point symmetric(a, b) {
     let sum = a.plus(b)
     Point { x: sum.x / 2, y: sum.y / 2 }
 }
+
+test "half way between two points" {
+    assert_eq(half_way(Point.at(x: 0, y: 2), Point.at(x: 4, y: 8)), Point.at(x: 2, y: 5))
+}

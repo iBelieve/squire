@@ -361,18 +361,21 @@ impl tls::Transport for Tcp {
             }
         }
     }
+
+    fn arrived(&mut self) -> Result<bool, String> {
+        self.0.arrived()
+    }
 }
 
 /// Connect to `host` on `port` with TLS, if `config` grants it.
-fn connect(config: &Config, host: &str, port: u16) -> Result<tls::Session<Tcp>, String> {
-    let host = Host::parse(host)?;
+fn connect(config: &Config, host: &Host, port: u16) -> Result<tls::Session<Tcp>, String> {
     if port == 0 {
         return Err("port 0 is no port".into());
     }
-    config.grants.check(&host, &client_labels())?;
+    config.grants.check(host, &client_labels())?;
     let until = deadline(CONNECT_TIMEOUT_NS);
     let settings = network_settings(until)?;
-    let addresses = match &host {
+    let addresses = match host {
         Host::Address(address) => vec![*address],
         Host::Name(name) => resolve(name, dns_server(config.dns, &settings)?, until)?,
     };
@@ -412,38 +415,56 @@ impl egress::Guest for Egress {
     type Connection = Connection;
 
     fn connect(host: String, port: u16) -> Result<egress::Connection, String> {
-        CONFIG.with(|config| {
-            let config = config.borrow();
-            let config = config
-                .as_ref()
-                .ok_or("egress has no configuration, so it grants nothing")?;
-            let session = connect(config, &host, port)?;
-            Ok(egress::Connection::new(Connection(RefCell::new(session))))
-        })
+        let host = Host::parse(&host)?;
+        let session = with_config(|config| connect(config, &host, port))?;
+        Ok(egress::Connection::new(Connection {
+            host,
+            session: RefCell::new(session),
+        }))
     }
 }
 
+/// Run `f` with what init's graph configured.
+fn with_config<T>(f: impl FnOnce(&Config) -> Result<T, String>) -> Result<T, String> {
+    CONFIG.with(|config| {
+        let config = config.borrow();
+        f(config
+            .as_ref()
+            .ok_or("egress has no configuration, so it grants nothing")?)
+    })
+}
+
 /// A client's TLS connection.
-pub struct Connection(RefCell<tls::Session<Tcp>>);
+pub struct Connection {
+    host: Host,
+    session: RefCell<tls::Session<Tcp>>,
+}
 
 impl GuestConnection for Connection {
     fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.0.borrow_mut().write(&bytes)
+        // On every write, not only as it connects: a client keeps
+        // connections, and its data may have more labels by now.
+        with_config(|config| config.grants.check(&self.host, &client_labels()).map(|_| ()))?;
+        self.session.borrow_mut().write(&bytes)
     }
 
     fn read(&self) -> Result<Option<Vec<u8>>, String> {
-        self.0.borrow_mut().read()
+        self.session.borrow_mut().read()
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.session.borrow_mut().is_quiet()
     }
 
     fn close(&self) -> Result<(), String> {
-        self.0.borrow_mut().close()
+        self.session.borrow_mut().close()
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         // Best effort: the TCP connection closes either way.
-        let _ = self.0.get_mut().close();
+        let _ = self.session.get_mut().close();
     }
 }
 
