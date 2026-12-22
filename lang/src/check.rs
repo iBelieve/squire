@@ -6046,7 +6046,7 @@ impl Checker {
                         // Without an else, nothing takes the value.
                         if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
                             c.block_value_unused(body, &ty)?;
-                            return Ok(ty);
+                            return Ok(Ty::Nil);
                         }
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)

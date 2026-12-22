@@ -21,6 +21,13 @@ for x in [Some(1), None, Some(5)] {
 }
 print(total)
 print(if let (a, true) = (3, 2 > 1) { a } else { 0 })
+// Without an else, its value is nil, whatever its last line gives.
+fn each(x: Option<Int>, ys: List<Int>) {
+    if let Some(n) = x { ys.iter().map(fn(y) { print(y + n) }).to_list() }
+}
+each(Some(10), [1, 2])
+each(None, [3])
+print(if let Some(_) = Some(1) { (nil, nil) })
 enum Shape { Dot, Rect { width: Int, height: Int } }
 fn area(s: Shape) -> Int {
     if let Rect { width, height } = s {

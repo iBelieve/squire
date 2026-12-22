@@ -17,7 +17,7 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
 };
 use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
@@ -1944,7 +1944,7 @@ impl FnGen {
                     self.emit(I::Call(drop));
                 }
             }
-            Expr::Match(subject, arms, _) => {
+            Expr::Match(subject, arms, form) => {
                 let subject_ty = self.ty(c, subject);
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
@@ -1968,6 +1968,12 @@ impl FnGen {
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
+                    // Without an else, nothing takes the value.
+                    if *form == Form::IfLet {
+                        let ty = self.ty(c, &arm.body);
+                        self.discard(c, &ty)?;
+                        self.emit(I::I32Const(0));
+                    }
                     self.close_frame(c)?;
                     self.br(done);
                     self.close();

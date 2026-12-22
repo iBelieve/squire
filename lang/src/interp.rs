@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
-    TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
+    Target, TypeBody, UnOp,
 };
 use crate::builtins;
 use crate::check::built_in_case;
@@ -1630,7 +1630,7 @@ impl Interp {
                     ));
                 }
             },
-            Expr::Match(subject_expr, arms, _) => {
+            Expr::Match(subject_expr, arms, form) => {
                 let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
@@ -1640,6 +1640,12 @@ impl Interp {
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
+                        // Without an else, nothing takes the value.
+                        if *form == Form::IfLet
+                            && let Ok(made) = value
+                        {
+                            value = self.drop_value(made).map(|()| Value::Nil);
+                        }
                         if !matches!(value, Err(Flow::Error(_)))
                             && let Some(scope) = &scope
                             && let Err(e) = self.drop_scope(scope)
