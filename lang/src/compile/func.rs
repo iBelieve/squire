@@ -17,7 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
+    Target, UnOp,
 };
 use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
@@ -1874,7 +1875,7 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
-            Expr::Record(name, fields, base, defaults) => {
+            Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
                 let (st, order, tag) = match c.lower(&ty) {
@@ -1891,7 +1892,7 @@ impl FnGen {
                 let mut values = Vec::new();
                 self.frames.push(Vec::new());
                 let mut result = Ok(());
-                for (field, value) in fields.iter().chain(defaults.get().into_iter().flatten()) {
+                for (field, value) in fields.iter().chain(Filled::defaults(filled)) {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
                     result = self.take(c, value);

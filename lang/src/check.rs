@@ -30,9 +30,9 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Form, Holds, ImplDef,
-    Owns, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef,
-    TypeExpr, UnOp, asks_about, same_constants,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, Filled, FnDef, Form, Holds,
+    ImplDef, MAX_RESOURCE_PARAMS, Owns, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef,
+    TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, asks_about, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -104,9 +104,9 @@ pub struct Global {
     pub owns: Rc<[bool]>,
     /// For a function, its parameters as a call sees them.
     pub slots: Slots,
-    /// For a generic function, why each type parameter cannot stand for a
-    /// resource, if it cannot: its code would copy one, say.
-    pub refuses: Rc<[Option<Rc<str>>]>,
+    /// For a generic function, what its code does if each type parameter
+    /// stands for a resource.
+    pub moves: Rc<[Moves]>,
     /// For a function, the parameter whose Bytes it changes, if any.
     pub changes: Option<usize>,
     /// Whether its type's byte layout gives it.
@@ -269,7 +269,7 @@ struct Obligation {
 
 /// Whose code is being checked: what it relies on is noted there, so
 /// that a change to it takes that code along.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum User {
     /// Code that runs now and is gone.
     #[default]
@@ -651,16 +651,40 @@ struct Instance {
     param: usize,
     ty: Ty,
     pos: Pos,
-    /// Whether the function is not called there, but used as a value.
-    value: bool,
+    how: Use,
+    /// Whose code it is in.
+    user: User,
+}
+
+/// How code uses a generic function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It calls it, or makes a resource whose `drop` it is.
+    Call,
+    /// It passes it on, or stores it.
+    Value,
+    /// It calls it as a trait's method: which function runs depends on a
+    /// type parameter.
+    Trait,
 }
 
 /// A type parameter of a function, by its place.
 type TypeParam = (Rc<str>, usize);
 
 /// What a function whose type parameter stands for a resource asks of the
-/// others: that theirs can too. Or why it cannot.
-type Moves = Result<Vec<Instance>, Rc<str>>;
+/// others; or why its own code cannot take one: it would copy it, say.
+/// Whether it can take one follows ([`Checker::refusal`]), so that is
+/// right whichever of them is redefined.
+type Moves = Result<Rc<[Ask]>, Rc<str>>;
+
+/// Code gives a function a resource for a type parameter, so that has to
+/// be able to stand for one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    given: TypeParam,
+    /// Why the code cannot take a resource if that cannot.
+    why: Rc<str>,
+}
 
 /// A call, for [`Checker::check_awaits`].
 #[derive(Clone)]
@@ -812,6 +836,9 @@ pub struct Checker {
     /// Those that are resources, in the whole input: checked once it is
     /// known which functions can take one.
     given: Vec<Instance>,
+    /// What the code of the inputs so far that can run again gives a
+    /// resource, by whose it is: a function redefined has to take it still.
+    gives: BTreeMap<User, BTreeSet<TypeParam>>,
     /// While finding out whether a type parameter of a function can stand
     /// for a resource: which.
     resource_param: Option<u32>,
@@ -908,6 +935,7 @@ pub struct Saved {
     impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
     owners: BTreeMap<Rc<str>, Rc<str>>,
     pinned: BTreeSet<Rc<str>>,
+    gives: BTreeMap<User, BTreeSet<TypeParam>>,
 }
 
 impl Checker {
@@ -986,6 +1014,7 @@ impl Checker {
             impls: self.impls.clone(),
             owners: self.owners.clone(),
             pinned: self.pinned.clone(),
+            gives: self.gives.clone(),
         }
     }
 
@@ -997,6 +1026,7 @@ impl Checker {
         self.impls = saved.impls;
         self.owners = saved.owners;
         self.pinned = saved.pinned;
+        self.gives = saved.gives;
     }
 
     /// The traits defined so far.
@@ -1422,7 +1452,7 @@ impl Checker {
                             static_fn: false,
                             owns: Rc::new([]),
                             slots: None,
-                            refuses: Rc::new([]),
+                            moves: Rc::new([]),
                             changes: None,
                             layout: false,
                             requires: Rc::new([]),
@@ -1452,6 +1482,16 @@ impl Checker {
         self.lent_places.clear();
         self.walked.clear();
         self.clear_generics();
+    }
+
+    /// Note the generic resources that code giving a resource to `given` can
+    /// make to hold it. Such a value may be anywhere, so from now on its
+    /// `drop` has to take one.
+    fn keep_drops(&mut self, given: TypeParam) {
+        let mut seen = BTreeSet::new();
+        self.refusal_from(&given, &mut seen);
+        let drops = seen.into_iter().filter(|(f, _)| f.ends_with(".drop"));
+        self.gives.entry(User::Stored).or_default().extend(drops);
     }
 
     /// Solve what is left, check that every new global has a known type and
@@ -1553,7 +1593,6 @@ impl Checker {
                 && (old.scheme != scheme
                     || old.owns != global.owns
                     || old.slots != global.slots
-                    || refuses_more(old, global)
                     || (global.changes.is_some() && old.changes.is_none()))
             {
                 let def = program
@@ -1591,8 +1630,6 @@ impl Checker {
                         "would take its own parameters differently".to_string()
                     } else if old.slots != global.slots {
                         "would change the names or defaults its calls rely on".to_string()
-                    } else if refuses_more(old, global) {
-                        "would no longer take a resource".to_string()
                     } else {
                         "would change the Bytes it is given".to_string()
                     };
@@ -1606,6 +1643,52 @@ impl Checker {
                 }
             }
             self.globals.get_mut(name).expect("defined").scheme = scheme;
+        }
+        // Code of earlier inputs that gives a function a resource, unless
+        // redefined now: the function has to take one still.
+        self.gives.retain(|user, _| match user {
+            User::Global(name) => !defined.contains(name) && !self.removed.contains(name),
+            User::Trait(name) => !traits_now.contains(name),
+            User::Now | User::Stored => true,
+        });
+        for (user, given) in &self.gives {
+            for given in given {
+                let (f, param) = given;
+                // One its type no longer has is no value's.
+                let known = self.globals.get(f);
+                if known.is_some_and(|g| *param >= g.scheme.params.len()) || self.refusal(given).is_none() {
+                    continue;
+                }
+                let stmt = program.stmts.iter().find(|s| self.defines(&s.kind, f));
+                self.pos = stmt.or(program.stmts.first()).map_or(self.pos, |s| s.pos);
+                let (user, instead) = match user {
+                    User::Global(name) => {
+                        let user = user_name(name);
+                        let instead = format!(": redefine {user} too, in the same input");
+                        (user, instead)
+                    }
+                    User::Trait(name) => (
+                        format!("trait {name}"),
+                        format!(": redefine trait {name} too, in the same input"),
+                    ),
+                    User::Now | User::Stored => ("code of an earlier input".into(), String::new()),
+                };
+                return Err(format!(
+                    "{f} would not take a resource, but {user} gives it one{instead}"
+                ));
+            }
+        }
+        for given in std::mem::take(&mut self.given) {
+            // A drop's is kept below, whoever gives it.
+            if given.user != User::Now && !given.f.ends_with(".drop") {
+                let gives = self.gives.entry(given.user.clone()).or_default();
+                gives.insert((given.f.clone(), given.param));
+            }
+            self.keep_drops((given.f, given.param));
+        }
+        // A function defined again may make resources its old code did not.
+        for given in self.gives.values().flatten().cloned().collect::<Vec<_>>() {
+            self.keep_drops(given);
         }
         // A type that changes takes the code that uses it along: its values
         // and the functions that make or look into them.
@@ -2477,25 +2560,49 @@ impl Checker {
     /// fresh unknowns for its type parameters, and fresh effect nodes for
     /// its effect parameters (see [`crate::effects`]).
     fn instantiate(&mut self, scheme: &Scheme, name: &str) -> Ty {
-        let first = self.subst.len() as u32;
-        let ty = self.instantiate_types(scheme);
-        let chosen = (0..scheme.params.len()).map(|param| Instance {
-            f: name.into(),
-            param,
-            ty: Ty::Var(first + param as u32),
-            pos: self.pos,
-            value: false,
-        });
-        self.instances.extend(chosen);
+        let (ty, vars) = self.instantiate_types(scheme);
+        self.note_instances(name, &vars, Use::Call);
         self.instantiate_effects(&ty, scheme, name, true)
     }
 
     /// [`Checker::instantiate`] for a trait's method, whichever impl's
-    /// runs: its scheme, not a default method of the same name. It is lent
-    /// all it is given, so that can be a resource.
+    /// runs: its scheme, not a default method of the same name. The value
+    /// it is called on, whose type is the first type parameter, is lent, so
+    /// that can be a resource.
     fn instantiate_trait_method(&mut self, scheme: &Scheme, name: &str) -> Ty {
-        let ty = self.instantiate_types(scheme);
+        let (ty, vars) = self.instantiate_types(scheme);
+        self.note_instances(name, &vars, Use::Trait);
         self.instantiate_effects(&ty, scheme, name, false)
+    }
+
+    /// Note that the generic function `name` is used, as `how`, with the
+    /// type arguments `args`.
+    fn note_instances(&mut self, name: &str, args: &[Ty], how: Use) {
+        // A trait's method is lent what its first is the type of.
+        let first = usize::from(how == Use::Trait);
+        if args.len() <= first {
+            return;
+        }
+        let f: Rc<str> = name.into();
+        let user = self.user_now();
+        let noted = args.iter().enumerate().skip(first).map(|(param, ty)| Instance {
+            f: f.clone(),
+            param,
+            ty: ty.clone(),
+            pos: self.pos,
+            how,
+            user: user.clone(),
+        });
+        self.instances.extend(noted);
+    }
+
+    /// Whose the code being checked is. Only code in functions runs again
+    /// later.
+    fn user_now(&self) -> User {
+        match self.fns.is_empty() {
+            true => User::Now,
+            false => self.user.clone(),
+        }
     }
 
     fn instantiate_effects(&mut self, ty: &Ty, scheme: &Scheme, name: &str, provisional: bool) -> Ty {
@@ -2588,9 +2695,10 @@ impl Checker {
         Ty::func_eff(ps, ret, Eff::Node(node))
     }
 
-    fn instantiate_types(&mut self, scheme: &Scheme) -> Ty {
+    /// A fresh copy of `scheme`'s type, and the type arguments in it.
+    fn instantiate_types(&mut self, scheme: &Scheme) -> (Ty, Vec<Ty>) {
         if scheme.params.is_empty() {
-            return scheme.ty.clone();
+            return (scheme.ty.clone(), Vec::new());
         }
         let vars: Vec<Ty> = scheme.params.iter().map(|_| self.fresh()).collect();
         for (var, bounds) in vars.iter().zip(scheme.bounds.iter()) {
@@ -2598,7 +2706,7 @@ impl Checker {
                 self.oblige(var, bound);
             }
         }
-        replace_params(&scheme.ty, &vars)
+        (replace_params(&scheme.ty, &vars), vars)
     }
 
     /// Note that `ty` must have the trait `trait_name`: checked once the
@@ -2608,12 +2716,7 @@ impl Checker {
             ty: ty.clone(),
             trait_name: trait_name.clone(),
             pos: self.pos,
-            // Only code in functions runs again later.
-            user: if self.fns.is_empty() {
-                User::Now
-            } else {
-                self.user.clone()
-            },
+            user: self.user_now(),
             generics: self.generics.clone(),
             bounds: self.bounds.clone(),
         });
@@ -2894,7 +2997,7 @@ impl Checker {
                         static_fn: false,
                         owns: Rc::new([]),
                         slots: None,
-                        refuses: Rc::new([]),
+                        moves: Rc::new([]),
                         changes: None,
                         layout: false,
                         requires: Rc::new([]),
@@ -3713,7 +3816,7 @@ impl Checker {
                     static_fn: false,
                     owns: Rc::new([]),
                     slots: m.slots.clone(),
-                    refuses: Rc::new([]),
+                    moves: Rc::new([]),
                     changes: None,
                     layout: false,
                     requires: Rc::new([]),
@@ -4774,7 +4877,6 @@ impl Checker {
     /// right with that type a resource: it moves each value once, say. So
     /// each function is checked again for each of its type parameters.
     fn check_given(&mut self, program: &Block) -> Checked<()> {
-        let mut moves: BTreeMap<TypeParam, Moves> = BTreeMap::new();
         let defs: Vec<(&Rc<str>, &FnDef)> = program
             .stmts
             .iter()
@@ -4806,10 +4908,10 @@ impl Checker {
             };
             // Its functions' types are solved: each use gets nodes of its own.
             trial.effects.provisional.clear();
-            for (name, def) in &defs {
-                for param in 0..trial.globals[*name].scheme.params.len() {
-                    moves.insert(((*name).clone(), param), trial.moves(name, def, param));
-                }
+            for (name, def) in defs {
+                let params = 0..trial.globals[name].scheme.params.len();
+                let moves = params.map(|param| trial.moves(name, def, param)).collect();
+                trial.globals.get_mut(name).expect("defined").moves = moves;
             }
             self.globals = trial.globals;
             self.types = trial.types;
@@ -4818,28 +4920,12 @@ impl Checker {
             self.impls = trial.impls;
             self.owners = trial.owners;
         }
-        // What one passes on to a function that cannot take it, it cannot
-        // take either; until that finds no more.
-        loop {
-            let refused: Vec<(TypeParam, Rc<str>)> = moves
-                .iter()
-                .filter_map(|(param, asks)| {
-                    let asks = asks.as_ref().ok()?;
-                    let ask = asks.iter().find(|ask| self.refusal(ask, &moves).is_some())?;
-                    let why = match ask.value {
-                        true => as_value(&ask.f),
-                        false => format!("it passes one to {}, which cannot", ask.f),
-                    };
-                    Some((param.clone(), self.why_at(ask.pos, &why)))
-                })
-                .collect();
-            if refused.is_empty() {
-                break;
-            }
-            moves.extend(refused.into_iter().map(|(param, why)| (param, Err(why))));
-        }
-        for given in std::mem::take(&mut self.given) {
-            if let Some(why) = self.refusal(&given, &moves) {
+        for given in &self.given {
+            let refusal = match given.how {
+                Use::Call => self.refusal(&(given.f.clone(), given.param)),
+                how => Some(not_called(&given.f, how)),
+            };
+            if let Some(why) = refusal {
                 self.pos = given.pos;
                 let ty = self.display(&given.ty);
                 let instead = match &*given.f {
@@ -4852,27 +4938,36 @@ impl Checker {
                 ));
             }
         }
-        for (name, _) in defs {
-            let global = self.globals.get_mut(name).expect("defined");
-            global.refuses = (0..global.scheme.params.len())
-                .map(|param| moves[&(name.clone(), param)].as_ref().err().cloned())
-                .collect();
-        }
         Ok(())
     }
 
-    /// Why the function of `given` cannot take that resource, if it cannot,
-    /// as `moves` says for this input's functions.
-    fn refusal(&self, given: &Instance, moves: &BTreeMap<TypeParam, Moves>) -> Option<Rc<str>> {
-        if given.value {
-            return Some(as_value(&given.f).into());
+    /// Why the type parameter `given` cannot stand for a resource, if it
+    /// cannot.
+    fn refusal(&self, given: &TypeParam) -> Option<Rc<str>> {
+        self.refusal_from(given, &mut BTreeSet::new())
+    }
+
+    /// [`Checker::refusal`], unless it is that of one in `seen`: functions
+    /// can call each other. Adds what it asked to `seen`; that is all that
+    /// the code reaches if there is no refusal.
+    fn refusal_from(&self, given: &TypeParam, seen: &mut BTreeSet<TypeParam>) -> Option<Rc<str>> {
+        if !seen.insert(given.clone()) {
+            return None;
         }
-        if let Some(known) = moves.get(&(given.f.clone(), given.param)) {
-            return known.as_ref().err().cloned();
+        let (f, param) = given;
+        if *param >= MAX_RESOURCE_PARAMS {
+            return Some(format!("only its first {MAX_RESOURCE_PARAMS} type parameters can be one").into());
         }
-        match self.globals.get(&given.f)?.refuses.get(given.param) {
-            Some(refusal) => refusal.clone(),
-            None => Some("it is an impl's, and a generic type's impl cannot (not yet)".into()),
+        // A resource's drop that is not defined takes anything.
+        match self.globals.get(f)?.moves.get(*param) {
+            Some(Ok(asks)) => {
+                let mut asks = asks.iter();
+                let ask = asks.find(|ask| self.refusal_from(&ask.given, seen).is_some())?;
+                Some(ask.why.clone())
+            }
+            Some(Err(why)) => Some(why.clone()),
+            // Not checked: an impl's.
+            None => Some(not_called(f, Use::Trait)),
         }
     }
 
@@ -4893,10 +4988,25 @@ impl Checker {
             .and_then(|()| self.function(def, &ty))
             .and_then(|()| self.check_instances())
             .and_then(|()| self.impls_take_no_resource());
-        match checked {
-            Ok(()) => Ok(std::mem::take(&mut self.given)),
-            Err(why) => Err(self.why_at(self.pos, &why)),
+        if let Err(why) = checked {
+            return Err(self.why_at(self.pos, &why));
         }
+        let given = std::mem::take(&mut self.given);
+        let ask = |given: Instance| match given.how {
+            Use::Call => Ok(Ask {
+                why: self.why_at(given.pos, &format!("it passes one to {}, which cannot", given.f)),
+                given: (given.f, given.param),
+            }),
+            how => Err(self.why_at(
+                given.pos,
+                &format!(
+                    "it passes one to {}, which cannot: {}",
+                    given.f,
+                    not_called(&given.f, how)
+                ),
+            )),
+        };
+        given.into_iter().map(ask).collect()
     }
 
     /// `why`, found at `pos`, as the reason a function cannot take a
@@ -6106,7 +6216,9 @@ impl Checker {
                 self.note_read(name);
                 let first = self.instances.len();
                 let ty = self.var(name)?;
-                self.instances[first..].iter_mut().for_each(|i| i.value = true);
+                self.instances[first..]
+                    .iter_mut()
+                    .for_each(|i| i.how = Use::Value);
                 ty
             }
             Expr::Unary(op, operand) => {
@@ -6595,14 +6707,14 @@ impl Checker {
         })
     }
 
-    /// `name { fields, ..base }`. Without a base, `defaults` gets the
-    /// fields left out that have one.
+    /// `name { fields, ..base }`. Without a base, `filled` gets the fields
+    /// left out that have a default.
     fn record(
         &mut self,
         name: &Rc<str>,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
-        defaults: &OnceCell<Fields>,
+        filled: &OnceCell<Filled>,
     ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
             return self.case_with_fields(name, fields, base);
@@ -6635,17 +6747,10 @@ impl Checker {
         if info.class && !info.resource && info.params > 0 {
             self.class_args.push(ty.clone());
         }
-        // Its drop runs without a call: for these type arguments too.
-        let drop: Rc<str> = format!("{name}.drop").into();
-        if info.resource && self.globals.contains_key(&drop) {
-            let chosen = vars.iter().enumerate().map(|(param, ty)| Instance {
-                f: drop.clone(),
-                param,
-                ty: ty.clone(),
-                pos: self.pos,
-                value: false,
-            });
-            self.instances.extend(chosen);
+        // Its drop runs without a call: for these type arguments too. A
+        // later input may be what defines it.
+        if info.resource && !vars.is_empty() {
+            self.note_instances(&format!("{name}.drop"), &vars, Use::Call);
         }
         for (field, value) in fields {
             let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
@@ -6679,19 +6784,26 @@ impl Checker {
                     .defaults
                     .iter()
                     .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
-                let filled = defaults.get_or_init(|| {
-                    defaulted
+                let filled = filled.get_or_init(|| Filled {
+                    defaults: defaulted
                         .map(|(f, value)| {
                             let constant = value.constant(&|_| true).expect("checked where it is defined");
                             (f.clone(), At::new(value.pos, constant))
                         })
-                        .collect()
+                        .collect(),
+                    resources: match info.resource {
+                        true => vars.iter().map(|_| Cell::default()).collect(),
+                        false => TypeArgs::default(),
+                    },
                 });
-                for (field, value) in filled {
+                for (i, ty) in vars.iter().enumerate().take(filled.resources.len()) {
+                    self.type_args.push((ty.clone(), filled.resources.clone(), i));
+                }
+                for (field, value) in &filled.defaults {
                     let (_, field_ty) = def.iter().find(|(f, _)| f == field).expect("its own field");
                     self.expect(value, field_ty, &format!("the field {field}"))?;
                 }
-                if let Some(missing) = left_out(&def, fields.iter().chain(filled)) {
+                if let Some(missing) = left_out(&def, fields.iter().chain(&filled.defaults)) {
                     return Err(format!(
                         "{name} needs {missing} too (or ..other to copy the rest from another {name})"
                     ));
@@ -8312,17 +8424,13 @@ fn moved_error(name: &str, pos: Pos) -> String {
     )
 }
 
-/// Why the generic function `f` cannot be a value where a type argument is
-/// a resource.
-fn as_value(f: &str) -> String {
-    format!("only a call gives it one, so call it in a function: fn(x) {{ {f}(x) }}")
-}
-
-/// Whether `new`, a function defined again, cannot take a resource where
-/// `old` could.
-fn refuses_more(old: &Global, new: &Global) -> bool {
-    let mut both = old.refuses.iter().zip(new.refuses.iter());
-    both.any(|(old, new)| old.is_none() && new.is_some())
+/// Why the generic function `f`, used as `how` and not called by its own
+/// name, cannot take a resource there.
+fn not_called(f: &str, how: Use) -> Rc<str> {
+    match how {
+        Use::Trait => "it is a trait's method, and those cannot (not yet)".into(),
+        _ => format!("only a call gives it one, so call it in a function: fn(x) {{ {f}(x) }}").into(),
+    }
 }
 
 fn lent_error(name: &str) -> String {

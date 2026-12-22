@@ -143,6 +143,9 @@ pub struct Object {
     /// Whether it is a resource's: one owner, and a `drop` that runs when
     /// the owner is done with it.
     pub resource: bool,
+    /// For a generic resource, its type parameters (as bits) that stand
+    /// for resources, for its `drop`.
+    pub resources: u64,
 }
 
 impl Object {

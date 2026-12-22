@@ -225,3 +225,12 @@ closing guarded
 closing boxed
 closing b
 3 Some("s")
+---
+[4] [4]
+0 [4]
+["two"] ["two"]
+0 ["two"]
+closing b
+[1] [1]
+0 [1]
+closing a

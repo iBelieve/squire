@@ -76,7 +76,7 @@ pub enum Expr {
     Interp(Vec<Piece>),
     /// `Name { field: value, ..base }`, and the fields left out that have
     /// defaults, with those (the checker fills them in).
-    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Fields>),
+    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Filled>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -102,8 +102,29 @@ pub enum Form {
 /// Values for a record's fields, by name.
 pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
-/// The bit of the type parameter `i` in [`Owns`]. A function has at most 64
-/// that can stand for resources.
+/// What the checker fills in where a record, class or resource is made.
+#[derive(Debug, Default)]
+pub struct Filled {
+    /// The fields left out, with their defaults.
+    pub defaults: Fields,
+    /// For a generic resource, whether each of its type arguments is a
+    /// resource.
+    pub resources: TypeArgs,
+}
+
+impl Filled {
+    /// The fields left out of `filled`'s, if the checker filled any in.
+    pub fn defaults(filled: &OnceCell<Filled>) -> &[(Rc<str>, At<Expr>)] {
+        filled.get().map_or(&[], |filled| &filled.defaults)
+    }
+}
+
+/// How many of a function's type parameters can stand for resources: the
+/// first ones, each a bit in [`Owns`]. The checker refuses one for others.
+pub const MAX_RESOURCE_PARAMS: usize = 64;
+
+/// The bit of the type parameter `i` in [`Owns`]; none if it cannot stand
+/// for a resource ([`MAX_RESOURCE_PARAMS`]).
 pub fn param_bit(i: usize) -> u64 {
     1u64.checked_shl(i as u32).unwrap_or(0)
 }
@@ -119,6 +140,15 @@ pub struct Owns {
     pub always: bool,
     /// If any of these type parameters (as bits) stands for one.
     pub params: u64,
+}
+
+/// Those of `args` (as bits) that are resources, in a call where the type
+/// parameters `resources` are.
+pub fn resource_args(args: &[Cell<Owns>], resources: u64) -> u64 {
+    args.iter()
+        .enumerate()
+        .filter(|(_, owns)| owns.get().given(resources))
+        .fold(0, |bits, (i, _)| bits | param_bit(i))
 }
 
 impl Owns {
@@ -173,11 +203,9 @@ impl Args {
     /// The type parameters (as bits) of the function it calls that stand
     /// for resources, in a call where those in `resources` do.
     pub fn resources(&self, resources: u64) -> u64 {
-        let given = self.resources.get().into_iter().flat_map(|owns| owns.iter());
-        given
-            .enumerate()
-            .filter(|(_, owns)| owns.get().given(resources))
-            .fold(0, |bits, (i, _)| bits | param_bit(i))
+        self.resources
+            .get()
+            .map_or(0, |args| resource_args(args, resources))
     }
 
     /// Whether any names its parameter.

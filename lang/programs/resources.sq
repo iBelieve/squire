@@ -490,3 +490,24 @@ fn go() {
 }
 go()
 print(twice(3), wrap("s"))
+---
+// A generic resource's drop knows which of its type arguments are
+// resources, so it copies the others' values as any code does.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Pair<A, B> { file: A, n: B }
+fn Pair<A, B>.drop(self) -> Nil {
+    let ns = [self.n]
+    let same = ns
+    print(ns, same)
+    let files: List<A> = []
+    var others: List<B> = []
+    others.push(self.n)
+    print(files.len(), others)
+}
+fn pair<A, B>(own file: A, own n: B) -> Pair<A, B> { Pair { file: file, n: n } }
+{
+    let _made = Pair { file: File { name: "a" }, n: 1 }
+    let _passed = pair(File { name: "b" }, "two")
+    let _plain = pair(3, 4)
+}

@@ -5773,7 +5773,7 @@ fn generic_functions_take_resources_they_move_once() {
             "{named}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(b.name())"
         )),
         [
-            "type error: line 7: Box.name cannot take a resource (File): it is an impl's, and a generic type's impl cannot (not yet)"
+            "type error: line 7: Box.name cannot take a resource (File): it is a trait's method, and those cannot (not yet)"
         ]
     );
     assert_eq!(
@@ -5791,7 +5791,153 @@ fn generic_functions_take_resources_they_move_once() {
             "fn same<T>(own x: T) -> T { let y = (x, x); y.0 }",
         ]),
         [
-            "type error: same would no longer take a resource, but go uses it: redefine it too, in the same input"
+            "type error: same would not take a resource, but go gives it one: redefine go too, in the same input"
+        ]
+    );
+}
+
+/// A trait's method has type parameters of its own, and the impls' are not
+/// checked with a resource.
+#[test]
+fn trait_methods_take_no_resource_for_their_own_type_parameters() {
+    let code = "resource File { n: Int }\ntrait Dup { fn dup<U>(self, x: U) -> List<U> }\nimpl Dup for Int { fn dup<U>(self, _x: U) -> List<U> { [] } }";
+    let err = |more: &str| eval(&[&format!("{code}\n{more}")]);
+    assert_eq!(
+        err("fn go<T: Dup>(t: T) -> Int { t.dup(2).len() }\nprint(go(1))")[4..],
+        ["0"]
+    );
+    assert_eq!(
+        err("fn go<T: Dup>(t: T) -> Nil { let _ = t.dup(File { n: 1 }) }"),
+        [
+            "type error: line 4: Dup.dup cannot take a resource (File): it is a trait's method, and those cannot (not yet)"
+        ]
+    );
+    assert_eq!(
+        err("fn go<T: Dup, U>(t: T, x: U) -> Nil { let _ = t.dup(x) }\ngo(1, 2)\ngo(1, File { n: 1 })"),
+        [
+            "type error: line 6: go cannot take a resource (File): on line 4, it passes one to Dup.dup, which cannot: it is a trait's method, and those cannot (not yet)"
+        ]
+    );
+    let keep = "trait Keep { fn keep<U>(self, x: U) -> Int }";
+    assert_eq!(
+        eval(&[&format!(
+            "{keep}\nfn go<T: Keep>(t: T) -> Int {{ t.keep([1].iter()) }}"
+        )]),
+        [
+            "type error: line 2: generic functions cannot take an Iter (Iter<Int>): an Iter is used where it is made"
+        ]
+    );
+}
+
+/// What gives a function a resource is checked against the function as it
+/// is now, in whichever input either was defined.
+#[test]
+fn functions_that_were_given_resources_take_them_still() {
+    let file = "resource File { n: Int }";
+    let same = "fn same<T>(own x: T) -> T { x }";
+    let copies = "fn same<T>(own x: T) -> T { let y = (x, x); y.0 }";
+    // Only what gives it one minds, and not once it is redefined too.
+    assert_eq!(
+        eval(&[file, same, "fn go() { print(same(1)) }", copies, "go()"]),
+        ["1"]
+    );
+    assert_eq!(
+        eval(&[
+            file,
+            same,
+            "fn go() { print(same(File { n: 1 }).n) }",
+            &format!("{copies}\nfn go() {{ print(same(2)) }}"),
+            "go()"
+        ]),
+        ["2"]
+    );
+    // Through a function that is not redefined.
+    assert_eq!(
+        eval(&[
+            file,
+            same,
+            "fn pass<T>(own x: T) -> T { same(x) }",
+            "fn go() { print(pass(File { n: 1 }).n) }",
+            copies
+        ]),
+        [
+            "type error: pass would not take a resource, but go gives it one: redefine go too, in the same input"
+        ]
+    );
+    // Put right, those that pass it one can take one again.
+    assert_eq!(
+        eval(&[
+            file,
+            copies,
+            "fn pass<T>(own x: T) -> T { same(x) }",
+            same,
+            "print(pass(File { n: 3 }).n)"
+        ]),
+        ["3"]
+    );
+    // A drop defined after what makes its resource, or once one is there.
+    let guard = "resource Guard<T> { held: List<T> }";
+    let takes = "fn Guard<T>.drop(self) -> Nil { print(self.held.len()) }";
+    let drop = "fn Guard<T>.drop(self) -> Nil { let _xs = self.held }";
+    let refused =
+        ["type error: Guard.drop would not take a resource, but code of an earlier input gives it one"];
+    let make = "fn make<T>(own x: T) -> Guard<T> { Guard { held: [x] } }";
+    assert_eq!(
+        eval(&[
+            file,
+            guard,
+            "fn go() { let _g = Guard { held: [File { n: 1 }] } }",
+            drop
+        ]),
+        refused
+    );
+    assert_eq!(
+        eval(&[file, guard, make, "let g = make(File { n: 1 })", drop]),
+        refused
+    );
+    assert_eq!(
+        eval(&[
+            file,
+            guard,
+            takes,
+            "let g = Guard { held: [File { n: 1 }] }",
+            drop
+        ]),
+        refused
+    );
+    assert_eq!(
+        eval(&[file, guard, make, "fn go() { let _g = make(1) }", takes, "go()"]),
+        ["1"]
+    );
+}
+
+/// Which type parameters stand for resources is kept in 64 bits.
+#[test]
+fn only_the_first_64_type_parameters_take_a_resource() {
+    let types: Vec<String> = (0..66).map(|i| format!("T{i}")).collect();
+    let params: Vec<String> = (0..66).map(|i| format!("own _x{i}: T{i}")).collect();
+    let call = |at: usize| {
+        let args: Vec<String> = (0..66)
+            .map(|i| {
+                if i == at {
+                    "File { n: 1 }".into()
+                } else {
+                    i.to_string()
+                }
+            })
+            .collect();
+        eval(&[&format!(
+            "resource File {{ n: Int }}\nfn many<{}>({}) -> Int {{ 1 }}\nprint(many({}))",
+            types.join(", "),
+            params.join(", "),
+            args.join(", ")
+        )])
+    };
+    assert_eq!(call(63)[2..], ["1"]);
+    assert_eq!(
+        call(64),
+        [
+            "type error: line 3: many cannot take a resource (File): only its first 64 type parameters can be one"
         ]
     );
 }

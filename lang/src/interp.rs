@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
-    Target, TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Stmt,
+    StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
 use crate::check::built_in_case;
@@ -860,11 +860,8 @@ impl Interp {
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
-                        // Its type arguments are not known here: if it
-                        // holds a resource, one may be.
-                        let owns = object.fields.borrow().iter().any(|(_, v)| v.holds_resource());
-                        let resources = if owns { u64::MAX } else { 0 };
-                        let dropped = self.call_once(&f, vec![Value::Object(object.clone())], resources);
+                        let this = vec![Value::Object(object.clone())];
+                        let dropped = self.call_once(&f, this, object.resources);
                         if first.is_ok() {
                             first = dropped.map(drop);
                         }
@@ -1569,14 +1566,14 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Record(name, fields, base, defaults) => {
+            Expr::Record(name, fields, base, filled) => {
                 let case_fields = self.types.case_fields.get(name);
                 let order = case_fields
                     .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
+                for (field, expr) in fields.iter().chain(Filled::defaults(filled)) {
                     let value = match self.take(expr, env).await {
                         Ok(value) => value,
                         Err(flow) => {
@@ -1615,6 +1612,9 @@ impl Interp {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
                         resource: self.types.resources.contains(name),
+                        resources: filled
+                            .get()
+                            .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
                     }))
                 } else {
                     Value::record(name.clone(), out.into())
