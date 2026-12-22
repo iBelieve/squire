@@ -64,7 +64,7 @@ let KEYWORDS = Set.from([
     "yield", "break", "continue", "true", "false", "nil",
 ].iter())
 
-let UNKNOWN_ESCAPE = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\ or \\0)"
+let UNKNOWN_ESCAPE = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\, \\0 or \\u{{200d}})"
 let BAD_CHAR = "a character is one character between quotes: 'a', '\\n' or '\\''"
 
 class Lexer {
@@ -196,7 +196,7 @@ fn Lexer.newline(self) {
 fn Lexer.word(self) {
     let start = self.i
     self.i = self.word_end(self.i)
-    let word = self.source.byte_slice(start, self.i)
+    let word = self.source.byte_slice(start, end: self.i)
     var n = 0
     while self.peek(n) == u8(' ') || self.peek(n) == u8('\t') {
         n += 1
@@ -321,17 +321,17 @@ fn Lexer.number(self) -> Result<Tok, SyntaxError> {
     if radix != 10 {
         self.i += 2
         self.i = self.word_end(self.i)
-        let text = self.source.byte_slice(start, self.i)
-        return Ok(IntLit(self.parse(text, text.byte_slice(2, text.byte_len()), radix)?))
+        let text = self.source.byte_slice(start, end: self.i)
+        return Ok(IntLit(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
     }
     self.skip_digits()
     if self.peek(0) == u8('.') && self.peek(1).is_ascii_digit() && !self.after_dot() {
         self.i += 1
         self.skip_digits()
-        return Ok(FloatLit(float(self.source.byte_slice(start, self.i).replace("_", ""))))
+        return Ok(FloatLit(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
     }
-    let text = self.source.byte_slice(start, self.i)
-    Ok(IntLit(self.parse(text.replace("_", ""), text, 10)?))
+    let text = self.source.byte_slice(start, end: self.i)
+    Ok(IntLit(self.parse(text: text.replace(from: "_", to: ""), digits: text, 10)?))
 }
 
 /// The character an escape stands for: `b` came after a backslash.
@@ -348,14 +348,34 @@ fn escape(b: U8) -> Option<Char> {
     }
 }
 
+/// The character an escape stands for, after its backslash.
 fn Lexer.escaped(self) -> Result<Char, SyntaxError> {
-    match escape(self.peek(0)) {
-        Some(c) => {
-            self.i += 1
-            Ok(c)
-        }
+    let b = self.peek(0)
+    self.i += 1
+    match if b == u8('u') { self.numbered() } else { escape(b) } {
+        Some(c) => Ok(c),
         None => Err(self.error(UNKNOWN_ESCAPE)),
     }
+}
+
+/// The rest of `\u{200d}` after its `u`: a character by its number, in hex.
+fn Lexer.numbered(self) -> Option<Char> {
+    if self.peek(0) != u8('{') || self.peek(1) == u8('}') {
+        return None
+    }
+    self.i += 1
+    var n = 0
+    while self.peek(0) != u8('}') {
+        let b = self.peek(0)
+        // More than the last character stays so, however many digits follow.
+        if !char(b).is_ascii_hexdigit() || n > 0x10ffff {
+            return None
+        }
+        n = n * 16 + digit(b)
+        self.i += 1
+    }
+    self.i += 1
+    if n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { None } else { Some(char(n)) }
 }
 
 /// The rest of a character, after its first quote.
@@ -431,12 +451,12 @@ fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     match code_end(self.source, from) {
         None => Err(self.error("this string's {{ has no closing }} on its line")),
         Some(end) => {
-            let raw = self.source.byte_slice(from, end)
+            let raw = self.source.byte_slice(start: from, end)
             let text = raw.trim()
             if text == "" {
                 return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
             }
-            let skipped = self.source.byte_slice(start, from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
+            let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
             self.i = end + 1
             Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
         }
@@ -460,8 +480,17 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
                 depth -= 1
             }
             '\'' => {
-                if i + 1 < end {
-                    i += if source.byte_at(i + 1) == u8('\\') { 3 } else { source.char_at_byte(i + 1).len_utf8() + 1 }
+                // A character: `'}'`, `'\''` or `'\u{7d}'`.
+                if i + 1 < end && source.byte_at(i + 1) == u8('\\') {
+                    i += 3
+                    while i < end && source.byte_at(i) != u8('\'') && source.byte_at(i) != u8('\n') {
+                        i += 1
+                    }
+                    if i >= end || source.byte_at(i) == u8('\n') {
+                        return None
+                    }
+                } else if i + 1 < end {
+                    i += source.char_at_byte(i + 1).len_utf8() + 1
                 }
             }
             '"' => {
@@ -484,7 +513,7 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
 /// others what they hold too.
 fn toks(source: Str) -> Result<List<Str>, Str> {
     match Tokens.lex(source, 1) {
-        Ok(tokens) => Ok(tokens.iter().map(fn(t) { shown(t, source.byte_slice(int(t.pos), int(t.end))) }).to_list()),
+        Ok(tokens) => Ok(tokens.iter().map(fn(t) { shown(t, source.byte_slice(start: int(t.pos), end: int(t.end))) }).to_list()),
         Err(e) => Err(e.message),
     }
 }
@@ -519,6 +548,15 @@ test "characters" {
     assert_eq(toks("'a' '\\n' '\\'' 'é' \"{{'}}'}}\"")?, ["char a", "char \n", "char '", "char é", "1:21['}}']", "eof"])
     for bad in ["''", "'ab'", "'a", "'\\q'", "'\n'"] {
         assert(is_refused(bad), "{bad} should not lex")
+    }
+}
+
+test "characters by their number" {
+    assert_eq(toks("'\\u{{7d}}' \"\\u{{1F600}}\"")?, ["char }}", "str 😀", "eof"])
+    // The code in a string ends at its own brace.
+    assert_eq(toks("\"{{'\\u{{7d}}'}}\"")?, ["1:3['\\u{{7d}}']", "eof"])
+    for bad in ["'\\u{{}}'", "'\\u{{d800}}'", "'\\u{{110000}}'", "'\\u{{+41}}'", "'\\u41'", "'\\u{{41'"] {
+        assert_eq(toks(bad), Err(UNKNOWN_ESCAPE))
     }
 }
 

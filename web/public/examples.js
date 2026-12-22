@@ -33,12 +33,12 @@ export const EXAMPLES = {
   ],
 
   errors: [
-    `fn divide(a: Int, b: Int) -> Result<Int, Str> {
-  if b == 0 { Err("cannot divide {a} by zero") } else { Ok(a / b) }
+    `fn divide(total: Int, by: Int) -> Result<Int, Str> {
+  if by == 0 { Err("cannot divide {total} by zero") } else { Ok(total / by) }
 }`,
     `fn average(xs: List<Int>) -> Result<Int, Str> {
   let total = xs.iter().sum()
-  divide(total, xs.len())
+  divide(total, by: xs.len())
 }`,
     `fn report(xs: List<Int>) -> Result<Str, Str> {
   let avg = average(xs)?

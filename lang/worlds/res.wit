@@ -56,6 +56,8 @@ interface api {
   run: func();
   /// The total of the host's `t`, lent.
   peek: func(t: borrow<tally>) -> u32;
+  /// The same, once other tasks had a turn.
+  peek-later: async func(t: borrow<tally>) -> u32;
   /// Keep the host's `t`, after adding 100: its total.
   keep: func(t: tally) -> u32;
   /// A new tally of the host's, given back to it.
