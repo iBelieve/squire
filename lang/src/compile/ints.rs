@@ -86,6 +86,14 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
             f.emit(I::Call(func));
         }
         Shl | Shr => {
+            // By a number known to be in range, there is nothing to check.
+            if let Some(k) = f.take_constant() {
+                f.emit(I::I64Const(k));
+                if (0..i64::from(width.bits())).contains(&k) {
+                    shift_bits(f, op, width);
+                    return Ok(());
+                }
+            }
             let func = shift(c, op, width, by)?;
             f.emit(I::Call(func));
         }
@@ -108,6 +116,17 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
         (BinOp::Add | BinOp::Sub, _) if let Some(k) = f.take_constant() => {
             if k == 0 {
                 return true;
+            }
+            // Two numbers, as code put in place of a call can have: one.
+            if let Some(a) = f.take_constant() {
+                let sum = match op {
+                    BinOp::Add => a.checked_add(k),
+                    _ => a.checked_sub(k),
+                };
+                f.emit(I::I64Const(sum.unwrap_or(a)));
+                if sum.is_some() {
+                    return true;
+                }
             }
             let (a, out) = (f.scratch(ValType::I64, 0), f.scratch(ValType::I64, 1));
             f.emit(I::LocalTee(a));
@@ -381,18 +400,23 @@ fn shift(c: &mut Compiler, op: BinOp, width: Width, by: Width) -> Result<u32, St
             f.close();
             f.emit(I::LocalGet(0));
             f.emit(I::LocalGet(1));
-            match op {
-                BinOp::Shl => {
-                    f.emit(I::I64Shl);
-                    normalize(f, width);
-                }
-                // A signed value is sign-extended: the sign fills in.
-                _ if width.signed() => f.emit(I::I64ShrS),
-                _ => f.emit(I::I64ShrU),
-            }
+            shift_bits(f, op, width);
             Ok(())
         },
     )
+}
+
+/// Shift by fewer bits than `width` has.
+fn shift_bits(f: &mut FnGen, op: BinOp, width: Width) {
+    match op {
+        BinOp::Shl => {
+            f.emit(I::I64Shl);
+            normalize(f, width);
+        }
+        // A signed value is sign-extended: the sign fills in.
+        _ if width.signed() => f.emit(I::I64ShrS),
+        _ => f.emit(I::I64ShrU),
+    }
 }
 
 /// `-a`: only on signed types.
