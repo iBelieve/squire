@@ -615,6 +615,8 @@ static CODES: &[Code] = &[
             "would change type from",
             "would change, but",
             "would go, its trait no longer having it",
+            "would go, its type no longer having a byte layout",
+            "would change the Bytes it is given",
         ],
     },
     Code {
@@ -715,6 +717,14 @@ static CODES: &[Code] = &[
             "ignores nothing",
             "only what always fits",
         ],
+    },
+    Code {
+        name: "endless-while-let",
+        title: "a while let whose pattern always fits",
+        explain: "while let ends the first time its value does not fit the pattern, so a pattern that fits\n\
+                  every value never ends it. Match a case, or use while true.\n\n\
+                  while let Some(part) = body.read()? { print(part) }",
+        patterns: &["so the while let would never end"],
     },
     Code {
         name: "control-flow",

@@ -92,3 +92,30 @@ print(u8('€'))
 ---
 var b = bytes(1048575)
 b.push_str("ab")
+---
+// Texts of each length, equal and not in each place: long ones compare
+// 8 bytes at a time.
+let base = "abcdefghijklmnopqrstuvwxyz"
+for n in 0..27 {
+    let text = base.byte_slice(0, n)
+    assert(text == "{text}", "{n} bytes are the same")
+    for at in 0..n {
+        let other = "{base.byte_slice(0, at)}!{base.byte_slice(at + 1, n)}"
+        assert(text != other, "{n} bytes differ at {at}")
+        assert(base.find(other) == None, "{n} bytes, not found for byte {at}")
+    }
+    assert("-{text}-".contains(text), "{n} bytes are found")
+}
+// A match on texts looks at the length, then the first byte, then all.
+fn which(s: Str) -> Int {
+    match s { "" => 0, "a" => 1, "b" => 2, "é" => 3, "è" => 4, "long enough" => 5, "long enougH" => 6, _ => -1 }
+}
+for s in ["", "a", "b", "c", "é", "è", "ê", "long enough", "long enougH", "Long enough", "long"] {
+    print(which(s))
+}
+// A text in a loop is one string, and changing a copy leaves it alone.
+for i in 0..3 {
+    var b = bytes("same")
+    b[0] = u8(65 + i)
+    print(b.utf8(), "same", bytes("same") == b)
+}

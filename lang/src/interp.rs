@@ -1386,6 +1386,37 @@ impl Interp {
                 }
                 Value::Nil
             }
+            Expr::WhileLet(pattern, value_expr, body) => {
+                loop {
+                    let (subject, lends) = self.subject(value_expr, env).await?;
+                    let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                        // What does not fit ends here, and so does the loop.
+                        if !lends {
+                            self.drop_value(subject)?;
+                        }
+                        break;
+                    };
+                    drop(subject);
+                    self.drop_all(unbound)?;
+                    let scope = Some(scope);
+                    let mut ended = match self.block(body, &scope).await {
+                        Ok(value) => self.drop_value(value),
+                        Err(flow) => Err(flow),
+                    };
+                    if !matches!(ended, Err(Flow::Error(_)))
+                        && let Some(scope) = &scope
+                        && let Err(e) = self.drop_scope(scope)
+                    {
+                        ended = Err(e);
+                    }
+                    match ended {
+                        Ok(()) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
             Expr::For(name, iter, body) => {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
@@ -1552,30 +1583,12 @@ impl Interp {
                 }
             },
             Expr::Match(subject_expr, arms) => {
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm.
-                let lends = match &subject_expr.node {
-                    Expr::Var(name) => !is_owned(name, env),
-                    expr => is_place(expr),
-                };
-                let subject = match lends {
-                    true => self.expr(subject_expr, env).await?,
-                    false => self.take(subject_expr, env).await?,
-                };
+                let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
-                    let scope = Scope::new(env.clone());
-                    let mut unbound = Vec::new();
-                    if self.matches(&arm.pattern, &subject, &scope, &mut unbound) {
-                        if lends {
-                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
-                            *scope.lent.borrow_mut() = names;
-                        } else {
-                            // Resources the pattern does not name end here;
-                            // those it names are the arm's.
-                            drop(subject);
-                            self.drop_all(unbound)?;
-                        }
+                    if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        drop(subject);
+                        self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
@@ -1599,9 +1612,6 @@ impl Interp {
         })
     }
 
-    /// Whether `value` fits `pattern`; if it does, its names are defined
-    /// in `scope`, and the parts holding resources that it does not name
-    /// are added to `unbound`, in order.
     /// Evaluate a call.
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
@@ -1664,6 +1674,47 @@ impl Interp {
         })
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    async fn subject(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<(Value, bool), Flow> {
+        let lends = match &expr.node {
+            Expr::Var(name) => !is_owned(name, env),
+            expr => is_place(expr),
+        };
+        let value = match lends {
+            true => self.expr(expr, env).await?,
+            false => self.take(expr, env).await?,
+        };
+        Ok((value, lends))
+    }
+
+    /// If `subject` fits `pattern`: a scope with the pattern's names (lent
+    /// if `lends`), and the resources it does not name, which end now
+    /// (none if it lends). Those it names are the scope's.
+    fn fits(
+        &self,
+        pattern: &Pattern,
+        subject: &Value,
+        lends: bool,
+        env: &Option<Env>,
+    ) -> Option<(Env, Vec<Value>)> {
+        let scope = Scope::new(env.clone());
+        let mut unbound = Vec::new();
+        if !self.matches(pattern, subject, &scope, &mut unbound) {
+            return None;
+        }
+        if lends {
+            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+            *scope.lent.borrow_mut() = names;
+            unbound.clear();
+        }
+        Some((scope, unbound))
+    }
+
+    /// Whether `value` fits `pattern`; if it does, its names are defined
+    /// in `scope`, and the parts holding resources that it does not name
+    /// are added to `unbound`, in order.
     fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env, unbound: &mut Vec<Value>) -> bool {
         match (pattern, value) {
             (Pattern::Any, value) => {

@@ -58,7 +58,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 12] = [
+const NEVER_RETURN: [u32; 13] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -71,6 +71,7 @@ const NEVER_RETURN: [u32; 12] = [
     rt::func::fail_too_long_in,
     rt::func::fail_slice,
     rt::func::fail_slice_in,
+    rt::func::fail_byte_at,
 ];
 
 /// A list a loop walks: its local and struct type, and the local that is
@@ -209,6 +210,22 @@ impl FnGen {
         self.code.push(i);
         if fails {
             self.code.push(I::Unreachable);
+        }
+    }
+
+    /// Take back an integer constant, if the code so far ends with one (an
+    /// integer's, or a character's made an integer).
+    pub(super) fn take_constant(&mut self) -> Option<i64> {
+        match self.code[..] {
+            [.., I::I64Const(n)] => {
+                self.code.pop();
+                Some(n)
+            }
+            [.., I::I32Const(n), I::I64ExtendI32U] => {
+                self.code.truncate(self.code.len() - 2);
+                Some(i64::from(n as u32))
+            }
+            _ => None,
         }
     }
 
@@ -1689,6 +1706,32 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
+            Expr::WhileLet(pattern, value, body) => {
+                let ty = self.ty(c, value);
+                let s = self.local(c.val(&ty));
+                let done = self.open(I::Block(BlockType::Empty));
+                let top = self.open(I::Loop(BlockType::Empty));
+                let lends = self.subject(c, value)?;
+                self.emit(I::LocalSet(s));
+                let misfit = self.open(I::Block(BlockType::Empty));
+                self.loops.push((done, top, self.frames.len()));
+                self.scopes.push(Vec::new());
+                self.frames.push(Vec::new());
+                let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
+                self.scopes.pop();
+                self.loops.pop();
+                result?;
+                self.close_frame(c)?;
+                self.br(top);
+                self.close();
+                // What does not fit ends here, and so does the loop.
+                if !lends && c.checker.affine(&ty) {
+                    self.drop_all(c, &[(s, ty)], true)?;
+                }
+                self.close();
+                self.close();
+                self.emit(I::I32Const(0));
+            }
             Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
@@ -1841,26 +1884,22 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the value.
-                let lends = self.lends(subject);
-                match lends {
-                    true => self.expr(c, subject)?,
-                    false => self.take(c, subject)?,
-                }
+                let lends = self.subject(c, subject)?;
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
-                for arm in arms {
+                let taken = self.local(ValType::I32);
+                for (i, arm) in arms.iter().enumerate() {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
-                    let unbound =
-                        self.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
-                    // Resources the pattern does not name end here; those
-                    // it names are the arm's.
-                    self.drop_all(c, &unbound, true)?;
+                    self.chosen(c, taken, i, next, |f, c| {
+                        let unbound =
+                            f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                        // Resources the pattern does not name end here;
+                        // those it names are the arm's.
+                        f.drop_all(c, &unbound, true)
+                    })?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
@@ -1877,12 +1916,49 @@ impl FnGen {
         Ok(())
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, c: &mut Compiler, subject: &Expr) -> Result<bool, String> {
+        let lends = self.lends(subject);
+        match lends {
+            true => self.expr(c, subject)?,
+            false => self.take(c, subject)?,
+        }
+        Ok(lends)
+    }
+
+    /// One round of a `while let`, in a scope and a frame of its own: match
+    /// the value in the local `s`, going to `misfit` if it does not fit,
+    /// and run `body`.
+    #[allow(clippy::too_many_arguments)]
+    fn while_let_body(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        s: u32,
+        ty: &Ty,
+        lends: bool,
+        misfit: u32,
+        body: &Block,
+    ) -> Gen {
+        // Resuming in the body, its names have their values already.
+        self.resumable(c, false, None, |f, c| {
+            let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
+            f.drop_all(c, &unbound, true)
+        })?;
+        self.block(c, body)?;
+        let ty = self.block_ty(c, body);
+        self.discard(c, &ty)
+    }
+
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let (at, make) = c.m.text(s.as_bytes());
+        let (number, at, text) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(number as i32));
         self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::Call(make));
+        self.emit(I::Call(text));
     }
 
     /// The value of the name `name`, of type `ty`.
@@ -1952,13 +2028,20 @@ impl FnGen {
             .iter()
             .position(|(n, _)| **n == *name)
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
-        self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
+            (Some(body), Some(Expr::Nil)) => {
+                let value = c.constant_case(base, body.ty, tag as i32, true);
+                self.emit(I::GlobalGet(value));
+            }
             (Some(body), Some(value)) => {
+                self.emit(I::I32Const(tag as i32));
                 self.take(c, value)?;
                 self.emit(I::StructNew(body.ty));
             }
-            (None, None) => self.emit(I::StructNew(base)),
+            (None, None) => {
+                let value = c.constant_case(base, base, tag as i32, false);
+                self.emit(I::GlobalGet(value));
+            }
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
         Ok(())
@@ -2258,9 +2341,9 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        self.emit(I::I32Const(1));
         match (&cases[1].1, &rcases[1].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
+                self.emit(I::I32Const(1));
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2269,7 +2352,10 @@ impl FnGen {
                 });
                 self.emit(I::StructNew(*rst));
             }
-            _ => self.emit(I::StructNew(rbase)),
+            _ => {
+                let none = c.constant_case(rbase, rbase, 1, false);
+                self.emit(I::GlobalGet(none));
+            }
         }
         self.leave(c)
     }
@@ -2368,6 +2454,22 @@ impl FnGen {
                 self.br_if(fail);
             }
             Pattern::Str(text) => {
+                // Most texts differ in length, or in their first byte: no
+                // call for those.
+                self.emit(I::LocalGet(s));
+                self.emit(I::ArrayLen);
+                self.emit(I::I32Const(text.len() as i32));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
+                let Some(&first) = text.as_bytes().first() else {
+                    return Ok(());
+                };
+                self.emit(I::LocalGet(s));
+                self.emit(I::I32Const(0));
+                self.emit(I::ArrayGetU(rt::ty::bytes));
+                self.emit(I::I32Const(first.into()));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
                 self.emit(I::LocalGet(s));
                 self.text(c, text);
                 self.emit(I::Call(rt::func::str_eq));
