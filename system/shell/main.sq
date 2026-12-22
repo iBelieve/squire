@@ -55,7 +55,7 @@ let HELP = [
     "  write FILE TEXT   save TEXT as FILE's newest version",
     "  mkdir PATH        make a folder",
     "  rm PATH           remove a file or empty folder",
-    "  mv PATH NEWPATH   move a file or folder, in place of a file there",
+    "  mv PATH NEWPATH   move a file or folder; mv --replace replaces a file there",
     "  versions FILE     a file's versions and labels",
     "  revert FILE N     make version N the newest again",
     "components:",

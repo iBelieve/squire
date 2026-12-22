@@ -66,10 +66,11 @@ interface Files {
     /// Remove the file, or empty folder, `path`.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
-    /// Move the file or folder `old_path` to `new_path`, both inside it. In
-    /// one step, a file replaces a file that is there, which goes with its
-    /// versions, and a folder replaces an empty one.
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str>
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, which goes with its versions, and a folder
+    /// replaces an empty one.
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
 
     resource File
 

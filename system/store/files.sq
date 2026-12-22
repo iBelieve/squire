@@ -170,10 +170,11 @@ pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
     store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
 }
 
-/// Move the file or folder `from` to `to`, in place of a file there, or an
-/// empty folder if `from` is a folder.
-pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Nil, Str> {
+/// Move the file or folder `from` to `to`, where nothing can be. Unless
+/// `replace`: then it takes the place of a file there, or of an empty folder
+/// if `from` is a folder.
+pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -> Result<Nil, Str> {
     store.change(fn() {
-        store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry)
+        store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })
 }

@@ -95,8 +95,8 @@ provide squire:storage/Files {
         remove(store()?, self.place.join(path)?)
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
-        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
     }
 
     resource File { place: Place }

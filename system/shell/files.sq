@@ -63,11 +63,19 @@ pub fn rm(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    if args.len() != 2 {
-        return Err("takes a path and its new one")
+    let replace = args.len() == 3 && args[0] == "--replace"
+    if args.len() != 2 && !replace {
+        return Err("takes a path and its new one, and --replace before them to replace a file")
     }
-    place.rename(from: args[0], to: args[1])?
-    Ok([])
+    let from = args[args.len() - 2]
+    let to = args[args.len() - 1]
+    match place.rename(from, to, replace) {
+        Ok(_) => Ok([]),
+        Err(why) => {
+            let files = place.open_file(from, false).is_ok() && place.open_file(to, false).is_ok()
+            Err(if files && !replace { "{why}: mv --replace {from} {to} replaces it" } else { why })
+        }
+    }
 }
 
 pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -123,7 +131,9 @@ test "commands on files say how they are used" {
     assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
     assert_eq(cat(place, []), Err("takes a file"))
     assert_eq(write(place, []), Err("takes a file and its text"))
-    assert_eq(mv(place, ["a"]), Err("takes a path and its new one"))
+    let mv_usage = "takes a path and its new one, and --replace before them to replace a file"
+    assert_eq(mv(place, ["a"]), Err(mv_usage))
+    assert_eq(mv(place, ["--force", "a", "b"]), Err(mv_usage))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
     assert_eq(cat(place, ["a"]), Err("there is no storage"))

@@ -113,9 +113,9 @@ pub fn Place.remove(self, path: Str) -> Result<Nil, Str> {
     self.steps[top].folder.remove(path)
 }
 
-pub fn Place.rename(self, from: Str, to: Str) -> Result<Nil, Str> {
+pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str> {
     let top = self.top()?
-    self.steps[top].folder.rename(old_path: from, new_path: to)
+    self.steps[top].folder.rename(old_path: from, new_path: to, replace)
 }
 
 // Which step is the folder the shell is in.
