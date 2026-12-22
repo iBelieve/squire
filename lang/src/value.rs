@@ -1,8 +1,8 @@
 //! Values, and how they print.
 
-use crate::ast::FnDef;
+use crate::ast::{CaseName, FnDef};
 use crate::interp::Env;
-use crate::package::own_name;
+use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
@@ -203,8 +203,8 @@ impl Held {
 
     /// The `fields` of the case `case` of the enum `owner`: a record named
     /// as the one that stands for them in WIT (`ShapeRect`).
-    pub fn with_fields(owner: &str, case: &str, fields: Fields) -> Rc<Held> {
-        let value = Value::record(format!("{owner}{case}").into(), fields);
+    pub fn with_fields(case: &CaseName, fields: Fields) -> Rc<Held> {
+        let value = Value::record(case.full().replace('.', "").into(), fields);
         Held::named(value)
     }
 
@@ -453,7 +453,7 @@ impl Value {
                 out.push(']');
             }
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
-            Value::Record(record) => write_fields(&record.name, record, out, depth, lists),
+            Value::Record(record) => write_fields(own_name(&record.name), record, out, depth, lists),
             Value::Tuple(tuple) => {
                 if depth > MAX_RECORD_DEPTH {
                     out.push_str("(...)");
@@ -511,12 +511,12 @@ impl Value {
                 }
                 out.push_str(" }");
             }
-            Value::Case(name, None) => out.push_str(own_name(name)),
+            Value::Case(name, None) => out.push_str(case_name(name)),
             Value::Case(name, Some(value)) => {
                 if let Some(record) = value.fields() {
-                    return write_fields(name, record, out, depth, lists);
+                    return write_fields(case_name(name), record, out, depth, lists);
                 }
-                let name = own_name(name);
+                let name = case_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
                     return;
@@ -534,7 +534,6 @@ impl Value {
 /// Write `name { field: value, ... }`: a record, or a case with named
 /// fields.
 fn write_fields(name: &str, record: &Record, out: &mut String, depth: u32, lists: u32) {
-    let name = own_name(name);
     if depth > MAX_RECORD_DEPTH {
         _ = write!(out, "{name} {{ ... }}");
         return;
@@ -731,9 +730,9 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
-        // A case's name stands for it.
+        // A case's own name stands for it.
         Value::Case(name, held) => {
-            let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
+            let hash = hash_mix(hash, hash_bytes(0, case_name(name).as_bytes()));
             match held.as_ref().and_then(|held| held.fields()) {
                 Some(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
                 None => each(&mut held.iter().map(|held| held.value()), hash)?,
@@ -879,12 +878,12 @@ mod tests {
             name: "Point".into(),
             fields: Box::new([
                 ("x".into(), Value::Int(1)),
-                ("y".into(), Value::Case("None".into(), None)),
+                ("y".into(), Value::Case("Option.None".into(), None)),
             ]),
             owns: false,
         }));
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
-        let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
+        let some = Value::Case("Option.Some".into(), Some(Held::new(Value::str("a"))));
         assert_eq!(some.display(), r#"Some("a")"#);
         assert_eq!(Value::of_int(Width::S8, -1).unwrap().repr(), "-1");
         assert_eq!(

@@ -37,7 +37,7 @@
 // graph's last step has run, init lets go of its instances: those that were
 // spawned keep running in tasks of their own, and the rest stop.
 use squire:init/Kernel
-use @/graph/{Action, Graph, Source, Wire}
+use @/graph/{Action, Graph, Wire}
 
 // The graph to follow unless init's arguments name others.
 let DEFAULT_GRAPH = "system/boot.graph"
@@ -140,16 +140,16 @@ resource Place {
 // Do one step.
 fn System.take(self, action: Action, components: Components) -> Result<Nil, Str> {
     match action {
-        Load { name, path } => self.define(name, components.load(path)?, components),
-        Compose { name, socket, plugs } => {
+        .Load { name, path } => self.define(name, components.load(path)?, components),
+        .Compose { name, socket, plugs } => {
             let fused = self.compose(socket, plugs, components)?
             self.define(name, components.add(fused), components)
         }
-        Start { name, component, links, restart } => {
+        .Start { name, component, links, restart } => {
             let index = self.component(component)?
             self.start(name, components.all[index], links, restart)
         }
-        Run { instance, args } => {
+        .Run { instance, args } => {
             let at = self.place(instance)?
             if !self.places[at].absent {
                 self.places[at].instance.run([instance] + args).map_err(fn(e) { "{instance} failed: {e}" })?
@@ -157,15 +157,15 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
             }
             Ok(nil)
         }
-        Spawn { instance, args } => self.spawn(instance, args),
-        SpawnWith { instance, path } => match Kernel.read(path) {
+        .Spawn { instance, args } => self.spawn(instance, args),
+        .SpawnWith { instance, path } => match Kernel.read(path) {
             Ok(text) => self.spawn(instance, [text]),
             Err(e) => {
                 print("{instance} does not run: {e}")
                 Ok(nil)
             }
         },
-        KeepCompiled(instance) => {
+        .KeepCompiled(instance) => {
             let at = self.place(instance)?
             if !self.places[at].absent {
                 Kernel.keep_compiled(self.places[at].instance).map_err(fn(e) { "cannot keep compiled code in {instance}: {e}" })?
@@ -218,20 +218,20 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
         let import_name = link.find_import(imports).map_err(fn(e) { "{why}: {e}" })?
         linked.push(Link { name: import_name, provider: self.provider(link)? })
     }
-    let (instance, started) = match Instance.start(name, component, linked, if restart { Restart } else { Stop }) {
+    let (instance, started) = match Instance.start(name, component, linked, if restart { .Restart } else { .Stop }) {
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
     }
     let (absent, result) = match started {
-        Running => {
+        .Running => {
             print(started_line(name, links, restart))
             (false, Ok(nil))
         }
-        Absent(reason) => {
+        .Absent(reason) => {
             print("left out {name}: {reason}")
             (true, Ok(nil))
         }
-        Failed(reason) => (false, Err("{why}: {reason}")),
+        .Failed(reason) => (false, Err("{why}: {reason}")),
     }
     self.places.push(Place { name: name, instance: instance, absent: absent })
     result
@@ -240,10 +240,10 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
 // Who provides what `link` links, for the kernel.
 fn System.provider(self, link: Wire) -> Result<Provider, Str> {
     match link.source {
-        FromKernel => Ok(BuiltIn),
-        FromDevice(device) => Ok(Device(device)),
-        FromNothing => Ok(Nothing),
-        FromInstance(name) => Ok(ExportOf(self.places[self.place(name)?].instance.share()?)),
+        .FromKernel => Ok(.BuiltIn),
+        .FromDevice(device) => Ok(.Device(device)),
+        .FromNothing => Ok(.Nothing),
+        .FromInstance(name) => Ok(.ExportOf(self.places[self.place(name)?].instance.share()?)),
     }
 }
 
@@ -335,17 +335,17 @@ fake Kernel {
         var line = "start {name} = {component.name}"
         for link in links {
             line += match link.provider {
-                BuiltIn => ", {link.name} <- kernel",
-                Device(device) => ", {link.name} <- device {device}",
-                ExportOf(instance) => ", {link.name} <- {instance.name}",
-                Nothing => ", {link.name} <- nothing",
+                .BuiltIn => ", {link.name} <- kernel",
+                .Device(device) => ", {link.name} <- device {device}",
+                .ExportOf(instance) => ", {link.name} <- {instance.name}",
+                .Nothing => ", {link.name} <- nothing",
             }
         }
-        asked.push(if on_trap == Restart { "{line}, restart" } else { line })
+        asked.push(if on_trap == .Restart { "{line}, restart" } else { line })
         let started = match name {
-            "gone" => Absent("no device"),
-            "bad" => Failed("it trapped"),
-            _ => Running,
+            "gone" => Started.Absent("no device"),
+            "bad" => Started.Failed("it trapped"),
+            _ => Started.Running,
         }
         Ok((Kernel.instance(name), started))
     }
@@ -462,7 +462,7 @@ test "a graph that is not there, or does not parse, is one failure" {
 }
 
 test "an instance's line says how it is linked" {
-    let links = [Wire { import_name: "clock", source: FromKernel }, Wire { import_name: "pong", source: FromInstance("p") }]
+    let links = [Wire { import_name: "clock", source: .FromKernel }, Wire { import_name: "pong", source: .FromInstance("p") }]
     assert_eq(started_line("ping", links, false), "started ping: clock <- kernel, pong <- p")
     assert_eq(started_line("ping", links, true), "started ping (restarts if it traps): clock <- kernel, pong <- p")
     assert_eq(started_line("ping", [], true), "started ping (restarts if it traps), with no links")

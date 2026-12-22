@@ -121,6 +121,7 @@ impl FnGen {
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Var(_)
+            | Expr::Case(_)
             | Expr::Fn(_) => false,
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().any(|i| self.has_sites(c, i)),
             Expr::Unary(_, x) | Expr::Await(x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
@@ -273,6 +274,7 @@ impl FnGen {
         let (name, first) = match e {
             Expr::Call(callee, args, _) => match &callee.node {
                 Expr::Var(name) => (name.clone(), args.given.first()),
+                Expr::Case(_) => return false,
                 callee => return suspends(&self.ty(c, callee)),
             },
             Expr::Method(receiver, name, _, chosen) => match &*chosen.borrow() {

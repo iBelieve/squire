@@ -30,9 +30,9 @@ pub record Place {
 /// The folder of `zone`.
 pub fn Place.of(zone: Zone) -> Result<Place, Str> {
     Ok(match zone {
-        System => Place { zone: zone, folder: ZONES, entry: "system", name: "System" },
-        User => Place { zone: zone, folder: ZONES, entry: "user", name: "Files" },
-        App(app) => {
+        .System => Place { zone: zone, folder: ZONES, entry: "system", name: "System" },
+        .User => Place { zone: zone, folder: ZONES, entry: "user", name: "Files" },
+        .App(app) => {
             check_app_name(app)?
             Place { zone: zone, folder: "{ZONES}/apps", entry: app, name: app }
         }
@@ -73,9 +73,9 @@ fn too_long<T>() -> Result<T, Str> {
 /// The labels a new file in it gets.
 pub fn Zone.labels(self) -> List<Str> {
     match self {
-        System => ["system"],
-        User => ["private"],
-        App(name) => ["app:{name}"],
+        .System => ["system"],
+        .User => ["private"],
+        .App(name) => ["app:{name}"],
     }
 }
 
@@ -116,7 +116,7 @@ fn fails(place: Result<Place, Str>) -> Bool {
 }
 
 test "places are inside their zone" {
-    let user = Place.of(User)?
+    let user = Place.of(.User)?
     let note = user.join("Documents/note.txt")?
     assert_eq(note.path(), "/squire/zones/user/Documents/note.txt")
     assert_eq((note.name, note.is_zone(), user.is_zone()), ("note.txt", false, true))
@@ -129,8 +129,8 @@ test "places are inside their zone" {
 }
 
 test "apps have names that fit in a label" {
-    assert_eq(Place.of(App("notes"))?.join("a")?.path(), "/squire/zones/apps/notes/a")
+    assert_eq(Place.of(.App("notes"))?.join("a")?.path(), "/squire/zones/apps/notes/a")
     for name in ["", "../user", "a:b", "notes\nsystem", "tab\there"] {
-        assert(fails(Place.of(App(name))), "'{name}' is no app's name")
+        assert(fails(Place.of(.App(name))), "'{name}' is no app's name")
     }
 }
