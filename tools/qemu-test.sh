@@ -38,7 +38,8 @@
 # Squire, each a component that squire-mkimage compiled to WebAssembly GC
 # code (modules as components). Then system/tests/crash.graph runs a
 # component that traps on purpose in Winch's code, three ways
-# (system/tests/crash.wat): Winch's code raises traps by faulting, so the
+# (system/tests/crash.wat), and another in Cranelift's, seven ways
+# (system/tests/crash-gc.wat): native code raises traps by faulting, so the
 # kernel hands each fault to Wasmtime, which reports the trap the
 # instruction raised. Init and the services boot.graph starts come
 # precompiled in the boot image (Cranelift's code, compiled on the host);
@@ -215,6 +216,7 @@ for graph in "${test_graphs[@]}"; do
     esac
 done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
+image_files+=("system/tests/crash-gc.wasm=$root/system/tests/crash-gc.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 # A fresh disk for every test.
@@ -300,7 +302,7 @@ PY
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through, and presses the power button.
 typist() {
-    wait_for_line "wasm: init failed: 14 steps failed" || return 0
+    wait_for_line "wasm: init failed: 21 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -735,8 +737,32 @@ expected=(
     "wasm: memory trapped: wasm trap: out of bounds memory access"
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
-    "wasm: init failed: 14 steps failed"
-    "wasm: compiled 13 components, found 1 in the compile cache, 0 on disk and 12 precompiled in the boot image"
+    # The same in Cranelift's code, with traps from reading through null.
+    "wasm: Winch cannot compile crash-gc ("
+    "wasm: compiled crash-gc ("
+    "[init] started gc-unreachable: console <- kernel"
+    "[init] started gc-memory: console <- kernel"
+    "[init] started gc-divide: console <- kernel"
+    "[init] started gc-null-struct: console <- kernel"
+    "[init] started gc-null-call: console <- kernel"
+    "[init] started gc-empty-entry: console <- kernel"
+    "[init] started gc-recursion: console <- kernel"
+    "[gc-unreachable] trapping with unreachable"
+    "wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    "[gc-memory] trapping with a load past the end of memory"
+    "wasm: gc-memory trapped: wasm trap: out of bounds memory access"
+    "[gc-divide] trapping with a division by zero"
+    "wasm: gc-divide trapped: wasm trap: integer divide by zero"
+    "[gc-null-struct] trapping with a field of a null struct"
+    "wasm: gc-null-struct trapped: wasm trap: null reference"
+    "[gc-null-call] trapping with a call through a null reference"
+    "wasm: gc-null-call trapped: wasm trap: null reference"
+    "[gc-empty-entry] trapping with a call through an empty table entry"
+    "wasm: gc-empty-entry trapped: wasm trap: uninitialized element"
+    "[gc-recursion] trapping with endless recursion"
+    "wasm: gc-recursion trapped: wasm trap: call stack exhausted"
+    "wasm: init failed: 21 steps failed"
+    "wasm: compiled 14 components, found 1 in the compile cache, 0 on disk and 12 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -840,13 +866,13 @@ for name in $precompiled_names; do
     ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
 done
 # Everything else was compiled with Winch first but the GC components,
-# which Winch cannot compile (gc, the compiled fib.sq, hello, spinner,
+# which Winch cannot compile (gc, crash-gc, the compiled fib.sq, hello, spinner,
 # ping, pong, ping+pong, fetch and the Squire test client, todo-client), the TypeScript apps, which share an
 # engine precompiled with Cranelift, and some of it again with Cranelift in
 # the background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 14 && baseline == 3)) || fail "expected 3 of 14 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 15 && baseline == 3)) || fail "expected 3 of 15 components compiled to baseline code, got $baseline of $compiled"
 for name in ping pong ping+pong; do
     grep -qE "^wasm: compiled ${name//+/\\+} \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
         fail "expected $name (Squire, GC code) compiled with Cranelift"
@@ -889,7 +915,7 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 14 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 21 steps failed$/,$p' <<<"$serial")
 # The shell printed 40 random bytes, 32 to a line. Other tasks (the
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
@@ -942,7 +968,7 @@ done
 # Nothing failed but what the test graph makes fail. (That Winch cannot
 # compile the GC components was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
-    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" \
+    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile crash-gc (" -e "wasm: Winch cannot compile fib" \
         -e "wasm: Winch cannot compile todo-client (" -e "wasm: Winch cannot compile hello (" \
         -e "wasm: Winch cannot compile spinner (" -e "wasm: Winch cannot compile ping (" \
         -e "wasm: Winch cannot compile pong (" -e "wasm: Winch cannot compile ping+pong (" \
@@ -968,7 +994,21 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 [init] line 18: memory failed: trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] line 19: divide failed: trapped: wasm trap: integer divide by zero
-wasm: init failed: 14 steps failed
+wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] line 38: gc-unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+wasm: gc-memory trapped: wasm trap: out of bounds memory access
+[init] line 39: gc-memory failed: trapped: wasm trap: out of bounds memory access
+wasm: gc-divide trapped: wasm trap: integer divide by zero
+[init] line 40: gc-divide failed: trapped: wasm trap: integer divide by zero
+wasm: gc-null-struct trapped: wasm trap: null reference
+[init] line 41: gc-null-struct failed: trapped: wasm trap: null reference
+wasm: gc-null-call trapped: wasm trap: null reference
+[init] line 42: gc-null-call failed: trapped: wasm trap: null reference
+wasm: gc-empty-entry trapped: wasm trap: uninitialized element
+[init] line 43: gc-empty-entry failed: trapped: wasm trap: uninitialized element
+wasm: gc-recursion trapped: wasm trap: call stack exhausted
+[init] line 44: gc-recursion failed: trapped: wasm trap: call stack exhausted
+wasm: init failed: 21 steps failed
 wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
@@ -1069,4 +1109,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell, written in Squire, through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell, written in Squire, through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code and another seven ways in Cranelift's, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"

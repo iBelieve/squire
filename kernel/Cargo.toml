@@ -24,7 +24,7 @@ squire-engine.workspace = true
 squire-runtime.workspace = true
 squire-sched.workspace = true
 squire-virtio.workspace = true
-# custom-native-signals: Winch's code raises traps by faulting, and the
+# custom-native-signals: native code raises traps by faulting, and the
 # kernel hands the faults to Wasmtime (`wasmtime_init_traps`).
 wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model-async", "custom-native-signals"] }
 

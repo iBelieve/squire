@@ -92,11 +92,14 @@ impl Tier {
     /// The engine configuration for code of this tier: native code for
     /// `target`, or for the host if `None`. Pulley ignores the target.
     ///
-    /// Winch's code reports traps by faulting (an undefined instruction
-    /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
-    /// the kernel hands such faults to Wasmtime. Cranelift's code and
-    /// Pulley check for traps and call into Wasmtime instead, and need
-    /// nothing from the kernel.
+    /// Native code reports traps by faulting (signals-based traps): on an
+    /// undefined instruction where a trap is, or, in Cranelift's code, by
+    /// reading through null. The kernel hands such faults to Wasmtime, and
+    /// keeps the page at address 0 unmapped. Winch cannot do without.
+    /// Cranelift could call into Wasmtime for each trap instead, but that
+    /// takes 24 bytes of code for every check, up to a third of a
+    /// component's code. Pulley's interpreter reports traps itself, and
+    /// needs nothing from the kernel.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
         // Loads and stores of many of a GC array's bytes at once: what a
@@ -113,6 +116,7 @@ impl Tier {
                 if let Some(target) = target {
                     config.target(target)?;
                 }
+                config.signals_based_traps(true);
             }
             Tier::Baseline => {
                 if let Some(target) = target {
@@ -205,9 +209,8 @@ fn shared() -> Config {
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no
     // guard pages, explicit bounds checks, and memories that move when they
-    // grow. Pulley needs explicit bounds checks anyway. Without signals,
-    // Cranelift's native code raises traps by calling into Wasmtime rather
-    // than by faulting (Winch's cannot: see `Tier::config`).
+    // grow. Pulley needs explicit bounds checks anyway, and raises traps
+    // without signals; native code has them (see `Tier::config`).
     config.signals_based_traps(false);
     config.memory_reservation(0);
     config.memory_guard_size(0);

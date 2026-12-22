@@ -20,7 +20,7 @@ All of this runs on the scheduler (`../crates/sched`): init's task, the tasks in
 
 Steps 8 to 10 are the `squire-runtime` crate (`../crates/runtime`), which `squire-mkimage run` shares; `wasm.rs` gives it and the scheduler the console and the clock.
 
-Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local pointers (`wasmtime_tls_get`/`set`), and pages made executable for native code (Wasmtime's `CustomCodeMemory`). It needs no other virtual memory and no signal handlers: linear memories are plain heap allocations, and both Pulley and the compiler's native code check every access and raise traps by calling into Wasmtime, so there are no guard pages around them yet; those come with native code for every component. Fiber stacks are heap allocations too (2 MiB each, one per call in progress), without guard pages: Pulley keeps WebAssembly's own stack apart, and the native compiler's code checks its stack depth at every function entry.
+Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local pointers (`wasmtime_tls_get`/`set`), and pages made executable for native code (Wasmtime's `CustomCodeMemory`). Native code raises traps by faulting, so the exception handler hands Wasmtime the faults in its code, and the page at address 0 stays unmapped. It needs no other virtual memory: linear memories are plain heap allocations, and both Pulley and native code check the bounds of every access, so there are no guard pages around them yet. Fiber stacks are heap allocations too (2 MiB each, one per call in progress), without guard pages: Pulley keeps WebAssembly's own stack apart, and the native compiler's code checks its stack depth at every function entry.
 
 ## Layout
 

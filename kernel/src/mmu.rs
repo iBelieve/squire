@@ -8,6 +8,9 @@
 //!   unaligned accesses, which Wasmtime and its Pulley interpreter make.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
+//! - Nothing at address 0: reading through null faults. Cranelift's code
+//!   counts on that to raise some of WebAssembly's traps, such as a call
+//!   through a null function reference, without a check of its own.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
 //!   Wasmtime loads: the compiler component (milestone 7). It is read-only
@@ -44,8 +47,9 @@ unsafe extern "C" {
 
 /// Most translation tables the identity map can need: the root, a level 2
 /// table per GiB of RAM (QEMU gives us one), level 3 tables for the kernel
-/// image, and a level 3 table for each 2 MiB block of the heap that
-/// executable code was loaded into (the native compiler takes about 25).
+/// image and the unmapped page at address 0, and a level 3 table for each
+/// 2 MiB block of the heap that executable code was loaded into (the native
+/// compiler takes about 25).
 const MAX_TABLES: usize = 128;
 
 /// The identity map, once the MMU is on.
@@ -165,12 +169,17 @@ pub fn init(machine: &Machine) {
     // SAFETY: as above.
     let (exception_stack, kernel_end) = unsafe { (addr(&__exception_stack_bottom), addr(&__kernel_end)) };
     let ram = machine.ram.start..machine.ram.end & !(FRAME_SIZE - 1);
+    assert!(
+        ram.start > PAGE_SIZE,
+        "RAM at address 0, which has to stay unmapped"
+    );
     assert!(ram.start.is_multiple_of(FRAME_SIZE) && kernel_start >= ram.start && kernel_end <= ram.end);
 
     let mut space = AddressSpace::new(PoolTables { count: 0 }).expect("no memory for translation tables");
     let regions = [
-        // QEMU's `virt` machine has all its devices below RAM.
-        (0, ram.start, Permissions::DEVICE),
+        // QEMU's `virt` machine has all its devices below RAM. The first
+        // page stays unmapped, for reads through null to fault.
+        (PAGE_SIZE, ram.start, Permissions::DEVICE),
         (ram.start, kernel_start, Permissions::DATA),
         (kernel_start, text_end, Permissions::CODE),
         (rodata_start, rodata_end, Permissions::READ_ONLY),
