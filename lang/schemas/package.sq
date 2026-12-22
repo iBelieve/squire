@@ -3,6 +3,9 @@ record Package {
     /// Its name and version: "squire:fetch@0.1.0".
     package: Str
     library: List<Library> = []
+    /// Folders of Rust crates, from this one, that serve interfaces the
+    /// package uses: built and joined with it into one component.
+    rust: List<Str> = []
 }
 
 /// A library it uses.

@@ -1,0 +1,4 @@
+// For programs that talk to a terminal: editing the line that is typed,
+// and text a terminal can show safely. The program does the reading and
+// writing, over a serial port, say.
+package: "squire:terminal@0.1.0"

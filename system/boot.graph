@@ -22,6 +22,9 @@ instance pl011 = pl011 restart
     console <- kernel
     device <- kernel uart
 
+component lang = services/language/lang.wasm
+instance lang = lang restart
+
 component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance virtio-rng = virtio-rng restart
     console <- kernel
@@ -52,9 +55,6 @@ component http = services/network/http.wasm
 instance shell-http = http restart
     clock <- kernel
     egress <- shell-egress
-
-component lang = services/language/lang.wasm
-instance lang = lang restart
 
 component todo = services/todo/todo.wasm
 instance todo = todo restart
