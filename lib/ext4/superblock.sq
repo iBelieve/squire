@@ -76,8 +76,8 @@ pub fn Superblock.read<D: Disk>(disk: D) -> Result<Superblock, Str> {
         inodes_per_group: int(raw.u32_le(0x28)),
         inode_size: int(raw.u16_le(0x58)),
         descriptor_size: if wide { int(raw.u16_le(0xfe)) } else { 32 },
-        uuid: raw.slice(start: 0x68, end: 0x78),
-        label: label(raw.slice(start: 0x78, end: 0x88)),
+        uuid: raw[0x68..0x78],
+        label: label(raw[0x78..0x88]),
     }
     superblock.check(size)?
     Ok(superblock)
@@ -145,7 +145,7 @@ fn label(field: Bytes) -> Str {
     while end < field.len() && field[end] != 0 {
         end += 1
     }
-    field.slice(start: 0, end).utf8().unwrap_or("")
+    field[0..end].utf8().unwrap_or("")
 }
 
 test "features this cannot read are named" {

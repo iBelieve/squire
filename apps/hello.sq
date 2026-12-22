@@ -13,7 +13,7 @@ fn greetee(args: List<Str>) -> Str {
     if args.len() < 2 {
         return "world"
     }
-    args.slice(start: 1, end: args.len()).join(" ")
+    args[1..args.len()].join(" ")
 }
 
 // The nth Fibonacci number, counted up from 0 and 1.

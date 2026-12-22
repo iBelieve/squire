@@ -102,7 +102,7 @@ fn start(place: Place, args: List<Str>) -> Result<(Instance, Str, Str), Str> {
 // The arguments of the instance `name`'s `run`: its name, then what follows
 // the file in `args`.
 fn argv(name: Str, args: List<Str>) -> List<Str> {
-    [name] + args.slice(start: 1, end: args.len())
+    [name] + args[1..args.len()]
 }
 
 pub fn stop(spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {

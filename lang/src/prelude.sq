@@ -73,7 +73,7 @@ fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
     var at = 0
     while at < all.len() {
         let end = if n < all.len() - at { at + n } else { all.len() }
-        yield all.slice(start: at, end: end)
+        yield all[at..end]
         at = end
     }
 }

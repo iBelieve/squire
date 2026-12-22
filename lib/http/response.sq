@@ -137,7 +137,7 @@ pub fn ResponseReader.response(self) -> Response {
 pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
     match more {
         Some(data) => {
-            self.pending = self.pending.slice(start: self.at, end: self.pending.len()) + data
+            self.pending = self.pending[self.at..self.pending.len()] + data
             self.at = 0
             while self.step()? {}
             Ok(nil)
@@ -256,7 +256,7 @@ fn ResponseReader.keep(self, n: Int) -> Bool {
 fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
     match line_end(self.pending, self.at) {
         Some(end) => {
-            let line = decode(self.pending.slice(start: self.at, end: end))
+            let line = decode(self.pending[self.at..end])
             self.at = end + 2
             Ok(Some(line))
         }
@@ -295,7 +295,7 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     }
     // An older server closes it, unless asked not to.
     self.open = parts[0] == "HTTP/1.1"
-    self.reason = parts.slice(start: 2, end: max(2, parts.len())).join(" ")
+    self.reason = parts[2..max(2, parts.len())].join(" ")
     self.next = Header
     Ok(nil)
 }

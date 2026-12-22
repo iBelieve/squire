@@ -47,3 +47,8 @@ x ["y"] None Fast Options { depth: 4, tags: ["a"] } (1, -2.5) 3 { a "b" {c}
 10
 z woke short
 ["z", "b"]
+---
+[2, 3, 9] [1, 2, 3, 4] [] [4] 3 Some("bc")
+2 b+c
+Some("dbcd")
+error: slice: 3..1 is not within 0..4

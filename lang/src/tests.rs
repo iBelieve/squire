@@ -377,6 +377,10 @@ fn calls_name_their_arguments() {
             "name this argument of slice, as start: ... (start and end are of one type",
         ),
         (
+            "\"abc\"[0..1]",
+            "s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)",
+        ),
+        (
             "[1, 2].push(item: 1)",
             "push has no names for its arguments: leave out item:",
         ),
@@ -419,6 +423,7 @@ fn calls_name_their_arguments() {
             e if e.contains("should be") => "type-mismatch",
             e if e.contains("no function named") => "undefined",
             e if e.contains("at most") => code,
+            e if e.contains("s.byte_slice") => "string-units",
             e if e.contains("as trait T says") => "trait-rules",
             _ => "argument-names",
         };

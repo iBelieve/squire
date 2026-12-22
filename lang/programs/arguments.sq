@@ -156,3 +156,14 @@ fn sleepy(turns: Int = 2, note: Str = "z") -> Str {
 fn pause() -> Int { await yield_now(); 4 }
 print(await sleepy(), await sleepy(turns: await pause(), note: "woke"), await sleepy(note: "short"))
 print(await at_once([fn() { await sleepy() }, fn() { await sleepy(note: "b") }]))
+---
+// `xs[a..b]` is short for a slice: a list of its own.
+let xs = [1, 2, 3, 4]
+var part = xs[1..3]
+part.push(9)
+print(part, xs, xs[0..0], xs[xs.len() - 1..xs.len()], xs[1..4][1], bytes("abcd")[1..3].utf8())
+print([[1], [2, 3]][1..2][0].len(), "a b c".split(" ")[1..3].join("+"))
+var bs = bytes("abcd")
+bs[0] = bs[1..4][2]
+print(bs.utf8())
+print(xs[3..1])

@@ -23,7 +23,7 @@
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
 //! range    = sum [".." sum];  sum = product {("+" | "-") product}
 //! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
-//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME ["(" args ")"] | "." INT | "?"}
+//! postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 //! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
 //!          | "fn" "(" params ")" ["->" type] block
@@ -1162,7 +1162,7 @@ impl Parser<'_> {
                     self.next();
                     let index = self.expr()?;
                     self.expect(&Tok::RBracket)?;
-                    At::new(pos, Expr::Index(Box::new(expr), Box::new(index)))
+                    At::new(pos, indexed(expr, index))
                 }
                 Tok::Dot => {
                     self.next();
@@ -1610,6 +1610,23 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         builtin: Some(name),
     };
     At::new(pos, Expr::Fn(Rc::new(def)))
+}
+
+/// `base[index]`: an item, or with a range written there a part, which is
+/// short for `base.slice(start: a, end: b)`. On its own, so that nested
+/// expressions take less stack.
+#[inline(never)]
+fn indexed(base: At<Expr>, index: At<Expr>) -> Expr {
+    let base = Box::new(base);
+    match index.node {
+        Expr::Range(start, end) => {
+            let name = |e: &At<Expr>, name: &str| Some(At::new(e.pos, name.into()));
+            let names = vec![name(&start, "start"), name(&end, "end")];
+            let args = Args::new(vec![*start, *end], names);
+            Expr::Method(base, "slice".into(), args, Default::default())
+        }
+        _ => Expr::Index(base, Box::new(index)),
+    }
 }
 
 #[cfg(test)]

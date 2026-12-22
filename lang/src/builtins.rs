@@ -639,7 +639,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: true,
         compile: compiled::slice,
-        doc: "xs.slice(start: a, end: b)   items a to b (not included) of a list or Bytes",
+        doc: "xs.slice(start: a, end: b)   items a to b (not included) of a list or Bytes, also written xs[a..b]",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
