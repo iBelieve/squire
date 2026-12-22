@@ -448,6 +448,62 @@ mod tests {
         assert_eq!(library, ["ok    geometry/lib.sq: library"]);
     }
 
+    /// What the globals and the test hold ends with it, both ways.
+    #[test]
+    fn resources_end_with_the_test() {
+        let code = "resource R { name: Str }\nfn R.drop(self) { print(\"drop {self.name}\") }\nlet global = R { name: \"global\" }";
+        let shown = one(
+            code,
+            "let _r = R { name: \"local\" }\nprint(global.name)\nassert(false, \"no\")",
+        );
+        assert!(!shown.contains("differ"), "{shown}");
+        let shown = one(code, "let _r = R { name: \"local\" }\nprint(global.name)");
+        assert_eq!(shown, "ok    : t");
+    }
+
+    #[test]
+    fn a_difference_between_the_two_is_told() {
+        let ran = |printed: &[&str], error: Option<&str>| Ran {
+            printed: printed.iter().map(|s| s.to_string()).collect(),
+            failure: error.map(|message| Failure {
+                message: message.into(),
+                line: 1,
+                within: Vec::new(),
+                note: None,
+                limit: false,
+            }),
+        };
+        let compiled = |printed: &[&str], error: Option<&str>| {
+            (
+                printed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                error.map(String::from),
+            )
+        };
+        assert_eq!(difference(&ran(&["a"], None), &compiled(&["a"], None)), None);
+        assert_eq!(difference(&ran(&[], Some("e")), &compiled(&[], Some("e"))), None);
+        let told = |a, b| difference(&a, &b).expect("they differ");
+        assert!(
+            told(ran(&[], None), compiled(&[], Some("trap")))
+                .ends_with("it passed; compiled, it failed: trap")
+        );
+        assert!(told(ran(&["a"], None), compiled(&["b"], None)).ends_with("compiled, it printed: b"));
+    }
+
+    #[test]
+    fn json_is_one_line_a_test() {
+        let outcome = Outcome {
+            name: "a \"b\"".into(),
+            file: "x.sq".into(),
+            line: 3,
+            why: vec!["assert: no".into(), "in f, x.sq:1".into()],
+            printed: vec!["hi".into()],
+        };
+        assert_eq!(
+            outcome.json(),
+            r#"{"file":"x.sq","line":3,"test":"a \"b\"","passed":false,"why":["assert: no","in f, x.sq:1"],"printed":["hi"]}"#
+        );
+    }
+
     #[test]
     fn folders_stand_for_the_programs_in_them() {
         let lang = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
