@@ -40,6 +40,8 @@ pub struct Encoded<'a> {
     floats: Vec<f64>,
     /// The functions of the byte layout just read, to go after its record.
     pub made: Vec<Rc<FnDef>>,
+    /// Why some of them could not be made.
+    pub failed: Option<SyntaxError>,
 }
 
 /// The tokens of `source`, whose first line is number `line`.
@@ -75,6 +77,7 @@ impl<'a> Encoded<'a> {
             texts: texts.into_iter().map(Rc::from).collect(),
             floats,
             made: Vec::new(),
+            failed: None,
         }
     }
 
