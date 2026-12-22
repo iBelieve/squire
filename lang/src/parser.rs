@@ -53,6 +53,7 @@ use crate::ast::{
     StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -185,6 +186,17 @@ impl Parser<'_> {
         }
     }
 
+    /// The name of a value, which code has to be able to use: before a
+    /// colon a keyword reads as a name, but that is for fields.
+    fn value_name(&mut self) -> Parsed<Rc<str>> {
+        match self.peek() {
+            Tok::Ident(name) if lexer::keyword(name).is_some() => {
+                Err(self.error(format!("{name} is a keyword, so only a field can have that name")))
+            }
+            _ => self.name(),
+        }
+    }
+
     fn nest(&mut self) -> Parsed<()> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
@@ -278,7 +290,7 @@ impl Parser<'_> {
                     self.skip_newlines();
                     return Ok(StmtKind::Unpack(pattern, self.expr()?));
                 }
-                let name = self.name()?;
+                let name = self.value_name()?;
                 let ty = if self.eat(&Tok::Colon) {
                     Some(self.ty()?)
                 } else {
@@ -379,6 +391,7 @@ impl Parser<'_> {
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
         let mut cases = Vec::new();
+        let mut defaults = Vec::new();
         self.items(&Tok::RBrace, |p| {
             if record && !class && *p.peek() == Tok::Var {
                 return Err(p.error(format!(
@@ -397,7 +410,10 @@ impl Parser<'_> {
             names.push(item.clone());
             if record {
                 p.expect(&Tok::Colon)?;
-                fields.push((item, p.ty()?, Mutable(mutable)));
+                fields.push((item.clone(), p.ty()?, Mutable(mutable)));
+                if p.eat(&Tok::Assign) {
+                    defaults.push((item, p.expr()?));
+                }
             } else if p.eat(&Tok::LParen) {
                 let ty = p.ty()?;
                 if *p.peek() == Tok::Comma {
@@ -441,6 +457,7 @@ impl Parser<'_> {
             } else {
                 TypeBody::Enum(cases)
             },
+            defaults,
             source: self.source[start..end].into(),
             pos,
         }))
@@ -577,7 +594,7 @@ impl Parser<'_> {
             if own && !named {
                 return Err(self.error("only named functions take own parameters".into()));
             }
-            let name = self.name()?;
+            let name = self.value_name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
             }
@@ -1190,7 +1207,7 @@ impl Parser<'_> {
             fields.push((field, value));
             Ok(())
         })?;
-        Ok(At::new(pos, Expr::Record(name, fields, base)))
+        Ok(At::new(pos, Expr::Record(name, fields, base, OnceCell::new())))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.

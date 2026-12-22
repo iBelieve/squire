@@ -1,8 +1,7 @@
 //! Egress: the one way out to the network (the network milestone).
 //!
-//! It is in the `squire:net/service` world (`wit/net.wit`): it imports the
-//! network stack's sockets, the clocks and entropy, and exports
-//! `squire:net/egress`, which hands out TLS connections to hosts by name.
+//! It imports the network stack's sockets, the clocks and entropy, and
+//! exports `squire:net/egress` (`system/net.sq`), which hands out TLS connections to hosts by name.
 //! A client never gets a socket, an address, or a byte in the clear:
 //!
 //! 1. A client asks for a host by name (or IPv4 address). Egress checks it
@@ -35,14 +34,25 @@ mod grants;
 mod tls;
 
 wit_bindgen::generate!({
+    inline: "
+        package squire:egress;
+
+        world egress {
+          include squire:console/app@0.1.0;
+          import squire:clock/clock@0.1.0;
+          import squire:clock/wall-clock@0.1.0;
+          import squire:random/entropy@0.1.0;
+          import squire:net/sockets@0.1.0;
+          export squire:net/egress@0.1.0;
+        }
+    ",
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
         "../../wit/gen/squire-random.wit",
-        "../../wit/gen/squire-ethernet.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-net.wit",
     ],
-    world: "squire:net/service",
+    world: "squire:egress/egress",
     generate_all,
     // `run` is async in WIT; egress only reads its arguments in it.
     sync: ["export:run"],
@@ -54,7 +64,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, RootCertStore};
 use squire::clock::{clock, wall_clock};
 use squire::console::console::print;
-use squire::net::sockets::{self, TcpConnection};
+use squire::net::sockets::{self, Ipv4Address, TcpConnection};
 use squire::random::entropy;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -230,6 +240,15 @@ fn past(deadline: u64) -> bool {
     clock::now() >= deadline
 }
 
+fn to_wit(address: Ipv4Addr) -> Ipv4Address {
+    let [a, b, c, d] = address.octets();
+    Ipv4Address { a, b, c, d }
+}
+
+fn from_wit(Ipv4Address { a, b, c, d }: Ipv4Address) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
 /// The stack's settings, once it has an address (from DHCP).
 fn network_settings(until: u64) -> Result<sockets::Settings, String> {
     loop {
@@ -250,8 +269,8 @@ fn dns_server(
     if let Some(server) = config {
         return Ok(server);
     }
-    let (a, b, c, d) = *settings.dns_servers.first().ok_or("DHCP gave no DNS server")?;
-    Ok((Ipv4Addr::new(a, b, c, d), DNS_PORT))
+    let server = *settings.dns_servers.first().ok_or("DHCP gave no DNS server")?;
+    Ok((from_wit(server), DNS_PORT))
 }
 
 /// `name`'s IPv4 addresses, from `server`.
@@ -269,19 +288,18 @@ fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Ad
     }
     let (address, port) = server;
     let socket = sockets::udp_bind()?;
-    let octets = address.octets();
-    let address_tuple = (octets[0], octets[1], octets[2], octets[3]);
+    let to = to_wit(address);
     for _ in 0..DNS_TRIES {
         let mut id = [0; 2];
         random(&mut id).map_err(|_| "no entropy for a DNS query")?;
         let id = u16::from_le_bytes(id);
-        socket.send_to(address_tuple, port, &dns::query(id, name))?;
+        socket.send_to(to, port, &dns::query(id, name))?;
         let reply_by = deadline(DNS_TIMEOUT_NS).min(until);
         while !past(reply_by) {
             let Some(datagram) = socket.receive_from()? else {
                 continue;
             };
-            if datagram.address != address_tuple || datagram.port != port {
+            if from_wit(datagram.address) != address || datagram.port != port {
                 continue;
             }
             if let Some(answer) = dns::answer(&datagram.data, id, name)? {
@@ -305,8 +323,7 @@ fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Ad
 
 /// A TCP connection to `address` on `port`, established.
 fn tcp_connect(address: Ipv4Addr, port: u16, until: u64) -> Result<TcpConnection, String> {
-    let [a, b, c, d] = address.octets();
-    let connection = sockets::tcp_connect((a, b, c, d), port)?;
+    let connection = sockets::tcp_connect(to_wit(address), port)?;
     while !connection.established()? {
         if past(until) {
             return Err(format!("connecting to {address}:{port} timed out"));

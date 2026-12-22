@@ -226,7 +226,7 @@ impl Resolver {
                     }
                 }
             }
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().for_each(|(_, e)| self.expr(e));
                 if let Some(base) = base {
                     self.expr(base);
@@ -325,7 +325,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             fields.iter().for_each(|(_, e)| walk(e, add));
             if let Some(base) = base {
                 walk(base, add);
