@@ -219,19 +219,25 @@ pub fn world_module(
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
-        // An async export that can suspend runs as tasks, to the end.
+        // An async export that can suspend runs as tasks.
         let target = match checker.globals()[&fn_name].scheme.suspends() {
             true => {
                 let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
                 let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
                 let ret = c.val(&ret);
-                wit::Target::Tasks(c.as_task(&func.name, target, params, ret))
+                let (module, method) = match name.split_once('#') {
+                    Some((interface, method)) => (interface, method),
+                    None => ("$root", name.as_str()),
+                };
+                import_names.push((format!("[export]{module}"), format!("[task-return]{method}")));
+                let result = glue.returned_signature(func);
+                let returned = wit::stub(&mut c, &result, &[]);
+                intrinsic_stubs.push(returned);
+                wit::Target::Tasks(c.as_task(&func.name, target, params, ret), returned)
             }
             false => wit::Target::Call(target),
         };
-        let (export, post) = glue.export(&mut c, func, target, start)?;
-        c.m.export_func(name, export);
-        c.m.export_func(&format!("cabi_post_{name}"), post);
+        glue.export(&mut c, func, name, target, start)?;
     }
     for resource in &names.resources {
         let dtor = glue.dtor(&mut c, resource.index)?;
@@ -243,15 +249,17 @@ pub fn world_module(
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
     stubs.extend(intrinsic_stubs);
-    // What the runtime waits for async imports with.
-    if desc.imports.iter().any(|f| f.is_async) {
+    // What the runtime waits for async imports with, and runs async
+    // exports.
+    if desc.imports.iter().chain(&desc.exports).any(|f| f.is_async) {
         for (name, stub) in [
             ("[waitable-set-new]", rt::func::waitable_set_new),
-            ("[waitable-set-wait]", rt::func::waitable_set_wait),
             ("[waitable-set-poll]", rt::func::waitable_set_poll),
+            ("[waitable-set-drop]", rt::func::waitable_set_drop),
             ("[waitable-join]", rt::func::waitable_join),
             ("[subtask-drop]", rt::func::subtask_drop),
-            ("[thread-yield]", rt::func::thread_yield),
+            ("[context-get-0]", rt::func::context_get),
+            ("[context-set-0]", rt::func::context_set),
         ] {
             import_names.push(("$root".into(), name.into()));
             stubs.push(stub);
@@ -370,7 +378,7 @@ fn component_from(module: &[u8]) -> Vec<u8> {
 
 /// An export's function, run as tasks (see [`Compiler::as_task`]).
 pub struct AsTask {
-    /// The function `run_program` runs.
+    /// The function a call runs.
     pub run: u32,
     /// The globals for the arguments.
     pub args: Vec<u32>,
@@ -502,6 +510,8 @@ pub struct Compiler<'a> {
     pub wit_helpers: HashMap<(&'static str, String), u32>,
     /// How many closures so far, to name each (`f.fn#3`).
     pub closures: u32,
+    /// Each function looked at, if it is small enough to compile in place.
+    small: HashMap<*const FnDef, Option<Rc<func::Small>>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -587,6 +597,7 @@ impl<'a> Compiler<'a> {
             host_imports: Vec::new(),
             wit_helpers: HashMap::new(),
             closures: 0,
+            small: HashMap::new(),
         }
     }
 
@@ -817,9 +828,10 @@ impl<'a> Compiler<'a> {
         Ok(index)
     }
 
-    /// A function of the runtime's type for `run_program` that calls
+    /// A function of the runtime's type for a call's `main` that calls
     /// `target` with the arguments in globals, and leaves its result in
-    /// another: for an export that can suspend.
+    /// another: for an export that can suspend. Every call of it uses them,
+    /// but only at once: as it starts, and as it is done.
     fn as_task(&mut self, name: &str, target: u32, params: Vec<ValType>, ret: ValType) -> AsTask {
         use wasm_encoder::Instruction as I;
         let global = |c: &mut Compiler, val: ValType| {
@@ -944,17 +956,23 @@ impl<'a> Compiler<'a> {
         effs
     }
 
+    /// What each type parameter in the body of the top-level function
+    /// `name` stands for, with type arguments `args`.
+    fn body_types(&self, name: &str, args: &[Ty]) -> Vec<Ty> {
+        match self.defaults.get(name) {
+            // A trait's default: its body's first type parameter is `Self`.
+            Some((target, n)) => std::iter::once(concrete(target, &args[..*n]))
+                .chain(args[*n..].iter().cloned())
+                .collect(),
+            None => args.to_vec(),
+        }
+    }
+
     fn generate(&mut self, job: Job) -> Result<(), String> {
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);
-        // A trait's default: its body's first type parameter is `Self`.
-        let subst: Vec<Ty> = match self.defaults.get(&job.name) {
-            Some((target, n)) => std::iter::once(concrete(target, &job.args[..*n]))
-                .chain(job.args[*n..].iter().cloned())
-                .collect(),
-            None => job.args,
-        };
+        let subst = self.body_types(&job.name, &job.args);
         let mut f = FnGen::new(
             subst.into(),
             params.iter().map(|p| self.val(p)).collect(),
@@ -962,6 +980,7 @@ impl<'a> Compiler<'a> {
             false,
         );
         f.name = name;
+        f.is_code_of(&job.name);
         f.effs = job.effs.into();
         f.function_body(self, &def, &params, None)?;
         f.define(self, job.index)?;
