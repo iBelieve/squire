@@ -47,6 +47,8 @@ enum Next {
 /// Puts a response together from the bytes a connection gives, however
 /// they are cut.
 pub class ResponseReader {
+    /// The request's.
+    method: Str,
     max_body: Int,
     var next: Next,
     /// What came, and how many bytes of it are read.
@@ -61,9 +63,11 @@ pub class ResponseReader {
     var truncated: Bool,
 }
 
-/// A reader that keeps `max_body` bytes of the body at most.
-pub fn ResponseReader.new(max_body: Int) -> ResponseReader {
+/// A reader of the response to a `method` request, that keeps `max_body`
+/// bytes of the body at most.
+pub fn ResponseReader.new(method: Str, max_body: Int) -> ResponseReader {
     ResponseReader {
+        method: method,
         max_body: max_body,
         next: Status,
         pending: bytes(0),
@@ -226,6 +230,7 @@ fn line_end(data: Bytes, start: Int) -> Option<Int> {
 }
 
 fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
+    self.count(sent)?
     let line = printable(sent)
     if !line.starts_with("HTTP/1.") {
         return Err("not an HTTP response: {line}")
@@ -245,13 +250,9 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
 }
 
 fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
-    self.head += line.byte_len()
-    if self.head > MAX_HEADERS {
-        return Err("the response's headers are too long")
-    }
+    self.count(line)?
     if line == "" {
-        self.next = self.body_kind()?
-        return Ok(nil)
+        return self.end_headers()
     }
     match line.byte_find(":") {
         Some(colon) => {
@@ -260,6 +261,29 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
             self.headers.push((name, value))
         }
         None => {}
+    }
+    Ok(nil)
+}
+
+/// Count `line` as part of the status and headers, which have a limit.
+fn ResponseReader.count(self, line: Str) -> Result<Nil, Str> {
+    self.head += line.byte_len()
+    if self.head > MAX_HEADERS { Err("the response's headers are too long") } else { Ok(nil) }
+}
+
+fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
+    if self.status == 101 {
+        return Err("the server switched to another protocol")
+    }
+    self.next = if self.status < 200 {
+        // Not the response yet, only a word that it is coming.
+        self.headers = []
+        Status
+    } else if self.method == "HEAD" || self.status == 204 || self.status == 304 {
+        // These have no body, whatever the headers say of one.
+        Finished
+    } else {
+        self.body_kind()?
     }
     Ok(nil)
 }
@@ -306,8 +330,10 @@ fn digit(c: Char) -> Int {
 
 /// For the tests: the response in `chunks`, given one at a time, of which
 /// it keeps `most` bytes.
-fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> {
-    let reader = ResponseReader(most)
+fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> { read_to("GET", chunks, most) }
+
+fn read_to(method: Str, chunks: List<Str>, most: Int) -> Result<Response, Str> {
+    let reader = ResponseReader(method, most)
     for chunk in chunks {
         reader.add(Some(bytes(chunk)))?
     }
@@ -368,7 +394,7 @@ test "a body is cut at the most it keeps" {
         ("Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n", 7),
         ("Transfer-Encoding: chunked\r\n\r\n{many}", 1999),
     ] {
-        let reader = ResponseReader(most)
+        let reader = ResponseReader("GET", most)
         reader.add(Some(bytes("HTTP/1.1 200 OK\r\n{sent}")))?
         assert(reader.is_done(), "it wants no more")
         let response = reader.response()
@@ -408,7 +434,7 @@ test "a broken response is an error" {
 }
 
 test "headers that never end are an error" {
-    let reader = ResponseReader(100)
+    let reader = ResponseReader("GET", 100)
     reader.add(Some(bytes("HTTP/1.1 200 OK\r\n")))?
     let line = bytes("X: 0123456789012345678901234567890123456789012345678901234567890123456789\r\n")
     var result: Result<Nil, Str> = Ok(nil)
@@ -418,4 +444,32 @@ test "headers that never end are an error" {
         lines += 1
     }
     assert_eq(result, Err("the response's headers are too long"))
+}
+
+test "some responses have no body, whatever they say" {
+    let sized = "Content-Length: 5\r\n\r\n"
+    for (method, text, status) in [
+        ("HEAD", "HTTP/1.1 200 OK\r\n{sized}", 200),
+        ("GET", "HTTP/1.1 204 No Content\r\n\r\n", 204),
+        ("GET", "HTTP/1.1 304 Not Modified\r\n{sized}", 304),
+    ] {
+        let response = read_to(method, [text], 100)?
+        assert_eq((response.status, response.body.len()), (status, 0))
+    }
+}
+
+test "a word that the response is coming is not the response" {
+    let response = read(["HTTP/1.1 100 Continue\r\nA: b\r\n\r\n{SIZED}"], 100)?
+    assert_eq((response.status, response.header("a"), response.body.utf8()), (200, None, Some("hello")))
+    assert_eq(
+        read(["HTTP/1.1 100 Continue\r\n\r\n"], 100),
+        Err("the connection closed before the response's headers ended"),
+    )
+    assert_eq(
+        read(["HTTP/1.1 101 Switching Protocols\r\n\r\n"], 100),
+        Err("the server switched to another protocol"),
+    )
+    // Not for ever.
+    let more = (0..3000).iter().map(fn(_) { "HTTP/1.1 100 Continue\r\n\r\n" }).to_list().join("")
+    assert_eq(read([more, more], 100), Err("the response's headers are too long"))
 }

@@ -1,3 +1,5 @@
+use @/text/printable
+
 /// An `https` URL, taken apart.
 pub record Url {
     /// In lower case.
@@ -30,17 +32,28 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
         Some(n) => n,
         None => { return Err("{url}: a bad port") }
     }
-    if parts[0].byte_len() == 0 {
+    if parts[0] == "" {
         return Err("{url}: no host")
     }
-    if path.chars().any(fn(c) { c <= ' ' || int(c) == 127 }) {
-        return Err("{url}: spaces or control characters in the path")
-    }
-    Ok(Url {
+    let parsed = Url {
         host: lower(parts[0]),
         port: port,
         path: if path.starts_with("/") { path } else { "/{path}" },
-    })
+    }
+    parsed.check()?
+    Ok(parsed)
+}
+
+/// An error if the host or the path is not one that a request can hold as
+/// it is: either could end its line, and say more than the URL does.
+pub fn Url.check(self) -> Result<Nil, Str> {
+    if self.host == "" || !self.host.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '-' || c == '.' }) {
+        return Err("not a host name: {printable(self.host)}")
+    }
+    if !self.path.starts_with("/") || !self.path.chars().all(fn(c) { c > ' ' && c <= '~' }) {
+        return Err("a path with spaces or characters that are not ASCII: {printable(self.path)}")
+    }
+    Ok(nil)
 }
 
 /// Where the path of `rest`, a URL after its scheme, starts: at a `/`, or
@@ -66,21 +79,6 @@ pub fn lower(text: Str) -> Str {
     out.to_str()
 }
 
-/// The GET request for it. The connection closes after the response.
-pub fn Url.request(self) -> Bytes {
-    let host = if self.port == u16(443) { self.host } else { "{self.host}:{self.port}" }
-    let lines = [
-        "GET {self.path} HTTP/1.1",
-        "Host: {host}",
-        "User-Agent: Squire",
-        "Accept: */*",
-        "Connection: close",
-        "",
-        "",
-    ]
-    bytes(lines.join("\r\n"))
-}
-
 test "a URL is taken apart" {
     assert_eq(Url.parse("https://Example.com")?, Url { host: "example.com", port: 443, path: "/" })
     assert_eq(Url.parse("https://h?q/r")?, Url { host: "h", port: 443, path: "/?q/r" })
@@ -99,18 +97,26 @@ test "a URL it cannot get is refused" {
         ("https://h:x/", "a bad port"),
         ("https://h:65536/", "a bad port"),
         ("https://h:1:2/", "a bad port"),
-        ("https://h/a b", "spaces or control characters in the path"),
     ] {
         assert_eq(Url.parse(url), Err("{url}: {why}"))
     }
 }
 
-test "a request names the host, and a port that is not 443" {
-    let rest = "User-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    for (url, start) in [
-        ("https://squire.test:8443/hello", "GET /hello HTTP/1.1\r\nHost: squire.test:8443"),
-        ("https://squire.test", "GET / HTTP/1.1\r\nHost: squire.test"),
+test "a host or a path that could end its line is refused" {
+    let path = "a path with spaces or characters that are not ASCII"
+    for (url, why) in [
+        ("https://h/a b", "{path}: /a b"),
+        ("https://h/é", "{path}: /?"),
+        ("https://h\r\nfoo/", "not a host name: h??foo"),
+        ("https://hé/", "not a host name: h?"),
     ] {
-        assert_eq(Url.parse(url)?.request().utf8(), Some("{start}\r\n{rest}"))
+        assert_eq(Url.parse(url), Err(why))
+    }
+    for (host, bad, why) in [
+        ("h\r\nX: y", "/", "not a host name: h??X: y"),
+        ("h", "/ HTTP/1.1\r\n", "{path}: / HTTP/1.1??"),
+        ("h", "", "{path}: "),
+    ] {
+        assert_eq(Url { host: host, port: 443, path: bad }.check(), Err(why))
     }
 }
