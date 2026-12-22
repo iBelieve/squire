@@ -12,7 +12,7 @@
 //         // reader.head() once reader.has_head(), and reader.take() for the
 //         // body so far.
 //     }
-pub use @/headers/{ContentType, content_type}
+pub use @/headers/{ContentType, Header}
 pub use @/url/Url
 pub use @/request/Request
 pub use @/response/{Head, ResponseReader}

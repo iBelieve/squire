@@ -14,7 +14,7 @@
 // to the same host need not connect and shake hands again.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{ContentType, Request as Sent, ResponseReader, Url, content_type}
+use http/{ContentType, Header, Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body `send` reads (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
@@ -469,7 +469,7 @@ test "each method's function sends that method, the body and the headers" {
 
 test "headers can come from the library" {
     answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
-    let response = Http.post("https://example.com/", bytes("{{}}"), headers: [content_type(Json), ("X-Two", "2")])?
+    let response = Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(Json), ("X-Two", "2")])?
     assert_eq(response.status, u16(204))
     assert(requests.contains("Content-Type: application/json\r\nX-Two: 2\r\n"), requests)
 }

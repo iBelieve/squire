@@ -170,7 +170,7 @@ interface Http {
 
     /// `send` with one method, for most requests: `Http.get(url)`, or with
     /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
-    /// library `http` has some headers ready, such as `content_type(Json)`.
+    /// library `http` has some ready, such as `Header.content_type(Json)`.
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
     fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
