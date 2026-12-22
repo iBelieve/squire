@@ -1,12 +1,13 @@
+// Generated from system/block.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/block.sq and run it again.
 package squire:block@0.1.0;
 
-/// A disk, as a block driver serves it (the storage milestone): sectors of
-/// 512 bytes, and nothing about what is in them.
+/// A disk, as a block driver serves it: sectors of 512 bytes, and nothing
+/// about what is in them.
 ///
-/// Every function returns a `result` with a message as the error, so a
-/// caller linked to the driver through the kernel gets an error, not a
-/// trap, if the driver traps; calls after that reach the driver the kernel
-/// restarted.
+/// Every function returns a result with a message as the error. If the
+/// driver traps, the kernel returns an error to the caller, and calls after
+/// that reach the driver the kernel restarted.
 interface block-device {
   /// How many sectors of 512 bytes the disk has.
   sectors: func() -> result<u64, string>;
@@ -23,13 +24,4 @@ interface block-device {
 
   /// Make every write so far durable.
   flush: func() -> result<_, string>;
-}
-
-/// A block driver: drives a virtio block device the kernel gives it, and
-/// serves its sectors.
-world driver {
-  import squire:console/console@0.1.0;
-  @external-id("virtio:blk")
-  import squire:virtio/device@0.1.0;
-  export block-device;
 }

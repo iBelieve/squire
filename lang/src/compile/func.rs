@@ -14,8 +14,10 @@ use super::ints;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{Compiler, Lowered, concrete_in, reference, rt};
-use crate::ast::{At, BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
+use super::{CaseBody, Compiler, Lowered, concrete_in, reference, rt};
+use crate::ast::{
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+};
 use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
@@ -991,7 +993,76 @@ impl FnGen {
             self.emit(I::RefNull(r.heap_type));
             self.emit(I::LocalSet(local));
         }
+        if let Expr::Field(..) = e
+            && c.checker.affine(&self.ty(c, e))
+        {
+            self.leave_field(c, e)?;
+        }
         Ok(())
+    }
+
+    /// The field `e` of a local was moved out: leave the local a copy of
+    /// its record with nothing there, so what else it holds drops when its
+    /// block ends.
+    fn leave_field(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        let mut path = Vec::new();
+        let mut place = e;
+        while let Expr::Field(base, field) = place {
+            path.push((&**base, field));
+            place = base;
+        }
+        let Expr::Var(name) = place else {
+            return Err("a resource moved out of a field of no variable".into());
+        };
+        let Some(Binding::Local(root)) = self.lookup(name) else {
+            return Err(format!("a resource moved out of {name}, which is not a local"));
+        };
+        // From the variable in, the fields before the moved one are left
+        // on the stack, and those after it follow once it is replaced.
+        let mut record = root;
+        let mut open = Vec::new();
+        for (base, field) in path.into_iter().rev() {
+            let ty = self.ty(c, base);
+            let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
+                return Err(format!("a {ty} has no fields"));
+            };
+            let index = fields
+                .iter()
+                .position(|(f, _)| f == field)
+                .ok_or_else(|| format!("{ty} has no field {field}"))?;
+            for i in 0..index {
+                self.get_field(record, st, i);
+            }
+            open.push((record, st, index, fields.len()));
+            let ValType::Ref(r) = c.val(&fields[index].1) else {
+                return Err("a resource that is not a reference".into());
+            };
+            let inner = self.local(ValType::Ref(r));
+            self.get_field(record, st, index);
+            self.emit(I::LocalSet(inner));
+            record = inner;
+        }
+        let ValType::Ref(r) = self.local_type(record) else {
+            return Err("a resource that is not a reference".into());
+        };
+        self.emit(I::RefNull(r.heap_type));
+        for (record, st, index, len) in open.into_iter().rev() {
+            for i in index + 1..len {
+                self.get_field(record, st, i);
+            }
+            self.emit(I::StructNew(st));
+        }
+        self.emit(I::LocalSet(root));
+        Ok(())
+    }
+
+    /// Field `index` of the record (of the struct type `st`) in `local`.
+    fn get_field(&mut self, local: u32, st: u32, index: usize) {
+        self.emit(I::LocalGet(local));
+        self.emit(I::StructGet {
+            struct_type_index: st,
+            field_index: index as u32,
+        });
     }
 
     /// Note that the local `local` (of type `ty`) owns its value, if it
@@ -1648,12 +1719,15 @@ impl FnGen {
             }
             Expr::Record(name, fields, base) => {
                 let ty = self.ty(c, e);
-                let Lowered::Record {
-                    ty: st,
-                    fields: order,
-                } = c.lower(&ty)
-                else {
-                    return Err(format!("{name} is not a record"));
+                // A case's fields come after its tag.
+                let (st, order, tag) = match c.lower(&ty) {
+                    Lowered::Record { ty, fields } => (ty, fields, None),
+                    Lowered::Enum { cases, .. } => {
+                        note(|| "expr case with fields".into());
+                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        (st, fields, Some(tag))
+                    }
+                    _ => return Err(format!("{name} is not a record")),
                 };
                 // The fields as written, in order (moved in), then the
                 // base. What is taken drops if a later field leaves.
@@ -1685,6 +1759,9 @@ impl FnGen {
                     }
                     None => None,
                 };
+                if let Some(tag) = tag {
+                    self.emit(I::I32Const(tag));
+                }
                 for (i, (field, _)) in order.iter().enumerate() {
                     match values.iter().find(|(f, _)| f == field) {
                         Some((_, local)) => self.emit(I::LocalGet(*local)),
@@ -1873,9 +1950,9 @@ impl FnGen {
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
         self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
-            (Some((st, _)), Some(value)) => {
+            (Some(body), Some(value)) => {
                 self.take(c, value)?;
-                self.emit(I::StructNew(*st));
+                self.emit(I::StructNew(body.ty));
             }
             (None, None) => self.emit(I::StructNew(base)),
             _ => return Err(format!("{name} holds the wrong number of values")),
@@ -2133,7 +2210,7 @@ impl FnGen {
         // A module's top-level code: an Err fails its start, with its
         // message (the checker allows only a Str).
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
-            let Some((st, _)) = &cases[1].1 else {
+            let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
                 return Err("? on a Result whose Err holds nothing".into());
             };
             self.emit(I::LocalGet(v));
@@ -2148,7 +2225,7 @@ impl FnGen {
             self.try_return(c, &cases, v)?;
         }
         self.close();
-        let Some((st, _)) = &cases[0].1 else {
+        let Some(CaseBody { ty: st, .. }) = &cases[0].1 else {
             return Err("? on a type whose first case holds nothing".into());
         };
         self.emit(I::LocalGet(v));
@@ -2172,7 +2249,7 @@ impl FnGen {
         };
         self.emit(I::I32Const(1));
         match (&cases[1].1, &rcases[1].1) {
-            (Some((st, _)), Some((rst, _))) => {
+            (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2302,7 +2379,8 @@ impl FnGen {
                 self.emit(I::I32Const(tag as i32));
                 self.emit(I::I32Ne);
                 self.br_if(fail);
-                if let (Some(inner), Some((st, held))) = (inner, &cases[tag].1) {
+                if let (Some(inner), Some(body)) = (inner, &cases[tag].1) {
+                    let (st, held) = (&body.ty, body.one()?);
                     let val = c.val(held);
                     self.emit(I::LocalGet(s));
                     self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
@@ -2315,6 +2393,61 @@ impl FnGen {
                     self.pattern(c, inner, h, held, fail)?;
                 }
             }
+            Pattern::Fields(pattern) => match c.lower(ty) {
+                Lowered::Record { ty: st, fields } => {
+                    self.fields_pattern(c, pattern, s, st, 0, &fields, fail)?;
+                }
+                Lowered::Enum { base, cases } => {
+                    note(|| "pattern case with fields".into());
+                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::StructGet {
+                        struct_type_index: base,
+                        field_index: 0,
+                    });
+                    self.emit(I::I32Const(tag));
+                    self.emit(I::I32Ne);
+                    self.br_if(fail);
+                    let v = self.local(reference(st));
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::RefCastNullable(HeapType::Concrete(st)));
+                    self.emit(I::LocalSet(v));
+                    self.fields_pattern(c, pattern, v, st, 1, &fields, fail)?;
+                }
+                _ => return Err(format!("a {ty} has no fields")),
+            },
+        }
+        Ok(())
+    }
+
+    /// Match the `fields` of the struct in the local `s`, of the type `st`,
+    /// whose first is its field `first`, against `pattern`'s: in the
+    /// type's order, as the interpreter.
+    #[allow(clippy::too_many_arguments)]
+    fn fields_pattern(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &FieldsPattern,
+        s: u32,
+        st: u32,
+        first: u32,
+        fields: &[(Rc<str>, Ty)],
+        fail: u32,
+    ) -> Gen {
+        for (i, (field, ty)) in fields.iter().enumerate() {
+            let inner = pattern.field(field);
+            // Nothing to look at, or to drop.
+            if matches!(inner, Pattern::Any) && (self.lending || !c.checker.affine(ty)) {
+                continue;
+            }
+            let local = self.local(c.val(ty));
+            self.emit(I::LocalGet(s));
+            self.emit(I::StructGet {
+                struct_type_index: st,
+                field_index: first + i as u32,
+            });
+            self.emit(I::LocalSet(local));
+            self.pattern(c, inner, local, ty, fail)?;
         }
         Ok(())
     }
@@ -2696,6 +2829,27 @@ pub fn unary_text(op: UnOp) -> &'static str {
 /// Which of `def`'s parameters take what they are given.
 fn owns(def: &FnDef) -> Vec<bool> {
     def.params.iter().map(|p| p.own).collect()
+}
+
+/// The case `name` of the enum `ty`, one with named fields: its tag, its
+/// struct and its fields.
+#[allow(clippy::type_complexity)]
+fn case_fields(
+    ty: &Ty,
+    cases: Vec<super::Case>,
+    name: &str,
+) -> Result<(i32, u32, Vec<(Rc<str>, Ty)>), String> {
+    for (tag, (case, body)) in cases.into_iter().enumerate() {
+        if *case == *name
+            && let Some(CaseBody {
+                ty,
+                holds: Holds::Fields(fields),
+            }) = body
+        {
+            return Ok((tag as i32, ty, fields));
+        }
+    }
+    Err(format!("{ty} has no case {name} with named fields"))
 }
 
 /// The names a `let`'s tuple pattern binds, each with its site and the

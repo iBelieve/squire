@@ -28,7 +28,7 @@ fn make_all() -> All {
         maybe: Some(s32(-7)),
         outcome: Err(u8(3)),
         color: Green,
-        shapes: [Circle(0.5), Square(u64(1) << u64(40)), Named("tri"), Dot],
+        shapes: [Circle(0.5), Square(u64(1) << u64(40)), Named("tri"), Dot, Slab { wide: u32(9), tall: u8(2), note: None, area: 18.0 }, Small(ShapeSmall { side: u16(3) })],
         nested: [[s16(1), s16(-2)], [], [s16(3)]],
         smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
         deep: Some(None),
@@ -44,6 +44,14 @@ fn take_all(x: All) -> All {
     print("the same: {back == x}")
     let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
     print("another {Host.echo_all(other)}")
+    // The compiled glue copies eight bytes at a time, then the rest.
+    let letters = "abcdefghijklmnopqrs"
+    var longer = bytes(0)
+    for n in 0..20 {
+        let raw = Host.echo_all(All { raw: longer, ..x }).raw
+        print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(0, n)])}")
+        longer = longer + bytes([u8(200 + n)])
+    }
     back
 }
 
@@ -52,6 +60,9 @@ fn make_shape(i: U8) -> Shape {
         0 => Circle(-1.5),
         1 => Square(u64(0xffff_ffff_ffff_ffff)),
         2 => Named("a name"),
+        4 => Slab { wide: u32(0xffff_ffff), tall: u8(255), note: Some("tall"), area: -0.5 },
+        5 => Small(ShapeSmall { side: u16(65535) }),
+        6 => List(ShapeList { sides: bytes([1, 2]) }),
         _ => Dot,
     }
 }
