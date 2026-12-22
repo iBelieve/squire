@@ -1,0 +1,45 @@
+101 2 2 3142
+20 5 7 3
+22 -9 [1, -1]
+6
+-1 200 9
+---
+true false false 0
+2 15 [2, 3]
+Some(6) None None
+---
+1 a b 1.5 nil ("x", 1) true
+26 28
+---
+12 2
+345 7 32 120 0 120 0
+---
+1 0 16
+20 0 51
+1 1 26
+20 1 61
+1 2 36
+20 2 71
+[38, 92]
+---
+drop a+
+drop b
+swapped b
+end c
+drop c
+done
+drop a
+drop a+
+---
+true true true true
+-9223372036854775808 -9223372036854775808 -9223372036854775807 -9223372036854775807
+-9223372036854775808
+error: Int overflow in -
+---
+error: Int overflow in +
+---
+9223372036854775807
+error: Int overflow in -
+---
+-9223372036854775808
+error: Int overflow in +
