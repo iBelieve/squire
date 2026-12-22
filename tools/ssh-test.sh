@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Log in to a running Squire over SSH with OpenSSH's client, and check what
 # a login can do: a command and how it ended, a program and its output, a
-# script, and a terminal with Ctrl-C. A key that Squire was not given gets
-# nowhere. tools/qemu-test.sh runs this.
+# script, and a terminal with Ctrl-C and Ctrl-D. A key that Squire was not
+# given gets nowhere. tools/qemu-test.sh runs this.
 #
 #   tools/ssh-test.sh PORT KEY [HOST]
 #
@@ -69,7 +69,8 @@ ssh "${options[@]}" -i "$work/other-key" "$host" echo got in >"$work/output" 2>"
 [[ "$status" == 255 && ! -s "$work/output" ]] || fail "a key that Squire was not given got in"
 grep -qF "Permission denied (publickey)" "$work/errors" || fail "expected the key to be refused"
 
-# On a terminal: the greeting, a prompt, what is typed, and Ctrl-C.
+# On a terminal: the greeting, a prompt, what is typed, Ctrl-C, and Ctrl-D,
+# which leaves the REPL and then the shell.
 wait_for() {
     local i
     for ((i = 0; i < 600; i++)); do
@@ -88,11 +89,15 @@ type_keys() {
     wait_for "^\[spinner(-[0-9]+)?\] 1 s: " || return 0
     printf '\x03'
     wait_for "^stopped spinner" || return 0
-    printf 'exit\r'
+    printf 'squire\r'
+    wait_for '^sq> ' || return 0
+    printf '\x04'
+    wait_for '^sq> :quit' || return 0
+    printf '\x04'
 }
 : >"$work/terminal"
 status=0
 type_keys | ssh "${options[@]}" -i "$key" -tt "$host" >"$work/terminal" 2>"$work/errors" || status=$?
 [[ ! -e "$work/typing-failed" ]] || fail "$(<"$work/typing-failed")"
-((status == 0)) || fail "expected exit to end the login with status 0, got $status"
+((status == 0)) || fail "expected Ctrl-D to end the login with status 0, got $status"
 echo "PASS: SSH to $host port $port"

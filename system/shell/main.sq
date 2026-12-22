@@ -34,11 +34,11 @@ let STORAGE_COMMANDS = [
 let HELP = [
     "commands:",
     "  help              this list",
-    "  exit              leave the shell",
+    "  exit              leave the shell (or press Ctrl-D)",
     "  echo TEXT         print TEXT",
     "  random [N]        N random bytes from the entropy device (16; at most 256)",
     "  fetch URL         GET an https:// URL, if the shell was granted its host",
-    "  squire            the Squire language's REPL (:quit to come back)",
+    "  squire            the Squire language's REPL (:quit or Ctrl-D to come back)",
     "  squire build FILE.sq [OUT.wasm]   compile a Squire program, for run",
     "  uptime            time since boot",
     "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
@@ -236,6 +236,18 @@ fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
             self.push_lines(["^C"], out)
             out.push(self.prompt())
         }
+        // As if the word to leave was typed.
+        End => {
+            let word = match self.repl {
+                Some(repl) => {
+                    repl.cancel()
+                    ":quit"
+                }
+                None => "exit",
+            }
+            self.push_lines([word], out)
+            self.entered = Some(word)
+        }
         Enter(line) => {
             // The line as typed shows before the command runs.
             if self.is_terminal {
@@ -401,6 +413,13 @@ test "Ctrl-C forgets what was typed ahead" {
     shell.take(bytes("uptime\rhelp\r"), out)
     shell.take(bytes([CTRL_C]), out)
     assert_eq(shell.ahead.len(), 0)
+}
+
+test "Ctrl-D leaves the shell" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    shell.take(bytes("{char(0x04)}"), out)
+    assert_eq((out.to_str(), shell.entered), ("exit\r\n", Some("exit")))
 }
 
 test "without a terminal only what commands print shows" {
