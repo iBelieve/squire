@@ -497,7 +497,12 @@ impl Precompile<'_> {
         let engine = Engine::new(&config)?;
         let mut engine_hash = DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut engine_hash);
-        let key = format!("{source_hash} {:016x}\n", engine_hash.finish());
+        // The engine's hash does not tell our Wasmtime tags apart.
+        let key = format!(
+            "{source_hash} {:016x} {}\n",
+            engine_hash.finish(),
+            squire_engine::WASMTIME_TAG
+        );
         let key_path = cached.with_extension("cwasm.key");
         if fs::read_to_string(&key_path).is_ok_and(|k| k == key)
             && let Ok(cwasm) = fs::read(&cached)
