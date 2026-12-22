@@ -189,6 +189,12 @@ done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
+# A file on the disk larger than one call between components can pass (1 MiB).
+large="$net/numbers.txt"
+seq 200000 >"$large"
+large_size=$(wc -c <"$large" | tr -d ' ')
+large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
+image_files+=("disk:user/numbers.txt=$large")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
@@ -370,6 +376,11 @@ shell_typist() {
     wait_for_line "labels: private" || return 0
     printf 'revert note.txt x\r'
     wait_for_line "revert: not a version number: x" || return 0
+    # The large file, which only streams can carry: the copy has its hash.
+    printf 'cp numbers.txt copy.txt\r'
+    wait_for_line "saved copy.txt version 1" || return 0
+    printf 'versions copy.txt\r'
+    wait_for_match "^v1 +$large_size bytes  $large_hash\$" || return 0
     # Folders: a file moved into one, and both removed.
     printf 'mkdir box\r'
     printf 'write draft.txt a draft\r'
@@ -655,6 +666,7 @@ expected_shell=(
     "v1            5 bytes  a7937b64b8caa58f"
     "v2            6 bytes  16367aacb67a4a01"
     "v3            5 bytes  a7937b64b8caa58f"
+    "saved copy.txt version 1"
     # hello.wasm from the disk
     "wasm: compiled hello ("
     "[hello] hello, disk!"

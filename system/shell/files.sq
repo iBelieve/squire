@@ -29,12 +29,31 @@ fn size(bytes: U64) -> Str {
 }
 
 pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    let data = place.open_file(one(args, "takes a file")?, false)?.read()?
+    let file = place.open_file(one(args, "takes a file")?, false)?
+    var data = bytes(0)
+    for await part? in (await file.read())? {
+        data.push_bytes(part)
+        if data.len() > MAX_CAT {
+            break
+        }
+    }
     let lines = text_lines(data[0..min(data.len(), MAX_CAT)], MAX_CAT)
     if data.len() > MAX_CAT {
-        return Ok(lines + ["({data.len() - MAX_CAT} more bytes)"])
+        return Ok(lines + ["(these are the first {MAX_CAT} bytes)"])
     }
     Ok(lines)
+}
+
+/// `cp`: save a file's newest version as another's.
+pub fn cp(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() != 2 {
+        return Err("takes a file and the path of the copy")
+    }
+    let from = place.open_file(args[0], false)?
+    let data = (await from.read())?
+    let to = place.open_file(args[1], true)?
+    let version = (await to.write(data))?
+    Ok(["saved {name_of(to, args[1])} version {version}"])
 }
 
 pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -42,7 +61,7 @@ pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
         return Err("takes a file and its text")
     }
     let file = place.open_file(args[0], true)?
-    let version = file.write(bytes(args[1..args.len()].join(" ")))?
+    let version = file.write_all(bytes(args[1..args.len()].join(" ")))?
     Ok(["saved {name_of(file, args[0])} version {version}"])
 }
 
@@ -114,10 +133,11 @@ test "the last name in a path" {
 test "commands on files say how they are used" {
     let place = Place()
     assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
-    assert_eq(cat(place, []), Err("takes a file"))
+    assert_eq(await cat(place, []), Err("takes a file"))
+    assert_eq(await cp(place, ["a"]), Err("takes a file and the path of the copy"))
     assert_eq(write(place, []), Err("takes a file and its text"))
     assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
-    assert_eq(cat(place, ["a"]), Err("there is no storage"))
+    assert_eq(await cat(place, ["a"]), Err("there is no storage"))
 }

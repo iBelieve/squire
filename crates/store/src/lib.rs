@@ -3,9 +3,12 @@
 //!
 //! The store runs in Wasmtime as it does on the device, on any [`Disk`].
 
+use futures::executor::block_on;
 use squire_engine::Tier;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceAny};
+use wasmtime::component::{Component, FutureReader, HasSelf, Linker, ResourceAny, StreamReader};
 use wasmtime::{Engine, Error, Result};
+
+mod streams;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -62,7 +65,7 @@ pub const CACHE_PART: usize = 256 * 1024;
 pub const SECTOR_SIZE: usize = 512;
 
 /// A disk: what the block driver serves on the device.
-pub trait Disk {
+pub trait Disk: Send {
     /// The disk's size, in [`SECTOR_SIZE`] sectors.
     fn sectors(&self) -> u64;
     /// Read `buf.len()` bytes (whole sectors) from sector `sector`.
@@ -274,9 +277,32 @@ impl Store {
     /// Save `data` as the newest version of the file `path`, which is made
     /// first if it is not there. Returns the version's number.
     pub fn write(&mut self, zone: Zone, path: &str, data: &[u8]) -> Result<u32, String> {
+        self.write_stream(zone, path, data, Ok(()))
+    }
+
+    /// `write`, of a stream that ends as `end` says after `data`.
+    pub fn write_stream(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        data: &[u8],
+        end: Result<(), String>,
+    ) -> Result<u32, String> {
         self.with_file(zone, path, true, |s, file| {
             let files = s.instance.squire_storage_files().file();
-            flat(files.call_write(&mut s.store, file, data))
+            let store = &mut s.store;
+            let stream = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
+            let end = FutureReader::new(&mut *store, async { wasmtime::error::Ok(end) }).map_err(trapped)?;
+            let call = store.run_concurrent(async |store| files.call_write(store, file, (stream, end)).await);
+            flat(block_on(call).flatten())
+        })
+    }
+
+    /// Save `data` as `write` does, with one call.
+    pub fn write_all(&mut self, zone: Zone, path: &str, data: &[u8]) -> Result<u32, String> {
+        self.with_file(zone, path, true, |s, file| {
+            let files = s.instance.squire_storage_files().file();
+            flat(files.call_write_all(&mut s.store, file, data))
         })
     }
 
@@ -284,10 +310,25 @@ impl Store {
     pub fn read(&mut self, zone: Zone, path: &str, version: Option<u32>) -> Result<Vec<u8>, String> {
         self.with_file(zone, path, false, |s, file| {
             let files = s.instance.squire_storage_files().file();
-            flat(match version {
-                Some(n) => files.call_read_version(&mut s.store, file, n),
-                None => files.call_read(&mut s.store, file),
-            })
+            let call = s.store.run_concurrent(async |store| {
+                let stream = match version {
+                    Some(n) => files.call_read_version(store, file, n).await?,
+                    None => files.call_read(store, file).await?,
+                };
+                match stream {
+                    Ok(stream) => streams::read(store, stream).await,
+                    Err(why) => Ok(Err(why)),
+                }
+            });
+            flat(block_on(call).flatten())
+        })
+    }
+
+    /// The contents of the file `path` as `read` gives them, with one call.
+    pub fn read_all(&mut self, zone: Zone, path: &str) -> Result<Vec<u8>, String> {
+        self.with_file(zone, path, false, |s, file| {
+            let files = s.instance.squire_storage_files().file();
+            flat(files.call_read_all(&mut s.store, file))
         })
     }
 

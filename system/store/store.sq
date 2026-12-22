@@ -5,8 +5,12 @@ use ext4/{Disk, Inode, Volume}
 let FORMAT = "/squire/format"
 let FORMAT_TEXT = "squire-store 1\n"
 
-/// Compile cache entries that are not all there yet.
+/// Blobs and compile cache entries that are not all there yet.
 pub let TMP = "/squire/tmp"
+
+/// The most bytes of something large that are read or written at a time, so
+/// that the store's other callers do not wait long.
+pub let PART = 256 * 1024
 
 let FOLDERS = [
     "/squire/blobs",
@@ -24,12 +28,14 @@ pub class Store<D: Disk> {
     /// Whether the disk failed as a change was made: whether the change is
     /// there is unknown until the disk is read again.
     var unsure: Bool,
+    /// How many drafts there were (blobs.sq).
+    var drafts: Int,
 }
 
 /// The store on `disk`, after finishing what a crash left half done, and
 /// making its folders if they are missing.
 pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
-    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false }
+    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false, drafts: 0 }
     store.change(fn() {
         for path in FOLDERS {
             store.make_folders(path)?
