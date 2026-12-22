@@ -2640,7 +2640,15 @@ fn is_asks_whether_a_value_fits() {
         ),
         (
             "fn f(c: Color) -> Bool { !c is .Red }",
-            "syntax error: ! comes before is here: write !(x is .Red)",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n is 1 }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n & 1 is 0 && (!n) is 1 }",
+            "f : fn(Int) -> Bool",
         ),
         ("fn f(c: Color) -> Bool { !(c is .Red) }", "f : fn(Color) -> Bool"),
         (

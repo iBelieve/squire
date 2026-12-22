@@ -1161,14 +1161,15 @@ fn Op.level(self) -> Int {
 
 /// Values joined by the operators of `level` and up, left to right.
 fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
-    let negated = self.is(.Bang)
+    // Whether `left` is all of a `!x`, which `is` would test, not `x`.
+    var negated = self.is(.Bang)
     var left = self.unary()?
     // What can still join `left` binds no tighter than what did.
     var most = 10
     while true {
         if level <= COMPARES && most >= COMPARES && self.is_word("is") {
             if negated {
-                return Err(self.wrong("! comes before is here: write !(x is .Red)"))
+                return Err(self.wrong("! comes before is here: write !(x is .Red), or (!x) is 1"))
             }
             left = self.fits(left)?
             most = COMPARES - 1
@@ -1185,6 +1186,7 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
         self.skip_newlines()
         let right = self.operation(binds + 1)?
         left = Expr { at, kind: .Binary { op, left, right } }
+        negated = false
         // `a < b < c` and `a..b..c` mean nothing.
         most = if binds == COMPARES || binds == RANGES { binds - 1 } else { binds }
         if binds == COMPARES {
