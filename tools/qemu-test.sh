@@ -1139,8 +1139,11 @@ wasm: divide trapped: wasm trap: integer divide by zero
 wasm: init failed: 12 steps failed"
     grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
     grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
-    # What a login runs shows there, and not on the console.
-    ! grep -q "^\[\(hello\|spinner\)" <<<"$serial" || fail "a program run over SSH printed on the console"
+    # What a login runs shows there, and not on the console. The spinner that
+    # it spawns does print there, as nobody waits for it, until it is stopped.
+    grep -q "^\[spinner\] 1 s: " <<<"$serial" || fail "expected the program spawned over SSH to print on the console"
+    ! sed '/^\[ssh-shell\] spawned spinner$/,/^wasm: stopped spinner$/d' <<<"$serial" |
+        grep "^\[\(hello\|spinner\)" || fail "a program run over SSH printed on the console"
     grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
         fail "expected Winch to refuse the GC component for its GC"
     grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
@@ -1178,8 +1181,10 @@ bare_machine() {
         "[init] left out virtio-blk: the machine has no virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
-        "[init] shell-egress finished" \
-        "[init] spawned shell" \
+        "[init] terminal-shell-egress finished" \
+        "[init] spawned terminal" \
+        "[init] spawned ssh" \
+        "[ssh] cannot take connections, trying again: virtio-net is not there: the machine has no virtio-net" \
         "wasm: init finished"; do
         has_line "$want" || fail "expected \"$want\""
     done
