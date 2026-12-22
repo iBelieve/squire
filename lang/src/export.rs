@@ -257,22 +257,84 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
 }
 
 /// The index of the token that ends a function's signature, whose
-/// parameters close at `params_end`: past the result type, its body's `{`,
-/// the line's end, or the block's `close`.
+/// parameters close at `params_end`: past the result type and what it
+/// requires and ensures, its body's `{`, the line's end, or the block's
+/// `close`.
 fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
+    let after = |k: usize| {
+        (k + 1..close)
+            .find(|&k| tokens[k].tok != Tok::Newline)
+            .map(|k| &tokens[k].tok)
+    };
+    let mut in_contract = false;
     let mut k = params_end + 1;
     while k < close {
-        match tokens[k].tok {
+        match &tokens[k].tok {
             Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(close),
-            // `symmetric(a, b)` and `requires Clock` can have lines of their own.
-            Tok::Newline if matches!(&tokens[k + 1].tok, Tok::Ident(word) if matches!(&**word, "symmetric" | "requires")) =>
-                {}
+            tok if is_contract(tok) => in_contract = true,
+            // These can have lines of their own, as can the `{` after them.
+            Tok::Newline
+                if after(k).is_some_and(|tok| {
+                    is_contract(tok)
+                        || matches!(tok, Tok::Ident(word) if &**word == "symmetric")
+                        || (in_contract && matches!(tok, Tok::LBrace | Tok::Else | Tok::Dot))
+                }) => {}
+            // A condition goes on after an operator.
+            Tok::Newline if in_contract && is_operator(&tokens[k - 1].tok) => {}
+            // Its condition's, if the function goes on after it.
+            Tok::LBrace if in_contract => {
+                let Some(end) = closing(tokens, k) else { break };
+                let ends = matches!(
+                    tokens.get(end + 1).map(|t| &t.tok),
+                    None | Some(Tok::Newline | Tok::Semi | Tok::RBrace)
+                );
+                let goes_on = after(end)
+                    .is_some_and(|tok| is_contract(tok) || matches!(tok, Tok::LBrace | Tok::Else | Tok::Dot));
+                if ends && !goes_on {
+                    break;
+                }
+                k = end;
+            }
             Tok::LBrace | Tok::Newline | Tok::Semi => break,
             _ => {}
         }
         k += 1;
     }
     k.min(close)
+}
+
+/// Whether `tok`, after a function's parameters, starts what it requires or
+/// ensures.
+fn is_contract(tok: &Tok) -> bool {
+    matches!(tok, Tok::Ident(word) if matches!(&**word, "requires" | "ensures"))
+}
+
+/// Whether a line that ends in `tok` goes on in the next.
+fn is_operator(tok: &Tok) -> bool {
+    use Tok::*;
+    matches!(
+        tok,
+        AndAnd
+            | OrOr
+            | Eq
+            | Ne
+            | Lt
+            | Le
+            | Gt
+            | Ge
+            | Plus
+            | Minus
+            | Star
+            | Slash
+            | Percent
+            | Amp
+            | Pipe
+            | Caret
+            | Shl
+            | Shr
+            | DotDot
+            | DotDotEq
+    )
 }
 
 /// Where the signature whose end is token `k` ([`signature_end`]) stops
@@ -521,6 +583,14 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     };
                     let k = signature_end(&tokens, params_end, close);
                     let has_body = k < close && tokens[k].tok == Tok::LBrace;
+                    if !has_body && tokens[params_end..k].iter().any(|t| is_contract(&t.tok)) {
+                        return err(
+                            token.line,
+                            &format!(
+                                "{ty}.{f} has no code here, so it has nothing to require or ensure: put that in the provide block that serves it"
+                            ),
+                        );
+                    }
                     match (&block.kind, has_body) {
                         (Kind::Contract, true) => {
                             return err(
@@ -587,6 +657,14 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     };
                     let k = signature_end(&tokens, params_end, close);
                     let has_body = k < close && tokens[k].tok == Tok::LBrace;
+                    if !has_body && tokens[params_end..k].iter().any(|t| is_contract(&t.tok)) {
+                        return err(
+                            token.line,
+                            &format!(
+                                "{name}.{f} has no code here, so it has nothing to require or ensure: put that in the provide block that serves it"
+                            ),
+                        );
+                    }
                     match (&block.kind, has_body) {
                         (Kind::Contract, true) => {
                             return err(
@@ -1341,6 +1419,11 @@ impl<'a> Contract<'a> {
                 needed.node
             ));
         }
+        if def.checks_caller() {
+            return Err(format!(
+                "{key} is an interface's function, which any component can call, so it cannot have requires: check inside it, and give an Err or a None"
+            ));
+        }
         let mut notes = Vec::new();
         for p in &def.params {
             if let Some(default) = &p.default {
@@ -1569,6 +1652,47 @@ pub fn wit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_ends_after_its_contracts() {
+        for (signature, then) in [
+            ("fn f(n: Int) -> Int requires n > 0 ", "{ n }"),
+            (
+                "fn f(n: Int) -> Int\n    symmetric(a, b)\n    ensures n > 0 &&\n    n < 9\n",
+                "{ n }",
+            ),
+            (
+                "fn f(n: Int)\n    ensures match n { 1 => true, _ => false }\n    ensures n > 0\n",
+                "{ n }",
+            ),
+            ("fn f(n: Int) ensures if n > 0 { true } else { false } ", "{ n }"),
+            (
+                "fn f(n: Int) ensures if n > 0 { true }\nelse { false }\n",
+                "{ n }",
+            ),
+            ("fn f(n: Int) -> Int", "\nfn g() { 1 }"),
+        ] {
+            let source = format!("{signature}{then}\n\nfn h() {{ 2 }}\n");
+            let tokens = lex(&source).unwrap();
+            let open = tokens.iter().position(|t| t.tok == Tok::LParen).unwrap();
+            let end = signature_end(&tokens, closing(&tokens, open).unwrap(), tokens.len() - 1);
+            assert_eq!(tokens[end].pos, signature.len(), "{source}");
+        }
+    }
+
+    #[test]
+    fn an_interface_leaves_contracts_to_what_serves_it() {
+        let one = |block: &str| rewrite(block).map(|_| ()).unwrap_err();
+        let error = "syntax error: line 2: T.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it";
+        assert_eq!(
+            one("interface T {\n    fn f(n: Int) -> Int ensures n > 0\n}\n"),
+            error
+        );
+        assert_eq!(
+            one("interface T {\n    fn f(n: Int) -> Int\n    requires n > 0\n}\n"),
+            error
+        );
+    }
 
     #[test]
     fn errors_keep_their_columns_in_provide_blocks() {

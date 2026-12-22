@@ -2956,6 +2956,109 @@ fn what_never_ends_does_not_undo_a_move() {
 }
 
 #[test]
+fn contracts_say_what_is_true_of_a_call() {
+    let half = "fn half(n: Int) -> Int\n    requires n % 2 == 0 // even\n    ensures result * 2 == n\n{\n    n / 2\n}";
+    assert_eq!(
+        eval(&[half, "half(3)"]),
+        ["error: half requires n % 2 == 0, but n is 3 (in half line 2)"]
+    );
+    let class = "class A { var n: Int, var xs: List<Int> }";
+    let cases = [
+        (
+            "fn f(n: Int) requires n {}",
+            "type error: a contract's condition should be Bool, not Int",
+        ),
+        // Only an ensures has the result and old values.
+        (
+            "fn f(n: Int) -> Int requires result > 0 { n }",
+            "type error: result is not defined",
+        ),
+        (
+            "fn f(n: Int) requires old(n) > 0 {}",
+            "type error: no function named old",
+        ),
+        (
+            "fn f(result: Int) ensures result == nil {}",
+            "syntax error: in an ensures, result is what the function gives: pick another name for the parameter",
+        ),
+        // Its own code's names are not its contract's.
+        (
+            "fn f() -> Int ensures m == 1 { let m = 1; m }",
+            "type error: m is not defined",
+        ),
+        (
+            "fn f(a: A) ensures old(a).n == a.n {}",
+            "type error: old(a) would be the same A as at the end, with its changes: take the old value of what matters in it, like old(x.count)",
+        ),
+        (
+            "fn f(a: A) ensures old([(1, a)]).len() == a.n {}",
+            "type error: old([(1, a)]) would be the same A as at the end, with its changes: take the old value of what matters in it, like old(x.count)",
+        ),
+        (
+            "fn f(a: A) ensures old(a.xs) == a.xs {}",
+            "type error: a.xs is a var field, so what it holds stays in it: keep a copy: list(a.xs)",
+        ),
+        ("fn f(a: A) ensures old(list(a.xs)) == a.xs { a.n = 1 }", ""),
+        // A condition only looks.
+        (
+            "fn f(n: Option<Int>) -> Option<Int> requires n? > 0 { n }",
+            "type error: a contract only looks at values: it cannot leave the function with ?",
+        ),
+        (
+            "fn f(n: Int) requires { if n == 1 { return }; true } { print(n) }",
+            "type error: a contract only looks at values: it cannot return",
+        ),
+        (
+            "fn f(n: Int) ensures { await yield_now(); true } { print(n) }",
+            "type error: a contract only looks at values: it cannot wait",
+        ),
+        // What an Iter's function gives comes after it returns.
+        (
+            "fn f(n: Int) -> Iter<Int> ensures n > 0 { yield n }",
+            "type error: f cannot have ensures: it makes an Iter, whose items come after it returns",
+        ),
+        ("fn f(n: Int) -> Iter<Int> requires n > 0 { yield n }", ""),
+        // The rest of the function's rules hold in the code between them.
+        (
+            "fn f(xs: List<Int>) -> List<Int> ensures result.len() > 0 { xs }",
+            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+        ),
+        (
+            "fn f(own xs: List<Int>) -> List<Int> ensures xs.len() > 0 { xs }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        (
+            "fn f(n: Int) -> Int ensures n > 0 { \"a\" }",
+            "type error: f should return Int, but its last line is Str",
+        ),
+        // Whose calls no one can check.
+        (
+            "let f = fn(n: Int) requires n > 0 { print(n) }",
+            "syntax error: only a function with a name has requires and ensures",
+        ),
+        (
+            "trait T { fn t(self) requires true }",
+            "syntax error: T.t is a trait's method, and what calls one may not know whose it is, so it cannot have requires: check inside it, and give an Err or a None",
+        ),
+        (
+            "trait T { fn t(self) -> Int ensures result > 0 }",
+            "syntax error: T.t has no code here, so it has nothing to ensure: put ensures on the methods of its impls",
+        ),
+        (
+            "resource R { n: Int }; fn R.drop(self) requires self.n > 0 { print(1) }",
+            "type error: R.drop runs by itself, so it cannot have requires: no call is wrong",
+        ),
+    ];
+    for (code, want) in cases {
+        let got = eval(&[class, code]);
+        match want {
+            "" => assert!(!got.iter().any(|line| line.contains("error")), "{code}: {got:?}"),
+            want => assert_eq!(got, [want], "{code}"),
+        }
+    }
+}
+
+#[test]
 fn while_let_loops_while_the_pattern_fits() {
     let next = "fn next(n: Int) -> Option<Int> { if n < 3 { Some(n) } else { None } }";
     let run = |code: &str| eval(&[next, code]);

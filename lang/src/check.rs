@@ -30,9 +30,9 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, FnDef, Form,
-    Holds, ImplDef, Maker, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody,
-    TypeDef, TypeExpr, UnOp, asks_about, same_constants,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Contract, Expr, Fields, FieldsPattern, FnDef,
+    Form, Holds, ImplDef, Maker, Node, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef,
+    TypeBody, TypeDef, TypeExpr, UnOp, asks_about, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -110,8 +110,10 @@ pub struct Global {
     /// Whether its type's byte layout gives it.
     pub layout: bool,
     /// For a function, the interfaces that have to be there to call it:
-    /// `requires Clock`.
+    /// `requires available Clock`.
     pub requires: Rc<[Rc<str>]>,
+    /// For a function, whether it `requires` something of its arguments.
+    pub checks_caller: bool,
 }
 
 /// What a call can say about a function's arguments: a slot for each of its
@@ -540,6 +542,8 @@ enum LiteralValue {
 
 /// The function being checked.
 struct FnCtx {
+    /// What messages call it.
+    name: Rc<str>,
     ret: Ty,
     /// The node of its effect: what it calls that suspends reaches it.
     own: u32,
@@ -1364,6 +1368,7 @@ impl Checker {
                             changes: None,
                             layout: false,
                             requires: Rc::new([]),
+                            checks_caller: false,
                         },
                     );
                 }
@@ -2862,6 +2867,7 @@ impl Checker {
                         changes: None,
                         layout: false,
                         requires: Rc::new([]),
+                        checks_caller: false,
                     },
                 );
             }
@@ -3103,6 +3109,7 @@ impl Checker {
                     global.changes = def.params.iter().position(|p| p.changes);
                     global.layout = def.layout;
                     global.requires = def.requires.iter().map(|r| r.node.clone()).collect();
+                    global.checks_caller = def.checks_caller();
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
                 } else if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
@@ -3130,9 +3137,14 @@ impl Checker {
             }
             if !self.may_be_missing(interface) {
                 return Err(format!(
-                    "requires is for an interface that a use optional line names, and {interface} is not one"
+                    "requires available is for an interface that a use optional line names, and {interface} is not one"
                 ));
             }
+        }
+        if top && name.ends_with(".drop") && def.checks_caller() {
+            return Err(format!(
+                "{name} runs by itself, so it cannot have requires: no call is wrong"
+            ));
         }
         Ok(())
     }
@@ -3677,6 +3689,7 @@ impl Checker {
                     changes: None,
                     layout: false,
                     requires: Rc::new([]),
+                    checks_caller: false,
                 },
             );
         }
@@ -5255,6 +5268,7 @@ impl Checker {
     fn stmt(&mut self, stmt: &StmtKind) -> Checked<Ty> {
         match stmt {
             StmtKind::Expr(expr) => self.expr(expr),
+            StmtKind::Contract(contract) => self.contract(contract).map(|()| Ty::Nil),
             StmtKind::Let(name, te, value, mutable) => {
                 let ty = match te {
                     Some(te) => {
@@ -5284,6 +5298,11 @@ impl Checker {
                             "{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement"
                         ));
                     }
+                }
+                // `old(x)`: no name in the source is like it.
+                if name.contains('(') {
+                    self.only_looks(value)?;
+                    self.stays_old(name, &ty)?;
                 }
                 self.not_shared(name, value, &ty, mutable.0)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
@@ -5588,7 +5607,7 @@ impl Checker {
         if let Some(needless) = def.requires.iter().find(|r| !relied_on.contains(&r.node)) {
             self.pos = needless.pos;
             return Err(format!(
-                "{} requires {interface}, but nothing in it needs that: leave requires {interface} out",
+                "{} requires available {interface}, but nothing in it needs that: leave requires available {interface} out",
                 def.name.as_deref().unwrap_or("this function"),
                 interface = needless.node
             ));
@@ -5635,6 +5654,7 @@ impl Checker {
             _ => None,
         };
         self.fns.push(FnCtx {
+            name: name.into(),
             ret: (*ret).clone(),
             own,
             loops: 0,
@@ -5705,20 +5725,114 @@ impl Checker {
             }
             return Ok(());
         }
-        // It never gives a value, and nothing says what it would be.
-        if endless && !returns && matches!(self.resolve(&ret), Ty::Var(_)) {
-            self.unify(&ret, &Ty::Nil);
+        self.gives(name, &def.body, &body, &ret, endless && !returns)
+    }
+
+    /// Fail unless `found`, what the code `body` of the function `name` gives
+    /// at its end, is the `ret` that the function should. If it never gives
+    /// one (`endless`), and nothing says what that would be, it is Nil.
+    fn gives(&mut self, name: &str, body: &Block, found: &Ty, ret: &Ty, endless: bool) -> Checked<()> {
+        if endless && matches!(self.resolve(ret), Ty::Var(_)) {
+            self.unify(ret, &Ty::Nil);
         }
-        if !self.unify(&body, &ret) {
-            self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
-            let name = def.name.as_deref().unwrap_or("this function");
+        if self.unify(found, ret) {
+            return Ok(());
+        }
+        self.pos = body.stmts.last().map_or(self.pos, |s| s.pos);
+        Err(format!(
+            "{name} should return {}, but its last line is {}",
+            self.display(ret),
+            self.display(found)
+        ))
+    }
+
+    /// A function's own code, which the check of its `ensures` comes after.
+    fn body(&mut self, block: &Block) -> Checked<Ty> {
+        let Some((name, ret)) = self.fns.last().map(|f| (f.name.clone(), f.ret.clone())) else {
+            return Err("only a function has an ensures".into());
+        };
+        if matches!(self.resolve(&ret), Ty::Iter(..)) {
             return Err(format!(
-                "{name} should return {}, but its last line is {}",
-                self.display(&ret),
-                self.display(&body)
+                "{name} cannot have ensures: it makes an Iter, whose items come after it returns"
             ));
         }
+        let diverges = std::mem::take(&mut self.diverges);
+        self.wanted = Some(ret.clone());
+        self.scopes.push(HashMap::new());
+        let found = self
+            .block_in_scope(block)
+            .and_then(|ty| self.list_returned(block, &ty).map(|()| ty));
+        self.pop_scope(found.is_ok());
+        let found = found?;
+        let endless = std::mem::replace(&mut self.diverges, diverges);
+        let returns = self.fns.last().is_some_and(|f| f.returns);
+        self.gives(&name, block, &found, &ret, endless && !returns)?;
+        Ok(ret)
+    }
+
+    /// Check a function's `requires` or `ensures`.
+    fn contract(&mut self, contract: &Contract) -> Checked<()> {
+        self.expect(&contract.condition, &Ty::Bool, "a contract's condition")?;
+        self.only_looks(&contract.condition)?;
+        for (_, value) in &contract.shown {
+            self.expr(value)?;
+        }
         Ok(())
+    }
+
+    /// Fail if `expr`, part of a contract, does more than look: it leaves the
+    /// function, or waits.
+    fn only_looks(&mut self, expr: &At<Expr>) -> Checked<()> {
+        let mut does = None;
+        crate::ast::walk_expr(expr, false, &mut |node| {
+            let what = match node {
+                Node::Stmt(StmtKind::Return(_)) => "return",
+                Node::Expr(Expr::Try(_)) => "leave the function with ?",
+                Node::Expr(Expr::Await(_)) => "wait",
+                _ => return,
+            };
+            does.get_or_insert(what);
+        });
+        match does {
+            None => Ok(()),
+            Some(what) => {
+                self.pos = expr.pos;
+                Err(format!("a contract only looks at values: it cannot {what}"))
+            }
+        }
+    }
+
+    /// Fail if `ty`, the type of an `old(...)`, holds an object: that is the
+    /// same one when the function returns, with the changes made to it.
+    fn stays_old(&self, name: &str, ty: &Ty) -> Checked<()> {
+        let ty = self.resolve_deep(ty);
+        match self.object_in(&ty, &mut Vec::new()) {
+            None => Ok(()),
+            Some(class) => Err(format!(
+                "{name} would be the same {class} as at the end, with its changes: take the old value of what matters in it, like old(x.count)"
+            )),
+        }
+    }
+
+    /// A class or resource that values of `ty` are, or hold.
+    fn object_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> Option<Rc<str>> {
+        let Ty::Named(name, args) = ty else {
+            return match ty {
+                Ty::List(item) => self.object_in(item, seen),
+                Ty::Tuple(parts) => parts.iter().find_map(|part| self.object_in(part, seen)),
+                _ => None,
+            };
+        };
+        if seen.contains(name) {
+            return None;
+        }
+        seen.push(name.clone());
+        let info = self.type_info(name)?;
+        if info.class {
+            return Some(name.clone());
+        }
+        let args = args.iter().find_map(|arg| self.object_in(arg, seen));
+        args.or_else(|| info.body.types().find_map(|part| self.object_in(part, seen)))
     }
 
     // Expressions.
@@ -6059,6 +6173,7 @@ impl Checker {
                 }
             }
             Expr::Block(block) => self.block_for(block, wanted)?,
+            Expr::Body(block) => self.body(block)?,
             Expr::If(cond, then, otherwise) => {
                 let known = self.condition(cond)?;
                 let mut leaves = [false; 2];
@@ -7460,7 +7575,7 @@ impl Checker {
                     None => "which it requires and which may be missing",
                 };
                 return Err(format!(
-                    "{name} needs {interface}, {why}: put this in if available {interface} {{ ... }}, or in a function that requires {interface}"
+                    "{name} needs {interface}, {why}: put this in if available {interface} {{ ... }}, or in a function with requires available {interface}"
                 ));
             }
         }

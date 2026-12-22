@@ -7,12 +7,12 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Maker, Pattern, Piece, Stmt, StmtKind,
-    Target, TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, MAX_SHOWN, Maker, Pattern, Piece,
+    Stmt, StmtKind, Target, TypeBody, UnOp,
 };
 use crate::builtins;
 use crate::types::Width;
-use crate::value::{Closure, Held, IterCall, Object, Record, Value, equal};
+use crate::value::{Closure, Held, IterCall, Object, Record, Value, clip, equal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -1127,6 +1127,22 @@ impl Interp {
                 self.yield_item(value).await?;
                 Ok(Value::Nil)
             }
+            StmtKind::Contract(contract) => {
+                if self.truth(&contract.condition, env).await? {
+                    return Ok(Value::Nil);
+                }
+                let (before, after) = contract.failure();
+                let mut message = String::new();
+                for (i, text) in before.iter().enumerate() {
+                    message.push_str(text);
+                    if let Some((_, value)) = contract.shown.get(i) {
+                        let shown = self.expr(value, env).await?.repr();
+                        message.push_str(&clip(shown, MAX_SHOWN));
+                    }
+                }
+                message.push_str(after);
+                self.fail(message)
+            }
             StmtKind::Break => Err(Flow::Break),
             StmtKind::Continue => Err(Flow::Continue),
         }
@@ -1399,6 +1415,10 @@ impl Interp {
                 }
             }
             Expr::Block(block) => self.block(block, env).await?,
+            Expr::Body(block) => match self.block(block, env).await {
+                Err(Flow::Return(value)) => value,
+                result => result?,
+            },
             Expr::If(cond, then, otherwise) => {
                 if self.truth(cond, env).await? {
                     let value = self.block(then, env).await?;

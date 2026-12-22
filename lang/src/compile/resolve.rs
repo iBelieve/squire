@@ -169,6 +169,10 @@ impl Resolver {
                 }
             }
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(e),
+            StmtKind::Contract(contract) => {
+                self.expr(&contract.condition);
+                contract.shown.iter().for_each(|(_, e)| self.expr(e));
+            }
         }
     }
 
@@ -212,7 +216,7 @@ impl Resolver {
                 self.expr(receiver);
                 args.given.iter().for_each(|e| self.expr(e));
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.expr(cond);
                 self.block(then);
@@ -306,6 +310,7 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
                 walk(value, add);
             }
             StmtKind::Return(Some(value)) | StmtKind::Expr(value) => walk(value, add),
+            StmtKind::Contract(contract) => walk(&contract.condition, add),
             _ => {}
         }
     }
@@ -328,7 +333,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(receiver, add);
             args.given.iter().for_each(|e| walk(e, add));
         }
-        Expr::Block(block) => walk_block(block, add),
+        Expr::Block(block) | Expr::Body(block) => walk_block(block, add),
         Expr::If(cond, then, otherwise) => {
             walk(cond, add);
             walk_block(then, add);

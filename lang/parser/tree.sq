@@ -30,8 +30,20 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(Expr),
+    /// A `requires` or `ensures`, among the statements of its function.
+    Contract(Contract),
     /// `test "name" { ... }`; `at` is where its block is.
     Test { name: Str, at: Pos, body: List<Stmt> },
+}
+
+/// What is true whenever a function starts, or ends (`ensures`).
+pub record Contract {
+    ensures: Bool,
+    /// The function, and what it says: `take requires n > 0`.
+    title: Str,
+    condition: Expr,
+    /// What to show the values of if it is false, by how each is written.
+    shown: List<FieldValue>,
 }
 
 /// `fake Egress { ... }`: apart from the rest of the file.
@@ -99,7 +111,8 @@ pub record Function {
     params: List<Param>,
     ret: Option<Type>,
     symmetric: List<Str>,
-    /// The interfaces that have to be there to call it.
+    /// The interfaces that have to be there to call it. The conditions it
+    /// `requires` and `ensures` are in its body.
     requires: List<Named>,
     body: List<Stmt>,
     at: Pos,
@@ -147,6 +160,9 @@ pub enum ExprKind {
     Index { base: Expr, index: Expr },
     Field { base: Expr, name: Str },
     Block(List<Stmt>),
+    /// The code of a function with an `ensures`: a `return` in it gives this
+    /// its value.
+    Body(List<Stmt>),
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.

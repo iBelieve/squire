@@ -61,7 +61,7 @@ pub fn todo_list(args: List<Str>) -> Result<List<Str>, Str> {
     if available Todos { ask_todos(args) } else { Err("no to-do list: {Todos.why_missing().message()}") }
 }
 
-fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires Todos {
+fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires available Todos {
     if args.len() == 0 {
         let items = Todos.all()?
         return Ok(if items.len() == 0 { ["nothing to do"] } else { items.iter().map(fn(i) { item_line(i) }).to_list() })

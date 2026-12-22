@@ -206,6 +206,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Method(..) => "expr method call",
         Expr::Index(..) => "expr index",
         Expr::Block(_) => "expr block",
+        Expr::Body(_) => "expr body",
         Expr::If(_, _, None) => "expr if",
         Expr::If(_, _, Some(_)) => "expr if else",
         Expr::While(..) => "expr while",
@@ -250,6 +251,8 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Break => "stmt break",
         StmtKind::Continue => "stmt continue",
         StmtKind::Expr(_) => "stmt expr",
+        StmtKind::Contract(contract) if contract.ensures => "stmt ensures",
+        StmtKind::Contract(_) => "stmt requires",
         StmtKind::Test(..) => "stmt test",
     }
 }

@@ -68,6 +68,9 @@ pub enum Expr {
     Method(Box<At<Expr>>, Rc<str>, Box<Args>, RefCell<Callee>),
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
+    /// The code of a function that has an `ensures`, after which the rest of
+    /// its body runs: a `return` in it gives this its value.
+    Body(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
     While(Box<At<Expr>>, Block),
     /// `while let pattern = value { ... }`: works out the value each time
@@ -648,6 +651,8 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(At<Expr>),
+    /// A function's `requires` or `ensures`: it fails if that is not so.
+    Contract(Box<Contract>),
     /// `test "name" { ... }`, at the top level: a unit test, its body an
     /// [`Expr::Block`]. It is checked with the program, but is no part of
     /// it: only [`crate::testing`] and the REPL run it.
@@ -793,6 +798,36 @@ impl ImplDef {
     }
 }
 
+/// A `requires` or `ensures`, a statement of the body of its function.
+#[derive(Debug)]
+pub struct Contract {
+    /// Whether it is an `ensures`.
+    pub ensures: bool,
+    /// The function, and what it says: `take requires n > 0`.
+    pub title: Rc<str>,
+    pub condition: At<Expr>,
+    /// What to show the values of if it is false, by how each is written.
+    pub shown: Vec<(Rc<str>, At<Expr>)>,
+}
+
+/// How much of a value a contract's failure shows, in bytes.
+pub const MAX_SHOWN: usize = 200;
+
+impl Contract {
+    /// The parts of what its failure says: before each value shown, and
+    /// after them all.
+    pub fn failure(&self) -> (Vec<String>, &'static str) {
+        let before = |(i, (name, _)): (usize, &(Rc<str>, _))| match i {
+            0 => format!("{}, but {name} is ", self.title),
+            _ => format!(" and {name} is "),
+        };
+        match self.shown[..] {
+            [] => (vec![self.title.to_string()], ", but that is false"),
+            _ => (self.shown.iter().enumerate().map(before).collect(), ""),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Target {
     Var(Rc<str>),
@@ -836,7 +871,7 @@ pub struct FnDef {
     /// The parameters it treats alike, `symmetric(a, b)`: a call can give
     /// them in any order, so it need not name them.
     pub symmetric: Vec<Rc<str>>,
-    /// The interfaces that have to be there to call it, `requires Clock`,
+    /// The interfaces that have to be there to call it, `requires available Clock`,
     /// each one that a `use optional` line names.
     pub requires: Vec<At<Rc<str>>>,
     pub body: Block,
@@ -884,6 +919,19 @@ impl FnDef {
                     && !(self.symmetric.contains(&other.name) && self.symmetric.contains(&param.name))
             })
             .map(|other| &other.name)
+    }
+
+    /// Whether it `requires` something of its arguments: whether some calls
+    /// of it are wrong.
+    pub fn checks_caller(&self) -> bool {
+        self.body
+            .stmts
+            .iter()
+            .map_while(|stmt| match &stmt.kind {
+                StmtKind::Contract(contract) => Some(contract),
+                _ => None,
+            })
+            .any(|contract| !contract.ensures)
     }
 
     /// A method's own name: `show` in `Point.show`.
@@ -1029,6 +1077,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
             }
         }
         StmtKind::Expr(expr) => walk_expr(expr, into_fns, visit),
+        StmtKind::Contract(contract) => walk_expr(&contract.condition, into_fns, visit),
         StmtKind::Fn(def) if into_fns => walk(&def.body, into_fns, visit),
         StmtKind::Type(_)
         | StmtKind::Trait(_)
@@ -1040,7 +1089,8 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
     }
 }
 
-fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+/// Visit `expr` and all in it, as [`walk`] does a block.
+pub fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     visit(Node::Expr(expr));
     let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
     match expr {
@@ -1079,7 +1129,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(arg, visit);
             }
         }
-        Expr::Block(block) => walk(block, into_fns, visit),
+        Expr::Block(block) | Expr::Body(block) => walk(block, into_fns, visit),
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);
             walk(then, into_fns, visit);

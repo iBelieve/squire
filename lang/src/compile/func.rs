@@ -17,7 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind,
+    Target, UnOp,
 };
 use crate::check::{map_types, type_key};
 use crate::interp::is_place;
@@ -924,6 +925,49 @@ impl FnGen {
         });
     }
 
+    /// The code of a function with an `ensures`: a `return` in it goes to
+    /// its end.
+    fn body(&mut self, c: &mut Compiler, block: &Block) -> Gen {
+        let ret = self.ret.clone();
+        let result = self.local(c.val(&ret));
+        let inline = iter::Inline {
+            label: self.open(I::Block(BlockType::Empty)),
+            result: Some(result),
+            frames: self.frames.len(),
+        };
+        let outer = self.inline.replace(inline);
+        let generated = self.block(c, block);
+        self.inline = outer;
+        generated?;
+        self.emit(I::LocalSet(result));
+        self.close();
+        self.emit(I::LocalGet(result));
+        Ok(())
+    }
+
+    /// Fail, as `contract` is broken: with what it says, and the values it
+    /// shows.
+    fn broken(&mut self, c: &mut Compiler, contract: &Contract) -> Gen {
+        let (before, after) = contract.failure();
+        self.text(c, "");
+        for (i, text) in before.iter().enumerate() {
+            self.text(c, text);
+            self.emit(I::Call(rt::func::concat));
+            if let Some((_, value)) = contract.shown.get(i) {
+                let ty = self.ty(c, value);
+                self.expr(c, value)?;
+                let show = helpers::show(c, &ty)?;
+                self.emit(I::Call(show));
+                self.emit(I::Call(rt::func::clip));
+                self.emit(I::Call(rt::func::concat));
+            }
+        }
+        self.text(c, after);
+        self.emit(I::Call(rt::func::concat));
+        self.emit(I::Call(rt::func::fail));
+        Ok(())
+    }
+
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
     fn leave(&mut self, c: &mut Compiler) -> Gen {
@@ -1509,6 +1553,14 @@ impl FnGen {
                 }
                 self.leave(c)?;
             }
+            StmtKind::Contract(contract) => {
+                self.expr(c, &contract.condition)?;
+                self.emit(I::I32Eqz);
+                self.open(I::If(BlockType::Empty));
+                self.broken(c, contract)?;
+                self.close();
+                self.emit(I::I32Const(0));
+            }
             StmtKind::Break => {
                 let (label, _, frames) = *self.loops.last().ok_or("break outside a loop")?;
                 self.unwind(c, frames)?;
@@ -1754,6 +1806,7 @@ impl FnGen {
                 self.block(c, block)?;
                 self.close();
             }
+            Expr::Body(block) => self.body(c, block)?,
             Expr::If(cond, then, otherwise) => {
                 self.expr(c, cond)?;
                 match otherwise {

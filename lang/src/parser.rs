@@ -8,9 +8,9 @@
 //! something else: `a..=b`, and `xs[a..b]`.
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef,
-    Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Contract, Expr, Fake, FieldsPattern, FnDef, Form,
+    Holds, ImplDef, Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef,
+    TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::front::{self, Encoded};
 use crate::layout::{self, Order};
@@ -168,6 +168,12 @@ impl Encoded<'_> {
                 let (name, pos) = (self.text(), self.pos());
                 StmtKind::Test(name, At::new(pos, Expr::Block(self.block())))
             }
+            14 => StmtKind::Contract(Box::new(Contract {
+                ensures: self.flag(),
+                title: self.text(),
+                condition: self.expr(),
+                shown: self.values(),
+            })),
             kind => unknown("statement", kind),
         }
     }
@@ -374,6 +380,7 @@ impl Encoded<'_> {
                     Default::default(),
                 )
             }
+            30 => Expr::Body(self.block()),
             kind => unknown("expression", kind),
         };
         At::new(pos, node)

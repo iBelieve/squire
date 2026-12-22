@@ -12,6 +12,16 @@ use std::rc::Rc;
 /// The longest text a value prints as; longer text ends in `...`.
 pub const MAX_TEXT: usize = 64 * 1024;
 
+/// `text`, cut after `most` bytes (on a character's edge) and ending in
+/// `...` if it is longer.
+pub fn clip(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most));
+        text.push_str("...");
+    }
+    text
+}
+
 /// How deep records and cases print and compare: a record can hold
 /// another of its type (a linked list), so they nest deeper than lists,
 /// which past 16 levels are likely to hold themselves.
@@ -391,15 +401,7 @@ impl Value {
     pub fn repr(&self) -> String {
         let mut out = String::new();
         self.write_repr(&mut out, 0, 0);
-        if out.len() > MAX_TEXT {
-            let mut end = MAX_TEXT;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
-            out.push_str("...");
-        }
-        out
+        clip(out, MAX_TEXT)
     }
 
     /// `depth` counts every level, `lists` only lists and objects in
