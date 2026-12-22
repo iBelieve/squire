@@ -1,9 +1,10 @@
 // What a file in a zone is on the disk: a list of its versions, as text. A
-// line says what it is, and each one after that has a version's hash and
-// size, the oldest first.
+// line says what it is, and each one after that has a version's number, hash,
+// size and time, the oldest first. Numbers only go up, with gaps where
+// versions were dropped (history.sq).
 use sha256/sha256
 
-let HEADER = "squire-file 1"
+let HEADER = "squire-file 2"
 
 /// The contents of a file as it was saved once: a blob's.
 pub record Saved {
@@ -17,9 +18,18 @@ pub fn Saved.of(data: Bytes) -> Saved {
     Saved { hash: sha256(data).hex(), size: data.len() }
 }
 
+/// One version of a file.
+pub record Version {
+    /// The first is 1.
+    number: Int,
+    saved: Saved,
+    /// When it was saved, in seconds since 1970.
+    time: Int,
+}
+
 /// The line for it.
-pub fn Saved.line(self) -> Str {
-    "{self.hash} {self.size}\n"
+pub fn Version.line(self) -> Str {
+    "{self.number} {self.saved.hash} {self.saved.size} {self.time}\n"
 }
 
 /// The text of a file with no versions.
@@ -28,7 +38,7 @@ pub fn no_versions() -> Str { "{HEADER}\n" }
 /// The versions that a file lists. It can be longer than Bytes can hold, so
 /// it is read in parts: `read(start, count)` gives `count` bytes of it, or
 /// those there are.
-pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List<Saved>, Str> {
+pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List<Version>, Str> {
     let header = bytes(no_versions())
     if await read(0, header.len())? != header {
         return corrupt()
@@ -48,29 +58,37 @@ pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List
         if end == 0 {
             return corrupt()
         }
-        for saved in parse_lines(text[0..end])? {
-            versions.push(saved)
+        for version in parse_lines(text[0..end])? {
+            versions.push(version)
         }
         at += end
     }
 }
 
 /// The versions that `text`, whole lines, lists.
-fn parse_lines(text: Bytes) -> Result<List<Saved>, Str> {
+fn parse_lines(text: Bytes) -> Result<List<Version>, Str> {
     var versions = []
     let lines = text.utf8().unwrap_or("").split("\n")
     for line in lines.iter().take(lines.len() - 1) {
         let parts = line.split(" ")
-        let size = match parts[parts.len() - 1].parse_int() {
-            Ok(size) => size,
-            Err(_) => -1,
-        }
-        if parts.len() != 2 || !is_hash(parts[0]) || size < 0 {
+        if parts.len() != 4 {
             return corrupt()
         }
-        versions.push(Saved { hash: parts[0], size: size })
+        let (number, size, time) = (count(parts[0]), count(parts[2]), count(parts[3]))
+        if number < 1 || !is_hash(parts[1]) || size < 0 || time < 0 {
+            return corrupt()
+        }
+        versions.push(Version { number: number, saved: Saved { hash: parts[1], size: size }, time: time })
     }
     Ok(versions)
+}
+
+/// The number that `text` is, or -1 if it is none.
+fn count(text: Str) -> Int {
+    match text.parse_int() {
+        Ok(number) => number,
+        Err(_) => -1,
+    }
 }
 
 fn corrupt<T>() -> Result<T, Str> {
@@ -83,21 +101,22 @@ pub fn is_hash(text: Str) -> Bool {
 }
 
 /// The versions that `text` lists, read in parts of `part` bytes.
-fn listed(text: Str, part: Int) -> Result<List<Saved>, Str> {
+fn listed(text: Str, part: Int) -> Result<List<Version>, Str> {
     let all = bytes(text)
     parse(fn(start, count) { Ok(all[min(start, all.len())..min(start + count, all.len())]) }, part)
 }
 
 test "versions go to text and back" {
-    let hello = Saved.of(bytes("hello"))
-    let text = no_versions() + hello.line() + Saved.of(bytes(0)).line()
-    let hello_hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    assert_eq(text.split("\n")[1], "{hello_hash} 5")
-    for part in [67, 100, 134, 1000] {
-        assert_eq(listed(text, part)?, [hello, Saved.of(bytes(0))])
+    let hello = Version { number: 1, saved: Saved.of(bytes("hello")), time: 1_800_000_000 }
+    let empty = Version { number: 12, saved: Saved.of(bytes(0)), time: 0 }
+    let text = no_versions() + hello.line() + empty.line()
+    let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert_eq(text.split("\n")[1], "1 {sum} 5 1800000000")
+    for part in [80, 100, 134, 1000] {
+        assert_eq(listed(text, part)?, [hello, empty])
     }
     assert_eq(listed(no_versions(), 100)?, [])
-    for bad in ["", "squire-file 1", "squire-file 2\n", "{HEADER}\nabc 5\n", "{HEADER}\n{hello_hash} x\n", "{HEADER}\n{hello_hash} 5"] {
+    for bad in ["", "squire-file 2", "squire-file 1\n", "{HEADER}\n1 abc 5 0\n", "{HEADER}\n1 {sum} x 0\n", "{HEADER}\n0 {sum} 5 0\n", "{HEADER}\n1 {sum} 5\n", "{HEADER}\n1 {sum} 5 0"] {
         assert_eq(listed(bad, 100), Err("a file's list of versions is corrupt"))
     }
 }

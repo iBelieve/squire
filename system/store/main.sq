@@ -12,8 +12,10 @@
 //   SHA-256 of its contents (blobs.sq). Equal contents are there once.
 // - `zones/system`, `zones/user` and `zones/apps/NAME`: the zones, ordinary
 //   folders of folders and files. A file there is a list of versions, each
-//   the hash and size of a blob (versions.sq). Saving a file adds a blob and
-//   a line, so old versions stay.
+//   with the hash and size of a blob (versions.sq). Saving a file adds a blob
+//   and a line. It also drops the old versions that need not stay
+//   (history.sq), and a blob that no version uses is removed.
+// - `deleted`: files that were deleted in the last 30 days (deleted.sq).
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
 // - `tmp`: compile cache entries that are not all there yet. Opening the disk
@@ -114,8 +116,8 @@ provide squire:storage/Files {
     }
 
     fn File.versions(self) -> Result<List<Version>, Str> {
-        Ok(versions(store()?, self.place)?.iter().enumerate().map(fn(v) {
-            Version { number: u32(v.0 + 1), size: u64(v.1.size), hash: v.1.hash }
+        Ok(versions(store()?, self.place)?.iter().map(fn(v) {
+            Version { number: u32(v.number), size: u64(v.saved.size), hash: v.saved.hash, time: u64(v.time) }
         }).to_list())
     }
 
@@ -135,7 +137,7 @@ provide squire:storage/Files {
 fn info(found: Found) -> Option<FileInfo> {
     match found {
         IsFolder => None,
-        IsFile { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
+        IsFile { size, version } => Some(FileInfo { size: u64(size), version: u32(version) }),
     }
 }
 

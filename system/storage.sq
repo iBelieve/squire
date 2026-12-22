@@ -7,9 +7,10 @@ package squire:storage@0.1.0
 /// its parent. It knows its name for people, never a path. Handing someone a
 /// Folder or a File is granting them that folder or file.
 ///
-/// A file keeps every version saved to it: saving adds a version, and an old
-/// one can be read or made the newest again. Contents are checked against
-/// their hash when they are read.
+/// A file keeps the versions saved to it: saving adds a version, and an old
+/// one can be read or made the newest again. The newest 20 stay, and the last
+/// one of each day (UTC) before those. Contents are checked against their
+/// hash when they are read.
 ///
 /// Every function returns a result with a message as the error, so a caller
 /// linked to the store through the kernel gets an error, not a trap, if the
@@ -30,18 +31,21 @@ interface Files {
     record FileInfo {
         /// Its size in bytes.
         size: U64,
-        /// How many versions it has.
-        versions: U32,
+        /// The number of its newest version; 0 if nothing was saved yet.
+        version: U32,
     }
 
     /// One version of a file.
     record Version {
-        /// From 1, oldest first.
+        /// The first is 1. A number stays with its version, so there are gaps
+        /// where old ones were not kept.
         number: U32,
         /// Its size in bytes.
         size: U64,
         /// SHA-256 of its contents, in hex.
         hash: Str,
+        /// When it was saved, in seconds since 1970.
+        time: U64,
     }
 
     resource Folder
@@ -63,12 +67,13 @@ interface Files {
     /// `create`.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
 
-    /// Remove the file, or empty folder, `path`.
+    /// Remove the file, or empty folder, `path`. A file and its versions stay
+    /// on the disk for 30 days, though nothing shows them yet.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
     /// Move the file or folder `old_path` to `new_path`, both inside it. In
-    /// one step, a file replaces a file that is there, which goes with its
-    /// versions, and a folder replaces an empty one.
+    /// one step, a file replaces a file that is there, as if that were
+    /// removed, and a folder replaces an empty one.
     fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str>
 
     resource File
@@ -83,7 +88,7 @@ interface Files {
     /// number.
     fn File.write(self, data: Bytes) -> Result<U32, Str>
 
-    /// Its versions, oldest first.
+    /// The versions that were kept, oldest first.
     fn File.versions(self) -> Result<List<Version>, Str>
 
     /// The contents of version `number`.

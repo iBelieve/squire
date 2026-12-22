@@ -14,7 +14,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## The store (`system/store`)
 
 - Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
-- Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
+- List deleted files, and bring one back. They stay on the disk for 30 days, but nothing shows them.
+- Erase deleted files early when the disk is full. Until their 30 days are over, deleting files does not free any space.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
 - Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.

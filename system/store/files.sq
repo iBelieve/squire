@@ -1,8 +1,10 @@
 // Folders and files in the zones.
-use @/blobs/{keep, load}
+use @/blobs/{keep, keep_again, load}
+use @/deleted/{clean_up, set_aside}
+use @/lists/{add_version, listed}
 use @/place/Place
 use @/store/Store
-use @/versions/{Saved, no_versions, parse}
+use @/versions/{Saved, Version, no_versions}
 use ext4/{Disk, Inode, MAX_READ}
 
 /// The extended attribute with a file's labels, one a line.
@@ -11,8 +13,9 @@ let LABELS = "user.squire.labels"
 /// What a place can be.
 pub enum Found {
     IsFolder,
-    /// How many bytes its newest version has, and how many versions it has.
-    IsFile { size: Int, versions: Int },
+    /// How many bytes its newest version has, and that version's number: both
+    /// 0 if it has none.
+    IsFile { size: Int, version: Int },
 }
 
 /// What a folder has.
@@ -35,14 +38,10 @@ fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(IsFolder)
     }
-    let versions = listed(store, inode)?
-    let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
-    Ok(IsFile { size: size, versions: versions.len() })
-}
-
-/// The versions that `file` lists.
-fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Saved>, Str> {
-    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
+    Ok(match listed(store, inode)?.last() {
+        Some(version) => IsFile { size: version.saved.size, version: version.number },
+        None => IsFile { size: 0, version: 0 },
+    })
 }
 
 /// What is in the folder `place`, by name.
@@ -111,7 +110,7 @@ pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> 
 }
 
 /// The versions of the file `place`, oldest first.
-pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, Str> {
+pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Version>, Str> {
     listed(store, file(store, place)?)
 }
 
@@ -119,16 +118,28 @@ pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, S
 pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Bytes, Str> {
     let versions = versions(store, place)?
     match number {
-        Some(n) => load(store, version(versions, n)?),
-        None => if versions.len() == 0 { Ok(bytes(0)) } else { load(store, versions[versions.len() - 1]) },
+        Some(n) => load(store, version(versions, n)?.saved),
+        None => match versions.last() {
+            Some(version) => load(store, version.saved),
+            None => Ok(bytes(0)),
+        },
     }
 }
 
-fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
-    if number < 1 || number > versions.len() {
-        return Err("the file has no version {number}")
+fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
+    for version in versions {
+        if version.number == number {
+            return Ok(version)
+        }
     }
-    Ok(versions[number - 1])
+    match versions.last() {
+        Some(last) => if number > 0 && number < last.number {
+            Err("version {number} of the file was not kept")
+        } else {
+            Err("the file has no version {number}")
+        },
+        None => Err("the file has no version {number}"),
+    }
 }
 
 /// Save `data` as the newest version of the file `place`, which is made if
@@ -139,14 +150,16 @@ pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int,
         return Err("a file can have at most 1 MiB, not {data.len()} bytes")
     }
     let saved = Saved.of(data)
-    store.change(fn() {
+    let number = store.change(fn() {
         let there = match store.find(place.path())? {
             Some(_) => file(store, place)?,
             None => make(store, place)?,
         }
         keep(store, saved, data)?
         add_version(store, there, saved)
-    })
+    })?
+    clean_up(store)
+    Ok(number)
 }
 
 /// Make version `number` of the file `place` its newest again. Gives the new
@@ -154,26 +167,39 @@ pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int,
 pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int, Str> {
     store.change(fn() {
         let there = file(store, place)?
-        add_version(store, there, version(listed(store, there)?, number)?)
+        let again = version(listed(store, there)?, number)?.saved
+        keep_again(store, again)?
+        add_version(store, there, again)
     })
 }
 
-fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
-    let count = listed(store, file)?.len()
-    let _ = store.volume.write(file, file.size, bytes(saved.line()))?
-    Ok(count + 1)
-}
-
-/// Remove the file or empty folder `place`. A file's versions stay in their
-/// blobs.
+/// Remove the file or empty folder `place`. A file can be brought back for a
+/// while (deleted.sq).
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
-    store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
+    store.change(fn() {
+        if let Some(there) = store.find(place.path())? {
+            if !there.is_folder() {
+                return set_aside(store, place, there)
+            }
+        }
+        store.volume.remove(folder(store, place.folder)?, place.entry)
+    })?
+    clean_up(store)
+    Ok(nil)
 }
 
 /// Move the file or folder `from` to `to`, in place of a file there, or an
 /// empty folder if `from` is a folder.
 pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Nil, Str> {
     store.change(fn() {
+        // A file that is replaced can be brought back, like a deleted one.
+        if let (Some(moving), Some(there)) = (store.find(from.path())?, store.find(to.path())?) {
+            if !moving.is_folder() && !there.is_folder() && moving.number != there.number {
+                set_aside(store, to, there)?
+            }
+        }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry)
-    })
+    })?
+    clean_up(store)
+    Ok(nil)
 }

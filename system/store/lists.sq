@@ -1,0 +1,73 @@
+// The list of versions that a file in a zone is (versions.sq), on the disk.
+use @/blobs/release
+use @/history/{MOST_DROPPED, sorted_out}
+use @/store/Store
+use @/versions/{Saved, Version, no_versions, parse}
+use ext4/{Disk, Inode, MAX_READ}
+
+/// The versions that `file` lists.
+pub fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Version>, Str> {
+    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
+}
+
+/// Make `saved`, whose use is counted, the newest version of `file`, and drop
+/// the old ones that need not stay. Gives the new version's number.
+pub fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
+    var versions = listed(store, file)?
+    let number = match versions.last() {
+        Some(last) => last.number + 1,
+        None => 1,
+    }
+    let new = Version { number: number, saved: saved, time: store.now() }
+    versions.push(new)
+    let (kept, dropped) = sorted_out(versions)
+    if dropped.len() == 0 {
+        let _ = store.volume.write(file, file.size, bytes(new.line()))?
+    } else {
+        drop_versions(store, file, dropped, kept)?
+    }
+    Ok(number)
+}
+
+/// Drop the versions `dropped` of `file`, so that it has those in `kept`.
+fn drop_versions<D: Disk>(store: Store<D>, file: Inode, dropped: List<Version>, kept: List<Version>) -> Result<Nil, Str> {
+    for version in dropped {
+        release(store, version.saved)?
+    }
+    // The list can be longer than Bytes can hold.
+    var at = 0
+    var part = bytes(no_versions())
+    for version in kept {
+        part.push_bytes(bytes(version.line()))
+        if part.len() > MAX_READ / 4 {
+            let _ = store.volume.write(file, at, part)?
+            at += part.len()
+            part = bytes(0)
+        }
+    }
+    let _ = store.volume.write(file, at, part)?
+    let _ = store.volume.truncate(file, at + part.len())?
+    Ok(nil)
+}
+
+/// Remove the file at `path`, and what none but its versions use.
+pub fn erase<D: Disk>(store: Store<D>, folder: Str, name: Str) -> Result<Nil, Str> {
+    let path = "{folder}/{name}"
+    // One change can drop only so many versions.
+    while true {
+        let versions = listed(store, store.inode(path)?)?
+        if versions.len() <= MOST_DROPPED {
+            break
+        }
+        store.change(fn() {
+            drop_versions(store, store.inode(path)?, dropped: versions[0..MOST_DROPPED], kept: versions[MOST_DROPPED..versions.len()])
+        })?
+    }
+    store.change(fn() {
+        let file = store.inode(path)?
+        for version in listed(store, file)? {
+            release(store, version.saved)?
+        }
+        store.volume.remove(store.inode(folder)?, name)
+    })
+}
