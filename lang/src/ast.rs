@@ -42,7 +42,7 @@ pub enum Expr {
     Float(f64),
     /// `'a'`, and whether it is a `U8`, not a `Char`: the checker sets that
     /// where a `U8` is wanted.
-    Char(char, Cell<bool>),
+    Char(char, Rc<Cell<bool>>),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
     List(Vec<At<Expr>>, Rc<Cell<bool>>),
@@ -205,7 +205,7 @@ impl Expr {
 
     /// A character literal: a `Char`, unless the checker finds it is a byte.
     pub fn char(c: char) -> Expr {
-        Expr::Char(c, Cell::new(false))
+        Expr::Char(c, Rc::new(Cell::new(false)))
     }
 
     /// Another expression like this one, with nothing of what the checker

@@ -68,3 +68,12 @@ Sep { by: 44 } Sep { by: 59 }
 33
 a ['a', 'b'] x
 in a tuple
+---
+Some(98) None true
+[97, 98] hi [1, 99]
+(120, 'x')
+true 113
+true b ['a', 'b'] false 97 97 x
+[true, false] true
+true false
+Some(33)

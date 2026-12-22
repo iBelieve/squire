@@ -169,3 +169,21 @@ print(sum)
 let c = 'a'
 print(c, [c, 'b'], if true { 'x' } else { 'y' })
 print(match ("k", b) { ("k", 'a' | 'b') => "in a tuple", _ => "no" })
+---
+// The type of a character literal comes from around it, as a number's does.
+fn after(b: U8) -> Option<U8> { match b { 'a' => Some('b'), 'z' => None, _ => Some(b + 1) } }
+print(after('a'), after('z'), after('b') == Some('c'))
+let letters: List<U8> = ['a', 'b']
+print(letters, bytes(['h', 'i']).utf8().unwrap_or(""), [u8(1), 'c'])
+let pair: (U8, Char) = ('x', 'x')
+print(pair)
+let c = 'q'
+fn is_q(b: U8) -> Bool { b == c }
+print(is_q('q'), c)
+print('a' < 'b', max('a', 'b'), ['b', 'a'].sort(), 'x'.is_ascii_digit(), int('a'), u8('a'), "{'x'}")
+print(letters.iter().map(fn(b) { b == 'a' }).to_list(), letters.iter().any(fn(b) { b > 'a' }))
+fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+print(same('a', letters[0]), same('a', 'b'))
+var found: Option<U8> = None
+found = Some('!')
+print(found)

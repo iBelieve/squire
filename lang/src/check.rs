@@ -471,15 +471,52 @@ impl Local {
     }
 }
 
-/// An integer literal (or pattern), whose type is known only once the
+/// What an unsolved type variable can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanBe {
+    Anything,
+    /// An integer type: an integer literal's. Left unsolved, it is `Int`.
+    Integer,
+    /// A `Char` or a `U8`: a character literal's. Left unsolved, it is
+    /// `Char`.
+    Character,
+}
+
+impl CanBe {
+    /// What a variable is if nothing says.
+    fn default(self) -> Option<Ty> {
+        match self {
+            CanBe::Anything => None,
+            CanBe::Integer => Some(Ty::Int),
+            CanBe::Character => Some(Ty::Char),
+        }
+    }
+
+    /// Whether it can be `ty`, which is no variable.
+    fn takes(self, ty: &Ty) -> bool {
+        match self {
+            CanBe::Anything => true,
+            CanBe::Integer => ty.width().is_some(),
+            CanBe::Character => matches!(ty, Ty::Char | Ty::Sized(Width::U8)),
+        }
+    }
+}
+
+/// An integer or character literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
 struct Literal {
     ty: Ty,
-    value: i128,
-    /// Where the interpreter learns its type; none for a pattern.
-    slot: Option<Rc<Cell<Width>>>,
+    value: LiteralValue,
     pos: Pos,
+}
+
+/// A literal, and where the interpreter learns its type (none for a
+/// pattern).
+enum LiteralValue {
+    Int(i128, Option<Rc<Cell<Width>>>),
+    /// A character, and whether it is a `U8`.
+    Char(char, Option<Rc<Cell<bool>>>),
 }
 
 /// The function being checked.
@@ -573,9 +610,8 @@ pub struct Checker {
     recording: Option<(Recorded, Recorded)>,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
-    /// Which type variables must be integer types: an integer literal's
-    /// type. Left unsolved, they are `Int`.
-    ints: Vec<bool>,
+    /// What each type variable can be.
+    can_be: Vec<CanBe>,
     /// The list literals checked, and where the interpreter learns
     /// whether each one's items are resources.
     lists: Vec<(Ty, Rc<Cell<bool>>)>,
@@ -955,7 +991,7 @@ impl Checker {
             // would only find more of the same.
             Ok(_) if self.collected.as_ref().is_some_and(|c| !c.is_empty()) => Err(String::new()),
             Ok((shown, used_at)) => self
-                .settle_ints()
+                .settle_literals()
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.check_awaits())
@@ -1670,7 +1706,7 @@ impl Checker {
         self.fns.clear();
         let result = self
             .expr(expr)
-            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
+            .and_then(|ty| self.settle_literals().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
         result.map_err(|message| TypeError::new(self.pos, message))
     }
@@ -1679,7 +1715,7 @@ impl Checker {
 
     fn clear_vars(&mut self) {
         self.subst.clear();
-        self.ints.clear();
+        self.can_be.clear();
         self.todo_types.clear();
         self.lists.clear();
         self.literals.clear();
@@ -1950,9 +1986,21 @@ impl Checker {
     }
 
     pub fn fresh(&mut self) -> Ty {
+        self.fresh_of(CanBe::Anything)
+    }
+
+    fn fresh_of(&mut self, can_be: CanBe) -> Ty {
         self.subst.push(None);
-        self.ints.push(false);
+        self.can_be.push(can_be);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// What `ty` can be, if it is an unknown.
+    fn can_be(&self, ty: &Ty) -> Option<CanBe> {
+        match self.resolve(ty) {
+            Ty::Var(v) => Some(self.can_be[v as usize]),
+            _ => None,
+        }
     }
 
     /// A function type of unknown effect.
@@ -1962,36 +2010,33 @@ impl Checker {
 
     /// An unknown that must be an integer type.
     pub fn fresh_int(&mut self) -> Ty {
-        let ty = self.fresh();
-        if let Ty::Var(v) = ty {
-            self.ints[v as usize] = true;
-        }
-        ty
+        self.fresh_of(CanBe::Integer)
     }
 
     /// Whether `ty` is an integer type, or an unknown that must be one.
     pub fn is_integer(&self, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Int | Ty::Sized(_) => true,
-            Ty::Var(v) => self.ints[v as usize],
-            _ => false,
-        }
+        self.is_int_var(ty) || self.resolve(ty).width().is_some()
     }
 
-    /// `ty` with its outermost variable solved, where an integer unknown
-    /// must be decided now (for its methods, say): it is `Int`.
+    /// Whether `ty` is `Char`, or a character literal's type.
+    pub fn is_char(&self, ty: &Ty) -> bool {
+        self.can_be(ty) == Some(CanBe::Character) || self.resolve(ty) == Ty::Char
+    }
+
+    /// `ty` with its outermost variable solved, where a literal's type
+    /// must be decided now (for its methods, say): it is `Int` or `Char`.
     pub fn concrete(&mut self, ty: &Ty) -> Ty {
         if let Ty::Var(v) = self.resolve(ty)
-            && self.ints[v as usize]
+            && let Some(ty) = self.can_be[v as usize].default()
         {
-            self.subst[v as usize] = Some(Ty::Int);
+            self.subst[v as usize] = Some(ty);
         }
         self.resolve(ty)
     }
 
     /// Whether `ty` is an unknown that must be an integer type.
     pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+        self.can_be(ty) == Some(CanBe::Integer)
     }
 
     /// An integer literal `value`, of a type to be inferred.
@@ -1999,19 +2044,30 @@ impl Checker {
         let ty = self.fresh_int();
         self.literals.push(Literal {
             ty: ty.clone(),
-            value,
-            slot: slot.cloned(),
+            value: LiteralValue::Int(value, slot.cloned()),
             pos: self.pos,
         });
         ty
     }
 
-    /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, `todo()`'s are `Nil`, and each literal must fit its type.
-    fn settle_ints(&mut self) -> Checked<()> {
+    /// The character literal `c`, of a type to be inferred: `slot` learns
+    /// whether it is a `U8`.
+    fn char_literal(&mut self, c: char, slot: Option<&Rc<Cell<bool>>>) -> Ty {
+        let ty = self.fresh_of(CanBe::Character);
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value: LiteralValue::Char(c, slot.cloned()),
+            pos: self.pos,
+        });
+        ty
+    }
+
+    /// Once everything is checked: literals' types left unsolved are `Int`
+    /// or `Char`, `todo()`'s are `Nil`, and each literal must fit its type.
+    fn settle_literals(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
-            if self.ints[v] && self.subst[v].is_none() {
-                self.subst[v] = Some(Ty::Int);
+            if self.subst[v].is_none() {
+                self.subst[v] = self.can_be[v].default();
             }
         }
         for ty in std::mem::take(&mut self.todo_types) {
@@ -2023,21 +2079,36 @@ impl Checker {
             let Some(width) = self.resolve(&literal.ty).width() else {
                 continue;
             };
-            if !width.fits(literal.value) {
+            let (value, slot) = match &literal.value {
+                LiteralValue::Int(value, slot) => (*value, slot),
+                LiteralValue::Char(c, slot) => {
+                    if !c.is_ascii() {
+                        self.pos = literal.pos;
+                        return Err(format!(
+                            "{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one"
+                        ));
+                    }
+                    if let Some(slot) = slot {
+                        slot.set(true);
+                    }
+                    continue;
+                }
+            };
+            if !width.fits(value) {
                 self.pos = literal.pos;
-                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(value)) {
                     Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
                     _ => String::new(),
                 };
                 return Err(format!(
                     "{} does not fit in {} ({} to {}){hint}",
-                    literal.value,
+                    value,
                     width.a_name(),
                     width.min(),
                     width.max()
                 ));
             }
-            if let Some(slot) = &literal.slot {
+            if let Some(slot) = slot {
                 slot.set(width);
             }
         }
@@ -2099,7 +2170,7 @@ impl Checker {
     /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Iter(item, eff) => Ty::iter_eff(
                 self.zonk(&item),
@@ -2126,7 +2197,7 @@ impl Checker {
     /// parameters' nodes as those parameters and its own effect's as `own`.
     fn generalize(&self, ty: &Ty, g: &Generalizing) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.generalize(&item, g), self.generalize_eff(eff, g)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
@@ -2177,13 +2248,17 @@ impl Checker {
                 if self.occurs(*v, ty) {
                     return false;
                 }
-                if self.ints[*v as usize] {
-                    match ty {
-                        // The other unknown must be an integer too.
-                        Ty::Var(w) => self.ints[*w as usize] = true,
-                        Ty::Int | Ty::Sized(_) => {}
+                let can_be = self.can_be[*v as usize];
+                match ty {
+                    // The other unknown can be only what both can.
+                    Ty::Var(w) => match (can_be, self.can_be[*w as usize]) {
+                        (CanBe::Anything, _) => {}
+                        (_, CanBe::Anything) => self.can_be[*w as usize] = can_be,
+                        (a, b) if a == b => {}
                         _ => return false,
-                    }
+                    },
+                    ty if !can_be.takes(ty) => return false,
+                    _ => {}
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -4678,10 +4753,10 @@ impl Checker {
     /// takes, is not `Nil`: a result dropped by mistake (an error from a
     /// save, say). `let _ = f()` drops one on purpose.
     fn not_dropped(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
-        let ty = match self.is_int_var(ty) {
-            true => Ty::Int,
-            false => self.resolve_deep(ty),
-        };
+        let ty = self
+            .can_be(ty)
+            .and_then(CanBe::default)
+            .unwrap_or_else(|| self.resolve_deep(ty));
         if holds_nothing(&ty) {
             return Ok(());
         }
@@ -5176,7 +5251,6 @@ impl Checker {
             None => self.expect(value, ty, what),
             Some(op) => {
                 let value_ty = self.expr(value)?;
-                let value_ty = self.as_byte(value, value_ty, ty)?;
                 let result = self.arithmetic(op, ty, &value_ty)?;
                 self.want(&result, ty, what)
             }
@@ -5288,7 +5362,6 @@ impl Checker {
             }
             return Ok(());
         }
-        let body = self.block_as_byte(&def.body, body, &ret)?;
         if !self.unify(&body, &ret) {
             self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
             let name = def.name.as_deref().unwrap_or("this function");
@@ -5319,61 +5392,10 @@ impl Checker {
             return Ok(());
         }
         let ty = self.expr(expr)?;
-        let ty = self.as_byte(expr, ty, expected)?;
         let outer = std::mem::replace(&mut self.pos, expr.pos);
         self.want(&ty, expected, what)?;
         self.pos = outer;
         Ok(())
-    }
-
-    /// The type of `expr`, checked as of type `ty`, where a `wanted` goes:
-    /// a character literal is a `U8` where one is wanted, and so is an
-    /// `if`, a `match` or a block that gives one.
-    fn as_byte(&mut self, expr: &At<Expr>, ty: Ty, wanted: &Ty) -> Checked<Ty> {
-        const U8: Ty = Ty::Sized(Width::U8);
-        if self.resolve(wanted) != U8 || self.resolve(&ty) != Ty::Char || !gives_literal(expr) {
-            return Ok(ty);
-        }
-        self.make_byte(expr)?;
-        Ok(U8)
-    }
-
-    /// Make the character literals that `expr` gives (see
-    /// [`gives_literal`]) `U8`s.
-    fn make_byte(&mut self, expr: &At<Expr>) -> Checked<()> {
-        match &expr.node {
-            Expr::Char(c, byte) => {
-                if !c.is_ascii() {
-                    self.pos = expr.pos;
-                    return Err(not_a_byte(*c));
-                }
-                byte.set(true);
-            }
-            Expr::Block(block) => self.make_block_byte(block)?,
-            Expr::If(_, then, Some(otherwise)) => {
-                self.make_block_byte(then)?;
-                self.make_byte(otherwise)?;
-            }
-            Expr::Match(_, arms) => arms.iter().try_for_each(|arm| self.make_byte(&arm.body))?,
-            _ => {}
-        }
-        self.note_expr(expr, &Ty::Sized(Width::U8));
-        Ok(())
-    }
-
-    /// The type of `block`, as [`Self::as_byte`].
-    fn block_as_byte(&mut self, block: &Block, ty: Ty, wanted: &Ty) -> Checked<Ty> {
-        match block_value(block) {
-            Some(value) => self.as_byte(value, ty, wanted),
-            None => Ok(ty),
-        }
-    }
-
-    fn make_block_byte(&mut self, block: &Block) -> Checked<()> {
-        match block_value(block) {
-            Some(value) => self.make_byte(value),
-            None => Ok(()),
-        }
     }
 
     /// The type of `expr`. An error in it is where the innermost
@@ -5479,7 +5501,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
-            Expr::Char(..) => Ty::Char,
+            Expr::Char(c, byte) => self.char_literal(*c, Some(byte)),
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -5515,7 +5537,7 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                match (op, self.resolve(&ty)) {
+                match (op, self.concrete(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
                     (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
                     (UnOp::Neg, Ty::Sized(w)) => {
@@ -5537,10 +5559,6 @@ impl Checker {
             Expr::Binary(op, left, right) => {
                 let l = self.expr(left)?;
                 let r = self.expr(right)?;
-                let (l, r) = match op {
-                    BinOp::Shl | BinOp::Shr => (l, r),
-                    _ => (self.as_byte(left, l.clone(), &r)?, self.as_byte(right, r, &l)?),
-                };
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
@@ -5554,10 +5572,10 @@ impl Checker {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
+                            ty if self.is_ordered(&ty) => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
-                            ty if self.is_ordered(&ty) => Ty::Bool,
                             ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
                             ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
                         }
@@ -5663,9 +5681,7 @@ impl Checker {
                 let then_ty = tys.pop().expect("two");
                 match otherwise {
                     None => Ty::Nil,
-                    Some(otherwise) => {
-                        let then_ty = self.block_as_byte(then, then_ty, &else_ty)?;
-                        let else_ty = self.as_byte(otherwise, else_ty, &then_ty)?;
+                    Some(_) => {
                         if !self.unify(&then_ty, &else_ty) {
                             return Err(format!(
                                 "the branches of this if give different types, {} and {}: end both with the same type",
@@ -5844,10 +5860,7 @@ impl Checker {
                         Ok(ty)
                     })
                 })?;
-                let byte = tys.iter().find(|ty| self.resolve(ty) == Ty::Sized(Width::U8));
-                let byte = byte.cloned().unwrap_or(Ty::Nil);
                 for (arm, ty) in arms.iter().zip(tys) {
-                    let ty = self.as_byte(&arm.body, ty, &byte)?;
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
                         return Err(format!(
@@ -6159,11 +6172,10 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
-            Pattern::Char(c) if self.resolve(ty) == Ty::Sized(Width::U8) => match c.is_ascii() {
-                true => Ok(()),
-                false => Err(not_a_byte(*c)),
-            },
-            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
+            Pattern::Char(c) => {
+                let char = self.char_literal(*c, None);
+                literal(self, char, format!("{c:?}"))
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -6562,7 +6574,7 @@ impl Checker {
         if self.is_integer(l) {
             return Ok(self.resolve(l));
         }
-        match (op, self.resolve(l)) {
+        match (op, self.concrete(l)) {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
@@ -6670,16 +6682,9 @@ impl Checker {
                 ));
             }
             *chosen.borrow_mut() = Callee::Builtin;
-            // What a List or a Bytes of U8s is given is one: `out.push('a')`.
-            let item = match self.resolve(&receiver_ty) {
-                Ty::Bytes => Ty::Sized(Width::U8),
-                Ty::List(item) => (*item).clone(),
-                _ => Ty::Nil,
-            };
             let mut tys = vec![receiver_ty];
             for arg in args {
-                let ty = self.expr(arg)?;
-                tys.push(self.as_byte(arg, ty, &item)?);
+                tys.push(self.expr(arg)?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
@@ -7366,31 +7371,6 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// Whether the value of `expr` is a character literal, whichever way it
-/// goes.
-fn gives_literal(expr: &Expr) -> bool {
-    let block = |block: &Block| block_value(block).is_some_and(|e| gives_literal(e));
-    match expr {
-        Expr::Char(..) => true,
-        Expr::Block(b) => block(b),
-        Expr::If(_, then, Some(otherwise)) => block(then) && gives_literal(otherwise),
-        Expr::Match(_, arms) => arms.iter().all(|arm| gives_literal(&arm.body)),
-        _ => false,
-    }
-}
-
-/// The expression on the last line of `block`, its value.
-fn block_value(block: &Block) -> Option<&At<Expr>> {
-    match block.stmts.last().map(|stmt| &stmt.kind) {
-        Some(StmtKind::Expr(expr)) => Some(expr),
-        _ => None,
-    }
-}
-
-fn not_a_byte(c: char) -> String {
-    format!("{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one")
 }
 
 /// Call `f` with each pattern between `|`s in `pattern`, or with

@@ -440,7 +440,8 @@ pub const BUILTINS: &[Builtin] = &[
             arity(args, 1)?;
             match c.resolve(&args[0]) {
                 _ if c.is_integer(&args[0]) => Ok(Ty::Int),
-                Ty::Float | Ty::Char | Ty::Str => Ok(Ty::Int),
+                _ if c.is_char(&args[0]) => Ok(Ty::Int),
+                Ty::Float | Ty::Str => Ok(Ty::Int),
                 ty => Err(format!(
                     "takes an integer, Float, Char or Str, not {}",
                     c.display(&ty)
@@ -1145,7 +1146,7 @@ fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
 /// Char (its code point).
 fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
     arity(args, 1)?;
-    if c.resolve(&args[0]) == Ty::Char {
+    if c.is_char(&args[0]) {
         return Ok(width.ty());
     }
     // (A literal argument was checked as a `width` already.)
