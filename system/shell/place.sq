@@ -70,7 +70,7 @@ pub fn Place.cd(self, args: List<Str>) -> Result<Nil, Str> {
 /// storage). The lines to print about it, if anything changed.
 pub fn Place.check(self) -> List<Str> {
     match self.entries() {
-        Ok(_) => { return [] }
+        Ok(_) => return []
         Err(_) => {}
     }
     let had = self.steps.len() > 0

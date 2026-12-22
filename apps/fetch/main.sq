@@ -120,7 +120,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
                 let rest = value.byte_slice(colon + 1, value.byte_len())
                 headers.push(Header { name: value.byte_slice(0, colon), value: rest.trim() })
             }
-            _ => { return Err(usage) }
+            _ => return Err(usage)
         }
     }
     let request = Request { method: method, url: needed(url, usage)?, headers: headers, body: body }

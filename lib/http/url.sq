@@ -30,7 +30,7 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
     }
     let port = match given {
         Some(n) => n,
-        None => { return Err("{url}: a bad port") }
+        None => return Err("{url}: a bad port")
     }
     if parts[0] == "" {
         return Err("{url}: no host")

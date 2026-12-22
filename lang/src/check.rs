@@ -442,6 +442,8 @@ struct LoopMoves {
     before: Moved,
     /// What was moved where it can end.
     at_breaks: Moved,
+    /// Whether it can end.
+    ends: bool,
 }
 
 /// Who lent a local its list: see [`Local::lends_list`].
@@ -497,6 +499,8 @@ struct FnCtx {
     /// A list lent to a function around it that it uses (captures): the
     /// function cannot be kept, as it would keep the list.
     uses_lent: Option<Rc<str>>,
+    /// Whether a `return` in it gives a value.
+    returns: bool,
 }
 
 /// The types the compiler needs, which the checker notes as it checks
@@ -514,6 +518,8 @@ pub struct Recorded {
     /// For `x op= value`: the type of `x`, keyed by the value (a shift's
     /// may differ).
     pub targets: HashMap<*const Expr, Ty>,
+    /// Each `while true` with no `break`: nothing after it runs.
+    pub endless: HashSet<*const Expr>,
 }
 
 impl Recorded {
@@ -813,6 +819,12 @@ impl Checker {
         }
     }
 
+    fn note_endless(&mut self, expr: &Expr) {
+        if let Some((_, now)) = &mut self.recording {
+            now.endless.insert(expr);
+        }
+    }
+
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
         let Some((mut done, now)) = self.recording.take() else {
@@ -826,6 +838,7 @@ impl Checker {
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.targets
             .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.endless.extend(now.endless);
         self.recording = Some((done, Recorded::default()));
     }
 
@@ -4394,12 +4407,14 @@ impl Checker {
             outside: self.scopes.len(),
             before,
             at_breaks: Moved::new(),
+            ends: false,
         });
         let result = body(self, head);
         let LoopMoves {
             outside,
             before,
             at_breaks,
+            ends,
         } = self.loops_moved.pop().expect("pushed");
         result?;
         // A body that always leaves does not go round again.
@@ -4408,7 +4423,7 @@ impl Checker {
         }
         // What follows runs from where the loop ended.
         self.moved = at_breaks;
-        self.diverges = false;
+        self.diverges = !ends;
         Ok(())
     }
 
@@ -4417,6 +4432,7 @@ impl Checker {
     fn loop_can_end(&mut self) {
         let moved = self.moved.clone();
         if let Some(this) = self.loops_moved.last_mut() {
+            this.ends = true;
             let outside = this.outside;
             add_moves(
                 &mut this.at_breaks,
@@ -5120,6 +5136,9 @@ impl Checker {
                 }
                 match value {
                     Some(value) => {
+                        if let Some(f) = self.fns.last_mut() {
+                            f.returns = true;
+                        }
                         self.expect(value, &ret, "the returned value")?;
                         self.consume(value, &ret)?;
                     }
@@ -5241,6 +5260,7 @@ impl Checker {
             base: self.scopes.len(),
             yields: yields.clone(),
             uses_lent: None,
+            returns: false,
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -5267,9 +5287,11 @@ impl Checker {
             .block_in_scope(&def.body)
             .and_then(|ty| self.list_returned(&def.body, &ty).map(|()| ty));
         self.walked = walked;
-        self.diverges = diverges;
+        let endless = std::mem::replace(&mut self.diverges, diverges);
         self.pop_scope(body.is_ok());
-        self.last_fn_lent = self.fns.pop().and_then(|f| f.uses_lent);
+        let ctx = self.fns.pop();
+        let returns = ctx.as_ref().is_some_and(|f| f.returns);
+        self.last_fn_lent = ctx.and_then(|f| f.uses_lent);
         self.under = under;
         let body = body?;
         if yields.is_some() {
@@ -5300,6 +5322,10 @@ impl Checker {
                 Eff::Params(_) => self.effects.flag(own, why)?,
             }
             return Ok(());
+        }
+        // It never gives a value, and nothing says what it would be.
+        if endless && !returns && matches!(self.resolve(&ret), Ty::Var(_)) {
+            self.unify(&ret, &Ty::Nil);
         }
         if !self.unify(&body, &ret) {
             self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
@@ -5525,7 +5551,10 @@ impl Checker {
             Expr::And(left, right) | Expr::Or(left, right) => {
                 let op = if matches!(expr, Expr::And(..)) { "&&" } else { "||" };
                 self.expect(left, &Ty::Bool, &format!("the left of {op}"))?;
+                // The right may not run.
+                let diverges = self.diverges;
                 self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                self.diverges = diverges;
                 Ty::Bool
             }
             Expr::Range(start, end) => {
@@ -5645,7 +5674,14 @@ impl Checker {
                         c.block_value_unused(body, &ty)
                     },
                 )?;
-                Ty::Nil
+                match self.diverges {
+                    // Nothing after it runs: it fits any type.
+                    true => {
+                        self.note_endless(expr);
+                        self.fresh()
+                    }
+                    false => Ty::Nil,
+                }
             }
             Expr::WhileLet(pattern, value, body) => {
                 self.loop_body(|c| c.subject(value), |c, (ty, lends)| {

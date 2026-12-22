@@ -83,7 +83,7 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
                 name: start + rest,
                 value: area.slice(value_at, value_end),
             }),
-            _ => { return damaged() }
+            _ => return damaged()
         }
         // Entries start at multiples of 4.
         at = (name_end + 3) / 4 * 4

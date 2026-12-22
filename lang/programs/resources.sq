@@ -414,7 +414,6 @@ fn by_return(stop: Int) -> Int {
         }
         i += 1
     }
-    -1
 }
 by_break(1)
 by_break(9)

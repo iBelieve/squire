@@ -1,0 +1,140 @@
+// return, break and continue as what an arm gives.
+fn after_last(xs: List<Int>) -> Int {
+    let n = match xs.last() { None => return 0, Some(n) => n }
+    n + 1
+}
+print(after_last([]), after_last([1, 4]))
+fn show(x: Option<Int>) {
+    match x { None => return, Some(n) => print("some", n) }
+    print("shown")
+}
+show(None)
+show(Some(3))
+fn odds(xs: List<Int>) -> Str {
+    var out = ""
+    for x in xs {
+        let odd = match (x % 2, x > 9) {
+            (_, true) => break
+            (0, _) => continue
+            _ => x
+        }
+        out = "{out}{odd} "
+    }
+    out
+}
+print(odds([1, 2, 3, 4, 5, 11, 7]))
+fn sign(n: Int) -> Str {
+    match n {
+        0 =>
+            return "zero"
+        _ => return if n < 0 { "negative" } else { "positive" }
+    }
+}
+print(sign(0), sign(-4), sign(4))
+---
+// Nothing comes after a while true with no break: the function leaves by
+// its returns.
+fn power(over: Int) -> Int {
+    var n = 1
+    while true {
+        if n > over {
+            return n
+        }
+        n *= 2
+    }
+}
+print(power(100))
+fn next_multiple(of: Int, from: Int) -> Result<Int, Str> {
+    var n = from
+    while true {
+        match n % of {
+            0 => return Ok(n)
+            _ => {}
+        }
+        n = if n > 20 { Err("none up to 20")? } else { n + 1 }
+        // A break of a loop inside this one leaves only that.
+        while true { break }
+        for _ in 0..3 { break }
+    }
+}
+print(next_multiple(7, 15), next_multiple(17, 18))
+// Its value fits any type.
+fn either(quick: Bool) -> Str {
+    var n = 0
+    if quick { "quick" } else {
+        while true {
+            n += 1
+            if n == 5 { return "slow {n}" }
+        }
+    }
+}
+print(either(true), either(false))
+let count = fn(to: Int) -> Int {
+    var i = 0
+    while true { if i * i >= to { return i }; i += 1 }
+}
+print(count(50))
+// One with a break ends, and its value is nil.
+fn ends() -> Nil { while true { break } }
+print(ends())
+---
+// What a function that leaves from inside owns still ends, once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(n: Int) -> Result<File, Str> {
+    if n < 3 { Ok(File { name: "f{n}" }) } else { Err("no file {n}") }
+}
+fn read() -> Str {
+    let log = File { name: "log" }
+    var n = 0
+    while true {
+        let file = match open(n) {
+            Err(e) => return "{e}, after {log.name}"
+            Ok(file) => file
+        }
+        n += 1
+        match n { 1 => continue, _ => print("read", file.name) }
+    }
+}
+print(read())
+fn pass(own file: File) -> File {
+    while true {
+        match file.name { "f0" => return file, _ => return File { name: "other" } }
+    }
+}
+print(pass(File { name: "f0" }).name)
+print(pass(File { name: "f1" }).name)
+---
+// In a function that waits, and in one that makes an Iter.
+fn wait_for(want: Int) -> Int {
+    var n = 0
+    while true {
+        await yield_now()
+        n += 1
+        match n == want { true => return n * 10, false => continue }
+    }
+}
+print(await wait_for(3))
+fn doubling() -> Iter<Int> {
+    var n = 1
+    while true {
+        match n > 1000 { true => return, false => yield_ok() }
+        yield n
+        n *= 2
+    }
+}
+fn yield_ok() {}
+print(doubling().take(4).to_list(), doubling().sum())
+---
+// What asks a Result or a List about itself.
+fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
+print(half(4).is_ok(), half(4).is_err(), half(5).is_ok(), half(5).is_err())
+print(half(4).map_err(fn(e) { e.byte_len() }), half(5).map_err(fn(e) { e.byte_len() }))
+fn quarter(n: Int) -> Result<Int, Str> {
+    let h = half(n)?
+    let q = half(h).map_err(fn(e) { "half of {n}: {e}" })?
+    Ok(q)
+}
+print(quarter(8), quarter(6), quarter(5))
+let none: List<Str> = []
+print([1, 2, 3].last(), none.last(), ["a"].last())

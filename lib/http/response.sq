@@ -282,7 +282,7 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
         } else {
             return Err("a bad status line: {line}")
         },
-        Err(_) => { return Err("a bad status line: {line}") }
+        Err(_) => return Err("a bad status line: {line}")
     }
     // An older server closes it, unless asked not to.
     self.open = parts[0] == "HTTP/1.1"
