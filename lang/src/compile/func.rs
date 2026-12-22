@@ -1751,6 +1751,7 @@ impl FnGen {
             Expr::While(cond, body) => {
                 let done = self.open(I::Block(BlockType::Empty));
                 let top = self.open(I::Loop(BlockType::Empty));
+                let endless = c.rec.endless.contains(&std::ptr::from_ref(e));
                 self.expr(c, cond)?;
                 self.emit(I::I32Eqz);
                 self.br_if(done);
@@ -1763,7 +1764,8 @@ impl FnGen {
                 self.br(top);
                 self.close();
                 self.close();
-                self.emit(I::I32Const(0));
+                // Of any type: nothing after a loop that never ends runs.
+                self.emit(if endless { I::Unreachable } else { I::I32Const(0) });
             }
             Expr::WhileLet(pattern, value, body) => {
                 let ty = self.ty(c, value);

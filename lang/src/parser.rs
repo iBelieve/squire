@@ -385,7 +385,7 @@ impl Parser<'_> {
             }
             Tok::Return => {
                 self.next();
-                if matches!(self.peek(), Tok::Newline | Tok::Semi | Tok::RBrace | Tok::Eof) {
+                if matches!(self.peek(), Tok::Newline | Tok::Semi | Tok::Comma | Tok::RBrace | Tok::Eof) {
                     Ok(StmtKind::Return(None))
                 } else {
                     Ok(StmtKind::Return(Some(self.expr()?)))
@@ -1565,7 +1565,7 @@ impl Parser<'_> {
             let pattern = p.pattern()?;
             p.expect(&Tok::FatArrow)?;
             p.skip_newlines();
-            let body = p.expr()?;
+            let body = p.arm_body()?;
             arms.push(Arm { pattern, body, pos });
             Ok(())
         })?;
@@ -1573,6 +1573,16 @@ impl Parser<'_> {
             return Err(self.error("a match needs at least one arm: pattern => value".into()));
         }
         Ok(At::new(pos, Expr::Match(Box::new(subject), arms)))
+    }
+
+    /// What a match's arm gives: a value, or a `return`, `break` or
+    /// `continue`, which is short for a block of just that.
+    fn arm_body(&mut self) -> Parsed<At<Expr>> {
+        if !matches!(self.peek(), Tok::Return | Tok::Break | Tok::Continue) {
+            return self.expr();
+        }
+        let stmt = self.stmt()?;
+        Ok(At::new(stmt.pos, Expr::Block(Block { stmts: vec![stmt] })))
     }
 
     fn pattern(&mut self) -> Parsed<Pattern> {

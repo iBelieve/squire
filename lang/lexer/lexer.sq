@@ -261,7 +261,7 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         '|' => self.take_or_equals('|'),
         '<' => self.shift('<'),
         '>' => self.shift('>'),
-        _ => { return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")) }
+        _ => return Err(self.error("unexpected {described(self.source.char_at_byte(start))}"))
     }
     self.push(start, Word)
     Ok(nil)
@@ -441,7 +441,6 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
             _ => text.push_char(c),
         }
     }
-    Err(self.error(BAD_CHAR))
 }
 
 /// The code inside a string's braces, after the first; the string began at
@@ -471,7 +470,7 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
     while i < end {
         let c = char(source.byte_at(i))
         match c {
-            '\n' => { return None }
+            '\n' => return None
             '{' => { depth += 1 }
             '}' => {
                 if depth == 0 {
@@ -538,10 +537,7 @@ fn shown(token: Token, source: Str) -> Str {
 }
 
 fn is_refused(source: Str) -> Bool {
-    match toks(source) {
-        Ok(_) => false,
-        Err(_) => true,
-    }
+    toks(source).is_err()
 }
 
 test "characters" {

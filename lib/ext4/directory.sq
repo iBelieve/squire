@@ -63,7 +63,7 @@ pub fn entries(block: Bytes) -> Result<List<Entry>, Str> {
         }
         let name = match here.name(block).utf8() {
             Some(name) => name,
-            None => { return Err("a folder has a name that is not UTF-8: {here.name(block).hex()}") }
+            None => return Err("a folder has a name that is not UTF-8: {here.name(block).hex()}")
         }
         if name == "." || name == ".." {
             continue
