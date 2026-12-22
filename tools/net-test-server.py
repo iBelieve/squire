@@ -12,8 +12,8 @@ DIR/http.log, with a line "connected" before each connection's. It serves
 until killed.
 
 DNS: squire.test and wrong-name.test are 10.0.2.2; every other name does
-not exist. HTTPS: GET /hello answers a few lines of text, and POST /echo what
-it got; anything else is a 404.
+not exist. HTTPS: GET /hello answers a few lines of text, GET /slow two
+lines two seconds apart, and POST /echo what it got; anything else is a 404.
 """
 
 import http.server
@@ -23,6 +23,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 
 ADDRESS = bytes([10, 0, 2, 2])
 NAMES = {"squire.test", "wrong-name.test"}
@@ -48,13 +49,25 @@ def main():
             log("http.log", self.requestline)
             for name, value in self.headers.items():
                 log("http.log", f"{name}: {value}")
-            self.answer(BODY if self.path == "/hello" else None)
+            if self.path == "/slow":
+                self.answer_slowly()
+            else:
+                self.answer(BODY if self.path == "/hello" else None)
 
         def do_POST(self):
             sent = self.rfile.read(int(self.headers["Content-Length"]))
             kind, extra = self.headers["Content-Type"], self.headers["X-Test"]
             text = f"{len(sent)} bytes of {kind}, X-Test {extra}: ".encode() + sent + b"\n"
             self.answer(text if self.path == "/echo" else None)
+
+        def answer_slowly(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for line in (b"first\n", b"second\n"):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+                time.sleep(2)
+            self.wfile.write(b"0\r\n\r\n")
 
         def answer(self, body):
             self.send_response(404 if body is None else 200)

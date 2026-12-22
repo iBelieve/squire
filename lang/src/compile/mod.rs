@@ -98,8 +98,8 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
 /// in it is an error.
 pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
-    // exports and imports (`crate::module`): squire-mkimage runs those with
-    // the interpreter for now. Compiled, a program is its top-level code.
+    // exports and imports (`crate::module`), which squire-mkimage compiles.
+    // Here, a program is its top-level code.
     match crate::module::header(source)?.0 {
         crate::module::Header::Program => {}
         crate::module::Header::World(world) => {

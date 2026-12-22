@@ -1,20 +1,24 @@
 // Squire kernel entry point.
 //
 // The kernel is booted as a Linux arm64 `Image` (see the header below), so a
-// boot loader, QEMU's built-in one included, loads it 2 MiB into RAM, places
-// the boot image next to it as an initrd and passes the device tree address
-// in x0, all with the MMU off. Depending on how QEMU is configured, we start
-// at EL2 (virtualization=on) or EL1. We drop to EL1 if needed (EL3, as with
-// secure=on, is not supported: we say so and stop), enable FP/SIMD, set up
-// the boot stack, clear .bss, install the exception vectors and call
-// `kernel_main(dtb)`.
+// boot loader (QEMU's built-in one, or the Raspberry Pi's firmware) loads it
+// 2 MiB into RAM, places the boot image in RAM too, as an initrd, and passes
+// the device tree address in x0, all with the MMU off. We start at EL2 (as on
+// a Raspberry Pi, or QEMU with virtualization=on) or EL1. We drop to EL1 if
+// needed (EL3, as in QEMU with secure=on, is not supported: we stop), enable
+// FP/SIMD, set up the boot stack, relocate the kernel to where it was loaded,
+// clear .bss, install the exception vectors and call `kernel_main(dtb)`.
+//
+// Until the kernel is relocated, code here may only find things relative to
+// itself (`adr`, `adrp`), and it never puts an address in .text: that part
+// of the kernel is the same wherever it runs.
 
 .section .text.boot, "ax"
 .global _start
 _start:
     // Linux arm64 Image header (Documentation/arch/arm64/booting.rst in the
-    // Linux tree). The kernel is linked to run at RAM start + 2 MiB, which is
-    // where QEMU's `virt` machine puts it, so it is not relocatable.
+    // Linux tree). Where RAM starts depends on the machine, so the kernel
+    // relocates itself (below).
     b       .Lentry                 // code0: jump over the header
     .long   0                       // code1
     .quad   0x200000                // text_offset: load 2 MiB into RAM
@@ -38,7 +42,7 @@ _start:
     cmp     x1, #1
     b.eq    .Lin_el1
     cmp     x1, #2
-    b.ne    .Lunsupported_el
+    b.ne    .Lpark
 
     // At EL2: make EL1 AArch64, give it the timers and FP, then drop down.
     mov     x1, #(1 << 31)          // HCR_EL2.RW
@@ -67,21 +71,48 @@ _start:
     // SP_EL1. Each has an unmapped guard page below it once the MMU is on,
     // so a kernel stack overflow faults onto a healthy stack and panics
     // cleanly instead of faulting over and over down through .bss.
-    ldr     x1, =__exception_stack_top
+    adrp    x1, __exception_stack_top
+    add     x1, x1, :lo12:__exception_stack_top
     mov     sp, x1
-    ldr     x1, =__stack_top
+    adrp    x1, __stack_top
+    add     x1, x1, :lo12:__stack_top
     msr     sp_el0, x1
     msr     spsel, #0
 
+    // Relocate: the kernel is linked as a position-independent executable,
+    // and .rela.dyn lists each address stored in its data (offset, type and
+    // addend, 8 bytes each, for the link address). Every one is of type
+    // R_AARCH64_RELATIVE; others would need symbols looked up.
+    adrp    x1, __kernel_start
+    ldr     x2, =__link_address
+    sub     x1, x1, x2              // how far from there we are
+    adrp    x2, __rela_start
+    add     x2, x2, :lo12:__rela_start
+    adrp    x3, __rela_end
+    add     x3, x3, :lo12:__rela_end
+1:  cmp     x2, x3
+    b.hs    2f
+    ldp     x4, x5, [x2], #16
+    ldr     x6, [x2], #8
+    cmp     x5, #1027               // R_AARCH64_RELATIVE
+    b.ne    .Lpark
+    add     x6, x6, x1
+    str     x6, [x4, x1]
+    b       1b
+2:
+
     // Zero .bss (16-byte aligned by the linker script).
-    ldr     x1, =__bss_start
-    ldr     x2, =__bss_end
+    adrp    x1, __bss_start
+    add     x1, x1, :lo12:__bss_start
+    adrp    x2, __bss_end
+    add     x2, x2, :lo12:__bss_end
 1:  cmp     x1, x2
     b.hs    2f
     stp     xzr, xzr, [x1], #16
     b       1b
 2:
-    ldr     x1, =exception_vectors
+    adrp    x1, exception_vectors
+    add     x1, x1, :lo12:exception_vectors
     msr     vbar_el1, x1
     isb
 
@@ -91,20 +122,3 @@ _start:
 .Lpark:
     wfe
     b       .Lpark
-
-// Booted at EL3 (QEMU with secure=on). Dropping from EL3 would also mean
-// setting up the GIC's security groups and providing PSCI ourselves, so
-// instead print a message straight to the PL011 and stop.
-.Lunsupported_el:
-    ldr     x1, =0x09000000         // PL011 data register
-    adr     x2, .Lunsupported_msg
-1:  ldrb    w3, [x2], #1
-    cbz     w3, .Lpark
-2:  ldr     w4, [x1, #0x18]         // flag register
-    tbnz    w4, #5, 2b              // wait while the transmit FIFO is full
-    str     w3, [x1]
-    b       1b
-
-.Lunsupported_msg:
-    .asciz  "\r\nsquire: booted at EL3, which is not supported; boot at EL2 or EL1 (QEMU secure=off)\r\n"
-    .balign 4

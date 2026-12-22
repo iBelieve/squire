@@ -342,7 +342,7 @@ mod tests {
         let joined = joined.unwrap();
         assert_eq!(interfaces(&joined).unwrap().0, Vec::<String>::new());
 
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, &joined).unwrap();
         let mut store = wasmtime::Store::new(&engine, ());
         store.set_epoch_deadline(1);
