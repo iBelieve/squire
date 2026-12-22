@@ -26,7 +26,7 @@
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
 //! range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
-//! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
+//! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
 //! postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 //! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
@@ -45,6 +45,8 @@
 //! method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike]
 //! params   = [param {"," param}];  param = ["own"] NAME [":" type ["=" expr]]
 //! alike    = "symmetric" "(" NAME "," NAME {"," NAME} ")"
+//! needs    = "requires" NAME {"," NAME}               (interfaces; `requires` and `available`
+//!                                                     are names anywhere else)
 //! args     = [arg {"," arg}];  arg = [NAME ":"] expr
 //! ```
 //!
@@ -66,9 +68,9 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef, Maker,
-    Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody,
-    TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef,
+    Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
+    TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::layout::{self, Order};
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
@@ -119,11 +121,6 @@ pub fn case_shown(owner: &str, case: &str) -> String {
         Some(known) if **known == *owner => case.into(),
         _ => format!(".{case}"),
     }
-}
-
-/// Whether `name` is one a type or a case can have.
-fn capital(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 /// Parse `source` as a program: a block without the braces.
@@ -336,7 +333,7 @@ impl Parser<'_> {
     fn dotted(&self, at: usize) -> bool {
         matches!(
             self.tokens[at..],
-            [Token { tok: Tok::Dot, .. }, Token { tok: Tok::Ident(ref name), .. }, ..] if capital(name)
+            [Token { tok: Tok::Dot, .. }, Token { tok: Tok::Ident(ref name), .. }, ..] if is_type_name(name)
         )
     }
 
@@ -344,7 +341,9 @@ impl Parser<'_> {
     /// one without its dot.
     fn at_case(&self) -> bool {
         match self.peek() {
-            Tok::Ident(name) => self.bare.contains_key(name) || capital(name) && self.dotted(self.at + 1),
+            Tok::Ident(name) => {
+                self.bare.contains_key(name) || is_type_name(name) && self.dotted(self.at + 1)
+            }
             _ => self.dotted(self.at),
         }
     }
@@ -877,6 +876,7 @@ impl Parser<'_> {
         let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
         let symmetric = self.symmetric(&params)?;
+        let requires = self.requires()?;
         let body = self.block_with(params.iter().map(|p| &p.name))?;
         // The closing brace is one byte.
         let end = self.tokens[self.at - 1].pos + 1;
@@ -888,6 +888,7 @@ impl Parser<'_> {
             params,
             ret,
             symmetric,
+            requires,
             body,
             source: self.source[start..end].into(),
             pos,
@@ -1006,6 +1007,38 @@ impl Parser<'_> {
             ));
         }
         Ok(names)
+    }
+
+    /// `requires Clock, Rng`, if there: the interfaces that have to be there
+    /// to call the function.
+    fn requires(&mut self) -> Parsed<Vec<At<Rc<str>>>> {
+        if !matches!(self.peek_past_newlines(), Tok::Ident(word) if &**word == "requires") {
+            return Ok(Vec::new());
+        }
+        self.skip_newlines();
+        self.next();
+        let mut names: Vec<At<Rc<str>>> = Vec::new();
+        loop {
+            let pos = self.pos();
+            let name = match self.peek() {
+                Tok::Ident(name) if is_type_name(name) => name.clone(),
+                _ => {
+                    return Err(self.wrong(
+                        "requires names interfaces that a `use optional` line names, like requires Clock"
+                            .into(),
+                    ));
+                }
+            };
+            if names.iter().any(|n| n.node == name) {
+                return Err(self.wrong(format!("requires names {name} twice")));
+            }
+            self.next();
+            names.push(At::new(pos, name));
+            if !self.eat(&Tok::Comma) {
+                return Ok(names);
+            }
+            self.skip_newlines();
+        }
     }
 
     /// `-> type`, if there.
@@ -1186,6 +1219,13 @@ impl Parser<'_> {
         // is Nil.
         let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));
         let symmetric = self.symmetric(&params)?;
+        let requires = self.requires()?;
+        if !requires.is_empty() {
+            return Err(self.wrong(format!(
+                "{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {} {{ ... }}",
+                requires[0].node
+            )));
+        }
         let body = if need_body || *self.peek() == Tok::LBrace {
             Some(self.block_with(params.iter().map(|p| &p.name))?)
         } else {
@@ -1205,6 +1245,7 @@ impl Parser<'_> {
                 params,
                 ret,
                 symmetric,
+                requires,
                 body: body.unwrap_or_default(),
                 source: self.source[start..end].trim_end().into(),
                 pos,
@@ -1432,6 +1473,12 @@ impl Parser<'_> {
                 self.nesting -= 1;
                 return Ok(At::new(pos, Expr::Await(Box::new(operand))));
             }
+            Tok::Ident(word)
+                if &**word == "available"
+                    && matches!(&self.tokens[self.at + 1].tok, Tok::Ident(name) if is_type_name(name)) =>
+            {
+                return self.available();
+            }
             _ => return self.postfix(),
         };
         self.next();
@@ -1443,6 +1490,25 @@ impl Parser<'_> {
             return Ok(At::new(pos, Expr::int(-n)));
         }
         Ok(At::new(pos, Expr::Unary(op, Box::new(operand))))
+    }
+
+    /// `available Clock`: a call of what says so. Not a part of `unary`, whose
+    /// stack frame each level of nesting takes.
+    #[inline(never)]
+    fn available(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
+        self.next();
+        let at = self.pos();
+        let interface = At::new(at, Expr::Var(self.name()?));
+        Ok(At::new(
+            pos,
+            Expr::Method(
+                Box::new(interface),
+                AVAILABLE.into(),
+                Default::default(),
+                Default::default(),
+            ),
+        ))
     }
 
     /// A list's items or a call's arguments, up to `end`, which this eats:
@@ -1592,7 +1658,7 @@ impl Parser<'_> {
                 return self.interpolation(pos, &pieces);
             }
             Tok::Ident(name)
-                if !self.no_record && capital(&name) && self.tokens[self.at + 1].tok == Tok::LBrace =>
+                if !self.no_record && is_type_name(&name) && self.tokens[self.at + 1].tok == Tok::LBrace =>
             {
                 self.next();
                 self.next();
@@ -1804,7 +1870,7 @@ impl Parser<'_> {
         }
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
-            Tok::Ident(name) if capital(&name) => {
+            Tok::Ident(name) if is_type_name(&name) => {
                 if !self.eat(&Tok::LBrace) {
                     self.at -= 1;
                     return Err(
@@ -1950,7 +2016,7 @@ impl Parser<'_> {
             Tok::Dot => self.dotted(at),
             Tok::Ident(name) => match self.tokens[at + 1].tok {
                 Tok::Pipe => true,
-                Tok::LBrace | Tok::LParen | Tok::Dot => capital(name),
+                Tok::LBrace | Tok::LParen | Tok::Dot => is_type_name(name),
                 _ => self.bare.contains_key(name),
             },
             _ => false,
@@ -2147,6 +2213,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         params: params.collect(),
         ret: None,
         symmetric: Vec::new(),
+        requires: Vec::new(),
         body: Block {
             stmts: vec![Stmt {
                 pos,
@@ -2178,6 +2245,11 @@ fn indexed(base: At<Expr>, index: At<Expr>) -> Expr {
         }
         _ => Expr::Index(base, Box::new(index)),
     }
+}
+
+/// Whether `name` starts as types and interfaces do.
+fn is_type_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 #[cfg(test)]

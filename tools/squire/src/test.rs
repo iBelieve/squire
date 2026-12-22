@@ -583,7 +583,7 @@ mod tests {
         );
         write(
             "p/shelf.sq",
-            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { Small => \"small\", Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
         );
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
         let twice = {
@@ -603,6 +603,47 @@ mod tests {
             twice[0].message.starts_with("the package has two fakes of Boxes"),
             "{twice:?}"
         );
+    }
+
+    /// A file can name an optional interface only to say that its functions
+    /// require it, and a fake's functions can call each other.
+    #[test]
+    fn a_file_can_only_require_an_interface() {
+        let dir = std::env::temp_dir().join(format!("squire-requires-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/link.wit",
+            &std::fs::read_to_string(repo.join("wit/link.wit")).unwrap(),
+        );
+        write(
+            "wit/dice.wit",
+            "package test:dice@0.1.0;\ninterface dice { roll: func() -> u32; }\ninterface coin { flip: func() -> u32; }\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/main.sq",
+            "use optional test:dice/{Dice, Coin}\nuse @/twice/twice\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    if available Coin && available Dice { print(twice()) }\n    Ok(nil)\n}\n",
+        );
+        write(
+            "p/once.sq",
+            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires Dice, Coin { Dice.roll() + Coin.flip() }\n",
+        );
+        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires Coin,\n        Dice { once() + once() }\n";
+        let fakes = "fake Coin { fn flip() -> U32 { u32(0) } }\nfake Dice {\n    fn roll() -> U32 { u32(3) }\n    fn both() -> U32 { Dice.roll() + Dice.roll() }\n}\ntest \"t\" { assert_eq(twice(), Dice.both()) }\n";
+        write("p/twice.sq", &format!("{twice}{fakes}"));
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let twice = dir.join("p/twice.sq");
+        assert_eq!(shown.unwrap(), [format!("ok    {}: t", twice.display())]);
     }
 
     /// A package whose fake and tests alone use an item of a module, which

@@ -42,6 +42,12 @@
 //! are gone with it: using one fails the call, and dropping one does
 //! nothing.
 //!
+//! A link is to a callee's place, which can be empty from the start
+//! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
+//! then fail as they do after a trap. An import that no callee provides at
+//! all is linked to nothing ([`Links::link_nothing`]), which fails the same
+//! way. A caller that is to run without either asks before it calls.
+//!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
 //! name that the callee exports. Values are passed through as they are (the
@@ -86,8 +92,8 @@ use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
-    Accessor, Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType,
-    Val,
+    Accessor, Component, ComponentExportIndex, Instance, Linker, LinkerInstance, ResourceAny,
+    ResourceDynamic, ResourceType, Val,
 };
 use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format_err};
 
@@ -108,9 +114,9 @@ pub struct Callee<U: Send + 'static> {
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
-    /// Its resource types as its component's types name them (in its
-    /// functions' types), each with its number.
-    resource_types: Vec<(ResourceType, usize)>,
+    /// Its resource types, by number, as its component's types name them (in
+    /// its functions' types).
+    resource_types: Vec<ResourceType>,
     /// Where its instance counts while it ends, if it has links.
     cleanups: Option<Cleanups>,
 }
@@ -195,11 +201,9 @@ impl<U: Send + 'static> Drop for Callee<U> {
 
 impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
-    /// called `name`. Its exports are looked up now, so that linking to it
-    /// never has to wait for a call it is busy with. When it traps,
-    /// `supervisor` decides what happens; without one, it stays stopped.
-    /// If it is linked to callees of its own, `links` finds those links in
-    /// its store's data.
+    /// called `name`. When it traps, `supervisor` decides what happens;
+    /// without one, it stays stopped. If it is linked to callees of its own,
+    /// `links` finds those links in its store's data.
     pub fn new(
         name: &str,
         mut store: Store<U>,
@@ -208,15 +212,46 @@ impl<U: Send + 'static> Callee<U> {
         supervisor: Option<Box<dyn Supervisor<U>>>,
         links: Option<GetLinks<U>>,
     ) -> Arc<Self> {
-        let engine = store.engine().clone();
+        let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
+        let stopped = format!("{name} lacks its component's exports");
+        let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
+        // (Not before there is a queue: streams that are open already need a
+        // session.)
+        callee
+            .live
+            .try_lock()
+            .expect("nobody else has it yet")
+            .start(store, instance);
+        callee
+    }
+
+    /// The place of an instance of `component` called `name`, with nothing
+    /// in it, for the reason `why`. Callers can link to it as to a running
+    /// one, with the same type checks, and every call fails with `why`, like
+    /// a call to an instance that trapped.
+    pub fn empty(name: &str, component: &Component, why: String) -> Arc<Self> {
+        Callee::with(name, component, None, None, None, why)
+    }
+
+    /// A callee that exports what `component` does, in which nothing runs
+    /// yet, for the reason `stopped`. Its exports are looked up now, so that
+    /// linking to it never has to wait for a call it is busy with.
+    fn with(
+        name: &str,
+        component: &Component,
+        supervisor: Option<Box<dyn Supervisor<U>>>,
+        links: Option<GetLinks<U>>,
+        cleanups: Option<Cleanups>,
+        stopped: String,
+    ) -> Arc<Self> {
+        let engine = component.engine();
         let mut exports = Vec::new();
-        let mut resources = Vec::new();
         let mut resource_exports = Vec::new();
         let mut resource_paths = Vec::new();
-        let mut resource_types = Vec::new();
+        let mut resource_types: Vec<ResourceType> = Vec::new();
         let mut funcs = Vec::new();
         let mut paths = Vec::new();
-        for (interface, item) in component.component_type().exports(&engine) {
+        for (interface, item) in component.component_type().exports(engine) {
             let ComponentItem::ComponentInstance(ty) = item.ty else {
                 continue;
             };
@@ -224,7 +259,7 @@ impl<U: Send + 'static> Callee<U> {
                 continue;
             };
             let mut items = Vec::new();
-            for (name, item) in ty.exports(&engine) {
+            for (name, item) in ty.exports(engine) {
                 let Some(index) = component.get_export_index(Some(&export), name) else {
                     continue;
                 };
@@ -234,22 +269,18 @@ impl<U: Send + 'static> Callee<U> {
                         funcs.push(index);
                         paths.push((interface.into(), name.into()));
                     }
-                    ComponentItem::Resource(component_ty) => {
-                        let Some(ty) = instance.get_resource(&mut store, index) else {
-                            continue;
-                        };
+                    ComponentItem::Resource(ty) => {
                         // One interface can `use` another's resource: it
                         // is the same resource, with the same number.
-                        let number = match resources.iter().position(|&t| t == ty) {
+                        let number = match resource_types.iter().position(|&t| t == ty) {
                             Some(number) => number,
                             None => {
-                                resources.push(ty);
+                                resource_types.push(ty);
                                 resource_exports.push(index);
                                 resource_paths.push((interface.into(), name.into()));
-                                resources.len() - 1
+                                resource_types.len() - 1
                             }
                         };
-                        resource_types.push((component_ty, number));
                         items.push((name.into(), Export::Resource(number)));
                     }
                     _ => {}
@@ -267,7 +298,7 @@ impl<U: Send + 'static> Callee<U> {
             let live = Live {
                 name: name.into(),
                 running: None,
-                stopped: String::new(),
+                stopped,
                 generation: 0,
                 supervisor,
                 funcs,
@@ -284,12 +315,6 @@ impl<U: Send + 'static> Callee<U> {
         } else {
             (live(Weak::new()), None)
         };
-        let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
-        // (Not before there is a queue: streams that are open already need a
-        // session.)
-        live.try_lock()
-            .expect("nobody else has it yet")
-            .start(store, instance, resources);
         Arc::new(Callee {
             queue,
             live,
@@ -297,6 +322,13 @@ impl<U: Send + 'static> Callee<U> {
             resource_types,
             cleanups,
         })
+    }
+
+    /// Why nothing runs in it, if nothing does: it is [`Callee::empty`], or
+    /// it trapped and stays stopped. One that is busy with a call runs.
+    pub fn stopped(&self) -> Option<String> {
+        let live = self.live.try_lock()?;
+        live.running.is_none().then(|| live.stopped.clone())
     }
 
     /// Whether it exports the function `name` in the interface
@@ -349,8 +381,17 @@ impl<U: Send + 'static> Drop for Live<U> {
 }
 
 impl<U: Send + 'static> Live<U> {
-    /// `instance`, in `store`, runs from now on.
-    fn start(&mut self, mut store: Store<U>, instance: Instance, resources: Vec<ResourceType>) {
+    /// `instance`, in `store`, runs from now on, unless it lacks one of the
+    /// resource types: whether it does.
+    fn start(&mut self, mut store: Store<U>, instance: Instance) -> bool {
+        let resources = self
+            .resource_exports
+            .iter()
+            .map(|index| instance.get_resource(&mut store, index))
+            .collect::<Option<Vec<_>>>();
+        let Some(resources) = resources else {
+            return false;
+        };
         let streams = match self.links {
             Some(links) => {
                 let links = links(store.data_mut());
@@ -371,6 +412,7 @@ impl<U: Send + 'static> Live<U> {
             resources,
             streams,
         });
+        true
     }
 
     /// Its name, for messages.
@@ -411,7 +453,7 @@ impl<U: Send + 'static> Live<U> {
         let Some(supervisor) = &mut self.supervisor else {
             return message;
         };
-        if let Some((mut store, instance, component)) = supervisor.restart(&error).await {
+        if let Some((store, instance, component)) = supervisor.restart(&error).await {
             // The same WebAssembly, so the same exports, but maybe compiled
             // again: find them in this component.
             let found = self
@@ -422,19 +464,13 @@ impl<U: Send + 'static> Live<U> {
                     component.get_export_index(Some(&interface), name)
                 })
                 .collect::<Option<Vec<_>>>();
-            let resources = found.as_ref().and_then(|found| {
-                found[self.funcs.len()..]
-                    .iter()
-                    .map(|index| instance.get_resource(&mut store, index))
-                    .collect::<Option<Vec<_>>>()
+            let started = found.is_some_and(|mut funcs| {
+                self.resource_exports = funcs.split_off(self.funcs.len());
+                self.funcs = funcs;
+                self.start(store, instance)
             });
-            match (found, resources) {
-                (Some(mut found), Some(resources)) => {
-                    self.resource_exports = found.split_off(self.funcs.len());
-                    self.funcs = found;
-                    self.start(store, instance, resources);
-                }
-                _ => self.stopped = format!("{message}, and its fresh instance lacks its exports"),
+            if !started {
+                self.stopped = format!("{message}, and its fresh instance lacks its exports");
             }
         }
         message
@@ -536,6 +572,9 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
+    /// The caller's resource types so far, each with the number of the host
+    /// resource type standing in for it, and who provides it, if anyone.
+    stand_ins: Vec<(ResourceType, u32, Option<ProviderId>)>,
     /// What its calls of async functions take. (There is one other at most.)
     counts: Arc<serve::Counts>,
     /// The streams that they hold an end of in the caller's store, and those
@@ -649,6 +688,7 @@ impl<U: Send + 'static> Links<U> {
         Links {
             providers: Vec::new(),
             next_type: 0,
+            stand_ins: Vec::new(),
             counts: Arc::default(),
             streams: Streams::default(),
             scheduler,
@@ -727,7 +767,7 @@ impl<U: Send + 'static> Links<U> {
         let resource_types = &callee.resource_types;
         let same_resource = |a: &ResourceType, b: &ResourceType| {
             let a = caller_resources.iter().find(|(ty, _)| ty == a).map(|&(_, n)| n);
-            let b = resource_types.iter().find(|(ty, _)| ty == b).map(|&(_, n)| n);
+            let b = resource_types.iter().position(|ty| ty == b);
             a.is_some() && a == b
         };
         let mut linker = linker.instance(name)?;
@@ -740,7 +780,7 @@ impl<U: Send + 'static> Links<U> {
                 bail!("the provider does not export {name} in {interface}");
             };
             match item.ty {
-                ComponentItem::Resource(_) => {
+                ComponentItem::Resource(ty) => {
                     let Export::Resource(number) = *export else {
                         bail!("{name} in {interface} is not a resource in the provider");
                     };
@@ -753,23 +793,8 @@ impl<U: Send + 'static> Links<U> {
                             stand_in
                         }
                     };
-                    linker.resource_async(
-                        name,
-                        ResourceType::host_dynamic(stand_in),
-                        move |mut store, rep| {
-                            Box::new(async move {
-                                let links = get(store.data_mut());
-                                let scheduler = links.scheduler.clone();
-                                let provider = &mut links.providers[provider.0];
-                                let Some(held) = provider.handles.take(rep) else {
-                                    bail!("dropped an unknown handle");
-                                };
-                                let callee = provider.callee.clone();
-                                drop_resource(&callee, &scheduler, held).await;
-                                Ok(())
-                            })
-                        },
-                    )?;
+                    self.stand_ins.push((ty, stand_in, Some(provider)));
+                    define_resource(&mut linker, name, stand_in, provider, get)?;
                 }
                 ComponentItem::ComponentFunc(ty) => {
                     let Export::Func(index, ref func_ty) = *export else {
@@ -819,6 +844,96 @@ impl<U: Send + 'static> Links<U> {
         }
         Ok(())
     }
+
+    /// Define every function and resource of `component`'s import `name` in
+    /// `linker`, for an import that nothing provides: each call fails with
+    /// `why`, as one to a callee that is stopped does.
+    ///
+    /// A resource type that it shares with an import that is provided is that
+    /// provider's, so [`link`](Self::link) those first.
+    pub fn link_nothing<T: Send + 'static>(
+        &mut self,
+        linker: &mut Linker<T>,
+        component: &Component,
+        name: &str,
+        why: &str,
+        get: fn(&mut T) -> &mut Links<U>,
+    ) -> Result<()> {
+        let engine = linker.engine().clone();
+        let component = component.component_type();
+        let Some(ComponentItem::ComponentInstance(import)) =
+            component.get_import(&engine, name).map(|import| import.ty)
+        else {
+            bail!("the component does not import an interface {name}");
+        };
+        let mut linker = linker.instance(name)?;
+        for (name, item) in import.exports(&engine) {
+            match item.ty {
+                ComponentItem::Type(_) => {}
+                ComponentItem::Resource(ty) => {
+                    // Another interface can `use` it: the same type.
+                    let (stand_in, provider) = match self.stand_ins.iter().find(|(t, ..)| *t == ty) {
+                        Some(&(_, stand_in, provider)) => (stand_in, provider),
+                        None => {
+                            let stand_in = self.next_type;
+                            self.next_type += 1;
+                            self.stand_ins.push((ty, stand_in, None));
+                            (stand_in, None)
+                        }
+                    };
+                    if let Some(provider) = provider {
+                        define_resource(&mut linker, name, stand_in, provider, get)?;
+                        continue;
+                    }
+                    linker.resource(name, ResourceType::host_dynamic(stand_in), |_, _| {
+                        bail!("dropped an unknown handle")
+                    })?;
+                }
+                ComponentItem::ComponentFunc(ty) => {
+                    let error = ErrorResult::of(&ty);
+                    let why = String::from(why);
+                    if ty.async_() {
+                        linker.func_new_concurrent(name, move |_, _, _, results| {
+                            let failed = fail(error, results, why.clone());
+                            Box::pin(async move { failed })
+                        })?;
+                    } else {
+                        linker.func_new(name, move |_, _, _, results| fail(error, results, why.clone()))?;
+                    }
+                }
+                _ => bail!("{name}: only functions and resources can be linked"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Define the resource `name` of a caller's import, for which the host
+/// resource type `stand_in` stands in: dropping one drops it in `provider`.
+fn define_resource<T: Send + 'static, U: Send + 'static>(
+    linker: &mut LinkerInstance<'_, T>,
+    name: &str,
+    stand_in: u32,
+    provider: ProviderId,
+    get: fn(&mut T) -> &mut Links<U>,
+) -> Result<()> {
+    linker.resource_async(
+        name,
+        ResourceType::host_dynamic(stand_in),
+        move |mut store, rep| {
+            Box::new(async move {
+                let links = get(store.data_mut());
+                let scheduler = links.scheduler.clone();
+                let provider = &mut links.providers[provider.0];
+                let Some(held) = provider.handles.take(rep) else {
+                    bail!("dropped an unknown handle");
+                };
+                let callee = provider.callee.clone();
+                drop_resource(&callee, &scheduler, held).await;
+                Ok(())
+            })
+        },
+    )
 }
 
 /// How a call reaches its caller's store.

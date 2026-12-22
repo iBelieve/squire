@@ -264,8 +264,9 @@ fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
     while k < close {
         match tokens[k].tok {
             Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(close),
-            // `symmetric(a, b)` can have a line of its own.
-            Tok::Newline if matches!(&tokens[k + 1].tok, Tok::Ident(word) if &**word == "symmetric") => {}
+            // `symmetric(a, b)` and `requires Clock` can have lines of their own.
+            Tok::Newline if matches!(&tokens[k + 1].tok, Tok::Ident(word) if matches!(&**word, "symmetric" | "requires")) =>
+                {}
             Tok::LBrace | Tok::Newline | Tok::Semi => break,
             _ => {}
         }
@@ -954,7 +955,13 @@ impl<'a> Contract<'a> {
         let wrong = |why: &str| Err(format!("{context}: {why}"));
         match ty {
             TypeExpr::Fn(..) => wrong("a function value cannot cross a component boundary"),
-            TypeExpr::Tuple(_) => wrong("a tuple cannot cross a component boundary yet: use a record"),
+            TypeExpr::Tuple(parts) => {
+                let parts: Vec<String> = parts
+                    .iter()
+                    .map(|t| self.wit_type(t, context))
+                    .collect::<Result<_, _>>()?;
+                Ok(format!("tuple<{}>", parts.join(", ")))
+            }
             TypeExpr::Named(name, args) => {
                 let arg = |i: usize| -> Result<String, String> {
                     match args.get(i) {
@@ -1328,6 +1335,12 @@ impl<'a> Contract<'a> {
     /// then (callers in other languages pass them all), and those it
     /// treats alike. [`crate::module::Notes`] reads it back.
     fn notes(&self, out: &mut String, key: &str, def: &FnDef, indent: &str) -> Result<(), String> {
+        if let Some(needed) = def.requires.first() {
+            return Err(format!(
+                "{key} is an interface's function, which any component can call, so it cannot have requires: ask inside it, with if available {} {{ ... }}",
+                needed.node
+            ));
+        }
         let mut notes = Vec::new();
         for p in &def.params {
             if let Some(default) = &p.default {

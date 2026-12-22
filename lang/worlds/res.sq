@@ -56,6 +56,8 @@ fn run() {
             None => print("none"),
         }
     }
+    let (name, back) = Host.flip((Tally(u32(20)), "t"))
+    print("{name}: {back.add(u32(1))}")
     print("run ends")
 }
 

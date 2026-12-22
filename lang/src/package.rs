@@ -285,6 +285,8 @@ pub struct Faked {
     /// The types it defines, but for those of its own, which have the names
     /// of what its file defines.
     pub types: Vec<FakedType>,
+    /// Whether it has a function `available() -> Bool`.
+    pub says_available: bool,
 }
 
 /// The methods not marked `pub`, by global name, each with the lines of
@@ -345,6 +347,10 @@ impl Source {
             testing: true,
             ..self.clone()
         }
+    }
+
+    pub fn is_for_tests(&self) -> bool {
+        self.testing
     }
 
     /// Whether it is a package that is a library.
@@ -457,6 +463,14 @@ impl Source {
                     .filter(same)
                     .find(|u| u.interfaces[0].1 == *alias && u.external_id == one.external_id)
                 {
+                    if other.optional != one.optional {
+                        return Err(format!(
+                            "type error: line {}: line {} says otherwise about whether {} is optional: a package can do without it, or not",
+                            one.line,
+                            other.line,
+                            one.path(name)
+                        ));
+                    }
                     if other.version != one.version {
                         return Err(format!(
                             "type error: line {}: line {} uses another version of {}: a package uses one",
@@ -682,9 +696,16 @@ impl Source {
                 return wrong(fake.pos, crate::parser::NO_FAKES.into());
             }
             let (mut fns, mut types) = (Vec::new(), Vec::new());
+            let mut says_available = false;
             for stmt in &fake.stmts {
                 match &stmt.kind {
-                    StmtKind::Fn(def) => fns.push((def.name.clone().expect("named"), stmt.pos)),
+                    StmtKind::Fn(def) => {
+                        let name = def.name.clone().expect("named");
+                        let gives_bool =
+                            matches!(&def.ret, Some(TypeExpr::Named(ret, _)) if &**ret == "Bool");
+                        says_available |= name.ends_with(".available") && def.params.is_empty() && gives_bool;
+                        fns.push((name, stmt.pos));
+                    }
                     StmtKind::Type(def) if world.contains(&*def.name) => types.push(FakedType {
                         name: def.name.clone(),
                         pos: stmt.pos,
@@ -698,6 +719,7 @@ impl Source {
                 pos: fake.pos,
                 fns,
                 types,
+                says_available,
             });
             lines.push(fake.pos.line..=fake.end);
         }
@@ -1580,6 +1602,7 @@ impl Names<'_, '_> {
                 if let Some(ret) = &mut def.ret {
                     n.ty(ret);
                 }
+                def.requires.iter_mut().for_each(|r| n.global(&mut r.node));
                 n.block(&mut def.body);
             });
         });

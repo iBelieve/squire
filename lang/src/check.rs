@@ -30,9 +30,9 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, FnDef, Form, Holds, ImplDef,
-    Maker, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr,
-    UnOp, same_constants,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, FnDef, Form,
+    Holds, ImplDef, Maker, Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody,
+    TypeDef, TypeExpr, UnOp, asks_about, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -109,6 +109,9 @@ pub struct Global {
     pub changes: Option<usize>,
     /// Whether its type's byte layout gives it.
     pub layout: bool,
+    /// For a function, the interfaces that have to be there to call it:
+    /// `requires Clock`.
+    pub requires: Rc<[Rc<str>]>,
 }
 
 /// What a call can say about a function's arguments: a slot for each of its
@@ -667,6 +670,23 @@ pub struct Checker {
     reads: BTreeSet<Rc<str>>,
     /// The methods only their own file can call, in a package.
     pub private: crate::package::Private,
+    /// The functions of interfaces that may be missing (`use optional`),
+    /// each with its interface, and whether that has to be there to call it,
+    /// or to be missing.
+    pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
+    /// The functions of the file's fakes, by their full names.
+    pub faked: BTreeSet<Rc<str>>,
+    /// Which of those interfaces are there, and which are missing, wherever
+    /// the code being checked runs: an `if available Clock` or a `requires
+    /// Clock` around it says so.
+    /// It never changes while a component runs, so it is as true in a
+    /// closure, which may run later.
+    available: Known,
+    /// Those that were there as the block being checked started: its
+    /// functions can be called before the line they are on.
+    available_at_start: Known,
+    /// Those that some code checked so far needed.
+    relied_on: BTreeSet<Rc<str>>,
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
@@ -984,6 +1004,8 @@ impl Checker {
         self.obligations.clear();
         self.removed.clear();
         self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
         self.diverges = false;
         self.instances.clear();
         self.class_args.clear();
@@ -1277,7 +1299,12 @@ impl Checker {
         let own = self.effects.fresh();
         let top = std::mem::replace(&mut self.top_own, own);
         self.in_test = true;
+        // A test calls the file's functions as code that has asked does, so
+        // it has to have fakes of what they call.
+        let interfaces = self.optional.values().map(|(interface, _)| interface);
+        self.available = interfaces.map(|i| (i.clone(), true)).collect();
         let ty = self.expr(body);
+        self.available.clear();
         self.in_test = false;
         self.top_own = top;
         let Expr::Block(block) = &body.node else {
@@ -1304,6 +1331,8 @@ impl Checker {
         self.under.clear();
         self.top_loops = 0;
         self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
         self.diverges = false;
         self.lent_moves.clear();
         self.unsure_uses.clear();
@@ -1334,6 +1363,7 @@ impl Checker {
                             slots: None,
                             changes: None,
                             layout: false,
+                            requires: Rc::new([]),
                         },
                     );
                 }
@@ -2662,6 +2692,7 @@ impl Checker {
         if self.local_at(name).is_none()
             && let Some(scheme) = self.scheme_of(name)
         {
+            self.can_be_called(name)?;
             return Ok(self.instantiate(&scheme, name));
         }
         if let Some(scheme) = self.scheme_of(name) {
@@ -2830,6 +2861,7 @@ impl Checker {
                         slots: None,
                         changes: None,
                         layout: false,
+                        requires: Rc::new([]),
                     },
                 );
             }
@@ -3050,6 +3082,7 @@ impl Checker {
                     self.clear_generics();
                 }
                 let slots = slots?;
+                self.requires_fit(name, def, top)?;
                 if top {
                     self.drop_method(name, def)?;
                     if let Some((key, "drop")) = name.split_once('.')
@@ -3069,11 +3102,36 @@ impl Checker {
                     global.slots = slots;
                     global.changes = def.params.iter().position(|p| p.changes);
                     global.layout = def.layout;
+                    global.requires = def.requires.iter().map(|r| r.node.clone()).collect();
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
                 } else if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
                     local.slots = slots;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if the function `name` cannot have the `requires` that `def` does.
+    fn requires_fit(&mut self, name: &str, def: &FnDef, top: bool) -> Checked<()> {
+        for one in &def.requires {
+            let interface = &one.node;
+            self.pos = one.pos;
+            if !top {
+                return Err(format!(
+                    "only top-level functions have requires: {name} can call {interface} if the block it is in is one where that is there"
+                ));
+            }
+            if name.ends_with(".drop") {
+                return Err(format!(
+                    "{name} runs by itself, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+                ));
+            }
+            if !self.may_be_missing(interface) {
+                return Err(format!(
+                    "requires is for an interface that a use optional line names, and {interface} is not one"
+                ));
             }
         }
         Ok(())
@@ -3618,6 +3676,7 @@ impl Checker {
                     slots: m.slots.clone(),
                     changes: None,
                     layout: false,
+                    requires: Rc::new([]),
                 },
             );
         }
@@ -4660,7 +4719,7 @@ impl Checker {
         for i in 0..count {
             self.moved = before.clone();
             self.diverges = false;
-            out.push(branch(self, i)?);
+            out.push(self.knowing(&Known::new(), |c| branch(c, i))?);
             if self.diverges {
                 continue;
             }
@@ -4938,7 +4997,7 @@ impl Checker {
 
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
-        let ty = self.block_in_scope(block);
+        let ty = self.knowing(&Known::new(), |c| c.block_in_scope(block));
         self.pop_scope(ty.is_ok());
         ty
     }
@@ -4950,6 +5009,13 @@ impl Checker {
     }
 
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
+        let outer = std::mem::replace(&mut self.available_at_start, self.available.clone());
+        let ty = self.statements(block);
+        self.available_at_start = outer;
+        ty
+    }
+
+    fn statements(&mut self, block: &Block) -> Checked<Ty> {
         let wanted = self.wanted.take();
         self.hoist(block)?;
         let mut ty = Ty::Nil;
@@ -5267,7 +5333,11 @@ impl Checker {
                 let result = if top {
                     self.set_generics(def).and_then(|()| self.function(def, &ty))
                 } else {
-                    self.function(def, &ty)
+                    let start = self.available_at_start.clone();
+                    let here = std::mem::replace(&mut self.available, start);
+                    let result = self.function(def, &ty);
+                    self.available = here;
+                    result
                 };
                 if top {
                     self.clear_generics();
@@ -5500,8 +5570,34 @@ impl Checker {
         }
     }
 
-    /// Check a function's body against its type `ty`.
+    /// Check a function's body against its type `ty`, where the interfaces
+    /// it requires are there: each of which it has to need.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
+        let mut known: Known = def.requires.iter().map(|r| (r.node.clone(), true)).collect();
+        // A fake's functions are the interface's own.
+        if let Some(name) = &def.name
+            && self.faked.contains(name)
+            && let Some((interface, _)) = name.split_once('.')
+        {
+            known.insert((interface.into(), true));
+        }
+        let relied_on = std::mem::take(&mut self.relied_on);
+        let result = self.knowing(&known, |c| c.function_body(def, ty));
+        let relied_on = std::mem::replace(&mut self.relied_on, relied_on);
+        result?;
+        if let Some(needless) = def.requires.iter().find(|r| !relied_on.contains(&r.node)) {
+            self.pos = needless.pos;
+            return Err(format!(
+                "{} requires {interface}, but nothing in it needs that: leave requires {interface} out",
+                def.name.as_deref().unwrap_or("this function"),
+                interface = needless.node
+            ));
+        }
+        self.relied_on.extend(relied_on);
+        Ok(())
+    }
+
+    fn function_body(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
         let Ty::Fn(params, ret, eff) = self.resolve(ty) else {
             return Err(format!(
                 "{} is not a function here",
@@ -5875,7 +5971,11 @@ impl Checker {
                 // the left.
                 let (diverges, moved) = (self.diverges, self.moved.clone());
                 self.diverges = false;
-                self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                let [holds, fails] = known_after(left);
+                let known = if op == "&&" { holds } else { fails };
+                self.knowing(&known, |c| {
+                    c.expect(right, &Ty::Bool, &format!("the right of {op}"))
+                })?;
                 if self.diverges {
                     self.moved = moved;
                 }
@@ -5960,18 +6060,32 @@ impl Checker {
             }
             Expr::Block(block) => self.block_for(block, wanted)?,
             Expr::If(cond, then, otherwise) => {
-                self.expect(cond, &Ty::Bool, "the condition")?;
-                let mut tys = self.branches(2, |c, i| match (i, otherwise) {
-                    (0, Some(_)) => c.block_for(then, wanted),
-                    // Without an else, nothing takes the value.
-                    (0, None) => {
-                        let ty = c.block(then)?;
-                        c.block_value_unused(then, &ty)?;
-                        Ok(ty)
-                    }
-                    (_, Some(otherwise)) => c.expr_for(otherwise, wanted),
-                    (_, None) => Ok(Ty::Nil),
+                let known = self.condition(cond)?;
+                let mut leaves = [false; 2];
+                let mut tys = self.branches(2, |c, i| {
+                    let ty = c.knowing(&known[i], |c| match (i, otherwise) {
+                        (0, Some(_)) => c.block_for(then, wanted),
+                        // Without an else, nothing takes the value.
+                        (0, None) => {
+                            let ty = c.block(then)?;
+                            c.block_value_unused(then, &ty)?;
+                            Ok(ty)
+                        }
+                        (_, Some(otherwise)) => c.expr_for(otherwise, wanted),
+                        (_, None) => Ok(Ty::Nil),
+                    });
+                    leaves[i] = c.diverges;
+                    ty
                 })?;
+                // `if !available Clock { return }`: what follows ran the
+                // other branch.
+                let [holds, fails] = known;
+                if leaves[0] {
+                    self.available.extend(fails);
+                }
+                if leaves[1] {
+                    self.available.extend(holds);
+                }
                 let else_ty = tys.pop().expect("two");
                 let then_ty = tys.pop().expect("two");
                 match otherwise {
@@ -5992,12 +6106,12 @@ impl Checker {
                 // The condition runs again each time round, like the body.
                 let endless = matches!(cond.node, Expr::Bool(true));
                 self.loop_body(
-                    |c| c.expect(cond, &Ty::Bool, "the condition"),
-                    |c, _| {
+                    |c| c.condition(cond),
+                    |c, [holds, _]| {
                         if !endless {
                             c.loop_can_end();
                         }
-                        let ty = c.in_loop(|c| c.block(body))?;
+                        let ty = c.knowing(&holds, |c| c.in_loop(|c| c.block(body)))?;
                         c.block_value_unused(body, &ty)
                     },
                 )?;
@@ -6170,6 +6284,8 @@ impl Checker {
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         if let Some(guard) = &arm.guard {
                             c.guard(guard, lends)?;
+                            let [holds, _] = known_after(guard);
+                            c.available.extend(holds);
                             guards = c.moved.clone();
                         }
                         let ty = c.expr_for(&arm.body, wanted)?;
@@ -7113,6 +7229,13 @@ impl Checker {
         args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
+        if let Some(interface) = asks_about(call)
+            && !self.may_be_missing(interface)
+        {
+            return Err(format!(
+                "available asks about an interface that a use optional line names, and {interface} is not one"
+            ));
+        }
         // `Counter.new(...)`: a type's name, not a value's.
         if let Expr::Var(ty_name) = &receiver.node
             && !self.is_value_name(ty_name)
@@ -7142,6 +7265,7 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 self.visible(&method)?;
+                self.can_be_called(&method)?;
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
@@ -7313,6 +7437,57 @@ impl Checker {
         }
     }
 
+    /// Fail if the function `name` calls an interface that may be missing
+    /// here: it is one of its functions, or it `requires` it.
+    fn can_be_called(&mut self, name: &str) -> Checked<()> {
+        let own = match self.optional.get(name).cloned() {
+            Some((interface, false)) => {
+                if self.available.contains(&(interface.clone(), false)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{name} says why {interface} is missing, so it is for where that is known: put this in if !available {interface} {{ ... }}, or in the else of an if available {interface}"
+                ));
+            }
+            own => own.map(|(interface, _)| interface),
+        };
+        let requires = self.globals.get(name).map(|g| g.requires.clone());
+        for interface in own.iter().chain(requires.iter().flat_map(|r| r.iter())) {
+            self.relied_on.insert(interface.clone());
+            if !self.available.contains(&(interface.clone(), true)) {
+                let why = match own {
+                    Some(_) => "which may be missing (its use line says optional)",
+                    None => "which it requires and which may be missing",
+                };
+                return Err(format!(
+                    "{name} needs {interface}, {why}: put this in if available {interface} {{ ... }}, or in a function that requires {interface}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a `use optional` line names `interface`.
+    fn may_be_missing(&self, interface: &str) -> bool {
+        self.globals.contains_key(&*format!("{interface}.{AVAILABLE}"))
+    }
+
+    /// Check a condition, for what is known of interfaces if it holds, and
+    /// what if it does not.
+    fn condition(&mut self, cond: &At<Expr>) -> Checked<[Known; 2]> {
+        self.expect(cond, &Ty::Bool, "the condition")?;
+        Ok(known_after(cond))
+    }
+
+    /// Run `f` where `known` is known too.
+    fn knowing<T>(&mut self, known: &Known, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.available.clone();
+        self.available.extend(known.iter().cloned());
+        let result = f(self);
+        self.available = outer;
+        result
+    }
+
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
@@ -7337,6 +7512,7 @@ impl Checker {
             }
         }
         self.visible(&f)?;
+        self.can_be_called(&f)?;
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
@@ -7881,6 +8057,36 @@ fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
         StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What is known of interfaces: that one is there, or (false) that it is
+/// missing.
+type Known = BTreeSet<(Rc<str>, bool)>;
+
+/// What is known of interfaces if the condition `cond` holds, and what if it
+/// does not.
+fn known_after(cond: &Expr) -> [Known; 2] {
+    if let Some(interface) = asks_about(cond) {
+        return [true, false].map(|there| Known::from([(interface.clone(), there)]));
+    }
+    match cond {
+        Expr::Unary(UnOp::Not, cond) => {
+            let [holds, fails] = known_after(cond);
+            [fails, holds]
+        }
+        // Both hold, or it is not known which failed; and the reverse.
+        Expr::And(left, right) => {
+            let ([mut holds, left], [right, fails]) = (known_after(left), known_after(right));
+            holds.extend(right);
+            [holds, &left & &fails]
+        }
+        Expr::Or(left, right) => {
+            let ([left, mut fails], [holds, right]) = (known_after(left), known_after(right));
+            fails.extend(right);
+            [&left & &holds, fails]
+        }
+        _ => [Known::new(), Known::new()],
     }
 }
 

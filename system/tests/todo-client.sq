@@ -4,9 +4,11 @@
 // ways across a component boundary: its `run` export takes a list and
 // returns a result, and its imports pass records, results and lists.
 //
-// It names no world: its `use` line says it imports the to-do list, and
-// the build makes its world, the console app's plus that import.
+// It names no world: its `use` lines say it imports the to-do list and
+// entropy, and the build makes its world, the console app's plus those
+// imports. It can do without entropy, which the graph links to nothing.
 use squire:todo/Todos
+use optional squire:random/Entropy
 
 fn show(item: Item) -> Str {
     let mark = if item.done { "x" } else { " " }
@@ -26,6 +28,11 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     }
     for item in Todos.all()? {
         print(show(item))
+    }
+    if available Entropy {
+        print("{Entropy.read(u32(4))?.len()} random bytes")
+    } else {
+        print("no entropy: {Entropy.why_missing().message()}")
     }
     Ok(nil)
 }

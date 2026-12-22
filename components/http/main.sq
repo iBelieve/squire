@@ -14,7 +14,7 @@
 // to the same host need not connect and shake hands again.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{Request as Sent, ResponseReader, Url}
+use http/{Header, Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body `send` reads (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
@@ -64,11 +64,7 @@ provide squire:net/Http {
 
     fn Incoming.head(self) -> Head {
         let head = self.reader.head()
-        Head {
-            status: u16(head.status),
-            reason: head.reason,
-            headers: head.headers.iter().map(fn(h) { Header { name: h.0, value: h.1 } }).to_list(),
-        }
+        Head { status: u16(head.status), reason: head.reason, headers: head.headers }
     }
 
     fn Incoming.read(self) -> Result<Option<Bytes>, Str> {
@@ -83,23 +79,23 @@ provide squire:net/Http {
         whole(sent(request)?)
     }
 
-    fn get(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
+    fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
         Http.send(Request { method: .Get, url: url, headers: list(headers), body: bytes(0) })
     }
 
-    fn post(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+    fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
         Http.send(Request { method: .Post, url: url, headers: list(headers), body: bytes(body) })
     }
 
-    fn put(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+    fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
         Http.send(Request { method: .Put, url: url, headers: list(headers), body: bytes(body) })
     }
 
-    fn patch(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+    fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
         Http.send(Request { method: .Patch, url: url, headers: list(headers), body: bytes(body) })
     }
 
-    fn delete(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
+    fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
         Http.send(Request { method: .Delete, url: url, headers: list(headers), body: bytes(0) })
     }
 }
@@ -108,7 +104,7 @@ fn sent(request: Request) -> Result<Sent, Str> {
     Ok(Sent {
         method: method_name(request.method),
         url: Url.parse(request.url)?,
-        headers: request.headers.iter().map(fn(h) { (h.name, h.value) }).to_list(),
+        headers: request.headers,
         body: request.body,
     })
 }
@@ -442,7 +438,7 @@ test "get asks for the page and gives the response" {
     assert_eq(response.reason, "OK")
     assert_eq(response.body, bytes("hello"))
     assert(!response.truncated, "all of it came")
-    assert_eq(response.headers.iter().map(fn(h) { "{h.name}={h.value}" }).to_list(), ["content-length=5", "x-one=1"])
+    assert_eq(response.headers, [("content-length", "5"), ("x-one", "1")])
     assert_eq(called, [("example.com", u16(443))])
     assert(requests.starts_with("GET /a?b HTTP/1.1\r\n"), requests)
     // It waits for the next request.
@@ -451,7 +447,7 @@ test "get asks for the page and gives the response" {
 
 test "each method's function sends that method, the body and the headers" {
     let url = "https://example.com/x"
-    let two = [Header { name: "X-Two", value: "2" }]
+    let two = [("X-Two", "2")]
     let sends = fn(line: Str, body: Str, response: Result<Response, Str>) {
         match response {
             Ok(got) => assert_eq(got.status, u16(204)),
@@ -469,6 +465,13 @@ test "each method's function sends that method, the body and the headers" {
     sends("PUT", "b", Http.put(url, bytes("b"), headers: two))
     sends("PATCH", "c", Http.patch(url, bytes("c"), headers: two))
     sends("DELETE", "", Http.delete(url, headers: two))
+}
+
+test "headers can come from the library" {
+    answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
+    let response = Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
+    assert_eq(response.status, u16(204))
+    assert(requests.contains("Content-Type: application/json\r\nX-Two: 2\r\n"), requests)
 }
 
 test "a bad request goes nowhere" {
@@ -492,7 +495,7 @@ fn posted(size: Int) -> Request {
     Request {
         method: .Post,
         url: "https://example.com/",
-        headers: [Header { name: "X-Two", value: "2" }],
+        headers: [("X-Two", "2")],
         body: body,
     }
 }
