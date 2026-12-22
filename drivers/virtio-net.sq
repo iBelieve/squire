@@ -7,8 +7,8 @@
 // kernel links nothing else). As with every virtio driver, the kernel owns
 // the card's queues and the memory it reads and writes: the driver hands it
 // buffers by handle, and never sees an address. With that it serves
-// `squire:net/link` (wit/net.wit): Ethernet frames in and out, for the
-// network stack (components/netstack).
+// `squire:ethernet/link` (system/ethernet.sq): Ethernet frames in and out,
+// for the network stack (components/netstack).
 //
 // The card has a receive queue, which the driver keeps full of empty
 // buffers for the card to fill, and a transmit queue, which takes a buffer
@@ -61,7 +61,7 @@ for _ in 0..QUEUE_SIZE {
 }
 print("virtio-net driver ready: MAC {mac_text()}, queues of {QUEUE_SIZE}")
 
-provide squire:net/Link {
+provide squire:ethernet/Link {
     fn mac() -> Result<Bytes, Str> {
         Ok(mac_address)
     }
