@@ -44,6 +44,10 @@ const TCP_TX_BUFFER: usize = 16 * 1024;
 /// anything before it is given up.
 const TCP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// If nothing polled the stack for this long, frames may be waiting that
+/// change what is due.
+const STALE_NS: u64 = 1_000_000_000;
+
 /// How long a dropped connection gets to close properly before it is
 /// reset.
 const LINGER_NS: u64 = 10_000_000_000;
@@ -124,6 +128,11 @@ pub struct Stack<L> {
     /// Dropped connections closing, and when to reset them if they have
     /// not by then.
     closing: Vec<(SocketHandle, u64)>,
+    /// Connections whose callers read slowly, and until when they do not
+    /// time out.
+    slow: Vec<(SocketHandle, Instant)>,
+    /// When it was last polled.
+    polled: u64,
 }
 
 /// smoltcp's time from the link's.
@@ -153,7 +162,8 @@ impl<L: Link> Stack<L> {
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = seed;
         let mut frames = Frames::default();
-        let iface = Interface::new(config, &mut frames, instant(link.now_ns()));
+        let polled = link.now_ns();
+        let iface = Interface::new(config, &mut frames, instant(polled));
         let span = u64::from(EPHEMERAL.end() - EPHEMERAL.start()) + 1;
         Stack {
             link,
@@ -164,6 +174,8 @@ impl<L: Link> Stack<L> {
             settings: None,
             next_port: EPHEMERAL.start() + ((seed >> 32) % span) as u16,
             closing: Vec::new(),
+            slow: Vec::new(),
+            polled,
         }
     }
 
@@ -221,6 +233,11 @@ impl<L: Link> Stack<L> {
     /// Let smoltcp handle what arrived and what is due, send what it made,
     /// and look after DHCP and closing connections.
     fn poll(&mut self, now: u64) -> Result<(), String> {
+        if now.saturating_sub(self.polled) >= STALE_NS {
+            // A peer that was heard from in the meantime has not timed out.
+            self.take_waiting(now)?;
+        }
+        self.polled = now;
         self.exchange(now)?;
         if let Some(dhcp) = self.dhcp {
             match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
@@ -279,10 +296,46 @@ impl<L: Link> Stack<L> {
         Ok(())
     }
 
+    /// Do not time out a connection that has little room left, until a while
+    /// after its caller read on: the peer may be silent because it waits.
+    fn spare_slow(&mut self, now: Instant) {
+        for (handle, socket) in self.sockets.iter_mut() {
+            let Socket::Tcp(socket) = socket else { continue };
+            let known = self.slow.iter().position(|&(slow, _)| slow == handle);
+            if socket.recv_queue() > TCP_RX_BUFFER / 2 {
+                socket.set_timeout(None);
+                let until = now + TCP_TIMEOUT;
+                match known {
+                    Some(at) => self.slow[at].1 = until,
+                    None => self.slow.push((handle, until)),
+                }
+            } else if let Some(at) = known
+                && now >= self.slow[at].1
+            {
+                socket.set_timeout(Some(TCP_TIMEOUT));
+                self.slow.swap_remove(at);
+            }
+        }
+    }
+
+    /// Take the frames that the link has already, for a slice at most.
+    fn take_waiting(&mut self, now: u64) -> Result<(), String> {
+        let deadline = now.saturating_add(SLICE_NS);
+        while self.link.now_ns() < deadline {
+            let frames = self.link.receive(0)?;
+            if frames.is_empty() {
+                break;
+            }
+            self.frames.received.extend(frames);
+        }
+        Ok(())
+    }
+
     /// Let smoltcp handle what arrived and what is due, and send what it
     /// made.
     fn exchange(&mut self, now: u64) -> Result<(), String> {
         self.iface.poll(instant(now), &mut self.frames, &mut self.sockets);
+        self.spare_slow(instant(now));
         for frame in self.frames.to_send.drain(..) {
             self.link.send(frame)?;
         }
