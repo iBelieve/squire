@@ -32,7 +32,7 @@ instance rogue-3 = rogue
 # entropy driver's import says virtio:rng, so the kernel refuses to link it
 # to a network card (the second, which net.graph uses next), before any of
 # the driver's code runs.
-component virtio-rng = drivers/virtio-rng.wasm
+component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-net = virtio-rng restart
     console <- kernel
     device <- kernel virtio-net-2
