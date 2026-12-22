@@ -33,12 +33,13 @@
 //!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
 //!          | "for" ["await"] (NAME | tuple) ["?"] "in" expr block
-//!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
+//!          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
+//! case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
 //! pattern  = one {"|" one}
-//! one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//! one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | case ["(" pattern ")"]
 //!          | "(" pattern "," pattern {"," pattern} ")"
-//!          | NAME "{" {NAME [":" pattern] ","} [".."] "}"
+//!          | (NAME | case) "{" {NAME [":" pattern] ","} [".."] "}"
 //! range    = [end] ".." [end] | [end] "..=" end;  end = ["-"] INT | CHAR   (of CHARs: only "..=")
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
 //! method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike]
@@ -52,8 +53,12 @@
 //! Commas between fields, cases and arms can be newlines instead. A
 //! `Name {` after `if`, `while`, `for ... in` or `match` starts the block,
 //! not a record (put the record in parentheses), as in Rust. Names of
-//! types and cases start with a capital letter, so in a pattern `Some` is
-//! a case and `x` a new variable.
+//! types and cases start with a capital letter, and nothing else after a
+//! dot does: `Kind.Folder` is a case, and `.Folder` on a line of its own
+//! starts a match's arm, where `.len()` goes on with the line before.
+//!
+//! The cases of the prelude's enums need no dot: `Some`, `None`, `Ok` and
+//! `Err`. It is only that: the parser puts the case in the name's place.
 //!
 //! ```text
 //! type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
@@ -64,18 +69,60 @@
 //! and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef, Mutable,
-    Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef,
-    TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef,
+    Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
+    TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::layout::{self, Order};
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
+use crate::session::PRELUDE;
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
 /// running) the program stays within the stack.
 pub const MAX_NESTING: u32 = 64;
+
+/// Each case of the prelude's enums, which needs no dot, and its enum.
+type BareCases = BTreeMap<Rc<str>, Rc<str>>;
+
+fn bare_cases() -> Rc<BareCases> {
+    thread_local! {
+        static KNOWN: OnceCell<Rc<BareCases>> = const { OnceCell::new() };
+    }
+    KNOWN.with(|known| {
+        let read = || {
+            let enums: Vec<&str> = PRELUDE.lines().filter(|l| l.starts_with("enum ")).collect();
+            let (block, _) = parse_with(&enums.join("\n"), 1, false, Rc::default())
+                .unwrap_or_else(|e| panic!("the prelude's enums do not parse: {e}"));
+            let mut out = BareCases::new();
+            for stmt in &block.stmts {
+                if let StmtKind::Type(def) = &stmt.kind
+                    && let TypeBody::Enum(cases) = &def.body
+                {
+                    out.extend(cases.iter().map(|(case, _)| (case.clone(), def.name.clone())));
+                }
+            }
+            Rc::new(out)
+        };
+        known.get_or_init(read).clone()
+    })
+}
+
+/// The prelude, parsed.
+pub fn prelude() -> Block {
+    parse(PRELUDE).unwrap_or_else(|e| panic!("the prelude does not parse: {e}"))
+}
+
+/// The case `case` of the enum `owner`, as code writes it where its type is
+/// known: `.Folder`, or `None`.
+pub fn case_shown(owner: &str, case: &str) -> String {
+    match bare_cases().get(case) {
+        Some(known) if **known == *owner => case.into(),
+        _ => format!(".{case}"),
+    }
+}
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
@@ -120,6 +167,15 @@ fn layout_functions(source: &str, line: u32) -> Parsed<Vec<Rc<FnDef>>> {
 /// whole program. If others can use what it defines (`shared`), it marks
 /// that `pub`. Its `fake`s come apart from the rest of it.
 pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<Fake>), SyntaxError> {
+    parse_with(source, line, shared, bare_cases())
+}
+
+fn parse_with(
+    source: &str,
+    line: u32,
+    shared: bool,
+    bare: Rc<BareCases>,
+) -> Result<(Block, Vec<Fake>), SyntaxError> {
     let mut parser = Parser {
         source,
         tokens: lex_from(source, line)?,
@@ -131,6 +187,7 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<F
         fakes: Vec::new(),
         shared,
         made: Vec::new(),
+        bare,
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
@@ -156,6 +213,8 @@ struct Parser<'a> {
     shared: bool,
     /// The functions of the byte layout just parsed, to go after its record.
     made: Vec<Rc<FnDef>>,
+    /// The cases that need no dot.
+    bare: Rc<BareCases>,
 }
 
 type Parsed<T> = Result<T, SyntaxError>;
@@ -191,13 +250,15 @@ impl Parser<'_> {
         }
     }
 
+    /// How many newlines come next.
+    fn newlines(&self) -> usize {
+        let rest = self.tokens[self.at..].iter();
+        rest.take_while(|t| t.tok == Tok::Newline).count()
+    }
+
     /// The token after any newlines.
     fn peek_past_newlines(&self) -> &Tok {
-        let mut at = self.at;
-        while self.tokens[at].tok == Tok::Newline {
-            at += 1;
-        }
-        &self.tokens[at].tok
+        &self.tokens[self.at + self.newlines()].tok
     }
 
     fn skip_newlines(&mut self) {
@@ -253,7 +314,11 @@ impl Parser<'_> {
             Tok::Ident(name) if lexer::is_keyword(name) => {
                 Err(self.error(format!("{name} is a keyword, so only a field can have that name")))
             }
-            _ => self.name(),
+            _ => {
+                let name = self.name()?;
+                self.not_a_case(&name)?;
+                Ok(name)
+            }
         }
     }
 
@@ -263,6 +328,49 @@ impl Parser<'_> {
             return Err(self.wrong(format!("nested more than {MAX_NESTING} deep")));
         }
         Ok(())
+    }
+
+    /// Whether the tokens here are a dot and a capital letter: a case.
+    fn dotted(&self, at: usize) -> bool {
+        matches!(
+            self.tokens[at..],
+            [Token { tok: Tok::Dot, .. }, Token { tok: Tok::Ident(ref name), .. }, ..] if is_type_name(name)
+        )
+    }
+
+    /// Whether a case is here: `.Folder`, `Kind.Folder`, or a name that is
+    /// one without its dot.
+    fn at_case(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(name) => {
+                self.bare.contains_key(name) || is_type_name(name) && self.dotted(self.at + 1)
+            }
+            _ => self.dotted(self.at),
+        }
+    }
+
+    /// The case that is here ([`Parser::at_case`]).
+    fn case(&mut self) -> Parsed<Box<CaseName>> {
+        if self.eat(&Tok::Dot) {
+            return Ok(CaseName::implied(self.name()?));
+        }
+        let name = self.name()?;
+        if let Some(owner) = self.bare.get(&name) {
+            return Ok(CaseName::of(owner.clone(), name.clone(), name));
+        }
+        self.expect(&Tok::Dot)?;
+        let case = self.name()?;
+        let shown = format!("{name}.{case}").into();
+        Ok(CaseName::of(name, case, shown))
+    }
+
+    /// Fail if `name`, which something defined just before this token has,
+    /// stands for a case.
+    fn not_a_case(&self, name: &Rc<str>) -> Parsed<()> {
+        match self.bare.get(name) {
+            Some(owner) => Err(self.wrong(format!("{name} is {owner}.{name}: pick another name"))),
+            None => Ok(()),
+        }
     }
 
     /// Statements up to `end`, which is left for the caller.
@@ -381,13 +489,8 @@ impl Parser<'_> {
                 self.skip_newlines();
                 let value = self.expr()?;
                 if !mutable.0 && ty.is_none() && *self.peek_past_newlines() == Tok::Else {
-                    // `let None = x else { ... }`, or a name, which the
-                    // checker says always fits.
-                    let pattern = match name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                        true => Pattern::Case(name, None),
-                        false => Pattern::Bind(name),
-                    };
-                    return self.let_else(At::new(pos, pattern), value);
+                    // The checker says that a name always fits.
+                    return self.let_else(At::new(pos, Pattern::Bind(name)), value);
                 }
                 Ok(StmtKind::Let(name, ty, value, mutable))
             }
@@ -508,6 +611,7 @@ impl Parser<'_> {
         let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
+        self.not_a_case(&name)?;
         // `record Map<K: Key, V> { ... }`: its type parameters, and the
         // traits each must have.
         let mut generics = Vec::new();
@@ -766,9 +870,11 @@ impl Parser<'_> {
                 .map(|g| TypeExpr::Named(g.clone(), Vec::new()))
                 .collect();
             receiver = Some(TypeExpr::Named(ty.clone(), args));
-            let method = self.name()?;
+            let method = self.function_name()?;
             name = Some(format!("{ty}.{method}").into());
             self.type_params(&mut generics, &mut bounds)?;
+        } else if let Some(name) = &name {
+            self.lowercase(name)?;
         }
         let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
@@ -792,6 +898,25 @@ impl Parser<'_> {
             builtin: None,
             layout: false,
         }))
+    }
+
+    /// The name of a method or a trait's function.
+    fn function_name(&mut self) -> Parsed<Rc<str>> {
+        let name = self.name()?;
+        self.lowercase(&name)?;
+        Ok(name)
+    }
+
+    /// Fail if a function's name, just before this token, is like a type's or
+    /// a case's: `Kind.Folder(x)` makes a case.
+    fn lowercase(&self, name: &str) -> Parsed<()> {
+        match is_type_name(name) {
+            true => Err(self.wrong(format!(
+                "function names start with a lowercase letter, like {}",
+                name[..1].to_lowercase() + &name[1..]
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// `(params)`. `self` may come first if `method`; it must if
@@ -954,6 +1079,7 @@ impl Parser<'_> {
         }
         loop {
             let name = self.name()?;
+            self.not_a_case(&name)?;
             if generics.contains(&name) {
                 return Err(self.error(format!("two type parameters named {name}")));
             }
@@ -996,6 +1122,7 @@ impl Parser<'_> {
         let pos = self.pos();
         self.expect(&Tok::Trait)?;
         let name = self.name()?;
+        self.not_a_case(&name)?;
         self.expect(&Tok::LBrace)?;
         let mut methods: Vec<TraitMethod> = Vec::new();
         // In a trait, `Self` is the type that has it: a type parameter
@@ -1105,7 +1232,7 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let pos = self.pos();
         self.expect(&Tok::Fn)?;
-        let name = self.name()?;
+        let name = self.function_name()?;
         let mut generics = generics.to_vec();
         let mut bounds = bounds.to_vec();
         self.type_params(&mut generics, &mut bounds)?;
@@ -1462,14 +1589,21 @@ impl Parser<'_> {
         expr
     }
 
+    /// Skip the newlines here if a method call starts the next line:
+    /// `xs\n  .map(f)`. (`.Red` there is a case, which starts a match's next
+    /// arm.)
+    fn skip_to_chain(&mut self) {
+        let next = self.at + self.newlines();
+        if self.tokens[next].tok == Tok::Dot && !self.dotted(next) {
+            self.at = next;
+        }
+    }
+
     fn postfix(&mut self) -> Parsed<At<Expr>> {
         let mut expr = self.primary()?;
         let mut depth = 0;
         loop {
-            // A method call may start the next line: `xs\n  .map(f)`.
-            if *self.peek() == Tok::Newline && *self.peek_past_newlines() == Tok::Dot {
-                self.skip_newlines();
-            }
+            self.skip_to_chain();
             let pos = self.pos();
             expr = match self.peek() {
                 Tok::LParen => {
@@ -1517,9 +1651,22 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    /// The case that is here, with its named fields.
+    fn case_made(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
+        let case = self.case()?;
+        if !self.no_record && self.eat(&Tok::LBrace) {
+            return self.record(pos, Maker::Case(case));
+        }
+        Ok(At::new(pos, Expr::Case(case)))
+    }
+
     fn primary(&mut self) -> Parsed<At<Expr>> {
         let pos = self.pos();
         let at = |node| Ok(At::new(pos, node));
+        if self.at_case() {
+            return self.case_made();
+        }
         let expr = match self.peek().clone() {
             Tok::Int(n) => Expr::int(n.into()),
             Tok::Float(x) => Expr::Float(x),
@@ -1537,7 +1684,7 @@ impl Parser<'_> {
             {
                 self.next();
                 self.next();
-                return self.record(pos, name);
+                return self.record(pos, Maker::Record(name));
             }
             Tok::Ident(name) => Expr::Var(name),
             Tok::LParen => {
@@ -1587,7 +1734,7 @@ impl Parser<'_> {
     }
 
     /// A record's fields, after `Name {`.
-    fn record(&mut self, pos: Pos, name: Rc<str>) -> Parsed<At<Expr>> {
+    fn record(&mut self, pos: Pos, name: Maker) -> Parsed<At<Expr>> {
         let mut fields: Vec<(Rc<str>, At<Expr>)> = Vec::new();
         let mut base = None;
         self.items(&Tok::RBrace, |p| {
@@ -1758,18 +1905,30 @@ impl Parser<'_> {
             self.nesting -= 1;
             return Ok(Pattern::Range(range));
         }
+        if self.at_case() {
+            let case = self.case()?;
+            let pattern = if self.eat(&Tok::LBrace) {
+                Pattern::Fields(self.fields_pattern(Maker::Case(case))?)
+            } else if self.eat(&Tok::LParen) {
+                let inner = self.pattern()?;
+                self.expect(&Tok::RParen)?;
+                Pattern::Case(case, Some(Box::new(inner)))
+            } else {
+                Pattern::Case(case, None)
+            };
+            self.nesting -= 1;
+            return Ok(pattern);
+        }
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
-            Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                if self.eat(&Tok::LBrace) {
-                    Pattern::Fields(self.fields_pattern(name)?)
-                } else if self.eat(&Tok::LParen) {
-                    let inner = self.pattern()?;
-                    self.expect(&Tok::RParen)?;
-                    Pattern::Case(name, Some(Box::new(inner)))
-                } else {
-                    Pattern::Case(name, None)
+            Tok::Ident(name) if is_type_name(&name) => {
+                if !self.eat(&Tok::LBrace) {
+                    self.at -= 1;
+                    return Err(
+                        self.wrong(format!("in a pattern, a case has a dot before its name: .{name}"))
+                    );
                 }
+                Pattern::Fields(self.fields_pattern(Maker::Record(name))?)
             }
             Tok::Ident(name) => Pattern::Bind(name),
             Tok::Int(n) => Pattern::Int(n.into()),
@@ -1796,7 +1955,7 @@ impl Parser<'_> {
                 if tok != Tok::Eof {
                     self.at -= 1;
                 }
-                return Err(self.unexpected("a pattern (a case like Some(x), a record like Point { x, y }, a value, a name, a tuple or _)"));
+                return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point { x, y }, a value, a name, a tuple or _)"));
             }
         };
         self.nesting -= 1;
@@ -1870,7 +2029,7 @@ impl Parser<'_> {
     }
 
     /// A pattern's fields, after `Name {`.
-    fn fields_pattern(&mut self, name: Rc<str>) -> Parsed<FieldsPattern> {
+    fn fields_pattern(&mut self, name: Maker) -> Parsed<FieldsPattern> {
         let mut fields: Vec<(Rc<str>, Pattern)> = Vec::new();
         let mut rest = false;
         self.items(&Tok::RBrace, |p| {
@@ -1905,10 +2064,11 @@ impl Parser<'_> {
             Tok::LParen | Tok::Int(_) | Tok::Minus | Tok::Char(_) | Tok::Str(_) | Tok::True | Tok::False => {
                 true
             }
+            Tok::Dot => self.dotted(at),
             Tok::Ident(name) => match self.tokens[at + 1].tok {
                 Tok::Pipe => true,
-                Tok::LBrace | Tok::LParen => name.starts_with(|c: char| c.is_ascii_uppercase()),
-                _ => false,
+                Tok::LBrace | Tok::LParen | Tok::Dot => is_type_name(name),
+                _ => self.bare.contains_key(name),
             },
             _ => false,
         }
@@ -1988,6 +2148,7 @@ impl Parser<'_> {
                         fakes: Vec::new(),
                         shared: false,
                         made: Vec::new(),
+                        bare: self.bare.clone(),
                     };
                     // The string is closed: more lines cannot finish its code.
                     let complete = |e: SyntaxError| SyntaxError {
@@ -2168,7 +2329,7 @@ mod tests {
             "record Point { x: Int, y: Int }\nlet p = Point { x: 1, y: 2 }\np.x",
             "record Contact {\n  name: Str\n  email: Option<Str>,\n}",
             "enum Shape { Circle(Float), Empty }",
-            "match s {\n  Circle(r) => r * r\n  Empty => 0.0\n}",
+            "match s {\n  .Circle(r) => r * r\n  .Empty => 0.0\n}",
             "match x { Some(Ok(1)) => 1, -2 => 2, \"a\" => 3, true => 4, _ => 5 }",
             "if p == (Point { x, ..q }) { 1 }",
             "for p in points { p.x }",

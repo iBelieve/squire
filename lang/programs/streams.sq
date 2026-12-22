@@ -342,3 +342,20 @@ fn loops() -> Stream<Int, Str> {
 }
 s = loops()
 print(await s.next())
+---
+// A generic function writes a Stream of resources.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn each<T>(own xs: List<T>) -> Stream<T, Str> {
+    while xs.len() > 0 { yield xs.pop() }
+}
+fn go() -> Result<Nil, Str> {
+    for await file? in each([File { n: 1 }, File { n: 2 }, File { n: 3 }]) {
+        print(file.n)
+        if file.n == 2 { break }
+    }
+    Ok(nil)
+}
+print(await go())
+let unread = each([File { n: 4 }])
+print("end")

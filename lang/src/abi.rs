@@ -87,10 +87,8 @@ pub enum TypeDef {
 /// is `rect(shape-rect)`, holding a record named after the enum and the
 /// case. The name alone says so, both ways: the build writes such a record
 /// for a case with named fields, and refuses a type of a program's own with
-/// that name in that place. But a case whose name is a type's too (`taken`
-/// says which others there are) just holds the record, `Rect(ShapeRect)`,
-/// as `Rect { ... }` could be either.
-pub fn note_case_fields(defs: &mut [TypeDef], taken: impl Fn(&str) -> bool) {
+/// that name in that place.
+pub fn note_case_fields(defs: &mut [TypeDef]) {
     let names: Vec<(String, bool)> = defs
         .iter()
         .map(|d| (d.name().to_string(), matches!(d, TypeDef::Record { .. })))
@@ -111,10 +109,7 @@ pub fn note_case_fields(defs: &mut [TypeDef], taken: impl Fn(&str) -> bool) {
                     return false;
                 };
                 let (held, record) = &names[*i as usize];
-                *record
-                    && held.strip_prefix(&**name) == Some(case)
-                    && !taken(case)
-                    && !names.iter().any(|(n, _)| n == case)
+                *record && held.strip_prefix(&**name) == Some(case)
             })
             .collect();
     }
@@ -229,15 +224,15 @@ impl<'a> Parts<'a> {
 enum Cases<'a> {
     Option(&'a AbiType),
     Result(Option<&'a AbiType>, Option<&'a AbiType>),
-    /// An enum's: its cases, and whether each has named fields.
-    Enum(&'a [(String, Option<AbiType>)], &'a [bool]),
+    /// An enum's: its name, its cases, and whether each has named fields.
+    Enum(&'a str, &'a [(String, Option<AbiType>)], &'a [bool]),
 }
 
 impl<'a> Cases<'a> {
     fn len(&self) -> usize {
         match self {
             Cases::Option(_) | Cases::Result(..) => 2,
-            Cases::Enum(cases, _) => cases.len(),
+            Cases::Enum(_, cases, _) => cases.len(),
         }
     }
 
@@ -245,15 +240,16 @@ impl<'a> Cases<'a> {
         match self {
             Cases::Option(t) => (case == 1).then_some(*t),
             Cases::Result(ok, err) => [*ok, *err][case],
-            Cases::Enum(cases, _) => cases[case].1.as_ref(),
+            Cases::Enum(_, cases, _) => cases[case].1.as_ref(),
         }
     }
 
-    fn name(&self, case: usize) -> &'a str {
+    /// The case's name in the interpreter: `Kind.Folder`.
+    fn name(&self, case: usize) -> Rc<str> {
         match self {
-            Cases::Option(_) => ["None", "Some"][case],
-            Cases::Result(..) => ["Ok", "Err"][case],
-            Cases::Enum(cases, _) => &cases[case].0,
+            Cases::Option(_) => ["Option.None", "Option.Some"][case].into(),
+            Cases::Result(..) => ["Result.Ok", "Result.Err"][case].into(),
+            Cases::Enum(owner, cases, _) => format!("{owner}.{}", cases[case].0).into(),
         }
     }
 }
@@ -323,6 +319,7 @@ pub fn imported_resource(name: &str, handle: u32) -> Value {
         name: name.into(),
         fields: std::cell::RefCell::new(fields.into()),
         resource: true,
+        resources: 0,
     }))
 }
 
@@ -380,8 +377,10 @@ impl<'a> Abi<'a> {
             AbiType::Result(ok, err) => Some(Cases::Result(ok.as_deref(), err.as_deref())),
             AbiType::Named(i) => match self.def(*i) {
                 TypeDef::Enum {
-                    cases, with_fields, ..
-                } => Some(Cases::Enum(cases, with_fields)),
+                    name,
+                    cases,
+                    with_fields,
+                } => Some(Cases::Enum(name, cases, with_fields)),
                 TypeDef::Record { .. } | TypeDef::Resource { .. } => None,
             },
             _ => None,
@@ -864,9 +863,9 @@ fn case_value(cases: &Cases, case: usize, held: Option<Value>) -> Value {
         (Cases::Result(..), None) => Some(Value::Nil),
         (_, held) => held,
     };
-    let named = matches!(cases, Cases::Enum(_, with_fields) if with_fields[case]);
+    let named = matches!(cases, Cases::Enum(_, _, with_fields) if with_fields[case]);
     let hold = if named { Held::named } else { Held::new };
-    Value::Case(cases.name(case).into(), held.map(hold))
+    Value::Case(cases.name(case), held.map(hold))
 }
 
 fn type_word(ty: &AbiType) -> &'static str {
@@ -916,7 +915,7 @@ fn int_bits(ty: &AbiType, value: &Value) -> Result<u64, String> {
 
 fn which_case<'v>(cases: &Cases, value: &'v Value) -> Result<(usize, Option<&'v Value>), String> {
     if let Value::Case(name, held) = value
-        && let Some(case) = (0..cases.len()).find(|&c| cases.name(c) == &**name)
+        && let Some(case) = (0..cases.len()).find(|&c| cases.name(c) == *name)
     {
         return Ok((case, held.as_deref().map(Held::value)));
     }
@@ -1032,22 +1031,22 @@ mod tests {
             Value::list(vec![item]),
         );
         let shape = AbiType::Named(1);
-        let circle = Value::Case("Circle".into(), Some(Held::new(Value::Float(1.5))));
+        let circle = Value::Case("Shape.Circle".into(), Some(Held::new(Value::Float(1.5))));
         round_trip(abi, &shape, "Circle(1.5)", circle);
-        let square = Value::Case("Square".into(), Some(Held::new(Value::Int(-3))));
+        let square = Value::Case("Shape.Square".into(), Some(Held::new(Value::Int(-3))));
         round_trip(abi, &shape, "Square(-3)", square);
-        round_trip(abi, &shape, "Empty", Value::Case("Empty".into(), None));
+        round_trip(abi, &shape, "Empty", Value::Case("Shape.Empty".into(), None));
         let result = AbiType::Result(None, Some(Box::new(AbiType::String)));
-        let err = Value::Case("Err".into(), Some(Held::new(Value::str("no"))));
+        let err = Value::Case("Result.Err".into(), Some(Held::new(Value::str("no"))));
         round_trip(abi, &result, "Err(\"no\")", err);
-        let ok = Value::Case("Ok".into(), Some(Held::new(Value::Nil)));
+        let ok = Value::Case("Result.Ok".into(), Some(Held::new(Value::Nil)));
         round_trip(abi, &result, "Ok(nil)", ok);
         let opt = AbiType::Option(Box::new(AbiType::Char));
         round_trip(
             abi,
             &opt,
             "Some('é')",
-            Value::Case("Some".into(), Some(Held::new(Value::Char('é')))),
+            Value::Case("Option.Some".into(), Some(Held::new(Value::Char('é')))),
         );
         let pairs = AbiType::List(Box::new(AbiType::Tuple(vec![AbiType::U8, AbiType::String])));
         let pair = |n, text| Value::tuple(vec![Value::Sized(Width::U8, n), Value::str(text)]);

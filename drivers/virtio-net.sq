@@ -154,11 +154,17 @@ fn buffer_of(own used: Used) -> Buffer {
 // it back, and a flood of frames would keep a call here for good.
 fn arrived() -> List<Bytes> {
     var frames = []
-    for _ in 0..QUEUE_SIZE {
-        let Some(used) = receiving.poll() else { return frames }
+    for used in filled().take(QUEUE_SIZE) {
         frames = frames + frame_in(used)
     }
     frames
+}
+
+// The receive buffers the card has filled, as long as there are any.
+fn filled() -> Iter<Used> {
+    while let Some(used) = receiving.poll() {
+        yield used
+    }
 }
 
 // The frame in a receive buffer the card filled, if it holds one, and the

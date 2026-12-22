@@ -11,6 +11,7 @@
 //! its arguments are evaluated first, in order, and its names are its own.
 
 use super::*;
+use crate::ast::Filled;
 
 /// The biggest function compiled in place, by [`Size`]. What it calls is
 /// too, as long as they fit in this together. This much takes in a check of
@@ -261,9 +262,13 @@ impl Size {
     fn expr(&mut self, e: &Expr) -> Option<()> {
         self.exprs.push(e);
         match e {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Var(_) => {
-                Some(())
-            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Var(_)
+            | Expr::Case(_) => Some(()),
             Expr::Str(_) => self.add(CALL),
             Expr::List(items, _) | Expr::Tuple(items) => {
                 self.add(MAKE + items.len() as u32)?;
@@ -311,11 +316,11 @@ impl Size {
                 self.expr(receiver)?;
                 self.all(args.all())
             }
-            Expr::Record(_, fields, base, defaults) => {
+            Expr::Record(_, fields, base, filled) => {
                 // The fields left out are code here too.
-                let defaults = defaults.get().into_iter().flatten();
-                self.add(MAKE + fields.len() as u32 + defaults.clone().count() as u32)?;
-                self.all(defaults.map(|(_, value)| value))?;
+                let defaults = Filled::defaults(filled);
+                self.add(MAKE + fields.len() as u32 + defaults.len() as u32)?;
+                self.all(defaults.iter().map(|(_, value)| value))?;
                 self.all(fields.iter().map(|(_, value)| value))?;
                 self.all(base.as_deref())
             }

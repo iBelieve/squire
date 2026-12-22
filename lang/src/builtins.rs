@@ -1073,8 +1073,8 @@ pub const BUILTINS: &[Builtin] = &[
                 return Err("bad argument".into());
             };
             Ok(match std::str::from_utf8(&bytes.borrow()) {
-                Ok(text) => Value::Case("Some".into(), Some(Held::new(Value::str(text)))),
-                Err(_) => Value::Case("None".into(), None),
+                Ok(text) => Value::Case("Option.Some".into(), Some(Held::new(Value::str(text)))),
+                Err(_) => Value::Case("Option.None".into(), None),
             })
         },
     },

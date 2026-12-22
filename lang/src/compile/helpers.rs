@@ -1124,7 +1124,6 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 Lowered::Enum { base, cases } => {
                     let done = f.open(I::Block(BlockType::Empty));
                     for (k, (case, holds)) in cases.iter().enumerate() {
-                        let case = crate::package::own_name(case);
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
                             struct_type_index: base,
@@ -1387,14 +1386,14 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         match c.lower(ty) {
             // A tuple's parts drop as a record's fields.
             Lowered::Record { ty: st, fields } => {
-                // Its method, with the type's own arguments.
-                let method: Option<(std::rc::Rc<str>, Vec<Ty>)> = match ty {
-                    Ty::Named(name, args) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
-                        Some((format!("{name}.drop").into(), args.to_vec()))
+                let method: Option<std::rc::Rc<str>> = match ty {
+                    Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
+                        Some(format!("{name}.drop").into())
                     }
                     _ => None,
                 };
-                if let Some((method, args)) = method.filter(|(m, _)| c.fns.contains_key(m)) {
+                if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
+                    let args = c.type_args(&method, &Ty::func(vec![ty.clone()], Ty::Nil));
                     let func = c.instance(&method, args, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
