@@ -7,8 +7,8 @@
 // makes the requests and reads what servers answer, which is untrusted, so
 // a server that breaks it breaks no more than this one app's HTTP.
 //
-// `stream` hands the app a response while it still comes; `send` and `get`
-// read one of those to its end.
+// `stream` hands the app a response while it still comes; `send`, and `get`
+// and the others named after a method, read one of those to its end.
 //
 // It keeps connections after their responses, so that the app's next request
 // to the same host need not connect and shake hands again.
@@ -83,8 +83,24 @@ provide squire:net/Http {
         whole(sent(request)?)
     }
 
-    fn get(url: Str) -> Result<Response, Str> {
-        whole(Sent { method: "GET", url: Url.parse(url)?, headers: [], body: bytes(0) })
+    fn get(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
+        Http.send(Request { method: Get, url: url, headers: list(headers), body: bytes(0) })
+    }
+
+    fn post(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+        Http.send(Request { method: Post, url: url, headers: list(headers), body: bytes(body) })
+    }
+
+    fn put(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+        Http.send(Request { method: Put, url: url, headers: list(headers), body: bytes(body) })
+    }
+
+    fn patch(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
+        Http.send(Request { method: Patch, url: url, headers: list(headers), body: bytes(body) })
+    }
+
+    fn delete(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
+        Http.send(Request { method: Delete, url: url, headers: list(headers), body: bytes(0) })
     }
 }
 
@@ -435,6 +451,28 @@ test "get asks for the page and gives the response" {
     assert(requests.starts_with("GET /a?b HTTP/1.1\r\n"), requests)
     // It waits for the next request.
     assert_eq(open, 1)
+}
+
+test "each method's function sends that method, the body and the headers" {
+    let url = "https://example.com/x"
+    let two = [Header { name: "X-Two", value: "2" }]
+    let sends = fn(line: Str, body: Str, response: Result<Response, Str>) {
+        match response {
+            Ok(got) => assert_eq(got.status, u16(204)),
+            Err(why) => assert(false, why),
+        }
+        assert(requests.starts_with("{line} /x HTTP/1.1\r\n"), requests)
+        assert(requests.contains("X-Two: 2\r\n"), requests)
+        assert(requests.ends_with("\r\n\r\n{body}"), requests)
+        requests = ""
+    }
+    let no_content = "HTTP/1.1 204 No Content\r\n\r\n"
+    answers = [no_content, no_content, no_content, no_content, no_content]
+    sends("GET", "", Http.get(url, headers: two))
+    sends("POST", "a", Http.post(url, bytes("a"), headers: two))
+    sends("PUT", "b", Http.put(url, bytes("b"), headers: two))
+    sends("PATCH", "c", Http.patch(url, bytes("c"), headers: two))
+    sends("DELETE", "", Http.delete(url, headers: two))
 }
 
 test "a bad request goes nowhere" {

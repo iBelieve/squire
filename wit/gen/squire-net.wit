@@ -183,6 +183,21 @@ interface http {
   /// too soon or takes more than a minute, sending the request included.
   send: func(request: request) -> result<response, string>;
 
-  /// GET the `https` address `url`: `send` with no headers of its own.
-  get: func(url: string) -> result<response, string>;
+  /// `send` with one method, for most requests: `Http.get(url)`, or
+  /// `Http.post(url, body, headers: [json])`.
+  ///
+  /// @default headers = []
+  get: func(url: string, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  post: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  put: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  patch: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  delete: func(url: string, headers: list<header>) -> result<response, string>;
 }
