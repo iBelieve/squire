@@ -74,7 +74,7 @@
 //! plain one, lent, and an imported one's handle drops once the call
 //! returns.
 
-use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, own_fields};
+use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::diag::{Diagnostic, Kind as DiagKind};
@@ -792,7 +792,7 @@ impl Descriptor {
     }
 
     /// Whether the type `index` is only the named fields of an enum's case
-    /// ([`own_fields`]), and nothing else uses it.
+    /// ([`case_fields`]), and nothing else uses it.
     fn only_fields(&self, index: u32) -> bool {
         fn names(ty: &AbiType, index: u32) -> bool {
             match ty {
@@ -810,12 +810,12 @@ impl Descriptor {
                         return false;
                     }
                 }
-                TypeDef::Enum { name, cases } => {
-                    for case in cases {
-                        if !case.1.as_ref().is_some_and(|t| names(t, index)) {
+                TypeDef::Enum { cases, .. } => {
+                    for (i, (_, holds)) in cases.iter().enumerate() {
+                        if !holds.as_ref().is_some_and(|t| names(t, index)) {
                             continue;
                         }
-                        if own_fields(&self.types, name, case).is_none() {
+                        if case_fields(&self.types, def, i).is_none() {
                             return false;
                         }
                         fields = true;
@@ -946,11 +946,11 @@ impl Descriptor {
                     }
                     out.push_str(" }\n");
                 }
-                TypeDef::Enum { name, cases } => {
+                TypeDef::Enum { name, cases, .. } => {
                     _ = write!(out, "enum {name} {{");
                     for (i, (case, ty)) in cases.iter().enumerate() {
                         let sep = if i == 0 { " " } else { ", " };
-                        if let Some(fields) = own_fields(&self.types, name, &cases[i]) {
+                        if let Some(fields) = case_fields(&self.types, def, i) {
                             let fields: Vec<String> = fields
                                 .iter()
                                 .map(|(field, ty)| format!("{field}: {}", self.squire_type(ty)))
@@ -1652,8 +1652,10 @@ fn all() -> List<Item> { list(items) }
             TypeDef::Enum {
                 name: "Shape".into(),
                 cases: vec![("Dot".into(), None), ("Rect".into(), Some(AbiType::Named(0)))],
+                with_fields: Vec::new(),
             },
         ];
+        crate::abi::note_case_fields(&mut desc.types, |_| false);
         desc.exports[0].result = Some(AbiType::Named(1));
         desc.exports[1].result = None;
         let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";

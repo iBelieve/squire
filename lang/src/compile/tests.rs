@@ -1541,6 +1541,8 @@ fn a_world_passes_every_wit_type_both_ways() {
             vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
         ),
         ("make-shape", vec![U8(4)]),
+        ("make-shape", vec![U8(5)]),
+        ("make-shape", vec![U8(6)]),
         ("take-shape", vec![Prev(24)]),
         (
             "take-many",
@@ -1797,6 +1799,10 @@ fn a_package_file_is_checked() {
         (
             "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { Tile { side: t.side } }\n}\n",
             "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
+        ),
+        (
+            "provide Points {\n    enum A { B { x: U32 } }\n    enum C { AB { y: U32 } }\n    fn f(a: A) -> C { AB { y: 1 } }\n}\n",
+            "line 4: C's case AB has the name of a type in the file's WIT, so it cannot have named fields",
         ),
         (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",

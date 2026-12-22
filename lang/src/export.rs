@@ -880,7 +880,7 @@ impl<'a> Contract<'a> {
             }
             TypeBody::Enum(cases) => {
                 // WIT's cases have no named fields: a record holds them,
-                // named after the enum and the case (crate::abi::own_fields).
+                // named after the enum and the case (crate::abi::note_case_fields).
                 for (case, holds) in cases {
                     let record = format!("{name}{case}");
                     match holds {
