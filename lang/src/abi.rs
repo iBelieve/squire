@@ -310,6 +310,7 @@ pub fn imported_resource(name: &str, handle: u32) -> Value {
         name: name.into(),
         fields: std::cell::RefCell::new(fields.into()),
         resource: true,
+        resources: 0,
     }))
 }
 

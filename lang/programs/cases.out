@@ -7,6 +7,7 @@ Plan { first: Go, then: Some(Stop) } Walker { step: Turn(4), past: [Turn(9), Go]
 Ok(Turn(1)) Err(Turn(3)) true
 [(Go, 1), (Turn(2), 2)] true
 Map { Go: 3, Turn(0): 1, Stop: 2 } Go
+[Go, Stop] [Turn(9), Go, Turn(3)] Map { Go: [Go, Turn(2)] }
 ---
 3 10
 ---

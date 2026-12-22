@@ -869,9 +869,11 @@ impl Parser<'_> {
                 .map(|g| TypeExpr::Named(g.clone(), Vec::new()))
                 .collect();
             receiver = Some(TypeExpr::Named(ty.clone(), args));
-            let method = self.name()?;
+            let method = self.function_name()?;
             name = Some(format!("{ty}.{method}").into());
             self.type_params(&mut generics, &mut bounds)?;
+        } else if let Some(name) = &name {
+            self.lowercase(name)?;
         }
         let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
@@ -895,6 +897,25 @@ impl Parser<'_> {
             builtin: None,
             layout: false,
         }))
+    }
+
+    /// The name of a method or a trait's function.
+    fn function_name(&mut self) -> Parsed<Rc<str>> {
+        let name = self.name()?;
+        self.lowercase(&name)?;
+        Ok(name)
+    }
+
+    /// Fail if a function's name, just before this token, is like a type's or
+    /// a case's: `Kind.Folder(x)` makes a case.
+    fn lowercase(&self, name: &str) -> Parsed<()> {
+        match is_type_name(name) {
+            true => Err(self.wrong(format!(
+                "function names start with a lowercase letter, like {}",
+                name[..1].to_lowercase() + &name[1..]
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// `(params)`. `self` may come first if `method`; it must if
@@ -1210,7 +1231,7 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let pos = self.pos();
         self.expect(&Tok::Fn)?;
-        let name = self.name()?;
+        let name = self.function_name()?;
         let mut generics = generics.to_vec();
         let mut bounds = bounds.to_vec();
         self.type_params(&mut generics, &mut bounds)?;

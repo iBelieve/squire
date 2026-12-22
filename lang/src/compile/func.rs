@@ -17,7 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
+    Target, UnOp,
 };
 use crate::check::{map_types, type_key};
 use crate::interp::is_place;
@@ -103,6 +104,18 @@ struct Unbound {
 /// and its type.
 type Named = (Rc<str>, u32, Ty);
 
+/// A loop whose body is being compiled.
+#[derive(Clone, Copy)]
+struct Loop {
+    /// The labels `break` and `continue` branch to.
+    done: u32,
+    next: u32,
+    /// How many frames were open outside the loop, and outside this round
+    /// of it: over an Iter, that one's code has frames in between.
+    outside: usize,
+    round: usize,
+}
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -117,9 +130,8 @@ pub struct FnGen {
     ret: Ty,
     /// How many blocks are open: labels are numbered by this.
     depth: u32,
-    /// The innermost loops: the labels `break` and `continue` branch to,
-    /// and how many frames were open outside the loop.
-    loops: Vec<(u32, u32, usize)>,
+    /// The innermost loops.
+    loops: Vec<Loop>,
     /// What leaving code must drop, innermost last: for each block, the
     /// locals that own a resource (or a value holding one), and for each
     /// call whose arguments are running, what it has taken so far. Each
@@ -936,6 +948,18 @@ impl FnGen {
         Ok(())
     }
 
+    /// The code that follows is the body of a loop: `break` goes to `done`,
+    /// and `continue` to `next`.
+    fn enter_loop(&mut self, done: u32, next: u32) {
+        let frames = self.frames.len();
+        self.loops.push(Loop {
+            done,
+            next,
+            outside: frames,
+            round: frames,
+        });
+    }
+
     /// Drop what the frames from `from` up own, the innermost first, as
     /// code leaving them does (`return`, `break`, `continue`, `?`).
     fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
@@ -1510,14 +1534,14 @@ impl FnGen {
                 self.leave(c)?;
             }
             StmtKind::Break => {
-                let (label, _, frames) = *self.loops.last().ok_or("break outside a loop")?;
-                self.unwind(c, frames)?;
-                self.br(label);
+                let at = *self.loops.last().ok_or("break outside a loop")?;
+                self.unwind(c, at.outside)?;
+                self.br(at.done);
             }
             StmtKind::Continue => {
-                let (_, label, frames) = *self.loops.last().ok_or("continue outside a loop")?;
-                self.unwind(c, frames)?;
-                self.br(label);
+                let at = *self.loops.last().ok_or("continue outside a loop")?;
+                self.unwind(c, at.round)?;
+                self.br(at.next);
             }
         }
         Ok(())
@@ -1783,7 +1807,7 @@ impl FnGen {
                 self.expr(c, cond)?;
                 self.emit(I::I32Eqz);
                 self.br_if(done);
-                self.loops.push((done, top, self.frames.len()));
+                self.enter_loop(done, top);
                 let result = self.block(c, body);
                 self.loops.pop();
                 result?;
@@ -1803,7 +1827,7 @@ impl FnGen {
                 let lends = self.subject(c, value)?;
                 self.emit(I::LocalSet(s));
                 let misfit = self.open(I::Block(BlockType::Empty));
-                self.loops.push((done, top, self.frames.len()));
+                self.enter_loop(done, top);
                 self.scopes.push(Vec::new());
                 self.frames.push(Vec::new());
                 let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
@@ -1855,7 +1879,7 @@ impl FnGen {
                 let ty = self.ty(c, e);
                 self.case(c, &case.name, &ty, None)?;
             }
-            Expr::Record(name, fields, base, defaults) => {
+            Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
                 let (st, order, tag) = match c.lower(&ty) {
@@ -1872,7 +1896,7 @@ impl FnGen {
                 let mut values = Vec::new();
                 self.frames.push(Vec::new());
                 let mut result = Ok(());
-                for (field, value) in fields.iter().chain(defaults.get().into_iter().flatten()) {
+                for (field, value) in fields.iter().chain(Filled::defaults(filled)) {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
                     result = self.take(c, value);
@@ -3034,7 +3058,7 @@ impl FnGen {
             Ok(())
         })?;
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((done, next, self.frames.len()));
+        self.enter_loop(done, next);
         let result = self.block(c, body);
         self.loops.pop();
         result?;
