@@ -28,6 +28,12 @@ pub fn restore_irqs(daif: u64) {
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
 }
 
+/// Finish every memory access so far before any that follows.
+pub fn data_sync_barrier() {
+    // SAFETY: a barrier only.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
 /// Sleep until the next interrupt.
 pub fn wait_for_interrupt() {
     // SAFETY: wfi has no effect beyond pausing the core.
