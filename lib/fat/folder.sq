@@ -1,0 +1,382 @@
+// Folders: slots of 32 bytes. A file has one, with its short name and where
+// it is, and before it others with its long name, last part first, if it has
+// one. Programs that only know short names take those for something else.
+use @/names/{checksum, from_short, from_units, units}
+use @/times/{from_fat, to_fat}
+
+/// A slot's size in bytes.
+pub let SLOT = 32
+
+/// The most slots a folder has.
+pub let MAX_SLOTS = 65536
+
+/// A file or a folder, as it was when it was found: it is out of date once
+/// the volume changes it.
+pub record Entry {
+    name: Str,
+    kind: Kind,
+    /// Its size in bytes; 0 for a folder.
+    size: Int,
+    /// When it last changed, in seconds since 1970; 0 if that is not known.
+    modified: Int,
+    /// Whether it is marked as one not to change.
+    read_only: Bool,
+    /// Whether it is marked as one not to show.
+    hidden: Bool,
+    /// Its first cluster: 0 if it is empty, or the root folder.
+    cluster: Int,
+    /// Its short name, and which of its folder's slots it has: from the
+    /// first one up to the last, which is its own.
+    short: Bytes,
+    first: Int,
+    last: Int,
+}
+
+pub enum Kind {
+    File,
+    Folder,
+}
+
+/// The slot of a file or folder.
+pub record Slot le {
+    /// Its first byte is `REMOVED` if the slot is free, and 0 if all after it
+    /// are too.
+    name: Bytes at 0..11
+    marks: U8 at 11
+    small: U8 at 12
+    created_time: U16 at 14
+    created_date: U16 at 16
+    read_date: U16 at 18
+    cluster_high: U16 at 20
+    time: U16 at 22
+    date: U16 at 24
+    cluster_low: U16 at 26
+    size: U32 at 28
+}
+
+/// A slot with 13 characters of a long name.
+record Part le {
+    /// Which part it is, from 1; the last one's has `LAST_PART` too.
+    number: U8 at 0
+    start: Bytes at 1..11
+    marks: U8 at 11
+    /// The sum of the short name it belongs to.
+    sum: U8 at 13
+    middle: Bytes at 14..26
+    end: Bytes at 28..32
+}
+
+/// What marks say.
+let READ_ONLY = u8(0x01)
+let HIDDEN = u8(0x02)
+/// The slot has the volume's name.
+let LABEL = u8(0x08)
+let FOLDER = u8(0x10)
+/// It changed since it was last backed up.
+let CHANGED = u8(0x20)
+/// All of those that a part of a long name has, and those it has not.
+let LONG = u8(0x0f)
+let LONG_MASK = u8(0x3f)
+
+let REMOVED = u8(0xe5)
+/// What a name has first that should start with the byte `REMOVED`.
+let NOT_REMOVED = u8(0x05)
+
+let LAST_PART = 0x40
+let PER_PART = 13
+let MAX_PARTS = 20
+
+/// The names of a folder itself, and of the one it is in.
+let SELF = bytes(".          ")
+let PARENT = bytes("..         ")
+
+/// The slots of a folder, as they are on the disk.
+pub class Slots {
+    /// The folder's first cluster: 0 is the root's.
+    folder: Int,
+    /// The sectors of each piece of it: the first, and all of its bytes.
+    /// Only the last piece can be shorter than the others.
+    places: List<Int>,
+    pieces: List<Bytes>,
+}
+
+pub fn Slots.count(self) -> Int {
+    if self.pieces.len() == 0 {
+        return 0
+    }
+    let last = self.pieces.len() - 1
+    (last * self.pieces[0].len() + self.pieces[last].len()) / SLOT
+}
+
+/// The piece that has slot `number`, and where in it.
+pub fn Slots.place(self, number: Int) -> (Int, Int) {
+    let size = self.pieces[0].len()
+    (number * SLOT / size, number * SLOT % size)
+}
+
+pub fn Slots.raw(self, number: Int) -> Bytes {
+    let (piece, at) = self.place(number)
+    self.pieces[piece][at..at + SLOT]
+}
+
+fn Slots.first_byte(self, number: Int) -> U8 {
+    let (piece, at) = self.place(number)
+    self.pieces[piece][at]
+}
+
+/// What a folder's slots say.
+pub record Contents {
+    entries: List<Entry>,
+    /// The volume's name, if it has one here.
+    label: Option<Bytes>,
+    /// How many slots there are up to the last one in use.
+    end: Int,
+}
+
+/// What is in the folder with `slots`, other than itself and its parent.
+/// With `wide`, clusters have numbers of more than 16 bits.
+pub fn contents(slots: Slots, wide: Bool) -> Result<Contents, Str> {
+    var entries = []
+    var label = None
+    let long = Long { units: [], first: 0, missing: 0, sum: 0 }
+    let count = slots.count()
+    var end = count
+    for i in 0..count {
+        let first = slots.first_byte(i)
+        if first == 0 {
+            end = i
+            break
+        }
+        if first == REMOVED {
+            long.forget()
+            continue
+        }
+        let raw = slots.raw(i)
+        let slot = Slot.from_bytes(raw, 0)?
+        if slot.marks & LONG_MASK == LONG {
+            long.add(i, Part.from_bytes(raw, 0)?)
+            continue
+        }
+        let name = long.name(checksum(slot.name))
+        let from = if name == None { i } else { long.first }
+        long.forget()
+        if slot.marks & LABEL != 0 {
+            if slot.marks & FOLDER == 0 && label == None {
+                label = Some(slot.name)
+            }
+            continue
+        }
+        if slot.name == SELF || slot.name == PARENT {
+            continue
+        }
+        entries.push(entry(slot, name, first: from, last: i, wide)?)
+    }
+    Ok(Contents { entries: entries, label: label, end: end })
+}
+
+fn entry(slot: Slot, long: Option<Str>, first: Int, last: Int, wide: Bool) -> Result<Entry, Str> {
+    var short = bytes(slot.name)
+    if short[0] == NOT_REMOVED {
+        short[0] = REMOVED
+    }
+    let Some(name) = if long == None { from_short(short, slot.small) } else { long } else {
+        return Err("the file system is damaged: a folder has a name that cannot be one")
+    }
+    let is_folder = slot.marks & FOLDER != 0
+    Ok(Entry {
+        name: name,
+        kind: if is_folder { Folder } else { File },
+        size: if is_folder { 0 } else { int(slot.size) },
+        modified: from_fat(date: slot.date, time: slot.time),
+        read_only: slot.marks & READ_ONLY != 0,
+        hidden: slot.marks & HIDDEN != 0,
+        cluster: slot.cluster(wide),
+        short: slot.name,
+        first: first,
+        last: last,
+    })
+}
+
+pub fn Slot.cluster(self, wide: Bool) -> Int {
+    int(self.cluster_low) | if wide { int(self.cluster_high & 0x0fff) << 16 } else { 0 }
+}
+
+/// A long name as its parts are read, the last one first.
+class Long {
+    var units: List<Int>,
+    /// The slot of the part read first.
+    var first: Int,
+    /// How many parts have to follow.
+    var missing: Int,
+    var sum: U8,
+}
+
+fn Long.forget(self) -> Nil {
+    self.units = []
+    self.missing = 0
+}
+
+/// Read `part`, which is in slot `at`. One that does not fit those before it
+/// is what a program that knows no long names left.
+fn Long.add(self, at: Int, part: Part) -> Nil {
+    let number = int(part.number) & !LAST_PART
+    if int(part.number) & LAST_PART != 0 {
+        self.forget()
+        if number < 1 || number > MAX_PARTS {
+            return nil
+        }
+        self.first = at
+        self.sum = part.sum
+    } else if number < 1 || number != self.missing || part.sum != self.sum {
+        self.forget()
+        return nil
+    }
+    self.missing = number - 1
+    var units = []
+    for field in [part.start, part.middle, part.end] {
+        for i in 0..field.len() / 2 {
+            units.push(int(field.u16_le(i * 2)))
+        }
+    }
+    for unit in self.units {
+        units.push(unit)
+    }
+    self.units = units
+}
+
+/// The name, if all of it was read, and the short name after it, which has
+/// the sum `sum`, is its own.
+fn Long.name(self, sum: U8) -> Option<Str> {
+    if self.units.len() == 0 || self.missing != 0 || self.sum != sum {
+        return None
+    }
+    // It ends at a zero, unless it fills its last part.
+    var name = []
+    for unit in self.units {
+        if unit == 0 {
+            break
+        }
+        name.push(unit)
+    }
+    from_units(name)
+}
+
+/// The slots with the long name `name` of a file with the short name
+/// `short`, in their order.
+pub fn long_slots(name: Str, short: Bytes) -> Bytes {
+    var all = units(name)
+    let count = (all.len() + PER_PART - 1) / PER_PART
+    if all.len() < count * PER_PART {
+        all.push(0)
+    }
+    while all.len() < count * PER_PART {
+        all.push(0xffff)
+    }
+    var raw = bytes(count * SLOT)
+    for i in 0..count {
+        // Slot `i` has part `count - i`.
+        let from = (count - i - 1) * PER_PART
+        fn text(start: Int, end: Int) -> Bytes {
+            var part = bytes((end - start) * 2)
+            for j in start..end {
+                part.set_le((j - start) * 2, u16(all[from + j]))
+            }
+            part
+        }
+        Part {
+            number: u8(count - i | if i == 0 { LAST_PART } else { 0 }),
+            start: text(start: 0, end: 5),
+            marks: LONG,
+            sum: checksum(short),
+            middle: text(start: 5, end: 11),
+            end: text(start: 11, end: 13),
+        }.write_to(raw, i * SLOT)
+    }
+    raw
+}
+
+/// The slot of a new file or folder.
+pub fn new_slot(short: Bytes, kind: Kind, now: Int) -> Slot {
+    let (date, time) = to_fat(now)
+    Slot {
+        name: bytes(short),
+        marks: if kind == Folder { FOLDER } else { CHANGED },
+        small: 0,
+        created_time: time,
+        created_date: date,
+        read_date: date,
+        cluster_high: 0,
+        time: time,
+        date: date,
+        cluster_low: 0,
+        size: 0,
+    }
+}
+
+/// `self`, with its contents at cluster `cluster`.
+pub fn Slot.at(self, cluster: Int) -> Slot {
+    Slot { cluster_high: u16(cluster >> 16), cluster_low: u16(cluster & 0xffff), ..self }
+}
+
+/// `self` with new contents, of `size` bytes, at `cluster`.
+pub fn Slot.with(self, cluster: Int, size: Int, now: Int) -> Slot {
+    let (date, time) = to_fat(now)
+    Slot {
+        size: u32(size),
+        time: time,
+        date: date,
+        read_date: date,
+        marks: self.marks | CHANGED,
+        ..self.at(cluster)
+    }
+}
+
+/// The first two slots of the new folder at `cluster`, in the one at
+/// `parent`.
+pub fn first_slots(cluster: Int, parent: Int, now: Int) -> Bytes {
+    new_slot(SELF, Folder, now).at(cluster).to_bytes() + new_slot(PARENT, Folder, now).at(parent).to_bytes()
+}
+
+/// Whether slot 1 of a folder leads to its parent.
+pub fn has_parent(slots: Slots) -> Bool {
+    slots.count() > 1 && slots.raw(1)[0..11] == PARENT
+}
+
+/// Whether slot `number` is free, before the end of those in use.
+pub fn Slots.is_free(self, number: Int) -> Bool {
+    self.first_byte(number) == REMOVED
+}
+
+/// The slot `raw`, free.
+pub fn removed(own raw: Bytes) -> Bytes {
+    raw[0] = REMOVED
+    raw
+}
+
+/// For the tests: what the slots `raw` say, or nothing if they are damaged.
+fn contents_of(own raw: Bytes) -> Contents {
+    match contents(Slots { folder: 0, places: [0], pieces: [raw] }, true) {
+        Ok(found) => found,
+        Err(_) => Contents { entries: [], label: None, end: 0 },
+    }
+}
+
+test "a long name goes to slots and back" {
+    for name in ["thirteen char", "a name that is longer than one slot.text", "naïve ☃.txt"] {
+        let short = bytes("SHORT~1 TXT")
+        let raw = long_slots(name, short) + new_slot(short, File, 1000000000).with(cluster: 70000, size: 5, now: 1000000000).to_bytes()
+        let found = contents_of(raw + bytes(64))
+        assert_eq(found.entries.len(), 1)
+        let one = found.entries[0]
+        assert_eq(one.name, name)
+        assert_eq(one.cluster, 70000)
+        assert_eq(one.modified, 1000000000)
+        assert_eq((one.first, one.last, found.end), (0, raw.len() / 32 - 1, raw.len() / 32))
+        // With a part missing, or another short name, it is not its name.
+        for bad in [raw[32..raw.len()], long_slots(name, bytes("OTHER      ")) + raw[raw.len() - 32..raw.len()]] {
+            let other = contents_of(bytes(bad))
+            assert_eq(other.entries[0].name, "SHORT~1.TXT")
+            assert_eq(other.entries[0].first, other.entries[0].last)
+        }
+    }
+}

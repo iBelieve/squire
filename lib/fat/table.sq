@@ -1,0 +1,272 @@
+// The file allocation table, which the file system has its name from. For
+// each cluster it says which one follows it in its file, that it is the
+// last, or that it is free. The first two entries are for no cluster; the
+// second one's highest bits say whether the volume is in order.
+use @/layout/Layout
+use @/sectors/Sectors
+use disk/{Disk, SECTOR}
+
+/// The table is read and kept in pages of this many sectors. All of FAT12's
+/// table fits in one, so that no entry of 12 bits crosses from one to the
+/// next.
+let PAGE = 24
+
+/// How many pages are kept, other than changed ones.
+let KEPT = 32
+
+pub class Table<D: Disk> {
+    disk: Sectors<D>,
+    layout: Layout,
+    var pages: Map<Int, Bytes>,
+    /// The sectors of the table that changed since `write`.
+    var changed: Set<Int>,
+    /// Where to look for a free cluster first.
+    var next: Int,
+    /// How many clusters are free, as far as the volume says: it can be
+    /// wrong, so it only is kept up to date.
+    var free: Option<Int>,
+}
+
+/// The sector that says how many clusters are free.
+record Info le {
+    magic: U32 at 0
+    more_magic: U32 at 484
+    free: U32 at 488
+    next: U32 at 492
+}
+
+let INFO_MAGIC = u32(0x4161_5252)
+let INFO_MORE_MAGIC = u32(0x6141_7272)
+
+pub fn Table<D>.open(disk: Sectors<D>, layout: Layout) -> Result<Table<D>, Str> {
+    let table = Table { disk: disk, layout: layout, pages: Map(), changed: Set(), next: 2, free: None }
+    let Some(info) = table.info()? else { return Ok(table) }
+    if layout.has(int(info.next)) {
+        table.next = int(info.next)
+    }
+    if int(info.free) < layout.last {
+        table.free = Some(int(info.free))
+    }
+    Ok(table)
+}
+
+fn Table<D>.info(self) -> Result<Option<Info>, Str> {
+    let Some(sector) = self.layout.info else { return Ok(None) }
+    let info = Info.from_bytes(self.disk.read(start: sector, count: 1)?, 0)?
+    Ok(if info.magic == INFO_MAGIC && info.more_magic == INFO_MORE_MAGIC { Some(info) } else { None })
+}
+
+/// The page that has cluster `number`'s entry, which is kept now, and where
+/// in it.
+fn Table<D>.place(self, number: Int) -> Result<(Int, Int), Str> {
+    let at = match self.layout.bits {
+        12 => number + number / 2,
+        16 => number * 2,
+        _ => number * 4,
+    }
+    let page = at / (PAGE * SECTOR)
+    if !self.pages.contains_key(page) {
+        if self.pages.len() >= KEPT {
+            self.drop_page()
+        }
+        let start = page * PAGE
+        let count = min(PAGE, self.layout.table_sectors - start)
+        let table = self.layout.table + self.layout.active.unwrap_or(0) * self.layout.table_sectors
+        self.pages.insert(page, self.disk.read(start: table + start, count)?)
+    }
+    Ok((page, at % (PAGE * SECTOR)))
+}
+
+/// Keep one page less, the first that did not change.
+fn Table<D>.drop_page(self) -> Nil {
+    let old = self.pages.keys().find(fn(page) {
+        !(page * PAGE..page * PAGE + PAGE).iter().any(fn(sector) { self.changed.contains(sector) })
+    })
+    if let Some(page) = old {
+        let _ = self.pages.remove(page)
+    }
+}
+
+/// What the table says of cluster `number`, one that it has.
+fn Table<D>.get(self, number: Int) -> Result<Int, Str> {
+    let (page, at) = self.place(number)?
+    Ok(match self.layout.bits {
+        12 => {
+            let both = int(self.pages[page].u16_le(at))
+            if number % 2 == 0 { both & 0xfff } else { both >> 4 }
+        }
+        16 => int(self.pages[page].u16_le(at)),
+        _ => int(self.pages[page].u32_le(at)) & 0x0fff_ffff,
+    })
+}
+
+/// Make the table say `value` of cluster `number`, on the disk after the
+/// next `write`.
+fn Table<D>.set(self, number: Int, value: Int) -> Result<Nil, Str> {
+    let (page, at) = self.place(number)?
+    match self.layout.bits {
+        12 => {
+            let both = int(self.pages[page].u16_le(at))
+            let new = if number % 2 == 0 { both & 0xf000 | value } else { both & 0xf | value << 4 }
+            self.pages[page].set_le(at, u16(new))
+            // Its second byte can be in the next sector.
+            self.changed.insert((at + 1) / SECTOR)
+        }
+        16 => self.pages[page].set_le(at, u16(value)),
+        _ => {
+            // The highest 4 bits are not the entry's, and have to stay.
+            let old = int(self.pages[page].u32_le(at))
+            self.pages[page].set_le(at, u32(old & 0xf000_0000 | value))
+        }
+    }
+    self.changed.insert(page * PAGE + at / SECTOR)
+    Ok(nil)
+}
+
+/// How many bits of an entry count: all, but for 4 of FAT32's.
+fn Table<D>.value_bits(self) -> Int {
+    min(self.layout.bits, 28)
+}
+
+/// What the last cluster of a file has in the table, or more; one less is a
+/// cluster that the disk cannot store anything in.
+fn Table<D>.end(self) -> Int {
+    (1 << self.value_bits()) - 8
+}
+
+/// The cluster that follows `number` in its file; None if it is the last.
+pub fn Table<D>.after(self, number: Int) -> Result<Option<Int>, Str> {
+    if !self.layout.has(number) {
+        return damaged()
+    }
+    let next = self.get(number)?
+    if next >= self.end() {
+        return Ok(None)
+    }
+    if !self.layout.has(next) {
+        return damaged()
+    }
+    Ok(Some(next))
+}
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: a file's clusters make no sense")
+}
+
+/// Take a free cluster, as the last one of a file, after its cluster `after`
+/// if it has some. The one next to that is best.
+pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str> {
+    let number = self.find_free(match after {
+        Some(last) => last + 1,
+        None => self.next,
+    })?
+    self.set(number, value: self.end() + 7)?
+    if let Some(last) = after {
+        self.set(number: last, value: number)?
+    }
+    self.next = number + 1
+    if let Some(free) = self.free {
+        self.free = Some(max(free - 1, 0))
+    }
+    Ok(number)
+}
+
+/// The first free cluster from cluster `from` on, or else before it.
+fn Table<D>.find_free(self, from: Int) -> Result<Int, Str> {
+    let start = if self.layout.has(from) { from } else { 2 }
+    for number in start..self.layout.last + 1 {
+        if self.get(number)? == 0 {
+            return Ok(number)
+        }
+    }
+    for number in 2..start {
+        if self.get(number)? == 0 {
+            return Ok(number)
+        }
+    }
+    Err("the disk is full")
+}
+
+/// Make cluster `next` follow cluster `last`.
+pub fn Table<D>.link(self, last: Int, next: Int) -> Result<Nil, Str> {
+    self.set(number: last, value: next)
+}
+
+/// Free the clusters of a file, from `first` on. If the table makes no sense
+/// it stops there: a cluster that nothing uses does no harm.
+pub fn Table<D>.give_back(self, first: Int) -> Result<Nil, Str> {
+    var here = first
+    while self.layout.has(here) {
+        let next = self.get(here)?
+        if next == 0 {
+            break
+        }
+        self.set(number: here, value: 0)?
+        if let Some(free) = self.free {
+            self.free = Some(free + 1)
+        }
+        here = next
+    }
+    Ok(nil)
+}
+
+/// Write what changed, to all tables that are kept up to date.
+pub fn Table<D>.write(self) -> Result<Nil, Str> {
+    let layout = self.layout
+    let sectors = replace(self.changed, Set()).iter().to_list().sort()
+    if sectors.len() == 0 {
+        return Ok(nil)
+    }
+    let tables = match layout.active {
+        Some(one) => one..one + 1,
+        None => 0..layout.tables,
+    }
+    for table in tables {
+        var i = 0
+        while i < sectors.len() {
+            // Those next to each other in one page go together.
+            let first = sectors[i]
+            var end = first + 1
+            i += 1
+            while i < sectors.len() && sectors[i] == end && end % PAGE != 0 {
+                end += 1
+                i += 1
+            }
+            let from = first % PAGE * SECTOR
+            let data = self.pages[first / PAGE][from..from + (end - first) * SECTOR]
+            self.disk.write(layout.table + table * layout.table_sectors + first, data)?
+        }
+    }
+    let Some(info) = self.info()? else { return Ok(nil) }
+    let Some(sector) = layout.info else { return Ok(nil) }
+    var raw = self.disk.read(start: sector, count: 1)?
+    let free = match self.free {
+        Some(count) if count < layout.last => u32(count),
+        _ => 0xffff_ffff,
+    }
+    Info { free: free, next: u32(min(self.next, layout.last)), ..info }.write_to(raw, 0)
+    self.disk.write(sector, raw)
+}
+
+/// The bit of entry 1 that says that the volume is in order, and the one
+/// that says that the disk never failed. FAT12 has neither.
+fn Table<D>.in_order(self) -> Int {
+    let bits = self.value_bits()
+    if bits == 12 { 0 } else { 1 << (bits - 1) }
+}
+
+/// Whether the volume says that it is in order.
+pub fn Table<D>.is_in_order(self) -> Result<Bool, Str> {
+    let both = self.in_order() | self.in_order() >> 1
+    Ok(self.get(1)? & both == both)
+}
+
+/// Say whether the volume is in order.
+pub fn Table<D>.set_in_order(self, yes: Bool) -> Result<Nil, Str> {
+    let bit = self.in_order()
+    if bit == 0 {
+        return Ok(nil)
+    }
+    let flags = self.get(1)?
+    self.set(number: 1, value: if yes { flags | bit } else { flags & !bit })
+}
