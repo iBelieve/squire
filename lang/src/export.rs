@@ -1328,7 +1328,9 @@ impl<'a> Contract<'a> {
                 (Some(handle), false) => format!("borrow<{handle}>"),
                 (None, own) => {
                     let stream = self.has_stream(ty, &mut BTreeSet::new());
-                    if own != (stream || self.holds_resource(ty)) {
+                    // What writes a Stream keeps all it is passed.
+                    let keeps = own && crate::ast::writes_stream(def).is_some();
+                    if !keeps && own != (stream || self.holds_resource(ty)) {
                         return Err(at(match own {
                             true => {
                                 format!("{name} is own, so it holds resources of this package's contracts")

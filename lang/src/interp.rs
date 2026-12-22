@@ -239,7 +239,6 @@ struct TraitDefaults {
 #[derive(Clone)]
 pub struct Interp {
     state: Rc<State>,
-    pub types: Rc<Types>,
     pub max_steps: u64,
     /// Where a module's imports go (see [`crate::module`]).
     pub host: Option<Rc<dyn Host>>,
@@ -259,6 +258,9 @@ impl std::ops::Deref for Interp {
 /// What changes as a program runs.
 #[derive(Default)]
 pub struct State {
+    /// The types the program defines: a Stream's writer that runs across
+    /// inputs sees those defined since it started.
+    pub types: RefCell<Rc<Types>>,
     pub globals: RefCell<HashMap<Rc<str>, Value>>,
     /// What the program printed, a line each.
     pub output: RefCell<Vec<String>>,
@@ -354,6 +356,9 @@ pub struct Writer {
     /// The function and its arguments, until it starts.
     call: RefCell<Option<(Value, Vec<Value>)>>,
     running: RefCell<Option<Running<'static>>>,
+    /// Whether a task reads it: from when it asks for an item until it has
+    /// it. Nobody else can meanwhile, not even the writer's own code.
+    reading: Cell<bool>,
     /// What it has of the interpreter while it does not run: its depth
     /// counts from its reader's.
     saved: RefCell<Saved>,
@@ -365,6 +370,9 @@ impl Writer {
     /// Run it until it yields an item, which is then in `given`, or ends,
     /// with its Result there: whether it yielded one.
     async fn read(&self, interp: &Interp) -> Result<bool, Flow> {
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
         let call = self.call.take();
         if let Some((f, args)) = call {
             let own = interp.clone();
@@ -374,11 +382,15 @@ impl Writer {
                 done: false,
             });
         }
+        if self.running.borrow().is_none() {
+            return interp.fail("this Stream's writer failed".into());
+        }
+        let reading = Reading::new(self);
         let reader = interp.tasks.borrow().current;
         let next = std::future::poll_fn(|cx| {
             let mut running = self.running.borrow_mut();
             let Some(running) = running.as_mut() else {
-                return Poll::Ready(Next::Done(interp.fail("this Stream is being read".into())));
+                unreachable!("only its reader ends it");
             };
             // Another task may run here: one its code started.
             if interp.tasks.borrow().current != reader {
@@ -391,6 +403,7 @@ impl Writer {
             next
         })
         .await;
+        reading.done();
         let (value, yielded) = match next {
             Next::Item(item) => (item, true),
             Next::Done(result) => {
@@ -409,6 +422,9 @@ impl Writer {
             // It keeps everything it was passed.
             return interp.drop_all(args.into_iter().filter(Value::holds_resource).collect());
         }
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
         match &*self.running.borrow() {
             Some(running) => running.slot.stop.set(true),
             None => return Ok(()),
@@ -418,6 +434,30 @@ impl Writer {
             Poll::Ready(result) => result.map(drop),
             Poll::Pending => interp.fail("a Stream's writer suspended as it ended".into()),
         }
+    }
+}
+
+/// A read of a Stream that is under way. If its task ends first, as another
+/// one failed, the writer fails too: what it waits for never comes.
+struct Reading<'w>(&'w Writer);
+
+impl<'w> Reading<'w> {
+    fn new(writer: &'w Writer) -> Self {
+        writer.reading.set(true);
+        Reading(writer)
+    }
+
+    /// It has what it asked for.
+    fn done(self) {
+        self.0.reading.set(false);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.reading.set(false);
+        self.0.running.take();
     }
 }
 
@@ -508,7 +548,6 @@ impl Default for Interp {
         state.line.set(1);
         Interp {
             state: Rc::new(state),
-            types: Rc::default(),
             max_steps: MAX_STEPS,
             host: None,
             print_to: None,
@@ -630,39 +669,51 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
-            Rc::make_mut(&mut self.types).case_fields.remove(&def.name);
+            Rc::make_mut(&mut self.types.borrow_mut())
+                .case_fields
+                .remove(&def.name);
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                    Rc::make_mut(&mut self.types)
+                    Rc::make_mut(&mut self.types.borrow_mut())
                         .records
                         .insert(def.name.clone(), names);
-                    Rc::make_mut(&mut self.types).classes.remove(&def.name);
-                    Rc::make_mut(&mut self.types).resources.remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .resources
+                        .remove(&def.name);
                 }
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     let names = fields.iter().map(|(f, ..)| f.clone()).collect();
-                    Rc::make_mut(&mut self.types)
+                    Rc::make_mut(&mut self.types.borrow_mut())
                         .records
                         .insert(def.name.clone(), names);
-                    Rc::make_mut(&mut self.types).classes.insert(def.name.clone());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .insert(def.name.clone());
                     if matches!(def.body, TypeBody::Resource(_)) {
-                        Rc::make_mut(&mut self.types).resources.insert(def.name.clone());
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .insert(def.name.clone());
                     } else {
-                        Rc::make_mut(&mut self.types).resources.remove(&def.name);
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .remove(&def.name);
                     }
                 }
                 TypeBody::Enum(cases) => {
                     for (case, holds) in cases {
-                        Rc::make_mut(&mut self.types)
+                        Rc::make_mut(&mut self.types.borrow_mut())
                             .cases
                             .insert(case.clone(), def.name.clone());
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                            Rc::make_mut(&mut self.types)
+                            Rc::make_mut(&mut self.types.borrow_mut())
                                 .case_fields
                                 .insert(case.clone(), names);
-                            Rc::make_mut(&mut self.types).records.remove(case);
+                            Rc::make_mut(&mut self.types.borrow_mut()).records.remove(case);
                         }
                     }
                 }
@@ -672,7 +723,8 @@ impl Interp {
         // again gives its new defaults to the types that use them.
         for stmt in &program.stmts {
             if let StmtKind::Trait(def) = &stmt.kind {
-                let entry = Rc::make_mut(&mut self.types)
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
                     .traits
                     .entry(def.name.clone())
                     .or_default();
@@ -698,7 +750,8 @@ impl Interp {
         // its trait may have dropped some.
         for stmt in &program.stmts {
             if let StmtKind::Impl(def) = &stmt.kind {
-                let entry = Rc::make_mut(&mut self.types)
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
                     .traits
                     .entry(def.trait_name.clone())
                     .or_default();
@@ -719,7 +772,7 @@ impl Interp {
                         .borrow_mut()
                         .insert(name, closure(method, None));
                 }
-                let entry = Rc::make_mut(&mut self.types)
+                let entry = Rc::make_mut(&mut types)
                     .traits
                     .entry(def.trait_name.clone())
                     .or_default();
@@ -777,14 +830,14 @@ impl Interp {
             Value::Object(object) => object.name.clone(),
             Value::Case(case, _) => match built_in_case(case) {
                 Some(owner) => owner.into(),
-                None => self.types.cases.get(case)?.clone(),
+                None => self.types.borrow().cases.get(case)?.clone(),
             },
             Value::Tuple(_) | Value::Fn(_) => return None,
         })
     }
 
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains_key(name)
+        built_in_case(name).is_some() || self.types.borrow().cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -1679,9 +1732,10 @@ impl Interp {
                 Value::str(&text)
             }
             Expr::Record(name, fields, base, defaults) => {
-                let case_fields = self.types.case_fields.get(name);
+                let types = self.types.borrow().clone();
+                let case_fields = types.case_fields.get(name);
                 let order = case_fields
-                    .or_else(|| self.types.records.get(name))
+                    .or_else(|| types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
@@ -1717,13 +1771,13 @@ impl Interp {
                     };
                     out.push((field.clone(), value));
                 }
-                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
+                if let Some(owner) = types.cases.get(name).filter(|_| case_fields.is_some()) {
                     Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
-                } else if self.types.classes.contains(name) {
+                } else if types.classes.contains(name) {
                     Value::Object(Rc::new(Object {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
-                        resource: self.types.resources.contains(name),
+                        resource: types.resources.contains(name),
                     }))
                 } else {
                     Value::record(name.clone(), out.into())

@@ -117,7 +117,9 @@
     (field $frames (mut (ref null $frames)))
     (field $n (mut i32))
     (field $owed (mut (ref null $owed_list)))
-    (field $owed_len (mut i32))))
+    (field $owed_len (mut i32))
+    ;; Whether a task reads it: from when it asks for an item until it has it.
+    (field $reading (mut i32))))
   (type $writer_fn (func (param (ref null $writer))))
   (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
@@ -175,6 +177,8 @@
   (data $d_char_at "char_at")
   (data $d_inside " is inside a character")
   (data $d_overflow "Int overflow")
+  (data $d_reading "this Stream is being read")
+  (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
@@ -1648,7 +1652,8 @@
   (func $writer_new (param $run funcref) (param $args anyref) (result (ref null $writer))
     (struct.new $writer (local.get $run) (local.get $args) (ref.null any)
       (i32.const 0) (i32.const 0) (i32.const 0)
-      (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)))
+      (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)
+      (i32.const 0)))
 
   ;; Exchange what the writer and the running task keep: as its code
   ;; starts to run, and again as it stops.
@@ -1674,7 +1679,15 @@
   (func $written (param $w (ref null $writer)) (result i32)
     (local $message (ref null $bytes))
     ;; Resuming (mode 2), it was waiting, and resumes too; else it starts,
-    ;; or resumes where it yielded.
+    ;; or resumes where it yielded. Meanwhile neither another task nor its
+    ;; own code can read it.
+    (if (i32.ne (global.get $mode) (i32.const 2))
+      (then
+        (if (struct.get $writer $reading (local.get $w))
+          (then (throw $fail (array.new_data $bytes $d_reading (i32.const 0) (i32.const 25)))))
+        (if (ref.is_null (struct.get $writer $run (local.get $w)))
+          (then (throw $fail (array.new_data $bytes $d_writer_failed (i32.const 0) (i32.const 27)))))
+        (struct.set $writer $reading (local.get $w) (i32.const 1))))
     (if (struct.get $writer $started (local.get $w))
       (then (global.set $mode (i32.const 2)))
       (else (struct.set $writer $started (local.get $w) (i32.const 1))))
@@ -1688,12 +1701,18 @@
         (br $ran))
       (local.set $message)
       (call $swap_writer (local.get $w))
+      (struct.set $writer $reading (local.get $w) (i32.const 0))
+      (struct.set $writer $run (local.get $w) (ref.null func))
       (throw $fail (local.get $message)))
     (call $swap_writer (local.get $w))
     (if (global.get $mode)
       (then
-        (if (struct.get $writer $yielded (local.get $w)) (then (global.set $mode (i32.const 0))))
+        (if (struct.get $writer $yielded (local.get $w))
+          (then
+            (struct.set $writer $reading (local.get $w) (i32.const 0))
+            (global.set $mode (i32.const 0))))
         (return (struct.get $writer $yielded (local.get $w)))))
+    (struct.set $writer $reading (local.get $w) (i32.const 0))
     (struct.set $writer $run (local.get $w) (ref.null func))
     (struct.set $writer $args (local.get $w) (ref.null any))
     (i32.const 0))

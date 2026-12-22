@@ -5714,3 +5714,45 @@ fn test_is_only_a_word_before_a_name_in_quotes() {
         "syntax error: line 2: the file has two tests named \"a\""
     );
 }
+
+#[test]
+fn a_streams_writer_goes_on_across_inputs() {
+    // It uses what was defined since it started.
+    let out = eval(&[
+        "fn show(n: Int) -> Str { \"{n}\" }",
+        "fn g() -> Stream<Str, Str> { yield show(1); yield show(2) }",
+        "let s = g()",
+        "await s.next()",
+        "record R { n: Int }",
+        "fn show(n: Int) -> Str { let r = R { n: n }; \"R {r.n}\" }",
+        "await s.next()",
+    ]);
+    assert_eq!(
+        out.last().unwrap(),
+        "Some(Ok(\"R 2\")) : Option<Result<Str, Str>>"
+    );
+}
+
+#[test]
+fn a_streams_writer_fails_with_the_input_it_waited_in() {
+    let out = transcript(&[
+        "fn slow() -> Stream<List<Int>, Str> { yield await at_once([fn() { await yield_now(); 1 }, fn() { await yield_now(); 2 }]) }",
+        "let s = slow()",
+        "fn reads() { print(await s.next()) }",
+        "fn bad() { let xs: List<Int> = []; print(xs[3]) }",
+        "await at_once([fn() { await reads() }, fn() { bad() }])",
+        "await s.next()",
+        "1 + 1",
+    ]);
+    let n = out.len();
+    assert!(n > 2, "{out:?}");
+    assert!(out[n - 5].contains("index 3 is out of range"), "{out:?}");
+    assert!(out[n - 3].contains("this Stream's writer failed"), "{out:?}");
+    assert_eq!(out[n - 1], "2 : Int");
+}
+
+#[test]
+fn what_writes_a_stream_takes_no_iter() {
+    let error = one("fn f(own xs: Iter<Int>) -> Stream<Int, Str> { for await x in xs { yield x } }");
+    assert!(error.contains("take a List instead of the Iter xs"), "{error}");
+}

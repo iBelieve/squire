@@ -313,3 +313,32 @@ fn fails() -> Stream<Int, Str> {
     yield xs[3]
 }
 for await x in fails() { print(x) }
+---
+// Two tasks read one Stream, whose writer waits: the second fails.
+fn slow() -> Stream<List<Int>, Str> {
+    for i in 0..4 {
+        yield await at_once([fn() { await yield_now(); i }, fn() { i + 1 }])
+    }
+}
+let shared = slow()
+print(await shared.next())
+await at_once([fn() { print(await shared.next()) }, fn() { print(await shared.next()) }])
+---
+// Two tasks read one Stream in turn.
+fn quick() -> Stream<Int, Str> {
+    yield 1
+    yield 2
+}
+let shared = quick()
+await at_once([fn() { print(await shared.next()) }, fn() { print(await shared.next()) }])
+---
+// A Stream's own code reads it.
+fn plain() -> Stream<Int, Str> { yield 0 }
+var s = plain()
+fn loops() -> Stream<Int, Str> {
+    print("in")
+    print(await s.next())
+    yield 1
+}
+s = loops()
+print(await s.next())

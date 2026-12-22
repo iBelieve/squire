@@ -5771,6 +5771,12 @@ impl Checker {
     fn keeps_params(&self, name: &str, def: &FnDef, params: &[Ty]) -> Checked<()> {
         for (param, ty) in def.params.iter().zip(params) {
             let ty = self.resolve(ty);
+            if matches!(ty, Ty::Iter(..)) {
+                return Err(format!(
+                    "{name} writes its Stream after the call that made it, and an Iter ends with that call: take a List instead of the Iter {}",
+                    param.name
+                ));
+            }
             let lent =
                 self.affine(&ty) || collection(&ty).is_some() || matches!(ty, Ty::Param(_) | Ty::Fn(..));
             if lent && !param.own {
