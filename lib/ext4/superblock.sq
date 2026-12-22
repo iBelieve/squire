@@ -212,7 +212,8 @@ fn OnDisk.check_writable(self) -> Result<Nil, Str> {
     if self.read_only & LARGE_FILES == 0 {
         return Err("the file system is not made for files of 2 GiB, so it cannot be written to")
     }
-    if self.state & ERRORS != 0 || self.orphans != 0 {
+    // What the journal has to replay can still change these two.
+    if self.incompat & RECOVER == 0 && (self.state & ERRORS != 0 || self.orphans != 0) {
         return Err("the file system has errors to repair, with e2fsck, before it can be written to")
     }
     Ok(nil)

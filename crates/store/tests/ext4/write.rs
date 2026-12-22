@@ -546,7 +546,7 @@ impl Judges {
     }
 
     /// What `check` checked, after its recovery.
-    fn checked(&self) -> Arc<Vec<u8>> {
+    pub fn checked(&self) -> Arc<Vec<u8>> {
         Arc::new(fs::read(self.dir.join("check.img")).unwrap())
     }
 }
