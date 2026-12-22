@@ -401,6 +401,15 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "set-later",
+        title: "a let that needs a later one",
+        explain: "A module's lets and vars are set in order, and those of the modules a module\n\
+                  uses are set before its own. One whose value calls a function that reads a later one would\n\
+                  find nothing there: define that one first. If two modules use each other, move what both\n\
+                  need as they start to a third.",
+        patterns: &["is set before ", "is not set yet when"],
+    },
+    Code {
         name: "todo",
         title: "code not written yet",
         explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\
