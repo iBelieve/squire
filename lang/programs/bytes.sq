@@ -92,3 +92,16 @@ big.push(1)
 print(bytes(600000) + bytes(600000))
 ---
 print(bytes(600000).hex())
+---
+// Writing Bytes over others.
+var b = bytes("0123456789")
+b.set_bytes(3, bytes("abc"))
+b.set_bytes(10, bytes(0))
+print(b.utf8())
+b.set_bytes(0, b)
+b.set_bytes(0, b.slice(5, 10))
+print(b.utf8())
+b.set_bytes(8, bytes("xyz"))
+---
+var b = bytes(2)
+b.set_bytes(-1, bytes(1))
