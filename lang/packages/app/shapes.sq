@@ -6,6 +6,7 @@ use text/shout
 pub enum Shape {
     Square(Int),
     Round(Circle),
+    Oblong { width: Int, height: Int },
 }
 
 pub trait Named {
@@ -17,6 +18,7 @@ impl Named for Shape {
         match self {
             Square(_) => "square",
             Round(c) => c.name(),
+            Oblong { .. } => "oblong",
         }
     }
 }
@@ -30,5 +32,6 @@ pub fn area(shape: Shape) -> Int {
     match shape {
         Square(side) => side * side,
         Round(c) => round_area(c),
+        Oblong { width, height } => width * height,
     }
 }

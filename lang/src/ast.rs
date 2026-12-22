@@ -127,8 +127,33 @@ pub enum Pattern {
     Bool(bool),
     /// `Case` or `Case(pattern)`.
     Case(Rc<str>, Option<Box<Pattern>>),
+    /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with
+    /// named fields.
+    Fields(FieldsPattern),
     /// `(a, b)`: a tuple's parts.
     Tuple(Vec<Pattern>),
+}
+
+/// `Name { field: pattern, ... }`, in a pattern.
+#[derive(Debug)]
+pub struct FieldsPattern {
+    /// The record's or the case's name.
+    pub name: Rc<str>,
+    /// The fields it names, as written: `x` alone is `x: x`.
+    pub fields: Vec<(Rc<str>, Pattern)>,
+    /// Whether it ends in `..`: it leaves out some fields.
+    pub rest: bool,
+}
+
+impl FieldsPattern {
+    /// The pattern for `field`: `_` if it leaves it out.
+    pub fn field(&self, field: &str) -> &Pattern {
+        const ANY: &Pattern = &Pattern::Any;
+        self.fields
+            .iter()
+            .find(|(f, _)| **f == *field)
+            .map_or(ANY, |(_, p)| p)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +267,7 @@ pub struct Mutable(pub bool);
 /// A type definition: `record Point { x: Int, y: Int }`,
 /// `class Counter { name: Str, var count: Int }`,
 /// `resource Log { conn: Conn, var lines: Int }`, or
-/// `enum Shape { Circle(Float), Empty }`.
+/// `enum Shape { Circle(Float), Rect { width: Float, height: Float }, Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
@@ -265,8 +290,62 @@ pub enum TypeBody {
     Class(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// A resource's fields, as a class's.
     Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
-    /// Its cases, and the type of the value each holds, if any.
-    Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
+    /// Its cases, and what each holds.
+    Enum(Vec<(Rc<str>, Holds<TypeExpr>)>),
+}
+
+/// What an enum's case holds, by type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Holds<T> {
+    /// `Empty`.
+    Nothing,
+    /// `Circle(Float)`.
+    One(T),
+    /// `Rect { width: Float, height: Float }`: fields of its own, as a
+    /// record's.
+    Fields(Vec<(Rc<str>, T)>),
+}
+
+impl<T> Holds<T> {
+    /// The types it holds, in order.
+    pub fn types(&self) -> impl Iterator<Item = &T> {
+        let (one, fields) = match self {
+            Holds::Nothing => (None, &[][..]),
+            Holds::One(ty) => (Some(ty), &[][..]),
+            Holds::Fields(fields) => (None, &fields[..]),
+        };
+        one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
+    }
+
+    /// The types it holds, in order, to change.
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let (one, fields) = match self {
+            Holds::Nothing => (None, &mut [][..]),
+            Holds::One(ty) => (Some(ty), &mut [][..]),
+            Holds::Fields(fields) => (None, &mut fields[..]),
+        };
+        one.into_iter().chain(fields.iter_mut().map(|(_, ty)| ty))
+    }
+
+    /// The same, each type changed by `f`, which can fail.
+    pub fn try_map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<Holds<U>, E> {
+        Ok(match self {
+            Holds::Nothing => Holds::Nothing,
+            Holds::One(ty) => Holds::One(f(ty)?),
+            Holds::Fields(fields) => Holds::Fields(
+                fields
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), f(ty)?)))
+                    .collect::<Result<_, E>>()?,
+            ),
+        })
+    }
+
+    /// The same, each type changed by `f`.
+    pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> Holds<U> {
+        let Ok(holds) = self.try_map(|ty| Ok::<U, std::convert::Infallible>(f(ty)));
+        holds
+    }
 }
 
 /// A trait: `trait Show { fn show(self) -> Str }`. Its methods are
@@ -407,6 +486,9 @@ impl Pattern {
             Pattern::Bind(name) => out.push(name),
             Pattern::Case(_, Some(inner)) => inner.collect_names(out),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| p.collect_names(out)),
+            Pattern::Fields(FieldsPattern { fields, .. }) => {
+                fields.iter().for_each(|(_, p)| p.collect_names(out));
+            }
             _ => {}
         }
     }

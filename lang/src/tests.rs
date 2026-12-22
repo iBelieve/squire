@@ -805,7 +805,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         one("enum V { A(Int, Int) }"),
-        "syntax error: a case holds one value: give A a record, like A(AInfo)"
+        "syntax error: a case holds one value in ( ): name several, like A { a: Int, b: Str }"
     );
     assert_eq!(
         eval(&[shape, "Circle"]),
@@ -2990,6 +2990,201 @@ fn tuples_hold_several_values() {
     ] {
         assert_eq!(one(input), error, "{input}");
     }
+}
+
+#[test]
+fn cases_can_have_named_fields() {
+    let shape = "enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }";
+    assert_eq!(
+        eval(&[shape, "Rect { filled: true, width: 2 }"]),
+        ["Rect { width: 2, filled: true } : Shape"]
+    );
+    for (input, error) in [
+        (
+            "Rect",
+            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
+        ),
+        (
+            "Rect(1)",
+            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
+        ),
+        ("Rect { width: 1 }", "Rect needs filled too"),
+        (
+            "Rect { width: 1, filled: true, x: 1 }",
+            "Rect has no field x (its fields: width, filled)",
+        ),
+        (
+            "Rect { width: 1, filled: 2 }",
+            "the field filled should be Bool, not Int",
+        ),
+        (
+            "let r = Rect { width: 1, filled: true }; Rect { width: 2, ..r }",
+            "Rect is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case",
+        ),
+        (
+            "Circle { r: 1.0 }",
+            "Circle holds a value with no name: write Circle(x)",
+        ),
+        ("Empty { }", "Empty holds no value: write just Empty"),
+        (
+            "Rect { width: 1, filled: true }.width",
+            "Shape is an enum: match on it to see what it holds",
+        ),
+        (
+            "record Rect { x: Int }",
+            "Rect is a case of Shape: pick another name",
+        ),
+        (
+            "record A { x: Int }; enum B { A { x: Int } }",
+            "A is a type, so a case with named fields cannot have its name: pick another name",
+        ),
+        (
+            "enum B { Int { x: Int } }",
+            "Int is a type, so a case with named fields cannot have its name: pick another name",
+        ),
+        (
+            "enum B { C { x: Iter<Int> } }",
+            "B cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()",
+        ),
+        (
+            "enum B<T> { C { x: Int } }",
+            "B never uses its type parameter T: give a field or case a T, or leave T out",
+        ),
+    ] {
+        assert_eq!(eval(&[shape, input]), [format!("type error: {error}")], "{input}");
+    }
+    assert_eq!(
+        one("enum B { C { x: Int, x: Str } }"),
+        "syntax error: C has two fields named x"
+    );
+    assert_eq!(
+        one("enum B { C { } }"),
+        "syntax error: C has no fields: write just C"
+    );
+    // Defined again, a name goes from a case to a record.
+    assert_eq!(
+        eval(&[
+            shape,
+            "enum Shape { Dot }",
+            "record Rect { side: Int }",
+            "match (Rect { side: 2 }) { Rect { side } => side }",
+        ]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn patterns_look_into_records_and_cases() {
+    let defs = "record Point { x: Int, y: Int }; class Log { n: Int }; resource File { n: Int }; enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }; fn p() -> Point { Point { x: 1, y: 2 } }; fn s() -> Shape { Empty }";
+    for (input, error) in [
+        (
+            "match p() { Point { x } => x }",
+            "this pattern leaves out y of Point: match every field, or end it with .. to ignore the rest",
+        ),
+        (
+            "match p() { Point { x, y, .. } => x + y }",
+            "this pattern has every field of Point, so its .. ignores nothing: leave out the ..",
+        ),
+        (
+            "match p() { Point { z, .. } => z }",
+            "Point has no field z (its fields: x, y)",
+        ),
+        (
+            "match p() { Point { x, _y } => x }",
+            "Point has no field _y: to ignore y, write y: _",
+        ),
+        (
+            "match p() { Point { x: true, .. } => 1, _ => 2 }",
+            "the pattern true is a Bool, but this matches a Int",
+        ),
+        (
+            "match Map.new() { Map { .. } => 1 }",
+            "a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()",
+        ),
+        (
+            "match 1 { Point { .. } => 1, _ => 2 }",
+            "a pattern of a Point cannot match a Int",
+        ),
+        (
+            "match 1 { Rect { .. } => 1, _ => 2 }",
+            "a pattern of a Rect cannot match a Int",
+        ),
+        (
+            "match p() { Nope { .. } => 1 }",
+            "there is no case named Nope, and no record",
+        ),
+        (
+            "match s() { Shape { .. } => 1 }",
+            "Shape is an enum, not a record: match its cases",
+        ),
+        (
+            "match (Log { n: 1 }) { Log { n } => n }",
+            "a pattern looks into records and cases, and Log is a class: name it, and use its fields, like x.n",
+        ),
+        (
+            "match (File { n: 1 }) { File { n } => n }",
+            "a pattern looks into records and cases, and File is a resource: name it, and use its fields, like x.n",
+        ),
+        (
+            "match s() { Circle { .. } => 1, _ => 2 }",
+            "Circle holds a value with no name: match it with Circle(x)",
+        ),
+        (
+            "match s() { Empty { .. } => 1, _ => 2 }",
+            "Empty holds no value: write just Empty",
+        ),
+        (
+            "match s() { Rect(_) => 1, _ => 2 }",
+            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+        ),
+        (
+            "match s() { Rect => 1, _ => 2 }",
+            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+        ),
+        // What a match leaves out, as a pattern.
+        (
+            "match s() { Circle(_) => 1, Empty => 2 }",
+            "this match does not cover Rect { .. }: add an arm for it",
+        ),
+        (
+            "match s() { Circle(_) => 1, Empty => 2, Rect { filled: true, .. } => 3 }",
+            "this match does not cover Rect { filled: false, .. }: add an arm for it",
+        ),
+        (
+            "match p() { Point { x: 0, y } => y, Point { x, y: 0 } => x }",
+            "this match does not cover Point { .. }: add an arm for it",
+        ),
+        (
+            "match Some(p()) { Some(Point { x, .. }) => x }",
+            "this match does not cover None: add an arm for it",
+        ),
+    ] {
+        assert_eq!(eval(&[defs, input]), [format!("type error: {error}")], "{input}");
+    }
+    for (input, error) in [
+        ("match 1 { P { .., x } => 1 }", ".. comes last in a pattern"),
+        ("match 1 { P { x, x } => 1 }", "x is matched twice"),
+    ] {
+        assert_eq!(one(input), format!("syntax error: {error}"), "{input}");
+    }
+    assert_eq!(
+        eval(&[defs, "match p() { Point { y, x: 1 } => y, Point { .. } => 0 }"]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn a_long_chain_of_cases_with_fields_drops() {
+    let list = "enum Chain { End, Link { n: Int, next: Chain } }";
+    let make = "fn chain(n: Int) -> Chain { var c = End; for i in 0..n { c = Link { n: i, next: c } }; c }";
+    assert_eq!(
+        eval(&[
+            list,
+            make,
+            "match chain(100000) { Link { n, .. } => n, End => 0 }"
+        ]),
+        ["99999 : Int"]
+    );
 }
 
 #[test]

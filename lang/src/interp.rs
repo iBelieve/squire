@@ -6,7 +6,10 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
+use crate::ast::{
+    BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
+    TypeBody, UnOp,
+};
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
@@ -168,6 +171,8 @@ pub struct Types {
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
     cases: HashMap<Rc<str>, Rc<str>>,
+    /// The named fields of the cases that have them.
+    case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -438,6 +443,7 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
+            self.types.case_fields.remove(&def.name);
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -456,8 +462,13 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
-                    for (case, _) in cases {
+                    for (case, holds) in cases {
                         self.types.cases.insert(case.clone(), def.name.clone());
+                        if let Holds::Fields(fields) = holds {
+                            let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                            self.types.case_fields.insert(case.clone(), names);
+                            self.types.records.remove(case);
+                        }
                     }
                 }
             }
@@ -1360,10 +1371,9 @@ impl Interp {
                 Value::str(&text)
             }
             Expr::Record(name, fields, base) => {
-                let order = self
-                    .types
-                    .records
-                    .get(name)
+                let case_fields = self.types.case_fields.get(name);
+                let order = case_fields
+                    .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
@@ -1399,19 +1409,16 @@ impl Interp {
                     };
                     out.push((field.clone(), value));
                 }
-                if self.types.classes.contains(name) {
+                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
+                    Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
+                } else if self.types.classes.contains(name) {
                     Value::Object(Rc::new(Object {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
                         resource: self.types.resources.contains(name),
                     }))
                 } else {
-                    let owns = out.iter().any(|(_, value)| value.holds_resource());
-                    Value::Record(Rc::new(Record {
-                        name: name.clone(),
-                        fields: out.into(),
-                        owns,
-                    }))
+                    Value::record(name.clone(), out.into())
                 }
             }
             Expr::Field(base, field) => match self.expr(base, env).await? {
@@ -1592,6 +1599,15 @@ impl Interp {
                         (Some(_), None) => false,
                     }
             }
+            (Pattern::Fields(pattern), Value::Record(record)) => {
+                self.matches_fields(pattern, record, scope, unbound)
+            }
+            (Pattern::Fields(pattern), Value::Case(case, Some(held))) => {
+                pattern.name == *case
+                    && held
+                        .fields()
+                        .is_some_and(|record| self.matches_fields(pattern, record, scope, unbound))
+            }
             (Pattern::Tuple(patterns), Value::Tuple(tuple)) => {
                 patterns.len() == tuple.parts.len()
                     && patterns
@@ -1601,6 +1617,22 @@ impl Interp {
             }
             _ => false,
         }
+    }
+
+    /// Whether the fields of `record` fit those of `pattern`, as
+    /// [`Self::matches`]. In the order the type defines them, whatever
+    /// order the pattern has: what a match drops, it drops in that order.
+    fn matches_fields(
+        &self,
+        pattern: &FieldsPattern,
+        record: &Record,
+        scope: &Env,
+        unbound: &mut Vec<Value>,
+    ) -> bool {
+        record
+            .fields
+            .iter()
+            .all(|(field, value)| self.matches(pattern.field(field), value, scope, unbound))
     }
 
     async fn truth(&self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {

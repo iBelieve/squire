@@ -47,7 +47,8 @@ pub enum Value {
     /// `let b = a` makes `b` the same object. A resource is one too, but
     /// the checker lets it have only one owner at a time.
     Object(Rc<Object>),
-    /// An enum's case, and the value it holds: `Some(1)`, `None`.
+    /// An enum's case, and what it holds: `Some(1)`, `None`,
+    /// `Rect { width: 1, height: 2 }`.
     Case(Rc<str>, Option<Rc<Held>>),
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
@@ -170,9 +171,13 @@ impl Drop for Object {
     }
 }
 
-/// The value a case holds: `1` in `Some(1)`.
+/// What a case holds: `1` in `Some(1)`, or the fields of `Rect { width:
+/// 1, height: 2 }`, as a record.
 pub struct Held {
     value: Value,
+    /// Whether the value is the case's own named fields (a record no
+    /// program sees), rather than one value.
+    named: bool,
     /// The value's [`Value::resource_ptr`], found once: a case can hold
     /// another of its type (`S(S(S(Z)))`), and walking such a chain each
     /// time made dropping or replacing one in a loop quadratic. What a
@@ -184,7 +189,36 @@ pub struct Held {
 impl Held {
     pub fn new(value: Value) -> Rc<Held> {
         let resource = value.resource_ptr();
-        Rc::new(Held { value, resource })
+        Rc::new(Held {
+            value,
+            named: false,
+            resource,
+        })
+    }
+
+    /// The `fields` of the case `case` of the enum `owner`: a record named
+    /// as the one that stands for them in WIT (`ShapeRect`).
+    pub fn with_fields(owner: &str, case: &str, fields: Fields) -> Rc<Held> {
+        let value = Value::record(format!("{owner}{case}").into(), fields);
+        Held::named(value)
+    }
+
+    /// The fields of a case, already a record.
+    pub fn named(value: Value) -> Rc<Held> {
+        let resource = value.resource_ptr();
+        Rc::new(Held {
+            value,
+            named: true,
+            resource,
+        })
+    }
+
+    /// The case's named fields, if it has them.
+    pub fn fields(&self) -> Option<&Record> {
+        match &self.value {
+            Value::Record(record) if self.named => Some(record),
+            _ => None,
+        }
     }
 
     /// The value held.
@@ -254,6 +288,12 @@ pub struct Closure {
 }
 
 impl Value {
+    /// The record `name` with `fields`, in the order its type defines them.
+    pub fn record(name: Rc<str>, fields: Fields) -> Value {
+        let owns = fields.iter().any(|(_, value)| value.holds_resource());
+        Value::Record(Rc::new(Record { name, fields, owns }))
+    }
+
     /// Whether it is a resource, or holds one: an enum's case
     /// (`Some(log)`), a record, a tuple or a list of them. Something to drop, and
     /// to move rather than copy.
@@ -408,24 +448,7 @@ impl Value {
                 out.push(']');
             }
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
-            Value::Record(record) => {
-                if depth > MAX_RECORD_DEPTH {
-                    _ = write!(out, "{} {{ ... }}", own_name(&record.name));
-                    return;
-                }
-                _ = write!(out, "{} {{ ", own_name(&record.name));
-                for (i, (field, value)) in record.fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    _ = write!(out, "{field}: ");
-                    value.write_repr(out, depth + 1, lists);
-                    if out.len() > MAX_TEXT {
-                        return;
-                    }
-                }
-                out.push_str(" }");
-            }
+            Value::Record(record) => write_fields(&record.name, record, out, depth, lists),
             Value::Tuple(tuple) => {
                 if depth > MAX_RECORD_DEPTH {
                     out.push_str("(...)");
@@ -485,6 +508,9 @@ impl Value {
             }
             Value::Case(name, None) => out.push_str(own_name(name)),
             Value::Case(name, Some(value)) => {
+                if let Some(record) = value.fields() {
+                    return write_fields(name, record, out, depth, lists);
+                }
                 let name = own_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
@@ -498,6 +524,28 @@ impl Value {
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
+}
+
+/// Write `name { field: value, ... }`: a record, or a case with named
+/// fields.
+fn write_fields(name: &str, record: &Record, out: &mut String, depth: u32, lists: u32) {
+    let name = own_name(name);
+    if depth > MAX_RECORD_DEPTH {
+        _ = write!(out, "{name} {{ ... }}");
+        return;
+    }
+    _ = write!(out, "{name} {{ ");
+    for (i, (field, value)) in record.fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        _ = write!(out, "{field}: ");
+        value.write_repr(out, depth + 1, lists);
+        if out.len() > MAX_TEXT {
+            return;
+        }
+    }
+    out.push_str(" }");
 }
 
 /// What a `text.rs` function writes into a buffer of `cap` bytes.
@@ -681,7 +729,10 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         // A case's name stands for it.
         Value::Case(name, held) => {
             let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
-            each(&mut held.iter().map(|held| held.value()), hash)?
+            match held.as_ref().and_then(|held| held.fields()) {
+                Some(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
+                None => each(&mut held.iter().map(|held| held.value()), hash)?,
+            }
         }
         Value::Float(_)
         | Value::Fn(_)
@@ -792,7 +843,9 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                     if depth > MAX_RECORD_DEPTH {
                         return Err("values nested too deeply to compare".into());
                     }
-                    equal_at(x.value(), y.value(), depth + 1, lists, work)?
+                    // Named fields are the case's own, no deeper than it.
+                    let inner = if x.named { depth } else { depth + 1 };
+                    equal_at(x.value(), y.value(), inner, lists, work)?
                 }
                 _ => true,
             }

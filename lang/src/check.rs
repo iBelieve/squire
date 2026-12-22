@@ -30,8 +30,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target, TraitDef,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt,
+    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -123,18 +123,23 @@ pub enum Shown {
 pub enum Body {
     /// A record's fields, or a class's.
     Record(Vec<(Rc<str>, Ty)>),
-    Enum(Vec<(Rc<str>, Option<Ty>)>),
+    Enum(Vec<(Rc<str>, Holds<Ty>)>),
 }
 
 impl Body {
     /// Whether a field or case holds the type `name`, anywhere in its type.
     fn mentions(&self, name: &str) -> bool {
-        match self {
-            Body::Record(fields) => fields.iter().any(|(_, ty)| ty.mentions(name)),
-            Body::Enum(cases) => cases
-                .iter()
-                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| ty.mentions(name))),
-        }
+        self.types().any(|ty| ty.mentions(name))
+    }
+
+    /// The types its fields or cases hold, in order.
+    pub fn types(&self) -> impl Iterator<Item = &Ty> {
+        let (fields, cases) = match self {
+            Body::Record(fields) => (&fields[..], &[][..]),
+            Body::Enum(cases) => (&[][..], &cases[..]),
+        };
+        let held = cases.iter().flat_map(|(_, holds)| holds.types());
+        fields.iter().map(|(_, ty)| ty).chain(held)
     }
 }
 
@@ -309,7 +314,10 @@ pub fn map_types(ty: &Ty) -> Option<(Ty, Ty)> {
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
 fn built_in_type(name: &str) -> Option<TypeInfo> {
-    let case = |name: &str, holds: Option<u32>| (Rc::from(name), holds.map(Ty::Param));
+    let case = |name: &str, holds: Option<u32>| {
+        let holds = holds.map_or(Holds::Nothing, |i| Holds::One(Ty::Param(i)));
+        (Rc::from(name), holds)
+    };
     let body = match name {
         "Option" => Body::Enum(vec![case("Some", Some(0)), case("None", None)]),
         "Result" => Body::Enum(vec![case("Ok", Some(0)), case("Err", Some(1))]),
@@ -1025,11 +1033,7 @@ impl Checker {
     /// changed so that it lacks it.
     fn types_keep_their_keys(&self) -> Checked<()> {
         for (name, info) in &self.types {
-            let held: Vec<&Ty> = match &info.body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-            };
-            for ty in held {
+            for ty in info.body.types() {
                 self.args_have_traits(ty, info)
                     .map_err(|e| format!("{e} ({name} needs it)"))?;
             }
@@ -2516,12 +2520,13 @@ impl Checker {
             return Ok(scheme.ty);
         }
         if let Some((ty, holds)) = self.case(name) {
-            if holds.is_some() {
-                return Err(format!(
+            return match holds {
+                Holds::Nothing => Ok(ty),
+                Holds::One(_) => Err(format!(
                     "{name} holds a value: write {name}(x), or pass fn(x) {{ {name}(x) }}"
-                ));
-            }
-            return Ok(ty);
+                )),
+                Holds::Fields(fields) => Err(has_fields(name, &fields)),
+            };
         }
         if let Some(builtin) = builtins::find(name) {
             return Err(match builtin.method {
@@ -2552,15 +2557,15 @@ impl Checker {
     }
 
     /// The case `name`: the type it makes (with fresh unknowns for its
-    /// enum's type parameters) and the type of the value it holds.
-    fn case(&mut self, name: &str) -> Option<(Ty, Option<Ty>)> {
+    /// enum's type parameters) and what it holds.
+    fn case(&mut self, name: &str) -> Option<(Ty, Holds<Ty>)> {
         let owner = self.case_type(name)?;
         let info = self.type_info(&owner)?;
         let Body::Enum(cases) = &info.body else {
             return None;
         };
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
-        let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
+        let (_, holds) = cases.iter().find(|(c, _)| **c == *name)?;
         let holds = holds.map(|ty| replace_params(ty, &vars));
         self.use_type(&owner);
         self.well_formed(&owner, &vars);
@@ -3524,7 +3529,15 @@ impl Checker {
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     fields.iter().map(|(f, ..)| f).collect()
                 }
-                TypeBody::Enum(_) => Vec::new(),
+                TypeBody::Enum(cases) => cases
+                    .iter()
+                    .filter_map(|(_, holds)| match holds {
+                        Holds::Fields(fields) => Some(fields),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|(f, _)| f)
+                    .collect(),
             };
             if !self.allow_host
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
@@ -3538,7 +3551,7 @@ impl Checker {
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     fields.iter().map(|(_, te, _)| te).collect()
                 }
-                TypeBody::Enum(cases) => cases.iter().filter_map(|(_, te)| te.as_ref()).collect(),
+                TypeBody::Enum(cases) => cases.iter().flat_map(|(_, holds)| holds.types()).collect(),
             };
             if field_types.into_iter().any(names_iter) {
                 return Err(format!(
@@ -3553,12 +3566,8 @@ impl Checker {
             self.generics = saved;
             self.bounds = saved_bounds;
             let body = body?;
-            let held: Vec<&Ty> = match &body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-            };
             for (i, param) in def.generics.iter().enumerate() {
-                if !held.iter().any(|ty| ty.has_param(i as u32)) {
+                if !body.types().any(|ty| ty.has_param(i as u32)) {
                     return Err(format!(
                         "{} never uses its type parameter {param}: give a field or case a {param}, or leave {param} out",
                         def.name
@@ -3573,11 +3582,7 @@ impl Checker {
         // `Tree<List<List<T>>>`, and so on without end.
         for (stmt, def) in &defs {
             self.pos = stmt.pos;
-            let held: Vec<Ty> = match &self.types[&def.name].body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty.clone()).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.clone()).collect(),
-            };
-            for ty in &held {
+            for ty in self.types[&def.name].body.types() {
                 if let Some(bad) = self.growing(ty, &def.name) {
                     return Err(format!(
                         "{} holds {}, which holds {} again: a type that holds itself passes its type parameters on as they are, like {}<{}>",
@@ -3744,11 +3749,7 @@ impl Checker {
                 continue;
             };
             let mut names = Vec::new();
-            let held: Vec<&Ty> = match &info.body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-            };
-            for ty in held {
+            for ty in info.body.types() {
                 named_in(ty, &mut names);
             }
             todo.extend(names);
@@ -3773,7 +3774,7 @@ impl Checker {
             ),
             TypeBody::Enum(cases) => {
                 let mut out = Vec::new();
-                for (case, te) in cases {
+                for (case, holds) in cases {
                     if !own_name(case).starts_with(|c: char| c.is_ascii_uppercase()) {
                         return Err(format!(
                             "case names start with a capital letter, like {}",
@@ -3786,12 +3787,16 @@ impl Checker {
                     if self.globals.contains_key(case) || builtins::find(own_name(case)).is_some() {
                         return Err(format!("{case} is already defined: pick another name"));
                     }
+                    // `Name { ... }` makes, and matches, one thing.
+                    if matches!(holds, Holds::Fields(_))
+                        && (self.types.contains_key(case) || BUILT_IN_TYPES.contains(&own_name(case)))
+                    {
+                        return Err(format!(
+                            "{case} is a type, so a case with named fields cannot have its name: pick another name"
+                        ));
+                    }
                     self.cases.insert(case.clone(), def.name.clone());
-                    let ty = match te {
-                        Some(te) => Some(self.type_expr(te)?),
-                        None => None,
-                    };
-                    out.push((case.clone(), ty));
+                    out.push((case.clone(), holds.try_map(|te| self.type_expr(te))?));
                 }
                 Body::Enum(out)
             }
@@ -3830,7 +3835,7 @@ impl Checker {
         match &info.body {
             Body::Enum(cases) => cases
                 .iter()
-                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+                .any(|(_, holds)| holds.types().any(|ty| self.affine_in(ty, seen))),
             // A record holding one owns it; a class cannot hold one.
             Body::Record(fields) if !info.class => fields.iter().any(|(_, ty)| {
                 let ty = replace_params(ty, &args);
@@ -5734,7 +5739,7 @@ impl Checker {
         base: Option<&At<Expr>>,
     ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
-            return Err(format!("unknown type {name}"));
+            return self.case_with_fields(name, fields, base);
         };
         let Body::Record(def) = &info.body else {
             return Err(format!(
@@ -5790,20 +5795,47 @@ impl Checker {
                 }
             }
             None => {
-                let missing: Vec<&str> = def
-                    .iter()
-                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g))
-                    .map(|(f, _)| &**f)
-                    .collect();
-                if !missing.is_empty() {
+                if let Some(missing) = left_out(&def, fields) {
                     return Err(format!(
-                        "{name} needs {} too (or ..other to copy the rest from another {name})",
-                        missing.join(", ")
+                        "{name} needs {missing} too (or ..other to copy the rest from another {name})"
                     ));
                 }
             }
         }
         Ok(ty)
+    }
+
+    /// `name { fields }`, making a case with named fields.
+    fn case_with_fields(
+        &mut self,
+        name: &Rc<str>,
+        fields: &[(Rc<str>, At<Expr>)],
+        base: Option<&At<Expr>>,
+    ) -> Checked<Ty> {
+        let Some((ty, holds)) = self.case(name) else {
+            return Err(format!("unknown type {name}"));
+        };
+        let def = match holds {
+            Holds::Fields(def) => def,
+            Holds::One(_) => return Err(format!("{name} holds a value with no name: write {name}(x)")),
+            Holds::Nothing => return Err(format!("{name} holds no value: write just {name}")),
+        };
+        if base.is_some() {
+            return Err(format!(
+                "{name} is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case"
+            ));
+        }
+        for (field, value) in fields {
+            let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
+                return Err(no_field(name, field, &def));
+            };
+            self.expect(value, field_ty, &format!("the field {field}"))?;
+            self.consume(value, field_ty)?;
+        }
+        match left_out(&def, fields) {
+            Some(missing) => Err(format!("{name} needs {missing} too")),
+            None => Ok(ty),
+        }
     }
 
     /// Whether the code being checked may use the fields of the type
@@ -5917,14 +5949,19 @@ impl Checker {
                     ));
                 }
                 match (holds, inner) {
-                    (Some(holds), Some(inner)) => self.pattern(inner, &holds),
-                    (Some(_), None) => Err(format!(
+                    (Holds::One(holds), Some(inner)) => self.pattern(inner, &holds),
+                    (Holds::One(_), None) => Err(format!(
                         "{name} holds a value: match it with {name}(x), or {name}(_) to ignore it"
                     )),
-                    (None, Some(_)) => Err(format!("{name} holds no value: write just {name}")),
-                    (None, None) => Ok(()),
+                    (Holds::Nothing, Some(_)) => Err(format!("{name} holds no value: write just {name}")),
+                    (Holds::Nothing, None) => Ok(()),
+                    (Holds::Fields(fields), _) => Err(format!(
+                        "{name} holds a value for each of its fields: match it with {name} {{ {} }}, or {name} {{ .. }} to ignore them",
+                        names_of(&fields)
+                    )),
                 }
             }
+            Pattern::Fields(pattern) => self.fields_pattern(pattern, ty),
             Pattern::Tuple(parts) => {
                 let tys: Vec<Ty> = parts.iter().map(|_| self.fresh()).collect();
                 if !self.unify(ty, &Ty::tuple(tys.clone())) {
@@ -5942,6 +5979,76 @@ impl Checker {
         }
     }
 
+    /// Check `name { fields }` as [`Self::pattern`]: a record's, or a
+    /// case's with named fields.
+    fn fields_pattern(&mut self, pattern: &FieldsPattern, ty: &Ty) -> Checked<()> {
+        let name = &pattern.name;
+        let (of, def) = match self.type_info(name) {
+            Some(info) => {
+                let Body::Record(def) = &info.body else {
+                    return Err(format!("{name} is an enum, not a record: match its cases"));
+                };
+                if !self.may_look_into(name) {
+                    return Err(format!(
+                        "a pattern looks into records and cases, and {name} is a class: name it, and use its methods, like x.len()"
+                    ));
+                }
+                if info.class {
+                    let kind = if info.resource { "resource" } else { "class" };
+                    return Err(format!(
+                        "a pattern looks into records and cases, and {name} is a {kind}: name it, and use its fields, like x.{}",
+                        def.first().map_or("field", |(f, _)| &**f)
+                    ));
+                }
+                self.use_type(name);
+                let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+                let def = def.iter().map(|(f, t)| (f.clone(), replace_params(t, &vars)));
+                let def: Vec<(Rc<str>, Ty)> = def.collect();
+                self.well_formed(name, &vars);
+                (Ty::Named(name.clone(), vars.into()), def)
+            }
+            None => match self.case(name) {
+                Some((of, Holds::Fields(def))) => (of, def),
+                Some((_, Holds::One(_))) => {
+                    return Err(format!(
+                        "{name} holds a value with no name: match it with {name}(x)"
+                    ));
+                }
+                Some((_, Holds::Nothing)) => {
+                    return Err(format!("{name} holds no value: write just {name}"));
+                }
+                None => return Err(format!("there is no case named {name}, and no record")),
+            },
+        };
+        if !self.unify(ty, &of) {
+            return Err(format!(
+                "a pattern of a {name} cannot match a {}",
+                self.display(ty)
+            ));
+        }
+        for (field, inner) in &pattern.fields {
+            let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
+                // `_x`, as a name not used is written elsewhere.
+                return Err(match field.strip_prefix('_') {
+                    Some(f) if def.iter().any(|(g, _)| **g == *f) => {
+                        format!("{name} has no field {field}: to ignore {f}, write {f}: _")
+                    }
+                    _ => no_field(name, field, &def),
+                });
+            };
+            self.pattern(inner, field_ty)?;
+        }
+        match (left_out(&def, &pattern.fields), pattern.rest) {
+            (Some(missing), false) => Err(format!(
+                "this pattern leaves out {missing} of {name}: match every field, or end it with .. to ignore the rest"
+            )),
+            (None, true) => Err(format!(
+                "this pattern has every field of {name}, so its .. ignores nothing: leave out the .."
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// A value of type `ty` that none of `patterns` matches, as a pattern
     /// (`_` for any), if there is one.
     fn missing(&self, patterns: &[&Pattern], ty: &Ty) -> Option<String> {
@@ -5952,8 +6059,8 @@ impl Checker {
 
     /// Values of `tys`, one of each, that no row of `rows` (a pattern for
     /// each of `tys`) matches, as patterns, if there are some. The cases
-    /// of an enum, `true` and `false`, and a tuple's parts are tried one by
-    /// one; any other value only `_` or a name surely matches.
+    /// of an enum, `true` and `false`, a tuple's parts and a record's
+    /// fields are tried one by one; any other value only `_` or a name surely matches.
     fn missing_in(&self, rows: &[Vec<&Pattern>], tys: &[Ty]) -> Option<Vec<String>> {
         const ANY: &Pattern = &Pattern::Any;
         let Some((ty, rest)) = tys.split_first() else {
@@ -6014,21 +6121,32 @@ impl Checker {
             }
             Ty::Named(name, args)
                 if let Some(info) = self.type_info(&name)
-                    && let Body::Enum(cases) = &info.body =>
+                    && !info.class =>
             {
+                // A record is as an enum with one case.
+                let cases = match info.body {
+                    Body::Enum(cases) => cases,
+                    Body::Record(fields) => vec![(name, Holds::Fields(fields))],
+                };
                 cases.iter().find_map(|(case, holds)| {
-                    let n = usize::from(holds.is_some());
-                    let rows = specialize(n, &|p| match p {
-                        Pattern::Case(c, inner) if c == case => Some(inner.iter().map(|p| &**p).collect()),
+                    let held = holds.types().map(|ty| replace_params(ty, &args));
+                    let tys: Vec<Ty> = held.chain(rest.iter().cloned()).collect();
+                    let n = tys.len() - rest.len();
+                    let rows = specialize(n, &|p| match (p, holds) {
+                        (Pattern::Case(c, inner), _) if c == case => {
+                            Some(inner.iter().map(|p| &**p).collect())
+                        }
+                        (Pattern::Fields(p), Holds::Fields(fields)) if p.name == *case => {
+                            Some(fields.iter().map(|(f, _)| p.field(f)).collect())
+                        }
                         _ => None,
                     });
-                    let held = holds.as_ref().map(|h| replace_params(h, &args));
-                    let tys: Vec<Ty> = held.into_iter().chain(rest.iter().cloned()).collect();
                     let mut found = self.missing_in(&rows, &tys)?;
                     let after = found.split_off(n);
-                    let value = match found.pop() {
-                        Some(inner) => format!("{case}({inner})"),
-                        None => case.to_string(),
+                    let value = match holds {
+                        Holds::Nothing => case.to_string(),
+                        Holds::One(_) => format!("{case}({})", found[0]),
+                        Holds::Fields(fields) => missing_fields(case, fields, &found),
                     };
                     Some(with(value, after))
                 })
@@ -6353,8 +6471,10 @@ impl Checker {
     fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&At<Expr>]) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
         if !defined && let Some((ty, holds)) = self.case(name) {
-            let Some(holds) = holds else {
-                return Err(format!("{name} holds no value: write just {name}"));
+            let holds = match holds {
+                Holds::One(holds) => holds,
+                Holds::Nothing => return Err(format!("{name} holds no value: write just {name}")),
+                Holds::Fields(fields) => return Err(has_fields(name, &fields)),
             };
             if args.len() != 1 {
                 return Err(format!("{name} holds one value, not {}", args.len()));
@@ -6741,9 +6861,52 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
     })
 }
 
-fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
+/// The names of `fields`: `x, y`.
+fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
     let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
-    format!("{name} has no field {field} (its fields: {})", names.join(", "))
+    names.join(", ")
+}
+
+/// Those of the fields `def` that are not in `given`, if any: `x, y`.
+fn left_out<T>(def: &[(Rc<str>, Ty)], given: &[(Rc<str>, T)]) -> Option<String> {
+    let missing: Vec<&str> = def
+        .iter()
+        .filter(|(f, _)| !given.iter().any(|(g, _)| f == g))
+        .map(|(f, _)| &**f)
+        .collect();
+    (!missing.is_empty()).then(|| missing.join(", "))
+}
+
+/// A pattern of `name` with the pattern `found` for each of its `fields`,
+/// leaving out those that match anything: `Rect { filled: true, .. }`.
+fn missing_fields(name: &str, fields: &[(Rc<str>, Ty)], found: &[String]) -> String {
+    let mut parts: Vec<String> = fields
+        .iter()
+        .zip(found)
+        .filter(|(_, value)| *value != "_")
+        .map(|((field, _), value)| format!("{field}: {value}"))
+        .collect();
+    if parts.len() < fields.len() {
+        parts.push("..".into());
+    }
+    match parts.is_empty() {
+        true => format!("{name} {{}}"),
+        false => format!("{name} {{ {} }}", parts.join(", ")),
+    }
+}
+
+/// That the case `name` has named fields, for code that makes it another
+/// way.
+fn has_fields(name: &str, fields: &[(Rc<str>, Ty)]) -> String {
+    let fields: Vec<String> = fields.iter().map(|(f, _)| format!("{f}: ...")).collect();
+    format!(
+        "{name} holds a value for each of its fields: make one with {name} {{ {} }}",
+        fields.join(", ")
+    )
+}
+
+fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
+    format!("{name} has no field {field} (its fields: {})", names_of(fields))
 }
 
 fn capitalize(name: &str) -> String {

@@ -61,7 +61,7 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, Expr, FnDef, Mutable, StmtKind, TypeBody, UnOp};
+use crate::ast::{Block, Expr, FnDef, Holds, Mutable, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -284,14 +284,36 @@ pub enum Lowered {
     Fn { closure: u32, func: u32 },
     /// A record, class or resource, or a tuple (its fields named 0, 1, ...).
     Record { ty: u32, fields: Vec<(Rc<str>, Ty)> },
-    /// An enum: the struct holding the tag, and for each case its name and,
-    /// if it holds a value, its subtype and the value's type.
+    /// An enum: the struct holding the tag, and its cases.
     Enum { base: u32, cases: Vec<Case> },
 }
 
-/// An enum's case: its name, and if it holds a value, its subtype and the
-/// value's type.
-pub type Case = (Rc<str>, Option<(u32, Ty)>);
+/// An enum's case: its name, and what it holds, if it holds anything.
+pub type Case = (Rc<str>, Option<CaseBody>);
+
+/// What a case holds: its subtype of the enum's struct has, after the
+/// tag, a field for each value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseBody {
+    /// The subtype.
+    pub ty: u32,
+    pub holds: Holds<Ty>,
+}
+
+impl CaseBody {
+    /// Each value it holds: its field in the subtype, and its type.
+    pub fn fields(&self) -> impl Iterator<Item = (u32, &Ty)> {
+        (1..).zip(self.holds.types())
+    }
+
+    /// The type of the one value it holds, if it has no named fields.
+    pub fn one(&self) -> Result<&Ty, String> {
+        match &self.holds {
+            Holds::One(ty) => Ok(ty),
+            _ => Err("a case with named fields, where one value goes".into()),
+        }
+    }
+}
 
 /// How many locals one part of `main` gets before the next part starts.
 const MAIN_PART_LOCALS: usize = 1000;
@@ -995,33 +1017,38 @@ impl<'a> Compiler<'a> {
                         // before any type they hold is lowered.
                         let mut out = Vec::new();
                         for (case, holds) in cases {
-                            let holds = holds
-                                .as_ref()
-                                .map(|t| (self.m.reserve_type(), replace_params(t, args)));
-                            out.push((case.clone(), holds));
+                            let body = (*holds != Holds::Nothing).then(|| CaseBody {
+                                ty: self.m.reserve_type(),
+                                holds: holds.map(|t| replace_params(t, args)),
+                            });
+                            out.push((case.clone(), body));
                         }
                         let lowered = Lowered::Enum {
                             base,
                             cases: out.clone(),
                         };
                         self.m.name_type(base, ty.to_string(), &["tag"]);
-                        for (case, holds) in &out {
-                            if let Some((index, _)) = holds {
-                                self.m
-                                    .name_type(*index, format!("{ty}.{case}"), &["tag", "value"]);
+                        for (case, body) in &out {
+                            if let Some(body) = body {
+                                let mut names = vec!["tag"];
+                                match &body.holds {
+                                    Holds::Fields(fields) => names.extend(fields.iter().map(|(f, _)| &**f)),
+                                    _ => names.push("value"),
+                                }
+                                self.m.name_type(body.ty, format!("{ty}.{case}"), &names);
                             }
                         }
                         self.types.insert(ty.clone(), lowered.clone());
-                        for (_, holds) in &out {
-                            if let Some((index, held)) = holds {
-                                let val = self.val(held);
+                        for (_, body) in &out {
+                            if let Some(body) = body {
+                                let mut vals = vec![field(ValType::I32, false)];
+                                for held in body.holds.types() {
+                                    vals.push(field(self.val(held), false));
+                                }
                                 self.m.define_type(
-                                    *index,
+                                    body.ty,
                                     sub(
-                                        CompositeInnerType::Struct(StructType {
-                                            fields: vec![field(ValType::I32, false), field(val, false)]
-                                                .into(),
-                                        }),
+                                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
                                         true,
                                         Some(base),
                                     ),
