@@ -168,3 +168,39 @@ fn again() {
     }
 }
 again()
+---
+// A list that can change moves to its new name, so each name sees only
+// its own list; assigning the var again gives it a new one.
+record Chunk { items: List<Int> }
+fn chunks(xs: List<Int>, size: Int) -> List<Chunk> {
+    var out = []
+    var row = []
+    for x in xs {
+        row.push(x)
+        if row.len() == size {
+            out.push(Chunk { items: row })
+            row = []
+        }
+    }
+    if row.len() > 0 {
+        out.push(Chunk { items: row })
+    }
+    out
+}
+fn take_all(own xs: List<Int>) -> List<Int> {
+    xs.push(0)
+    xs
+}
+let cs = chunks([1, 2, 3, 4, 5], 2)
+for c in cs {
+    print(c.items)
+}
+fn hand_over() {
+    var built = [7]
+    built.push(8)
+    let kept = take_all(built)
+    built = [9]
+    built.push(10)
+    print(kept, built)
+}
+hand_over()

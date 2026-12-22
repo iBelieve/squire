@@ -4,4 +4,4 @@ var points: List<Point> = []
 
 pub fn keep(p: Point) { points.push(p) }
 
-pub fn kept() -> List<Point> { points }
+pub fn kept() -> List<Point> { list(points) }
