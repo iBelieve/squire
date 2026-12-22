@@ -75,11 +75,12 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, StmtKind};
+use crate::ast::{Block, Expr, Node, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
-use crate::package::{Read, Source, Wrong};
+use crate::lexer::Pos;
+use crate::package::{Faked, Read, Source, Wrong};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
@@ -91,6 +92,10 @@ use std::rc::Rc;
 /// The function the generated code calls an import through:
 /// `__host(index, args...)`. Code in the file cannot call it.
 pub const HOST: &str = "__host";
+
+/// The line that the code generated for a world's imports is on, where it
+/// is in one block with the file's own: past every line of any file.
+pub(crate) const IMPORTS_LINE: u32 = 1 << 30;
 
 /// A module's world, in Squire's terms: its types and functions, with the
 /// file.
@@ -696,7 +701,7 @@ pub fn world_of(source: &str) -> Result<(String, String), String> {
 
 impl Descriptor {
     /// The names its imports define in Squire: types and interfaces.
-    fn world_names(&self) -> HashSet<String> {
+    pub(crate) fn world_names(&self) -> HashSet<String> {
         let interfaces = self.imports.iter().filter_map(|f| f.interface.as_deref());
         let types = self.types.iter().map(|t| t.name().to_string());
         interfaces
@@ -899,6 +904,34 @@ impl Descriptor {
         Ty::func(params, ret)
     }
 
+    /// The global name of the import `func` in the file: `wait_for`,
+    /// `Counter.add`, or `Clock.now`, a function of an interface.
+    pub fn import_name(&self, func: &Func) -> String {
+        match (&func.interface, func.kind) {
+            (Some(interface), FuncKind::Free) => format!("{}.{}", type_name(interface), func.name),
+            _ => func.squire_name(self),
+        }
+    }
+
+    /// Whether one of `fakes` stands in for what the import `func` is part
+    /// of, its interface or its resource, whether it has the function or
+    /// not.
+    pub(crate) fn has_fake(&self, func: &Func, fakes: &[Faked]) -> bool {
+        match (func.kind.resource(), &func.interface) {
+            (Some(t), _) => faked_type(fakes, self.types[t as usize].name()),
+            (None, Some(interface)) => fakes.iter().any(|f| *f.name == *type_name(interface)),
+            (None, None) => false,
+        }
+    }
+
+    /// Whether one of `fakes` stands in for the import `func`. With a
+    /// resource goes its drop: the fake's resource has its own, or none.
+    fn is_faked(&self, func: &Func, fakes: &[Faked]) -> bool {
+        let name = self.import_name(func);
+        fakes.iter().any(|f| f.fns.iter().any(|(n, _)| **n == *name))
+            || matches!(func.kind, FuncKind::Drop(t) if faked_type(fakes, self.types[t as usize].name()))
+    }
+
     /// The Squire code that defines the world's types and imports: each
     /// imported interface is a type (a record with no fields), and each of
     /// its functions a static function of that type. The interface is not
@@ -906,7 +939,9 @@ impl Descriptor {
     /// Squire resource holding its handle, its functions its methods and
     /// static functions, and its drop the handle's. An exported resource
     /// is the file's to define.
-    pub fn preamble(&self) -> Result<String, String> {
+    ///
+    /// What `fakes` define is left out: it is in the file.
+    pub fn preamble(&self, fakes: &[Faked]) -> Result<String, String> {
         self.check_resources()?;
         let mut out = String::new();
         let mut names = BTreeSet::new();
@@ -923,6 +958,9 @@ impl Descriptor {
                 continue;
             }
             taken(def.name())?;
+            if faked_type(fakes, def.name()) {
+                continue;
+            }
             // A package file defines its exports' types itself.
             if self.defined.iter().any(|d| d == def.name()) {
                 continue;
@@ -963,6 +1001,16 @@ impl Descriptor {
         }
         let mut interfaces = BTreeSet::new();
         for (index, func) in self.imports.iter().enumerate() {
+            if let (Some(interface), None) = (&func.interface, func.kind.resource())
+                && interfaces.insert(interface.clone())
+            {
+                let ty = type_name(interface);
+                taken(&ty)?;
+                _ = writeln!(out, "record {ty} {{}}");
+            }
+            if self.is_faked(func, fakes) {
+                continue;
+            }
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
             // A method's first parameter is `self`.
             let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
@@ -1015,10 +1063,6 @@ impl Descriptor {
                 }
                 (Some(interface), None) => {
                     let ty = type_name(interface);
-                    if interfaces.insert(interface.clone()) {
-                        taken(&ty)?;
-                        _ = writeln!(out, "record {ty} {{}}");
-                    }
                     _ = writeln!(
                         out,
                         "fn {ty}.{}({}){ret} {{ {call} }}",
@@ -1034,6 +1078,13 @@ impl Descriptor {
         }
         Ok(out)
     }
+}
+
+/// Whether one of `fakes` defines the world's type `name`: its interface's,
+/// or one that comes along with it from another (`Buffer` with a `Device`
+/// whose queues take buffers).
+fn faked_type(fakes: &[Faked], name: &str) -> bool {
+    fakes.iter().any(|f| f.types.iter().any(|t| *t.name == *name))
 }
 
 /// A Squire file, checked against its world, ready to run.
@@ -1255,6 +1306,9 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// `desc`'s own code, as parsed (its file after the lines naming what it
 /// is, with a package file's contracts written out) and checked; or its
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
+///
+/// A file with fakes is checked twice: as it builds, and if that has no
+/// errors, as its tests run.
 pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
     // The `todo()`s, placed in the file as the person sees it.
     let read = desc
@@ -1277,7 +1331,16 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
         Ok(mut checked) => {
             let program = checked.blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
-            let todos = todos();
+            let mut todos = todos();
+            // Without its fakes and the tests that use them, the code is
+            // what a build takes. With them, it has to check too.
+            if read.has_fakes && read.fakes.is_empty() {
+                let tests = Descriptor {
+                    source: desc.source.for_tests(),
+                    ..desc.clone()
+                };
+                todos = checked_file(&tests)?.todos;
+            }
             return Ok(crate::diag::Checked {
                 source: read.text,
                 program,
@@ -1328,54 +1391,189 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
         }
     }
     for func in &desc.exports {
-        let want = Scheme::mono(desc.fn_type(func));
         let name = desc.export_name(func);
-        let defined = checker.globals().get(name.as_str());
-        let ok = defined.is_some_and(|g| {
-            g.kind == Kind::Fn
-                && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
-                && g.scheme.params.is_empty()
-                && g.static_fn == desc.export_is_static(func)
-        });
-        if !ok {
-            let found = match defined {
-                Some(g) => format!(", not {}", g.scheme),
-                None => String::new(),
-            };
-            let what = match func.kind {
-                FuncKind::Method(_) => format!("a method fn {name}(self, ...)"),
-                _ if desc.export_is_static(func) => format!("a static function fn {name}(...)"),
-                _ => format!("a function {name}"),
-            };
-            return Err(Found::Message(format!(
-                "the world exports {name}, so the file needs {what} : {want}{found}"
-            )));
-        }
-        // What the world moves in, the function takes (`own`); what it
-        // lends, it borrows.
-        let owns = &defined.expect("checked").owns;
-        for (i, param) in func.params.iter().enumerate() {
-            let ty = desc.squire_type(param);
-            let moves = !matches!(param, AbiType::Borrow(_)) && checker.affine(&ty);
-            let own = owns.get(i).copied().unwrap_or(false);
-            if moves != own {
-                let n = i + 1;
-                return Err(Found::Message(match moves {
-                    true => format!("the world gives {name} its parameter {n} for good: mark it own"),
-                    false => format!("the world lends {name} its parameter {n}: it cannot be own"),
-                }));
+        let is_static = desc.export_is_static(func);
+        let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
+            continue;
+        };
+        return Err(Found::Message(match misfit {
+            Misfit::Type { want, found } => {
+                let what = match func.kind {
+                    FuncKind::Method(_) => format!("a method fn {name}(self, ...)"),
+                    _ if is_static => format!("a static function fn {name}(...)"),
+                    _ => format!("a function {name}"),
+                };
+                format!("the world exports {name}, so the file needs {what} : {want}{found}")
             }
-        }
-        if !func.is_async
-            && let Some(g) = defined
-            && g.scheme.suspends()
-        {
-            return Err(Found::Message(format!(
+            Misfit::Lends(n) => format!("the world gives {name} its parameter {n} for good: mark it own"),
+            Misfit::Owns(n) => format!("the world lends {name} its parameter {n}: it cannot be own"),
+            Misfit::Suspends => format!(
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
-            )));
-        }
+            ),
+        }));
     }
     Ok(Checked { blocks })
+}
+
+/// How a function is not what the world says it is.
+enum Misfit {
+    /// Its type, or it is no function, or a method and not a static one:
+    /// the type it has to have, and `, not ...` with what it is.
+    Type { want: Scheme, found: String },
+    /// It borrows this parameter (from 1), which is given for good.
+    Lends(usize),
+    /// It takes this parameter, which is lent, for good.
+    Owns(usize),
+    /// It can suspend, and the world's is no async func.
+    Suspends,
+}
+
+/// How the file's global `name` is not the world's function `func`, if it
+/// is not.
+fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_static: bool) -> Option<Misfit> {
+    let want = Scheme::mono(desc.fn_type(func));
+    let defined = checker.globals().get(name);
+    let fits = defined.filter(|g| {
+        g.kind == Kind::Fn
+            && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
+            && g.scheme.params.is_empty()
+            && g.static_fn == is_static
+    });
+    let Some(global) = fits else {
+        let found = defined.map_or(String::new(), |g| format!(", not {}", g.scheme));
+        return Some(Misfit::Type { want, found });
+    };
+    // What the world moves in, the function takes (`own`); what it lends, it
+    // borrows.
+    for (i, param) in func.params.iter().enumerate() {
+        let moves = !matches!(param, AbiType::Borrow(_)) && checker.affine(&desc.squire_type(param));
+        match (moves, global.owns.get(i).copied().unwrap_or(false)) {
+            (true, false) => return Some(Misfit::Lends(i + 1)),
+            (false, true) => return Some(Misfit::Owns(i + 1)),
+            _ => {}
+        }
+    }
+    (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
+}
+
+/// Why `fakes` do not stand in for interfaces of `desc`'s world, before
+/// their code is checked: every reason, with its place.
+fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
+    let mut wrong = Vec::new();
+    for fake in fakes {
+        let name = &fake.name;
+        let of_it = |f: &&Func| f.interface.as_deref().is_some_and(|i| type_name(i) == **name);
+        if !desc.imports.iter().any(|f| of_it(&f)) {
+            wrong.push((
+                fake.pos,
+                format!("a fake stands in for an interface the file uses, and it uses no {name}"),
+            ));
+            continue;
+        }
+        for ty in &fake.types {
+            let of_world = desc.types.iter().find(|t| t.name() == &*ty.name);
+            let resource = matches!(of_world, Some(TypeDef::Resource { .. }));
+            let why = match (resource, ty.is_resource) {
+                (true, true) => continue,
+                (true, false) => {
+                    format!(
+                        "{0} is a resource of the interface: write resource {0} {{ ... }}",
+                        ty.name
+                    )
+                }
+                (false, _) => {
+                    format!(
+                        "the interface defines {}, and its fake uses that: leave it out here",
+                        ty.name
+                    )
+                }
+            };
+            wrong.push((ty.pos, why));
+        }
+        for func in &desc.imports {
+            let Some(resource) = func.kind.resource() else {
+                continue;
+            };
+            let resource = desc.types[resource as usize].name();
+            let called = desc.import_name(func);
+            if let Some((_, pos)) = fake.fns.iter().find(|(f, _)| **f == *called)
+                && !faked_type(fakes, resource)
+            {
+                wrong.push((
+                    *pos,
+                    format!("the fake has {called}, so it also needs the resource {resource} it hands out: resource {resource} {{ ... }}, with the fields it wants"),
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// How the functions of `fakes`, checked, are not those of the interfaces
+/// they stand in for: every one that is not, with its place.
+fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(Pos, String)> {
+    let mut wrong = Vec::new();
+    for (name, pos) in fakes.iter().flat_map(|f| &f.fns) {
+        let Some(func) = desc.imports.iter().find(|f| *desc.import_name(f) == **name) else {
+            // One of the fake's own, for the tests to call.
+            continue;
+        };
+        let is_static = !matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
+        let Some(misfit) = misfit(desc, checker, func, name, is_static) else {
+            continue;
+        };
+        wrong.push((
+            *pos,
+            match misfit {
+                Misfit::Type { want, found } => format!("the interface has {name} : {want}{found}"),
+                Misfit::Lends(n) => {
+                    format!("the interface gives {name} its parameter {n} for good: mark it own")
+                }
+                Misfit::Owns(n) => format!("the interface lends {name} its parameter {n}: it cannot be own"),
+                Misfit::Suspends => cannot_wait(name),
+            },
+        ));
+    }
+    wrong
+}
+
+/// Have the functions in `file` that stand in for async ones let other
+/// tasks run first, as a call to another component does. The others
+/// cannot wait: also every place where one does, which would otherwise show
+/// as an error of the code that calls it.
+fn wait_in_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, String)> {
+    let mut wrong = Vec::new();
+    for stmt in &mut file.stmts {
+        let StmtKind::Fn(def) = &mut stmt.kind else {
+            continue;
+        };
+        let name = def.name.clone().expect("a statement's function has a name");
+        let faked = fakes.iter().any(|f| f.fns.iter().any(|(n, _)| *n == name));
+        let Some(func) = desc.imports.iter().find(|f| *desc.import_name(f) == *name) else {
+            continue;
+        };
+        if faked && func.is_async {
+            let wait = parse("await yield_now()").expect("it parses").stmts;
+            let def = Rc::get_mut(def).expect("just parsed");
+            def.body.stmts.splice(0..0, wait);
+        } else if faked {
+            let mut waits = false;
+            crate::ast::walk(&def.body, false, &mut |node| {
+                waits |= matches!(node, Node::Expr(Expr::Await(_)));
+            });
+            if waits {
+                wrong.push((stmt.pos, cannot_wait(&name)));
+            }
+        }
+    }
+    wrong
+}
+
+/// Why the fake's function `name` cannot suspend.
+fn cannot_wait(name: &str) -> String {
+    format!(
+        "{name} suspends, but the interface has it as a func, not an async func: only an async func can wait"
+    )
 }
 
 /// Which of the functions of these global names (`Todos.add`) can
@@ -1404,9 +1602,10 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
 fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
     let Read {
         header,
-        block: file,
+        block: mut file,
         shifts,
         mut private,
+        fakes,
         ..
     } = desc.source.read(&desc.world_names()).map_err(|wrong| match all {
         true => Found::All(wrong.diagnostics()),
@@ -1420,12 +1619,38 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     if header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
-    let preamble = desc.preamble().map_err(Found::Message)?;
+    // Errors with places of their own, every one or the first.
+    let errors = |mut wrong: Vec<(Pos, String)>| {
+        wrong.sort_by_key(|(pos, _)| *pos);
+        let found = wrong
+            .into_iter()
+            .map(|(pos, message)| placed(Diagnostic::new(DiagKind::Type, pos, message)));
+        let found: Vec<Diagnostic> = found.collect();
+        match all {
+            _ if found.is_empty() => Ok(()),
+            true => Err(Found::All(found)),
+            false => Err(Found::Message(found[0].text())),
+        }
+    };
+    errors(wrong_fakes(desc, &fakes))?;
+    let mut preamble = desc.preamble(&fakes).map_err(Found::Message)?;
     let mut blocks = Vec::new();
     let generated = |text: &str, what: &'static str| match parse(text) {
         Ok(block) => Ok((block, text.to_string(), what)),
         Err(e) => Err(Found::Message(format!("syntax error in {what}: {e}\n{text}"))),
     };
+    if !fakes.is_empty() {
+        // The imports' code uses types the fakes define, and the fakes'
+        // types those of the imports, so they are checked together.
+        let (imports, _) = crate::parser::parse_file(&preamble, IMPORTS_LINE, false).map_err(|e| {
+            Found::Message(format!(
+                "syntax error in the code for the world's imports: {e}\n{preamble}"
+            ))
+        })?;
+        file.stmts.splice(0..0, imports.stmts);
+        errors(wait_in_fakes(desc, &mut file, &fakes))?;
+        preamble.clear();
+    }
     let parts = [
         generated(PRELUDE, "the prelude")?,
         generated(&preamble, "the code for the world's imports")?,
@@ -1435,7 +1660,10 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         if what.is_empty() {
             checker.private = std::mem::take(&mut private);
         }
-        checker.allow_host = !what.is_empty();
+        checker.host_lines = match what {
+            "" => IMPORTS_LINE..u32::MAX,
+            _ => 0..u32::MAX,
+        };
         checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
         // The file's top-level code runs as the instance starts.
         checker.top_never = what.is_empty().then(|| {
@@ -1454,12 +1682,13 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
                 .check_program(&block)
                 .map_err(|e| Found::Message(format!("type error in {what}: {e}\n{text}"))),
         };
-        checker.allow_host = false;
+        checker.host_lines = 0..0;
         checker.top_never = None;
         checker.top_fails = false;
         checked?;
         blocks.push(block);
     }
+    errors(fake_misfits(desc, checker, &fakes))?;
     Ok(blocks)
 }
 
@@ -1649,10 +1878,10 @@ fn all() -> List<Item> { list(items) }
         desc.exports[0].result = Some(AbiType::Named(1));
         desc.exports[1].result = None;
         let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";
-        let code = desc.preamble().unwrap();
+        let code = desc.preamble(&[]).unwrap();
         assert!(code.starts_with(shape), "{code}");
         desc.exports[1].result = Some(AbiType::List(Box::new(AbiType::Named(0))));
-        let code = desc.preamble().unwrap();
+        let code = desc.preamble(&[]).unwrap();
         let both = format!("record ShapeRect {{ wide: U32, tall: U8 }}\n{shape}");
         assert!(code.starts_with(&both), "{code}");
     }
