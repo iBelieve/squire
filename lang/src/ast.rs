@@ -344,9 +344,25 @@ pub struct FnDef {
     pub source: Rc<str>,
     /// Where it starts.
     pub pos: Pos,
+    /// The built-in it stands for, if it was written as only its name:
+    /// `u32` in `xs.iter().map(u32)`.
+    pub builtin: Option<Rc<str>>,
 }
 
 impl FnDef {
+    /// How it prints: `fn add(a, b)`, `fn(x)`, or a built-in's name.
+    pub fn shown(&self) -> String {
+        if let Some(name) = &self.builtin {
+            return name.to_string();
+        }
+        let params: Vec<&str> = self.params.iter().map(|p| &*p.name).collect();
+        let params = params.join(", ");
+        match &self.name {
+            Some(name) => format!("fn {}({params})", crate::package::own_name(name)),
+            None => format!("fn({params})"),
+        }
+    }
+
     /// A method's own name: `show` in `Point.show`.
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");

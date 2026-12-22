@@ -388,3 +388,33 @@ print(bytes(3).chunks(0).count())
 ---
 let size = -2
 print([1].iter().chunks(size).to_list())
+---
+// A built-in function passed by its name, as a function of the program is.
+print(bytes("ab").iter().map(u32).to_list(), [1, 2].iter().map(str).to_list())
+print([97, 98].iter().map(char).to_list(), "héy".chars().map(int).to_list())
+print([3, 9, 4].iter().reduce(0, max), [3, 9, 4].iter().reduce(100, min))
+[1, 2].iter().map(print).count()
+fn twice<T>(x: T, f: fn(T) -> T) -> T {
+    await f(await f(x))
+}
+fn show(f: fn(Int) -> Str) {
+    print(await f(7))
+    print(f)
+}
+print(twice(-3, int))
+show(str)
+for values in bytes([u8(1), 2, 3]).iter().map(u32).chunks(2) {
+    print(values)
+}
+// A parameter or a loop's variable may have such a name: then it is that.
+fn total(int: Int, u32: fn(Int) -> Int) -> Int {
+    print("{max(int, await [1].iter().map(u32).sum())}")
+    await [int].iter().map(u32).sum() + min(int, 100)
+}
+print(total(5, fn(str) { max(str, 3) + 1 }))
+for str in 0..2 {
+    print(max(str, 1), [str].iter().map(fn(x) { max(x, str) }).to_list())
+}
+print([4].iter().map(str).to_list())
+---
+print([1, 300].iter().map(u8).to_list())

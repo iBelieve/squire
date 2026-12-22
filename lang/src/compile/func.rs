@@ -737,7 +737,7 @@ impl FnGen {
 
         // The closure itself.
         self.emit(I::RefFunc(func));
-        self.text(c, &super::fn_text(def));
+        self.text(c, &def.shown());
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
