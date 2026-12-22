@@ -289,9 +289,21 @@ impl Drop for Claim {
     }
 }
 
-/// The most values `write32-each` writes in one call. It runs without a
-/// break (no other task runs meanwhile), so it has to be short.
+/// The most values `write32-each`, `read-bytes` and `write-bytes` move in one
+/// call. They run without a break (no other task runs meanwhile), so they
+/// have to be short.
 pub const MAX_EACH: usize = 4096;
+
+/// Fail unless the driver may read the register at `offset` of `device`.
+fn check_read(device: &Device, offset: u32) -> Result<()> {
+    if !device.register(offset)?.read {
+        bail!(
+            "{}'s driver may not read its register at {offset:#x}",
+            device.name
+        );
+    }
+    Ok(())
+}
 
 /// Whether the driver may write `value` to `register` of `device`.
 fn check_write(device: &Device, register: &Register, value: u32) -> Result<()> {
@@ -324,6 +336,19 @@ pub struct Registers;
 /// What `irq.line` handles stand for.
 pub struct Line;
 
+/// Fail unless `len` bytes are what one call of `read-bytes` or `write-bytes`
+/// moves: whole registers, and not too many.
+fn check_len(device: &Device, len: usize) -> Result<()> {
+    if !len.is_multiple_of(4) || len > 4 * MAX_EACH {
+        bail!(
+            "{}'s driver moved {len} bytes at once (whole registers of 4, and at most {})",
+            device.name,
+            4 * MAX_EACH
+        );
+    }
+    Ok(())
+}
+
 impl Guest {
     pub(crate) fn device(&self, slot: Slot) -> Result<&'static Device> {
         match self.devices.get(slot.0 as usize) {
@@ -350,12 +375,7 @@ impl mmio::Host for Guest {}
 impl mmio::HostRegisters for Guest {
     fn read32(&mut self, registers: Resource<Registers>, offset: u32) -> Result<u32> {
         let device = self.device(Slot(registers.rep()))?;
-        if !device.register(offset)?.read {
-            bail!(
-                "{}'s driver may not read its register at {offset:#x}",
-                device.name
-            );
-        }
+        check_read(device, offset)?;
         Ok(device.io()?.read32(offset))
     }
 
@@ -383,6 +403,33 @@ impl mmio::HostRegisters for Guest {
         let io = device.io()?;
         for value in values {
             io.write32(offset, value);
+        }
+        Ok(())
+    }
+
+    fn read_bytes(&mut self, registers: Resource<Registers>, offset: u32, len: u32) -> Result<Vec<u8>> {
+        let device = self.device(Slot(registers.rep()))?;
+        check_read(device, offset)?;
+        check_len(device, len as usize)?;
+        let io = device.io()?;
+        let mut data = Vec::with_capacity(len as usize);
+        for _ in 0..len / 4 {
+            data.extend(io.read32(offset).to_le_bytes());
+        }
+        Ok(data)
+    }
+
+    fn write_bytes(&mut self, registers: Resource<Registers>, offset: u32, data: Vec<u8>) -> Result<()> {
+        let device = self.device(Slot(registers.rep()))?;
+        let register = device.register(offset)?;
+        check_len(device, data.len())?;
+        let (words, _) = data.as_chunks::<4>();
+        for word in words {
+            check_write(device, register, u32::from_le_bytes(*word))?;
+        }
+        let io = device.io()?;
+        for word in words {
+            io.write32(offset, u32::from_le_bytes(*word));
         }
         Ok(())
     }

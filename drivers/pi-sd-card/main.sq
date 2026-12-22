@@ -1,0 +1,42 @@
+use @/card/Card
+
+let MAX_SECTORS = 128
+
+let card = Card.start()?
+
+provide squire:block/BlockDevice {
+    fn sectors() -> Result<U64, Str> {
+        Ok(u64(card.sectors))
+    }
+
+    fn read_only() -> Result<Bool, Str> {
+        Ok(card.read_only)
+    }
+
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> {
+        card.read(sector: int(sector), count: int(count))
+    }
+
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> {
+        card.write(int(sector), data)
+    }
+
+    fn flush() -> Result<Nil, Str> {
+        Ok(nil)
+    }
+}
+
+fn pattern(count: Int) -> Bytes {
+    var data = bytes(count * 512)
+    for i in 0..data.len() { data[i] = u8(i % 251) }
+    data
+}
+
+test "a new card" {
+    assert_eq(BlockDevice.sectors()?, u64(16_777_216))
+    for (at, count) in [(5, 1), (100, 3), (16_777_215, 1)] {
+        BlockDevice.write(u64(at), pattern(count))?
+        assert_eq(BlockDevice.read(u64(at), u32(count))?, pattern(count))
+    }
+    assert_eq(BlockDevice.read(u64(4), u32(1))?, bytes(512))
+}

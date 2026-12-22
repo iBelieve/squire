@@ -63,6 +63,7 @@ mod power_button;
 mod psci;
 mod restart;
 mod rtc;
+mod sd_card;
 mod timer;
 mod uart;
 mod uncached;

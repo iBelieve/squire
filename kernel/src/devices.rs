@@ -15,10 +15,11 @@
 //!
 //! And on a Raspberry Pi 4, its USB controller, `usb` (`pcie.rs` finds it),
 //! and its Ethernet port, `ethernet` (`network.rs`), which the kernel drives
-//! too, and the registers of its random number generator, `rng`.
+//! too, and the registers of its random number generator, `rng`, and of its
+//! SD card slot, `sd-card` (`sd_card.rs` turns it on).
 
 use crate::uncached::UncachedDma;
-use crate::{frame, gic, network, output, pcie};
+use crate::{frame, gic, network, output, pcie, sd_card};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -96,19 +97,58 @@ static RNG_REGISTERS: [Register; 5] = [
     },
 ];
 
-/// The random number generator, whose registers start here.
-struct RngRegisters(usize);
+/// What the driver of the Raspberry Pi 4's SD card slot may touch, of the
+/// registers of an SD host controller (SDHCI): send commands, move data
+/// through the controller's buffer, and set its clock and power.
+///
+/// Not where the controller puts data in memory by itself, nor the bits that
+/// make it do so: with those, the driver could read and write all of RAM. So
+/// the registers at 0 and 0x58, bit 0 of the command, and bits 3 and 4 of the
+/// control register are not here. Nor is the switch to 1.8 volts, which takes
+/// more than this controller.
+static SD_REGISTERS: [Register; 15] = [
+    // How many blocks, and of what size.
+    register(0x04, true, 0xffff_0fff),
+    // The command's argument, the command, and the answer.
+    register(0x08, true, u32::MAX),
+    register(0x0c, true, 0x3ffb_003e),
+    register(0x10, true, 0),
+    register(0x14, true, 0),
+    register(0x18, true, 0),
+    register(0x1c, true, 0),
+    // Data in and out.
+    register(0x20, true, u32::MAX),
+    // The state.
+    register(0x24, true, 0),
+    // Data lines, speed and power.
+    register(0x28, true, 0x0f06),
+    // Clocks, timeout and reset.
+    register(0x2c, true, 0x070f_ffc5),
+    // What happened, what to notice, and what raises the interrupt.
+    register(0x30, true, 0x01ff_00ff),
+    register(0x34, true, 0x01ff_00ff),
+    register(0x38, true, 0x01ff_00ff),
+    // What the controller can do.
+    register(0x40, true, 0),
+];
 
-impl DeviceIo for RngRegisters {
+const fn register(offset: u32, read: bool, write: u32) -> Register {
+    Register { offset, read, write }
+}
+
+/// Registers that a driver uses as they are, which start here.
+struct PlainRegisters(usize);
+
+impl DeviceIo for PlainRegisters {
     fn read32(&self, offset: u32) -> u32 {
-        // SAFETY: `offset` is one of RNG_REGISTERS (squire-runtime checks
-        // before calling), in the generator's MMIO region.
+        // SAFETY: `offset` is one of the registers on the device's list
+        // (squire-runtime checks before calling), in its MMIO region.
         unsafe { read_volatile((self.0 + offset as usize) as *const u32) }
     }
 
     fn write32(&self, offset: u32, value: u32) {
-        // SAFETY: as in `read32`, and `value` only has bits that
-        // RNG_REGISTERS lets the driver write.
+        // SAFETY: as in `read32`, and `value` only has bits that the list
+        // lets the driver write.
         unsafe { write_volatile((self.0 + offset as usize) as *mut u32, value) }
     }
 }
@@ -335,11 +375,31 @@ pub fn init(machine: &Machine) {
             &["dt:brcm,bcm2711-rng200"],
             Kind::Registers {
                 registers: &RNG_REGISTERS,
-                io: Box::leak(Box::new(RngRegisters(rng.start))),
+                io: Box::leak(Box::new(PlainRegisters(rng.start))),
             },
             &NoLine,
             Box::leak(Box::new(Signal::new())),
         ))));
+    }
+    if let Some(controller) = &machine.sd_controller {
+        match sd_card::init(machine, controller) {
+            Ok(()) => {
+                println!("sd-card: a slot, interrupt {}", controller.intid);
+                let signal = Box::leak(Box::new(Signal::new()));
+                devices.push(Box::leak(Box::new(Device::new(
+                    "sd-card",
+                    &["dt:brcm,bcm2711-emmc2"],
+                    Kind::Registers {
+                        registers: &SD_REGISTERS,
+                        io: Box::leak(Box::new(PlainRegisters(controller.registers.start))),
+                    },
+                    Box::leak(Box::new(GicLine(controller.intid))),
+                    signal,
+                ))));
+                irqs.push((controller.intid, signal));
+            }
+            Err(e) => println!("sd-card: {e}"),
+        }
     }
     if let Some(ethernet) = &machine.ethernet {
         match network::init(ethernet) {

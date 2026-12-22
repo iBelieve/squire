@@ -71,6 +71,14 @@ pub struct Ethernet {
     pub mac: Option<[u8; 6]>,
 }
 
+/// The controller of a Raspberry Pi 4's SD card slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdController {
+    pub registers: Range<usize>,
+    /// Its interrupt's ID at the GIC.
+    pub intid: u32,
+}
+
 impl Pcie {
     /// Where the USB controller's registers can be: the window's first
     /// MiB, where the kernel puts them. They take less.
@@ -103,6 +111,7 @@ pub struct Machine {
     pub firmware_mailbox: Option<Range<usize>>,
     pub pcie: Option<Pcie>,
     pub ethernet: Option<Ethernet>,
+    pub sd_controller: Option<SdController>,
     /// The registers of a Raspberry Pi 4's random number generator. (The tree
     /// does not say which interrupt it has.)
     pub rng: Option<Range<usize>>,
@@ -211,6 +220,12 @@ impl Machine {
                 .and_then(|node| registers(&tree, node, 0)),
             pcie: pcie(&tree),
             ethernet: ethernet(&tree),
+            sd_controller: tree.find_compatible(&["brcm,bcm2711-emmc2"]).and_then(|node| {
+                Some(SdController {
+                    registers: registers(&tree, node, 0)?,
+                    intid: gic_intid(node)?,
+                })
+            }),
             rng: tree
                 .find_compatible(&["brcm,bcm2711-rng200"])
                 .and_then(|node| registers(&tree, node, 0)),
@@ -270,6 +285,7 @@ impl Machine {
             .chain(self.pcie.iter().map(|p| p.registers.clone()))
             .chain(self.pcie.iter().map(Pcie::usb_registers))
             .chain(self.ethernet.iter().map(|e| e.registers.clone()))
+            .chain(self.sd_controller.iter().map(|c| c.registers.clone()))
             .chain(self.rng.clone())
             .chain(self.power_manager.clone())
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
@@ -545,6 +561,15 @@ mod tests {
                     t.cells("reg", &[0x4004_1000, 0x1000, 0x4004_2000, 0x2000]);
                 });
             });
+            t.node("emmc2bus", |t| {
+                t.cells("#address-cells", &[2]).cells("#size-cells", &[1]);
+                t.cells("ranges", &[0, 0x7e00_0000, 0, 0xfe00_0000, 0x180_0000]);
+                t.node("mmc@7e340000", |t| {
+                    t.text("compatible", "brcm,bcm2711-emmc2");
+                    t.cells("reg", &[0, 0x7e34_0000, 0x100]);
+                    t.cells("interrupts", &[0, 126, 4]);
+                });
+            });
             t.node("scb", |t| {
                 t.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
                 t.cells("ranges", &[0, 0x7c00_0000, 0, 0xfc00_0000, 0, 0x380_0000]);
@@ -619,6 +644,13 @@ mod tests {
                 registers: 0xfd58_0000..0xfd59_0000,
                 intid: 189,
                 mac: Some([0xdc, 0xa6, 0x32, 1, 2, 3]),
+            })
+        );
+        assert_eq!(
+            machine.sd_controller,
+            Some(SdController {
+                registers: 0xfe34_0000..0xfe34_0100,
+                intid: 158,
             })
         );
         assert_eq!(machine.rng, Some(0xfe10_4000..0xfe10_4028));
