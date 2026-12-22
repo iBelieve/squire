@@ -229,31 +229,46 @@ fake Egress {
     var open = 0
     // How many more writes it takes.
     var takes = 1000
+    // Whether it closed the connections that waited for a request, and
+    // whether it closes one as its second request comes.
+    var hung_up = false
+    var hangs_up = false
 
-    resource Connection {}
+    resource Connection { var used: Bool, var closed: Bool }
 
     fn connect(host: Str, port: U16) -> Result<Connection, Str> {
         if host != "example.com" { return Err("{host} is not granted") }
         called.push((host, port))
         open += 1
-        Ok(Connection {})
+        Ok(Connection { used: false, closed: false })
     }
 
     fn Connection.write(self, data: Bytes) -> Result<Nil, Str> {
-        if takes == 0 { return Err("the server closed the connection") }
+        if hangs_up && self.used { self.closed = true }
+        self.used = true
+        if takes == 0 || self.closed { return Err("the server closed the connection") }
         takes -= 1
         requests += data.utf8().unwrap_or("(not UTF-8)")
         Ok(nil)
     }
 
     fn Connection.read(self) -> Result<Option<Bytes>, Str> {
-        if answers.len() == 0 { return Ok(None) }
+        if answers.len() == 0 || self.closed { return Ok(None) }
         let first = answers[0]
         answers = answers.slice(1, answers.len())
         Ok(Some(bytes(first)))
     }
 
+    fn Connection.is_quiet(self) -> Bool { !hung_up && !self.closed }
+
     fn Connection.drop(self) { open -= 1 }
+
+    // Get "ok" from the fake server's `port`, in a response with `headers`.
+    fn serve_ok(port: Int, headers: Str) -> Result<Nil, Str> {
+        answers = ["HTTP/1.1 200 OK\r\n{headers}Content-Length: 2\r\n\r\nok"]
+        assert_eq(Http.get("https://example.com:{port}/")?.body, bytes("ok"))
+        Ok(nil)
+    }
 }
 
 // A clock that moves on `tick` each time it is read.
@@ -277,7 +292,8 @@ test "get asks for the page and gives the response" {
     assert_eq(response.headers.iter().map(fn(h) { "{h.name}={h.value}" }).to_list(), ["content-length=5", "x-one=1"])
     assert_eq(called, [("example.com", u16(443))])
     assert(requests.starts_with("GET /a?b HTTP/1.1\r\n"), requests)
-    assert_eq(open, 0)
+    // It waits for the next request.
+    assert_eq(open, 1)
 }
 
 test "a bad request goes nowhere" {
@@ -343,4 +359,59 @@ test "a server that never finishes is cut off" {
     }
     // It took the head, and then one piece a second.
     assert_eq(101 - answers.len(), 1 + 60)
+}
+
+test "the next request to a host goes on the same connection" {
+    Egress.serve_ok(443, "")?
+    Egress.serve_ok(443, "")?
+    assert_eq(called.len(), 1)
+    Egress.serve_ok(8443, "")?
+    assert_eq(called.len(), 2)
+}
+
+test "it keeps two connections, the latest" {
+    for port in [1, 2, 3] { Egress.serve_ok(port, "")? }
+    assert_eq(open, 2)
+    for port in [3, 2] { Egress.serve_ok(port, "")? }
+    assert_eq(called.len(), 3)
+    Egress.serve_ok(1, "")?
+    assert_eq(called.len(), 4)
+    assert_eq(open, 2)
+}
+
+test "a connection the server is done with is not kept" {
+    Egress.serve_ok(443, "Connection: close\r\n")?
+    assert_eq(open, 0)
+    // It would close before the next request got there.
+    Egress.serve_ok(443, "Keep-Alive: timeout=1\r\n")?
+    assert_eq(open, 0)
+}
+
+test "a connection kept too long, or closed since, is not used" {
+    Egress.serve_ok(443, "")?
+    time += u64(MAX_IDLE + 1) * u64(1_000_000_000)
+    Egress.serve_ok(443, "")?
+    assert_eq(called.len(), 2)
+    hung_up = true
+    Egress.serve_ok(443, "")?
+    assert_eq(called.len(), 3)
+    assert_eq(open, 1)
+}
+
+test "a request that crosses the server's close is sent again" {
+    hangs_up = true
+    Egress.serve_ok(443, "")?
+    Egress.serve_ok(443, "")?
+    assert_eq(called.len(), 2)
+}
+
+test "one that may not be repeated is not sent again" {
+    hangs_up = true
+    Egress.serve_ok(443, "")?
+    match Http.send(posted(1)) {
+        Ok(_) => assert(false, "the connection was closed"),
+        Err(e) => assert_eq(e, "the server closed the connection"),
+    }
+    assert_eq(called.len(), 1)
+    assert_eq(open, 0)
 }
