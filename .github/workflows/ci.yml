@@ -81,7 +81,7 @@ jobs:
         run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
-        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
       - name: Raspberry Pi boot server
         run: tools/pi-boot-server-test.py
       - name: doc tests

@@ -3,6 +3,7 @@ use @/directory/{Entry, entries, inode_of}
 use @/disk/{Blocks, Disk}
 use @/extents/{Run, find_run}
 use @/inode/{Inode, Kind}
+use @/journal/Journal
 use @/superblock/Superblock
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
@@ -18,12 +19,23 @@ let ROOT = 2
 pub class Volume<D: Disk> {
     superblock: Superblock,
     blocks: Blocks<D>,
+    /// None if it is only read.
+    journal: Option<Journal>,
+    /// The first error in the transaction under way, which so cannot be
+    /// committed.
+    var failed: Option<Str>,
+    /// The time that what changes gets, in seconds since 1970.
+    var now: Int,
 }
 
-/// The file system on `disk`, or why it cannot be read.
+/// The file system on `disk`, to read it, or why it cannot be read.
 pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
-    let superblock = Superblock.read(disk)?
-    Ok(Volume { superblock: superblock, blocks: Blocks(disk, size: superblock.block_size, count: superblock.blocks) })
+    Ok(volume(disk, Superblock.read(disk, false)?, None))
+}
+
+pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
+    let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks)
+    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
 }
 
 /// Its name; often it has none ("").
@@ -51,23 +63,16 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
     if number < 1 || number > layout.inodes {
         return Err("the file system is damaged: it has no inode {number}")
     }
-    let group = (number - 1) / layout.inodes_per_group
-    let index = (number - 1) % layout.inodes_per_group
+    let (block, at) = self.place_of(number)?
+    Inode.parse(number, self.blocks.block(block)?[at..at + layout.inode_size], layout.block_size)
+}
 
-    // The groups' descriptors come right after the superblock's block.
-    let per_block = layout.block_size / layout.descriptor_size
-    let descriptors = self.blocks.block(layout.first_block + 1 + group / per_block)?
-    let at = group % per_block * layout.descriptor_size
-    let table_high = if layout.descriptor_size >= 64 { int(descriptors.u32_le(at + 0x28)) << 32 } else { 0 }
-    let table = int(descriptors.u32_le(at + 0x8)) | table_high
-    if !self.blocks.has(start: table, count: 1) {
-        return Err("the file system is damaged: a block group's inodes are not on the disk")
-    }
-
+/// The block with inode `number`, one of the disk's, and where in it.
+pub fn Volume<D>.place_of(self, number: Int) -> Result<(Int, Int), Str> {
+    let layout = self.superblock
+    let (group, index) = self.group_of(number)
     let offset = index * layout.inode_size
-    let block = self.blocks.block(table + offset / layout.block_size)?
-    let start = offset % layout.block_size
-    Inode.parse(number, block[start..start + layout.inode_size], layout.block_size)
+    Ok((self.group(group)?.inode_table + offset / layout.block_size, offset % layout.block_size))
 }
 
 /// What is at `path`, names with `/` between, from the root folder; None if
@@ -122,7 +127,7 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
 
 /// The first block of `folder` from its block `from` on that is not a hole,
 /// and its number in the folder.
-fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
+pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
     if folder.kind != Folder {
         return Err("inode {folder.number} is not a folder")
     }
