@@ -739,7 +739,8 @@ static CODES: &[Code] = &[
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
                   case makes every match on it an error until it handles the new one. A pattern of a\n\
                   record or a case names every field, or ends with .. to ignore the rest. let and for\n\
-                  have no other arms, so they take apart only tuples and records.",
+                  have no other arms, so they take apart only tuples and records.\n\n\
+                  match c { '+' | '-' => \"sign\", _ => \"other\" }",
         patterns: &[
             "does not cover",
             "add an arm",
@@ -747,6 +748,15 @@ static CODES: &[Code] = &[
             "ignores nothing",
             "only what always fits",
         ],
+    },
+    Code {
+        name: "either-pattern",
+        title: "patterns between | that name different things",
+        explain: "a | b fits what either pattern fits, and the code after => cannot tell which it was, so\n\
+                  each names the same things, of the same types. Write _ for what only one has, or give\n\
+                  each an arm of its own.\n\n\
+                  match shape { Circle(n) | Square(n) => n, Rect { w, .. } => w }",
+        patterns: &["of the patterns between |", "in the patterns between |"],
     },
     Code {
         name: "endless-while-let",
@@ -757,14 +767,25 @@ static CODES: &[Code] = &[
         patterns: &["so the while let would never end"],
     },
     Code {
+        name: "pattern-always-fits",
+        title: "an if let or a let ... else whose pattern always fits",
+        explain: "if let and let ... else are for a pattern that some values do not fit. A name, or a tuple\n\
+                  or a record of names, fits them all: use a plain let.\n\n\
+                  let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
+        patterns: &["so there is no else to go to"],
+    },
+    Code {
         name: "control-flow",
         title: "return, break or continue in the wrong place",
-        explain: "return is for functions, break and continue for loops.",
+        explain: "return is for functions, break and continue for loops. The else of a let ... else\n\
+                  leaves the block by one of them.",
         patterns: &[
             "works only inside a function",
             "outside a function",
             "outside a loop",
             "cannot return early",
+            "the else of this let goes on",
+            "which its else leaves",
         ],
     },
     Code {
@@ -904,6 +925,7 @@ static CODES: &[Code] = &[
         explain: "A value's type is not the one this place needs. The message says which type was expected\n\
                   and which was found; convert with str(x), int(x), float(x) and the like.",
         patterns: &[
+            "cannot index a",
             "cannot match",
             "cannot order",
             "cannot loop over",
@@ -914,6 +936,7 @@ static CODES: &[Code] = &[
             "should return",
             "works on",
             "cannot use",
+            "so it is not a U8",
             "takes ",
             "cannot be compared",
             "cannot take",
@@ -988,6 +1011,18 @@ mod tests {
             (
                 "row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
                 "list-lent",
+            ),
+            (
+                "only some of the patterns between | name x: name it in each, or write _ for it",
+                "either-pattern",
+            ),
+            (
+                "x is a different type in the patterns between |, Int and Str: use another name in an arm of its own",
+                "either-pattern",
+            ),
+            (
+                "'é' is more than one byte, so it is not a U8: only an ASCII character can be one",
+                "type-mismatch",
             ),
             (
                 "this match does not cover None: add an arm for it",

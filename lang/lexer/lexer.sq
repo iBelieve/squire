@@ -261,7 +261,7 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         '|' => self.take_or_equals('|'),
         '<' => self.shift('<'),
         '>' => self.shift('>'),
-        _ => { return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")) }
+        _ => return Err(self.error("unexpected {described(self.source.char_at_byte(start))}"))
     }
     self.push(start, Word)
     Ok(nil)
@@ -441,26 +441,23 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
             _ => text.push_char(c),
         }
     }
-    Err(self.error(BAD_CHAR))
 }
 
 /// The code inside a string's braces, after the first; the string began at
 /// `start`.
 fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     let from = self.i
-    match code_end(self.source, from) {
-        None => Err(self.error("this string's {{ has no closing }} on its line")),
-        Some(end) => {
-            let raw = self.source.byte_slice(start: from, end)
-            let text = raw.trim()
-            if text == "" {
-                return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
-            }
-            let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
-            self.i = end + 1
-            Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
-        }
+    let Some(end) = code_end(self.source, from) else {
+        return Err(self.error("this string's {{ has no closing }} on its line"))
     }
+    let raw = self.source.byte_slice(start: from, end)
+    let text = raw.trim()
+    if text == "" {
+        return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
+    }
+    let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
+    self.i = end + 1
+    Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
 }
 
 /// Where the code that starts at `start` ends: its closing brace.
@@ -471,7 +468,7 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
     while i < end {
         let c = char(source.byte_at(i))
         match c {
-            '\n' => { return None }
+            '\n' => return None
             '{' => { depth += 1 }
             '}' => {
                 if depth == 0 {
@@ -538,10 +535,7 @@ fn shown(token: Token, source: Str) -> Str {
 }
 
 fn is_refused(source: Str) -> Bool {
-    match toks(source) {
-        Ok(_) => false,
-        Err(_) => true,
-    }
+    toks(source).is_err()
 }
 
 test "characters" {

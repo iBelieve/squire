@@ -121,9 +121,8 @@ fn Shell.take(self, editor: Editor, typed: Bytes) {
             Nothing => {}
             Echo(text) => out.push(text),
             Cancel => {
-                match self.repl {
-                    Some(repl) => repl.cancel(),
-                    None => {}
+                if let Some(repl) = self.repl {
+                    repl.cancel()
                 }
                 out.push("^C\r\n{self.prompt()}")
             }

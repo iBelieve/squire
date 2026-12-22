@@ -30,8 +30,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    Args, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos,
-    Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
+    Args, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Form, Holds, ImplDef, Pattern, Piece,
+    Pos, Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -484,6 +484,8 @@ struct LoopMoves {
     before: Moved,
     /// What was moved where it can end.
     at_breaks: Moved,
+    /// Whether it can end.
+    ends: bool,
 }
 
 /// Who lent a local its list: see [`Local::lends_list`].
@@ -514,15 +516,52 @@ impl Local {
     }
 }
 
-/// An integer literal (or pattern), whose type is known only once the
+/// What an unsolved type variable can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanBe {
+    Anything,
+    /// An integer type: an integer literal's. Left unsolved, it is `Int`.
+    Integer,
+    /// A `Char` or a `U8`: a character literal's. Left unsolved, it is
+    /// `Char`.
+    Character,
+}
+
+impl CanBe {
+    /// What a variable is if nothing says.
+    fn default(self) -> Option<Ty> {
+        match self {
+            CanBe::Anything => None,
+            CanBe::Integer => Some(Ty::Int),
+            CanBe::Character => Some(Ty::Char),
+        }
+    }
+
+    /// Whether it can be `ty`, which is no variable.
+    fn takes(self, ty: &Ty) -> bool {
+        match self {
+            CanBe::Anything => true,
+            CanBe::Integer => ty.width().is_some(),
+            CanBe::Character => matches!(ty, Ty::Char | Ty::Sized(Width::U8)),
+        }
+    }
+}
+
+/// An integer or character literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
 struct Literal {
     ty: Ty,
-    value: i128,
-    /// Where the interpreter learns its type; none for a pattern.
-    slot: Option<Rc<Cell<Width>>>,
+    value: LiteralValue,
     pos: Pos,
+}
+
+/// A literal, and where the interpreter learns its type (none for a
+/// pattern).
+enum LiteralValue {
+    Int(i128, Option<Rc<Cell<Width>>>),
+    /// A character, and whether it is a `U8`.
+    Char(char, Option<Rc<Cell<bool>>>),
 }
 
 /// The function being checked.
@@ -540,6 +579,8 @@ struct FnCtx {
     /// A list lent to a function around it that it uses (captures): the
     /// function cannot be kept, as it would keep the list.
     uses_lent: Option<Rc<str>>,
+    /// Whether a `return` in it gives a value.
+    returns: bool,
 }
 
 /// The types the compiler needs, which the checker notes as it checks
@@ -557,6 +598,8 @@ pub struct Recorded {
     /// For `x op= value`: the type of `x`, keyed by the value (a shift's
     /// may differ).
     pub targets: HashMap<*const Expr, Ty>,
+    /// Each `while true` with no `break`: nothing after it runs.
+    pub endless: HashSet<*const Expr>,
 }
 
 impl Recorded {
@@ -616,9 +659,8 @@ pub struct Checker {
     recording: Option<(Recorded, Recorded)>,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
-    /// Which type variables must be integer types: an integer literal's
-    /// type. Left unsolved, they are `Int`.
-    ints: Vec<bool>,
+    /// What each type variable can be.
+    can_be: Vec<CanBe>,
     /// The list literals checked, and where the interpreter learns
     /// whether each one's items are resources.
     lists: Vec<(Ty, Rc<Cell<bool>>)>,
@@ -856,6 +898,12 @@ impl Checker {
         }
     }
 
+    fn note_endless(&mut self, expr: &Expr) {
+        if let Some((_, now)) = &mut self.recording {
+            now.endless.insert(expr);
+        }
+    }
+
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
         let Some((mut done, now)) = self.recording.take() else {
@@ -869,6 +917,7 @@ impl Checker {
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.targets
             .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.endless.extend(now.endless);
         self.recording = Some((done, Recorded::default()));
     }
 
@@ -998,7 +1047,7 @@ impl Checker {
             // would only find more of the same.
             Ok(_) if self.collected.as_ref().is_some_and(|c| !c.is_empty()) => Err(String::new()),
             Ok((shown, used_at)) => self
-                .settle_ints()
+                .settle_literals()
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.check_awaits())
@@ -1717,7 +1766,7 @@ impl Checker {
         self.fns.clear();
         let result = self
             .expr(expr)
-            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
+            .and_then(|ty| self.settle_literals().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
         result.map_err(|message| TypeError::new(self.pos, message))
     }
@@ -1726,7 +1775,7 @@ impl Checker {
 
     fn clear_vars(&mut self) {
         self.subst.clear();
-        self.ints.clear();
+        self.can_be.clear();
         self.todo_types.clear();
         self.lists.clear();
         self.literals.clear();
@@ -1997,9 +2046,21 @@ impl Checker {
     }
 
     pub fn fresh(&mut self) -> Ty {
+        self.fresh_of(CanBe::Anything)
+    }
+
+    fn fresh_of(&mut self, can_be: CanBe) -> Ty {
         self.subst.push(None);
-        self.ints.push(false);
+        self.can_be.push(can_be);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// What `ty` can be, if it is an unknown.
+    fn can_be(&self, ty: &Ty) -> Option<CanBe> {
+        match self.resolve(ty) {
+            Ty::Var(v) => Some(self.can_be[v as usize]),
+            _ => None,
+        }
     }
 
     /// A function type of unknown effect.
@@ -2009,36 +2070,33 @@ impl Checker {
 
     /// An unknown that must be an integer type.
     pub fn fresh_int(&mut self) -> Ty {
-        let ty = self.fresh();
-        if let Ty::Var(v) = ty {
-            self.ints[v as usize] = true;
-        }
-        ty
+        self.fresh_of(CanBe::Integer)
     }
 
     /// Whether `ty` is an integer type, or an unknown that must be one.
     pub fn is_integer(&self, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Int | Ty::Sized(_) => true,
-            Ty::Var(v) => self.ints[v as usize],
-            _ => false,
-        }
+        self.is_int_var(ty) || self.resolve(ty).width().is_some()
     }
 
-    /// `ty` with its outermost variable solved, where an integer unknown
-    /// must be decided now (for its methods, say): it is `Int`.
+    /// Whether `ty` is `Char`, or a character literal's type.
+    pub fn is_char(&self, ty: &Ty) -> bool {
+        self.can_be(ty) == Some(CanBe::Character) || self.resolve(ty) == Ty::Char
+    }
+
+    /// `ty` with its outermost variable solved, where a literal's type
+    /// must be decided now (for its methods, say): it is `Int` or `Char`.
     pub fn concrete(&mut self, ty: &Ty) -> Ty {
         if let Ty::Var(v) = self.resolve(ty)
-            && self.ints[v as usize]
+            && let Some(ty) = self.can_be[v as usize].default()
         {
-            self.subst[v as usize] = Some(Ty::Int);
+            self.subst[v as usize] = Some(ty);
         }
         self.resolve(ty)
     }
 
     /// Whether `ty` is an unknown that must be an integer type.
     pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+        self.can_be(ty) == Some(CanBe::Integer)
     }
 
     /// An integer literal `value`, of a type to be inferred.
@@ -2046,19 +2104,30 @@ impl Checker {
         let ty = self.fresh_int();
         self.literals.push(Literal {
             ty: ty.clone(),
-            value,
-            slot: slot.cloned(),
+            value: LiteralValue::Int(value, slot.cloned()),
             pos: self.pos,
         });
         ty
     }
 
-    /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, `todo()`'s are `Nil`, and each literal must fit its type.
-    fn settle_ints(&mut self) -> Checked<()> {
+    /// The character literal `c`, of a type to be inferred: `slot` learns
+    /// whether it is a `U8`.
+    fn char_literal(&mut self, c: char, slot: Option<&Rc<Cell<bool>>>) -> Ty {
+        let ty = self.fresh_of(CanBe::Character);
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value: LiteralValue::Char(c, slot.cloned()),
+            pos: self.pos,
+        });
+        ty
+    }
+
+    /// Once everything is checked: literals' types left unsolved are `Int`
+    /// or `Char`, `todo()`'s are `Nil`, and each literal must fit its type.
+    fn settle_literals(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
-            if self.ints[v] && self.subst[v].is_none() {
-                self.subst[v] = Some(Ty::Int);
+            if self.subst[v].is_none() {
+                self.subst[v] = self.can_be[v].default();
             }
         }
         for ty in std::mem::take(&mut self.todo_types) {
@@ -2070,21 +2139,36 @@ impl Checker {
             let Some(width) = self.resolve(&literal.ty).width() else {
                 continue;
             };
-            if !width.fits(literal.value) {
+            let (value, slot) = match &literal.value {
+                LiteralValue::Int(value, slot) => (*value, slot),
+                LiteralValue::Char(c, slot) => {
+                    if !c.is_ascii() {
+                        self.pos = literal.pos;
+                        return Err(format!(
+                            "{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one"
+                        ));
+                    }
+                    if let Some(slot) = slot {
+                        slot.set(true);
+                    }
+                    continue;
+                }
+            };
+            if !width.fits(value) {
                 self.pos = literal.pos;
-                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(value)) {
                     Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
                     _ => String::new(),
                 };
                 return Err(format!(
                     "{} does not fit in {} ({} to {}){hint}",
-                    literal.value,
+                    value,
                     width.a_name(),
                     width.min(),
                     width.max()
                 ));
             }
-            if let Some(slot) = &literal.slot {
+            if let Some(slot) = slot {
                 slot.set(width);
             }
         }
@@ -2146,7 +2230,7 @@ impl Checker {
     /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Iter(item, eff) => Ty::iter_eff(
                 self.zonk(&item),
@@ -2173,7 +2257,7 @@ impl Checker {
     /// parameters' nodes as those parameters and its own effect's as `own`.
     fn generalize(&self, ty: &Ty, g: &Generalizing) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.generalize(&item, g), self.generalize_eff(eff, g)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
@@ -2224,13 +2308,17 @@ impl Checker {
                 if self.occurs(*v, ty) {
                     return false;
                 }
-                if self.ints[*v as usize] {
-                    match ty {
-                        // The other unknown must be an integer too.
-                        Ty::Var(w) => self.ints[*w as usize] = true,
-                        Ty::Int | Ty::Sized(_) => {}
+                let can_be = self.can_be[*v as usize];
+                match ty {
+                    // The other unknown can be only what both can.
+                    Ty::Var(w) => match (can_be, self.can_be[*w as usize]) {
+                        (CanBe::Anything, _) => {}
+                        (_, CanBe::Anything) => self.can_be[*w as usize] = can_be,
+                        (a, b) if a == b => {}
                         _ => return false,
-                    }
+                    },
+                    ty if !can_be.takes(ty) => return false,
+                    _ => {}
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -2861,7 +2949,9 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
+                StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => {
+                    pattern.names()
+                }
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
@@ -4608,21 +4698,25 @@ impl Checker {
             outside: self.scopes.len(),
             before,
             at_breaks: Moved::new(),
+            ends: false,
         });
         let result = body(self, head);
         let LoopMoves {
             outside,
             before,
             at_breaks,
+            ends,
         } = self.loops_moved.pop().expect("pushed");
         result?;
         // A body that always leaves does not go round again.
         if !self.diverges {
             self.not_moved_again(outside, &before)?;
         }
-        // What follows runs from where the loop ended.
-        self.moved = at_breaks;
-        self.diverges = false;
+        // What follows runs from where the loop ended. After one that does
+        // not end, only code that did not run it (what comes after a closure
+        // holding it, say): what was moved before it still is.
+        self.moved = if ends { at_breaks } else { before };
+        self.diverges = !ends;
         Ok(())
     }
 
@@ -4631,6 +4725,7 @@ impl Checker {
     fn loop_can_end(&mut self) {
         let moved = self.moved.clone();
         if let Some(this) = self.loops_moved.last_mut() {
+            this.ends = true;
             let outside = this.outside;
             add_moves(
                 &mut this.at_breaks,
@@ -4906,10 +5001,10 @@ impl Checker {
     /// takes, is not `Nil`: a result dropped by mistake (an error from a
     /// save, say). `let _ = f()` drops one on purpose.
     fn not_dropped(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
-        let ty = match self.is_int_var(ty) {
-            true => Ty::Int,
-            false => self.resolve_deep(ty),
-        };
+        let ty = self
+            .can_be(ty)
+            .and_then(CanBe::default)
+            .unwrap_or_else(|| self.resolve_deep(ty));
         if holds_nothing(&ty) {
             return Ok(());
         }
@@ -5128,42 +5223,28 @@ impl Checker {
                 Ok(Ty::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
-                let ty = self.expr(value)?;
-                // Taking apart a lent variable lends its parts, as a
-                // match on it does. A global's or a field's resources
-                // would be lent for the rest of the block: match on it.
-                let lends = match &value.node {
-                    Expr::Var(name) => match self.local_at(name) {
-                        Some((_, local)) => local.lent,
-                        None => !self.scopes.is_empty(),
-                    },
-                    value => is_place(value),
-                };
-                if lends
-                    && self.affine(&ty)
-                    && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
-                {
-                    return Err(format!(
-                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
-                        if matches!(&value.node, Expr::Var(_)) {
-                            "global"
-                        } else {
-                            "field"
-                        }
-                    ));
-                }
-                if !lends {
-                    self.consume(value, &ty)?;
-                }
+                let (ty, lends) = self.unpacked(value)?;
                 self.always_fits(pattern)?;
-                self.pattern(pattern, &ty)?;
-                if lends && let Some(scope) = self.scopes.last_mut() {
-                    for name in pattern.names() {
-                        if let Some(local) = scope.get_mut(name) {
-                            local.lent = true;
-                        }
-                    }
+                self.names_of(pattern, &ty, lends)?;
+                Ok(Ty::Nil)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (ty, lends) = self.unpacked(value)?;
+                // It leaves, so what it moves does not count after it.
+                let moved = self.moved.clone();
+                self.diverges = false;
+                self.block(otherwise)?;
+                if !self.diverges && !ends_in_todo(otherwise) {
+                    self.pos = pattern.pos;
+                    return Err(
+                        "the else of this let goes on, with no value for its names: end it with return, break or continue".into(),
+                    );
                 }
+                self.diverges = false;
+                self.moved = moved;
+                self.pos = pattern.pos;
+                self.names_of(pattern, &ty, lends)?;
+                self.may_not_fit(pattern, &ty)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
@@ -5334,6 +5415,9 @@ impl Checker {
                 }
                 match value {
                     Some(value) => {
+                        if let Some(f) = self.fns.last_mut() {
+                            f.returns = true;
+                        }
                         self.expect(value, &ret, "the returned value")?;
                         self.consume(value, &ret)?;
                     }
@@ -5455,6 +5539,7 @@ impl Checker {
             base: self.scopes.len(),
             yields: yields.clone(),
             uses_lent: None,
+            returns: false,
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -5481,9 +5566,11 @@ impl Checker {
             .block_in_scope(&def.body)
             .and_then(|ty| self.list_returned(&def.body, &ty).map(|()| ty));
         self.walked = walked;
-        self.diverges = diverges;
+        let endless = std::mem::replace(&mut self.diverges, diverges);
         self.pop_scope(body.is_ok());
-        self.last_fn_lent = self.fns.pop().and_then(|f| f.uses_lent);
+        let ctx = self.fns.pop();
+        let returns = ctx.as_ref().is_some_and(|f| f.returns);
+        self.last_fn_lent = ctx.and_then(|f| f.uses_lent);
         self.under = under;
         let body = body?;
         if yields.is_some() {
@@ -5514,6 +5601,10 @@ impl Checker {
                 Eff::Params(_) => self.effects.flag(own, why)?,
             }
             return Ok(());
+        }
+        // It never gives a value, and nothing says what it would be.
+        if endless && !returns && matches!(self.resolve(&ret), Ty::Var(_)) {
+            self.unify(&ret, &Ty::Nil);
         }
         if !self.unify(&body, &ret) {
             self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
@@ -5654,7 +5745,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
-            Expr::Char(_) => Ty::Char,
+            Expr::Char(c, byte) => self.char_literal(*c, Some(byte)),
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -5690,7 +5781,7 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                match (op, self.resolve(&ty)) {
+                match (op, self.concrete(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
                     (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
                     (UnOp::Neg, Ty::Sized(w)) => {
@@ -5725,10 +5816,10 @@ impl Checker {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
+                            ty if self.is_ordered(&ty) => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
-                            ty if self.is_ordered(&ty) => Ty::Bool,
                             ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
                             ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
                         }
@@ -5739,7 +5830,15 @@ impl Checker {
             Expr::And(left, right) | Expr::Or(left, right) => {
                 let op = if matches!(expr, Expr::And(..)) { "&&" } else { "||" };
                 self.expect(left, &Ty::Bool, &format!("the left of {op}"))?;
+                // The right may not run: if it leaves, what follows ran only
+                // the left.
+                let (diverges, moved) = (self.diverges, self.moved.clone());
+                self.diverges = false;
                 self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                if self.diverges {
+                    self.moved = moved;
+                }
+                self.diverges = diverges;
                 Ty::Bool
             }
             Expr::Range(start, end) => {
@@ -5794,7 +5893,7 @@ impl Checker {
                     return Ok(value);
                 }
                 self.expect(index, &Ty::Int, "the index")?;
-                match self.resolve(&base_ty) {
+                match self.concrete(&base_ty) {
                     // A list made just for this would end, with its
                     // resources, as soon as one is read.
                     Ty::List(item) if !is_place(base) && self.affine(&item) => {
@@ -5859,7 +5958,14 @@ impl Checker {
                         c.block_value_unused(body, &ty)
                     },
                 )?;
-                Ty::Nil
+                match self.diverges {
+                    // Nothing after it runs: it fits any type.
+                    true => {
+                        self.note_endless(expr);
+                        self.fresh()
+                    }
+                    false => Ty::Nil,
+                }
             }
             Expr::WhileLet(pattern, value, body) => {
                 self.loop_body(|c| c.subject(value), |c, (ty, lends)| {
@@ -5883,7 +5989,7 @@ impl Checker {
                 let iter_ty = self.loop_head(iter)?;
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
-                let item = match self.resolve(&iter_ty) {
+                let item = match self.concrete(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
@@ -6001,14 +6107,22 @@ impl Checker {
                 Ty::tuple(tys)
             }
             Expr::Field(base, field) => self.field(base, field)?,
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, form) => {
                 let (subject_ty, lends) = self.subject(subject)?;
                 let result = self.fresh();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    let what = "this match's arm";
+                    let what = match form {
+                        Form::Match => "this match's arm",
+                        Form::IfLet | Form::IfLetElse => "this if let",
+                    };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         let ty = c.expr(&arm.body)?;
+                        // Without an else, nothing takes the value.
+                        if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
+                            c.block_value_unused(body, &ty)?;
+                            return Ok(Ty::Nil);
+                        }
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
                     })
@@ -6016,12 +6130,20 @@ impl Checker {
                 for (arm, ty) in arms.iter().zip(tys) {
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
-                        return Err(format!(
-                            "the arms of this match give different types, {} and {}: end them all with the same type",
-                            self.display(&result),
-                            self.display(&ty)
-                        ));
+                        let (first, second) = (self.display(&result), self.display(&ty));
+                        return Err(match form {
+                            Form::Match => format!(
+                                "the arms of this match give different types, {first} and {second}: end them all with the same type"
+                            ),
+                            Form::IfLet | Form::IfLetElse => format!(
+                                "the branches of this if give different types, {first} and {second}: end both with the same type"
+                            ),
+                        });
                     }
+                }
+                if *form != Form::Match {
+                    self.pos = arms[0].pos;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty)?;
                 }
                 let patterns: Vec<&Pattern> = arms.iter().map(|a| &a.pattern).collect();
                 match self.missing(&patterns, &subject_ty).as_deref() {
@@ -6325,7 +6447,10 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
-            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
+            Pattern::Char(c) => {
+                let char = self.char_literal(*c, None);
+                literal(self, char, format!("{c:?}"))
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -6369,7 +6494,45 @@ impl Checker {
                 }
                 Ok(())
             }
+            Pattern::Or(either) => self.either(either, ty),
         }
+    }
+
+    /// Check the patterns `either` of a [`Pattern::Or`] as
+    /// [`Self::pattern`]: whichever fits, the same names are defined.
+    fn either(&mut self, either: &[Pattern], ty: &Ty) -> Checked<()> {
+        let mut scopes = Vec::with_capacity(either.len());
+        for pattern in either {
+            self.scopes.push(HashMap::new());
+            let checked = self.pattern(pattern, ty);
+            let scope = self.scopes.pop().expect("the pattern's");
+            checked?;
+            scopes.push(scope);
+        }
+        for name in either.iter().flat_map(Pattern::names) {
+            if !scopes.iter().all(|scope| scope.contains_key(name)) {
+                return Err(format!(
+                    "only some of the patterns between | name {name}: name it in each, or write _ for it"
+                ));
+            }
+        }
+        let mut scopes = scopes.into_iter();
+        let first = scopes.next().expect("two or more patterns");
+        for scope in scopes {
+            for name in either[0].names() {
+                if !self.unify(&first[name].ty, &scope[name].ty) {
+                    return Err(format!(
+                        "{name} is a different type in the patterns between |, {} and {}: use another name in an arm of its own",
+                        self.display(&first[name].ty),
+                        self.display(&scope[name].ty)
+                    ));
+                }
+            }
+        }
+        for name in either[0].names() {
+            self.define(name, first[name].ty.clone(), Kind::Let)?;
+        }
+        Ok(())
     }
 
     /// Fail if the pattern of a `let` or a `for` names a case: a value may be
@@ -6388,6 +6551,18 @@ impl Checker {
                 fields.iter().try_for_each(|(_, p)| self.always_fits(p))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Fail if `pattern`, an `if let`'s or a `let ... else`'s, fits every
+    /// value of `ty`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+        match self.missing(&[pattern], ty) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "this pattern fits every {}, so there is no else to go to: use a plain let",
+                self.display(ty)
+            )),
         }
     }
 
@@ -6478,6 +6653,14 @@ impl Checker {
         let Some((ty, rest)) = tys.split_first() else {
             return rows.is_empty().then(Vec::new);
         };
+        // A row for each pattern between |s.
+        let mut either = Vec::with_capacity(rows.len());
+        for row in rows {
+            each_of(row[0], &mut |head| {
+                either.push(std::iter::once(head).chain(row[1..].iter().copied()).collect());
+            });
+        }
+        let rows: &[Vec<&Pattern>] = &either;
         if rows.is_empty() {
             return Some(vec!["_".into(); tys.len()]);
         }
@@ -6568,6 +6751,53 @@ impl Checker {
                 self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
         }
+    }
+
+    /// The type of what a `let` takes apart, and whether it only looks at
+    /// it.
+    fn unpacked(&mut self, value: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(value)?;
+        // Taking apart a lent variable lends its parts, as a
+        // match on it does. A global's or a field's resources
+        // would be lent for the rest of the block: match on it.
+        let lends = match &value.node {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) => local.lent,
+                None => !self.scopes.is_empty(),
+            },
+            value => is_place(value),
+        };
+        if lends
+            && self.affine(&ty)
+            && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
+        {
+            return Err(format!(
+                "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                if matches!(&value.node, Expr::Var(_)) {
+                    "global"
+                } else {
+                    "field"
+                }
+            ));
+        }
+        if !lends {
+            self.consume(value, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Define the names of a `let`'s `pattern`, taking apart a value of
+    /// type `ty`, lent if `lends`.
+    fn names_of(&mut self, pattern: &Pattern, ty: &Ty, lends: bool) -> Checked<()> {
+        self.pattern(pattern, ty)?;
+        if lends && let Some(scope) = self.scopes.last_mut() {
+            for name in pattern.names() {
+                if let Some(local) = scope.get_mut(name) {
+                    local.lent = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn in_loop(&mut self, f: impl FnOnce(&mut Self) -> Checked<Ty>) -> Checked<Ty> {
@@ -6667,18 +6897,17 @@ impl Checker {
         );
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // How far to shift can be any integer.
-            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+            let int = self.fresh_int();
+            if !self.unify(r, &int) {
                 return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
             }
-            let int = self.fresh_int();
-            self.unify(r, &int);
         } else {
             self.same(op, l, r)?;
         }
         if self.is_integer(l) {
             return Ok(self.resolve(l));
         }
-        match (op, self.resolve(l)) {
+        match (op, self.concrete(l)) {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
@@ -7251,7 +7480,7 @@ impl Checker {
         owns: &[bool],
         slots: &Slots,
     ) -> Checked<Ty> {
-        let ty = match self.resolve(ty) {
+        let ty = match self.concrete(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
                 let ret = self.fresh();
@@ -7449,11 +7678,19 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The globals a `let` or `fn` statement defines.
+/// Whether `block` ends by calling `todo`, which stops the program.
+fn ends_in_todo(block: &Block) -> bool {
+    matches!(
+        block.stmts.last().map(|stmt| &stmt.kind),
+        Some(StmtKind::Expr(At { node: Expr::Call(f, ..), .. })) if matches!(&f.node, Expr::Var(name) if &**name == "todo")
+    )
+}
+
+/// The names a `let` or `fn` statement defines.
 fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
         StmtKind::Let(name, ..) => vec![name],
-        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),
     }
@@ -7523,11 +7760,20 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             }
             all
         }
-        Expr::Match(_, arms) => arms
+        Expr::Match(_, arms, _) => arms
             .iter()
             .flat_map(|arm| outside(tails(&arm.body), &arm.pattern.names()))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Call `f` with each pattern between `|`s in `pattern`, or with
+/// `pattern` itself.
+fn each_of<'a>(pattern: &'a Pattern, f: &mut impl FnMut(&'a Pattern)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| each_of(p, f)),
+        pattern => f(pattern),
     }
 }
 

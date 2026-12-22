@@ -2143,7 +2143,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2464,6 +2464,232 @@ fn static_functions() {
         ]),
         ["Point : Int"]
     );
+}
+
+#[test]
+fn if_let_and_let_else_try_a_pattern() {
+    for (code, want) in [
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { 0 } }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
+            "f : fn(Option<Int>)",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return 0 }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { todo() }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { while true { print(1) } }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x\nelse { return 0 }\nn }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { \"none\" } }",
+            "type error: the branches of this if give different types, Int and Str: end both with the same type",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { n } }",
+            "type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let y = x { 1 } else { 0 } }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let y = x else { return 0 }; 1 }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: (Int, Int)) -> Int { let (a, b) = x else { return 0 }; a + b }",
+            "type error: this pattern fits every (Int, Int), so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { print(1) }; n }",
+            "type error: the else of this let goes on, with no value for its names: end it with return, break or continue",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return n }; n }",
+            "type error: n is not defined",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x; n }",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
+        ),
+        (
+            "let Some(n) = Some(1) else { print(1) }",
+            "syntax error: let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { var Some(n) = x else { return 0 }; n }",
+            "syntax error: var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a",
+        ),
+    ] {
+        assert_eq!(eval(&[code]), [want], "{code}");
+    }
+    // A resource it names is the block's, and what its else moves is not
+    // moved after it.
+    for (code, want) in [
+        (
+            "fn f(own a: File, x: Option<Int>) -> Str { let Some(_) = x else { end(a); return \"\" }; a.name }",
+            "f : fn(File, Option<Int>) -> Str",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Str { let Some(f) = a else { return \"\" }; end(f); f.name }",
+            "type error: f was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let lines = ["resource File { name: Str }", "fn end(own f: File) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
+}
+
+#[test]
+fn an_arm_takes_several_patterns() {
+    let shape = "enum Shape { Dot, Circle(Int), Square(Int), Named(Str) }";
+    let run = |code: &str| {
+        eval(&[
+            shape,
+            &format!("fn f(s: Shape) -> Int {{ match s {{ {code} }} }}"),
+        ])
+    };
+    let f = "f : fn(Shape) -> Int";
+    assert_eq!(run("Dot | Named(_) => 0, Circle(n) | Square(n) => n"), [f]);
+    // Every case still has to be there.
+    assert_eq!(
+        run("Dot | Circle(_) => 0, Named(_) => 1"),
+        ["type error: this match does not cover Square(_): add an arm for it"]
+    );
+    assert_eq!(
+        run("Dot | Named(_) | Circle(1 | 2) | Square(_) => 0"),
+        ["type error: this match does not cover Circle(_): add an arm for it"]
+    );
+    // Each names the same things.
+    let some = |name: &str| {
+        format!(
+            "type error: only some of the patterns between | name {name}: name it in each, or write _ for it"
+        )
+    };
+    assert_eq!(
+        run("Dot | Circle(n) | Square(n) => n, Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(m) => n, Dot | Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) | Named(n) => 1, Dot => 0"),
+        [
+            "type error: n is a different type in the patterns between |, Int and Str: use another name in an arm of its own"
+        ]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) => 1, Dot | Named(_) => 0"),
+        ["type error: n is never used: use it, delete it, or name it _n"]
+    );
+    assert_eq!(
+        eval(&["match (1, 2) { (x, 1 | x) => x, _ => 0 }"]),
+        ["type error: x is already defined on line 1: pick another name for this one"]
+    );
+    // Tuples and Bools are covered part by part.
+    let both = |code: &str| {
+        eval(&[&format!(
+            "fn g(a: Bool, b: Option<Bool>) -> Int {{ match (a, b) {{ {code} }} }}"
+        )])
+    };
+    assert_eq!(
+        both("(true, _) | (false, None) => 1, (_, Some(true | false)) => 2"),
+        ["g : fn(Bool, Option<Bool>) -> Int"]
+    );
+    assert_eq!(
+        both("(true, _) | (_, Some(true)) => 1, (_, None) => 2"),
+        ["type error: this match does not cover (false, Some(false)): add an arm for it"]
+    );
+    // It can always fit, but let and for take one pattern.
+    assert_eq!(
+        eval(&["while let true | false = true { }"]),
+        [
+            "type error: this pattern fits every Bool, so the while let would never end: use while true, with a let in it"
+        ]
+    );
+    let taken = eval(&["let (a, 1 | _) = (1, 2)"]);
+    assert!(
+        taken[0].starts_with("syntax error: let and for take a tuple or a record apart"),
+        "{taken:?}"
+    );
+}
+
+#[test]
+fn a_character_literal_is_a_byte_where_one_is_wanted() {
+    assert_eq!(eval(&["let b = u8(120)", "b == 'x'"]), ["true : Bool"]);
+    assert_eq!(
+        eval(&[
+            "fn f(b: U8) -> Int { match b { 'x' | '\\n' => 1, _ => 2 } }",
+            "f('\\n')"
+        ]),
+        ["1 : Int"]
+    );
+    assert_eq!(eval(&["'x'"]), ["'x' : Char"]);
+    // Only one that is one byte, and only a literal.
+    let long = "type error: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one";
+    assert_eq!(eval(&["u8(1) == 'é'"]), [long]);
+    assert_eq!(eval(&["match u8(1) { 'é' => 1, _ => 2 }"]), [long]);
+    assert_eq!(eval(&["let b: U8 = 'é'"]), [long]);
+    assert_eq!(
+        eval(&["fn f(c: Char, b: U8) -> Bool { c == b }"]),
+        ["type error: cannot use == on Char and U8"]
+    );
+    assert_eq!(
+        eval(&["let n: Int = 'x'"]),
+        ["type error: n should be Int, not Char"]
+    );
+    assert_eq!(eval(&["'x' + 1"]), ["type error: cannot use + on Char and Int"]);
+    assert_eq!(
+        eval(&["1 << 'x'"]),
+        ["type error: << shifts by an integer, not a Char"]
+    );
+    // Where nothing says, it is a Char, in errors too.
+    assert_eq!(
+        eval(&["'x'()"]),
+        ["type error: this function is a Char, not a function"]
+    );
+    assert_eq!(eval(&["'x'[0]"]), ["type error: cannot index a Char"]);
+}
+
+#[test]
+fn what_never_ends_does_not_undo_a_move() {
+    for (code, want) in [
+        (
+            "fn f(own r: R, b: Bool) -> Str { eat(r); let _ = b && while true { return \"\" }; r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); let g = fn() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); fn g() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        // What the right moves as it leaves is not moved after it.
+        (
+            "fn f(own r: R, b: Bool) -> Str { let _ = b && { eat(r); return \"\" }; r.n }",
+            "f : fn(R, Bool) -> Str",
+        ),
+    ] {
+        let lines = ["resource R { n: Str }", "fn eat(own r: R) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
 }
 
 #[test]
@@ -4317,6 +4543,31 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
             "fn f() -> Int { while true { break; print(1) }; 2 }",
             "type error: this never runs: the code on line 1 leaves the block first",
         ),
+        (
+            "fn f() -> Int { while true { print(1) }; 2 }",
+            "type error: this never runs: the code on line 1 leaves the block first",
+        ),
+        (
+            "fn f() -> Int { while true { while true { break } } }",
+            "f : fn() -> Int",
+        ),
+        ("fn f() { while true { print(1) } }", "f : fn()"),
+        (
+            "fn f(b: Bool) -> Int { let _ = b && match b { true => return 1, false => true }; 2 }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f(b: Bool) -> Int { let _ = b && match b { true => return 1, false => return 2 }; 2 }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f() -> Int { while true { break } }",
+            "type error: f should return Int, but its last line is Nil",
+        ),
+        (
+            "fn f() { match 1 { _ => break } }",
+            "type error: break outside a loop",
+        ),
         // A list changes only through a var, an own parameter or a var
         // field of a class.
         (
@@ -5126,7 +5377,7 @@ fn a_loop_that_leaves_after_a_move_moves_once() {
     assert_eq!(
         eval(&[
             "fn upto(xs: List<Int>) -> List<List<Int>> { var out = []; var row = []; for x in xs { row.push(x); if x > 2 { out.push(row); break } }; out }",
-            "fn first(xs: List<Int>) -> List<Int> { var row = []; while true { row.push(xs.len()); return row }; [] }",
+            "fn first(xs: List<Int>) -> List<Int> { var row = []; while true { row.push(xs.len()); return row } }",
             "(upto([1, 3, 5]), first([1]))"
         ]),
         ["([[1, 3]], [1]) : (List<List<Int>>, List<Int>)"]
