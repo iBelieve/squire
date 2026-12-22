@@ -11,7 +11,7 @@
 // contents. So the volume says that it is not in order meanwhile, and
 // `open_to_write` refuses it if it still does, until some other program has
 // checked it.
-use @/folder/{Entry, Kind, MAX_SLOTS, SLOT, Slot, Slots, first_slots, has_parent, long_slots, new_slot, removed}
+use @/folder/{Entry, MAX_SLOTS, SLOT, Slot, Slots, first_slots, has_parent, long_slots, new_slot, removed}
 use @/layout/STATE_AT
 use @/names/{check_name, to_short}
 use @/volume/{Volume, named, volume}
@@ -67,7 +67,7 @@ fn Volume<D>.place(self, path: Str) -> Result<Place, Str> {
     var way = []
     for one in names[0..names.len() - 1] {
         match named(self.contents(folder)?, one) {
-            Some(entry) if entry.kind == Folder => { folder = entry }
+            Some(entry) if entry.kind == .Folder => { folder = entry }
             _ => { return Err("there is no folder '{one}' in '{path}'") }
         }
         way.push(folder.cluster)
@@ -209,7 +209,7 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
     let place = volume.place(path)?
     if place.found == None {
         check_name(place.name)?
-    } else if place.entry()?.kind == Folder {
+    } else if place.entry()?.kind == .Folder {
         return Err("'{path}' is a folder")
     }
     self.send()?
@@ -218,7 +218,7 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
 
     let cluster = self.first.unwrap_or(0)
     let Some(old) = place.found else {
-        let slot = new_slot(NO_NAME, File, volume.now).with(cluster, size: self.size, now: volume.now)
+        let slot = new_slot(NO_NAME, .File, volume.now).with(cluster, size: self.size, now: volume.now)
         return volume.enter(place.folder, place.name, slot, None)
     }
     let slots = volume.slots(place.folder)?
@@ -254,14 +254,14 @@ fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str> {
     self.disk.write(self.layout.sector_of(cluster), data)?
     self.table.write()?
     self.disk.flush()?
-    self.enter(place.folder, place.name, new_slot(NO_NAME, Folder, self.now).at(cluster), None)
+    self.enter(place.folder, place.name, new_slot(NO_NAME, .Folder, self.now).at(cluster), None)
 }
 
 /// Remove the file or the empty folder `path`.
 pub fn Volume<D>.remove(self, path: Str) -> Result<Nil, Str> {
     let place = self.place(path)?
     let entry = place.entry()?
-    if entry.kind == Folder && self.list(entry)?.len() > 0 {
+    if entry.kind == .Folder && self.list(entry)?.len() > 0 {
         return Err("the folder '{path}' is not empty")
     }
     self.leave(folder: place.folder, entry)?
@@ -281,12 +281,12 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
             return Err("there is something named '{to.name}' already")
         }
     }
-    if entry.kind == Folder && to.way.contains(entry.cluster) {
+    if entry.kind == .Folder && to.way.contains(entry.cluster) {
         return Err("a folder cannot move into itself")
     }
     let slot = Slot.from_bytes(self.slots(from.folder)?.raw(entry.last), 0)?
     // Read before anything changes, as it can be damaged.
-    let inside = if moves && entry.kind == Folder { Some(self.slots(entry)?) } else { None }
+    let inside = if moves && entry.kind == .Folder { Some(self.slots(entry)?) } else { None }
 
     self.set_in_order(false)?
     let entered = self.enter(to.folder, to.name, slot, if moves { None } else { Some(entry.last) })

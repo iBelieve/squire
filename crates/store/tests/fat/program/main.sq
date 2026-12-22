@@ -7,7 +7,7 @@
 //     program change CHANGE...   makes changes, such as "save|/a.txt|100|7":
 //                                see `make`
 use @/data/{SUM, made_up, sum}
-use fat/{Disk, Entry, Kind, MAX_READ, Volume}
+use fat/{Disk, Entry, MAX_READ, Volume}
 use squire:block/BlockDevice
 
 record Device {}
@@ -64,7 +64,7 @@ fn walk(volume: Volume<Device>, folder: Entry, path: Str, most: Int, depth: Int)
     for entry in volume.list(folder)? {
         let name = "{path}/{entry.name}"
         let marks = "{if entry.read_only { "r" } else { "" }}{if entry.hidden { "h" } else { "" }}"
-        if entry.kind == Folder {
+        if entry.kind == .Folder {
             print("{name} Folder {entry.modified} {marks}")
             if depth < MAX_DEPTH {
                 if let Err(e) = walk(volume, entry, name, most, depth: depth + 1) {

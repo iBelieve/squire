@@ -185,7 +185,7 @@ fn entry(slot: Slot, long: Option<Str>, first: Int, last: Int, wide: Bool) -> Re
     let is_folder = slot.marks & FOLDER != 0
     Ok(Entry {
         name: name,
-        kind: if is_folder { Folder } else { File },
+        kind: if is_folder { .Folder } else { .File },
         size: if is_folder { 0 } else { int(slot.size) },
         modified: from_fat(date: slot.date, time: slot.time),
         read_only: slot.marks & READ_ONLY != 0,
@@ -300,7 +300,7 @@ pub fn new_slot(short: Bytes, kind: Kind, now: Int) -> Slot {
     let (date, time) = to_fat(now)
     Slot {
         name: bytes(short),
-        marks: if kind == Folder { FOLDER } else { CHANGED },
+        marks: if kind == .Folder { FOLDER } else { CHANGED },
         small: 0,
         created_time: time,
         created_date: date,
@@ -334,7 +334,7 @@ pub fn Slot.with(self, cluster: Int, size: Int, now: Int) -> Slot {
 /// The first two slots of the new folder at `cluster`, in the one at
 /// `parent`.
 pub fn first_slots(cluster: Int, parent: Int, now: Int) -> Bytes {
-    new_slot(SELF, Folder, now).at(cluster).to_bytes() + new_slot(PARENT, Folder, now).at(parent).to_bytes()
+    new_slot(SELF, .Folder, now).at(cluster).to_bytes() + new_slot(PARENT, .Folder, now).at(parent).to_bytes()
 }
 
 /// Whether slot 1 of a folder leads to its parent.
@@ -364,7 +364,7 @@ fn contents_of(own raw: Bytes) -> Contents {
 test "a long name goes to slots and back" {
     for name in ["thirteen char", "a name that is longer than one slot.text", "naïve ☃.txt"] {
         let short = bytes("SHORT~1 TXT")
-        let raw = long_slots(name, short) + new_slot(short, File, 1000000000).with(cluster: 70000, size: 5, now: 1000000000).to_bytes()
+        let raw = long_slots(name, short) + new_slot(short, .File, 1000000000).with(cluster: 70000, size: 5, now: 1000000000).to_bytes()
         let found = contents_of(raw + bytes(64))
         assert_eq(found.entries.len(), 1)
         let one = found.entries[0]

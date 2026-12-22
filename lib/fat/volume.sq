@@ -1,4 +1,4 @@
-use @/folder/{Contents, Entry, Kind, MAX_SLOTS, SLOT, Slots, contents}
+use @/folder/{Contents, Entry, MAX_SLOTS, SLOT, Slots, contents}
 use @/layout/Layout
 use @/names/{folded, from_short, short_text}
 use @/sectors/Sectors
@@ -50,7 +50,7 @@ pub fn Volume<D>.label(self) -> Result<Str, Str> {
 pub fn Volume<D>.root(self) -> Entry {
     Entry {
         name: "",
-        kind: Folder,
+        kind: .Folder,
         size: 0,
         modified: 0,
         read_only: false,
@@ -70,7 +70,7 @@ pub fn Volume<D>.find(self, path: Str) -> Result<Option<Entry>, Str> {
         if name == "" {
             continue
         }
-        if here.kind != Folder {
+        if here.kind != .Folder {
             return Ok(None)
         }
         let Some(entry) = named(self.contents(here)?, name) else { return Ok(None) }
@@ -103,7 +103,7 @@ pub fn Volume<D>.is_wide(self) -> Bool {
 /// The slots of `folder`.
 pub fn Volume<D>.slots(self, folder: Entry) -> Result<Slots, Str> {
     let is_root = folder.short.len() == 0
-    if folder.kind != Folder {
+    if folder.kind != .Folder {
         return Err("'{folder.name}' is not a folder")
     }
     if !is_root && (folder.cluster == 0 || folder.cluster == self.layout.root_cluster) {
@@ -138,7 +138,7 @@ pub fn Volume<D>.slots(self, folder: Entry) -> Result<Slots, Str> {
 /// The `count` bytes from byte `start` of `file`, or fewer where it ends:
 /// at most `MAX_READ`.
 pub fn Volume<D>.read(self, file: Entry, start: Int, count: Int) -> Result<Bytes, Str> {
-    if file.kind != File {
+    if file.kind != .File {
         return Err("'{file.name}' is not a file")
     }
     if start < 0 || count < 0 || count > MAX_READ {

@@ -114,7 +114,7 @@ pub fn partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> {
                 number: i + 1,
                 start: int(entry.start),
                 sectors: int(entry.sectors),
-                kind: Mbr(int(entry.kind)),
+                kind: .Mbr(int(entry.kind)),
                 name: "",
             })
         }
@@ -183,7 +183,7 @@ fn gpt<D: Disk>(disk: D, sectors: Int) -> Result<List<Partition>, Str> {
             number: i + 1,
             start: start,
             sectors: number(entry.last) + 1 - start,
-            kind: Gpt(guid(entry.kind)),
+            kind: .Gpt(guid(entry.kind)),
             name: name(entry.name),
         })
     }
@@ -252,7 +252,7 @@ test "a GUID's first parts are numbers" {
 
 test "partitions cannot overlap or leave the disk" {
     fn at(start: Int, sectors: Int) -> Partition {
-        Partition { number: 1, start: start, sectors: sectors, kind: Mbr(12), name: "" }
+        Partition { number: 1, start: start, sectors: sectors, kind: .Mbr(12), name: "" }
     }
     assert_eq(check([at(start: 50, sectors: 50), at(start: 1, sectors: 49)], first: 1, end: 100), Ok(nil))
     let overlap = Err("the disk's partition table is damaged: its partitions overlap")
