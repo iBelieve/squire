@@ -242,7 +242,7 @@ async fn measure(mut links: Links<()>) -> Result<()> {
     let instance = Linker::new(&engine)
         .instantiate_async(&mut store, &provider)
         .await?;
-    let id = links.add(Callee::new("provider", store, instance, &provider, None));
+    let id = links.add(Callee::new("provider", store, instance, &provider, None, None));
 
     let caller = Component::new(&engine, caller())?;
     let mut linker = Linker::new(&engine);

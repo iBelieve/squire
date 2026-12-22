@@ -89,3 +89,25 @@ kept e.from
 closed e.from
 ---
 13
+---
+Small { flag: false, a: -128, big: -1, b: 0, name: "least", c: -32768, letter: '\0', d: 0, nothing: nil, e: -2147483648, f: 0, ratio: -0.5, g: 0 }
+Small { flag: true, a: 127, big: 1, b: 255, name: "most", c: 32767, letter: 'é', d: 65535, nothing: nil, e: 2147483647, f: 4294967295, ratio: 0.5, g: 18446744073709551615 }
+true false false
+-1 255 32767 1 2147483647 4294967295 18446744073709551615
+false true
+matched -1 32767 é
+---
+Counters { on: false, tiny: 155, total: 255, low: -31000, last: Some(55) }
+155 7 -31000 -5
+error: U8 overflow in +
+---
+two hundred Byte(200)
+byte 255 Byte(255)
+signed -128 Signed(-128)
+true -300 -9000000000 x 254 Both { on: true, at: -300, wide: -9000000000, text: "x", last: 254 }
+255 -1 -2147483648 Pair((255, -1, -2147483648))
+true false true
+a Map { (1, -1, true): "a", (1, -1, false): "b" }
+---
+None Some(None) Some(Some(Red)) Some(Some(Green)) true false
+Ok(true) Err('n') true Some(false) Some(nil) Some('é')
