@@ -70,39 +70,35 @@ instance shell = shell
     zones <- store
 spawn shell
 
-# Graphics: the GPU's driver, another ordinary component. It gets the GPU,
-# and memory for its pixels from the kernel, which attaches that memory
-# to the GPU itself: the driver never sees an address, and the kernel
-# checks every request it makes of the GPU. A driver for each input
-# device: QEMU puts the device it was given last first, so the tablet
-# (tools/qemu-run.sh adds it after the keyboard) is virtio-input.
-component virtio-gpu = drivers/virtio-gpu.wasm
-instance gpu = virtio-gpu restart
+component paint = services/graphics/paint.wasm
+instance paint = paint restart
+
+component virtio-gpu = services/graphics/drivers/virtio-gpu.wasm
+instance virtio-gpu = virtio-gpu restart
     console <- kernel
     device <- kernel virtio-gpu
-component virtio-input = drivers/virtio-input.wasm
-instance tablet = virtio-input restart
+
+component virtio-input = services/graphics/drivers/virtio-input.wasm
+instance virtio-input = virtio-input restart
     console <- kernel
-    device <- kernel virtio-input
-instance keyboard = virtio-input restart
-    console <- kernel
-    device <- kernel virtio-input-2
-# The compositor: the only one with the screen, the keyboard and the
-# pointer. Apps get windows from it, and see only what the person does in
-# them. Sketch paints a canvas in its window; counter's window is buttons,
-# text and a text field, which the compositor draws and edits.
-component compositor = system/compositor.wasm
+    first <- kernel virtio-input
+    second <- kernel virtio-input-2
+
+component compositor = services/graphics/compositor.wasm
 instance compositor = compositor restart
     console <- kernel
-    display <- gpu
-    keyboard <- keyboard
-    pointer <- tablet
-component sketch = apps/sketch.wasm
+    display <- virtio-gpu
+    keyboard <- virtio-input
+    paint <- paint
+    pointer <- virtio-input
+
+component sketch = services/sketch/sketch.wasm
 instance sketch = sketch
     console <- kernel
     windows <- compositor
 spawn sketch
-component counter = apps/counter.wasm
+
+component counter = services/counter/counter.wasm
 instance counter = counter
     console <- kernel
     windows <- compositor

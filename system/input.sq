@@ -1,0 +1,42 @@
+package squire:input@0.1.0
+
+/// A keyboard's keys (the graphics milestone).
+///
+/// An input driver serves it from whichever of its devices is a keyboard.
+/// Every function returns a result, so a caller gets an error, not a trap,
+/// if the driver traps.
+interface Keyboard {
+    /// A key pressed, let go of, or held down long enough to repeat.
+    record KeyEvent {
+        /// Which key: its Linux key code (`KEY_A` is 30), which is how
+        /// virtio input devices name keys too.
+        code: U16,
+        /// 1 pressed, 0 let go of, 2 repeated.
+        value: U8,
+    }
+
+    /// The keys that came since the last call, or if none has, those that
+    /// come within `timeout_ns` nanoseconds: none if nothing came by then.
+    fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
+}
+
+/// A pointer that knows where it is: a tablet, or a touch screen.
+///
+/// An input driver serves it from whichever of its devices has absolute
+/// axes.
+interface Pointer {
+    /// Where the pointer is and which buttons are down, after something
+    /// changed.
+    record PointerEvent {
+        /// Where, from 0 (the left or top edge) to 65535 (the right or
+        /// bottom edge), whatever the device's own range is.
+        x: U16,
+        y: U16,
+        /// Which buttons are down: 1 the left, 2 the right, 4 the middle.
+        buttons: U8,
+    }
+
+    /// The pointer's states since the last call, oldest first, or if none
+    /// has come, those that come within `timeout_ns` nanoseconds.
+    fn read(timeout_ns: U64) -> Result<List<PointerEvent>, Str>
+}

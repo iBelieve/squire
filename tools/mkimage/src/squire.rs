@@ -206,6 +206,10 @@ mod tests {
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
             "drivers/virtio-blk.sq",
+            "drivers/virtio-gpu.sq",
+            "drivers/virtio-input.sq",
+            "apps/sketch.sq",
+            "apps/counter.sq",
         ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (_, _, desc, names) =
@@ -213,6 +217,10 @@ mod tests {
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        }
+        // And the packages: folders of files.
+        for folder in ["components/compositor"] {
+            compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
         }
     }
 

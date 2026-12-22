@@ -1,0 +1,83 @@
+// Keys to text, for text fields: a US keyboard's layout.
+
+// What a key does in a text field.
+pub enum Action {
+    Typed(Char),
+    Backspace,
+    // To the window's next text field.
+    NextField,
+    Nothing,
+}
+
+let KEY_BACKSPACE = 14
+let KEY_TAB = 15
+let KEY_LEFTCTRL = 29
+let KEY_LEFTSHIFT = 42
+let KEY_RIGHTSHIFT = 54
+let KEY_LEFTALT = 56
+let KEY_SPACE = 57
+let KEY_RIGHTCTRL = 97
+let KEY_RIGHTALT = 100
+
+// A row of keys, by its first code: unshifted, shifted.
+record KeyRow { first: Int, plain: List<Char>, shifted: List<Char> }
+
+let ROWS = [
+    KeyRow { first: 2, plain: list("1234567890-="), shifted: list("!@#$%^&*()_+") },
+    KeyRow { first: 16, plain: list("qwertyuiop[]"), shifted: list("QWERTYUIOP{{}}") },
+    KeyRow { first: 30, plain: list("asdfghjkl;'`"), shifted: list("ASDFGHJKL:\"~") },
+    KeyRow { first: 43, plain: list("\\zxcvbnm,./"), shifted: list("|ZXCVBNM<>?") },
+    KeyRow { first: KEY_SPACE, plain: [' '], shifted: [' '] },
+]
+
+// Which modifiers are down.
+pub class Keys {
+    var shift: Set<Int>,
+    var ctrl: Set<Int>,
+    var alt: Set<Int>,
+}
+
+pub fn Keys.new() -> Keys {
+    Keys { shift: Set.new(), ctrl: Set.new(), alt: Set.new() }
+}
+
+// Key `code` went down (1), repeated (2) or went up (0): what that does.
+pub fn Keys.key(self, code: Int, value: Int) -> Action {
+    let down = value != 0
+    if code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT {
+        self.shift = held(self.shift, code, down)
+    } else if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL {
+        self.ctrl = held(self.ctrl, code, down)
+    } else if code == KEY_LEFTALT || code == KEY_RIGHTALT {
+        self.alt = held(self.alt, code, down)
+    }
+    if !down || self.ctrl.len() > 0 || self.alt.len() > 0 {
+        return Nothing
+    }
+    if code == KEY_BACKSPACE {
+        return Backspace
+    }
+    if code == KEY_TAB {
+        return NextField
+    }
+    let shifted = self.shift.len() > 0
+    for row in ROWS {
+        let at = code - row.first
+        let keys = if shifted { row.shifted } else { row.plain }
+        if at >= 0 && at < keys.len() {
+            return Typed(keys[at])
+        }
+    }
+    Nothing
+}
+
+// `keys`, with `code` in it if it is `down`.
+fn held(keys: Set<Int>, code: Int, down: Bool) -> Set<Int> {
+    var now = keys.copy()
+    if down {
+        now.insert(code)
+    } else {
+        let _ = now.remove(code)
+    }
+    now
+}

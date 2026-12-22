@@ -1,0 +1,552 @@
+// The compositor, written in Squire: every app's windows on one screen
+// (the graphics milestone).
+//
+// It serves `squire:ui/Windows` (system/ui.sq). Apps describe what a
+// window holds as a tree of nodes: columns and rows of text, buttons, text
+// fields and canvases. The compositor lays the tree out (layout.sq), and
+// draws the windows together on the screen, with a pointer over them
+// (screen.sq): it says what goes where, as shapes and text, and the paint
+// component (components/paint, Rust) turns that into pixels, which the GPU
+// driver shows. It reads the keyboard and the pointer itself, so an app
+// learns only what the person did in its own windows: buttons clicked,
+// text typed into its fields, the pointer over its canvases. Text fields
+// are edited here (keys.sq), not in the app.
+//
+// It has no loop of its own: everything happens in calls from apps. The
+// kernel runs one call at a time, so while an app waits in `next_events`,
+// the compositor reads the devices for every window, and returns after a
+// short slice so that the next app's call can run.
+use @/layout/{Box, Tree, Spec, Given, Look, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
+use @/keys/{Keys, Action}
+use @/screen/{Screen, Drawn, Size, Spot, screen_size, keys, spots, window_shapes, SLICE_NS}
+
+// The most windows on the screen at once.
+let MAX_WINDOWS = 16
+
+// The most events a window keeps for its app; past that, the oldest go.
+let MAX_EVENTS = 256
+
+// The longest title, in bytes.
+let MAX_TITLE = 200
+
+// A window on the screen.
+class Win {
+    // The compositor's name for it, which its resource carries.
+    id: Int,
+    title: Str,
+    // Where its top left corner is on the screen.
+    var x: Int,
+    var y: Int,
+    // The tree it shows, laid out.
+    var tree: Tree,
+    // What the person did, for its app.
+    var events: List<Event>,
+    // The text field the keyboard types into, by place in the tree.
+    var focus: Option<Int>,
+    // The button or canvas the left button went down on, by place.
+    var pressed: Option<Int>,
+    // How the screen draws it.
+    var drawn: Drawn,
+}
+
+fn Win.place(self) -> Box {
+    Box { x: self.x, y: self.y, w: self.tree.width, h: self.tree.height }
+}
+
+// A window being dragged by its title bar: which, and where the pointer is
+// from its corner.
+record Drag { id: Int, dx: Int, dy: Int }
+
+let size = screen_size()?
+let screen = Screen.new(size)
+// From the bottom to the top: the last has the keyboard.
+var windows: List<Win> = []
+var next_id = 1
+// Which of the pointer's buttons were down.
+var buttons = 0
+var dragging: Option<Drag> = None
+let keyboard = Keys.new()
+
+print("showing windows on a {size.width}x{size.height} screen")
+screen.flush([])?
+
+provide squire:ui/Windows {
+    resource Window { id: Int }
+
+    fn Window.show(self, nodes: List<Node>) -> Result<Nil, Str> {
+        let shown = show(self.id, nodes)
+        flush()?
+        shown
+    }
+
+    fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str> {
+        // The call only lends the pixels: the canvas keeps a copy.
+        let painted = paint(self.id, int(id), bytes(pixels))
+        flush()?
+        painted
+    }
+
+    fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str> {
+        let i = index(self.id)?
+        let wait = if windows[i].events.len() == 0 { min(timeout_ns, SLICE_NS) } else { u64(0) }
+        pump(wait)?
+        flush()?
+        // Pumping may have moved it.
+        let win = windows[index(self.id)?]
+        Ok(replace(win.events, []))
+    }
+
+    fn Window.drop(self) {
+        close(self.id)
+        let _ = flush()
+    }
+
+    fn open(title: Str) -> Result<Window, Str> {
+        let opened = open(title)
+        flush()?
+        Ok(Window { id: opened? })
+    }
+}
+
+fn flush() -> Result<Nil, Str> {
+    screen.flush(windows.iter().map(fn(w) { w.drawn }).to_list())
+}
+
+fn index(id: Int) -> Result<Int, Str> {
+    for i in 0..windows.len() {
+        if windows[i].id == id {
+            return Ok(i)
+        }
+    }
+    Err("the window is closed")
+}
+
+fn open(title: Str) -> Result<Int, Str> {
+    if title.byte_len() > MAX_TITLE {
+        return Err("a title is at most {MAX_TITLE} bytes")
+    }
+    if windows.len() == MAX_WINDOWS {
+        return Err("there are {MAX_WINDOWS} windows already")
+    }
+    let id = next_id
+    next_id += 1
+    let corner = new_corner()
+    let tree = lay_out([Spec { id: 0, parent: None, given: GivenColumn }], None)?
+    let empty = Drawn { place: Box { x: 0, y: 0, w: 0, h: 0 }, shapes: [] }
+    windows.push(Win { id: id, title: title, x: corner.x, y: corner.y, tree: tree, events: [], focus: None, pressed: None, drawn: empty })
+    let top = windows.len() - 1
+    if top > 0 {
+        redraw(top - 1)?
+    }
+    redraw(top)?
+    print("opened \"{title}\", its content at ({corner.x + tree.content.x}, {corner.y + tree.content.y})")
+    Ok(id)
+}
+
+// Where a new window goes: the first quarter of the screen no window has
+// its corner in, from the top left, or else a step down and right from the
+// top window.
+fn new_corner() -> Box {
+    let w = size.width
+    let h = size.height
+    for c in [Box { x: 24, y: 24, w: 0, h: 0 }, Box { x: w / 2 + 24, y: 24, w: 0, h: 0 }, Box { x: 24, y: h / 2 + 24, w: 0, h: 0 }, Box { x: w / 2 + 24, y: h / 2 + 24, w: 0, h: 0 }] {
+        if !windows.iter().any(fn(win) { win.x == c.x && win.y == c.y }) {
+            return c
+        }
+    }
+    let top = windows[windows.len() - 1]
+    Box { x: (top.x + 32) % (w / 2), y: (top.y + 32) % (h / 2), w: 0, h: 0 }
+}
+
+fn close(id: Int) {
+    match index(id) {
+        Ok(i) => {
+            let win = windows[i]
+            var kept = []
+            for w in windows {
+                if w.id != id {
+                    kept.push(w)
+                }
+            }
+            windows = kept
+            screen.add_damage(win.place())
+            match dragging {
+                Some(d) => if d.id == id { dragging = None },
+                None => {}
+            }
+            print("closed \"{win.title}\"")
+            // The window below has the keyboard now.
+            if windows.len() > 0 {
+                let _ = redraw(windows.len() - 1)
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+// Draw the window at `i` again, and have the screen show it.
+fn redraw(i: Int) -> Result<Nil, Str> {
+    let win = windows[i]
+    let focused = i == windows.len() - 1
+    // Only the window with the keyboard shows which field it types into.
+    let focus = if focused { win.focus } else { None }
+    let shapes = window_shapes(win.x, win.y, win.title, win.tree, focused, focus, win.pressed)?
+    win.drawn = Drawn { place: win.place(), shapes: shapes }
+    screen.add_damage(win.place())
+    Ok(nil)
+}
+
+// Put the window at `i` on top, with the keyboard: its new place.
+fn raise(i: Int) -> Result<Int, Str> {
+    let top = windows.len() - 1
+    if i != top {
+        let win = windows[i]
+        var others = []
+        for w in windows {
+            if w.id != win.id {
+                others.push(w)
+            }
+        }
+        others.push(win)
+        windows = others
+        redraw(top - 1)?
+        redraw(top)?
+    }
+    Ok(top)
+}
+
+fn show(id: Int, nodes: List<Node>) -> Result<Nil, Str> {
+    let i = index(id)?
+    let win = windows[i]
+    let specs = nodes.iter().map(fn(n) { Spec { id: int(n.id), parent: parent_of(n.parent), given: given_of(n.kind) } }).to_list()
+    let tree = lay_out(specs, Some(win.tree))?
+    // Keep the focus and the press on the same node if the new tree still
+    // has one like it there.
+    win.focus = same_node(win.focus, win.tree, tree)
+    win.pressed = same_node(win.pressed, win.tree, tree)
+    screen.add_damage(win.place())
+    win.tree = tree
+    redraw(i)
+}
+
+fn parent_of(parent: Option<U32>) -> Option<Int> {
+    match parent {
+        Some(p) => Some(int(p)),
+        None => None,
+    }
+}
+
+fn given_of(kind: Kind) -> Given {
+    match kind {
+        Column => GivenColumn,
+        Row => GivenRow,
+        Text(s) => GivenText(s),
+        Button(s) => GivenButton(s),
+        TextField(s) => GivenField(s),
+        Canvas(d) => GivenCanvas { width: int(d.width), height: int(d.height) },
+    }
+}
+
+fn same_node(place: Option<Int>, old: Tree, new: Tree) -> Option<Int> {
+    match place {
+        Some(p) => {
+            if p < new.nodes.len() && new.nodes[p].id == old.nodes[p].id && new.nodes[p].same_kind(old.nodes[p]) {
+                Some(p)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
+    let i = index(id)?
+    let win = windows[i]
+    let place = match win.tree.place_of(canvas_id) {
+        Some(p) => p,
+        None => { return Err("node {canvas_id} is not a canvas in the window") }
+    }
+    let node = win.tree.nodes[place]
+    match node.look {
+        CanvasLook(canvas) => {
+            let r = node.place
+            if pixels.len() != r.w * r.h * 4 {
+                return Err("canvas {canvas_id} is {r.w}x{r.h}, which takes {r.w * r.h * 4} bytes, not {pixels.len()}")
+            }
+            canvas.pixels = Some(pixels)
+            redraw(i)
+        }
+        _ => Err("node {canvas_id} is not a canvas in the window"),
+    }
+}
+
+// Queue an event for the window's app. A pointer event replaces the one
+// before it if the two before it were the same canvas with the same
+// buttons: the app needs only where the pointer got to, but the first
+// event with those buttons says where they went down or up.
+fn send(win: Win, event: Event) {
+    let n = win.events.len()
+    if n >= 2 && same_pointer(win.events[n - 1], event) && same_pointer(win.events[n - 2], event) {
+        win.events[n - 1] = event
+        return
+    }
+    if n == MAX_EVENTS {
+        win.events = win.events.slice(1, n)
+    }
+    win.events.push(event)
+}
+
+fn same_pointer(a: Event, b: Event) -> Bool {
+    match a {
+        CanvasPointer { id, buttons, .. } => match b {
+            CanvasPointer { id: other, buttons: held, .. } => id == other && buttons == held,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Read the pointer for up to `timeout_ns`, then the keyboard, and act on
+// what came.
+fn pump(timeout_ns: U64) -> Result<Nil, Str> {
+    for spot in spots(timeout_ns, Size { width: size.width, height: size.height })? {
+        pointer(spot)?
+    }
+    for key in keys()? {
+        key_event(key.code, key.value)?
+    }
+    Ok(nil)
+}
+
+fn pointer(spot: Spot) -> Result<Nil, Str> {
+    if spot.x != screen.pointer_x || spot.y != screen.pointer_y {
+        screen.move_pointer(spot.x, spot.y)
+        moved()
+    }
+    let was = buttons
+    buttons = spot.buttons
+    if was & 1 == 0 && buttons & 1 != 0 {
+        left_down()?
+    } else if was & 1 != 0 && buttons & 1 == 0 {
+        left_up()?
+    } else if was != buttons {
+        canvas_pointer()
+    }
+    Ok(nil)
+}
+
+// The topmost window under the pointer, by index.
+fn window_at() -> Option<Int> {
+    for i in (0..windows.len()).rev() {
+        if windows[i].place().contains(screen.pointer_x, screen.pointer_y) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn moved() {
+    match dragging {
+        Some(d) => {
+            match index(d.id) {
+                Ok(i) => {
+                    let win = windows[i]
+                    screen.add_damage(win.place())
+                    win.x = screen.pointer_x - d.dx
+                    win.y = screen.pointer_y - d.dy
+                    let _ = redraw(i)
+                }
+                Err(_) => { dragging = None }
+            }
+        }
+        None => canvas_pointer(),
+    }
+}
+
+// Tell a canvas about the pointer: the one a button is held on, or else
+// the one under the pointer.
+fn canvas_pointer() {
+    var target: Option<Win> = None
+    var node = 0
+    for i in (0..windows.len()).rev() {
+        let win = windows[i]
+        match win.pressed {
+            Some(p) => {
+                if target == None && win.tree.nodes[p].is_canvas() {
+                    target = Some(win)
+                    node = p
+                }
+            }
+            None => {}
+        }
+    }
+    if target == None {
+        match window_at() {
+            Some(i) => {
+                let win = windows[i]
+                match win.tree.node_at(screen.pointer_x - win.x, screen.pointer_y - win.y) {
+                    Some(p) => {
+                        if win.tree.nodes[p].is_canvas() {
+                            target = Some(win)
+                            node = p
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    match target {
+        Some(win) => {
+            let item = win.tree.nodes[node]
+            let x = screen.pointer_x - win.x - item.place.x
+            let y = screen.pointer_y - win.y - item.place.y
+            send(win, CanvasPointer { id: u32(item.id), x: s32(x), y: s32(y), buttons: u32(buttons) })
+        }
+        None => {}
+    }
+}
+
+fn left_down() -> Result<Nil, Str> {
+    let under = match window_at() {
+        Some(i) => i,
+        None => { return Ok(nil) }
+    }
+    let i = raise(under)?
+    let win = windows[i]
+    let x = screen.pointer_x - win.x
+    let y = screen.pointer_y - win.y
+    if y < TITLE_HEIGHT {
+        dragging = Some(Drag { id: win.id, dx: x, dy: y })
+        return Ok(nil)
+    }
+    let place = match win.tree.node_at(x, y) {
+        Some(p) => p,
+        None => { return Ok(nil) }
+    }
+    match win.tree.nodes[place].look {
+        ButtonLook(_) => {
+            win.pressed = Some(place)
+            redraw(i)
+        }
+        FieldLook(_) => {
+            if win.focus != Some(place) {
+                win.focus = Some(place)
+                redraw(i)?
+            }
+            Ok(nil)
+        }
+        CanvasLook(_) => {
+            win.pressed = Some(place)
+            canvas_pointer()
+            Ok(nil)
+        }
+        _ => Ok(nil),
+    }
+}
+
+fn left_up() -> Result<Nil, Str> {
+    dragging = None
+    for i in (0..windows.len()).rev() {
+        let win = windows[i]
+        match win.pressed {
+            Some(place) => {
+                let item = win.tree.nodes[place]
+                if item.is_canvas() {
+                    canvas_pointer()
+                    win.pressed = None
+                    return Ok(nil)
+                }
+                win.pressed = None
+                let x = screen.pointer_x - win.x
+                let y = screen.pointer_y - win.y
+                if win.place().contains(screen.pointer_x, screen.pointer_y) && win.tree.node_at(x, y) == Some(place) {
+                    send(win, Clicked(u32(item.id)))
+                }
+                return redraw(i)
+            }
+            None => {}
+        }
+    }
+    Ok(nil)
+}
+
+// A key went down (1), repeated (2) or up (0).
+fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
+    let action = keyboard.key(code, value)
+    if windows.len() == 0 {
+        return Ok(nil)
+    }
+    let i = windows.len() - 1
+    let win = windows[i]
+    match action {
+        Nothing => { return Ok(nil) }
+        NextField => {
+            var fields = []
+            for p in 0..win.tree.nodes.len() {
+                if win.tree.nodes[p].is_field() {
+                    fields.push(p)
+                }
+            }
+            if fields.len() == 0 {
+                return Ok(nil)
+            }
+            var next = fields[0]
+            match win.focus {
+                Some(f) => {
+                    for at in 0..fields.len() {
+                        if fields[at] == f {
+                            next = fields[(at + 1) % fields.len()]
+                        }
+                    }
+                }
+                None => {}
+            }
+            win.focus = Some(next)
+        }
+        _ => {
+            let place = match win.focus {
+                Some(f) => f,
+                None => { return Ok(nil) }
+            }
+            let item = win.tree.nodes[place]
+            let field = match item.look {
+                FieldLook(f) => f,
+                _ => { return Ok(nil) }
+            }
+            if !edit(field, action) {
+                return Ok(nil)
+            }
+            if field.sent.len() == MAX_SENT {
+                field.sent = field.sent.slice(1, MAX_SENT)
+            }
+            field.sent.push(field.text)
+            send(win, Changed { id: u32(item.id), text: field.text })
+        }
+    }
+    redraw(i)
+}
+
+// Type `action` into `field`: whether it changed.
+fn edit(field: Field, action: Action) -> Bool {
+    match action {
+        Typed(c) => {
+            if field.text.byte_len() + c.len_utf8() > MAX_TEXT {
+                return false
+            }
+            field.text = "{field.text}{c}"
+            true
+        }
+        Backspace => {
+            let n = field.text.char_len()
+            if n == 0 {
+                return false
+            }
+            field.text = field.text.substring(0, n - 1)
+            true
+        }
+        _ => false,
+    }
+}

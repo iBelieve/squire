@@ -1,0 +1,285 @@
+// The screen: what changed on it, drawn by paint (system/paint.sq) and
+// shown through the display (system/display.sq), with the pointer over
+// everything. Also where the keyboard and the pointer are read: this file
+// is the compositor's only one that names its devices.
+use squire:gfx/Display
+use squire:input/Keyboard
+use squire:input/Pointer
+use squire:paint/Paint
+use @/layout/{Box, Tree, Item, Look, BORDER, TITLE_HEIGHT, BUTTON_MARGIN_X, BUTTON_MARGIN_Y, FIELD_MARGIN_X, FIELD_MARGIN_Y, TEXT_SIZE, TITLE_SIZE, measure}
+
+// Colours.
+let DESKTOP = rgb(0x2b3a4a)
+let WINDOW = rgb(0xfbfaf7)
+let EDGE = rgb(0x5f6873)
+pub let TITLE_FOCUSED = rgb(0x3a5f8f)
+let TITLE_FOCUSED_TEXT = rgb(0xffffff)
+let TITLE = rgb(0xd6d3cc)
+let TITLE_TEXT = rgb(0x45433f)
+let TEXT = rgb(0x202020)
+let BUTTON = rgb(0xe7e3da)
+let BUTTON_PRESSED = rgb(0xc9c2b3)
+let CONTROL_EDGE = rgb(0xa9a397)
+let FIELD = rgb(0xffffff)
+let CANVAS = rgb(0xffffff)
+let ARROW_EDGE = rgb(0x101010)
+let ARROW_INSIDE = rgb(0xffffff)
+
+let BODY = Font { size: u32(TEXT_SIZE), bold: false }
+let TITLE_FONT = Font { size: u32(TITLE_SIZE), bold: true }
+
+// The pointer: an arrow, `#` its outline, `.` inside.
+let ARROW = [
+    "#",
+    "##",
+    "#.#",
+    "#..#",
+    "#...#",
+    "#....#",
+    "#.....#",
+    "#......#",
+    "#.......#",
+    "#........#",
+    "#.....#####",
+    "#..#..#",
+    "#.# #..#",
+    "##  #..#",
+    "#    #..#",
+    "     #..#",
+    "      ##",
+]
+let ARROW_WIDTH = 11
+
+// The most rectangles to draw one by one; past that, one around them all.
+let MAX_DAMAGE = 16
+
+// The most bytes to draw at once: a rectangle bigger than this goes in
+// bands of rows.
+let MAX_DRAW = 1024 * 1024
+
+// The longest a read of the pointer waits, whatever it is asked.
+pub let SLICE_NS = u64(50_000_000)
+
+fn rgb(hex: Int) -> Colour {
+    Colour { red: u8(hex >> 16 & 0xff), green: u8(hex >> 8 & 0xff), blue: u8(hex & 0xff) }
+}
+
+fn rect(b: Box) -> Rect {
+    Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
+}
+
+fn fill(b: Box, radius: Int, colour: Colour) -> Shape {
+    Fill { place: rect(b), radius: u32(radius), colour: colour }
+}
+
+fn text(s: Str, x: Int, y: Int, font: Font, colour: Colour) -> Shape {
+    TextRun { text: s, x: s32(x), y: s32(y), font: font, colour: colour }
+}
+
+// The screen's size.
+pub record Size { width: Int, height: Int }
+
+pub fn screen_size() -> Result<Size, Str> {
+    match Display.size() {
+        Ok(d) => Ok(Size { width: int(d.width), height: int(d.height) }),
+        Err(e) => Err("the display: {e}"),
+    }
+}
+
+// A key, from the keyboard.
+pub record Key { code: Int, value: Int }
+
+// The keys that came, without waiting.
+pub fn keys() -> Result<List<Key>, Str> {
+    match Keyboard.read(u64(0)) {
+        Ok(events) => Ok(events.iter().map(fn(e) { Key { code: int(e.code), value: int(e.value) } }).to_list()),
+        Err(e) => Err("the keyboard: {e}"),
+    }
+}
+
+// The pointer's state, on the screen.
+pub record Spot { x: Int, y: Int, buttons: Int }
+
+// The pointer's states that came, or those that come within `timeout_ns`,
+// on a screen `size` big.
+pub fn spots(timeout_ns: U64, size: Size) -> Result<List<Spot>, Str> {
+    match Pointer.read(min(timeout_ns, SLICE_NS)) {
+        Ok(events) => Ok(events.iter().map(fn(e) {
+            Spot { x: int(e.x) * (size.width - 1) / 65535, y: int(e.y) * (size.height - 1) / 65535, buttons: int(e.buttons) }
+        }).to_list()),
+        Err(e) => Err("the pointer: {e}"),
+    }
+}
+
+// What the screen shows, and what changed since it was drawn.
+pub class Screen {
+    width: Int,
+    height: Int,
+    // Where the pointer's tip is.
+    var pointer_x: Int,
+    var pointer_y: Int,
+    var damage: List<Box>,
+}
+
+pub fn Screen.new(size: Size) -> Screen {
+    let all = Box { x: 0, y: 0, w: size.width, h: size.height }
+    Screen { width: size.width, height: size.height, pointer_x: size.width / 2, pointer_y: size.height / 2, damage: [all] }
+}
+
+fn Screen.arrow(self) -> Box {
+    Box { x: self.pointer_x, y: self.pointer_y, w: ARROW_WIDTH, h: ARROW.len() }
+}
+
+pub fn Screen.move_pointer(self, x: Int, y: Int) {
+    self.add_damage(self.arrow())
+    self.pointer_x = x
+    self.pointer_y = y
+    self.add_damage(self.arrow())
+}
+
+// Draw `b` again at the next flush.
+pub fn Screen.add_damage(self, b: Box) {
+    match b.intersect(Box { x: 0, y: 0, w: self.width, h: self.height }) {
+        Some(on) => {
+            for d in self.damage {
+                if d.intersect(on) == Some(on) {
+                    return
+                }
+            }
+            if self.damage.len() == MAX_DAMAGE {
+                self.damage = [self.damage.iter().reduce(on, fn(all, d) { all.union(d) })]
+            } else {
+                self.damage.push(on)
+            }
+        }
+        None => {}
+    }
+}
+
+// A window as the screen draws it.
+pub record Drawn {
+    // Its place on the screen.
+    place: Box,
+    // Its shapes, where it is on the screen.
+    shapes: List<Shape>,
+}
+
+// Draw what changed, with `windows` from the bottom to the top.
+pub fn Screen.flush(self, windows: List<Drawn>) -> Result<Nil, Str> {
+    let damage = replace(self.damage, [])
+    for d in damage {
+        let rows = max(MAX_DRAW / (d.w * 4), 1)
+        var y = d.y
+        while y < d.y + d.h {
+            let band = Box { x: d.x, y: y, w: d.w, h: min(rows, d.y + d.h - y) }
+            self.draw(band, windows)?
+            y += rows
+        }
+    }
+    Ok(nil)
+}
+
+fn Screen.draw(self, band: Box, windows: List<Drawn>) -> Result<Nil, Str> {
+    var shapes = [fill(band, 0, DESKTOP)]
+    for w in windows {
+        match w.place.intersect(band) {
+            Some(_) => { shapes = shapes + w.shapes }
+            None => {}
+        }
+    }
+    if self.arrow().intersect(band) != None {
+        shapes = shapes + arrow_shapes(self.pointer_x, self.pointer_y)
+    }
+    let pixels = match Paint.draw(rect(band), shapes) {
+        Ok(p) => p,
+        Err(e) => { return Err("paint: {e}") }
+    }
+    match Display.draw(u32(band.x), u32(band.y), u32(band.w), u32(band.h), pixels) {
+        Ok(_) => Ok(nil),
+        Err(e) => Err("the display: {e}"),
+    }
+}
+
+// The arrow with its tip at (`x`, `y`): a fill for each run of a row.
+fn arrow_shapes(x: Int, y: Int) -> List<Shape> {
+    var shapes = []
+    for row in 0..ARROW.len() {
+        let line = list(ARROW[row])
+        var start = 0
+        while start < line.len() {
+            let c = line[start]
+            var end = start + 1
+            while end < line.len() && line[end] == c {
+                end += 1
+            }
+            if c != ' ' {
+                let colour = if c == '#' { ARROW_EDGE } else { ARROW_INSIDE }
+                shapes.push(fill(Box { x: x + start, y: y + row, w: end - start, h: 1 }, 0, colour))
+            }
+            start = end
+        }
+    }
+    shapes
+}
+
+// The shapes of a window at (`x`, `y`) titled `title` showing `tree`:
+// whether it has the keyboard, and its focused and pressed nodes by place.
+pub fn window_shapes(x: Int, y: Int, title: Str, tree: Tree, focused: Bool, focus: Option<Int>, pressed: Option<Int>) -> Result<List<Shape>, Str> {
+    let w = tree.width
+    let h = tree.height
+    let b = BORDER
+    // The edge, then the window inside it.
+    var shapes = [
+        fill(Box { x: x, y: y, w: w, h: h }, 0, EDGE),
+        fill(Box { x: x + b, y: y + b, w: w - 2 * b, h: h - 2 * b }, 0, WINDOW),
+        // The title bar, its title centred.
+        fill(Box { x: x + b, y: y + b, w: w - 2 * b, h: TITLE_HEIGHT - b }, 0, if focused { TITLE_FOCUSED } else { TITLE }),
+    ]
+    let size = measure(title, true)?
+    let tx = max((w - int(size.width)) / 2, 8)
+    let ty = (TITLE_HEIGHT - int(size.height)) / 2
+    shapes.push(text(title, x + tx, y + ty, TITLE_FONT, if focused { TITLE_FOCUSED_TEXT } else { TITLE_TEXT }))
+    // The tree, clipped to the window inside its edge.
+    shapes.push(Clip(rect(Box { x: x + b, y: y + TITLE_HEIGHT, w: w - 2 * b, h: h - TITLE_HEIGHT - b })))
+    for i in 0..tree.nodes.len() {
+        shapes = shapes + node_shapes(tree.nodes[i], x, y, focus == Some(i), pressed == Some(i))?
+    }
+    shapes.push(Unclip)
+    Ok(shapes)
+}
+
+fn node_shapes(node: Item, wx: Int, wy: Int, focused: Bool, pressed: Bool) -> Result<List<Shape>, Str> {
+    let r = node.place.moved(wx, wy)
+    match node.look {
+        ColumnLook => Ok([]),
+        RowLook => Ok([]),
+        TextLook(s) => Ok([text(s, r.x, r.y, BODY, TEXT)]),
+        ButtonLook(label) => Ok([
+            fill(r, 6, CONTROL_EDGE),
+            fill(Box { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 }, 5, if pressed { BUTTON_PRESSED } else { BUTTON }),
+            text(label, r.x + BUTTON_MARGIN_X, r.y + BUTTON_MARGIN_Y, BODY, TEXT),
+        ]),
+        FieldLook(field) => {
+            let edge = if focused { 2 } else { 1 }
+            let room = r.w - 2 * FIELD_MARGIN_X
+            let width = int(measure(field.text, false)?.width)
+            // The end of the text, where typing goes, stays in view.
+            let tx = r.x + FIELD_MARGIN_X - max(width - room, 0)
+            var shapes = [
+                fill(r, 4, if focused { TITLE_FOCUSED } else { CONTROL_EDGE }),
+                fill(Box { x: r.x + edge, y: r.y + edge, w: r.w - 2 * edge, h: r.h - 2 * edge }, 3, FIELD),
+                Clip(rect(Box { x: r.x + FIELD_MARGIN_X - 1, y: r.y, w: r.w - 2 * FIELD_MARGIN_X + 3, h: r.h })),
+                text(field.text, tx, r.y + FIELD_MARGIN_Y, BODY, TEXT),
+            ]
+            if focused {
+                shapes.push(fill(Box { x: tx + width, y: r.y + FIELD_MARGIN_Y, w: 1, h: r.h - 2 * FIELD_MARGIN_Y }, 0, TEXT))
+            }
+            shapes.push(Unclip)
+            Ok(shapes)
+        }
+        CanvasLook(canvas) => match canvas.pixels {
+            Some(pixels) => Ok([Image { place: rect(r), pixels: pixels }]),
+            None => Ok([fill(r, 0, CANVAS)]),
+        },
+    }
+}

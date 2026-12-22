@@ -1,0 +1,85 @@
+// Generated from system/paint.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/paint.sq and run it again.
+package squire:paint@0.1.0;
+
+/// Shapes and text into pixels: what the compositor cannot do quickly in
+/// Squire yet, done by vello_cpu and parley (Linebender's Rust crates).
+///
+/// It keeps nothing between calls and sees nothing but what it is given:
+/// no screen, no windows, no devices. Every function returns a result, so
+/// a caller gets an error, not a trap, if it traps.
+interface paint {
+  /// A rectangle, in pixels.
+  record rect {
+    x: s32,
+    y: s32,
+    width: s32,
+    height: s32,
+  }
+
+  record colour {
+    red: u8,
+    green: u8,
+    blue: u8,
+  }
+
+  /// Inter, at `size` pixels, SemiBold if `bold`, else Regular.
+  record font {
+    size: u32,
+    bold: bool,
+  }
+
+  /// How much room a line of text takes, in whole pixels.
+  record text-size {
+    width: s32,
+    height: s32,
+  }
+
+  /// What to draw, in order: each over the ones before it.
+  variant shape {
+    /// A rectangle in one colour, its corners rounded by `radius`.
+    fill(shape-fill),
+    /// A line of text, the top left corner of its line at (`x`, `y`).
+    text-run(shape-text-run),
+    /// Pixels: `place.width` by `place.height`, rows from the top, 4
+    /// bytes a pixel, red, green, blue and one that is ignored.
+    image(shape-image),
+    /// Draw only inside this rectangle (and inside the clip before,
+    /// if any) until the `Unclip` that matches it.
+    clip(rect),
+    unclip,
+  }
+
+  /// The fields of `shape`'s `fill`.
+  record shape-fill {
+    place: rect,
+    radius: u32,
+    colour: colour,
+  }
+
+  /// The fields of `shape`'s `text-run`.
+  record shape-text-run {
+    text: string,
+    x: s32,
+    y: s32,
+    font: font,
+    colour: colour,
+  }
+
+  /// The fields of `shape`'s `image`.
+  record shape-image {
+    place: rect,
+    pixels: list<u8>,
+  }
+
+  /// How much room `text` takes on one line in `font`. An empty line
+  /// still has a line's height.
+  measure: func(text: string, font: font) -> result<text-size, string>;
+
+  /// Draw `shapes` and return the pixels of `area`: rows from the top,
+  /// 4 bytes a pixel, red, green, blue and 255. Shapes are in the same
+  /// coordinates as `area`. An error if `area` is empty or bigger than
+  /// 4096 pixels each way, an image is not its size, or a clip is not
+  /// closed.
+  draw: func(area: rect, shapes: list<shape>) -> result<list<u8>, string>;
+}

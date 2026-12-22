@@ -57,6 +57,7 @@ components=(
     shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     rogue-gpu=system/tests/rogue-gpu.wasm
+    paint=services/graphics/paint.wasm
     store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -116,6 +117,11 @@ squire_files=(
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
     services/shell/drivers/pl011.wasm=drivers/pl011.sq
+    services/graphics/drivers/virtio-gpu.wasm=drivers/virtio-gpu.sq
+    services/graphics/drivers/virtio-input.wasm=drivers/virtio-input.sq
+    services/graphics/compositor.wasm=components/compositor
+    services/sketch/sketch.wasm=apps/sketch.sq
+    services/counter/counter.wasm=apps/counter.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

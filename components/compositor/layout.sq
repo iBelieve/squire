@@ -1,0 +1,369 @@
+// Trees of nodes, checked and laid out in a window.
+//
+// A column stacks its children top to bottom, a row puts them left to
+// right, centred on its height; both leave a gap between them. Text takes
+// the room it needs on one line, buttons that and a margin, text fields a
+// fixed width, canvases their size. The window fits its tree, under a
+// title bar. How much room text takes, paint says (system/paint.sq).
+use squire:paint/Paint
+
+// The title bar's height, in pixels.
+pub let TITLE_HEIGHT = 30
+// The window's edge.
+pub let BORDER = 1
+// Room between the window's edge and its tree.
+pub let PADDING = 12
+// Room between a column's or a row's children.
+pub let GAP = 8
+// A text field's width.
+pub let FIELD_WIDTH = 220
+// Room around a button's label and a text field's text: across, down.
+pub let BUTTON_MARGIN_X = 14
+pub let BUTTON_MARGIN_Y = 6
+pub let FIELD_MARGIN_X = 8
+pub let FIELD_MARGIN_Y = 6
+// The narrowest window, to show some of its title.
+pub let MIN_WIDTH = 240
+
+// The longest text in a node, in bytes.
+pub let MAX_TEXT = 1024
+// The most nodes in a tree.
+pub let MAX_NODES = 512
+// The widest and tallest a tree may be, in pixels.
+pub let MAX_SIZE = 4096
+// The most texts a field remembers sending its app.
+pub let MAX_SENT = 64
+
+// Text sizes, in pixels.
+pub let TEXT_SIZE = 15
+pub let TITLE_SIZE = 14
+
+// A rectangle, in pixels.
+pub record Box { x: Int, y: Int, w: Int, h: Int }
+
+pub fn Box.contains(self, x: Int, y: Int) -> Bool {
+    x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+}
+
+// Where both are, if they overlap.
+pub fn Box.intersect(self, other: Box) -> Option<Box> {
+    let x = max(self.x, other.x)
+    let y = max(self.y, other.y)
+    let right = min(self.x + self.w, other.x + other.w)
+    let bottom = min(self.y + self.h, other.y + other.h)
+    if right > x && bottom > y { Some(Box { x: x, y: y, w: right - x, h: bottom - y }) } else { None }
+}
+
+// The smallest rectangle around both.
+pub fn Box.union(self, other: Box) -> Box {
+    let x = min(self.x, other.x)
+    let y = min(self.y, other.y)
+    let right = max(self.x + self.w, other.x + other.w)
+    let bottom = max(self.y + self.h, other.y + other.h)
+    Box { x: x, y: y, w: right - x, h: bottom - y }
+}
+
+pub fn Box.moved(self, dx: Int, dy: Int) -> Box {
+    Box { x: self.x + dx, y: self.y + dy, ..self }
+}
+
+// A text field, as the person typed it.
+pub class Field {
+    // What it shows.
+    var text: Str,
+    // What the app last gave it.
+    given: Str,
+    // The texts sent to the app in `Changed` events since, oldest first.
+    // An app that shows one of them, or `given`, again is echoing what it
+    // was told, and what was typed since stays.
+    var sent: List<Str>,
+}
+
+// A canvas, and what the app painted on it, if it has.
+pub class CanvasState {
+    var pixels: Option<Bytes>,
+}
+
+// What a node is, as the compositor keeps it.
+pub enum Look {
+    ColumnLook,
+    RowLook,
+    TextLook(Str),
+    ButtonLook(Str),
+    FieldLook(Field),
+    CanvasLook(CanvasState),
+}
+
+// A node as the app gave it: `kind` is how `Look` is, but for a text field
+// the app's text and for a canvas its size.
+pub enum Given {
+    GivenColumn,
+    GivenRow,
+    GivenText(Str),
+    GivenButton(Str),
+    GivenField(Str),
+    GivenCanvas { width: Int, height: Int },
+}
+
+pub record Spec { id: Int, parent: Option<Int>, given: Given }
+
+// A node, laid out.
+pub class Item {
+    id: Int,
+    look: Look,
+    var children: List<Int>,
+    // Where it is in the window.
+    var place: Box,
+}
+
+pub fn Item.is_canvas(self) -> Bool {
+    match self.look {
+        CanvasLook(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Item.is_field(self) -> Bool {
+    match self.look {
+        FieldLook(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Item.is_container(self) -> Bool {
+    match self.look {
+        ColumnLook => true,
+        RowLook => true,
+        _ => false,
+    }
+}
+
+// Whether both are the same kind of node.
+pub fn Item.same_kind(self, other: Item) -> Bool {
+    kind_number(self.look) == kind_number(other.look)
+}
+
+fn kind_number(look: Look) -> Int {
+    match look {
+        ColumnLook => 0,
+        RowLook => 1,
+        TextLook(_) => 2,
+        ButtonLook(_) => 3,
+        FieldLook(_) => 4,
+        CanvasLook(_) => 5,
+    }
+}
+
+// A window's tree, laid out.
+pub class Tree {
+    nodes: List<Item>,
+    // The whole window's size.
+    width: Int,
+    height: Int,
+    // Where the tree is in the window.
+    content: Box,
+}
+
+// The node at (`x`, `y`) in the window that is not a column or a row, by
+// place, if any.
+pub fn Tree.node_at(self, x: Int, y: Int) -> Option<Int> {
+    for i in 0..self.nodes.len() {
+        let item = self.nodes[i]
+        if !item.is_container() && item.place.contains(x, y) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The place of the node with this id, if the tree has it.
+pub fn Tree.place_of(self, id: Int) -> Option<Int> {
+    for i in 0..self.nodes.len() {
+        if self.nodes[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// How much room `text` takes on one line, in body text.
+pub fn measure(text: Str, bold: Bool) -> Result<TextSize, Str> {
+    let size = if bold { TITLE_SIZE } else { TEXT_SIZE }
+    Paint.measure(text, Font { size: u32(size), bold: bold })
+}
+
+// Check `specs` and lay them out. What the person typed into a text field
+// of `old`, and what the app painted on a canvas of it, stay in a node with
+// the same id and kind (and size, for a canvas).
+pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
+    if specs.len() < 1 || specs.len() > MAX_NODES {
+        return Err("a tree has 1 to {MAX_NODES} nodes, not {specs.len()}")
+    }
+    var ids: Set<Int> = Set.new()
+    var items: List<Item> = []
+    var widths: List<Int> = []
+    var heights: List<Int> = []
+    for place in 0..specs.len() {
+        let spec = specs[place]
+        if ids.contains(spec.id) {
+            return Err("two nodes have the id {spec.id}")
+        }
+        ids.insert(spec.id)
+        match spec.parent {
+            None => {
+                if place > 0 {
+                    return Err("node {spec.id} has no parent, and only the root has none")
+                }
+            }
+            Some(parent) => {
+                if place == 0 {
+                    return Err("the first node is the root: it has no parent")
+                }
+                if parent >= place {
+                    return Err("node {spec.id} comes before its parent")
+                }
+                if !items[parent].is_container() {
+                    return Err("node {spec.id}'s parent is not a column or a row")
+                }
+                items[parent].children.push(place)
+            }
+        }
+        let item = make(spec, old)?
+        widths.push(item.place.w)
+        heights.push(item.place.h)
+        items.push(item)
+    }
+    // Containers' sizes, children first: every child comes after its
+    // parent, so going backwards meets children first.
+    for place in (0..items.len()).rev() {
+        let item = items[place]
+        let n = item.children.len()
+        if n > 0 && item.is_container() {
+            var sum_w = GAP * (n - 1)
+            var sum_h = GAP * (n - 1)
+            var max_w = 0
+            var max_h = 0
+            for c in item.children {
+                sum_w += widths[c]
+                sum_h += heights[c]
+                max_w = max(max_w, widths[c])
+                max_h = max(max_h, heights[c])
+            }
+            let column = kind_number(item.look) == 0
+            widths[place] = if column { max_w } else { sum_w }
+            heights[place] = if column { sum_h } else { max_h }
+            if widths[place] > MAX_SIZE || heights[place] > MAX_SIZE {
+                return Err("the tree is bigger than {MAX_SIZE} pixels each way")
+            }
+        }
+    }
+    let content = Box { x: BORDER + PADDING, y: TITLE_HEIGHT + PADDING, w: widths[0], h: heights[0] }
+    // Positions, parents first.
+    items[0].place = content
+    for item in items {
+        let column = kind_number(item.look) == 0
+        var at = 0
+        for c in item.children {
+            let r = item.place
+            items[c].place = if column {
+                Box { x: r.x, y: r.y + at, w: widths[c], h: heights[c] }
+            } else {
+                Box { x: r.x + at, y: r.y + (r.h - heights[c]) / 2, w: widths[c], h: heights[c] }
+            }
+            at += GAP + if column { heights[c] } else { widths[c] }
+        }
+    }
+    Ok(Tree {
+        nodes: items,
+        width: max(content.w + 2 * (BORDER + PADDING), MIN_WIDTH),
+        height: TITLE_HEIGHT + content.h + 2 * PADDING + BORDER,
+        content: content,
+    })
+}
+
+// The node `spec` describes, sized but not placed.
+fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
+    let id = spec.id
+    match spec.given {
+        GivenColumn => Ok(item(id, ColumnLook, 0, 0)),
+        GivenRow => Ok(item(id, RowLook, 0, 0)),
+        GivenText(text) => {
+            check_text(id, text)?
+            let size = measure(text, false)?
+            Ok(item(id, TextLook(text), int(size.width), int(size.height)))
+        }
+        GivenButton(label) => {
+            check_text(id, label)?
+            let size = measure(label, false)?
+            Ok(item(id, ButtonLook(label), int(size.width) + 2 * BUTTON_MARGIN_X, int(size.height) + 2 * BUTTON_MARGIN_Y))
+        }
+        GivenField(given) => {
+            check_text(id, given)?
+            let line = measure("", false)?
+            let field = field_like(id, given, old)
+            Ok(item(id, FieldLook(field), FIELD_WIDTH, int(line.height) + 2 * FIELD_MARGIN_Y))
+        }
+        GivenCanvas { width, height } => {
+            if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
+                return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
+            }
+            Ok(item(id, CanvasLook(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
+        }
+    }
+}
+
+fn item(id: Int, look: Look, width: Int, height: Int) -> Item {
+    Item { id: id, look: look, children: [], place: Box { x: 0, y: 0, w: width, h: height } }
+}
+
+fn check_text(id: Int, text: Str) -> Result<Nil, Str> {
+    if text.byte_len() > MAX_TEXT {
+        return Err("node {id} has more than {MAX_TEXT} bytes of text")
+    }
+    Ok(nil)
+}
+
+// The field `id` with the text `given`, keeping what the person typed into
+// the one of `old` with that id if the app gives it what it gave before,
+// or echoes what it was sent.
+fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
+    let fresh = Field { text: given, given: given, sent: [] }
+    let was = match old {
+        Some(tree) => match tree.place_of(id) {
+            Some(place) => match tree.nodes[place].look {
+                FieldLook(field) => field,
+                _ => { return fresh }
+            },
+            None => { return fresh }
+        },
+        None => { return fresh }
+    }
+    if was.given == given {
+        return Field { text: was.text, given: given, sent: list(was.sent) }
+    }
+    for i in 0..was.sent.len() {
+        if was.sent[i] == given {
+            // An echo: keep what was typed, and only what was sent after
+            // the text echoed.
+            return Field { text: was.text, given: given, sent: was.sent.slice(i + 1, was.sent.len()) }
+        }
+    }
+    fresh
+}
+
+// What the app painted on the canvas `id` of `old`, if it is the same size.
+fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<Bytes> {
+    match old {
+        Some(tree) => match tree.place_of(id) {
+            Some(place) => {
+                let item = tree.nodes[place]
+                match item.look {
+                    CanvasLook(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
+                    _ => None,
+                }
+            }
+            None => None,
+        },
+        None => None,
+    }
+}

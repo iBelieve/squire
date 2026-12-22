@@ -13,3 +13,7 @@ start shell {
     allow "wikipedia.org"
     allow "*.wikipedia.org"
 }
+
+// The graphics demos, each a window on the screen.
+start sketch {}
+start counter {}

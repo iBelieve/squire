@@ -18,7 +18,7 @@ members = [
     "system/init",
     "system/shell",
     "system/store",
-    "system/compositor",
+    "components/paint",
     "lang",
     "web/printer",
     "system/tests/rogue-driver",

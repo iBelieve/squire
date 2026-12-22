@@ -1,0 +1,165 @@
+// The virtio GPU driver, written in Squire: it puts pixels on a screen, and
+// stays an ordinary untrusted component (the graphics milestone).
+//
+// It gets the console to log on, a virtio GPU (its `use` line says the
+// import is for `virtio:gpu`, and the kernel links nothing else), and the
+// kernel's `squire:virtio/gpu` interface (wit/virtio.wit), through which it
+// gets memory for its pixels. It never sees an address. It makes one 2D
+// resource the size of the first screen, has the kernel attach a backing to
+// it, and shows it. Then each `draw` writes pixels into the backing by
+// handle and asks the device to copy that rectangle to the resource and the
+// screen. The kernel checks each request it submits: only the 2D requests
+// without addresses get through.
+//
+// It serves `squire:gfx/Display` (system/display.sq). It sets the GPU up as
+// it starts: if it cannot, it fails to start, and is not restarted.
+package squire:virtio-gpu@0.1.0
+use squire:virtio/Device for "virtio:gpu"
+use squire:virtio/Dma
+use squire:virtio/Gpu
+
+// The size of the control queue: a request and its reply at a time.
+let QUEUE_SIZE = u16(16)
+
+// The one resource it makes, which the screen shows.
+let RESOURCE = 1
+
+// Red, green, blue and an ignored byte, in that order in memory.
+let FORMAT_R8G8B8X8 = 134
+
+// Bytes a pixel.
+let BPP = 4
+
+// Request and reply types (virtio 1.2, 5.7.6.7).
+let GET_DISPLAY_INFO = 0x0100
+let RESOURCE_CREATE_2D = 0x0101
+let SET_SCANOUT = 0x0103
+let RESOURCE_FLUSH = 0x0104
+let TRANSFER_TO_HOST_2D = 0x0105
+let OK_NODATA = 0x1100
+let OK_DISPLAY_INFO = 0x1101
+
+// A request's and a reply's header.
+let HEADER = 24
+
+// The display information reply: a header and 16 screens of a rectangle,
+// `enabled` and flags.
+let DISPLAY_INFO = HEADER + 16 * 24
+
+// The control queue, with a request and a reply buffer.
+resource Control {
+    queue: Queue,
+    // The request and reply buffers. Empty while the queue has them.
+    var buffers: List<Buffer>,
+}
+
+resource Screen {
+    control: Control,
+    // The resource's pixels.
+    backing: Backing,
+    width: Int,
+    height: Int,
+}
+
+let screen = open()?
+
+provide squire:gfx/Display {
+    fn size() -> Result<Dimensions, Str> {
+        Ok(Dimensions { width: u32(screen.width), height: u32(screen.height) })
+    }
+
+    fn draw(x: U32, y: U32, width: U32, height: U32, pixels: Bytes) -> Result<Nil, Str> {
+        screen.draw(int(x), int(y), int(width), int(height), pixels)
+    }
+}
+
+// Start the GPU with its control queue, find the first screen, and show a
+// resource the size of it, all black.
+fn open() -> Result<Screen, Str> {
+    var queues = Device.start(u64(0), [QUEUE_SIZE])?
+    // A device starts once per driver: anything that fails from here on
+    // fails the start, and the kernel resets the device as it drops the
+    // driver.
+    let control = Control {
+        queue: queues.pop(),
+        buffers: [Dma.allocate(u32(256))?, Dma.allocate(u32(DISPLAY_INFO))?],
+    }
+    let info = control.send(request(GET_DISPLAY_INFO, []), DISPLAY_INFO, OK_DISPLAY_INFO)?
+    // The first screen: x, y, width, height, enabled.
+    let width = int(info.u32_le(32))
+    let height = int(info.u32_le(36))
+    if info.u32_le(40) == u32(0) || width == 0 || height == 0 {
+        return Err("the GPU's first screen is off")
+    }
+    control.ok(RESOURCE_CREATE_2D, [RESOURCE, FORMAT_R8G8B8X8, width, height])?
+    let backing = Gpu.allocate_backing(u32(width * height * BPP))?
+    Gpu.attach_backing(u32(RESOURCE), backing)?
+    control.ok(SET_SCANOUT, [0, 0, width, height, 0, RESOURCE])?
+    let screen = Screen { control: control, backing: backing, width: width, height: height }
+    screen.show(0, 0, width, height)?
+    print("virtio-gpu driver ready: {width}x{height}")
+    Ok(screen)
+}
+
+// A request of type `kind` with `fields` after its header, each 32 bits.
+fn request(kind: Int, fields: List<Int>) -> Bytes {
+    var sent = bytes(HEADER + 4 * fields.len())
+    sent.set_le(0, u32(kind))
+    var at = HEADER
+    for field in fields {
+        sent.set_le(at, u32(field))
+        at += 4
+    }
+    sent
+}
+
+// Send the request `sent`, and return the reply of `reply_len` bytes,
+// which must be of type `expected`.
+fn Control.send(self, sent: Bytes, reply_len: Int, expected: Int) -> Result<Bytes, Str> {
+    var buffers = replace(self.buffers, [])
+    let reply = buffers.pop()
+    let request = buffers.pop()
+    request.write(u32(0), sent)
+    let _ = self.queue.submit([
+        Part { buffer: request, len: u32(sent.len()), device_writes: false },
+        Part { buffer: reply, len: u32(reply_len), device_writes: true },
+    ])
+    // The buffers come back in the chain's order.
+    let used = self.queue.wait()
+    var back = used.buffers
+    let reply_back = back.pop()
+    let reply_bytes = reply_back.read(u32(0), u32(reply_len))
+    self.buffers = [back.pop(), reply_back]
+    let kind = int(reply_bytes.u32_le(0))
+    if kind != expected {
+        return Err("the GPU replied {u32(kind).hex()} to request {sent.u32_le(0).hex()}")
+    }
+    Ok(reply_bytes)
+}
+
+// Send `fields` as a request of type `kind` whose reply is just OK.
+fn Control.ok(self, kind: Int, fields: List<Int>) -> Result<Nil, Str> {
+    let _ = self.send(request(kind, fields), HEADER, OK_NODATA)?
+    Ok(nil)
+}
+
+// Copy the rectangle at (`x`, `y`) from the backing to the resource, and
+// to the screen.
+fn Screen.show(self, x: Int, y: Int, width: Int, height: Int) -> Result<Nil, Str> {
+    let offset = (y * self.width + x) * BPP
+    // The transfer's offset is 64 bits: low, high.
+    self.control.ok(TRANSFER_TO_HOST_2D, [x, y, width, height, offset, 0, RESOURCE, 0])?
+    self.control.ok(RESOURCE_FLUSH, [x, y, width, height, RESOURCE, 0])
+}
+
+fn Screen.draw(self, x: Int, y: Int, width: Int, height: Int, pixels: Bytes) -> Result<Nil, Str> {
+    if width < 1 || height < 1 || x + width > self.width || y + height > self.height {
+        return Err("a {width}x{height} rectangle at ({x}, {y}) is not on a {self.width}x{self.height} screen")
+    }
+    if pixels.len() != width * height * BPP {
+        return Err("{pixels.len()} bytes for a {width}x{height} rectangle (4 bytes a pixel)")
+    }
+    let stride = self.width * BPP
+    self.backing.write_rows(u32((y * self.width + x) * BPP), u32(stride), u32(width * BPP), pixels)
+    self.show(x, y, width, height)
+}

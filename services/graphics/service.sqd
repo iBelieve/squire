@@ -1,0 +1,6 @@
+description: "Windows on the screen, from the GPU, the keyboard and the pointer"
+
+// The compositor is the only one with the screen, the keyboard and the
+// pointer: its drivers and paint are private to the service. Apps get
+// windows, and see only what the person does in them.
+provide Windows

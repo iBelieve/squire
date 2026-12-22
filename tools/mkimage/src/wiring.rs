@@ -716,7 +716,7 @@ impl<'a> Linker<'a> {
         let interface = import.interface.as_str();
         let short = squire_name(interface);
 
-        for (device, types) in [(DEVICE, DEVICE_TYPES), (VIRTIO_DEVICE, VIRTIO_TYPES)] {
+        for (device, types) in [(DEVICE, &DEVICE_TYPES[..]), (VIRTIO_DEVICE, &VIRTIO_TYPES[..])] {
             // The types of a device's resources come with the device.
             if types.contains(&interface) && component.imports.iter().any(|i| i.interface == device) {
                 return Ok(None);
@@ -792,11 +792,20 @@ impl<'a> Linker<'a> {
         let Some(id) = &import.external_id else {
             bail!("the import does not say which device it is for");
         };
-        let Some(device) = device_name(id) else {
+        let Some(first) = device_name(id) else {
             bail!("the kernel has no device for {id}");
         };
-        if let Some((_, other)) = self.devices.iter().find(|(d, _)| *d == device) {
-            bail!("the device for {id} is linked to {other} already");
+        // A driver with several imports for one ID gets that many devices:
+        // the kernel names the second of a kind `virtio-input-2`, and so on.
+        let mut device = first.clone();
+        for n in 2.. {
+            match self.devices.iter().find(|(d, _)| *d == device) {
+                Some((_, other)) if *other != component.name => {
+                    bail!("the device for {id} is linked to {other} already")
+                }
+                Some(_) => device = format!("{first}-{n}"),
+                None => break,
+            }
         }
         self.devices.push((device.clone(), &component.name));
         Ok(format!("kernel {device}"))
@@ -1183,6 +1192,22 @@ spawn chat
             error(&[driver(LAUNCHER)], "start shell { give Launcher }")
                 .ends_with("Launcher is restricted, and a driver is given nothing restricted")
         );
+    }
+
+    /// A driver with two imports for one ID gets two devices of that kind:
+    /// the kernel names the second `-2`.
+    #[test]
+    fn a_driver_can_have_two_devices_of_a_kind() {
+        let mut disks = component("shell/drivers/disks", &[DISK, DISK], &[BLOCK]);
+        disks.imports[0].name = "first".into();
+        disks.imports[1].name = "second".into();
+        let shell = service(
+            "shell",
+            "",
+            vec![component("shell/shell", &[BLOCK], &["run"]), disks],
+        );
+        let graph = graph(&[shell], "start shell").unwrap();
+        assert!(graph.contains("    first <- kernel virtio-blk\n    second <- kernel virtio-blk-2\n"), "{graph}");
     }
 
     /// A driver uses what services provide, not the insides of its own.

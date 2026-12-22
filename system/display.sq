@@ -1,0 +1,22 @@
+package squire:gfx@0.1.0
+
+/// A screen: pixels in, nothing out (the graphics milestone).
+///
+/// A GPU's driver serves it. Whatever draws on it sees nothing of the
+/// device: no resources, no queues, only a rectangle of pixels to show.
+/// Every function returns a result, so a caller gets an error, not a trap,
+/// if the driver traps.
+interface Display {
+    /// A screen's size, in pixels.
+    record Dimensions { width: U32, height: U32 }
+
+    /// The screen's size. The screen is black until something is drawn.
+    fn size() -> Result<Dimensions, Str>
+
+    /// Show `pixels` in the rectangle `width` by `height` whose top left
+    /// corner is at (`x`, `y`): rows from the top, each from the left, 4
+    /// bytes a pixel: red, green, blue, and one that is ignored. An error
+    /// if the rectangle is empty, goes off the screen, or `pixels` is not
+    /// `width` * `height` * 4 bytes.
+    fn draw(x: U32, y: U32, width: U32, height: U32, pixels: Bytes) -> Result<Nil, Str>
+}
