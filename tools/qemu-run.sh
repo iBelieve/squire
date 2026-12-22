@@ -25,6 +25,9 @@
 #   SQUIRE_IMAGE    boot image to use instead of building one
 #   SQUIRE_DISK     disk image to use instead of disk.img next to the boot
 #                   image (made from the fresh disk if it does not exist)
+#   SQUIRE_SSH_PORT port on this machine's loopback that reaches Squire's SSH,
+#                   if the boot image has keys for it (SQUIRE_SSH_KEYS, see
+#                   tools/build-image.sh): ssh -p PORT localhost
 #   SQUIRE_WITHOUT  devices to leave out of the machine: any of rng, net and
 #                   disk, separated by spaces
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
@@ -69,6 +72,11 @@ if [[ "$without" != *" disk "* && ! -e "$disk" ]]; then
     echo "made $disk, a copy of $fresh" >&2
 fi
 
+netdev="user,id=net0"
+if [[ -n "${SQUIRE_SSH_PORT:-}" ]]; then
+    netdev+=",hostfwd=tcp:127.0.0.1:$SQUIRE_SSH_PORT-:22"
+fi
+
 args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
@@ -79,7 +87,7 @@ args=(
     -initrd "$boot_image"
 )
 [[ "$without" == *" rng "* ]] || args+=(-device virtio-rng-device)
-[[ "$without" == *" net "* ]] || args+=(-netdev "user,id=net0" -device "virtio-net-device,netdev=net0")
+[[ "$without" == *" net "* ]] || args+=(-netdev "$netdev" -device "virtio-net-device,netdev=net0")
 [[ "$without" == *" disk "* ]] ||
     args+=(-drive "file=$disk,if=none,format=raw,id=disk" -device "virtio-blk-device,drive=disk")
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then

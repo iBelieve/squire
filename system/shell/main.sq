@@ -1,24 +1,19 @@
-// The shell: what typing at Squire's serial console reaches.
+// The shell: the commands behind a prompt.
 //
-// A console app: besides the console, its `use` lines, and those of its
-// other files, name what it reaches, which the build links it to
-// (system/boot.graph). It reads what is typed through a serial port, the
-// PL011 driver's, echoes it, edits the line (lib/terminal), and runs the
-// line as a command when Enter is pressed.
-//
-// When the driver traps (Ctrl-\ makes it), the read in progress fails with
-// an error rather than a trap: the shell says so on the console and carries
-// on, and its next calls reach the driver the kernel restarted. If the port
-// keeps failing, the shell gives up.
+// It serves shells (system/shells.sq) to whoever has a terminal: the serial
+// port's (system/terminal.sq), or the SSH server. Each of those gets an
+// instance of its own. What its `use` lines, and those of its other files,
+// name is what its commands reach, which the build links it to
+// (system/boot.graph). It echoes what is typed, edits the line
+// (lib/terminal), and runs the line as a command when Enter is pressed.
 //
 // The commands are in files of their own: storage (files.sq, with the
 // shell's place in it in place.sq), components (components.sq), the
 // language's REPL (repl.sq), other services (services.sq) and the machine's
 // power (power.sq).
 use squire:clock/Clock
-use squire:serial/Port
 use @/args/one
-use @/components/{Spawned, build, ps, run as run_component, spawn, stop}
+use @/components/{Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
@@ -26,11 +21,12 @@ use @/repl/{Conversation, Entered}
 use @/services/{fetch, random, todo_list}
 use terminal/{Edit, Editor, words}
 
-// The most it gathers before it writes, in bytes.
-let MAX_WRITE = 4096
+// The most bytes typed ahead that it keeps while a command runs.
+let MAX_AHEAD = 16384
 
-// How many reads in a row may fail before the shell gives up.
-let MAX_FAILURES = 3
+let CTRL_C = u8(0x03)
+let LF = u8(0x0a)
+let CR = u8(0x0d)
 
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
@@ -41,10 +37,11 @@ let STORAGE_COMMANDS = [
 let HELP = [
     "commands:",
     "  help              this list",
+    "  exit              leave the shell (or press Ctrl-D)",
     "  echo TEXT         print TEXT",
     "  random [N]        N random bytes from the entropy device (16; at most 256)",
     "  fetch URL         GET an https:// URL, if the shell was granted its host",
-    "  squire            the Squire language's REPL (:quit to come back)",
+    "  squire            the Squire language's REPL (:quit or Ctrl-D to come back)",
     "  squire build FILE.sq [OUT.wasm]   compile a Squire program, for run",
     "  uptime            time since boot",
     "  shutdown          power the machine off",
@@ -65,104 +62,281 @@ let HELP = [
     "  ps                the instances alive",
     "  run FILE [ARGS]   compile the component FILE, run it, and wait",
     "  spawn FILE [ARGS] the same, without waiting",
-    "  stop NAME         stop an instance you spawned",
+    "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
+    "Over SSH, Ctrl-C stops what you run.",
     "Ctrl-\\ makes the serial driver trap, to see it restarted.",
 ]
 
-// What the shell keeps between commands.
-resource Shell {
-    place: Place,
-    spawned: Spawned,
-    // The REPL, while the `squire` command runs.
-    var repl: Option<Conversation>,
-}
-
-fn run(_args: List<Str>) -> Result<Nil, Str> {
-    write("Squire shell. Type help for the commands.\r\n")
-    let shell = Shell { place: Place(), spawned: Spawned(), repl: None }
-    match shell.place.go_to_zone(["user"]) {
-        Ok(_) => {}
-        Err(e) => print("no storage: {e}"),
+provide squire:shells/Shells {
+    /// What a shell keeps between commands.
+    resource Shell {
+        /// Whether to greet, echo and prompt.
+        is_terminal: Bool,
+        editor: Editor,
+        place: Place,
+        /// The REPL, while the `squire` command runs.
+        var repl: Option<Conversation>,
+        /// The line to run next.
+        var entered: Option<Str>,
+        /// Whether `more` is running a line.
+        var is_busy: Bool,
+        /// The program that runs.
+        var program: Option<Program>,
+        /// What was typed while a command ran.
+        var ahead: Bytes,
+        /// Whether the line being typed ahead was too much to keep, so that
+        /// the rest of it is not a line either.
+        var is_skipping: Bool,
+        var is_greeted: Bool,
+        var is_ended: Bool,
+        var has_exited: Bool,
+        var has_failed: Bool,
     }
-    write(shell.prompt())
-    var editor = Editor()
-    var failures = 0
-    while failures < MAX_FAILURES {
-        match Port.read() {
-            Ok(typed) => {
-                failures = 0
-                await shell.take(editor, typed)
-            }
-            Err(e) => {
-                failures += 1
-                print("lost the serial port, trying again: {e}")
-                editor = Editor()
-                // The console's line put the cursor on a line of its own.
-                write(shell.prompt())
-            }
+
+    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+        Ok(new_shell(is_terminal))
+    }
+
+    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+        let out = StrBuilder()
+        if !replace(self.is_greeted, true) {
+            self.greet(out)
         }
+        self.take(bytes, out)
+        Ok(self.shown(out))
     }
-    Err("the serial port failed {failures} times in a row")
+
+    fn Shell.enter(self, line: Str) -> Result<Shown, Str> {
+        if self.doing() != Waiting {
+            return Err("the shell is not waiting for a line")
+        }
+        self.entered = Some(line)
+        Ok(self.shown(StrBuilder()))
+    }
+
+    fn Shell.end_input(self) -> Result<Shown, Str> {
+        self.is_ended = true
+        Ok(self.shown(StrBuilder()))
+    }
+
+    fn Shell.more(self) -> Result<Shown, Str> {
+        let out = StrBuilder()
+        match replace(self.entered, None) {
+            Some(line) => {
+                self.is_busy = true
+                let lines = await self.run_line(line)
+                self.is_busy = false
+                self.push_lines(lines, out)
+            }
+            None => self.push_lines(await self.program_lines(), out),
+        }
+        if self.doing() == Waiting {
+            out.push(self.prompt())
+            self.take(bytes(0), out)
+        }
+        Ok(self.shown(out))
+    }
 }
 
-// Send `text` to the terminal. If the port fails, say so on the console:
-// the next read finds out whether it is back.
-fn write(text: Str) {
-    match Port.write(bytes(text)) {
+fn new_shell(is_terminal: Bool) -> Shell {
+    Shell {
+        is_terminal: is_terminal,
+        editor: Editor(),
+        place: Place(),
+        repl: None,
+        entered: None,
+        is_busy: false,
+        program: None,
+        ahead: bytes(0),
+        is_skipping: false,
+        is_greeted: false,
+        is_ended: false,
+        has_exited: false,
+        has_failed: false,
+    }
+}
+
+fn Shell.doing(self) -> Doing {
+    if self.is_busy || self.has_line() || self.has_program() {
+        return Running
+    }
+    if self.has_exited || (self.is_ended && self.ahead.len() == 0) { Over } else { Waiting }
+}
+
+fn Shell.has_line(self) -> Bool {
+    match self.entered {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn Shell.has_program(self) -> Bool {
+    match self.program {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn Shell.shown(self, out: StrBuilder) -> Shown {
+    Shown { text: out.to_str(), doing: self.doing(), has_failed: self.has_failed }
+}
+
+// Go to the user's zone, and say hello.
+fn Shell.greet(self, out: StrBuilder) {
+    if self.is_terminal {
+        self.push_lines(["Squire shell. Type help for the commands."], out)
+    }
+    match self.place.go_to_zone(["user"]) {
         Ok(_) => {}
-        Err(e) => print("cannot write to the serial port: {e}"),
+        Err(e) => self.push_lines(["no storage: {e}"], out),
+    }
+    out.push(self.prompt())
+}
+
+fn Shell.push_lines(self, lines: List<Str>, out: StrBuilder) {
+    for line in lines {
+        out.push(line)
+        out.push(if self.is_terminal { "\r\n" } else { "\n" })
     }
 }
 
-// Take the bytes `typed`.
-fn Shell.take(self, editor: Editor, typed: Bytes) {
-    // What to send to the terminal, gathered into few writes: each call to
-    // the driver waits its turn for the CPU.
-    var out = StrBuilder()
-    for byte in typed {
-        match editor.feed(byte) {
-            Nothing => {}
-            Echo(text) => out.push(text),
-            Cancel => {
-                if let Some(repl) = self.repl {
+// Take the bytes `typed`, up to the end of a line if there is one: the rest
+// waits for its command.
+fn Shell.take(self, typed: Bytes, out: StrBuilder) {
+    if self.doing() == Running && self.interrupted(typed, out) {
+        return nil
+    }
+    let all = replace(self.ahead, bytes(0)) + self.after_lost(typed)
+    var at = 0
+    while at < all.len() && self.doing() == Waiting {
+        self.take_byte(all[at], out)
+        at += 1
+    }
+    self.keep_ahead(all.slice(start: at, end: all.len()), out)
+}
+
+// Keep `rest`, which starts with a line, for after the command. If it is too
+// much, keep only whole lines: part of one could be another command.
+fn Shell.keep_ahead(self, own rest: Bytes, out: StrBuilder) {
+    if rest.len() <= MAX_AHEAD {
+        self.ahead = rest
+        return nil
+    }
+    var end = MAX_AHEAD
+    while end > 0 && !is_line_end(rest[end - 1]) {
+        end -= 1
+    }
+    self.ahead = rest.slice(start: 0, end)
+    self.is_skipping = !is_line_end(rest[rest.len() - 1])
+    self.push_lines(["(too much was typed ahead: some lines are lost)"], out)
+}
+
+// `typed` without the rest of a line whose start was lost.
+fn Shell.after_lost(self, typed: Bytes) -> Bytes {
+    var at = 0
+    while self.is_skipping && at < typed.len() {
+        self.is_skipping = !is_line_end(typed[at])
+        at += 1
+    }
+    typed.slice(start: at, end: typed.len())
+}
+
+fn is_line_end(byte: U8) -> Bool {
+    byte == LF || byte == CR
+}
+
+// Whether `typed` has a Ctrl-C, for the command that runs: stop its program,
+// or do not start on it if it has not yet. Forget what was typed ahead.
+fn Shell.interrupted(self, typed: Bytes, out: StrBuilder) -> Bool {
+    if !typed.iter().any(fn(byte) { byte == CTRL_C }) {
+        return false
+    }
+    self.ahead = bytes(0)
+    self.is_skipping = false
+    if self.has_line() {
+        self.entered = None
+        self.has_failed = true
+        self.push_lines(["^C"], out)
+        out.push(self.prompt())
+    }
+    match self.program {
+        Some(program) => program.interrupt(),
+        None => {}
+    }
+    true
+}
+
+fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
+    match self.editor.feed(byte) {
+        Nothing => {}
+        Echo(text) => if self.is_terminal { out.push(text) },
+        Cancel => {
+            match self.repl {
+                Some(repl) => repl.cancel(),
+                None => {}
+            }
+            self.push_lines(["^C"], out)
+            out.push(self.prompt())
+        }
+        // As if the word to leave was typed.
+        End => {
+            let word = match self.repl {
+                Some(repl) => {
                     repl.cancel()
+                    ":quit"
                 }
-                out.push("^C\r\n{self.prompt()}")
+                None => "exit",
             }
-            Enter(line) => {
-                // The line as typed shows before the command runs.
+            self.push_lines([word], out)
+            self.entered = Some(word)
+        }
+        Enter(line) => {
+            // The line as typed shows before the command runs.
+            if self.is_terminal {
                 out.push("\r\n")
-                write(replace(out, StrBuilder()).to_str())
-                for shown in await self.enter(line) {
-                    out.push(shown)
-                    out.push("\r\n")
-                    if out.byte_len() > MAX_WRITE {
-                        write(replace(out, StrBuilder()).to_str())
-                    }
-                }
-                out.push(self.prompt())
             }
+            self.entered = Some(line)
         }
     }
-    if out.byte_len() > 0 {
-        write(out.to_str())
+}
+
+// What the program that runs printed since the last call, after waiting for
+// it. At its end, how it ended.
+fn Shell.program_lines(self) -> List<Str> {
+    let (lines, end) = match self.program {
+        Some(program) => await program.lines(),
+        None => ([], None),
+    }
+    match end {
+        Some(over) => {
+            self.program = None
+            self.has_failed = over.is_failure
+            lines + [over.line]
+        }
+        None => lines,
     }
 }
 
 // The prompt: the REPL's while it runs, or the folder the shell is in.
 fn Shell.prompt(self) -> Str {
+    if !self.is_terminal {
+        return ""
+    }
     match self.repl {
         Some(repl) => repl.prompt(),
         None => "{self.place.path().unwrap_or("squire")}> ",
     }
 }
 
-// Take the line `line`, for the lines to show: for the REPL while it runs,
-// else a command.
-fn Shell.enter(self, line: Str) -> List<Str> {
+// Run the line `line`, for the lines to show: in the REPL while it runs,
+// else as a command.
+fn Shell.run_line(self, line: Str) -> List<Str> {
     let entered = match self.repl {
-        Some(repl) => Some(repl.enter(line)),
+        Some(repl) => {
+            self.has_failed = false
+            Some(repl.enter(line))
+        }
         None => None,
     }
     match entered {
@@ -175,15 +349,20 @@ fn Shell.enter(self, line: Str) -> List<Str> {
     }
 }
 
-// Run the command `words`.
+// Run the command `words`. An empty line and `exit` leave it at how the last
+// command ended.
 fn Shell.command(self, words: List<Str>) -> List<Str> {
     if words.len() == 0 {
         return []
     }
     let verb = words[0]
+    if verb != "exit" {
+        self.has_failed = false
+    }
     match await self.lines(verb, words[1..words.len()]) {
         Ok(lines) => lines,
         Err(e) => {
+            self.has_failed = true
             // A compile error can take more than one line.
             let lines = "{verb}: {e}".lines()
             if STORAGE_COMMANDS.contains(verb) { lines + self.place.check() } else { lines }
@@ -195,6 +374,10 @@ fn Shell.command(self, words: List<Str>) -> List<Str> {
 fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
     match verb {
         "help" => Ok(list(HELP)),
+        "exit" => {
+            self.has_exited = true
+            Ok([])
+        }
         "echo" => Ok([args.join(" ")]),
         "random" => random(args),
         "fetch" => await fetch(one(args, "takes one URL")?),
@@ -212,12 +395,19 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "mv" => mv(self.place, args),
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
-        "ps" => Ok(ps(self.spawned)),
-        "run" => run_component(self.place, self.spawned, args),
-        "spawn" => spawn(self.place, self.spawned, args),
-        "stop" => stop(self.spawned, args),
+        "ps" => Ok(ps()),
+        "run" => {
+            let (program, line) = run_component(self.place, args)?
+            self.program = Some(program)
+            Ok([line])
+        }
+        "spawn" => spawn(self.place, args),
+        "stop" => stop(args),
         "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
-        _ => Ok(["unknown command: {verb} (try help)"]),
+        _ => {
+            self.has_failed = true
+            Ok(["unknown command: {verb} (try help)"])
+        }
     }
 }
 
@@ -242,26 +432,94 @@ fn two_digits(n: Int) -> Str {
     if n < 10 { "0{n}" } else { "{n}" }
 }
 
-fn new_shell() -> Shell {
-    Shell { place: Place(), spawned: Spawned(), repl: None }
-}
-
 test "without storage the prompt is the shell's name" {
-    assert_eq(new_shell().prompt(), "squire> ")
+    assert_eq(new_shell(true).prompt(), "squire> ")
 }
 
 test "a line is a command and its words" {
-    let shell = new_shell()
-    assert_eq(await shell.enter("  echo  hello,   squire "), ["hello, squire"])
-    assert_eq(await shell.enter(""), [])
-    assert_eq(await shell.enter("frob x"), ["unknown command: frob (try help)"])
-    assert_eq(await shell.enter("help"), HELP)
+    let shell = new_shell(true)
+    assert_eq(await shell.run_line("  echo  hello,   squire "), ["hello, squire"])
+    assert_eq(await shell.run_line(""), [])
+    assert_eq(await shell.run_line("frob x"), ["unknown command: frob (try help)"])
+    assert_eq(await shell.run_line("help"), HELP)
 }
 
 test "a command that fails says which it is" {
-    let shell = new_shell()
-    assert_eq(await shell.enter("fetch"), ["fetch: takes one URL"])
-    assert_eq(await shell.enter("stop hello"), ["stop: you spawned no hello that still runs"])
+    let shell = new_shell(true)
+    assert_eq(await shell.run_line("fetch"), ["fetch: takes one URL"])
+    assert_eq(await shell.run_line("stop"), ["stop: takes an instance's name"])
+}
+
+test "what is typed shows, and Enter runs it" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    shell.take(bytes("echo hi\recho"), out)
+    assert_eq(out.to_str(), "echo hi\r\n")
+    assert_eq((shell.doing(), shell.entered, bytes(shell.ahead)), (Running, Some("echo hi"), bytes("echo")))
+    // What was typed ahead shows after the command.
+    shell.entered = None
+    shell.take(bytes(" x"), out)
+    assert_eq(out.to_str(), "echo hi\r\necho x")
+}
+
+test "Ctrl-C forgets what was typed ahead" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    shell.take(bytes("uptime\rhelp\r"), out)
+    shell.take(bytes([CTRL_C]), out)
+    assert_eq(shell.ahead.len(), 0)
+    // Nor does the command start, which had not yet.
+    assert_eq((shell.doing(), out.to_str()), (Waiting, "uptime\r\n^C\r\nsquire> "))
+}
+
+test "too much typed ahead loses whole lines" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    let line = "echo {(0..94).iter().map(fn(_) { "x" }).to_list().join("")}\r"
+    let lines = (0..MAX_AHEAD / 100).iter().map(fn(_) { line }).to_list().join("")
+    shell.take(bytes("uptime\r"), out)
+    shell.take(bytes("{lines}{line.byte_slice(start: 0, end: 90)}"), out)
+    assert_eq(shell.ahead.len(), lines.byte_len())
+    // The rest of the lost line is lost too, but not the next.
+    shell.take(bytes("xx\rls\r"), out)
+    assert_eq(shell.ahead.len(), lines.byte_len() + 3)
+}
+
+test "a shell ends as its last command did" {
+    let shell = new_shell(false)
+    let _ = await shell.run_line("frob")
+    let _ = await shell.run_line("")
+    let _ = await shell.run_line("exit")
+    assert_eq(shell.has_failed, true)
+    let _ = await shell.run_line("echo hi")
+    assert_eq(shell.has_failed, false)
+}
+
+test "Ctrl-D leaves the shell" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    shell.take(bytes("{char(0x04)}"), out)
+    assert_eq((out.to_str(), shell.entered), ("exit\r\n", Some("exit")))
+}
+
+test "without a terminal only what commands print shows" {
+    let shell = new_shell(false)
+    let out = StrBuilder()
+    shell.take(bytes("uptime\n"), out)
+    shell.push_lines(["up"], out)
+    assert_eq("{out.to_str()}{shell.prompt()}", "up\n")
+}
+
+test "a shell is over after exit, or when its input ends" {
+    let shell = new_shell(false)
+    shell.take(bytes("uptime\n"), StrBuilder())
+    shell.is_ended = true
+    assert_eq(shell.doing(), Running)
+    shell.entered = None
+    assert_eq(shell.doing(), Over)
+    let other = new_shell(true)
+    assert_eq(await other.run_line("exit"), [])
+    assert_eq(other.doing(), Over)
 }
 
 test "every command in STORAGE_COMMANDS is one" {
