@@ -965,7 +965,76 @@ impl FnGen {
             self.emit(I::RefNull(r.heap_type));
             self.emit(I::LocalSet(local));
         }
+        if let Expr::Field(..) = e
+            && c.checker.affine(&self.ty(c, e))
+        {
+            self.leave_field(c, e)?;
+        }
         Ok(())
+    }
+
+    /// The field `e` of a local was moved out: leave the local a copy of
+    /// its record with nothing there, so what else it holds drops when its
+    /// block ends.
+    fn leave_field(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        let mut path = Vec::new();
+        let mut place = e;
+        while let Expr::Field(base, field) = place {
+            path.push((&**base, field));
+            place = base;
+        }
+        let Expr::Var(name) = place else {
+            return Err("a resource moved out of a field of no variable".into());
+        };
+        let Some(Binding::Local(root)) = self.lookup(name) else {
+            return Err(format!("a resource moved out of {name}, which is not a local"));
+        };
+        // From the variable in, the fields before the moved one are left
+        // on the stack, and those after it follow once it is replaced.
+        let mut record = root;
+        let mut open = Vec::new();
+        for (base, field) in path.into_iter().rev() {
+            let ty = self.ty(c, base);
+            let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
+                return Err(format!("a {ty} has no fields"));
+            };
+            let index = fields
+                .iter()
+                .position(|(f, _)| f == field)
+                .ok_or_else(|| format!("{ty} has no field {field}"))?;
+            for i in 0..index {
+                self.get_field(record, st, i);
+            }
+            open.push((record, st, index, fields.len()));
+            let ValType::Ref(r) = c.val(&fields[index].1) else {
+                return Err("a resource that is not a reference".into());
+            };
+            let inner = self.local(ValType::Ref(r));
+            self.get_field(record, st, index);
+            self.emit(I::LocalSet(inner));
+            record = inner;
+        }
+        let ValType::Ref(r) = self.local_type(record) else {
+            return Err("a resource that is not a reference".into());
+        };
+        self.emit(I::RefNull(r.heap_type));
+        for (record, st, index, len) in open.into_iter().rev() {
+            for i in index + 1..len {
+                self.get_field(record, st, i);
+            }
+            self.emit(I::StructNew(st));
+        }
+        self.emit(I::LocalSet(root));
+        Ok(())
+    }
+
+    /// Field `index` of the record (of the struct type `st`) in `local`.
+    fn get_field(&mut self, local: u32, st: u32, index: usize) {
+        self.emit(I::LocalGet(local));
+        self.emit(I::StructGet {
+            struct_type_index: st,
+            field_index: index as u32,
+        });
     }
 
     /// Note that the local `local` (of type `ty`) owns its value, if it
