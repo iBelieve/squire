@@ -87,6 +87,7 @@ fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
 /// they were for ([`ids`]).
 fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
+    use wasmparser::{Validator, WasmFeatures};
 
     let mut graph = CompositionGraph::new();
     let mut parts = Vec::new();
@@ -105,15 +106,19 @@ fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
         .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
         .collect::<Result<Vec<_>, _>>()?;
     wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
-    // Unvalidated: wac-graph's own (older) WebAssembly parser does not know
-    // all that Squire's Wasmtime runs, such as `v128.load` from a GC array.
-    // Wasmtime validates the result when it compiles it.
+    // Validated below instead, with the parser Wasmtime uses: wac-graph's is
+    // older and does not know all that Squire's Wasmtime runs, such as
+    // `v128.load` from a GC array.
     let options = EncodeOptions {
         validate: false,
         ..EncodeOptions::default()
     };
     let composed = graph.encode(options).map_err(|e| chain(&e))?;
-    ids::keep(&composed, &parts)
+    let composed = ids::keep(&composed, &parts)?;
+    Validator::new_with_features(WasmFeatures::all())
+        .validate_all(&composed)
+        .map_err(|e| format!("the composed component is invalid: {e}"))?;
+    Ok(composed)
 }
 
 /// An error and its causes, as one message.
@@ -292,6 +297,14 @@ mod tests {
         // A component is not a module.
         let err = compile_module(&wasm(PLUG), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn composing_invalid_code_is_an_error() {
+        // `f` returns an i64 where it promises an i32.
+        let plug = PLUG.replace("i32.const 42", "i64.const 42");
+        let err = compose(wasm(SOCKET), vec![wasm(&plug)]).unwrap_err();
+        assert!(err.contains("type mismatch"), "{err}");
     }
 
     #[test]
