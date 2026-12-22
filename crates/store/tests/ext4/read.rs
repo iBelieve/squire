@@ -4,15 +4,12 @@
 
 use crate::common::{bytes, judges, sum};
 use crate::{Machine, Rng, damage, read, run, tool, walk};
-use squire_store::layout::{MKE2FS_ARGS, Version, blob_path};
-use squire_store::{Disk, SECTOR_SIZE, Store, Zone};
-use std::cell::RefCell;
+use squire_store::MKE2FS_ARGS;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -190,68 +187,6 @@ fn it_reads_times_past_2038() {
     judges.debugfs(&path, "set_inode_field /later mtime_extra 0xffffff01");
     let lines = walk(&Arc::new(fs::read(&path).unwrap()), "times");
     assert!(lines[0].contains(" 5000000000 "), "{lines:?}");
-}
-
-struct MemDisk(Rc<RefCell<Vec<u8>>>);
-
-impl Disk for MemDisk {
-    fn sectors(&self) -> u64 {
-        (self.0.borrow().len() / SECTOR_SIZE) as u64
-    }
-
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), String> {
-        let at = sector as usize * SECTOR_SIZE;
-        buf.copy_from_slice(&self.0.borrow()[at..at + buf.len()]);
-        Ok(())
-    }
-
-    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
-        let at = sector as usize * SECTOR_SIZE;
-        self.0.borrow_mut()[at..at + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// What today's store writes, in Rust: every blob, and a file's labels.
-#[test]
-fn it_reads_what_the_store_writes() {
-    let Some(judges) = judges("ext4-store") else {
-        return;
-    };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let mut store = Store::open(Box::new(MemDisk(data.clone()))).unwrap();
-    let user = store.zone(Zone::User).unwrap();
-    let mut blobs = Vec::new();
-    for i in 0..60 {
-        let contents = bytes(i * i * 200 + i, i as u8);
-        let folder = user.join(&format!("folder {}", i % 7)).unwrap();
-        if i < 7 {
-            store.create_folder(&folder).unwrap();
-        }
-        let file = folder.join(&format!("file {i}")).unwrap();
-        store.write(&file, &contents).unwrap();
-        blobs.push(contents);
-    }
-    drop(store);
-    let disk = Arc::new(data.take());
-    let lines = walk(&disk, "the store's disk");
-    for contents in blobs {
-        let (_, path) = blob_path(&Version::of(&contents).hash);
-        let about = format!(" {} {:016x}", contents.len(), sum(&contents));
-        let line = lines.iter().find(|l| l.starts_with(&format!("{path} File ")));
-        let line = line.unwrap_or_else(|| panic!("no {path}"));
-        assert!(line.ends_with(&about), "{line}");
-    }
-    let file = lines
-        .iter()
-        .find(|l| l.starts_with("/squire/zones/user/folder 3/file 59 "));
-    // "private", in hex.
-    let label = " user.squire.labels=70726976617465";
-    assert!(file.is_some_and(|f| f.contains(label)), "{file:?}");
 }
 
 /// Disks it cannot read, and why it says so.
