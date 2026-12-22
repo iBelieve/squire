@@ -16,7 +16,7 @@ sha2 = { version = "0.11.3", default-features = false }
 # tests/ext4.rs runs lib/ext4, which is written in Squire, on disks this
 # crate and e2fsprogs write.
 [dev-dependencies]
-lang = { path = "../../lang", default-features = false, features = ["wit"] }
+lang = { path = "../../lang", default-features = false }
 squire-engine = { workspace = true, features = ["compiler"] }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 

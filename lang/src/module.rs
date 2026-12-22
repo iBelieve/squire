@@ -180,7 +180,7 @@ impl Func {
 /// Whether `name` is one of Squire's words, which a WIT name cannot
 /// become.
 fn is_keyword(name: &str) -> bool {
-    name == "self" || crate::lexer::keyword(name).is_some()
+    name == "self" || crate::lexer::is_keyword(name)
 }
 
 /// A WIT name (`wall-clock`) as a Squire value or function name

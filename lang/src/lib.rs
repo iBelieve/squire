@@ -72,7 +72,7 @@ pub mod testing;
 pub mod text;
 pub mod types;
 pub mod value;
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wit;
 
 /// The component's stack, in bytes (set in `build.rs`).
@@ -80,8 +80,18 @@ pub const STACK_SIZE: usize = 8 << 20;
 
 #[cfg(feature = "repl")]
 wit_bindgen::generate!({
-    path: ["../wit/lang.wit"],
-    world: "squire:lang/lang",
+    inline: "
+        package squire:parts;
+
+        // The build joins the lexer to this, so the language component is
+        // of the world `squire:lang/lang`.
+        world parts {
+          include squire:lang/lang@0.1.0;
+          import squire:lexer/tokens@0.1.0;
+        }
+    ",
+    path: ["../wit/lang.wit", "../wit/gen/squire-lexer.wit"],
+    generate_all,
 });
 
 #[cfg(feature = "repl")]

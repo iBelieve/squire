@@ -240,7 +240,7 @@ impl Parser<'_> {
     /// colon a keyword reads as a name, but that is for fields.
     fn value_name(&mut self) -> Parsed<Rc<str>> {
         match self.peek() {
-            Tok::Ident(name) if lexer::keyword(name).is_some() => {
+            Tok::Ident(name) if lexer::is_keyword(name) => {
                 Err(self.error(format!("{name} is a keyword, so only a field can have that name")))
             }
             _ => self.name(),

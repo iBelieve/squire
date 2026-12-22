@@ -114,6 +114,7 @@ use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
+       squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
        squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
@@ -181,6 +182,11 @@ fn main() -> Result<()> {
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             make_disk(out, mib, &files, wit)
         }
+        Some((cmd, args)) if cmd == "lang" => match args {
+            [flag, core, out] if flag == "--browser" => join_lang(core, out, true),
+            [core, out] => join_lang(core, out, false),
+            _ => bail!("{USAGE}"),
+        },
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
             // Native code only where the compiler component has a backend.
@@ -653,6 +659,19 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
         .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+}
+
+/// Make the language component at `out`: the part of it written in Rust (the
+/// core module at `core`) joined with the part written in Squire, the lexer.
+/// `browser` keeps the Squire part to what browsers can run.
+fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
+    let lexer = match browser {
+        true => lang::lexer::component_for_browsers(),
+        false => lang::lexer::component(),
+    };
+    let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
 }
 
 /// Whether `wasm` is a component already (a TypeScript app, which
