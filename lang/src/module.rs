@@ -79,11 +79,12 @@ use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
+use crate::package::{Read, Source, Wrong};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -95,8 +96,8 @@ pub const HOST: &str = "__host";
 /// file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Descriptor {
-    /// The Squire file.
-    pub source: String,
+    /// The Squire file, or the files of a package.
+    pub source: Source,
     /// The records and variants its imports and exports use.
     pub types: Vec<TypeDef>,
     pub imports: Vec<Func>,
@@ -197,6 +198,7 @@ const KEYWORDS: &[&str] = &[
     "trait",
     "impl",
     "use",
+    "pub",
     "provide",
     "interface",
 ];
@@ -245,6 +247,16 @@ pub enum Header {
     Package(Package, Vec<Use>),
 }
 
+impl Header {
+    /// Its `use` lines that name WIT interfaces.
+    pub fn uses(&self) -> &[Use] {
+        match self {
+            Header::Uses(uses) | Header::Package(_, uses) => uses,
+            Header::Program | Header::World(_) => &[],
+        }
+    }
+}
+
 /// A package file's `package squire:todo@0.1.0` line: the WIT package its
 /// exported interfaces are in.
 #[derive(Debug, Clone, PartialEq)]
@@ -264,7 +276,7 @@ impl std::fmt::Display for Package {
 }
 
 /// A `package` line's text after `package `.
-fn parse_package(text: &str, line: usize) -> Result<Package, String> {
+pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
     let bad = |why: String| {
         Err(format!(
             "syntax error: line {line}: {why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"
@@ -467,15 +479,134 @@ fn parse_use(text: &str, line: usize) -> Result<Use, String> {
     })
 }
 
+/// A `use` line that names items of a module or library (see
+/// [`crate::package`]): `use @/commands/ls/run as ls`, `use http/{Url, get}`,
+/// or in a library's root, `pub use @/url/Url`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleUse {
+    /// Whether it is a module of the same package (`@/url/Url`), and not a
+    /// library (`http/Url`).
+    pub own: bool,
+    /// The module's path from the package's folder, or a library's name.
+    pub path: Vec<String>,
+    /// Each item, and the name it goes by here if not its own.
+    pub items: Vec<(String, Option<String>)>,
+    /// Whether it passes them on (`pub use`).
+    pub public: bool,
+    /// Its line, from 1.
+    pub line: usize,
+}
+
+impl ModuleUse {
+    /// The module or library, as the line writes it.
+    pub fn from(&self) -> String {
+        format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
+    }
+}
+
+/// Whether `s` can be an item's name: a word, capitalized or not.
+fn item_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !KEYWORDS.contains(&s)
+}
+
+/// The text after `use `, for a line that names items of a module.
+fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, String> {
+    let bad = |why: String| {
+        Err(format!(
+            "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
+        ))
+    };
+    let (path, items) = match text.split_once('{') {
+        Some((path, list)) => {
+            let Some((items, rest)) = list.split_once('}') else {
+                return bad("no } after the items".into());
+            };
+            if !rest.trim().is_empty() {
+                return bad(format!("`{}` is not part of it", rest.trim()));
+            }
+            let Some(path) = path.strip_suffix('/') else {
+                return bad("no / before {".into());
+            };
+            (path, items)
+        }
+        None => {
+            let whole = text.split(' ').next().unwrap_or_default();
+            let Some((path, _)) = whole.rsplit_once('/') else {
+                return bad(format!("`{whole}` has no item, only a module"));
+            };
+            (path, &text[path.len() + 1..])
+        }
+    };
+    let (own, path) = match path.split_once('/') {
+        Some(("@", path)) => (true, path),
+        None if path == "@" => {
+            return bad(format!("`{text}` names no module"));
+        }
+        _ => (false, path),
+    };
+    let path: Vec<String> = path.split('/').map(String::from).collect();
+    if let Some(part) = path.iter().find(|p| !crate::package::module_name(p)) {
+        return bad(format!("`{part}` is not a module's name"));
+    }
+    let capital = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
+    let mut named = Vec::new();
+    for item in items.split(',').map(str::trim) {
+        let (name, alias) = match item.split_once(" as ") {
+            Some((name, alias)) => (name.trim(), Some(alias.trim())),
+            None => (item, None),
+        };
+        if let Some(wrong) = [Some(name), alias].into_iter().flatten().find(|n| !item_name(n)) {
+            return bad(format!("`{wrong}` is not an item's name"));
+        }
+        if let Some(alias) = alias
+            && capital(alias) != capital(name)
+        {
+            return bad(format!(
+                "{alias} cannot stand for {name}: a type is Capitalized, and nothing else is"
+            ));
+        }
+        named.push((name.to_string(), alias.map(String::from)));
+    }
+    Ok(ModuleUse {
+        own,
+        path,
+        items: named,
+        public,
+        line,
+    })
+}
+
+/// A file's header lines, read, and its code.
+pub struct FileHeader {
+    pub header: Header,
+    /// Its `use` lines that name items of modules.
+    pub modules: Vec<ModuleUse>,
+    /// The file with the header lines blanked, so that line numbers stay
+    /// the same.
+    pub code: String,
+}
+
 /// What a Squire file's first lines say it is ([`Header`]), and the file
 /// with those lines blanked, so that line numbers stay the same. Comments
 /// and blank lines may come before and between them.
 pub fn header(source: &str) -> Result<(Header, String), String> {
+    let source = Source::from(source);
+    let header = source.header()?;
+    Ok((header, source.root_code()?))
+}
+
+/// [`header`], for a file whose first line is number `base` + 1 in its
+/// package.
+pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
+    let mut modules = Vec::new();
     let mut out = String::with_capacity(source.len());
     let mut header = Header::Program;
     let mut rest_at = source.len();
     let mut offset = 0;
     for (index, line) in source.split_inclusive('\n').enumerate() {
+        let index = base + index;
         let trimmed = line.trim();
         let blank = |out: &mut String| out.push_str(&line[line.trim_end_matches('\n').len()..]);
         if trimmed.is_empty() || trimmed.starts_with("//") {
@@ -520,6 +651,9 @@ pub fn header(source: &str) -> Result<(Header, String), String> {
                 }
             };
             blank(&mut out);
+        } else if let Some((public, text)) = module_use(trimmed) {
+            modules.push(parse_module_use(text, public, index + 1)?);
+            blank(&mut out);
         } else if let Some(text) = trimmed.strip_prefix("use ") {
             let one = parse_use(text, index + 1)?;
             match &mut header {
@@ -540,7 +674,22 @@ pub fn header(source: &str) -> Result<(Header, String), String> {
         offset += line.len();
     }
     out.push_str(&source[rest_at.min(source.len())..]);
-    Ok((header, out))
+    Ok(FileHeader {
+        header,
+        modules,
+        code: out,
+    })
+}
+
+/// The path of a `use` line that names items of a module, and whether it
+/// is a `pub use`. (A WIT interface's path has a colon.)
+fn module_use(line: &str) -> Option<(bool, &str)> {
+    let (public, text) = match line.strip_prefix("pub ") {
+        Some(rest) => (true, rest.trim_start().strip_prefix("use ")?),
+        None => (false, line.strip_prefix("use ")?),
+    };
+    let text = text.split("//").next().unwrap_or_default().trim();
+    (!text.contains(':')).then_some((public, text))
 }
 
 /// The world a Squire file names on its first line (`world
@@ -556,6 +705,16 @@ pub fn world_of(source: &str) -> Result<(String, String), String> {
 }
 
 impl Descriptor {
+    /// The names its imports define in Squire: types and interfaces.
+    fn world_names(&self) -> HashSet<String> {
+        let interfaces = self.imports.iter().filter_map(|f| f.interface.as_deref());
+        let types = self.types.iter().map(|t| t.name().to_string());
+        interfaces
+            .map(type_name)
+            .chain(types.filter(|t| !self.defined.contains(t)))
+            .collect()
+    }
+
     /// The global name of the function of the file an export calls:
     /// `add`, or in a package file, `Todos.add`.
     pub fn export_name(&self, func: &Func) -> String {
@@ -1057,10 +1216,14 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// is, with a package file's contracts written out) and checked; or its
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
+    // The `todo()`s, placed in the file as the person sees it.
+    let read = desc
+        .source
+        .read(&desc.world_names())
+        .map_err(Wrong::diagnostics)?;
+    let shifts = read.shifts;
     let mut checker = Checker::default();
     let checked = check_world_in(desc, &mut checker, true);
-    // The `todo()`s, placed in the file as the person sees it.
-    let shifts = body(&desc.source).map(|b| b.2).unwrap_or_default();
     let todos = || -> Vec<Diagnostic> {
         crate::diag::with_todos(Vec::new(), &checker)
             .into_iter()
@@ -1072,11 +1235,11 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
     };
     let mut found = match checked {
         Ok(mut checked) => {
-            let (_, source, _) = body(&desc.source).map_err(|e| vec![Diagnostic::from_message(&e)])?;
             let program = checked.blocks.pop().expect("the file's own code");
+            let program = desc.source.own_code(program);
             let todos = todos();
             return Ok(crate::diag::Checked {
-                source,
+                source: read.text,
                 program,
                 todos,
             });
@@ -1175,20 +1338,6 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     Ok(Checked { blocks })
 }
 
-/// A file's code, without its header lines (blanked) and, in a package file,
-/// with its exports taken out ([`crate::export::rewrite`]).
-/// And where the rewrite moved code within its lines, to place errors.
-pub fn body(source: &str) -> Result<(Header, String, Vec<crate::export::Shift>), String> {
-    let (head, body) = header(source)?;
-    match head {
-        Header::Package(..) => {
-            let (code, exports) = crate::export::rewrite(&body)?;
-            Ok((head, code, exports.shifts))
-        }
-        _ => Ok((head, body, Vec::new())),
-    }
-}
-
 /// Which of the functions of these global names (`Todos.add`) can
 /// suspend, once `desc`'s file is checked (its exports are not).
 pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
@@ -1213,28 +1362,39 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
 
 /// [`check_file`], and with `all`, every error in the file itself.
 fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
-    let (head, source, shifts) = body(&desc.source).map_err(Found::Message)?;
+    let Read {
+        header,
+        block: file,
+        shifts,
+        mut private,
+        ..
+    } = desc.source.read(&desc.world_names()).map_err(|wrong| match all {
+        true => Found::All(wrong.diagnostics()),
+        false => Found::Message(wrong.message()),
+    })?;
     // An error's place in the file, as the person sees it.
     let placed = |mut d: Diagnostic| {
         d.col = crate::export::unshift(&shifts, d.line, d.col);
         d
     };
-    if head == Header::Program {
+    if header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     let preamble = desc.preamble().map_err(Found::Message)?;
     let mut blocks = Vec::new();
+    let generated = |text: &str, what: &'static str| match parse(text) {
+        Ok(block) => Ok((block, text.to_string(), what)),
+        Err(e) => Err(Found::Message(format!("syntax error in {what}: {e}\n{text}"))),
+    };
     let parts = [
-        (PRELUDE, "the prelude"),
-        (preamble.as_str(), "the code for the world's imports"),
-        (source.as_str(), ""),
+        generated(PRELUDE, "the prelude")?,
+        generated(&preamble, "the code for the world's imports")?,
+        (file, String::new(), ""),
     ];
-    for (text, what) in parts {
-        let block = parse(text).map_err(|e| match what {
-            "" if all => Found::All(vec![placed(Diagnostic::syntax(&e))]),
-            "" => Found::Message(format!("syntax error: {e}")),
-            what => Found::Message(format!("syntax error in {what}: {e}\n{text}")),
-        })?;
+    for (block, text, what) in parts {
+        if what.is_empty() {
+            checker.private = std::mem::take(&mut private);
+        }
         checker.allow_host = !what.is_empty();
         checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
         // The file's top-level code runs as the instance starts.
@@ -1268,7 +1428,8 @@ impl Module {
     /// export with the type the world gives it. Nothing runs yet.
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
         let mut checker = Checker::default();
-        let programs = check_world(desc, &mut checker)?.blocks;
+        let checked = check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
+        let programs = checked.blocks;
         let exports = desc
             .exports
             .iter()

@@ -1,0 +1,3 @@
+# A service: main.sq has its provide block. Its WIT package is this one.
+package test:pkg@0.1.0
+library geometry = ../geometry
