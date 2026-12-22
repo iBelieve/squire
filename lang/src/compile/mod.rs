@@ -1165,7 +1165,7 @@ impl<'a> Compiler<'a> {
 pub fn fn_text(def: &crate::ast::FnDef) -> String {
     let params: Vec<&str> = def.params.iter().map(|p| &*p.name).collect();
     match &def.name {
-        Some(name) => format!("fn {name}({})", params.join(", ")),
+        Some(name) => format!("fn {}({})", crate::package::own_name(name), params.join(", ")),
         None => format!("fn({})", params.join(", ")),
     }
 }

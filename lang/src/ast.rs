@@ -227,6 +227,9 @@ pub struct Block {
 pub struct Stmt {
     pub pos: Pos,
     pub end: u32,
+    /// Whether it is marked `pub`: other files can use what it defines
+    /// ([`crate::package`]).
+    pub public: bool,
     pub kind: StmtKind,
 }
 
@@ -312,6 +315,16 @@ impl<T> Holds<T> {
             Holds::Fields(fields) => (None, &fields[..]),
         };
         one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
+    }
+
+    /// The types it holds, in order, to change.
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let (one, fields) = match self {
+            Holds::Nothing => (None, &mut [][..]),
+            Holds::One(ty) => (Some(ty), &mut [][..]),
+            Holds::Fields(fields) => (None, &mut fields[..]),
+        };
+        one.into_iter().chain(fields.iter_mut().map(|(_, ty)| ty))
     }
 
     /// The same, each type changed by `f`, which can fail.

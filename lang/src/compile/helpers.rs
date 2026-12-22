@@ -1105,6 +1105,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
+                    let name = crate::package::own_name(name);
                     enter(c, f, &format!("{name} {{ ... }}"), class, class, true);
                     put(c, f, &format!("{name} {{ "));
                     write_fields(c, f, st, 0, 0, &fields)?;
@@ -1114,6 +1115,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 Lowered::Enum { base, cases } => {
                     let done = f.open(I::Block(BlockType::Empty));
                     for (k, (case, holds)) in cases.iter().enumerate() {
+                        let case = crate::package::own_name(case);
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
                             struct_type_index: base,

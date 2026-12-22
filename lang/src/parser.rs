@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
-//! stmt     = ("let" | "var") NAME [":" type] "=" expr
+//! stmt     = ["pub"] item | ...                       (pub: in a package's modules)
+//! item     = ("let" | "var") NAME [":" type] "=" expr
 //!          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
 //!                                                       unpack: NAME | "_" | tuple)
 //!          | "fn" [TYPE [tparams] "."] NAME [tparams]
@@ -51,7 +52,7 @@ use crate::ast::{
     Arm, At, BinOp, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece, Stmt,
     StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex};
+use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -60,13 +61,20 @@ pub const MAX_NESTING: u32 = 64;
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
-    let tokens = lex(source)?;
+    parse_file(source, 1, false)
+}
+
+/// Parse a file of a package, its first line being number `line` in the
+/// whole program. If others can use what it defines (`shared`), it marks
+/// that `pub`.
+pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, SyntaxError> {
     let mut parser = Parser {
         source,
-        tokens,
+        tokens: lex_from(source, line)?,
         at: 0,
         nesting: 0,
         no_record: false,
+        shared,
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
@@ -81,6 +89,8 @@ struct Parser<'a> {
     /// Whether `Name {` starts a block, not a record: in the condition of
     /// an `if` or `while`, what a `for` loops over, what a `match` matches.
     no_record: bool,
+    /// Whether other files can use what this one marks `pub`.
+    shared: bool,
 }
 
 type Parsed<T> = Result<T, SyntaxError>;
@@ -207,10 +217,46 @@ impl Parser<'_> {
 
     fn stmt(&mut self) -> Parsed<Stmt> {
         let pos = self.pos();
+        let public = *self.peek() == Tok::Pub;
+        if public {
+            self.public()?;
+        }
         let kind = self.stmt_kind()?;
         // The line of its last token.
         let end = self.tokens[self.at.saturating_sub(1)].line.max(pos.line);
-        Ok(Stmt { pos, end, kind })
+        Ok(Stmt {
+            pos,
+            end,
+            public,
+            kind,
+        })
+    }
+
+    /// `pub`, before what a module lets other files use.
+    fn public(&mut self) -> Parsed<()> {
+        if !self.shared {
+            return Err(self.wrong(
+                "pub marks what other files can use, and none can use this one's: it is for the modules of a package, and a library's lib.sq".into(),
+            ));
+        }
+        if self.nesting > 0 {
+            return Err(self.wrong("pub is for what is defined at the top level".into()));
+        }
+        self.next();
+        match self.peek() {
+            Tok::Var => Err(self.wrong(
+                "a var is its module's to change: give others a pub function that reads or changes it".into(),
+            )),
+            Tok::Let if self.tokens[self.at + 1].tok == Tok::LParen => {
+                Err(self.wrong("pub goes with one name: pub let x = ...".into()))
+            }
+            Tok::Impl => {
+                Err(self
+                    .wrong("an impl's methods can be called wherever the type is: it takes no pub".into()))
+            }
+            Tok::Let | Tok::Fn | Tok::Record | Tok::Class | Tok::Resource | Tok::Enum | Tok::Trait => Ok(()),
+            _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum or trait")),
+        }
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
@@ -241,12 +287,16 @@ impl Parser<'_> {
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
+            Tok::Provide | Tok::Interface if self.shared => Err(self.error(
+                "what a package provides is in its main.sq: call this file's functions from a provide block there".into(),
+            )),
             Tok::Provide | Tok::Interface => Err(self.error(
                 "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
             )),
             Tok::Use => Err(self.error(
                 "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)".into(),
             )),
+            Tok::Pub => Err(self.wrong("pub is for what is defined at the top level".into())),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -1081,6 +1131,7 @@ impl Parser<'_> {
                         Stmt {
                             pos,
                             end: pos.line,
+                            public: false,
                             kind: StmtKind::Unpack(pattern, At::new(pos, Expr::Var(name.clone()))),
                         },
                     );
@@ -1289,6 +1340,7 @@ impl Parser<'_> {
                         at: 0,
                         nesting: self.nesting,
                         no_record: false,
+                        shared: false,
                     };
                     // The string is closed: more lines cannot finish its code.
                     let complete = |e: SyntaxError| SyntaxError {

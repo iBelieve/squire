@@ -33,6 +33,8 @@ pub enum Tok {
     Enum,
     Trait,
     Impl,
+    /// `pub`: before what a module lets others use (`crate::package`).
+    Pub,
     /// `use`: only in a file's first lines (`crate::module::header`),
     /// which take it out before the parser sees the file.
     Use,
@@ -122,6 +124,7 @@ impl fmt::Display for Tok {
             Tok::Trait => "trait",
             Tok::Impl => "impl",
             Tok::Use => "use",
+            Tok::Pub => "pub",
             Tok::Provide => "provide",
             Tok::Interface => "interface",
             Tok::Match => "match",
@@ -267,11 +270,15 @@ impl fmt::Display for SyntaxError {
 
 /// Split `source` into tokens, ending with [`Tok::Eof`].
 pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
+    lex_from(source, 1)
+}
+
+/// [`lex`], with `source`'s first line being number `line`.
+pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> {
     let bytes = source.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
     // The open brackets: newlines count inside braces and at the top only.
     let mut open: Vec<u8> = Vec::new();
-    let mut line = 1;
     let mut i = 0;
     // The column of `counted`, a byte offset on this line: each token's
     // column counts on from the last one's.
@@ -474,6 +481,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     "trait" => Tok::Trait,
                     "impl" => Tok::Impl,
                     "use" => Tok::Use,
+                    "pub" => Tok::Pub,
                     "provide" => Tok::Provide,
                     "interface" => Tok::Interface,
                     "match" => Tok::Match,

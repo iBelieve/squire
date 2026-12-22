@@ -2,6 +2,7 @@
 
 use crate::ast::FnDef;
 use crate::interp::Env;
+use crate::package::own_name;
 use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
@@ -489,10 +490,10 @@ impl Value {
             }
             Value::Object(object) => {
                 if lists > 16 || depth > MAX_RECORD_DEPTH {
-                    _ = write!(out, "{} {{ ... }}", object.name);
+                    _ = write!(out, "{} {{ ... }}", own_name(&object.name));
                     return;
                 }
-                _ = write!(out, "{} {{ ", object.name);
+                _ = write!(out, "{} {{ ", own_name(&object.name));
                 for (i, (field, value)) in object.fields.borrow().iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
@@ -505,11 +506,12 @@ impl Value {
                 }
                 out.push_str(" }");
             }
-            Value::Case(name, None) => out.push_str(name),
+            Value::Case(name, None) => out.push_str(own_name(name)),
             Value::Case(name, Some(value)) => {
                 if let Some(record) = value.fields() {
                     return write_fields(name, record, out, depth, lists);
                 }
+                let name = own_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
                     return;
@@ -522,7 +524,7 @@ impl Value {
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {
-                    Some(name) => _ = write!(out, "fn {name}({})", params.join(", ")),
+                    Some(name) => _ = write!(out, "fn {}({})", own_name(name), params.join(", ")),
                     None => _ = write!(out, "fn({})", params.join(", ")),
                 }
             }
@@ -533,6 +535,7 @@ impl Value {
 /// Write `name { field: value, ... }`: a record, or a case with named
 /// fields.
 fn write_fields(name: &str, record: &Record, out: &mut String, depth: u32, lists: u32) {
+    let name = own_name(name);
     if depth > MAX_RECORD_DEPTH {
         _ = write!(out, "{name} {{ ... }}");
         return;
