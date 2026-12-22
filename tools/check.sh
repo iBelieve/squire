@@ -6,6 +6,7 @@
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
 #                             and writes the package files' WIT (tools/gen-wit.sh)
+#                             and links (tools/build-image.sh --wire)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +20,8 @@ if [[ "${1:-}" == "--fix" ]]; then
     cargo fmt --all
     step "generated WIT"
     tools/gen-wit.sh
+    step "generated wiring"
+    tools/build-image.sh --wire
 else
     cargo fmt --all --check
 fi

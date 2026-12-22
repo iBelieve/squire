@@ -20,8 +20,8 @@
 //! the package can use, by its path from the package's root:
 //!
 //! ```text
-//! use commands/ls/run as ls
-//! use url/{Url, encode}
+//! use @/commands/ls/run as ls
+//! use @/url/{Url, encode}
 //! use http/get               // of the library http: what its lib.sq has
 //! ```
 //!
@@ -29,7 +29,7 @@
 //! file is one it defines, one a `use` line of its own names, or built in.
 //! An enum brings its cases along. Of a library, only the root file's
 //! `pub` items can be used, which can include a module's (`pub use
-//! url/Url`), so `lib.sq` is all there is to read to know what a library
+//! @/url/Url`), so `lib.sq` is all there is to read to know what a library
 //! offers. Nothing can use `main.sq`, or a library's root from within it:
 //! the root uses the modules. Modules can use each other in any order, in
 //! circles too, and in a module, a function can use a `let` further down.
@@ -679,7 +679,7 @@ impl Source {
                         .any(|w| w[0].tok == Tok::Pub && matches!(&w[2].tok, Tok::Ident(n) if **n == *name))
                 })
             })
-            .map(|file| format!("`use {}/{name}`", file.module))
+            .map(|file| format!("`use @/{}/{name}`", file.module))
             .collect();
         found.sort();
         match found.is_empty() {
@@ -825,11 +825,31 @@ impl<'a> Modules<'a> {
         let package = files[file].package;
         let path = one.path.join("/");
         let member = &self.source.packages[package];
-        if let Some(&library) = member.libraries.get(&one.path[0]) {
+        if !one.own {
+            let name = &one.path[0];
+            let Some(&library) = member.libraries.get(name) else {
+                let own = files.iter().any(|f| f.package == package && f.module == path);
+                let known: Vec<&str> = member.libraries.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "there is no library {name}{}",
+                    match (own, known.is_empty()) {
+                        (true, _) => format!(
+                            "; the package's own module is @/{path}, like `use @/{path}/{}`",
+                            one.items[0].0
+                        ),
+                        (_, true) =>
+                            "; the manifest names none, and the package's own modules start with @/".into(),
+                        _ => format!(
+                            "; the manifest names {}, and the package's own modules start with @/",
+                            known.join(", ")
+                        ),
+                    }
+                ));
+            };
             if one.path.len() > 1 {
                 return Err(format!(
-                    "{} is a library, and only what its lib.sq offers can be used, like `use {}/{}`",
-                    one.path[0], one.path[0], one.items[0].0
+                    "{name} is a library, and only what its lib.sq offers can be used, like `use {name}/{}`",
+                    one.items[0].0
                 ));
             }
             let root = files
@@ -849,15 +869,14 @@ impl<'a> Modules<'a> {
                 "no file can use {path}.sq: it is the root, which uses the others, so move what they share to a module"
             )),
             None => {
-                let mut has: Vec<&str> = files
+                let mut has: Vec<String> = files
                     .iter()
                     .filter(|f| f.package == package && !f.module.is_empty())
-                    .map(|f| f.module.as_str())
-                    .chain(member.libraries.keys().map(String::as_str))
+                    .map(|f| format!("@/{}", f.module))
                     .collect();
                 has.sort_unstable();
                 Err(format!(
-                    "there is no module {path} (a use line gives the whole path from the package's folder, then an item){}",
+                    "there is no module @/{path} (a use line gives the whole path from the package's folder, then an item){}",
                     match has.is_empty() {
                         true => "; the package has no others".into(),
                         false => format!("; there is {}", has.join(", ")),
@@ -950,7 +969,7 @@ impl<'a> Modules<'a> {
                             one.line,
                             format!(
                                 "{here} is already a name in this file: give this one another, like `use {}/{name} as {}`",
-                                one.path.join("/"),
+                                one.from(),
                                 match here.starts_with(|c: char| c.is_ascii_uppercase()) {
                                     true => format!("Other{here}"),
                                     false => format!("other_{here}"),
@@ -1044,7 +1063,7 @@ impl<'a> Modules<'a> {
                         Pos::line(one.line as u32),
                         format!(
                             "the file takes {here} from {} but never uses it: take it out of the use line",
-                            one.path.join("/")
+                            one.from()
                         ),
                     ));
                 }
@@ -1702,18 +1721,6 @@ mod load {
                 }
             };
             let main = found.remove(root);
-            for (name, _, line) in &manifest.libraries {
-                if let Some((module, path)) = found
-                    .iter()
-                    .find(|(m, _)| m == name || m.starts_with(&format!("{name}/")))
-                {
-                    return Err(format!(
-                        "{}: line {line}: {name} is a module of the package too ({module}, in {}): give the library another name",
-                        manifest_path.display(),
-                        path.display()
-                    ));
-                }
-            }
             if let Some(other) = self
                 .packages
                 .iter()
@@ -1951,11 +1958,6 @@ mod tests {
         let (main, lib) = (("p/main.sq", ""), ("geo/lib.sq", ""));
         assert!(refused(&[P, main]).contains("p/package: line 2: there is no library in geo"));
         assert!(refused(&[P, main, GEO, ("geo/main.sq", "")]).contains("geo is no library"));
-        let clash = refused(&[P, main, GEO, lib, ("p/geo/a.sq", "")]);
-        assert!(
-            clash.contains("line 2: geo is a module of the package too (geo/a, in p/geo/a.sq)"),
-            "{clash}"
-        );
         let same = ("geo/package", "package test:p@0.2.0\n");
         assert!(refused(&[P, main, same, lib]).contains("p and geo are both test:p"));
         let back = ("geo/package", "package test:geo@0.1.0\nlibrary more = ../more\n");
@@ -2004,39 +2006,39 @@ mod tests {
     fn what_a_file_keeps_to_itself_no_other_can_use() {
         let a = "fn f() -> Int { 1 }\npub fn g() -> Int { f() }\n";
         assert_eq!(
-            one("use a/f\nprint(f())", a),
+            one("use @/a/f\nprint(f())", a),
             "p/main.sq:1:1: f is private to p/a.sq: mark it pub there to use it here"
         );
         assert_eq!(
-            one("use a/h", a),
+            one("use @/a/h", a),
             "p/main.sq:1:1: p/a.sq has no item h; it offers g"
         );
         assert_eq!(
-            one("use a/h", ""),
+            one("use @/a/h", ""),
             "p/main.sq:1:1: p/a.sq has no item h: nothing in it is pub"
         );
         assert_eq!(one("print(f())", a), "p/main.sq:1:7: no function named f");
         assert_eq!(
             one("print(g())", a),
-            "p/main.sq:1:7: no function named g; to use a module's, add `use a/g`"
+            "p/main.sq:1:7: no function named g; to use a module's, add `use @/a/g`"
         );
         // A private method.
         let point = "pub record P { x: Int }\npub fn P.of(x: Int) -> P { P { x: x } }\nfn P.sq(self) -> Int { self.x * self.x }\npub fn P.norm(self) -> Int { self.sq() }\nfn P.zero() -> P { P { x: 0 } }\n";
         assert_eq!(
-            one("use a/P\nprint(P.of(3).norm(), P.of(3).sq())", point),
+            one("use @/a/P\nprint(P.of(3).norm(), P.of(3).sq())", point),
             "p/main.sq:2:31: a/P.sq is private to the file it is in: mark it pub there to call it here"
         );
         assert_eq!(
-            one("use a/P\nprint(P.zero(), P.of(3).norm())", point),
+            one("use @/a/P\nprint(P.zero(), P.of(3).norm())", point),
             "p/main.sq:2:9: a/P.zero is private to the file it is in: mark it pub there to call it here"
         );
         let class =
             "pub class C { n: Int }\nfn C.new() -> C { C { n: 1 } }\npub fn make() -> C { C.new() }\n";
-        assert!(one("use a/C\nlet _ = C.new()", class).contains("a/C.new is private to"));
+        assert!(one("use @/a/C\nlet _ = C.new()", class).contains("a/C.new is private to"));
         // A pub item shows only what others can name.
         assert_eq!(
             errors(&[
-                ("p/main.sq", &format!("use a/C\nprint(C(2).double())\n{RUN}")),
+                ("p/main.sq", &format!("use @/a/C\nprint(C(2).double())\n{RUN}")),
                 (
                     "p/a.sq",
                     "enum Q { Z(Int) }\npub class C { q: Q }\npub fn C.new(n: Int) -> C { C { q: Z(n) } }\npub fn C.double(self) -> Int { match self.q { Z(n) => n * 2 } }"
@@ -2046,7 +2048,7 @@ mod tests {
         );
         assert_eq!(
             one(
-                "use a/f\nprint(f())",
+                "use @/a/f\nprint(f())",
                 "record Q { x: Int }\npub fn f() -> List<Q> { [] }"
             ),
             "p/a.sq:2:1: f is pub, but Q in it is private to this file: mark Q pub too"
@@ -2058,27 +2060,35 @@ mod tests {
         let a = "pub fn f() -> Int { 1 }\npub enum E { A, B(Int) }\n";
         let wrong = [
             (
-                "use b/f",
-                "p/main.sq:1:1: there is no module b (a use line gives the whole path from the package's folder, then an item); there is a",
-            ),
-            (
-                "use main/f",
-                "p/main.sq:1:1: no file can use main.sq: it is the root, which uses the others, so move what they share to a module",
+                "use @/b/f",
+                "p/main.sq:1:1: there is no module b (a use line gives the whole path from the package's folder, then an item); there is @/a",
             ),
             (
                 "use a/f",
+                "p/main.sq:1:1: there is no library a; the package's own module is @/a, like `use @/a/f`",
+            ),
+            (
+                "use c/f",
+                "p/main.sq:1:1: there is no library c; the manifest names none, and the package's own modules start with @/",
+            ),
+            (
+                "use @/main/f",
+                "p/main.sq:1:1: no file can use main.sq: it is the root, which uses the others, so move what they share to a module",
+            ),
+            (
+                "use @/a/f",
                 "p/main.sq:1:1: the file takes f from a but never uses it: take it out of the use line",
             ),
             (
-                "use a/A",
+                "use @/a/A",
                 "p/main.sq:1:1: A is a case of E: use E, which brings its cases along",
             ),
             (
-                "use a/f\nfn f() -> Int { 2 }\nprint(f())",
-                "p/main.sq:1:1: f is already a name in this file: give this one another, like `use a/f as other_f`",
+                "use @/a/f\nfn f() -> Int { 2 }\nprint(f())",
+                "p/main.sq:1:1: f is already a name in this file: give this one another, like `use @/a/f as other_f`",
             ),
             (
-                "pub use a/f",
+                "pub use @/a/f",
                 "p/main.sq:1:1: only a library's lib.sq passes on names with pub use: use the module that defines it",
             ),
             (
@@ -2096,10 +2106,11 @@ mod tests {
         }
         for (main, want) in [
             ("use f", "`f` has no item, only a module"),
-            ("use a/f as F", "F cannot stand for f"),
-            ("use a/{f", "no } after the items"),
-            ("use A/f", "`A` is not a module's name"),
-            ("use a/{f, 2x}", "`2x` is not an item's name"),
+            ("use @/f", "`@/f` names no module"),
+            ("use @/a/f as F", "F cannot stand for f"),
+            ("use @/a/{f", "no } after the items"),
+            ("use @/A/f", "`A` is not a module's name"),
+            ("use @/a/{f, 2x}", "`2x` is not an item's name"),
         ] {
             let got = one(main, a);
             assert!(
@@ -2110,7 +2121,7 @@ mod tests {
         // Alone, a file has no modules, and nothing to be pub for.
         for (text, want) in [
             (
-                "use a/f\nprint(f())",
+                "use @/a/f\nprint(f())",
                 "names an item of a module only in a package",
             ),
             ("pub fn f() -> Int { 1 }", "pub marks what other files can use"),
@@ -2124,7 +2135,7 @@ mod tests {
     fn modules_only_define_things() {
         let a = |code: &str| {
             one(
-                "use a/f\nprint(f())",
+                "use @/a/f\nprint(f())",
                 &format!("pub fn f() -> Int {{ 1 }}\n{code}"),
             )
         };
@@ -2138,7 +2149,7 @@ mod tests {
             "p/a.sq:2:21: run is in p/main.sq, the root, which no other file can use: move it to a module"
         );
         // Two modules' cases.
-        let main = format!("use a/E\nuse b/F\nprint(On, E.name(), F.name())\n{RUN}");
+        let main = format!("use @/a/E\nuse @/b/F\nprint(On, E.name(), F.name())\n{RUN}");
         let module =
             |e: &str| format!("pub enum {e} {{ On, Off }}\npub fn {e}.name() -> Str {{ \"{e}\" }}\n");
         let found = errors(&[
@@ -2185,12 +2196,12 @@ mod tests {
     /// so are the lines a message names.
     #[test]
     fn errors_are_placed_in_their_files() {
-        let run = format!("use a/f\nprint(f())\n{RUN}");
+        let run = format!("use @/a/f\nprint(f())\n{RUN}");
         let found = errors(&[
             ("p/main.sq", &run),
             (
                 "p/a.sq",
-                "use b/c/g\n\npub fn f() -> Int {\n    let s: Str = g()\n    1\n}\n",
+                "use @/b/c/g\n\npub fn f() -> Int {\n    let s: Str = g()\n    1\n}\n",
             ),
             (
                 "p/b/c.sq",
@@ -2210,7 +2221,10 @@ mod tests {
         // Code in two files that is the same.
         let body = "    print(1)\n    print(\"b\")\n    print(3)\n    print(\"d\")\n    print(5)\n    6\n";
         let found = errors(&[
-            ("p/main.sq", &format!("use a/f\nuse b/g\nprint(f(), g())\n{RUN}")),
+            (
+                "p/main.sq",
+                &format!("use @/a/f\nuse @/b/g\nprint(f(), g())\n{RUN}"),
+            ),
             ("p/a.sq", &format!("pub fn f() -> Int {{\n{body}}}\n")),
             ("p/b.sq", &format!("// One.\npub fn g() -> Int {{\n{body}}}\n")),
         ]);
@@ -2229,7 +2243,7 @@ mod tests {
             )
         };
         let timer = "pub fn f() -> Int { await Timer.wait_for(u64(1))\n1 }\n";
-        let files = |a: &str, call: &str| errors(&[("p/main.sq", &main("a/f", call)), ("p/a.sq", a)]);
+        let files = |a: &str, call: &str| errors(&[("p/main.sq", &main("@/a/f", call)), ("p/a.sq", a)]);
         assert_eq!(
             files(&format!("use squire:clock/Timer\n{timer}"), "await f()"),
             Vec::<String>::new()
@@ -2276,18 +2290,28 @@ mod tests {
             ])
         };
         assert_eq!(
-            check("use geo/g", "g()", "pub use a/f as g\n"),
+            check("use geo/g", "g()", "pub use @/a/f as g\n"),
             Vec::<String>::new()
         );
+        // A module of the package can have the same name.
+        let both = errors(&[
+            (
+                "p/main.sq",
+                &main("use geo/f\nuse @/geo/f as mine", "f(), mine()"),
+            ),
+            ("p/geo.sq", "pub fn f() -> Int { 1 }"),
+            ("geo/lib.sq", "pub fn f() -> Int { 2 }"),
+        ]);
+        assert_eq!(both, Vec::<String>::new());
         let inside = check("use geo/a/f", "f()", "");
         assert!(
             inside[0].starts_with("p/main.sq:1:1: geo is a library, and only what its lib.sq offers"),
             "{inside:?}"
         );
-        let kept = check("use geo/f", "f()", "use a/f\npub fn h() -> Int { f() }");
+        let kept = check("use geo/f", "f()", "use @/a/f\npub fn h() -> Int { f() }");
         assert_eq!(kept, ["p/main.sq:1:1: geo/lib.sq has no item f; it offers h"]);
         // Its types are its own, and built-in ones everyone's.
-        let with = |code: &str| check(&format!("use geo/R\n{code}"), "R { x: 1 }", "pub use a/R\n");
+        let with = |code: &str| check(&format!("use geo/R\n{code}"), "R { x: 1 }", "pub use @/a/R\n");
         assert!(with("fn R.twice(self) -> Int { self.x * 2 }")[0].contains("is not this package's"));
         assert_eq!(
             with("trait T { fn t(self) -> Int }\nimpl T for R { fn t(self) -> Int { self.x } }"),

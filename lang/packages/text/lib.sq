@@ -1,4 +1,4 @@
-pub use ascii/parse/digits
+pub use @/ascii/parse/digits
 
 pub record Padded { text: Str, width: Int }
 

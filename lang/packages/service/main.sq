@@ -1,4 +1,4 @@
-use store/{keep, kept}
+use @/store/{keep, kept}
 use geometry/Point as Place
 
 provide Points {

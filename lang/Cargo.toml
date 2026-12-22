@@ -35,7 +35,7 @@ wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-cop
 wasmparser = { workspace = true }
 
 [features]
-# The REPL component (`system/lang.wasm`). Off for the host tools, which
+# The REPL component (`services/language/lang.wasm`). Off for the host tools, which
 # only use the language.
 default = ["repl"]
 repl = ["dep:wit-bindgen"]

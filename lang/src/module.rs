@@ -480,11 +480,14 @@ fn parse_use(text: &str, line: usize) -> Result<Use, String> {
 }
 
 /// A `use` line that names items of a module or library (see
-/// [`crate::package`]): `use commands/ls/run as ls`, `use http/{Url, get}`,
-/// or in a library's root, `pub use url/Url`.
+/// [`crate::package`]): `use @/commands/ls/run as ls`, `use http/{Url, get}`,
+/// or in a library's root, `pub use @/url/Url`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleUse {
-    /// The module's path from the package's root, or a library's name.
+    /// Whether it is a module of the same package (`@/url/Url`), and not a
+    /// library (`http/Url`).
+    pub own: bool,
+    /// The module's path from the package's folder, or a library's name.
     pub path: Vec<String>,
     /// Each item, and the name it goes by here if not its own.
     pub items: Vec<(String, Option<String>)>,
@@ -492,6 +495,13 @@ pub struct ModuleUse {
     pub public: bool,
     /// Its line, from 1.
     pub line: usize,
+}
+
+impl ModuleUse {
+    /// The module or library, as the line writes it.
+    pub fn from(&self) -> String {
+        format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
+    }
 }
 
 /// Whether `s` can be an item's name: a word, capitalized or not.
@@ -505,7 +515,7 @@ fn item_name(s: &str) -> bool {
 fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, String> {
     let bad = |why: String| {
         Err(format!(
-            "syntax error: line {line}: {why}: a use line names items of a module by its path from the package's folder, like `use url/Url`, `use commands/ls/run as ls` or `use http/{{Url, get}}`"
+            "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
         ))
     };
     let (path, items) = match text.split_once('{') {
@@ -528,6 +538,13 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
             };
             (path, &text[path.len() + 1..])
         }
+    };
+    let (own, path) = match path.split_once('/') {
+        Some(("@", path)) => (true, path),
+        None if path == "@" => {
+            return bad(format!("`{text}` names no module"));
+        }
+        _ => (false, path),
     };
     let path: Vec<String> = path.split('/').map(String::from).collect();
     if let Some(part) = path.iter().find(|p| !crate::package::module_name(p)) {
@@ -553,6 +570,7 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
         named.push((name.to_string(), alias.map(String::from)));
     }
     Ok(ModuleUse {
+        own,
         path,
         items: named,
         public,

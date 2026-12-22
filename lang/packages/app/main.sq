@@ -2,9 +2,9 @@
 // the modules' can be the same (`Point`, `describe`): none knows of the
 // others' but by a use line.
 use test:abi/Host
-use shapes/{Shape, Named, describe as describe_shape, area}
-use shapes/round/Circle
-use counts/{next, Tally, limits}
+use @/shapes/{Shape, Named, describe as describe_shape, area}
+use @/shapes/round/Circle
+use @/counts/{next, Tally, limits}
 use geometry/{Point, origin, Corner as Bend, middle}
 use text/{shout, Padded}
 

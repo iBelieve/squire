@@ -1,6 +1,6 @@
 // A module with a folder of its own beside it, whose module uses this one
 // in turn.
-use shapes/round/{Circle, area as round_area}
+use @/shapes/round/{Circle, area as round_area}
 use text/shout
 
 pub enum Shape {

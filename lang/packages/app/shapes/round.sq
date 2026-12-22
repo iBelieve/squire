@@ -1,5 +1,5 @@
-use shapes/Named
-use counts/limits
+use @/shapes/Named
+use @/counts/limits
 
 pub class Circle { r: Int }
 

@@ -317,8 +317,8 @@ static CODES: &[Code] = &[
         name: "private-item",
         title: "a name another file keeps to itself",
         explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
-                  files can use it, by a use line (use url/Url), and call its pub methods. A library offers\n\
-                  only what its lib.sq marks pub or passes on (pub use url/Url).\n\n\
+                  files can use it, by a use line (use @/url/Url), and call its pub methods. A library offers\n\
+                  only what its lib.sq marks pub or passes on (pub use @/url/Url).\n\n\
                   pub record Url { host: Str }\n\
                   pub fn Url.parse(text: Str) -> Url { ... }",
         patterns: &["is private to", "mark it pub", "nothing in it is pub"],
@@ -327,11 +327,13 @@ static CODES: &[Code] = &[
         name: "module-use",
         title: "a use line that names nothing usable, or a name no use line brings",
         explain: "In a package (a folder with a file named package), a file names what it takes from another:\n\
-                  use commands/ls/run takes the item run of commands/ls.sq, always by the whole path from the\n\
-                  package's folder. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
+                  use @/commands/ls/run takes the item run of commands/ls.sq: @ is the package's folder. use http/Url\n\
+                  takes what a library offers, by the name the manifest gives it. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
                   uses it. A line naming something the file never uses is an error.",
         patterns: &[
             "there is no module",
+            "there is no library ",
+            "names no module",
             "a use line",
             "the use line",
             "this line out",
