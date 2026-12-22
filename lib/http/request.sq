@@ -1,4 +1,4 @@
-use @/text/printable
+use terminal/printable
 use @/url/{Url, lower}
 
 /// A request, to write to a connection to its URL's host.

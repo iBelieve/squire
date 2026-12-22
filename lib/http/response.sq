@@ -1,4 +1,4 @@
-use @/text/{decode, printable}
+use terminal/{decode, printable}
 use @/url/lower
 
 /// What a response says before its body.

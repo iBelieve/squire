@@ -37,6 +37,16 @@ let MAX_IDLE = 25
 
 let pool = Pool { kept: [] }
 
+// The most responses an app may have coming in at once: each has one of the
+// network stack's few sockets, which all apps share.
+let MAX_OPEN = 8
+
+// The longest `Incoming.read` waits for more of the body, in seconds, even
+// if other bytes come, such as the sizes of chunks.
+let MAX_QUIET = 30
+
+let places = Places { taken: 0 }
+
 provide squire:net/Http {
     /// A response that comes in over a connection. It gives the connection
     /// up as soon as all of it is there, for the next request, or on an
@@ -45,7 +55,7 @@ provide squire:net/Http {
         url: Url,
         reader: ResponseReader,
         // One, until it is given up.
-        var connection: List<Connection>,
+        var line: List<Line>,
         /// Whether all of the request went out.
         var is_sent: Bool,
         /// Whether an error left the connection open: nothing came in time.
@@ -62,17 +72,7 @@ provide squire:net/Http {
     }
 
     fn Incoming.read(self) -> Result<Option<Bytes>, Str> {
-        while true {
-            let part = self.reader.take()
-            if part.len() > 0 {
-                return Ok(Some(part))
-            }
-            if self.reader.is_done() {
-                return Ok(None)
-            }
-            self.receive()?
-        }
-        Ok(None)
+        self.next(after(MAX_QUIET))
     }
 
     fn stream(request: Request) -> Result<Incoming, Str> {
@@ -123,6 +123,30 @@ resource Pool {
     var kept: List<Kept>,
 }
 
+/// The connection of a response that comes in, and its place among those the
+/// app may have.
+record Line { connection: Connection, place: Place }
+
+/// How many responses are coming in.
+class Places {
+    var taken: Int,
+}
+
+/// One of them, until it is dropped.
+resource Place {}
+
+fn Places.take(self) -> Result<Place, Str> {
+    if self.taken >= MAX_OPEN {
+        return Err("{MAX_OPEN} responses are coming in already: read them to their ends, or drop them")
+    }
+    self.taken += 1
+    Ok(Place {})
+}
+
+fn Place.drop(self) {
+    places.taken -= 1
+}
+
 /// Send `request` and read the whole response, or as much as `MAX_BODY`.
 fn whole(request: Sent) -> Result<Response, Str> {
     let end = after(MAX_SECONDS)
@@ -131,7 +155,7 @@ fn whole(request: Sent) -> Result<Response, Str> {
     var body = bytes(0)
     var truncated = false
     while !truncated {
-        match incoming.read()? {
+        match incoming.next(end)? {
             Some(part) => {
                 let kept = min(part.len(), MAX_BODY - body.len())
                 // Added in place: a server picks how many parts the body
@@ -142,9 +166,6 @@ fn whole(request: Sent) -> Result<Response, Str> {
                 truncated = kept < part.len()
             }
             None => { break }
-        }
-        if !truncated {
-            in_time(end)?
         }
     }
     Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: body, truncated: truncated })
@@ -158,7 +179,7 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
     let url = request.url
     match pool.take(url) {
         Some(connection) => {
-            let incoming = Incoming(request.method, url, connection)
+            let incoming = Incoming(request.method, url, Line { connection: connection, place: places.take()? })
             match incoming.start(head, request.body, end) {
                 Ok(_) => { return Ok(incoming) }
                 // The server may have closed the connection just as the
@@ -173,7 +194,9 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
         }
         None => {}
     }
-    let incoming = Incoming(request.method, url, Egress.connect(url.host, url.port)?)
+    let place = places.take()?
+    let line = Line { connection: Egress.connect(url.host, url.port)?, place: place }
+    let incoming = Incoming(request.method, url, line)
     incoming.start(head, request.body, end)?
     Ok(incoming)
 }
@@ -184,15 +207,15 @@ fn after(seconds: Int) -> U64 {
 }
 
 /// The response to a `method` request, which is still to be sent, to
-/// `url`'s host on `connection`.
-fn Incoming.new(method: Str, url: Url, own connection: Connection) -> Incoming {
-    Incoming { url: url, reader: ResponseReader(method), connection: [connection], is_sent: false, is_slow: false }
+/// `url`'s host on `line`.
+fn Incoming.new(method: Str, url: Url, own line: Line) -> Incoming {
+    Incoming { url: url, reader: ResponseReader(method), line: [line], is_sent: false, is_slow: false }
 }
 
 /// Send the request's `head` and `body`, and read until the response's head
 /// is there, all by the time `end`.
 fn Incoming.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
-    let sent = write(self.connection[0], head, body, end)
+    let sent = write(self.line[0].connection, head, body, end)
     self.is_sent = sent == Ok(nil)
     // A server may refuse a request before it has all of it, and stop
     // reading: its answer says more than the write that failed.
@@ -214,27 +237,43 @@ fn Incoming.read_head(self, end: U64) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// The next part of the body, or None at its end, by the time `end`.
+fn Incoming.next(self, end: U64) -> Result<Option<Bytes>, Str> {
+    while true {
+        let part = self.reader.take()
+        if part.len() > 0 {
+            return Ok(Some(part))
+        }
+        if self.reader.is_done() {
+            return Ok(None)
+        }
+        in_time(end)?
+        self.receive()?
+    }
+    Ok(None)
+}
+
 /// Read what comes next from the connection. If that was the end of the
 /// response, or an error, give the connection up.
 fn Incoming.receive(self) -> Result<Nil, Str> {
-    var held = replace(self.connection, [])
+    var held = replace(self.line, [])
     if held.len() == 0 {
         return Err("the response from {self.url.host} broke off before")
     }
-    let connection = held.pop()
-    match connection.read() {
+    let line = held.pop()
+    match line.connection.read() {
         Ok(more) => self.reader.add(more)?,
         Err(e) => {
-            self.is_slow = connection.is_quiet()
+            self.is_slow = line.connection.is_quiet()
             return Err(e)
         }
     }
     if !self.reader.is_done() {
-        self.connection = [connection]
+        self.line = [line]
     } else if self.is_sent && self.reader.leaves_open() {
         // Had not all of the request gone out, the server would read what
         // comes next as the rest of it.
-        keep(connection, self.url, self.reader)
+        keep(line.connection, self.url, self.reader)
     }
     Ok(nil)
 }
@@ -304,5 +343,22 @@ fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<N
 }
 
 fn in_time(end: U64) -> Result<Nil, Str> {
-    if Clock.now() > end { Err("the server took more than {MAX_SECONDS} seconds") } else { Ok(nil) }
+    if Clock.now() > end { Err("the server took too long to answer") } else { Ok(nil) }
+}
+
+test "only so many responses come in at once" {
+    var taken: List<Place> = []
+    for _ in 0..MAX_OPEN {
+        taken.push(places.take()?)
+    }
+    match places.take() {
+        Ok(_) => assert(false, "there is no place left"),
+        Err(why) => assert(why.starts_with("{MAX_OPEN} responses"), why),
+    }
+    // One ends.
+    drop(taken.pop())
+    taken.push(places.take()?)
+    assert_eq(places.taken, MAX_OPEN)
+    taken = []
+    assert_eq(places.taken, 0)
 }

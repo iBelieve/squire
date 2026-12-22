@@ -15,4 +15,3 @@
 pub use @/url/Url
 pub use @/request/Request
 pub use @/response/{Head, ResponseReader}
-pub use @/text/text_lines

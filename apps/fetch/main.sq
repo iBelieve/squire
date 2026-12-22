@@ -9,11 +9,14 @@
 //     run fetch --stream https://example.com/events
 //     run fetch --post {} --header Content-Type:application/json https://example.com/
 use squire:net/Http
-use http/text_lines
+use terminal/text_lines
 
 // The lines it prints, and how much of each.
 let MAX_LINES = 40
 let WIDTH = 120
+
+// The most of an unfinished line that `--stream` holds back.
+let MAX_REST = 16 * 1024
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let asked = read_args(args)?
@@ -40,20 +43,49 @@ fn show_stream(request: Request) -> Result<Nil, Str> {
     print("{head.status} {head.reason}")
     var parts = 0
     var size = 0
+    // The start of a line whose end is still to come.
+    var rest = bytes(0)
     while true {
-        match response.read()? {
-            Some(part) => {
+        match response.read() {
+            Ok(Some(part)) => {
                 parts += 1
                 size += part.len()
-                for line in text_lines(part, WIDTH) {
-                    print(line)
-                }
+                let text = rest + part
+                let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
+                show(text.slice(0, end))
+                rest = text.slice(end, text.len())
             }
-            None => { break }
+            Ok(None) => { break }
+            Err(e) => {
+                show(rest)
+                return Err(e)
+            }
         }
     }
+    show(rest)
     print("({size} bytes in {parts} parts)")
     Ok(nil)
+}
+
+fn show(text: Bytes) {
+    for line in text_lines(text, WIDTH) {
+        print(line)
+    }
+}
+
+/// Where the last whole line of `text` ends.
+fn lines_end(text: Bytes) -> Int {
+    var end = text.len()
+    while end > 0 && text[end - 1] != 10 {
+        end -= 1
+    }
+    end
+}
+
+test "a line is whole once its end came" {
+    for (text, end) in [("", 0), ("a", 0), ("a\n", 2), ("a\nbc", 2), ("a\n\nb", 3)] {
+        assert_eq(lines_end(bytes(text)), end)
+    }
 }
 
 /// What the words `args` ask for.
