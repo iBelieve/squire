@@ -53,7 +53,7 @@ wit_bindgen::generate!({
         "../../wit/gen/squire-random.wit",
         "../../wit/net.wit",
         "../../wit/lang.wit",
-        "../../wit/block.wit",
+        "../../wit/gen/squire-block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
         "../../wit/gen/squire-todo.wit",
