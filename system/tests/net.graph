@@ -51,6 +51,9 @@ run fetch --post hello --header Content-Type:text/plain --header X-Test:squire h
 # A longer body, which goes in pieces, on the same connection.
 run fetch --post @LONG_BODY@ --header Content-Type:text/plain --header X-Test:long https://squire.test:@HTTPS_PORT@/echo
 
+# A response that comes in parts, printed as they come.
+run fetch --stream https://squire.test:@HTTPS_PORT@/slow
+
 # A granted name whose server has another's certificate: refused.
 run fetch https://wrong-name.test:@HTTPS_PORT@/hello
 
