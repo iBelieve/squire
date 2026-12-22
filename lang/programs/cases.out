@@ -1,0 +1,16 @@
+both red Green and Green 2 mixed
+Green and Red red light
+Red Red Red { at: 1 }
+3
+---
+Plan { first: Go, then: Some(Stop) } Walker { step: Turn(4), past: [Turn(9), Go] } true true
+Ok(Turn(1)) Err(Turn(3)) true
+[(Go, 1), (Turn(2), 2)] true
+Map { Go: 3, Turn(0): 1, Stop: 2 } Go
+---
+3 10
+---
+None Some("a") Some("a") true
+---
+true Sat sat sat sun
+[Sun]

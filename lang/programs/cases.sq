@@ -1,0 +1,82 @@
+// Two enums and a record share names; a case says which it is with its dot,
+// or with its enum's name where nothing else tells.
+enum Color { Red, Green, Mixed { of: List<Color> } }
+enum Light { Red, Lit(Color), Color(Color) }
+record Red { at: Int }
+fn show(c: Color, l: Light) -> Str {
+    match (c, l) {
+        (.Red, .Red) => "both red",
+        (.Mixed { of }, _) => "{of.len()} mixed",
+        (.Green | .Red, .Lit(inner) | .Color(inner)) => "{c} and {inner}",
+        (_, Light.Red) => "red light",
+    }
+}
+print(show(.Red, .Red), show(.Green, .Lit(.Green)), show(.Mixed { of: [.Red, .Green] }, .Red))
+print(show(.Green, .Color(.Red)), show(.Green, .Red))
+print(Color.Red, Light.Red, Red { at: 1 })
+match (Red { at: 3 }) {
+    Red { at } => print(at),
+}
+---
+// Where the type comes from.
+enum Step { Go, Turn(Int), Stop }
+record Plan { first: Step, then: Option<Step> = Some(.Stop) }
+class Walker { var step: Step, var past: List<Step> }
+fn turn(by: Int) -> Step { if by == 0 { .Go } else { .Turn(by) } }
+fn next(s: Step) -> Result<Step, Step> {
+    match s {
+        .Go => Ok(.Turn(1)),
+        .Turn(n) => if n > 2 { Err(.Turn(n)) } else { Ok(.Turn(n + 1)) },
+        .Stop => return Err(.Stop),
+    }
+}
+let plan = Plan { first: .Go }
+let w = Walker { step: .Go, past: [] }
+w.step = .Turn(4)
+w.past.push(.Stop)
+w.past.push(turn(0))
+w.past[0] = .Turn(9)
+print(plan, w, w.step == .Turn(4), w.past.contains(.Go))
+print(next(.Go), next(.Turn(3)), next(.Stop) == Err(.Stop))
+let steps: List<(Step, Int)> = [(.Go, 1), (.Turn(2), 2)]
+print(steps, steps.iter().map(fn(s) { s.0 }).to_list() == [.Go, .Turn(2)])
+var at: Step = .Go
+var seen = Map()
+for i in 0..4 {
+    seen[at] = i
+    at = match i { 0 => .Turn(0), 1 => { .Stop }, _ => .Go }
+}
+print(seen, at)
+---
+// A line that starts with a case is the next arm; a method goes on with a
+// chain.
+enum Side { Left, Right }
+fn sum(s: Side) -> Int {
+    match s {
+        .Left => [1, 2]
+            .iter()
+            .sum()
+        .Right => 10
+    }
+}
+print(sum(.Left), sum(.Right))
+---
+// Cases with the names of the prelude's have a dot, and those have none.
+enum Fit { None, Some(Str) }
+fn fit(f: Fit) -> Option<Str> {
+    match f {
+        .None => None,
+        .Some(s) => Some(s),
+    }
+}
+print(fit(.None), fit(.Some("a")), Fit.Some("a"), Option.Some(1) == .Some(1))
+---
+// Functions of an enum, called on a case, and traits.
+enum Day { Sat, Sun }
+trait Name { fn name(self) -> Str }
+impl Name for Day { fn name(self) -> Str { match self { .Sat => "sat", .Sun => "sun" } } }
+fn Day.rest(self) -> Bool { self == .Sun }
+fn Day.first() -> Day { .Sat }
+fn all<T: Name>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.name() }).to_list().join(" ") }
+print(Day.Sun.rest(), Day.first(), Day.Sat.name(), all([Day.Sat, .Sun]))
+print([Day.Sat, .Sun, .Sat].iter().filter(fn(d) { d != .Sat }).to_list())

@@ -39,19 +39,19 @@ pub fn Conversation.cancel(self) {
 pub fn Conversation.enter(self, line: Str) -> Entered {
     let command = line.trim()
     if self.pending == "" && (command == ":quit" || command == ":q") {
-        return Quit([])
+        return .Quit([])
     }
     if self.pending == "" && command == "" {
-        return Show([])
+        return .Show([])
     }
     let source = gathered(pending: self.pending, line)
     self.pending = ""
     match self.session.eval(source) {
-        Ok(Incomplete) => {
+        Ok(.Incomplete) => {
             self.pending = source
-            Show([])
+            .Show([])
         }
-        Ok(Done(lines)) => Show(lines),
+        Ok(.Done(lines)) => .Show(lines),
         Err(e) => self.start_again(e),
     }
 }
@@ -62,9 +62,9 @@ fn Conversation.start_again(self, why: Str) -> Entered {
     match Repl.open() {
         Ok(session) => {
             self.session = session
-            Show([gone, "started a new session"])
+            .Show([gone, "started a new session"])
         }
-        Err(e) => Quit([gone, "cannot start a new session: {e}"]),
+        Err(e) => .Quit([gone, "cannot start a new session: {e}"]),
     }
 }
 

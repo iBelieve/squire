@@ -84,23 +84,23 @@ provide squire:net/Http {
     }
 
     fn get(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
-        Http.send(Request { method: Get, url: url, headers: list(headers), body: bytes(0) })
+        Http.send(Request { method: .Get, url: url, headers: list(headers), body: bytes(0) })
     }
 
     fn post(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
-        Http.send(Request { method: Post, url: url, headers: list(headers), body: bytes(body) })
+        Http.send(Request { method: .Post, url: url, headers: list(headers), body: bytes(body) })
     }
 
     fn put(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
-        Http.send(Request { method: Put, url: url, headers: list(headers), body: bytes(body) })
+        Http.send(Request { method: .Put, url: url, headers: list(headers), body: bytes(body) })
     }
 
     fn patch(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str> {
-        Http.send(Request { method: Patch, url: url, headers: list(headers), body: bytes(body) })
+        Http.send(Request { method: .Patch, url: url, headers: list(headers), body: bytes(body) })
     }
 
     fn delete(url: Str, headers: List<Header> = []) -> Result<Response, Str> {
-        Http.send(Request { method: Delete, url: url, headers: list(headers), body: bytes(0) })
+        Http.send(Request { method: .Delete, url: url, headers: list(headers), body: bytes(0) })
     }
 }
 
@@ -115,13 +115,13 @@ fn sent(request: Request) -> Result<Sent, Str> {
 
 fn method_name(method: Method) -> Str {
     match method {
-        Get => "GET",
-        Head => "HEAD",
-        Post => "POST",
-        Put => "PUT",
-        Patch => "PATCH",
-        Delete => "DELETE",
-        Options => "OPTIONS",
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
     }
 }
 
@@ -490,7 +490,7 @@ fn posted(size: Int) -> Request {
     var body = bytes(size)
     for i in 0..size { body[i] = u8(i % 127) }
     Request {
-        method: Post,
+        method: .Post,
         url: "https://example.com/",
         headers: [Header { name: "X-Two", value: "2" }],
         body: body,
@@ -546,7 +546,7 @@ test "a server that sends anything but the body is cut off too" {
 
 /// A GET, for `Http.stream`.
 fn page() -> Request {
-    Request { method: Get, url: "https://example.com/", headers: [], body: bytes(0) }
+    Request { method: .Get, url: "https://example.com/", headers: [], body: bytes(0) }
 }
 
 test "a stream gives the body as it comes, and then its connection back" {

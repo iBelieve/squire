@@ -60,8 +60,8 @@
 //! [`Source::locate`] and [`Source::place`] say which file's line one is.
 
 use crate::ast::{
-    At, Block, Expr, Fake, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
-    TraitDef, TypeBody, TypeDef, TypeExpr,
+    At, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, ImplDef, Maker, Pattern, Piece, Pos, Stmt,
+    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr,
 };
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
@@ -82,6 +82,12 @@ pub const LIB: &str = "lib";
 /// `squire:http/Url`, as a value of the type shows when it is printed.
 pub fn own_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, own)| own)
+}
+
+/// The own name of a case the interpreter has as `Kind.Folder`: `Folder`, as
+/// a value shows when it is printed.
+pub fn case_name(full: &str) -> &str {
+    full.rsplit_once('.').map_or(full, |(_, case)| case)
 }
 
 /// What a package's manifest says.
@@ -866,8 +872,8 @@ struct Item {
     /// Its name in the whole program.
     global: Rc<str>,
     public: bool,
-    /// An enum's cases, and whether each has named fields.
-    cases: Vec<(Rc<str>, bool)>,
+    /// An enum's cases.
+    cases: Vec<Rc<str>>,
 }
 
 /// What a name in a file means.
@@ -877,17 +883,6 @@ struct Meaning {
     /// The name its `use` line gives, if one does: noted once the file
     /// uses it.
     import: Option<Rc<str>>,
-}
-
-/// An enum with a case of some name, as a file knows it.
-#[derive(Debug, Clone)]
-struct Owned {
-    /// The enum's name there.
-    owner: Rc<str>,
-    /// What the case means.
-    case: Meaning,
-    /// Whether the case has named fields.
-    fields: bool,
 }
 
 /// The files' names, resolved.
@@ -900,10 +895,6 @@ struct Modules<'a> {
     items: Vec<BTreeMap<Rc<str>, Item>>,
     /// What each file's names mean: its own items and its `use` lines'.
     scopes: Vec<HashMap<Rc<str>, Meaning>>,
-    /// What the names of cases mean in each file: those of its own enums
-    /// and of the enums it uses. They are apart from the other names, since
-    /// a case can have a type's name (`Str(Str)`).
-    cases: Vec<HashMap<Rc<str>, Vec<Owned>>>,
     /// The WIT interfaces some file uses, by the name it goes by.
     interfaces: HashMap<String, String>,
     /// The files, each after those it uses.
@@ -940,7 +931,6 @@ impl<'a> Modules<'a> {
             world,
             items: Vec::new(),
             scopes: Vec::new(),
-            cases: Vec::new(),
             interfaces,
             order: Vec::new(),
             private: Private::new(),
@@ -999,10 +989,7 @@ impl<'a> Modules<'a> {
                     StmtKind::Trait(def) => add(&def.name, stmt.public, Vec::new()),
                     StmtKind::Type(def) if !self.faked_types.contains(&stmt.pos) => {
                         let cases = match &def.body {
-                            TypeBody::Enum(cases) => cases
-                                .iter()
-                                .map(|(case, holds)| (case.clone(), matches!(holds, Holds::Fields(_))))
-                                .collect(),
+                            TypeBody::Enum(cases) => cases.iter().map(|(case, _)| case.clone()).collect(),
                             _ => Vec::new(),
                         };
                         add(&def.name, stmt.public, cases);
@@ -1101,12 +1088,10 @@ impl<'a> Modules<'a> {
                 "{name} is private to {path}: mark it pub there to use it here"
             )),
             None => {
-                let owner = items
-                    .iter()
-                    .find(|(_, i)| i.cases.iter().any(|(c, _)| **c == *name));
+                let owner = items.iter().find(|(_, i)| i.cases.iter().any(|c| **c == *name));
                 if let Some((owner, _)) = owner {
                     return Err(format!(
-                        "{name} is a case of {owner}: use {owner}, which brings its cases along"
+                        "{name} is a case of {owner}: use {owner}, which brings its cases along, as {owner}.{name}"
                     ));
                 }
                 let public = items.iter().filter(|(_, item)| item.public);
@@ -1128,21 +1113,7 @@ impl<'a> Modules<'a> {
         for file in 0..self.source.files.len() {
             let mut scope: HashMap<Rc<str>, Meaning> = HashMap::new();
             let mut uses = Vec::new();
-            let mut cases: HashMap<Rc<str>, Vec<Owned>> = HashMap::new();
             let mut define = |name: &Rc<str>, item: &Item, import: Option<Rc<str>>| {
-                let prefix = &item.global[..item.global.len() - own_name(&item.global).len()];
-                for (case, fields) in &item.cases {
-                    let meaning = Meaning {
-                        global: format!("{prefix}{case}").into(),
-                        import: import.clone(),
-                    };
-                    let owned = Owned {
-                        owner: name.clone(),
-                        case: meaning,
-                        fields: *fields,
-                    };
-                    cases.entry(case.clone()).or_default().push(owned);
-                }
                 let global = item.global.clone();
                 scope.insert(name.clone(), Meaning { global, import }).is_none()
             };
@@ -1182,7 +1153,6 @@ impl<'a> Modules<'a> {
                     }
                 }
             }
-            self.cases.push(cases);
             self.scopes.push(scope);
             edges.push(uses);
         }
@@ -1337,84 +1307,32 @@ impl Names<'_, '_> {
         ));
     }
 
-    /// Replace `name`, a case, by what it means.
-    fn case(&mut self, name: &mut Rc<str>) {
-        let known = self.modules.cases[self.file].get(name).cloned();
-        match known.as_deref() {
-            Some([Owned { case, .. }]) => {
-                self.used.extend(case.import.clone());
-                *name = case.global.clone();
-            }
-            Some([Owned { owner: a, .. }, Owned { owner: b, .. }, ..]) => self.error(format!(
-                "{name} is a case of both {a} and {b}, which this file has: use one of them in a module of its own"
-            )),
-            _ => {
-                let in_root = self.modules.source.files[0].module.is_empty() && self.file != 0;
-                if in_root && self.modules.cases[0].contains_key(name) {
-                    self.is_the_root_s(name);
-                }
-            }
-        }
-    }
-
     fn is_local(&self, name: &str) -> bool {
         self.scopes.iter().any(|s| s.contains(name))
     }
 
-    /// Replace the name of a value: a local, a case, a function or
-    /// variable, or a type (`Type(args)`).
+    /// Replace the name of a value: a local, a function or variable, or a
+    /// type (`Type(args)`, `Type.f(args)`).
     fn value(&mut self, name: &mut Rc<str>) {
         if !self.is_local(name) {
-            self.name(name);
+            self.global(name);
         }
     }
 
-    /// Replace a name that no local is: a case's, or another's.
-    fn name(&mut self, name: &mut Rc<str>) {
-        let cases = self.modules.cases[self.file].get(name);
-        let item = self.modules.scopes[self.file].get(name);
-        match (cases, item) {
-            (Some(cases), Some(item)) if cases.iter().any(|c| c.case.global != item.global) => {
-                let owner = cases[0].owner.clone();
-                self.used.extend(item.import.clone());
-                self.used.extend(cases[0].case.import.clone());
-                self.error(format!(
-                    "{name} is a type and a case of {owner}, which this file both has: use one of them in a module of its own"
-                ));
-            }
-            (_, Some(_)) => self.global(name),
-            (Some(_), None) => self.case(name),
-            (None, None) => {
-                let root = self.modules.items[0].contains_key(name);
-                match !root && self.modules.cases[0].contains_key(name) {
-                    true => self.case(name),
-                    false => self.global(name),
-                }
-            }
+    /// Replace the enum's name in `case`, if it says one.
+    fn case(&mut self, case: &mut CaseName) {
+        if let Some(owner) = &case.owner {
+            let mut owner = owner.clone();
+            self.global(&mut owner);
+            *case = *CaseName::of(owner, case.name.clone(), case.shown.clone());
         }
     }
 
-    /// The `Name` of `Name { ... }`, in code or a pattern: a record, or a
-    /// case with named fields. A type can have the name of any other case.
-    fn braced(&mut self, name: &mut Rc<str>) {
-        let cases = self.modules.cases[self.file].get(name);
-        let with_fields = cases.is_some_and(|cases| cases.iter().any(|c| c.fields));
-        match self.modules.scopes[self.file].contains_key(name) && !with_fields {
-            true => self.global(name),
-            false => self.name(name),
-        }
-    }
-
-    /// The `name` of `name.method(...)`: a type before a case, as only a
-    /// type has static functions.
-    fn receiver(&mut self, name: &mut Rc<str>) {
-        let a_type = self.modules.scopes[self.file].contains_key(name)
-            || self.modules.interfaces.contains_key(&**name)
-            || crate::check::BUILT_IN_TYPES.contains(&&**name)
-            || crate::check::COLLECTIONS.contains(&&**name);
-        match a_type && !self.is_local(name) {
-            true => self.global(name),
-            false => self.value(name),
+    /// The `Name` of `Name { ... }`, in code or a pattern.
+    fn maker(&mut self, maker: &mut Maker) {
+        match maker {
+            Maker::Record(name) => self.global(name),
+            Maker::Case(case) => self.case(case),
         }
     }
 
@@ -1568,7 +1486,7 @@ impl Names<'_, '_> {
             Pattern::Bind(name) => self.global(name),
             Pattern::Tuple(parts) => parts.iter_mut().for_each(|p| self.unpacked(p)),
             Pattern::Fields(FieldsPattern { name, fields, .. }) => {
-                self.braced(name);
+                self.maker(name);
                 fields.iter_mut().for_each(|(_, p)| self.unpacked(p));
             }
             _ => {}
@@ -1585,8 +1503,7 @@ impl Names<'_, '_> {
                     fields.iter_mut().for_each(|(_, t, _)| n.ty(t));
                 }
                 TypeBody::Enum(cases) => {
-                    for (case, holds) in cases {
-                        *case = n.modules.global(n.file, case);
+                    for (_, holds) in cases {
                         holds.types_mut().for_each(|t| n.ty(t));
                     }
                 }
@@ -1748,6 +1665,7 @@ impl Names<'_, '_> {
         match &mut expr.node {
             Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
             Expr::Var(name) => self.value(name),
+            Expr::Case(case) => self.case(case),
             Expr::List(items, _) | Expr::Tuple(items) => self.exprs(items),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
             Expr::Binary(_, a, b)
@@ -1763,13 +1681,7 @@ impl Names<'_, '_> {
                 self.exprs(&mut args.given);
             }
             Expr::Method(base, _, args, _) => {
-                match &mut base.node {
-                    Expr::Var(name) => {
-                        self.pos = base.pos;
-                        self.receiver(name);
-                    }
-                    _ => self.expr(base),
-                }
+                self.expr(base);
                 self.exprs(&mut args.given);
             }
             Expr::Block(block) => self.block(block),
@@ -1808,7 +1720,7 @@ impl Names<'_, '_> {
                 }
             }
             Expr::Record(name, fields, base, _) => {
-                self.braced(name);
+                self.maker(name);
                 fields.iter_mut().for_each(|(_, value)| self.expr(value));
                 if let Some(base) = base {
                     self.expr(base);
@@ -1839,7 +1751,7 @@ impl Names<'_, '_> {
                 }
             }
             Pattern::Fields(FieldsPattern { name, fields, .. }) => {
-                self.braced(name);
+                self.maker(name);
                 fields.iter_mut().for_each(|(_, p)| self.pattern(p));
             }
             Pattern::Bind(name) => self.define(name),
@@ -2418,7 +2330,7 @@ mod tests {
                 ("p/main.sq", &format!("use @/a/C\nprint(C(2).double())\n{RUN}")),
                 (
                     "p/a.sq",
-                    "enum Q { Z(Int) }\npub class C { q: Q }\npub fn C.new(n: Int) -> C { C { q: Z(n) } }\npub fn C.double(self) -> Int { match self.q { Z(n) => n * 2 } }"
+                    "enum Q { Z(Int) }\npub class C { q: Q }\npub fn C.new(n: Int) -> C { C { q: .Z(n) } }\npub fn C.double(self) -> Int { match self.q { .Z(n) => n * 2 } }"
                 )
             ]),
             Vec::<String>::new()
@@ -2526,20 +2438,23 @@ mod tests {
             a("pub fn h() -> Int { run }"),
             "p/a.sq:2:21: run is in p/main.sq, the root, which no other file can use: move it to a module"
         );
-        // Two modules' cases.
-        let main = format!("use @/a/E\nuse @/b/F\nprint(On, E.name(), F.name())\n{RUN}");
+        // Two modules' enums can share cases.
+        let main = format!(
+            "use @/a/E\nuse @/b/F\nprint(E.On, F.On, E.On == .Off, E.name(), F.name())\nprint(On)\n{RUN}"
+        );
         let module =
             |e: &str| format!("pub enum {e} {{ On, Off }}\npub fn {e}.name() -> Str {{ \"{e}\" }}\n");
-        let found = errors(&[
-            ("p/main.sq", &main),
-            ("p/a.sq", &module("E")),
-            ("p/b.sq", &module("F")),
-        ]);
+        let files = |main: &str| {
+            errors(&[
+                ("p/main.sq", main),
+                ("p/a.sq", &module("E")),
+                ("p/b.sq", &module("F")),
+            ])
+        };
+        assert_eq!(files(&main.replace("print(On)", "")), Vec::<String>::new());
         assert_eq!(
-            found,
-            [
-                "p/main.sq:3:7: On is a case of both E and F, which this file has: use one of them in a module of its own"
-            ]
+            files(&main),
+            ["p/main.sq:4:7: On is not defined: the case of E is .On, or E.On where nothing says its type"]
         );
     }
 
@@ -2577,9 +2492,9 @@ mod tests {
     /// enums of two files each their own cases.
     #[test]
     fn cases_and_types_have_names_of_their_own() {
-        let json = "pub enum Json { Str(Str), Int(Int), All(List<Json>) }\npub fn Json.size(self) -> Int { match self { Str(s) => s.byte_len(), Int(n) => n, All(xs) => xs.len() } }\npub fn name(s: Str) -> Str { s }\n";
+        let json = "pub enum Json { Str(Str), Int(Int), All(List<Json>) }\npub fn Json.size(self) -> Int { match self { .Str(s) => s.byte_len(), .Int(n) => n, .All(xs) => xs.len() } }\npub fn name(s: Str) -> Str { s }\n";
         let main = format!(
-            "use @/a/{{Json, name}}\nlet s: Str = name(\"x\")\nprint(s, Str(\"abc\").size(), Int(2).size(), All([]).size())\n{RUN}"
+            "use @/a/{{Json, name}}\nlet s: Str = name(\"x\")\nprint(s, Json.Str(\"abc\").size(), Json.Int(2).size(), Json.All([]).size())\n{RUN}"
         );
         assert_eq!(
             errors(&[("p/main.sq", &main), ("p/a.sq", json)]),
@@ -2587,24 +2502,31 @@ mod tests {
         );
         // In the root, they are nothing to the modules.
         let main = format!(
-            "use @/a/f\nenum Mine {{ Str(Str) }}\nmatch Str(f(\"x\")) {{ Str(s) => print(s) }}\n{RUN}"
+            "use @/a/f\nenum Mine {{ Str(Str) }}\nmatch Mine.Str(f(\"x\")) {{ .Str(s) => print(s) }}\n{RUN}"
         );
         assert_eq!(
             errors(&[("p/main.sq", &main), ("p/a.sq", "pub fn f(s: Str) -> Str { s }")]),
             Vec::<String>::new()
         );
-        // A built-in case's name is taken in a module too.
-        let found = one("use @/a/L\nprint(High)", "pub enum L { None, High }");
-        assert!(
-            found.ends_with("a/None is already a case of Option: pick another name"),
-            "{found}"
+        // The prelude's names are taken in a module too, but a case can have
+        // one of its cases'.
+        assert_eq!(
+            errors(&[
+                (
+                    "p/main.sq",
+                    &format!("use @/a/{{L, f}}\nprint(L.None, f(L.None))\n{RUN}")
+                ),
+                (
+                    "p/a.sq",
+                    "pub enum L { None, High }\npub fn f(l: L) -> Option<Int> { match l { .None => None, .High => Some(1) } }"
+                ),
+            ]),
+            Vec::<String>::new()
         );
         for (def, says) in [
             ("record Map { x: Int }", "a/Map is built in: pick another name"),
-            (
-                "record None { x: Int }",
-                "a/None is a case of Option: pick another name",
-            ),
+            ("enum Option { A }", "a/Option is built in: pick another name"),
+            ("record None { x: Int }", "None is Option.None: pick another name"),
             (
                 "trait Hash { fn h(self) -> Int }",
                 "a/Hash is built in: pick another name",
@@ -2621,7 +2543,7 @@ mod tests {
         let on = "pub record On { x: Int }\npub fn On.new() -> On { On { x: 1 } }\n";
         let found = errors(&[
             ("p/main.sq", &main),
-            ("p/a.sq", "pub enum E { On, Off }\npub fn E.new() -> E { On }\n"),
+            ("p/a.sq", "pub enum E { On, Off }\npub fn E.new() -> E { .On }\n"),
             ("p/b.sq", on),
             ("p/c.sq", on),
         ]);
@@ -2630,38 +2552,18 @@ mod tests {
             found[0].starts_with("p/main.sq:3:1: On is already a name in this file"),
             "{found:#?}"
         );
-        let main = main.replace("use @/c/On\n", "").replace("On.new()", "On(1)");
-        let found = errors(&[
-            ("p/main.sq", &main),
-            ("p/a.sq", "pub enum E { On, Off }\npub fn E.new() -> E { On }\n"),
-            ("p/b.sq", on),
-        ]);
-        assert!(found[0].contains("On is a type and a case of E"), "{found:#?}");
-        // `Name { ... }` is a type or a case with named fields, so only one
-        // of those makes it either.
+        // A type and a case of another file's enum are two things.
         let main = format!(
-            "use @/a/E\nuse @/b/On\nmatch (On {{ x: 1 }}) {{ On {{ x }} => print(x, E.new()) }}\n{RUN}"
+            "use @/a/E\nuse @/b/On\nlet on = On {{ x: 1 }}\nmatch (E.On {{ x: 2 }}, on) {{ (.On {{ x }}, On {{ x: y }}) => print(x, y), _ => {{}} }}\n{RUN}"
         );
-        let with = |case: &str| {
+        assert_eq!(
             errors(&[
                 ("p/main.sq", &main),
-                (
-                    "p/a.sq",
-                    &format!("pub enum E {{ On{case}, Off }}\npub fn E.new() -> E {{ Off }}\n"),
-                ),
+                ("p/a.sq", "pub enum E { On { x: Int }, Off }"),
                 ("p/b.sq", on),
-            ])
-        };
-        assert_eq!(with(""), Vec::<String>::new());
-        assert_eq!(with("(Int)"), Vec::<String>::new());
-        let found = with(" { x: Int }");
-        assert_eq!(found.len(), 2, "{found:#?}");
-        for (error, at) in found.iter().zip(["p/main.sq:3:8", "p/main.sq:3:23"]) {
-            assert!(
-                error.starts_with(at) && error.contains("On is a type and a case of E"),
-                "{found:#?}"
-            );
-        }
+            ]),
+            Vec::<String>::new()
+        );
         // A let or a for that takes a record apart uses its name, in a
         // module's top level too.
         let main = format!(
@@ -2672,12 +2574,6 @@ mod tests {
             errors(&[("p/main.sq", &main), ("p/a.sq", a), ("p/b.sq", on)]),
             Vec::<String>::new()
         );
-        // A module's own type and case cannot share one either.
-        let found = one(
-            "use @/a/f\nprint(f())",
-            "pub fn f() -> Int { 1 }\nrecord On { x: Int }\nenum E { On { x: Int } }",
-        );
-        assert!(found.contains("a/On is"), "{found}");
     }
 
     /// A module's lets are set in order, those of the modules it uses

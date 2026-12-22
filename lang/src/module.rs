@@ -248,8 +248,7 @@ fn constant(text: &str) -> Option<String> {
     let StmtKind::Expr(value) = &stmt.kind else {
         return None;
     };
-    let is_case = |name: &Rc<str>| name.starts_with(|c: char| c.is_ascii_uppercase());
-    Some(Constant(&value.constant(&is_case)?).to_string())
+    Some(Constant(&value.constant()?).to_string())
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -1871,7 +1870,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         preamble.clear();
     }
     let parts = [
-        generated(PRELUDE, "the prelude")?,
+        (crate::parser::prelude(), PRELUDE.to_string(), "the prelude"),
         generated(&preamble, "the code for the world's imports")?,
         (file, String::new(), ""),
     ];
@@ -2115,7 +2114,7 @@ fn all() -> List<Item> { list(items) }
                 with_fields: Vec::new(),
             },
         ];
-        crate::abi::note_case_fields(&mut desc.types, |_| false);
+        crate::abi::note_case_fields(&mut desc.types);
         desc.exports[0].result = Some(AbiType::Named(1));
         desc.exports[1].result = None;
         let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";

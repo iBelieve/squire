@@ -107,7 +107,7 @@ fn with_all<T>(
     x: T,
     more: List<T> = [],
     last: Option<T> = None,
-    mode: Mode = Slow(2),
+    mode: Mode = .Slow(2),
     options: Options = Options { depth: 4 },
     pair: (Int, Float) = (1, -2.5),
     small: U8 = 200,
@@ -117,7 +117,7 @@ fn with_all<T>(
     "{x} {more} {last} {mode} {options} {pair} {small} {mark} {text}"
 }
 print(with_all(1))
-print(with_all("x", more: ["y"], mode: Fast, small: 3))
+print(with_all("x", more: ["y"], mode: .Fast, small: 3))
 print(with_all(1.5, last: Some(2.5), options: Options {}))
 fn outer(n: Int) -> Int {
     fn inner(k: Int, step: Int = 2) -> Int { if k <= 0 { n } else { inner(k - step, step: step) + 1 } }

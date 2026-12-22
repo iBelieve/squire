@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn a_limit_on_comparing_is_no_difference() {
-        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { End } else { More([deep(n - 1)]) } }";
+        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { .End } else { .More([deep(n - 1)]) } }";
         let shown = one(code, "assert(deep(150) == deep(150), \"not equal\")");
         assert!(shown.contains("nested too deeply to compare"), "{shown}");
         assert!(!shown.contains("differ"), "{shown}");

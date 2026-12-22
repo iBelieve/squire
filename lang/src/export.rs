@@ -55,7 +55,9 @@
 //! types, and a resource there gets no fields: whoever serves it has them.
 //! Line numbers stay the same.
 
-use crate::ast::{Args, At, Block, Constant, Expr, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{
+    Args, At, Block, CaseName, Constant, Expr, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr,
+};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use, field_name, type_name};
 use std::collections::{BTreeSet, HashMap};
@@ -1274,10 +1276,19 @@ impl<'a> Contract<'a> {
     /// WIT has no defaults for those.
     fn wit_constant(&self, value: &Expr) -> Result<Expr, String> {
         let name = |name: &str| -> Result<Rc<str>, String> { Ok(type_name(&wit_name(name)?).into()) };
+        // What a parameter's type is, its importers know, so a case has no
+        // need of its enum's name; `None` and the like are the same there.
+        let wit_case = |case: &CaseName| -> Result<Box<CaseName>, String> {
+            let owner = case.owner.as_deref().unwrap_or_default();
+            match matches!(owner, "Option" | "Result") {
+                true => Ok(Box::new(case.clone())),
+                false => Ok(CaseName::implied(name(&case.name)?)),
+            }
+        };
         let at = |e: &At<Expr>| Ok::<_, String>(At::new(e.pos, self.wit_constant(e)?));
         let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Result<Vec<_>, _>>();
         Ok(match value {
-            Expr::Var(case) => Expr::Var(name(case)?),
+            Expr::Case(case) => Expr::Case(wit_case(case)?),
             Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Call(case, args, _) => Expr::Call(
@@ -1286,7 +1297,11 @@ impl<'a> Contract<'a> {
                 Default::default(),
             ),
             Expr::Record(record, fields, None, _) => {
-                let defaults = self.types.get(&**record).map_or(&[][..], |def| &def.defaults);
+                let def = match record {
+                    Maker::Record(record) => self.types.get(&**record),
+                    Maker::Case(_) => None,
+                };
+                let defaults = def.map_or(&[][..], |def| &def.defaults);
                 let left_out = defaults
                     .iter()
                     .filter(|(d, _)| !fields.iter().any(|(f, _)| f == d));
@@ -1295,15 +1310,16 @@ impl<'a> Contract<'a> {
                     .chain(left_out)
                     .map(|(field, value)| Ok((field_name(&wit_name(field)?).into(), at(value)?)));
                 Expr::Record(
-                    name(record)?,
+                    match record {
+                        Maker::Record(record) => Maker::Record(name(record)?),
+                        Maker::Case(case) => Maker::Case(wit_case(case)?),
+                    },
                     fields.collect::<Result<_, String>>()?,
                     None,
                     Default::default(),
                 )
             }
-            other => other
-                .constant(&|_| true)
-                .ok_or("a parameter's default is a constant")?,
+            other => other.constant().ok_or("a parameter's default is a constant")?,
         })
     }
 

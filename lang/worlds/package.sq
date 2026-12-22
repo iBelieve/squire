@@ -45,7 +45,7 @@ provide Points {
     fn make(x: S32, y: S32) -> Point {
         made += 1
         print("made {made}")
-        Point { x: x, y: y, label: None, use: Warm }
+        Point { x: x, y: y, label: None, use: .Warm }
     }
 
     /// Move `p` right.
@@ -57,7 +57,7 @@ provide Points {
     fn apart(p: Point, q: Point) -> S32
     symmetric(p, q) {
         let moved = Points.shift(q, label: None)
-        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, Dot)}")
+        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, .Dot)}")
         (p.x - q.x).abs()
     }
 
@@ -71,10 +71,10 @@ provide Points {
 
     fn form_of(i: U8) -> Form {
         match i {
-            0 => Blank,
-            1 => Tile(u32(3)),
-            2 => Framed { side: u32(4), title: Some("door") },
-            _ => Text("star"),
+            0 => .Blank,
+            1 => .Tile(u32(3)),
+            2 => .Framed { side: u32(4), title: Some("door") },
+            _ => .Text("star"),
         }
     }
 
@@ -87,9 +87,9 @@ provide Points {
 provide Shapes {
     fn area(f: Form) -> U32 {
         match f {
-            Tile(side) => side * side,
-            Framed { side, title: Some(_) } => side * side + u32(1),
-            Framed { side, title: None } => side * side,
+            .Tile(side) => side * side,
+            .Framed { side, title: Some(_) } => side * side + u32(1),
+            .Framed { side, title: None } => side * side,
             _ => u32(0),
         }
     }

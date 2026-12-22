@@ -261,9 +261,13 @@ impl Size {
     fn expr(&mut self, e: &Expr) -> Option<()> {
         self.exprs.push(e);
         match e {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Var(_) => {
-                Some(())
-            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Var(_)
+            | Expr::Case(_) => Some(()),
             Expr::Str(_) => self.add(CALL),
             Expr::List(items, _) | Expr::Tuple(items) => {
                 self.add(MAKE + items.len() as u32)?;

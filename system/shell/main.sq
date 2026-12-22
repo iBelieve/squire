@@ -20,9 +20,9 @@ use @/args/one
 use @/components/{Spawned, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
-use @/repl/{Conversation, Entered}
+use @/repl/Conversation
 use @/services/{fetch, random, todo_list}
-use terminal/{Edit, Editor, words}
+use terminal/{Editor, words}
 
 // The most it gathers before it writes, in bytes.
 let MAX_WRITE = 4096
@@ -118,15 +118,15 @@ fn Shell.take(self, editor: Editor, typed: Bytes) {
     var out = StrBuilder()
     for byte in typed {
         match editor.feed(byte) {
-            Nothing => {}
-            Echo(text) => out.push(text),
-            Cancel => {
+            .Nothing => {}
+            .Echo(text) => out.push(text),
+            .Cancel => {
                 if let Some(repl) = self.repl {
                     repl.cancel()
                 }
                 out.push("^C\r\n{self.prompt()}")
             }
-            Enter(line) => {
+            .Enter(line) => {
                 // The line as typed shows before the command runs.
                 out.push("\r\n")
                 write(replace(out, StrBuilder()).to_str())
@@ -162,8 +162,8 @@ fn Shell.enter(self, line: Str) -> List<Str> {
         None => None,
     }
     match entered {
-        Some(Show(lines)) => lines,
-        Some(Quit(lines)) => {
+        Some(.Show(lines)) => lines,
+        Some(.Quit(lines)) => {
             self.repl = None
             lines
         }

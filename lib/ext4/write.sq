@@ -113,12 +113,12 @@ fn Volume<D>.changed<T>(self, result: Result<T, Str>) -> Result<T, Str> {
 
 /// Make the empty file `name` in `folder`.
 pub fn Volume<D>.create(self, folder: Inode, name: Str) -> Result<Inode, Str> {
-    self.changed(self.make(folder, name, File))
+    self.changed(self.make(folder, name, .File))
 }
 
 /// Make the empty folder `name` in `folder`.
 pub fn Volume<D>.create_folder(self, folder: Inode, name: Str) -> Result<Inode, Str> {
-    self.changed(self.make(folder, name, Folder))
+    self.changed(self.make(folder, name, .Folder))
 }
 
 /// Write `data` in `file` from byte `start` on, which can be past its end.
@@ -171,7 +171,7 @@ fn Volume<D>.now_of(self, inode: Inode) -> Result<Inode, Str> {
 fn Volume<D>.now_of_kind(self, inode: Inode, kind: Kind) -> Result<Inode, Str> {
     let now = self.now_of(inode)?
     if now.kind != kind {
-        return Err("inode {inode.number} is not a {if kind == File { "file" } else { "folder" }}")
+        return Err("inode {inode.number} is not a {if kind == .File { "file" } else { "folder" }}")
     }
     if !now.has_extents {
         return Err("inode {inode.number} has no extents, as files of ext2 and ext3 do not: it cannot be changed")
@@ -244,7 +244,7 @@ fn Volume<D>.home_of(self, number: Int) -> Int {
 }
 
 fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Inode, Str> {
-    let file = self.now_of_kind(inode, File)?
+    let file = self.now_of_kind(inode, .File)?
     if start < 0 {
         return Err("a file cannot have bytes at {start}")
     }
@@ -294,7 +294,7 @@ fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<
 }
 
 fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
-    let file = self.now_of_kind(inode, File)?
+    let file = self.now_of_kind(inode, .File)?
     let size = self.superblock.block_size
     if length < 0 || length > MAX_BLOCKS * size {
         return Err("a file cannot have {length} bytes")
@@ -316,8 +316,8 @@ fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
 }
 
 fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
-    let is_folder = kind == Folder
-    let parent = self.now_of_kind(folder, Folder)?
+    let is_folder = kind == .Folder
+    let parent = self.now_of_kind(folder, .Folder)?
     let (group, _) = self.group_of(parent.number)
     let number = self.take_inode(group, is_folder)?
     let (block, at) = self.place_of(number)?
@@ -340,7 +340,7 @@ fn Volume<D>.add_links(self, inode: Inode, more: Int) -> Result<Nil, Str> {
     let base = self.base(inode.number)?
     let links = int(base.links)
     // A folder with too many folders to count stays at 1.
-    let after = if inode.kind == Folder && (links == 1 || links + more > MAX_LINKS) { 1 } else { links + more }
+    let after = if inode.kind == .Folder && (links == 1 || links + more > MAX_LINKS) { 1 } else { links + more }
     if after > MAX_LINKS {
         return Err("a file has at most {MAX_LINKS} names")
     }
@@ -397,11 +397,11 @@ fn Volume<D>.leave(self, folder: Inode, name: Str) -> Result<Nil, Str> {
 
 fn Volume<D>.link_to(self, inode: Inode, folder: Inode, name: Str) -> Result<Nil, Str> {
     let file = self.now_of(inode)?
-    if file.kind == Folder {
+    if file.kind == .Folder {
         return Err("a folder has one name")
     }
     self.add_links(file, 1)?
-    self.enter(self.now_of_kind(folder, Folder)?, name, file.number, file.kind)
+    self.enter(self.now_of_kind(folder, .Folder)?, name, file.number, file.kind)
 }
 
 /// What `folder` calls `name`, to change it.
@@ -414,10 +414,10 @@ fn Volume<D>.named(self, folder: Inode, name: Str) -> Result<Inode, Str> {
 }
 
 fn Volume<D>.unlink(self, folder: Inode, name: Str) -> Result<Nil, Str> {
-    let parent = self.now_of_kind(folder, Folder)?
+    let parent = self.now_of_kind(folder, .Folder)?
     let inode = self.named(parent, name)?
     self.leave(parent, name)?
-    if inode.kind == Folder {
+    if inode.kind == .Folder {
         if self.list(inode)?.len() > 0 {
             return Err("the folder '{name}' is not empty")
         }
@@ -438,7 +438,7 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
         for node in tree.nodes {
             self.give_blocks(start: node, count: 1)?
         }
-    } else if inode.kind == File || inode.kind == Folder || inode.size >= ROOT_SIZE {
+    } else if inode.kind == .File || inode.kind == .Folder || inode.size >= ROOT_SIZE {
         return Err("inode {inode.number} has no extents, as files of ext2 and ext3 do not: it cannot be removed")
     }
     self.free_attribute_block(inode)?
@@ -446,17 +446,17 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
     var raw = self.blocks.block(block)?
     raw.set_bytes(at, bytes(self.superblock.inode_size))
     self.blocks.put(block, raw)
-    self.give_inode(inode.number, inode.kind == Folder)
+    self.give_inode(inode.number, inode.kind == .Folder)
 }
 
 fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str) -> Result<Nil, Str> {
-    let from = self.now_of_kind(folder, Folder)?
+    let from = self.now_of_kind(folder, .Folder)?
     let inode = self.named(from, name)?
-    if inode.kind == Folder && to.number != from.number {
+    if inode.kind == .Folder && to.number != from.number {
         return Err("a folder cannot move to another one yet")
     }
-    self.enter(self.now_of_kind(to, Folder)?, new_name, inode.number, inode.kind)?
-    self.leave(self.now_of_kind(from, Folder)?, name)
+    self.enter(self.now_of_kind(to, .Folder)?, new_name, inode.number, inode.kind)?
+    self.leave(self.now_of_kind(from, .Folder)?, name)
 }
 
 fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) -> Result<Nil, Str> {

@@ -87,7 +87,7 @@ record Asked {
 
 fn read_args(args: List<Str>) -> Result<Asked, Str> {
     let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL"
-    var method = Get
+    var method = Method.Get
     var body = bytes(0)
     var headers: List<Header> = []
     var url: Option<Str> = None
@@ -111,7 +111,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         at += 1
         match word {
             "--post" => {
-                method = Post
+                method = .Post
                 body = bytes(value)
             }
             "--header" => {
