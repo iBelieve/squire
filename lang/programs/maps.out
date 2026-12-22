@@ -1,0 +1,67 @@
+Map { "Ada": 37, "Alan": 41, "Grace": 85 } 3
+37 Some(41) None true
+Some(37) None Map { "Alan": 42, "Grace": 85 }
+Alan 42
+Grace 85
+Ada 1
+["Alan", "Grace", "Ada"] 128
+Map {} 0 None
+Map { "again": 2 }
+---
+Map { "the": 2, "cat": 1, "and": 2, "dog": 1, "a": 1, "bird": 1 }
+Map { 3: ["the", "cat", "and", "the", "dog", "and"], 1: ["a"], 4: ["bird"] }
+---
+Map { Dot(Point { x: 1, y: 2 }): "same dot", Named("a"): "named", Nothing: "nothing" }
+None nothing
+false Map { (1, "a", 'b'): true, (1, "a", 'c'): false }
+Map { (nil, true, 0..3): 1 } true false
+Map { Some(1): 1, None: 0 }
+---
+0 -5451962507482445012 7256831767414464289 -1802624766590085904 5431930068122443671 -3325534169308227897 -5451962507482445012 0
+0 -4515419287543237739 7398686057846150795 7454459157553661393 8977292927798293427
+5624940346471622769 1592642780931730788 8465979643660538236 5442072348943253196
+-2757757147597727800 -4595533091825072688 -4595533091825072688 -4595533091825072688 -8237613922862274782 -8237613922862274782
+true false
+true false
+---
+1000 Some(3) None [0, 21, 42, 63, 84]
+1498500
+1095 [20895, 20916, 20937, 20958, 20979, 1, 2, 3, 4, 5]
+---
+500 499 None
+---
+true false true
+false Map { "x": [1], "y": [2] } Map { "y": [2], "x": [1, 3] }
+false Map { "y": [2] }
+false true true [Map { "x": [1], "y": [2] }] (Map { "x": [1], "y": [2] }, 1)
+---
+Set { 3, 1 } 2 true false
+true false Set { 1 }
+Set { 0, 2, 4, 6, 8, 1, 3 } Set { 0, 2, 4 } Set { 6, 8 }
+true false
+0
+1
+2
+3
+4
+true false Set { "b", "a" }
+Set {} 0
+---
+Map { 0: "a", 1: "b", 2: "c" }
+Map { "a": 0, "b": 1, "c": 2 } 1
+---
+a
+error: assert: the map has no key 2
+---
+1
+error: push: the list cannot change while a loop walks it
+---
+1 1
+error: the list cannot change while a loop walks it
+---
+1 Index { by_name: Map { "one": 1 } }
+Map { "a": 2, "b": 5 } Counter { hits: Map { "a": 2, "b": 5 } }
+Map { "x": Map { 1: 'a', 2: 'b' } } b
+---
+5 b z 1.5
+['a', 'b', 'c'] a b

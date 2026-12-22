@@ -107,6 +107,13 @@ pub fn assert(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let value = store(f, c, tys)[0];
+    f.emit(I::I64Const(0));
+    f.emit(I::LocalGet(value));
+    f.hash(c, &tys[0])
+}
+
 /// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
 /// after it runs, so the stack holds whatever its type is.
 pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
@@ -327,6 +334,7 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &**item {
         Ty::Float => f.emit(I::Call(rt::func::sort_float)),
         Ty::Str => f.emit(I::Call(rt::func::sort_str)),
+        Ty::Char => f.emit(I::Call(rt::func::sort_char)),
         Ty::Sized(Width::U64) => {
             let sort = helpers::sort_u64(c);
             f.emit(I::Call(sort));

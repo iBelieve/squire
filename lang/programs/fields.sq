@@ -210,3 +210,12 @@ fn total(m: Msg) -> Int {
 }
 print(await make())
 print(await total(await make()))
+---
+// A case with named fields is a key as any other: equal ones hash alike.
+enum Key { Root, At { row: Int, name: Str }, Id(Int) }
+var seen = Map.new()
+seen.insert(At { row: 1, name: "a" }, 10)
+seen.insert(At { name: "a", row: 2 }, 20)
+seen.insert(Root, 30)
+print(seen.get(At { name: "a", row: 1 }), seen.get(At { row: 1, name: "b" }), seen.get(Root))
+print(At { row: 1, name: "a" }.hash(), At { row: 1, name: "a" }.hash() == At { row: 2, name: "a" }.hash(), Id(3).hash())
