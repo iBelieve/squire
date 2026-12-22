@@ -228,6 +228,35 @@ fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
     k.min(close)
 }
 
+/// Where the signature whose end is token `k` ([`signature_end`]) stops
+/// in `body`: after its last token, before any comment.
+fn after_signature(body: &str, tokens: &[Token], k: usize) -> usize {
+    let last = tokens[k - 1].pos;
+    let text = &body[last..tokens[k].pos];
+    let code = &text[..text.find("//").unwrap_or(text.len())];
+    last + code.trim_end().len()
+}
+
+/// The names of the cases of the enums in `tokens`.
+fn case_names(tokens: &[Token]) -> BTreeSet<&str> {
+    let mut names = BTreeSet::new();
+    for (i, _) in tokens.iter().enumerate().filter(|(_, t)| t.tok == Tok::Enum) {
+        let Some(open) = (i..tokens.len()).find(|&k| tokens[k].tok == Tok::LBrace) else {
+            continue;
+        };
+        let mut k = open + 1;
+        while k < closing(tokens, open).unwrap_or(tokens.len()) {
+            match &tokens[k].tok {
+                Tok::LBrace | Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(tokens.len()),
+                Tok::Ident(name) => _ = names.insert(&**name),
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    names
+}
+
 /// What goes at the end of a contract's signature (its parameters from
 /// `open` to `end`, all of it to `k`), so that the checker reads its types:
 /// a body, never run, that calls the function itself, as `call`.
@@ -235,6 +264,7 @@ fn stand_in(tokens: &[Token], open: usize, end: usize, k: usize, call: &str) -> 
     let mut args = Vec::new();
     for p in open + 1..end {
         if let (Tok::Ident(a), Some(Tok::Colon)) = (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
+            && &**a != "self"
             && matches!(
                 tokens[p - 1].tok,
                 Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
@@ -459,8 +489,9 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                 true => format!("self.{f}"),
                                 false => format!("{ty}.{f}"),
                             };
-                            let body = stand_in(&tokens, params_open, params_end, k, &call);
-                            edits.push((tokens[k].pos, tokens[k].pos, body));
+                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
+                            let end = after_signature(body, &tokens, k);
+                            edits.push((end, end, stand_in));
                             j = k;
                         }
                         (_, false) => {
@@ -510,8 +541,9 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         }
                         (Kind::Contract, false) => {
                             let call = format!("{name}.{f}");
-                            let body = stand_in(&tokens, params_open, params_end, k, &call);
-                            edits.push((tokens[k].pos, tokens[k].pos, body));
+                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
+                            let end = after_signature(body, &tokens, k);
+                            edits.push((end, end, stand_in));
                             contracts.push((name.clone(), f.to_string()));
                             j = k;
                         }
@@ -651,9 +683,12 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         && let Some(all) = code_tokens(body)
     {
         // Nor has it any of a contract's resources: only contracts name
-        // them.
+        // them. (A case may have the name too: `wit` checks the types of
+        // what the file serves.)
+        let cases = case_names(&tokens);
         for t in &all {
             if let Tok::Ident(ty) = &t.tok
+                && !cases.contains(&**ty)
                 && let Some((_, iface)) = contract_resources.iter().find(|(r, _)| **r == **ty)
                 && !contract_lines.iter().any(|lines| lines.contains(&t.line))
             {
@@ -1079,19 +1114,38 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The exported types `ty` names, and those their fields and cases
+    /// hold, and so on.
+    fn reaches(&self, ty: &TypeExpr) -> BTreeSet<String> {
+        let mut all = BTreeSet::new();
+        let mut next = Vec::new();
+        self.named(ty, &mut next);
+        while let Some(name) = next.pop() {
+            if all.insert(name.clone()) {
+                next.extend(self.holds(self.types[name.as_str()]));
+            }
+        }
+        all
+    }
+
     /// Whether `ty` is or holds a resource (not a class) of the
     /// package's: what a call takes for good.
     fn holds_resource(&self, ty: &TypeExpr) -> bool {
-        match ty {
-            TypeExpr::Named(name, args) => {
-                self.types
-                    .get(&**name)
-                    .is_some_and(|def| matches!(def.body, TypeBody::Resource(_)))
-                    || args.iter().any(|a| self.holds_resource(a))
-            }
-            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.holds_resource(p)),
-            TypeExpr::Fn(..) => false,
-        }
+        self.reaches(ty)
+            .iter()
+            .any(|name| matches!(self.types[name.as_str()].body, TypeBody::Resource(_)))
+    }
+
+    /// The first resource the exported type `name` is or holds that is a
+    /// contract's only, and its block's name.
+    fn unserved(&self, name: &str) -> Option<(String, &str)> {
+        let ty = TypeExpr::Named(name.into(), Vec::new());
+        self.reaches(&ty).into_iter().find_map(|name| {
+            let (_, block) = self.exports.types.iter().find(|(t, _)| *t == name)?;
+            let block = &self.exports.interfaces[*block];
+            let resource = matches!(self.types[name.as_str()].body, TypeBody::Resource(_));
+            (resource && !block.served()).then_some((name, block.name.as_str()))
+        })
     }
 
     /// A function's WIT parameters (but `self`) and result (` -> ...`, or
@@ -1134,7 +1188,7 @@ impl<'a> Contract<'a> {
                                 format!("{name} is own, so it holds resources of this package's contracts")
                             }
                             false => format!(
-                                "{name} holds resources, which a call cannot lend inside a list or option: mark it own"
+                                "{name} holds resources, which a call cannot lend inside another value: mark it own"
                             ),
                         }));
                     }
@@ -1265,6 +1319,20 @@ pub fn wit(
         }
         for ty in &own {
             needed.extend(contract.holds(contract.types[ty.as_str()]));
+        }
+        if iface.served() {
+            for ty in &needed {
+                if let Some((resource, block)) = contract.unserved(ty) {
+                    let holds = match *ty == resource {
+                        true => String::new(),
+                        false => format!("{ty} holds {resource}, and "),
+                    };
+                    return Err(format!(
+                        "line {}: {}: {holds}{resource} is a resource of a contract only (interface {block}): nothing here serves it, so only an interface block can use it",
+                        iface.line, iface.name
+                    ));
+                }
+            }
         }
         // Another block's types, by that block.
         let mut uses: std::collections::BTreeMap<usize, BTreeSet<String>> = Default::default();
