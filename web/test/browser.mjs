@@ -114,7 +114,7 @@ try {
   // Switching programs while the first one compiles compiles the new one.
   await page.click("#tab-compile");
   await page.selectOption("#program-example", "shapes");
-  await page.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $Shape.area"));
+  await page.waitForFunction(() => document.getElementById("wat").innerText.includes("(type $Shape.Circle"));
   await page.selectOption("#program-example", "fib");
   assert.ok(page.url().endsWith("#compile"));
   const wat = page.locator("#wat");
@@ -139,12 +139,13 @@ try {
   assert.equal(await page.isDisabled("#download"), true);
 
   // A program link opens the tab with the program.
-  await editor.fill('fn shout(s: Str) -> Str { s + "!" }\nprint(shout("hi"))');
+  // (Its function calls itself, so it is not compiled into its caller.)
+  await editor.fill("fn down(n: Int) -> Int { if n < 1 { n } else { down(n - 1) } }\nprint(down(3))");
   await page.click("#share-program");
   const linked = await browser.newPage();
   linked.on("pageerror", (error) => problems.push(error.message));
   await linked.goto(page.url());
-  await linked.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $shout"));
+  await linked.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $down"));
   assert.equal(await linked.getAttribute("#tab-compile", "aria-selected"), "true");
 
   // Stop while the component is still loading: the input comes back, and
