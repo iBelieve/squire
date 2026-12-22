@@ -9,7 +9,8 @@
 //! ```text
 //! provide Files                           any component may link to it
 //! provide Zones { restricted: true }      only one the init file gives it to
-//! provide Egress { per_app: true }        each service using it gets an instance
+//! provide Egress { per_app: true }        each service using it gets an instance,
+//!                                         which this service's others use for it
 //! ```
 //!
 //! The init file (`system/init.sqd`) holds only what the system decides:
@@ -443,7 +444,8 @@ struct Place {
 }
 
 /// Who an instance of a per-app component is for: the service that uses it,
-/// by number, after those it is for itself if that one is per app too.
+/// by number, after those it is for itself if that one is per app too. The
+/// components of one service that are per app work for the same app.
 /// Empty for an instance that is shared.
 type Client = Vec<usize>;
 
@@ -544,7 +546,7 @@ impl<'a> Linker<'a> {
             }
             if !start.allow.is_empty() && !self.allowed.contains(&start.service.as_str()) {
                 bail!(
-                    "the init file allows {} hosts, but it does not use Egress",
+                    "the init file allows {} hosts, but neither it nor what it uses needs Egress for it",
                     start.service
                 );
             }
@@ -742,6 +744,11 @@ impl<'a> Linker<'a> {
                 [] => {}
                 [component] => {
                     let service = place.service;
+                    // One that is per app itself uses the same app's.
+                    let user = match user {
+                        [client @ .., _] if !client.is_empty() => client,
+                        _ => user,
+                    };
                     return self.provided(Place { service, component }, user).map(Some);
                 }
                 [a, b, ..] => bail!(
@@ -999,6 +1006,56 @@ spawn chat
         );
     }
 
+    /// The components of a service that are per app are the app's together:
+    /// its HTTP goes out through its own egress, and its raw connections
+    /// through the same one.
+    #[test]
+    fn per_app_components_of_a_service_are_the_same_app_s() {
+        let http = "squire:net/http@0.1.0";
+        let network = service(
+            "network",
+            "provide Http { per_app: true }\nprovide Egress { per_app: true }",
+            vec![
+                component("network/egress", &[], &["run", NET]),
+                component("network/http", &[NET], &[http]),
+            ],
+        );
+        let services = [network, app("shell", &[http]), app("chat", &[http, NET])];
+        assert_eq!(
+            graph(
+                &services,
+                "start shell { allow \"a.example\" }\nstart chat { allow \"b.example\" }"
+            )
+            .unwrap(),
+            "
+component egress = services/network/egress.wasm
+instance shell-egress = egress
+run shell-egress allow a.example
+
+component http = services/network/http.wasm
+instance shell-http = http restart
+    egress <- shell-egress
+
+component shell = services/shell/shell.wasm
+instance shell = shell
+    http <- shell-http
+spawn shell
+
+instance chat-egress = egress
+run chat-egress allow b.example
+
+instance chat-http = http restart
+    egress <- chat-egress
+
+component chat = services/chat/chat.wasm
+instance chat = chat
+    egress <- chat-egress
+    http <- chat-http
+spawn chat
+"
+        );
+    }
+
     /// A service cannot get hosts that are not its own, nor an egress that
     /// nothing could configure.
     #[test]
@@ -1145,7 +1202,7 @@ spawn chat
         );
         assert_eq!(
             error(&[app("shell", &[])], "start shell { allow \"example.com\" }"),
-            "the init file allows shell hosts, but it does not use Egress"
+            "the init file allows shell hosts, but neither it nor what it uses needs Egress for it"
         );
         assert_eq!(
             error(&[], "start shell"),

@@ -10,4 +10,3 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
-squire-http = { workspace = true }

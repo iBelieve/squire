@@ -13,8 +13,6 @@ members = [
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",
-    "crates/http",
-    "apps/fetch",
     "system/init",
     "system/shell",
     "system/store",
@@ -54,9 +52,8 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
-squire-http = { path = "crates/http" }
-# The compositor's renderer and text layout (Linebender). No system fonts:
-# the compositor brings its own.
+# Paint's renderer and text layout (Linebender). No system fonts: paint
+# brings its own.
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
 
