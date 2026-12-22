@@ -850,7 +850,7 @@ fn b(xs: List<Int>) -> Int {
 print(a([1]) + b([2]))
 ";
         assert!(check_program(other).is_empty());
-        assert!(check_program(&other.replace("n += triple(x)", "n -= double(x)")).is_empty());
+        assert!(check_program(other.replace("n += triple(x)", "n -= double(x)")).is_empty());
         // The same call: a copy.
         assert_eq!(
             errors(&other.replace("triple(x)\n    }", "double(x)\n    }")).len(),

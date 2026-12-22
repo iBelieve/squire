@@ -1,0 +1,7 @@
+/// The number `text` writes in digits.
+pub fn digits(text: Str) -> Option<Int> {
+    match text.parse_int() {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    }
+}
