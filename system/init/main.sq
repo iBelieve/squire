@@ -271,6 +271,183 @@ fn explain<T>(own result: Result<T, Str>, what: Str) -> Result<T, Str> {
     }
 }
 
+// A kernel whose boot image holds the files in `files`. It keeps what init
+// asks of it in `asked`.
+fake Kernel {
+    var files: Map<Str, Str> = Map()
+    var asked: List<Str> = []
+    // How many handles init holds.
+    var handles = 0
+
+    resource Component { name: Str }
+    resource Instance { name: Str }
+
+    fn read(path: Str) -> Result<Str, Str> {
+        match files.get(path) {
+            Some(text) => Ok(text),
+            None => Err("the boot image has no {path}"),
+        }
+    }
+
+    fn keep_compiled(cache: Instance) -> Result<Nil, Str> {
+        asked.push("keep-compiled {cache.name}")
+        Ok(nil)
+    }
+
+    fn component(name: Str) -> Component {
+        handles += 1
+        Component { name: name }
+    }
+
+    fn instance(name: Str) -> Instance {
+        handles += 1
+        Instance { name: name }
+    }
+
+    fn Component.load(path: Str) -> Result<Component, Str> {
+        if path == "missing" { return Err("the boot image has no missing") }
+        asked.push("load {path}")
+        Ok(Kernel.component(path))
+    }
+
+    fn Component.compose(socket: Component, own plugs: List<Component>) -> Result<Component, Str> {
+        var name = socket.name
+        for plug in plugs { name = "{name}+{plug.name}" }
+        asked.push("compose {name}")
+        Ok(Kernel.component(name))
+    }
+
+    fn Component.imports(self) -> Result<List<Str>, Str> {
+        if self.name == "broken" { return Err("it is no component") }
+        asked.push("imports {self.name}")
+        Ok(["squire:console/console@0.1.0", "test:a/device"])
+    }
+
+    fn Component.share(self) -> Result<Component, Str> { Ok(Kernel.component(self.name)) }
+
+    fn Component.drop(self) { handles -= 1 }
+
+    fn Instance.start(name: Str, component: Component, own links: List<Link>, on_trap: OnTrap) -> Result<Made, Str> {
+        var line = "start {name} = {component.name}"
+        for link in links {
+            line += match link.provider {
+                BuiltIn => ", {link.name} <- kernel",
+                Device(device) => ", {link.name} <- device {device}",
+                ExportOf(instance) => ", {link.name} <- {instance.name}",
+            }
+        }
+        asked.push(if on_trap == Restart { "{line}, restart" } else { line })
+        let started = match name {
+            "gone" => Absent("no device"),
+            "bad" => Failed("it trapped"),
+            _ => Running,
+        }
+        Ok(Made { instance: Kernel.instance(name), started: started })
+    }
+
+    fn Instance.run(self, args: List<Str>) -> Result<Nil, Str> {
+        asked.push("run {args.join(" ")}")
+        if args.contains("fail") { Err("told to") } else { Ok(nil) }
+    }
+
+    fn Instance.spawn(self, args: List<Str>) -> Result<Nil, Str> {
+        asked.push("spawn {args.join(" ")}")
+        Ok(nil)
+    }
+
+    fn Instance.share(self) -> Result<Instance, Str> { Ok(Kernel.instance(self.name)) }
+
+    fn Instance.drop(self) { handles -= 1 }
+
+    // Run init on a graph with these `lines`: how it ends.
+    fn follow(lines: List<Str>) -> Result<Nil, Str> {
+        files.insert(DEFAULT_GRAPH, lines.join("\n"))
+        run(["init"])
+    }
+}
+
+test "init does what the graph says, in order" {
+    Kernel.follow([
+        "component a = a.wasm",
+        "component b = b.wasm",
+        "component both = compose a b",
+        "instance x = a restart",
+        "    console <- kernel",
+        "    device <- kernel uart",
+        "instance y = both",
+        "    device <- x",
+        "keep-compiled x",
+        "run x 1 2",
+        "spawn y",
+    ])?
+    assert_eq(asked, [
+        "load a.wasm",
+        "imports a.wasm",
+        // b is only composed into others, so it is not compiled.
+        "load b.wasm",
+        "compose a.wasm+b.wasm",
+        "imports a.wasm+b.wasm",
+        "imports a.wasm",
+        "start x = a.wasm, squire:console/console@0.1.0 <- kernel, test:a/device <- device uart, restart",
+        "imports a.wasm+b.wasm",
+        "start y = a.wasm+b.wasm, test:a/device <- x",
+        "keep-compiled x",
+        "run x 1 2",
+        "spawn y",
+    ])
+    assert_eq(handles, 0)
+}
+
+test "what the machine has nothing for is left out, which is no failure" {
+    Kernel.follow([
+        "component a = a.wasm",
+        "instance gone = a",
+        "instance user = a",
+        "    device <- gone",
+        "run gone",
+        "spawn gone",
+        "keep-compiled gone",
+        "run user",
+    ])?
+    assert_eq(asked.slice(asked.len() - 2, asked.len()), ["start user = a.wasm, test:a/device <- gone", "run user"])
+}
+
+test "steps that fail are counted, and the others still run" {
+    let end = Kernel.follow([
+        "component missing = missing",
+        "component a = a.wasm",
+        "component broken = broken",
+        "instance none = missing",
+        "instance bad = a",
+        "instance user = a",
+        "    device <- bad",
+        "instance lost = a",
+        "    clock <- kernel",
+        "run lost",
+        "instance b = broken",
+        "run user fail",
+        "run user",
+    ])
+    // Lines 1, 3, 4, 5, 8, 10, 11 and 12.
+    assert_eq(end, Err("8 steps failed"))
+    assert_eq(asked[asked.len() - 1], "run user")
+    assert_eq(handles, 0)
+}
+
+test "each file is loaded once, however many graphs name it" {
+    files.insert("one", "component a = a.wasm")
+    files.insert("two", "component b = a.wasm")
+    run(["init", "one", "two"])?
+    assert_eq(asked, ["load a.wasm"])
+}
+
+test "a graph that is not there, or does not parse, is one failure" {
+    files.insert("wrong", "component a = a.wasm\nstart a")
+    assert_eq(run(["init", "none"]), Err("1 step failed"))
+    assert_eq(run(["init", "wrong", "none"]), Err("2 steps failed"))
+    assert_eq(asked, [])
+}
+
 test "an instance's line says how it is linked" {
     let links = [Wire { import_name: "clock", source: FromKernel }, Wire { import_name: "pong", source: FromInstance("p") }]
     assert_eq(started_line("ping", links, false), "started ping: clock <- kernel, pong <- p")
