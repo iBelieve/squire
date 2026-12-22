@@ -105,7 +105,14 @@ fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
         .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
         .collect::<Result<Vec<_>, _>>()?;
     wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
-    let composed = graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))?;
+    // Unvalidated: wac-graph's own (older) WebAssembly parser does not know
+    // all that Squire's Wasmtime runs, such as `v128.load` from a GC array.
+    // Wasmtime validates the result when it compiles it.
+    let options = EncodeOptions {
+        validate: false,
+        ..EncodeOptions::default()
+    };
+    let composed = graph.encode(options).map_err(|e| chain(&e))?;
     ids::keep(&composed, &parts)
 }
 
@@ -252,6 +259,27 @@ mod tests {
         // The runtime then compiles it with Cranelift instead.
         let err = compile(&wasm(GC), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(err.contains("without the gc feature"), "{err}");
+    }
+
+    /// `PLUG`, reading its number with a load from a GC array
+    /// (multibyte-array-access), as compiled Squire code copies bytes.
+    const ARRAY_PLUG: &str = r#"(component
+        (core module $m
+            (type $bytes (array (mut i8)))
+            (func (export "f") (result i32)
+                (i32.load (type $bytes) (array.new_default $bytes (i32.const 4)) (i32.const 0))))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "f")))
+        (instance $api (export "f" (func $f)))
+        (export "test:x/api" (instance $api)))"#;
+
+    #[test]
+    fn components_that_load_from_arrays_compose_and_compile() {
+        let composed = compose(wasm(SOCKET), vec![wasm(ARRAY_PLUG)]).unwrap();
+        for tier in [Tier::Pulley, Tier::Optimized] {
+            let code = compile(&composed, tier, squire_engine::DEVICE_TARGET).unwrap();
+            assert!(!code.is_empty());
+        }
     }
 
     #[test]
