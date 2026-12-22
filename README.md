@@ -76,6 +76,8 @@ sq> book.iter().map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has 
 ["ada@example.com", "Alan has none"] : List<Str>
 ```
 
+You can also try it in a browser: [`web/`](web) is a web REPL, the same component transpiled to JavaScript with jco and running in a Web Worker, served by a Cloudflare Worker (`cd web && npm ci && npm run build && npm run dev`).
+
 Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR`, `:explain` and `:reset` are REPL commands; `:quit` goes back to the shell.
 
 The checker is strict enough that no linter is needed, since Squire is written mostly by agents. A local nothing uses, a `var` that never changes, a name hiding another, a value nothing takes (a dropped `Result`), code after `return`, a list changed through a `let`, and two changeable names for one list are all errors, never warnings. Every error has a stable code (`unused-name`, `frozen-list`, ...) with an explanation and a fix: `:explain` in the REPL explains the last error. On the host, `squire check` reports the errors in every definition of a file at once, each at its line and column (the checks over the whole file, such as which calls need `await`, run once those are fixed), and `--json` prints one JSON object per error for tools. Once a file has no other errors, `squire check` looks for **duplicate code**: a run of statements, 5 code lines or more, that repeats another with its local names renamed and its literals changed is an error (`duplicate-code`), whose message lists what differs, the parameters of the function to extract. The limit is fixed, with no setting; `squire health` shows how close each file is to it, listing the shorter repeats:
@@ -273,6 +275,7 @@ system/      Higher-level OS: init, the composition graphs, the shell, the store
 services/    What each service provides (NAME/service); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
+web/         The web REPL: the language component in a browser, served by a Cloudflare Worker
 tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts
 docs/        Design notes (planned)
 ```

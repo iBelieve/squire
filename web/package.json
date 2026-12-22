@@ -1,0 +1,17 @@
+{
+  "name": "squire-web-repl",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "../tools/build-web.sh",
+    "test": "node --test test/*.test.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test:browser": "node test/browser.mjs"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "1.44.0",
+    "wrangler": "4.176.0",
+    "playwright": "1.66.1"
+  }
+}

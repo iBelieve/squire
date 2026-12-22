@@ -1,0 +1,12 @@
+package squire:web@0.1.0;
+
+/// The web REPL's Compile tab: a compiled program as WebAssembly text.
+interface printer {
+  /// The core module inside `component` (what the Squire compiler made),
+  /// printed as WebAssembly text with its names.
+  print: func(component: list<u8>) -> result<string, string>;
+}
+
+world web-printer {
+  export printer;
+}

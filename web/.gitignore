@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+# Built by tools/build-web.sh.
+public/lang/
+public/printer/
