@@ -1,0 +1,4 @@
+// The shell: what typing at Squire's serial console reaches (main.sq).
+package: "squire:shell@0.1.0"
+
+library terminal { path: "../../lib/terminal" }

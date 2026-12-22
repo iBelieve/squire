@@ -8,7 +8,7 @@
 //     run fetch https://example.com/
 //     run fetch --post {} --header Content-Type:application/json https://example.com/
 use squire:net/Http
-use http/text_lines
+use terminal/text_lines
 
 // The lines it prints, and how much of each.
 let MAX_LINES = 40
