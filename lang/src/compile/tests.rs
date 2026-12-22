@@ -742,16 +742,8 @@ fn programs_are_components_in_the_app_world() {
     let run = instance
         .get_typed_func::<(Vec<String>,), (Result<(), String>,)>(&mut store, "run")
         .unwrap();
-    // Its WIT says async: called like the kernel calls it. Nothing in it
-    // waits, so one poll finishes it.
-    let (result,) = {
-        let mut call = std::pin::pin!(run.call_async(&mut store, (vec!["prog".into()],)));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(done) = call.as_mut().poll(&mut cx) else {
-            panic!("run waited");
-        };
-        done.expect("run returns")
-    };
+    // Its WIT says async: called like the kernel calls it.
+    let (result,) = ready(run.call_async(&mut store, (vec!["prog".into()],))).expect("run returns");
     assert_eq!(result, Err("assert: stop".to_string()));
     assert_eq!(store.data(), &["hi 42"]);
 }
