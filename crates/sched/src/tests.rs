@@ -266,6 +266,24 @@ fn a_waiter_that_never_comes_for_the_lock_loses_it() {
 }
 
 #[test]
+fn a_waiter_that_comes_late_for_the_lock_gets_it_if_nobody_did() {
+    let (mut scheduler, _) = scheduler!();
+    let mutex = Mutex::new(());
+    let guard = mutex.try_lock().unwrap();
+    let mut late = pin!(mutex.lock());
+    assert!(poll_once(late.as_mut()).is_pending());
+    drop(guard);
+    // Two passes go by before it is polled again.
+    scheduler.handle().spawn(async {
+        yield_now().await;
+        yield_now().await;
+    });
+    scheduler.run();
+    assert!(poll_once(late.as_mut()).is_ready());
+    assert!(!mutex.is_locked());
+}
+
+#[test]
 fn locking_an_arc_gives_an_owned_guard() {
     let (mut scheduler, _) = scheduler!();
     let mutex = Arc::new(Mutex::new(0));

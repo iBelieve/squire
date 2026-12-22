@@ -74,7 +74,7 @@ pub fn Superblock.read<D: Disk>(disk: D) -> Result<Superblock, Str> {
     if size < START + SIZE {
         return Err("the disk is too small to have a file system")
     }
-    let raw = OnDisk.from_bytes(read_bytes(disk, START, SIZE)?, 0)?
+    let raw = OnDisk.from_bytes(read_bytes(disk, start: START, count: SIZE)?, 0)?
     if raw.magic != MAGIC {
         return Err("the disk has no ext4 file system")
     }
@@ -128,8 +128,8 @@ fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
         self.inode_size <= self.block_size && is_power_of_2(self.descriptor_size) &&
         self.descriptor_size >= 32 && self.descriptor_size <= self.block_size
     let counts_fit = self.first_block == first_block && self.blocks > first_block &&
-        in_group(self.blocks_per_group, most_per_group) &&
-        in_group(self.inodes_per_group, most_per_group)
+        in_group(count: self.blocks_per_group, most: most_per_group) &&
+        in_group(count: self.inodes_per_group, most: most_per_group)
     if !sizes_fit || !counts_fit {
         return damaged()
     }
@@ -166,7 +166,7 @@ fn label(field: Bytes) -> Str {
     while end < field.len() && field[end] != 0 {
         end += 1
     }
-    field.slice(0, end).utf8().unwrap_or("")
+    field[0..end].utf8().unwrap_or("")
 }
 
 test "features this cannot read are named" {

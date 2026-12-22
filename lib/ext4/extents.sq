@@ -157,7 +157,7 @@ fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
 }
 
 test "blocks are found in extents, and between them are holes" {
-    let blocks = Blocks(Zeros { sectors: 2000 }, 1024, 1000)
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
     // Blocks 2 to 4, and 10 and 11, which were never written.
     let root = leaf([(2, 3, 100), (10, UNWRITTEN + 2, 200)])
     for (block, start, count) in [
@@ -169,20 +169,20 @@ test "blocks are found in extents, and between them are holes" {
         (11, None, 1),
         (12, None, 8),
     ] {
-        assert_eq(find_run(blocks, root, block, 20)?, Run { start: start, count: count })
+        assert_eq(find_run(blocks, root, block, end: 20)?, Run { start: start, count: count })
     }
     // The file may end in the middle of an extent.
-    assert_eq(find_run(blocks, root, 2, 4)?.count, 2)
-    assert_eq(find_run(blocks, leaf([]), 0, 7)?, Run { start: None, count: 7 })
+    assert_eq(find_run(blocks, root, block: 2, end: 4)?.count, 2)
+    assert_eq(find_run(blocks, leaf([]), block: 0, end: 7)?, Run { start: None, count: 7 })
 }
 
 test "an extent past the end of the disk, or a node that is none, is damage" {
-    let blocks = Blocks(Zeros { sectors: 2000 }, 1024, 1000)
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
     var crowded = leaf([])
     crowded.set_le(2, u16(5))
     var deep = leaf([])
     deep.set_le(6, u16(MAX_DEPTH + 1))
     for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
-        assert_eq(find_run(blocks, root, 0, 10), damaged())
+        assert_eq(find_run(blocks, root, block: 0, end: 10), damaged())
     }
 }
