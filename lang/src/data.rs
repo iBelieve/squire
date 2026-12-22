@@ -694,7 +694,7 @@ fn int_type(name: &str) -> Option<Width> {
     Width::ALL.into_iter().find(|w| w.name() == name)
 }
 
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod load {
     use super::*;
     use crate::package::{Manifest, Source, sources};
