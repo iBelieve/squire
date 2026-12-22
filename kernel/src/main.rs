@@ -1,6 +1,7 @@
 //! The Squire kernel.
 //!
-//! Boots on aarch64 in QEMU's `virt` machine, prints to the PL011 UART, sets
+//! Boots on aarch64, in QEMU's `virt` machine and on the Raspberry Pi 4 (what
+//! differs is in the device tree), prints to the PL011 UART, sets
 //! up a frame allocator, the MMU and a heap, takes a periodic interrupt from
 //! the ARM generic timer through the GIC (milestone 1), then has the
 //! on-device compiler component compile init, the root component, and
@@ -36,13 +37,13 @@
 extern crate alloc;
 
 #[macro_use]
-mod uart;
+mod output;
 
 mod arch;
 mod devices;
-mod dtb;
 mod exceptions;
 mod frame;
+mod framebuffer;
 mod gic;
 mod heap;
 mod mmu;
@@ -51,11 +52,12 @@ mod power_button;
 mod psci;
 mod rtc;
 mod timer;
+mod uart;
 mod wasm;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
-use squire_kernel::{bootimage::BootImage, cmdline};
+use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
 use squire_sched::{Handle, Scheduler};
 
 global_asm!(include_str!("boot.s"));
@@ -69,23 +71,38 @@ const TICK_HZ: u64 = 100;
 /// and interrupts masked, with the device tree's address.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
-    uart::init();
+    // SAFETY: `boot.s` passes what the boot loader passed it, and the frame
+    // allocator keeps that memory reserved forever.
+    let tree = unsafe { machine::tree(dtb_ptr) };
+    // First of all, so that a panic from here on shows.
+    if let Some(uart) = machine::uart(&tree) {
+        output::init_uart(&uart);
+    }
+    let machine = Machine::new(tree, dtb_ptr);
+    // Nothing else can print, or take a lock, before the MMU is on (`output.rs`).
+    let framebuffer = framebuffer::init(&machine);
+    mmu::init(&machine, framebuffer.as_ref().map(|f| f.memory()));
+    output::init(framebuffer);
     println!();
     println!("hello from squire");
 
-    let machine = dtb::Machine::probe(dtb_ptr);
     psci::init(machine.psci);
     let exit_after = cmdline::get(machine.bootargs, "test-exit-after");
     panic::power_off_on_panic(exit_after.is_some() && psci::available());
     let exit_after: Option<u64> = exit_after.map(|s| s.parse().expect("bad test-exit-after"));
 
-    println!(
-        "memory: {:#x}..{:#x} ({} MiB), device tree at {:#x}",
-        machine.ram.start,
-        machine.ram.end,
-        (machine.ram.end - machine.ram.start) >> 20,
-        machine.dtb.start,
-    );
+    for ram in machine.ram.as_slice() {
+        println!(
+            "memory: {:#x}..{:#x} ({} MiB)",
+            ram.start,
+            ram.end,
+            ram.len() >> 20
+        );
+    }
+    if let Some((columns, rows)) = output::screen_size() {
+        println!("screen: {columns} columns, {rows} rows");
+    }
+    println!("device tree at {:#x}", machine.dtb.start);
     if !machine.bootargs.is_empty() {
         println!("command line: {}", machine.bootargs);
     }
@@ -100,7 +117,6 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     frame::init(&machine);
     frame::self_test();
-    mmu::init(&machine);
     heap::init();
     {
         let v: Vec<u64> = (1..=10).collect();
@@ -114,9 +130,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         (free * frame::FRAME_SIZE) >> 20
     );
 
-    gic::init();
-    rtc::init(machine.rtc);
-    power_button::init(machine.power_button);
+    gic::init(machine.gic.as_ref().expect("the device tree has no GICv2"));
+    rtc::init(machine.rtc.as_ref());
+    power_button::init(machine.power_button.as_ref());
     devices::init(&machine);
     timer::init(TICK_HZ);
     arch::enable_irqs();

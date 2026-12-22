@@ -8,7 +8,7 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 - **Malleable:** the running system can be inspected and changed live, like a Lisp machine or Emacs.
 - **Agent-native:** AI agents are first-class users with scoped, auditable access.
 
-This is a hobby project, built for fun and curiosity. It runs in QEMU today, and nothing about it is stable.
+This is a hobby project, built for fun and curiosity. It runs in QEMU today, and the kernel also boots on a Raspberry Pi 4. Nothing about it is stable.
 
 ## How it works
 
@@ -20,7 +20,7 @@ Components run as native code. What boot needs is compiled when the image is bui
 
 ## What works today
 
-- **Kernel:** boots on aarch64 in QEMU, runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
+- **Kernel:** boots on aarch64, in QEMU and on a Raspberry Pi 4 (where so far you only see its log on the display), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
 - **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
 - **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
 - **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
@@ -44,7 +44,7 @@ sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 - **Live change:** services you can open, edit and update while the system runs.
 - **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
 - **More of Squire in Squire:** the remaining Rust components, and in time the language's own compiler.
-- **Real hardware:** the Raspberry Pi 4 first.
+- **Real hardware:** a Raspberry Pi 4 you can use, with a keyboard and a display.
 
 ## Getting started
 
@@ -62,7 +62,7 @@ cd kernel
 cargo run --release       # build everything and boot to the shell; quit with Ctrl-A X
 ```
 
-Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel.
+Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
 
 To work on Squire code from the host:
 

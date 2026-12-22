@@ -34,7 +34,25 @@ pub record Inode {
     attribute_block: Int,
 }
 
-/// The size of an inode's part that all of them have.
+/// The part of an inode on the disk that all of them have: the fields this
+/// uses.
+record Base le {
+    mode: U16 at 0x0
+    owner_low: U16 at 0x2
+    size_low: U32 at 0x4
+    modified: S32 at 0x10
+    group_low: U16 at 0x18
+    links: U16 at 0x1a
+    flags: U32 at 0x20
+    map: Bytes at 0x28..0x64
+    attribute_block_low: U32 at 0x68
+    size_high: U32 at 0x6c
+    attribute_block_high: U16 at 0x76
+    owner_high: U16 at 0x78
+    group_high: U16 at 0x7a
+}
+
+/// The size of that part.
 let BASE = 128
 
 /// The most blocks a file can have: extents count them in 32 bits.
@@ -44,12 +62,12 @@ let HAS_EXTENTS = u32(0x80000)
 
 /// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`.
 pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, Str> {
-    let mode = int(raw.u16_le(0x0))
-    let links = int(raw.u16_le(0x1a))
-    if links == 0 || mode == 0 {
+    let base = Base.from_bytes(raw, 0)?
+    let mode = int(base.mode)
+    if base.links == 0 || mode == 0 {
         return Err("the file system is damaged: inode {number} is used, but is free")
     }
-    let size = u64(raw.u32_le(0x4)) | u64(raw.u32_le(0x6c)) << 32
+    let size = u64(base.size_low) | u64(base.size_high) << 32
     // Inodes larger than the base say how much of the rest is fields.
     let fields = if raw.len() > BASE { BASE + int(raw.u16_le(0x80)) } else { BASE }
     if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
@@ -66,14 +84,14 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
             _ => Special,
         },
         mode: mode & 0xfff,
-        owner: int(raw.u16_le(0x2)) | int(raw.u16_le(0x78)) << 16,
-        group: int(raw.u16_le(0x18)) | int(raw.u16_le(0x7a)) << 16,
-        links: links,
+        owner: int(base.owner_low) | int(base.owner_high) << 16,
+        group: int(base.group_low) | int(base.group_high) << 16,
+        links: int(base.links),
         size: int(size),
-        modified: int(raw.u32_le(0x10).signed()) + later,
-        map: raw.slice(0x28, 0x64),
-        has_extents: raw.u32_le(0x20) & HAS_EXTENTS != 0,
+        modified: int(base.modified) + later,
+        map: base.map,
+        has_extents: base.flags & HAS_EXTENTS != 0,
         attributes: raw.slice(fields, raw.len()),
-        attribute_block: int(raw.u32_le(0x68)) | int(raw.u16_le(0x76)) << 32,
+        attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
     })
 }

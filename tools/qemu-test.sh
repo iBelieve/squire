@@ -520,7 +520,6 @@ done < <(sed -n 's/^component \(.*\) = .*/\1/p' "$root/system/boot.graph")
 # follows system/boot.graph.
 expected_boot=(
     "hello from squire"
-    "mmu: on"
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
