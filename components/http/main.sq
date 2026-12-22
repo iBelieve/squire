@@ -498,10 +498,57 @@ test "a server that never finishes is cut off" {
     tick = u64(1_000_000_000)
     match Http.get("https://example.com/") {
         Ok(_) => assert(false, "it never finished"),
-        Err(e) => assert_eq(e, "the server took more than 60 seconds"),
+        Err(e) => assert_eq(e, "the server took too long to answer"),
     }
     // It took the head, and then one piece a second.
     assert_eq(101 - answers.len(), 1 + 60)
+}
+
+test "a server that sends anything but the body is cut off too" {
+    answers = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"]
+    for _ in 0..100 { answers.push("0") }
+    tick = u64(1_000_000_000)
+    match Http.get("https://example.com/") {
+        Ok(_) => assert(false, "it never finished"),
+        Err(e) => assert_eq(e, "the server took too long to answer"),
+    }
+    assert(answers.len() > 0, "it stopped in time")
+}
+
+/// A GET, for `Http.stream`.
+fn page() -> Request {
+    Request { method: Get, url: "https://example.com/", headers: [], body: bytes(0) }
+}
+
+test "a stream gives the body as it comes, and then its connection back" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hel", "lo"]
+    let response = Http.stream(page())?
+    assert_eq(response.head().status, u16(200))
+    assert_eq(answers.len(), 2)
+    assert_eq(response.read()?, Some(bytes("hel")))
+    assert_eq(answers.len(), 1)
+    assert_eq(response.read()?, Some(bytes("lo")))
+    // At once, though the response is still there.
+    Egress.serve_ok(443, "")?
+    assert_eq(called.len(), 1)
+    assert_eq(response.read()?, None)
+}
+
+test "a stream dropped before its end closes its connection" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", "lo"]
+    let response = Http.stream(page())?
+    assert_eq((open, places.taken), (1, 1))
+    drop(response)
+    assert_eq((open, places.taken), (0, 0))
+}
+
+test "a stream that breaks off is an error, each time" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"]
+    let response = Http.stream(page())?
+    assert_eq(response.read()?, Some(bytes("hel")))
+    assert_eq(response.read(), Err("the connection closed in the middle of the body"))
+    assert_eq(response.read(), Err("the response from example.com broke off before"))
+    assert_eq((open, places.taken), (0, 0))
 }
 
 test "the next request to a host goes on the same connection" {
