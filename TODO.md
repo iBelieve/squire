@@ -24,7 +24,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
-- Pass resources to generic functions.
+- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Pass tuples between components. A record is needed now.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.

@@ -45,7 +45,7 @@ pub enum Expr {
     Char(char, Rc<Cell<bool>>),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
-    List(Vec<At<Expr>>, Rc<Cell<bool>>),
+    List(Vec<At<Expr>>, Rc<Cell<Owns>>),
     Var(Rc<str>),
     Unary(UnOp, Box<At<Expr>>),
     /// `await f(x)`: the calls in it may suspend. The checker requires it
@@ -102,6 +102,33 @@ pub enum Form {
 /// Values for a record's fields, by name.
 pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
+/// The bit of the type parameter `i` in [`Owns`]. A function has at most 64
+/// that can stand for resources.
+pub fn param_bit(i: usize) -> u64 {
+    1u64.checked_shl(i as u32).unwrap_or(0)
+}
+
+/// Whether each type argument of a call is a resource.
+pub type TypeArgs = Rc<[Cell<Owns>]>;
+
+/// Whether a type written in a function is a resource, or holds one: in a
+/// generic function, that can depend on its type arguments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owns {
+    /// Whatever they are.
+    pub always: bool,
+    /// If any of these type parameters (as bits) stands for one.
+    pub params: u64,
+}
+
+impl Owns {
+    /// Whether it does in a call where the type parameters `resources` (as
+    /// bits) stand for resources.
+    pub fn given(self, resources: u64) -> bool {
+        self.always || self.params & resources != 0
+    }
+}
+
 /// A call's arguments: `(url, body, headers: hs)`. They come in the order of
 /// the parameters, named or not, so they run in the order they are written.
 #[derive(Debug, Default)]
@@ -116,6 +143,9 @@ pub struct Args {
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
     pub defaults: OnceCell<Vec<(usize, At<Expr>)>>,
+    /// If it calls a generic function by name: whether each of its type
+    /// arguments is a resource (the checker says).
+    pub resources: OnceCell<TypeArgs>,
 }
 
 impl Args {
@@ -136,7 +166,18 @@ impl Args {
             variables: given.iter().map(variable).collect(),
             given,
             defaults: OnceCell::new(),
+            resources: OnceCell::new(),
         })
+    }
+
+    /// The type parameters (as bits) of the function it calls that stand
+    /// for resources, in a call where those in `resources` do.
+    pub fn resources(&self, resources: u64) -> u64 {
+        let given = self.resources.get().into_iter().flat_map(|owns| owns.iter());
+        given
+            .enumerate()
+            .filter(|(_, owns)| owns.get().given(resources))
+            .fold(0, |bits, (i, _)| bits | param_bit(i))
     }
 
     /// Whether any names its parameter.

@@ -3146,7 +3146,9 @@ fn resources_stay_in_one_place() {
     );
     assert_eq!(
         eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id(File { name: \"x\" })"]),
-        ["type error: generic functions cannot take a resource (File) yet"]
+        [
+            "type error: id cannot take a resource (File): on line 1, x is lent to this function, which cannot keep it or give it away: take it with own x"
+        ]
     );
     assert_eq!(
         eval(&[FILE, "{ let f = File { name: \"x\" }; f.len() }"]),
@@ -3247,18 +3249,21 @@ fn ownership_holes_stay_closed() {
         ]),
         ["type error: x is lent to this function, which cannot keep it or give it away: take it with own x"]
     );
-    let generic = ["type error: generic functions cannot take a resource (File) yet"];
     assert_eq!(
         eval(&[
             FILE,
             "fn id<T>(x: T) -> T { x }",
             "{ let g = id; let f = File { name: \"x\" }; let h = g(f); 1 }"
         ]),
-        generic
+        [
+            "type error: id cannot take a resource (File): only a call gives it one, so call it in a function: fn(x) { id(x) }"
+        ]
     );
     assert_eq!(
         eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id({ File { name: \"x\" } })"]),
-        generic
+        [
+            "type error: id cannot take a resource (File): on line 1, x is lent to this function, which cannot keep it or give it away: take it with own x"
+        ]
     );
     assert_eq!(
         eval(&[
@@ -5712,5 +5717,107 @@ fn test_is_only_a_word_before_a_name_in_quotes() {
     assert_eq!(
         one("test \"a\" { }\ntest \"a\" { }"),
         "syntax error: line 2: the file has two tests named \"a\""
+    );
+}
+
+/// A generic function takes a resource if its code would be right with one.
+#[test]
+fn generic_functions_take_resources_they_move_once() {
+    let file = "resource File { n: Int }\nfn File.drop(self) { print(self.n) }";
+    let err = |code: &str| eval(&[&format!("{file}\n{code}")]);
+    // Its code copies one: said where.
+    assert_eq!(
+        err("fn both<T>(own x: T) -> (T, T) { (x, x) }\nlet p = both(File { n: 1 })"),
+        [
+            "type error: line 4: both cannot take a resource (File): on line 3, x was moved on line 3, so it cannot be used after that"
+        ]
+    );
+    // It hands one to a function that cannot take it, through others too.
+    assert_eq!(
+        err(
+            "fn a<T>(own x: T) -> (T, T) { b(x) }\nfn b<T>(own x: T) -> (T, T) { c(x) }\nfn c<T>(own x: T) -> (T, T) { (x, x) }\nlet p = a(File { n: 1 })"
+        ),
+        ["type error: line 6: a cannot take a resource (File): on line 3, it passes one to b, which cannot"]
+    );
+    // Functions that call each other can both take one.
+    assert_eq!(
+        eval(&[&format!(
+            "{file}\nfn odd<T>(own x: T, n: Int) -> T {{ if n == 0 {{ x }} else {{ even(x, n - 1) }} }}\nfn even<T>(own x: T, n: Int) -> T {{ if n == 0 {{ x }} else {{ odd(x, n - 1) }} }}\nprint(odd(File {{ n: 7 }}, 3).n)"
+        )])[4..],
+        ["7", "7"]
+    );
+    // Only the type parameter that is copied cannot be one.
+    let pair = "fn pair<A, B>(own a: A, b: B) -> (A, B, B) { (a, b, b) }";
+    assert_eq!(
+        err(&format!("{pair}\nprint(pair(File {{ n: 1 }}, 2).1)"))[3..],
+        ["1", "2"]
+    );
+    assert_eq!(
+        err(&format!("{pair}\nlet p = pair(1, File {{ n: 1 }})")),
+        [
+            "type error: line 4: pair cannot take a resource (File): on line 3, b is lent to this function, which cannot keep it or give it away: take it with own b"
+        ]
+    );
+    // A generic type's drop, and its impls.
+    assert_eq!(
+        err(
+            "resource Guard<T> { held: T }\nfn Guard<T>.drop(self) -> Nil { let _copy = [self.held] }\nlet g = Guard { held: File { n: 1 } }"
+        ),
+        [
+            "type error: line 5: Guard.drop cannot take a resource (File): on line 4, a resource cannot be moved out of its field (.held): lend it, like x.held.f()"
+        ]
+    );
+    let named = "trait Named { fn name(self) -> Str }\nrecord Box<T> { held: T }\nimpl<T> Named for Box<T> { fn name(self) -> Str { \"box\" } }";
+    assert_eq!(
+        err(&format!(
+            "{named}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(b.name())"
+        )),
+        [
+            "type error: line 7: Box.name cannot take a resource (File): it is an impl's, and a generic type's impl cannot (not yet)"
+        ]
+    );
+    assert_eq!(
+        err(&format!(
+            "{named}\nfn show<T: Named>(x: T) -> Str {{ x.name() }}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(show(b))"
+        )),
+        ["type error: line 8: impl Named for Box cannot take a resource (Box<File>) (not yet)"]
+    );
+    // A function that stops taking them, with code that gives it one.
+    assert_eq!(
+        eval(&[
+            file,
+            "fn same<T>(own x: T) -> T { x }",
+            "fn go() { print(same(File { n: 1 }).n) }",
+            "fn same<T>(own x: T) -> T { let y = (x, x); y.0 }",
+        ]),
+        [
+            "type error: same would no longer take a resource, but go uses it: redefine it too, in the same input"
+        ]
+    );
+}
+
+/// An Iter of resources gives each item to the loop; a list lends its own.
+#[test]
+fn iters_of_resources_give_their_items() {
+    let files = "resource File { n: Int }\nfn File.drop(self) { print(self.n) }\nfn files() -> Iter<File> { for n in 0..3 { yield File { n: n } } }";
+    let err = |code: &str| eval(&[&format!("{files}\n{code}")]);
+    let xs = "let xs = [File { n: 1 }]";
+    assert_eq!(
+        err(&format!("{{ {xs}\nfor f in xs.iter() {{ print(f.n) }} }}")),
+        [
+            "type error: line 5: List.iter cannot take a resource (File): it would copy one, or keep one it is lent: loop over the list itself, which lends each"
+        ]
+    );
+    // The functions a chain is given are lent the items.
+    assert_eq!(
+        err("print(files().map(fn(f) { f }).count())"),
+        [
+            "type error: line 4: f is lent to this function, which cannot keep it or give it away: take it with own f"
+        ]
+    );
+    // An item moves once.
+    assert_eq!(
+        err("fn end(own _f: File) {}\nfor f in files() { end(f); print(f.n) }"),
+        ["type error: line 5: f was moved on line 5, so it cannot be used after that"]
     );
 }

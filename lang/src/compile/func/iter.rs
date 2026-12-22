@@ -78,7 +78,7 @@ pub(super) struct Consumer {
 /// `continue` and `return` go.
 pub(super) struct Ctx {
     pub(super) scopes: Vec<Vec<(Rc<str>, Binding)>>,
-    pub(super) loops: Vec<(u32, u32, usize)>,
+    pub(super) loops: Vec<Loop>,
     pub(super) subst: Rc<[Ty]>,
     pub(super) effs: Rc<[bool]>,
     pub(super) ret: Ty,
@@ -256,11 +256,15 @@ impl FnGen {
             return Err("not a function".into());
         };
         let ret = (**ret).clone();
+        // A function literal is lent what it is given: what was made just
+        // for that drops once it returns.
+        let nodes: Vec<&Expr> = args.iter().map(|arg| &arg.node).collect();
+        let temps = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
-        for ((param, ty), arg) in f.def.params.iter().zip(params.iter()).zip(args) {
-            self.take(c, arg)?;
+        for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
+            self.lent.insert(local);
             scope.push((param.name.clone(), Binding::Local(local)));
         }
         let _ = e;
@@ -285,6 +289,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.drop_all(c, &temps, true)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
@@ -449,16 +454,16 @@ impl FnGen {
         let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((consumer.done, next, consumer.frames));
-        self.scopes.push(Vec::new());
-        self.emit(I::LocalGet(item));
-        let lending = std::mem::replace(&mut self.lending, true);
-        self.bind_value(c, &consumer.name, consumer.site, &consumer.item);
-        self.lending = lending;
-        let result = self.block(c, &consumer.body).and_then(|()| {
-            let ty = self.block_ty(c, &consumer.body);
-            self.discard(c, &ty)
+        self.loops.push(Loop {
+            done: consumer.done,
+            next,
+            outside: consumer.frames,
+            round: self.frames.len(),
         });
+        self.scopes.push(Vec::new());
+        // The round owns its item, unless it moves it on.
+        self.frames.push(Vec::new());
+        let result = self.round(c, &consumer, item);
         self.scopes.pop();
         self.loops.pop();
         self.close();
@@ -469,6 +474,20 @@ impl FnGen {
         result?;
         self.emit(I::I32Const(0));
         Ok(())
+    }
+
+    /// A round of the loop `consumer`, whose item is in the local `item`.
+    fn round(&mut self, c: &mut Compiler, consumer: &Consumer, item: u32) -> Gen {
+        // As it resumes, the round under way has its item, or moved it on.
+        self.resumable(c, false, None, |f, c| {
+            f.emit(I::LocalGet(item));
+            f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
+            Ok(())
+        })?;
+        self.block(c, &consumer.body)?;
+        let ty = self.block_ty(c, &consumer.body);
+        self.discard(c, &ty)?;
+        self.close_frame(c)
     }
 
     /// The call `e` of `name` (with `receiver` as self if it is a method),

@@ -58,6 +58,8 @@ pub enum Value {
 /// The call an `Iter` is: the function whose result is the `Iter`, and
 /// its arguments until a loop takes them to run it.
 pub struct IterCall {
+    /// The type parameters (as bits) of `f` that stand for resources.
+    pub resources: u64,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
 }

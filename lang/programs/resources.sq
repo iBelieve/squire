@@ -455,3 +455,38 @@ fn use_up(own f: File) { print("using {f.name}") }
     use_up(entry.file)
     print("end")
 }
+---
+// Generic functions take resources, if their code moves each once or only
+// looks at it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn give<T>(own x: T) -> T { x }
+fn twice<T>(own x: T) -> T { give(give(x)) }
+fn wrap<T>(own x: T) -> Option<T> { Some(x) }
+fn or_else<T>(own o: Option<T>, own other: T) -> T {
+    match o {
+        Some(x) => x,
+        None => other,
+    }
+}
+fn show<T>(x: T) -> Str { str(x) }
+fn end<T>(own _x: T) -> Nil { print("ending") }
+record Box<T> { held: T, n: Int }
+fn Box<T>.open(own self) -> T { self.held }
+fn Box<T>.look(self) -> Int { self.n }
+resource Guard<T> { held: T }
+fn Guard<T>.drop(self) -> Nil { print("guard of {self.held}") }
+fn go() {
+    let a = twice(File { name: "a" })
+    let b = or_else(wrap(File { name: "b" }), other: File { name: "other" })
+    print(show(b), a.name)
+    end(a)
+    let box = Box { held: File { name: "boxed" }, n: 3 }
+    print(box.look())
+    let out = box.open()
+    print("out {out.name}")
+    let g = Guard { held: File { name: "guarded" } }
+    print(g.held.name)
+}
+go()
+print(twice(3), wrap("s"))

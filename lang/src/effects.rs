@@ -53,6 +53,7 @@ struct Node {
 /// A call of a function of this input, whose effect is not known until
 /// its body is checked: its effect parameters' nodes at the call, and the
 /// node of its effect there.
+#[derive(Clone)]
 struct Pending {
     callee: Rc<str>,
     params: Vec<u32>,
@@ -83,7 +84,7 @@ pub struct Solved {
 /// reaching it.
 type Reached = Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Effects {
     nodes: Vec<Node>,
     edges: Vec<(u32, u32, Why)>,
