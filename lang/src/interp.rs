@@ -1907,11 +1907,6 @@ impl Interp {
         }
     }
 
-    /// Call the function `f`, running every task until it is done.
-    pub fn call(&self, f: &Value, args: Vec<Value>) -> Eval {
-        self.drive(self.apply(f, args))
-    }
-
     /// Call the function `f`, which cannot suspend (the checker made
     /// sure): a `drop` method.
     fn call_once(&self, f: &Value, args: Vec<Value>) -> Eval {
@@ -2309,7 +2304,9 @@ pub fn is_place(expr: &Expr) -> bool {
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
 // children run (`at_once`) or a call of the host's is under way
-// (`wait_host`); `drive` then runs the next one queued.
+// (`wait_host`); `drive` then runs the next one queued. Each call of a
+// module's export is a program of its own: `calls` runs several that
+// overlap.
 
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
@@ -2324,14 +2321,29 @@ struct Tasks {
     /// What each task that is not running keeps of the interpreter.
     saved: HashMap<usize, Saved>,
     /// The task waiting for each call of the host's that is under way.
-    /// While there is any, [`HOST_TURN`] is in the queue.
     callers: HashMap<u32, usize>,
     /// The results of calls that are done, for the tasks that made them.
     results: HashMap<usize, Result<Value, String>>,
 }
 
-/// In the queue of tasks, the host's turn (see [`Interp::host_turn`]).
-const HOST_TURN: usize = usize::MAX;
+/// In the queue of tasks of a call of a module's export, once it first
+/// suspended: the turn of the host and the other calls (see
+/// [`Interp::calls`]).
+const OTHERS_TURN: usize = usize::MAX;
+
+/// Why [`Interp::drive`] fails.
+const STUCK: &str = "every task is waiting, and nothing will wake them";
+
+/// A call of a module's export that is not done.
+struct Open<'a> {
+    call: Fut<'a, Eval>,
+    started: bool,
+    /// Its tasks and what the running one keeps, while it has no turn.
+    tasks: Tasks,
+    saved: Saved,
+    /// Whether tasks of its can run, or all wait for the host.
+    can_run: bool,
+}
 
 /// What a task keeps of the interpreter while it does not run: as it
 /// suspends, its own [`Interp::depth`], [`Interp::line`] and
@@ -2368,44 +2380,118 @@ impl Interp {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            let Some(task) = self.next_task() else {
-                return self.fail("every task is waiting, and nothing will wake them".into());
+            let Some(task) = self.tasks.borrow_mut().queue.pop_front() else {
+                return self.fail(STUCK.into());
             };
             self.switch(task);
         }
     }
 
-    /// The next task to run, if any: the host gets its turns on the way.
-    fn next_task(&self) -> Option<usize> {
-        loop {
-            let next = self.tasks.borrow_mut().queue.pop_front()?;
-            if next != HOST_TURN {
-                return Some(next);
-            }
-            self.host_turn();
+    /// Call each function with its arguments, as a component does whose
+    /// callers don't wait for each other: each starts, in order, and has a
+    /// turn until it is done or all its tasks that can run did; then they
+    /// go on in turns, while the host finishes calls of theirs. As each is
+    /// done, `ended` gets its place in `calls`, what it gave, and whether
+    /// it is the last one open. The first error `ended` gives ends them
+    /// all, as a component traps.
+    pub fn calls(
+        &self,
+        calls: Vec<(Value, Vec<Value>)>,
+        mut ended: impl FnMut(usize, Eval, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut open: Vec<Option<Open>> = Vec::new();
+        let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
+            let Some(result) = self.turn(open[i].as_mut().expect("an open call"), done) else {
+                return Ok(());
+            };
+            open[i] = None;
+            ended(i, result, open.iter().all(Option::is_none))
+        };
+        let count = calls.len();
+        for (i, (f, args)) in calls.iter().enumerate() {
+            open.push(Some(Open {
+                call: Box::pin(self.apply(f, args.clone())),
+                started: false,
+                tasks: Tasks::default(),
+                saved: Saved::default(),
+                can_run: true,
+            }));
+            turn(&mut open, i, None)?;
         }
+        let mut last = 0;
+        while let Some(any) = open.iter().position(Option::is_some) {
+            // The next that can run, after the last that did.
+            let next = (1..=count)
+                .map(|k| (last + k) % count)
+                .find(|&i| open[i].as_ref().is_some_and(|call| call.can_run));
+            let done = self.host.as_ref().and_then(|host| host.done(next.is_none()));
+            let i = match (&done, next) {
+                (Some((number, _)), _) => open
+                    .iter()
+                    .position(|call| {
+                        call.as_ref()
+                            .is_some_and(|c| c.tasks.callers.contains_key(number))
+                    })
+                    .expect("a call under way"),
+                (None, Some(i)) => i,
+                (None, None) => return ended(any, self.fail(STUCK.into()), false),
+            };
+            last = i;
+            turn(&mut open, i, done)?;
+        }
+        Ok(())
     }
 
-    /// The host's turn in the queue, while a call of its is under way: if
-    /// one is done, queue the task that made it; if no other task can run,
-    /// wait for one.
-    fn host_turn(&self) {
-        let idle = self.tasks.borrow().queue.is_empty();
-        let done = self.host.as_ref().and_then(|host| host.done(idle));
-        let mut tasks = self.tasks.borrow_mut();
-        match done {
-            Some((call, result)) => {
-                let task = tasks.callers.remove(&call).expect("a call under way");
+    /// Run the tasks of `open` that can, each once, after a call of the
+    /// host's it made is `done`, if one is: its result, if that ends it.
+    fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
+        self.swap(open);
+        let mut start = !std::mem::replace(&mut open.started, true);
+        if !start {
+            let mut tasks = self.tasks.borrow_mut();
+            if let Some((number, result)) = done {
+                let task = tasks.callers.remove(&number).expect("a call under way");
                 tasks.results.insert(task, result);
                 tasks.queue.push_back(task);
             }
-            // Nothing will ever be done.
-            None if idle => return,
-            None => {}
+            tasks.queue.push_back(OTHERS_TURN);
         }
-        if !tasks.callers.is_empty() {
-            tasks.queue.push_back(HOST_TURN);
-        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = loop {
+            if !start {
+                let next = self.tasks.borrow_mut().queue.pop_front();
+                let Some(task) = next else {
+                    break Some(self.fail(STUCK.into()));
+                };
+                if task == OTHERS_TURN {
+                    let tasks = self.tasks.borrow();
+                    open.can_run = !tasks.queue.is_empty();
+                    if open.can_run || !tasks.callers.is_empty() {
+                        break None;
+                    }
+                    drop(tasks);
+                    break Some(self.fail(STUCK.into()));
+                }
+                self.switch(task);
+            }
+            if let Poll::Ready(value) = open.call.as_mut().poll(&mut cx) {
+                break Some(value);
+            }
+            if start {
+                self.tasks.borrow_mut().queue.push_back(OTHERS_TURN);
+                start = false;
+            }
+        };
+        self.swap(open);
+        result
+    }
+
+    /// Put the tasks of `open` in the interpreter, or take them out.
+    fn swap(&self, open: &mut Open) {
+        std::mem::swap(&mut *self.tasks.borrow_mut(), &mut open.tasks);
+        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut open.saved.deferred);
+        open.saved.depth = self.depth.replace(open.saved.depth);
+        open.saved.line = self.line.replace(open.saved.line);
     }
 
     /// Wait for the host's call number `call`, for its result: the other
@@ -2413,9 +2499,6 @@ impl Interp {
     async fn wait_host(&self, call: u32) -> Result<Value, String> {
         let task = {
             let mut tasks = self.tasks.borrow_mut();
-            if tasks.callers.is_empty() {
-                tasks.queue.push_back(HOST_TURN);
-            }
             let task = tasks.current;
             tasks.callers.insert(call, task);
             task

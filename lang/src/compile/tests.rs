@@ -1081,7 +1081,7 @@ fn a_file_that_names_a_world_is_not_a_program() {
 // every WIT type both ways.
 
 /// An argument for an export: the same value for both.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Arg {
     Bool(bool),
     S8(i8),
@@ -1102,6 +1102,29 @@ enum Arg {
     Case(&'static str, Option<Box<Arg>>),
     /// What an earlier call returned.
     Prev(usize),
+    /// One of the calls of a [`TOGETHER`] step.
+    Call(&'static str, Vec<Arg>),
+}
+
+/// The step that makes calls that overlap: each starts, in order, before
+/// any that waits goes on.
+const TOGETHER: &str = "together";
+
+/// The calls a step makes.
+fn calls<'a>(name: &'static str, args: &'a [Arg]) -> Vec<(&'static str, &'a [Arg])> {
+    match name {
+        TOGETHER => {
+            let mut calls = Vec::new();
+            for arg in args {
+                let Arg::Call(name, args) = arg else {
+                    panic!("{arg:?} is no call");
+                };
+                calls.push((*name, &args[..]));
+            }
+            calls
+        }
+        name => vec![(name, args)],
+    }
 }
 
 impl Arg {
@@ -1127,6 +1150,7 @@ impl Arg {
                 held.as_ref().map(|a| Held::new(a.value(results))),
             ),
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 
@@ -1149,6 +1173,7 @@ impl Arg {
                 Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
             }
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 }
@@ -1417,24 +1442,38 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
             lines.borrow_mut().push("trap".into());
             break;
         }
-        let index = desc
-            .exports
-            .iter()
-            .position(|f| f.name == name.replace('-', "_"))
-            .expect("an export");
-        let func = &desc.exports[index];
-        let args = func
-            .params
-            .iter()
-            .zip(args)
-            .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
-            .collect();
-        let outcome = module.call(index, args).and_then(|value| match &func.result {
-            Some(ty) => through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name)),
-            None => Ok(value),
+        let calls = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = desc
+                    .exports
+                    .iter()
+                    .position(|f| f.name == name.replace('-', "_"))
+                    .expect("an export");
+                let args = desc.exports[index]
+                    .params
+                    .iter()
+                    .zip(args)
+                    .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
+                    .collect();
+                (index, args)
+            })
+            .collect::<Vec<_>>();
+        let funcs: Vec<_> = calls.iter().map(|(index, _)| &desc.exports[*index]).collect();
+        let outcome = module.call_all(calls).and_then(|values| {
+            let lowered = values
+                .into_iter()
+                .zip(funcs)
+                .map(|(value, func)| match &func.result {
+                    Some(ty) => {
+                        through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name))
+                    }
+                    None => Ok(value),
+                });
+            lowered.collect::<Result<Vec<_>, _>>()
         });
         match outcome {
-            Ok(value) => results.push(value),
+            Ok(values) => results.extend(values),
             Err(e) => {
                 say(&e);
                 lines.borrow_mut().push("trap".into());
@@ -1604,14 +1643,29 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             }
             break;
         }
-        let index = instance
-            .get_export_index(&mut store, api.as_ref(), name)
-            .expect("an export");
-        let func = instance.get_func(&mut store, index).expect("a function");
-        let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
-        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match ready_with(&wakers, func.call_async(&mut store, &args, &mut out)) {
-            Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
+        let calls: Vec<_> = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = instance
+                    .get_export_index(&mut store, api.as_ref(), name)
+                    .expect("an export");
+                let func = instance.get_func(&mut store, index).expect("a function");
+                let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
+                let out = vec![Val::Bool(false); func.ty(&store).results().len()];
+                (func, args, out)
+            })
+            .collect();
+        let outcome = ready_with(&wakers, async {
+            let run = store
+                .run_concurrent(async |accessor| together(accessor, calls).await)
+                .await;
+            run.flatten()
+        });
+        match outcome {
+            Ok(outs) => results.extend(
+                outs.into_iter()
+                    .map(|mut out| out.pop().unwrap_or(Val::Bool(false))),
+            ),
             Err(_) => {
                 store.data_mut().0.push("trap".into());
                 break;
@@ -1619,6 +1673,44 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         }
     }
     store.data().0.clone()
+}
+
+/// Make `calls`, each a function, its arguments and room for its results,
+/// so that they overlap: the results.
+async fn together<T: Send>(
+    accessor: &wasmtime::component::Accessor<T>,
+    calls: Vec<(
+        wasmtime::component::Func,
+        Vec<wasmtime::component::Val>,
+        Vec<wasmtime::component::Val>,
+    )>,
+) -> wasmtime::Result<Vec<Vec<wasmtime::component::Val>>> {
+    let mut open: Vec<_> = calls
+        .into_iter()
+        .map(|(func, args, mut out)| {
+            let call = async move { func.call_concurrent(accessor, &args, &mut out).await.map(|_| out) };
+            (Some(Box::pin(call)), Vec::new())
+        })
+        .collect();
+    std::future::poll_fn(|cx| {
+        for (call, out) in &mut open {
+            if let Some(running) = call
+                && let std::task::Poll::Ready(result) = running.as_mut().poll(cx)
+            {
+                *call = None;
+                match result {
+                    Ok(result) => *out = result,
+                    Err(e) => return std::task::Poll::Ready(Err(e)),
+                }
+            }
+        }
+        match open.iter().all(|(call, _)| call.is_none()) {
+            true => std::task::Poll::Ready(Ok(())),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await?;
+    Ok(open.into_iter().map(|(_, out)| out).collect())
 }
 
 /// What `future` gives, which waits for nothing outside but the clock of
@@ -3112,7 +3204,7 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
             })
             .collect();
         let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match func.call(&mut store, &args, &mut out) {
+        match ready_with(&Wakers::default(), func.call_async(&mut store, &args, &mut out)) {
             Ok(()) => {
                 let result = out.pop().unwrap_or(Val::Bool(false));
                 if !out.is_empty() || !matches!(result, Val::Resource(_) | Val::Bool(false)) {
@@ -3179,6 +3271,7 @@ fn res_steps() -> Vec<RStep> {
         ("drop", vec![Res(14)]),
         ("close", vec![Res(15)]),
         ("make-tally", vec![U32(1)]),
+        ("peek-later", vec![Res(19)]),
         ("drop", vec![Res(19)]),
     ]
 }
@@ -3355,6 +3448,9 @@ fn a_world_passes_resources_both_ways() {
         "close gave \"b.txt\"",
         // A tally the file made, given to the host.
         "host: tally 10 at 1",
+        // Lent for as long as the call takes.
+        "host: tally 10 + 0 = 1",
+        "peek-later gave 1",
         "host: tally 10 dropped",
     ];
     assert_eq!(printed, expected);
@@ -3497,6 +3593,110 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "soon came while the other ran",
             "churned [13107400, 13107400]",
             "ok starts",
+            "fails: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+/// Calls of a component's exports run together: another goes on whenever
+/// one waits, or lets others run.
+#[test]
+fn calls_of_async_exports_overlap() {
+    use Arg::{Call, Prev, Strs, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let many: Vec<Arg> = [5, 2, 4, 1, 3]
+        .into_iter()
+        .map(|n| {
+            Call(
+                "later",
+                vec![Strs(["a", "b", "c", "d", "e"][..n as usize].to_vec()), U32(n)],
+            )
+        })
+        .collect();
+    let printed = worlds_agree(
+        &source,
+        &[
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(5)]),
+                    Call("both", vec![U32(10)]),
+                    // It waits for nothing, and is not held up.
+                    Call("both", vec![U32(0)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(10)]),
+                    Call("swap", vec![Arg::Str("blue")]),
+                    Call("glow", vec![U32(5)]),
+                ],
+            ),
+            ("swap", vec![Arg::Str("green")]),
+            (TOGETHER, many),
+            // Each call got its own result.
+            ("later", vec![Prev(9), U32(1)]),
+            ("later", vec![Prev(10), U32(1)]),
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(20)]),
+                    Call("fails", vec![]),
+                    Call("both", vec![U32(30)]),
+                ],
+            ),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a got 0",
+            "a ends",
+            "b got 1",
+            "b ends",
+            "call 3: 0 and 1",
+            "a got 5",
+            "a ends",
+            "b got 6",
+            "b ends",
+            "call 3: 5 and 6",
+            "a got 10",
+            "a ends",
+            "b got 11",
+            "b ends",
+            "call 3: 10 and 11",
+            "raising",
+            "it is raised",
+            "red glows",
+            "blue glows",
+            "blue glowed",
+            "red glowed",
+            // Not before: until then a call lent it to a task.
+            "red is out",
+            "blue is out",
+            "later: [\"a\"]",
+            "later: [\"a\", \"b\"]",
+            "later: [\"a\", \"b\", \"c\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\"]",
+            "a starts",
+            "b starts",
+            "ok starts",
+            // It ends the calls that are not done too.
             "fails: error: index 0 is out of range (the length is 0)",
             "trap",
         ]

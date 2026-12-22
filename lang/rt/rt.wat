@@ -71,6 +71,24 @@
   (type $tasks (array (mut (ref null $task))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
+  ;; One run of `main` as tasks: a program's, or a call of an async export.
+  ;; A component can have many calls open at once, each with its own tasks.
+  (type $call (struct
+    (field $main (ref $main_fn))
+    ;; The task running `main`, and the run queue.
+    (field $program (ref $task))
+    (field $head (mut (ref null $task)))
+    (field $tail (mut (ref null $task)))
+    ;; An export's: in the run queue from when it first suspends, where the
+    ;; host and the component's other calls get their turn ($go_on).
+    (field $turn (mut (ref null $task)))
+    ;; The waitable set of its calls to the host that are under way (0: not
+    ;; made yet), and how many there are.
+    (field $set (mut i32))
+    (field $under_way (mut i32))
+    ;; An export's arguments, for its glue to drop those lent to it.
+    (field $args (ref null $frames))))
+  (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
   (type $run (func (param i32 i32) (result i32)))
@@ -1304,10 +1322,10 @@
   ;; and goes straight to the call it suspended in, which rewinds too,
   ;; until the place that suspended sees mode 2 and goes on running.
   (global $mode (mut i32) (i32.const 0))
-  ;; The running task, and the run queue.
+  ;; The running task, and the call it is part of. While none runs, the
+  ;; last that did.
   (global $current (mut (ref null $task)) (ref.null $task))
-  (global $head (mut (ref null $task)) (ref.null $task))
-  (global $tail (mut (ref null $task)) (ref.null $task))
+  (global $call (mut (ref null $call)) (ref.null $call))
   ;; Which part of `main` runs (see `Compiler::main`).
   (global $main_part (mut i32) (i32.const 0))
   ;; 1 while a task that will never run again (`dead`) rewinds: the place
@@ -1325,8 +1343,10 @@
 
   ;; Make `task` the running one: the one running keeps its owed list.
   (func $switch_to (param $task (ref null $task))
-    (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
-    (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))
+    (if (i32.eqz (ref.is_null (global.get $current)))
+      (then
+        (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
+        (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))))
     (global.set $owed_deferred (struct.get $task $owed (local.get $task)))
     (global.set $owed_deferred_len (struct.get $task $owed_len (local.get $task)))
     (global.set $current (local.get $task)))
@@ -1359,19 +1379,23 @@
     (local.get $frame))
 
   (func $enqueue (param $t (ref null $task))
+    (local $c (ref null $call))
+    (local.set $c (global.get $call))
     (struct.set $task $next (local.get $t) (ref.null $task))
-    (if (ref.is_null (global.get $tail))
-      (then (global.set $head (local.get $t)))
-      (else (struct.set $task $next (global.get $tail) (local.get $t))))
-    (global.set $tail (local.get $t)))
+    (if (ref.is_null (struct.get $call $tail (local.get $c)))
+      (then (struct.set $call $head (local.get $c) (local.get $t)))
+      (else (struct.set $task $next (struct.get $call $tail (local.get $c)) (local.get $t))))
+    (struct.set $call $tail (local.get $c) (local.get $t)))
 
   (func $dequeue (result (ref null $task))
-    (local $t (ref null $task))
-    (local.set $t (global.get $head))
+    (local $c (ref null $call)) (local $t (ref null $task))
+    (local.set $c (global.get $call))
+    (local.set $t (struct.get $call $head (local.get $c)))
     (if (i32.eqz (ref.is_null (local.get $t)))
       (then
-        (global.set $head (struct.get $task $next (local.get $t)))
-        (if (ref.is_null (global.get $head)) (then (global.set $tail (ref.null $task))))
+        (struct.set $call $head (local.get $c) (struct.get $task $next (local.get $t)))
+        (if (ref.is_null (struct.get $call $head (local.get $c)))
+          (then (struct.set $call $tail (local.get $c) (ref.null $task))))
         (struct.set $task $next (local.get $t) (ref.null $task))))
     (local.get $t))
 
@@ -1411,55 +1435,85 @@
       (then (call $enqueue (local.get $p)))))
 
   ;; A task `at_once` started failed with `message`: the rest end, and
-  ;; the task waiting for them fails with it.
+  ;; the task waiting for them fails with it, before any other task runs.
   (func $child_failed (param $t (ref null $task)) (param $message (ref null $bytes))
     (local $p (ref null $task))
     (local.set $p (struct.get $task $parent (local.get $t)))
     (if (ref.is_null (struct.get $task $failed (local.get $p)))
       (then
         (struct.set $task $failed (local.get $p) (local.get $message))
-        (call $enqueue (local.get $p)))))
+        (struct.set $task $next (local.get $p) (struct.get $call $head (global.get $call)))
+        (struct.set $call $head (global.get $call) (local.get $p))
+        (if (ref.is_null (struct.get $call $tail (global.get $call)))
+          (then (struct.set $call $tail (global.get $call) (local.get $p)))))))
 
-  ;; Run `main` as the program's task, then, while any task is suspended,
-  ;; the tasks queued, in turn, until `main` is done.
+  ;; Run `main` as tasks, to the end: a program.
   (func $run_program (param $main (ref null $main_fn))
-    (local $program (ref null $task)) (local $t (ref null $task)) (local $message (ref null $bytes))
-    (global.set $mode (i32.const 0))
-    (global.set $head (ref.null $task))
-    (global.set $tail (ref.null $task))
     (global.set $main_part (i32.const 0))
-    (local.set $program (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
-    (global.set $current (local.get $program))
-    (call_ref $main_fn (local.get $main))
-    (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+    (call $new_call (local.get $main) (ref.null $frames))
+    ;; Nothing outside gets turns: it is done.
+    (drop (call $begin)))
+
+  ;; A call that runs `main`, as the one running.
+  (func $new_call (param $main (ref null $main_fn)) (param $args (ref null $frames))
+    (global.set $call (struct.new $call
+      (ref.as_non_null (local.get $main))
+      (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func))
+      (ref.null $task) (ref.null $task) (ref.null $task)
+      (i32.const 0) (i32.const 0)
+      (local.get $args))))
+
+  ;; Run the new call's `main` until its task first suspends, then as
+  ;; $go_on.
+  (func $begin (result i32)
+    (local $c (ref null $call))
+    (local.set $c (global.get $call))
+    (global.set $mode (i32.const 0))
+    (call $switch_to (struct.get $call $program (local.get $c)))
+    (call_ref $main_fn (struct.get $call $main (local.get $c)))
+    (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.is_null (struct.get $call $turn (local.get $c))))
+      (then (call $enqueue (struct.get $call $turn (local.get $c)))))
+    (call $go_on))
+
+  ;; While any of the running call's tasks is suspended, run the ones
+  ;; queued, in turn, until its `main` is done (0), or it is the turn of
+  ;; the others: then, what the component model is to do before the call
+  ;; goes on ($resume), as an async export returns it: go on soon (1), or
+  ;; once a call of the set above the lowest 4 bits is done (2).
+  (func $go_on (result i32)
+    (local $c (ref null $call)) (local $t (ref null $task)) (local $message (ref null $bytes))
+    (local.set $c (global.get $call))
     (loop $next
       (global.set $mode (i32.const 0))
-      (loop $find
-        (local.set $t (call $dequeue))
-        (if (ref.is_null (local.get $t))
-          (then (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49)))))
-        (if (call $dead (local.get $t))
-          (then
-            ;; It ends here: it rewinds and fails where it suspended.
-            (call $switch_to (local.get $t))
-            (global.set $mode (i32.const 2))
-            (global.set $cancel (i32.const 1))
-            (block $ended
-              (block $cancelled (result (ref null $bytes))
-                (try_table (catch $fail $cancelled)
-                  (call_ref $task_fn (local.get $t)
-                    (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
-                (br $ended))
-              (drop))
-            (global.set $cancel (i32.const 0))
-            (global.set $mode (i32.const 0))
-            (br $find))))
+      (local.set $t (call $dequeue))
+      (if (ref.is_null (local.get $t)) (then (call $stuck)))
+      (if (ref.eq (local.get $t) (struct.get $call $turn (local.get $c)))
+        (then
+          (if (i32.eqz (ref.is_null (struct.get $call $head (local.get $c))))
+            (then (return (i32.const 1))))
+          (if (i32.eqz (struct.get $call $under_way (local.get $c))) (then (call $stuck)))
+          (return (i32.or (i32.const 2)
+            (i32.shl (struct.get $call $set (local.get $c)) (i32.const 4))))))
       (call $switch_to (local.get $t))
       (global.set $mode (i32.const 2))
-      (if (ref.eq (local.get $t) (local.get $program))
+      (if (call $dead (local.get $t))
         (then
-          (call_ref $main_fn (local.get $main))
-          (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+          ;; It ends here: it rewinds and fails where it suspended.
+          (global.set $cancel (i32.const 1))
+          (block $ended
+            (block $cancelled (result (ref null $bytes))
+              (try_table (catch $fail $cancelled)
+                (call_ref $task_fn (local.get $t)
+                  (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
+              (br $ended))
+            (drop))
+          (global.set $cancel (i32.const 0))
+          (br $next)))
+      (if (ref.eq (local.get $t) (struct.get $call $program (local.get $c)))
+        (then
+          (call_ref $main_fn (struct.get $call $main (local.get $c)))
+          (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
           (br $next)))
       ;; A task `at_once` started: it ends done, suspended or failed.
       (block $failed (result (ref null $bytes))
@@ -1469,81 +1523,126 @@
         (br $next))
       (local.set $message)
       (call $child_failed (local.get $t) (local.get $message))
-      (br $next)))
+      (br $next))
+    (unreachable))
 
-  ;; Waiting for the host: a call of an async import that is not done at
-  ;; once is a subtask, whose handle joins a waitable set, and the Squire
-  ;; task that made it waits, as the others run. While any call is under
-  ;; way, a task of the runtime's own ($host_turn) is in the run queue:
-  ;; each turn, it asks the set which call is done, and queues the task
-  ;; that waits for it. If no other task can run, it waits for one: only
-  ;; then does the component itself wait.
+  (func $stuck
+    (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49))))
+
+  ;; Calls of async exports, and waiting for the host. A call of an async
+  ;; import that is not done at once is a subtask, whose handle joins the
+  ;; waitable set of the export's call it is part of, and the Squire task
+  ;; that made it waits, as the call's others run. Each time all of those
+  ;; had a turn, the export's call returns to the component model ($go_on),
+  ;; and the component's other calls run. It is called back ($resume) with
+  ;; what is done: at once if it has tasks that can run, else once one of
+  ;; its calls to the host is done.
 
   ;; The component model's functions for this: stand-ins, which
-  ;; `src/compile/link.rs` makes imports in a file that imports an async
-  ;; function (no other calls them).
+  ;; `src/compile/link.rs` makes imports in a file with async functions
+  ;; (no other calls them).
   (func $waitable_set_new (result i32) (unreachable))
-  (func $waitable_set_wait (param i32 i32) (result i32) (unreachable))
   (func $waitable_set_poll (param i32 i32) (result i32) (unreachable))
+  (func $waitable_set_drop (param i32) (unreachable))
   (func $waitable_join (param i32 i32) (unreachable))
   (func $subtask_drop (param i32) (unreachable))
-  (func $thread_yield (result i32) (unreachable))
+  ;; A number the component model keeps for each call of an async export.
+  (func $context_get (result i32) (unreachable))
+  (func $context_set (param i32) (unreachable))
 
-  ;; The set (0: not made yet), where an event is written, how many calls
-  ;; are under way, and the task waiting for each, by its handle (a small
+  ;; The calls of async exports that are not done, each where its context
+  ;; says, and how many there are.
+  (global $open_calls (mut (ref null $open_calls)) (ref.null $open_calls))
+  (global $open (mut i32) (i32.const 0))
+  ;; Where an event is written (0: no room made yet), and the task waiting
+  ;; for each call of the host's that is under way, by its handle (a small
   ;; number: an index in the component's table of handles).
-  (global $calls (mut i32) (i32.const 0))
   (global $event (mut i32) (i32.const 0))
-  (global $under_way (mut i32) (i32.const 0))
   (global $callers (mut (ref null $tasks)) (ref.null $tasks))
+
+  ;; Begin a call of an async export that runs `main`: as $go_on.
+  (func $open_call (param $main (ref null $main_fn)) (param $args (ref null $frames)) (result i32)
+    (local $i i32) (local $n i32) (local $bigger (ref null $open_calls))
+    (call $new_call (local.get $main) (local.get $args))
+    (struct.set $call $turn (global.get $call)
+      (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
+    (if (ref.is_null (global.get $open_calls))
+      (then (global.set $open_calls (array.new_default $open_calls (i32.const 4)))))
+    ;; The first free place, in an array twice as big if there is none.
+    (local.set $n (array.len (global.get $open_calls)))
+    (block $free
+      (loop $look
+        (br_if $free (ref.is_null (array.get $open_calls (global.get $open_calls) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $look (i32.lt_u (local.get $i) (local.get $n))))
+      (local.set $bigger (array.new_default $open_calls (i32.mul (local.get $n) (i32.const 2))))
+      (array.copy $open_calls $open_calls (local.get $bigger) (i32.const 0)
+        (global.get $open_calls) (i32.const 0) (local.get $n))
+      (global.set $open_calls (local.get $bigger)))
+    (array.set $open_calls (global.get $open_calls) (local.get $i) (global.get $call))
+    (call $context_set (local.get $i))
+    (global.set $open (i32.add (global.get $open) (i32.const 1)))
+    (call $begin))
+
+  ;; Go on with a call of an async export, which the component model calls
+  ;; back with an event: none (0) as it goes on soon, or (1) that the
+  ;; subtask `handle` is in `state`.
+  (func $resume (param $event i32) (param $handle i32) (param $state i32) (result i32)
+    (local $c (ref null $call))
+    (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
+    (global.set $call (local.get $c))
+    ;; It did not wait: maybe a call is done all the same.
+    (if (i32.eqz (local.get $event))
+      (then (if (struct.get $call $under_way (local.get $c))
+        (then
+          (local.set $event
+            (call $waitable_set_poll (struct.get $call $set (local.get $c)) (global.get $event)))
+          (local.set $handle (i32.load (global.get $event)))
+          (local.set $state (i32.load offset=4 (global.get $event)))))))
+    ;; A subtask returned (its other events say that it started).
+    (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
+      (then
+        (call $subtask_drop (local.get $handle))
+        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
+        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+        (struct.set $call $under_way (local.get $c)
+          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+    (call $enqueue (struct.get $call $turn (local.get $c)))
+    (call $go_on))
+
+  ;; The running call of an async export is done.
+  (func $close_call
+    (if (struct.get $call $set (global.get $call))
+      (then (call $waitable_set_drop (struct.get $call $set (global.get $call)))))
+    (array.set $open_calls (global.get $open_calls) (call $context_get) (ref.null $call))
+    (global.set $open (i32.sub (global.get $open) (i32.const 1)))
+    (global.set $call (ref.null $call)))
 
   ;; The running task made a call that is not done: `status` holds its
   ;; handle, above its 4-bit state, and `memory` is what it uses. The task
-  ;; suspends until the call is done. `turn` is $host_turn.
-  (func $wait_host (param $status i32) (param $memory i32) (param $turn funcref)
-    (local $call i32) (local $bigger (ref null $tasks))
-    (local.set $call (i32.shr_u (local.get $status) (i32.const 4)))
+  ;; suspends until the call is done.
+  (func $wait_host (param $status i32) (param $memory i32)
+    (local $c (ref null $call)) (local $handle i32) (local $bigger (ref null $tasks))
+    (local.set $c (global.get $call))
+    (local.set $handle (i32.shr_u (local.get $status) (i32.const 4)))
     (struct.set $task $memory (global.get $current) (local.get $memory))
-    (if (i32.eqz (global.get $calls))
+    (if (i32.eqz (global.get $event))
       (then
-        (global.set $calls (call $waitable_set_new))
         (global.set $event (call $cabi_realloc (i32.const 0) (i32.const 0) (i32.const 4) (i32.const 8)))
         (global.set $callers (array.new_default $tasks (i32.const 8)))))
-    (call $waitable_join (local.get $call) (global.get $calls))
-    (if (i32.ge_u (local.get $call) (array.len (global.get $callers)))
+    (if (i32.eqz (struct.get $call $set (local.get $c)))
+      (then (struct.set $call $set (local.get $c) (call $waitable_set_new))))
+    (call $waitable_join (local.get $handle) (struct.get $call $set (local.get $c)))
+    (if (i32.ge_u (local.get $handle) (array.len (global.get $callers)))
       (then
-        (local.set $bigger (array.new_default $tasks (i32.mul (local.get $call) (i32.const 2))))
+        (local.set $bigger (array.new_default $tasks (i32.mul (local.get $handle) (i32.const 2))))
         (array.copy $tasks $tasks (local.get $bigger) (i32.const 0)
           (global.get $callers) (i32.const 0) (array.len (global.get $callers)))
         (global.set $callers (local.get $bigger))))
-    (array.set $tasks (global.get $callers) (local.get $call) (global.get $current))
-    (if (i32.eqz (global.get $under_way))
-      (then (call $enqueue
-        (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (local.get $turn)))))
-    (global.set $under_way (i32.add (global.get $under_way) (i32.const 1)))
+    (array.set $tasks (global.get $callers) (local.get $handle) (global.get $current))
+    (struct.set $call $under_way (local.get $c)
+      (i32.add (struct.get $call $under_way (local.get $c)) (i32.const 1)))
     (global.set $mode (i32.const 1)))
-
-  ;; The runtime's own task's turn (a $task_fn).
-  (func $host_turn (type $task_fn) (param $self (ref null $task))
-    (local $what i32) (local $call i32)
-    (global.set $mode (i32.const 0))
-    (if (ref.is_null (global.get $head))
-      (then (local.set $what (call $waitable_set_wait (global.get $calls) (global.get $event))))
-      (else
-        ;; Others can run: look, once the host had a turn too.
-        (drop (call $thread_yield))
-        (local.set $what (call $waitable_set_poll (global.get $calls) (global.get $event)))))
-    ;; A subtask returned (its other events say that it started).
-    (if (i32.and
-          (i32.eq (local.get $what) (i32.const 1))
-          (i32.eq (i32.load offset=4 (global.get $event)) (i32.const 2)))
-      (then
-        (local.set $call (i32.load (global.get $event)))
-        (call $subtask_drop (local.get $call))
-        (call $enqueue (array.get $tasks (global.get $callers) (local.get $call)))
-        (array.set $tasks (global.get $callers) (local.get $call) (ref.null $task))
-        (global.set $under_way (i32.sub (global.get $under_way) (i32.const 1)))))
-    (if (global.get $under_way) (then (call $enqueue (local.get $self)))))
 
   ;; @sorts: build.rs puts the functions of rt_sort.wat and rt_numbers.wat here.
 )

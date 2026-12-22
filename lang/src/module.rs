@@ -1736,34 +1736,54 @@ impl Module {
 
     /// Call export `index` with `args`, of the types the world says.
     pub fn call(&mut self, index: usize, args: Vec<Value>) -> Result<Value, String> {
-        let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
-        let f = self
-            .interp
-            .globals
-            .get_mut()
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| format!("{name} has no value"))?;
+        let mut values = self.call_all(vec![(index, args)])?;
+        Ok(values.pop().expect("one call"))
+    }
+
+    /// [`call`](Self::call), for calls that overlap ([`Interp::calls`]):
+    /// their results, or the first error, which ends them all.
+    pub fn call_all(&mut self, calls: Vec<(usize, Vec<Value>)>) -> Result<Vec<Value>, String> {
+        let mut names = Vec::new();
+        // Imported resources lent to each call: their handles drop after.
+        let mut temps: Vec<Vec<Value>> = Vec::new();
+        let mut fns = Vec::new();
+        for (index, args) in calls {
+            let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
+            let f = self
+                .interp
+                .globals
+                .get_mut()
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| format!("{name} has no value"))?;
+            temps.push(
+                args.iter()
+                    .zip(&lent)
+                    .filter(|(_, lent)| **lent)
+                    .map(|(arg, _)| arg.clone())
+                    .collect(),
+            );
+            names.push(name);
+            fns.push((f, args));
+        }
         self.interp.start();
-        // Imported resources lent to the call: their handles drop after.
-        let temps: Vec<Value> = args
-            .iter()
-            .zip(&lent)
-            .filter(|(_, lent)| **lent)
-            .map(|(arg, _)| arg.clone())
-            .collect();
-        let called = self
-            .interp
-            .call(&f, args)
-            .and_then(|value| self.interp.drop_all(temps).map(|()| value));
-        let value = match called {
-            Ok(value) => value,
-            Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
-            Err(_) => return Err(format!("{name}: break or continue outside a loop")),
-        };
-        // Globals the call gave new values drop what they held.
-        self.interp.finish().map_err(|e| format!("{name}: {e}"))?;
-        Ok(value)
+        let mut values = vec![Value::Nil; fns.len()];
+        self.interp.calls(fns, |i, result, last| {
+            let name = &names[i];
+            let temps = std::mem::take(&mut temps[i]);
+            match result.and_then(|value| self.interp.drop_all(temps).map(|()| value)) {
+                Ok(value) => values[i] = value,
+                Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
+                Err(_) => return Err(format!("{name}: break or continue outside a loop")),
+            }
+            // Globals the calls gave new values drop what they held, once
+            // none is open that may be lending it.
+            match last {
+                true => self.interp.finish().map_err(|e| format!("{name}: {e}")),
+                false => Ok(()),
+            }
+        })?;
+        Ok(values)
     }
 
     /// The destructor of the exported resource type `t` (named `name`):

@@ -42,7 +42,8 @@
 #   its objects outlive garbage collections, and a second instance that
 #   keeps everything alive traps when its GC heap reaches its store's memory
 #   limit. In squire.graph, a console app uses the to-do service, both
-#   written in Squire. crash.graph runs a component that traps on purpose in
+#   written in Squire, and another calls a service that waits on the timer,
+#   several calls at once, until the service traps. crash.graph runs a component that traps on purpose in
 #   Winch's code, three ways (system/tests/crash.wat): Winch's code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
 #   reports the trap the instruction raised.
@@ -183,6 +184,7 @@ for graph in $shell_graphs $demos_graphs $tests_graphs; do
 done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
+image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
@@ -790,6 +792,27 @@ expected_tests=(
     "[todo-client] [x] 1 milk"
     "[todo-client] [ ] 2 eggs"
     "[init] todo-client finished"
+    # A service whose calls overlap: each returns when it is due, and a
+    # trap ends those that wait, and not their caller.
+    "wasm: compiled alarm ("
+    "wasm: compiled alarm-client ("
+    "[init] started alarm: console <- kernel, timer <- kernel"
+    "[init] started alarm-client: console <- kernel, alarm <- alarm"
+    "[alarm] slow waits"
+    "[alarm] quick waits"
+    "[alarm-client] asleep: 2 waiting"
+    "[alarm] quick rings"
+    "[alarm-client] quick: 1 waiting"
+    "[alarm] slow rings"
+    "[alarm-client] slow: 0 waiting"
+    "[alarm] later waits"
+    "[alarm] smash: error: assert: smashed"
+    "wasm: alarm trapped: "
+    "[alarm-client] smash failed: alarm trapped: "
+    "[alarm-client] late failed: alarm trapped: "
+    "[alarm-client] later failed: alarm trapped: "
+    "[alarm-client] asleep now failed: alarm trapped: "
+    "[init] alarm-client finished"
     # Traps in Winch's code: each fault reaches Wasmtime as its trap.
     "[init] following system/tests/crash.graph"
     "wasm: compiled crash ("
@@ -1049,7 +1072,7 @@ wasm: init failed: 2 steps failed"
 tests_machine() {
     local dns_asked request_line connections
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
-    check_compiled "rogue-driver crash" "fetch gc todo-client"
+    check_compiled "rogue-driver crash" "fetch gc todo-client alarm alarm-client"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1063,6 +1086,7 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 59: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
+wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: memory trapped: wasm trap: out of bounds memory access
@@ -1115,5 +1139,5 @@ cat <<'PASS'
 PASS: on three machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
-- tests: a rogue driver was refused, a page came over TLS, GC programs ran, and traps in Winch's code reached Wasmtime.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's code reached Wasmtime.
 PASS
