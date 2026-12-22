@@ -50,7 +50,6 @@ mkdir -p "$(dirname "$out")"
 components=(
     init=system/init.wasm
     beat=apps/beat.wasm
-    pl011=services/shell/drivers/pl011.wasm
     virtio-net=services/network/drivers/virtio-net.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
@@ -115,6 +114,7 @@ squire_files=(
     apps/ping.wasm=apps/ping.sq
     apps/pong.wasm=components/pong.sq
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/shell/drivers/pl011.wasm=drivers/pl011.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
