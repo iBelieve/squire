@@ -150,9 +150,9 @@ bytes([0x67]) Some("g")
 ---
 [[0, 10], [20, 30], [40]]
 ---
-error: assert: chunks of 0 bytes: ask for at least 1
+error: assert: chunks of 0: ask for at least 1
 ---
-error: assert: chunks of -2 items: ask for at least 1
+error: assert: chunks of -2: ask for at least 1
 ---
 [97, 98] ["1", "2"]
 ['a', 'b'] [104, 233, 121]
