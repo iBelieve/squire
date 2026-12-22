@@ -1,0 +1,17 @@
+[package]
+name = "squire-usb"
+version = "0.1.0"
+description = "An xHCI USB host controller with the kernel in charge of its memory: drivers talk to USB devices, never to the controller"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+squire-virtio.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

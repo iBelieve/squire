@@ -1992,6 +1992,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-usb"
+version = "0.1.0"
+dependencies = [
+ "squire-virtio",
+]
+
+[[package]]
 name = "squire-virtio"
 version = "0.1.0"
 
