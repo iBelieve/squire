@@ -261,10 +261,32 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         '|' => self.take_or_equals('|'),
         '<' => self.shift('<'),
         '>' => self.shift('>'),
-        _ => { return Err(self.error("unexpected character '{self.source.char_at_byte(start)}'")) }
+        _ => { return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")) }
     }
     self.push(start, Word)
     Ok(nil)
+}
+
+/// Whether nothing, or only blank space, shows where `c` is: control
+/// characters, spaces other than ' ', and characters that only change how
+/// others look (zero-width ones, the byte order mark).
+fn is_invisible(c: Char) -> Bool {
+    let n = int(c)
+    n < 0x20 || (n >= 0x7f && n <= 0xa0) || n == 0xad || n == 0x61c || n == 0x1680 || n == 0x180e ||
+        (n >= 0x2000 && n <= 0x200f) || (n >= 0x2028 && n <= 0x202f) || (n >= 0x205f && n <= 0x206f) ||
+        n == 0x3000 || (n >= 0xfe00 && n <= 0xfe0f) || n == 0xfeff || (n >= 0xe0000 && n <= 0xe0fff)
+}
+
+/// `c` for an error: as it is, or its number if it would not show.
+fn described(c: Char) -> Str {
+    let n = u32(c)
+    if !is_invisible(c) {
+        "character '{c}'"
+    } else if n < 0x10000 {
+        "invisible character U+{u16(n).hex()}"
+    } else {
+        "invisible character U+{n.hex()}"
+    }
 }
 
 fn digit(b: U8) -> Int {
@@ -538,6 +560,15 @@ test "keywords, operators and comments" {
     assert_eq(toks("let x += -> // a comment\n!= <= >= == => && || -= .. .")?, [
         "let", "name x", "+=", "->", "newline", "!=", "<=", ">=", "==", "=>", "&&", "||", "-=", "..", ".", "eof",
     ])
+}
+
+test "a character that does not belong is shown, or its number if it is invisible" {
+    let refused = fn(source: Str) { match toks(source) { Ok(_) => "", Err(message) => message } }
+    assert_eq(refused("a \\ b"), "unexpected character '\\'")
+    assert_eq(refused("é"), "unexpected character 'é'")
+    for (n, shown_as) in [(0, "0000"), (0x7f, "007f"), (0xa0, "00a0"), (0x200b, "200b"), (0xfeff, "feff"), (0xe0041, "000e0041")] {
+        assert_eq(refused("let {char(n)}x"), "unexpected invisible character U+{shown_as}")
+    }
 }
 
 test "a field can have any name" {
