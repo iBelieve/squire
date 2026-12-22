@@ -269,7 +269,10 @@ fn dns_server(
     if let Some(server) = config {
         return Ok(server);
     }
-    let server = *settings.dns_servers.first().ok_or("the network gave no DNS server")?;
+    let server = *settings
+        .dns_servers
+        .first()
+        .ok_or("the network gave no DNS server")?;
     Ok((from_wit(server), DNS_PORT))
 }
 
