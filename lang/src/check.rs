@@ -6712,7 +6712,10 @@ impl Checker {
         item: Option<&Expr>,
         item_ty: Option<&Ty>,
     ) -> Checked<()> {
-        if matches!(name, "push" | "pop" | "push_str" | "set_be" | "set_le") {
+        if matches!(
+            name,
+            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le"
+        ) {
             self.list_may_change(list)?;
         }
         if !matches!(name, "push" | "pop") {

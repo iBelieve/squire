@@ -299,6 +299,7 @@ crates/      Rust libraries shared by the kernel, components and tools (Wasmtime
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
 services/    What each service provides (NAME/service.sqd); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
+lib/         Libraries written in Squire: ext4 (reads the file system, so far only in tests)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
 web/         The web REPL: the language component in a browser, served by a Cloudflare Worker
 tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts

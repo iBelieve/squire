@@ -1,0 +1,79 @@
+/// What a file is.
+pub enum Kind {
+    File,
+    Folder,
+    /// A symbolic link: `Volume.link_target` says where to.
+    Link,
+    /// A device, pipe or socket, which means nothing outside the system
+    /// that made it.
+    Special,
+}
+
+/// A file, folder or link, by whatever names folders give it.
+pub record Inode {
+    number: Int,
+    kind: Kind,
+    /// Who may do what: the nine bits `ls -l` shows, and setuid, setgid and
+    /// sticky above them.
+    mode: Int,
+    owner: Int,
+    group: Int,
+    /// How many folder entries lead to it.
+    links: Int,
+    size: Int,
+    /// When its contents last changed, in seconds since 1970.
+    modified: Int,
+    /// Where its contents are: the root of its extents (extents.sq), or a
+    /// short link's target.
+    map: Bytes,
+    /// Whether `map` is that root.
+    has_extents: Bool,
+    /// Its extended attributes: those that fit in the inode, and the block
+    /// with the others, or 0.
+    attributes: Bytes,
+    attribute_block: Int,
+}
+
+/// The size of an inode's part that all of them have.
+let BASE = 128
+
+/// The most bytes a file can have: 2^32 blocks of 32 KiB.
+let MAX_SIZE = u64(1) << 47
+
+let HAS_EXTENTS = u32(0x80000)
+
+/// Inode `number`, which `raw` holds.
+pub fn Inode.parse(number: Int, raw: Bytes) -> Result<Inode, Str> {
+    let mode = int(raw.u16_le(0x0))
+    let links = int(raw.u16_le(0x1a))
+    if links == 0 || mode == 0 {
+        return Err("the file system is damaged: inode {number} is used, but is free")
+    }
+    let size = u64(raw.u32_le(0x4)) | u64(raw.u32_le(0x6c)) << 32
+    // Inodes larger than the base say how much of the rest is fields.
+    let fields = if raw.len() > BASE { BASE + int(raw.u16_le(0x80)) } else { BASE }
+    if size > MAX_SIZE || fields > raw.len() || fields % 4 != 0 {
+        return Err("the file system is damaged: inode {number} makes no sense")
+    }
+    // Two bits of the extra field at 0x88 carry the seconds past 2038.
+    let later = if fields >= 0x8c { int(raw.u32_le(0x88) & 3) << 32 } else { 0 }
+    Ok(Inode {
+        number: number,
+        kind: match mode >> 12 {
+            0x8 => File,
+            0x4 => Folder,
+            0xa => Link,
+            _ => Special,
+        },
+        mode: mode & 0xfff,
+        owner: int(raw.u16_le(0x2)) | int(raw.u16_le(0x78)) << 16,
+        group: int(raw.u16_le(0x18)) | int(raw.u16_le(0x7a)) << 16,
+        links: links,
+        size: int(size),
+        modified: int(raw.u32_le(0x10).signed()) + later,
+        map: raw.slice(0x28, 0x64),
+        has_extents: raw.u32_le(0x20) & HAS_EXTENTS != 0,
+        attributes: raw.slice(fields, raw.len()),
+        attribute_block: int(raw.u32_le(0x68)) | int(raw.u16_le(0x76)) << 32,
+    })
+}
