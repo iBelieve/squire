@@ -75,8 +75,9 @@ for line in \
     "usb: a controller, interrupt 175" \
     "\[pl011\] PL011 driver ready" \
     "\[usb-keyboard\] keyboard 2 in port 3 of hub 1" \
-    "\[init\] left out virtio-blk: .*" \
-    "\[init\] started todo .*"; do
+    "\[init\] left out virtio-blk: the machine has no virtio-blk" \
+    "\[init\] left out virtio-net: the machine has no virtio-net" \
+    "\[init\] left out virtio-rng: the machine has no virtio-rng"; do
     grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"
 done
 
