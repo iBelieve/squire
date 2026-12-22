@@ -50,7 +50,7 @@ pub fn in_inode(rest: Bytes) -> Result<List<Attribute>, Str> {
         return Ok([])
     }
     // The values' places are counted from the first entry.
-    parse(rest.slice(INODE_HEADER, rest.len()), 0)
+    parse(rest[INODE_HEADER..rest.len()], 0)
 }
 
 /// The attributes in `block`, a block of them.
@@ -78,10 +78,10 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
         if name_end > area.len() || value_end > area.len() || head.value_inode != 0 {
             return damaged()
         }
-        match (PREFIXES.get(int(head.prefix)), area.slice(name_at, name_end).utf8()) {
+        match (PREFIXES.get(int(head.prefix)), area[name_at..name_end].utf8()) {
             (Some(start), Some(rest)) => found.push(Attribute {
                 name: start + rest,
-                value: area.slice(value_at, value_end),
+                value: area[value_at..value_end],
             }),
             _ => return damaged()
         }
@@ -114,7 +114,7 @@ fn inode_part(area: Bytes) -> Bytes {
 
 test "attributes have the name their prefix gives, and their value" {
     // Entries of 20 and 24 bytes, four zeros, and the values.
-    let area = entry(1, "tag", 48, 4) + entry(6, "capable", 52, 2) + bytes(4) + bytes("blue") + bytes("ok")
+    let area = entry(1, "tag", value_at: 48, size: 4) + entry(6, "capable", value_at: 52, size: 2) + bytes(4) + bytes("blue") + bytes("ok")
     assert_eq(area.len(), 54)
     assert_eq(in_inode(inode_part(area))?, [
         Attribute { name: "user.tag", value: bytes("blue") },
@@ -129,7 +129,7 @@ test "an inode need not have attributes, but a block of them does" {
 }
 
 test "an attribute that is not where it says is damage" {
-    for wrong in [entry(1, "tag", 48, 100), entry(1, "tag", 200, 1), entry(9, "tag", 0, 1)] {
+    for wrong in [entry(1, "tag", value_at: 48, size: 100), entry(1, "tag", value_at: 200, size: 1), entry(9, "tag", value_at: 0, size: 1)] {
         assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
     }
 }

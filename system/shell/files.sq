@@ -30,7 +30,7 @@ fn size(bytes: U64) -> Str {
 
 pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let data = place.open_file(one(args, "takes a file")?, false)?.read()?
-    let lines = text_lines(data.slice(0, min(data.len(), MAX_CAT)), MAX_CAT)
+    let lines = text_lines(data[0..min(data.len(), MAX_CAT)], MAX_CAT)
     if data.len() > MAX_CAT {
         return Ok(lines + ["({data.len() - MAX_CAT} more bytes)"])
     }
@@ -42,7 +42,7 @@ pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
         return Err("takes a file and its text")
     }
     let file = place.open_file(args[0], true)?
-    let version = file.write(bytes(args.slice(1, args.len()).join(" ")))?
+    let version = file.write(bytes(args[1..args.len()].join(" ")))?
     Ok(["saved {name_of(file, args[0])} version {version}"])
 }
 
@@ -60,7 +60,7 @@ pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     if args.len() != 2 {
         return Err("takes a file and its new path")
     }
-    place.rename(args[0], args[1])?
+    place.rename(from: args[0], to: args[1])?
     Ok([])
 }
 
@@ -68,7 +68,7 @@ pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
     for v in file.versions()? {
-        lines.push("v{pad_end(str(v.number), 4)} {size(v.size)}  {v.hash.byte_slice(0, 16)}")
+        lines.push("v{pad_end(str(v.number), 4)} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
     }
     Ok(lines)
 }

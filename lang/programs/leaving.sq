@@ -57,7 +57,7 @@ fn next_multiple(of: Int, from: Int) -> Result<Int, Str> {
         for _ in 0..3 { break }
     }
 }
-print(next_multiple(7, 15), next_multiple(17, 18))
+print(next_multiple(of: 7, from: 15), next_multiple(of: 17, from: 18))
 // Its value fits any type.
 fn either(quick: Bool) -> Str {
     var n = 0

@@ -21,8 +21,8 @@ fn main() {
     let n = 1
     var y = 5
     let a = 7
-    print(with_global(n), minus(note(3), note(1)), unused(note(4), note(2)), log.text)
-    print(twice(twice(y)), y, a, minus(a, minus(y, n)))
+    print(with_global(n), minus(a: note(3), b: note(1)), unused(a: note(4), b: note(2)), log.text)
+    print(twice(twice(y)), y, a, minus(a, b: minus(a: y, b: n)))
     y = twice(y) + twice(y + 1)
     print(y, sign(y) + sign(-y) * 10 + sign(0), [sign(3), sign(-3)])
     var total = 0
@@ -32,7 +32,7 @@ fn main() {
     print(total)
 }
 main()
-print(sign(-4), twice(n), minus(10, 1))
+print(sign(-4), twice(n), minus(a: 10, b: 1))
 ---
 // Functions that call each other or themselves, take functions, or leave
 // with `?`.
@@ -47,7 +47,7 @@ fn both(xs: List<Int>, ys: List<Int>) -> Option<Int> { Some(after_first(xs)? * a
 print(even(10), odd(10), even(7), down(20))
 let k = 3
 print(apply(inc, 1), apply(fn(x) { x * k }, 5), [1, 2].iter().map(inc).to_list())
-print(both([1], [2]), both([], [2]), both([1], []))
+print(both(xs: [1], ys: [2]), both(xs: [], ys: [2]), both(xs: [1], ys: []))
 ---
 // Generic functions, methods, and a trait's.
 fn same<T>(x: T) -> T { x }
@@ -65,7 +65,7 @@ impl Area for Rect {
 }
 fn total<T: Area>(a: T, b: T) -> Int { a.double() + b.double() }
 print(same(1), same("a"), same('b'), same(1.5), same(nil), pair(1, "x"), same(true))
-print(total(Square { side: 2 }, Square { side: 3 }), total(Rect { w: 1, h: 2 }, Rect { w: 3, h: 4 }))
+print(total(a: Square { side: 2 }, b: Square { side: 3 }), total(a: Rect { w: 1, h: 2 }, b: Rect { w: 3, h: 4 }))
 ---
 // Objects a small function changes, and what it reads after.
 class Reader { text: Str, var at: Int }
@@ -103,14 +103,14 @@ fn cap(n: Int) -> Int {
     n
 }
 fn work(from: Int) -> Int {
-    let a = add(from, 1)
-    let b = add(cap(a), await slow(a))
-    var total = add(await slow(b), cap(b))
+    let a = add(a: from, b: 1)
+    let b = add(a: cap(a), b: await slow(a))
+    var total = add(a: await slow(b), b: cap(b))
     for i in 0..3 {
-        total += cap(add(await slow(i), total))
+        total += cap(add(a: await slow(i), b: total))
         print(from, i, total)
     }
-    add(total, a)
+    add(a: total, b: a)
 }
 print(await at_once([fn() { await work(1) }, fn() { await work(20) }]))
 ---
