@@ -2170,6 +2170,133 @@ fn a_world_s_resources_drop_as_in_the_repl() {
     );
 }
 
+/// Every name in the module's name section, as "kind index name", with
+/// locals and fields as "kind owner.index name".
+fn names(wasm: &[u8]) -> Vec<String> {
+    use wasmparser::{KnownCustom, Name, Parser, Payload};
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::CustomSection(c) = payload.expect("the module parses") else {
+            continue;
+        };
+        let KnownCustom::Name(reader) = c.as_known() else {
+            continue;
+        };
+        for name in reader {
+            let direct = |kind: &str, map: wasmparser::NameMap<'_>, out: &mut Vec<String>| {
+                for naming in map {
+                    let naming = naming.expect("a name");
+                    out.push(format!("{kind} {} {}", naming.index, naming.name));
+                }
+            };
+            let indirect = |kind: &str, map: wasmparser::IndirectNameMap<'_>, out: &mut Vec<String>| {
+                for owner in map {
+                    let owner = owner.expect("names");
+                    for naming in owner.names {
+                        let naming = naming.expect("a name");
+                        out.push(format!("{kind} {}.{} {}", owner.index, naming.index, naming.name));
+                    }
+                }
+            };
+            match name.expect("a name subsection") {
+                Name::Function(map) => direct("func", map, &mut out),
+                Name::Type(map) => direct("type", map, &mut out),
+                Name::Global(map) => direct("global", map, &mut out),
+                Name::Data(map) => direct("data", map, &mut out),
+                Name::Tag(map) => direct("tag", map, &mut out),
+                Name::Local(map) => indirect("local", map, &mut out),
+                Name::Field(map) => indirect("field", map, &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_module_names_what_it_defines() {
+    let source = "record Point { x: Int, y: Int }
+fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
+    let sum = p.x + p.y
+    await f(sum)
+}
+let origin = Point { x: 0, y: 0 }
+print(norm(origin, fn(n) { \"{n}\" }))";
+    let wasm = super::module(source).expect("it compiles");
+    let names = names(&wasm);
+    let func = |name: &str| {
+        names
+            .iter()
+            .find_map(|n| n.strip_prefix("func ")?.strip_suffix(&format!(" {name}")))
+            .unwrap_or_else(|| panic!("no function named {name} in {names:#?}"))
+            .to_string()
+    };
+    let has = |line: String| assert!(names.contains(&line), "no {line} in {names:#?}");
+    // The program's own: a generic function's copy, its parameters and
+    // locals, the closure, main, run, globals, types and their fields.
+    let norm = func("norm<Str>");
+    has(format!("local {norm}.0 p"));
+    has(format!("local {norm}.1 f"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with(&format!("local {norm}.")) && n.ends_with(" sum")),
+        "no local sum in norm: {names:#?}"
+    );
+    func("main.1.fn#1");
+    func("main");
+    func("run");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin.set"))
+    );
+    let point = names
+        .iter()
+        .find_map(|n| n.strip_prefix("type ")?.strip_suffix(" Point"))
+        .expect("the type Point is named");
+    has(format!("field {point}.0 x"));
+    has(format!("field {point}.1 y"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("type ") && n.ends_with(" fn(Int) -> Str"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("data ") && n.ends_with(" text.1"))
+    );
+    // The runtime's, from rt.wat, start with `rt.`.
+    func("rt.concat");
+    has("tag 0 rt.fail".into());
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("field ") && n.ends_with(" len"))
+    );
+    // Every function the program adds has a name of its own, not the
+    // `func.N` stand-in.
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.contains(" func.")),
+        "a function went unnamed: {names:#?}"
+    );
+    // No index is named twice.
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        let (kind_index, _) = name.rsplit_once(' ').expect("kind index name");
+        let key = name.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" ");
+        assert!(seen.insert(key), "{kind_index} is named twice in {names:#?}");
+    }
+}
+
 // Resources across the boundary (`lang/worlds/res.sq`): the host's
 // tallies, which the file imports, and the file's counters and files,
 // which it exports. Both ways, what the host and the file print shows

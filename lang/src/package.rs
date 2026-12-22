@@ -2144,6 +2144,33 @@ mod tests {
         );
     }
 
+    /// The root's names are the program's own: every program of the
+    /// language's tests is the same as a package's main.sq.
+    #[test]
+    fn a_root_reads_as_the_file_on_its_own_does() {
+        let programs = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/programs"));
+        let mut seen = 0;
+        for path in sources(&programs, &|_| false).unwrap() {
+            let text = fs::read_to_string(&path).unwrap();
+            for text in text.split("\n---\n") {
+                let dir = folder(&[("p/package", "package test:p@0.1.0\n"), ("p/main.sq", text)]);
+                let source = Source::load(&dir.0.join("p")).unwrap();
+                let read = source
+                    .read(&HashSet::new())
+                    .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message()));
+                let alone = crate::parser::parse(text).unwrap();
+                assert_eq!(
+                    format!("{:?}", read.block),
+                    format!("{alone:?}"),
+                    "{}",
+                    path.display()
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen}");
+    }
+
     /// Errors are where the person sees them: the file and its line, and
     /// so are the lines a message names.
     #[test]
