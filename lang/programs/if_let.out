@@ -1,0 +1,60 @@
+first 7 empty
+zero one more failed: no
+6
+3
+0 12
+---
+Ok(8080) Ok(-80) Err("0 is too low") Err("web is not a port")
+[2, 5]
+end other tight + other
+none 4 5 8
+2 -4
+---
+closing b1
+using a1
+closing b2
+closing a2
+closing a1
+closing outer
+outer a2 b2
+closing bad
+no file
+closing outer
+left
+closing b1
+using a1
+closing a1
+closing b1
+closing a1
+done
+closing bad
+no file
+only bad
+closing bad
+done
+also lent
+lent nothing
+took given
+closing given
+gave
+closing lent
+---
+both f2 f1
+closing f1
+closing f2
+closing kept
+f2
+one f1
+closing f1
+closing kept
+f1
+none kept
+closing kept
+left
+closing open
+opened
+[4, 6]
+---
+100
+closing a
+a none

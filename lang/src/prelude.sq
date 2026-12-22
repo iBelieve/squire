@@ -676,10 +676,7 @@ fn StrBuilder.byte_len(self) -> Int {
 
 fn StrBuilder.to_str(self) -> Str {
     // Only strings went in, so the bytes are UTF-8.
-    match self.bytes.utf8() {
-        Some(s) => s
-        None => ""
-    }
+    self.bytes.utf8().unwrap_or("")
 }
 
 // Strings. A string's methods say what they count: byte_len, byte_at,

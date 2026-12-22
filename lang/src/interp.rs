@@ -1018,6 +1018,26 @@ impl Interp {
                 }
                 Ok(Value::Nil)
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (subject, lends) = self.subject(value, env).await?;
+                let Some((parts, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                    // What does not fit ends here, before the else.
+                    if !lends {
+                        self.drop_value(subject)?;
+                    }
+                    Box::pin(self.block(otherwise, env)).await?;
+                    return self.fail("the else of this let did not leave".into());
+                };
+                drop(subject);
+                self.drop_all(unbound)?;
+                for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
+                    self.define(&name, part, env);
+                    if lends && let Some(scope) = env {
+                        scope.lent.borrow_mut().push(name);
+                    }
+                }
+                Ok(Value::Nil)
+            }
             // Defined when the block started.
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
             // No part of the program: `run_test` runs it.
@@ -1610,7 +1630,7 @@ impl Interp {
                     ));
                 }
             },
-            Expr::Match(subject_expr, arms) => {
+            Expr::Match(subject_expr, arms, _) => {
                 let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {

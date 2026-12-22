@@ -7,7 +7,7 @@
 //! The compiler notes each thing it compiles here; outside tests that
 //! does nothing.
 
-use crate::ast::{Args, Callee, Expr, Pattern, Piece, StmtKind, Target};
+use crate::ast::{Args, Callee, Expr, Form, Pattern, Piece, StmtKind, Target};
 use crate::check::{Body, Checker};
 use crate::types::Ty;
 
@@ -117,6 +117,8 @@ pub const FORMS: &[&str] = &[
     "expr block",
     "expr if",
     "expr if else",
+    "expr if let",
+    "expr if let else",
     "expr while",
     "expr while let",
     "expr for",
@@ -133,6 +135,7 @@ pub const FORMS: &[&str] = &[
     "stmt let",
     "stmt let tuple",
     "stmt let record",
+    "stmt let else",
     "stmt var",
     "stmt type",
     "stmt trait",
@@ -204,7 +207,9 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Field(_, field) if field.starts_with(|c: char| c.is_ascii_digit()) => "expr tuple part",
         Expr::Field(..) => "expr field",
         Expr::Tuple(_) => "expr tuple",
-        Expr::Match(..) => "expr match",
+        Expr::Match(_, _, Form::Match) => "expr match",
+        Expr::Match(_, _, Form::IfLet) => "expr if let",
+        Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
         Expr::Try(_) => "expr ?",
     }
 }
@@ -215,6 +220,7 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Let(..) => "stmt let",
         StmtKind::Unpack(Pattern::Tuple(_), _) => "stmt let tuple",
         StmtKind::Unpack(..) => "stmt let record",
+        StmtKind::LetElse(..) => "stmt let else",
         StmtKind::Type(_) => "stmt type",
         StmtKind::Trait(_) => "stmt trait",
         StmtKind::Impl(_) => "stmt impl",

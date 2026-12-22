@@ -78,11 +78,24 @@ pub enum Expr {
     Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Fields>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
-    Match(Box<At<Expr>>, Vec<Arm>),
+    Match(Box<At<Expr>>, Vec<Arm>, Form),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
     Try(Box<At<Expr>>),
     /// `(a, b)`: a tuple, of two or more values.
     Tuple(Vec<At<Expr>>),
+}
+
+/// How a [`Expr::Match`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// `match value { ... }`.
+    Match,
+    /// `if let pattern = value { ... }`: an arm for the pattern, and a `_`
+    /// arm that does nothing.
+    IfLet,
+    /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
+    /// after the `else`.
+    IfLetElse,
 }
 
 /// Values for a record's fields, by name.
@@ -451,6 +464,10 @@ pub enum StmtKind {
     /// [`Pattern::Fields`] of names, `_`s, tuples and records, so it always
     /// fits.
     Unpack(Pattern, At<Expr>),
+    /// `let Some(n) = value else { ... }`, inside a block: names what the
+    /// pattern does for the rest of the block. If the value does not fit,
+    /// runs the `else`, which leaves (it returns, breaks or continues).
+    LetElse(At<Pattern>, At<Expr>, Block),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `trait Name { ... }`.
@@ -805,6 +822,10 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
         }
+        StmtKind::LetElse(_, value, otherwise) => {
+            walk_expr(value, into_fns, visit);
+            walk(otherwise, into_fns, visit);
+        }
         StmtKind::Assign(target, _, value) => {
             match target {
                 Target::Var(_) => {}
@@ -902,7 +923,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(base, visit);
             }
         }
-        Expr::Match(scrutinee, arms) => {
+        Expr::Match(scrutinee, arms, _) => {
             go(scrutinee, visit);
             for arm in arms {
                 go(&arm.body, visit);
