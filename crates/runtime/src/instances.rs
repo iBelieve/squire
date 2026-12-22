@@ -533,6 +533,21 @@ fn with_a_device(interface: &str, imports: &[Import], links: &[(String, Provided
     })
 }
 
+/// What to link to nothing, for an instance with `links` for `imports`: each
+/// optional one without a link, but for what comes with a device.
+pub(crate) fn left_open(imports: &[Import], links: &[(String, Provided)]) -> Vec<(String, Provided)> {
+    let with_a_device = |interface: &str| {
+        let mut devices = imports.iter().map(|i| resource_interfaces(&i.interface));
+        devices.any(|types| types.contains(&interface))
+    };
+    imports
+        .iter()
+        .filter(|i| i.optional && !with_a_device(&i.interface))
+        .filter(|i| links.iter().all(|(link, _)| *link != i.name))
+        .map(|i| (i.name.clone(), Provided::Nothing))
+        .collect()
+}
+
 /// Why an instance with `links`, which are right, for `imports` cannot run
 /// on this machine, if it cannot: what an import that is not optional comes
 /// from is absent, or is a device that the machine lacks.
@@ -626,7 +641,10 @@ async fn instantiate(
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
     let imports = linkable_imports(&component, &recipe.optional);
-    for (name, provider) in &recipe.links {
+    // What nothing provides comes last: it can use a provided resource.
+    let is_nothing = |link: &&(String, Provided)| matches!(link.1, Provided::Nothing);
+    let provided = recipe.links.iter().filter(|link| !is_nothing(link));
+    for (name, provider) in provided.chain(recipe.links.iter().filter(is_nothing)) {
         let interface = interface_of(name, &imports);
         let linked = match provider {
             Provided::Kernel => link_to_kernel(&mut linker, name, interface).map(|()| {
@@ -660,7 +678,9 @@ async fn instantiate(
             }
             Provided::NoDevice(_) | Provided::Nothing => {
                 let why = format!("nothing provides {name}");
-                kernel_links.link_nothing(&mut linker, &component, name, &why)
+                kernel_links.link_nothing(&mut linker, &component, name, &why, |guest: &mut Guest| {
+                    &mut guest.links
+                })
             }
             Provided::Instance(callee) | Provided::Absent(callee) => {
                 let id = kernel_links.add(callee.clone());
@@ -1072,6 +1092,31 @@ mod tests {
             check(false).unwrap_err(),
             "nothing provides its import a:b/c, which is not optional"
         );
+    }
+
+    /// What a launcher gives a component nothing for.
+    #[test]
+    fn what_comes_with_a_device_is_not_left_open() {
+        let import = |name: &str, optional| Import {
+            name: name.into(),
+            interface: name.into(),
+            external_id: None,
+            optional,
+        };
+        let imports = [
+            import(crate::DMA, true),
+            import(crate::VIRTQUEUE, true),
+            import(VIRTIO_DEVICE, true),
+            import("a:b/given", true),
+            import("a:b/open", true),
+            import("a:b/needed", false),
+        ];
+        let mut links = Vec::from([(String::from("a:b/given"), Provided::Kernel)]);
+        let open = left_open(&imports, &links);
+        let names: Vec<&str> = open.iter().map(|(name, _)| &**name).collect();
+        assert_eq!(names, [VIRTIO_DEVICE, "a:b/open"]);
+        links.extend(open);
+        assert_eq!(check_links("driver", &imports[..5], &links), Ok(()));
     }
 
     /// A component can ask whether an optional import is there.

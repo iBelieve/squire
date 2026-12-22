@@ -2021,6 +2021,11 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         if what.is_empty() {
             checker.private = std::mem::take(&mut private);
             checker.optional = desc.optional_functions();
+            checker.faked = fakes
+                .iter()
+                .flat_map(|f| &f.fns)
+                .map(|(name, _)| name.clone())
+                .collect();
         }
         checker.host_lines = match what {
             "" => IMPORTS_LINE..u32::MAX,

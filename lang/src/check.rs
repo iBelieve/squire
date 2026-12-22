@@ -704,6 +704,8 @@ pub struct Checker {
     /// each with its interface, and whether that has to be there to call it,
     /// or to be missing.
     pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
+    /// The functions of the file's fakes, by their full names.
+    pub faked: BTreeSet<Rc<str>>,
     /// Which of those interfaces are there, and which are missing, wherever
     /// the code being checked runs: an `if available Clock` or a `requires
     /// Clock` around it says so.
@@ -5568,8 +5570,11 @@ impl Checker {
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
         let mut known: Known = def.requires.iter().map(|r| (r.node.clone(), true)).collect();
         // A fake's functions are the interface's own.
-        if let Some((owner, _)) = def.name.as_deref().and_then(|name| name.split_once('.')) {
-            known.insert((owner.into(), true));
+        if let Some(name) = &def.name
+            && self.faked.contains(name)
+            && let Some((interface, _)) = name.split_once('.')
+        {
+            known.insert((interface.into(), true));
         }
         let relied_on = std::mem::take(&mut self.relied_on);
         let result = self.knowing(&known, |c| c.function_body(def, ty));

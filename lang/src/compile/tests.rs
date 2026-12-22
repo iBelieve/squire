@@ -2136,6 +2136,8 @@ fn uses_of_an_optional_interface_are_checked() {
     let wrong = [
         ("fn f() -> U32 { Spare.ask() }", direct),
         ("fn f() -> U32 { needs() }", through),
+        // A function of the file's own on the interface's name is as any other.
+        ("fn Spare.twice() -> U32 { Spare.ask() + Spare.ask() }", direct),
         ("fn f() -> U32 { let g = needs; g() }", through),
         ("let first = needs()\nfn f() -> U32 { first }", through),
         (

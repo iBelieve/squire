@@ -727,7 +727,13 @@ fn calls_to_nothing_fail() -> Result<()> {
         let mut linker = Linker::new(&engine);
         let mut links = Links::new(scheduler.clone(), Cleanups::default());
         for (interface, _) in caller.component_type().imports(&engine) {
-            links.link_nothing(&mut linker, &caller, interface, "nothing provides it")?;
+            links.link_nothing(
+                &mut linker,
+                &caller,
+                interface,
+                "nothing provides it",
+                |caller: &mut Caller| &mut caller.links,
+            )?;
         }
         let mut store = store(&engine, Caller { links });
         let instance = linker.instantiate_async(&mut store, &caller).await?;
@@ -741,6 +747,37 @@ fn calls_to_nothing_fail() -> Result<()> {
             .await
             .unwrap_err();
         assert_eq!(error.root_cause().to_string(), "nothing provides it");
+        Ok(())
+    })
+}
+
+/// Two imports share a resource type, and only one of them is provided.
+#[test]
+fn an_import_of_nothing_can_use_a_provided_resource() -> Result<()> {
+    run(|scheduler| async move {
+        const MORE: &str = "test:link/more";
+        let engine = engine();
+        let caller = Component::new(&engine, full_caller())?;
+        for (provided, nothing) in [(API, MORE), (MORE, API)] {
+            let mut linker = Linker::new(&engine);
+            let mut links = Links::new(scheduler.clone(), Cleanups::default());
+            let get: fn(&mut Caller) -> &mut Links<()> = |caller| &mut caller.links;
+            let id = links.add(provider(&engine).await?);
+            links.link(&mut linker, &caller, provided, id, get)?;
+            links.link_nothing(&mut linker, &caller, nothing, "nothing provides it", get)?;
+            let mut store = store(&engine, Caller { links });
+            let instance = linker.instantiate_async(&mut store, &caller).await?;
+            let counters = call::<(), (u32,)>(&mut store, &instance, "counters", ()).await;
+            if provided == API {
+                assert_eq!(counters?, (82,));
+                assert_eq!(store.data().links.handles(id), 0);
+            } else {
+                assert_eq!(
+                    counters.unwrap_err().root_cause().to_string(),
+                    "nothing provides it"
+                );
+            }
+        }
         Ok(())
     })
 }

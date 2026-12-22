@@ -737,18 +737,27 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
     };
     // What only a test calls, the component does not need.
     let program = crate::export::program_tokens(&file.code).unwrap_or_default();
-    // `Clock.now()`, or `available Clock`.
-    fn names<'a>(first: &'a Tok, second: &'a Tok) -> Option<&'a Rc<str>> {
-        match (first, second) {
-            (Tok::Ident(ty), Tok::Dot) => Some(ty),
-            (Tok::Ident(word), Tok::Ident(ty)) if &**word == "available" => Some(ty),
-            _ => None,
+    // `Clock.now()`, `available Clock`, or `requires Clock, Rng`: each with
+    // its line.
+    fn named(tokens: &[crate::lexer::Token]) -> Vec<(&Rc<str>, u32)> {
+        let mut names = Vec::new();
+        let mut requires = false;
+        for w in tokens.windows(2) {
+            match (&w[0].tok, &w[1].tok) {
+                (Tok::Ident(ty), Tok::Dot) => names.push((ty, w[0].line)),
+                (Tok::Ident(word), Tok::Ident(ty)) if matches!(&**word, "available" | "requires") => {
+                    names.push((ty, w[1].line));
+                    requires = &**word == "requires";
+                }
+                (Tok::Comma | Tok::Newline, Tok::Ident(ty)) if requires => names.push((ty, w[1].line)),
+                (Tok::Ident(_), Tok::Comma) | (Tok::Comma, Tok::Newline) => {}
+                _ => requires = false,
+            }
         }
+        names
     }
-    let called = |ty: &str| {
-        let mut pairs = program.windows(2);
-        pairs.any(|w| names(&w[0].tok, &w[1].tok).is_some_and(|name| **name == *ty))
-    };
+    let called = named(&program);
+    let called = |ty: &str| called.iter().any(|(name, _)| ***name == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
@@ -778,10 +787,7 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
             ) && matches!(&w[1].tok, Tok::Ident(name) if **name == *ty)
         })
     };
-    for w in tokens.windows(2) {
-        let Some(ty) = names(&w[0].tok, &w[1].tok) else {
-            continue;
-        };
+    for (ty, line) in named(&tokens) {
         if imported.iter().any(|i| **i == **ty) || defined(ty) {
             continue;
         }
@@ -801,7 +807,7 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         if !could.is_empty() {
             return Err(format!(
                 "line {}: {ty} is an interface the file does not use: add `{}` at the top of the file",
-                w[0].line,
+                line,
                 could.join("` or `")
             ));
         }

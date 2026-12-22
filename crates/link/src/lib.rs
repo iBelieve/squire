@@ -92,8 +92,8 @@ use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
-    Accessor, Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType,
-    Val,
+    Accessor, Component, ComponentExportIndex, Instance, Linker, LinkerInstance, ResourceAny,
+    ResourceDynamic, ResourceType, Val,
 };
 use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format_err};
 
@@ -572,9 +572,9 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
-    /// The caller's resource types that nothing provides, each with the
-    /// number of the host resource type standing in for it.
-    nothing: Vec<(ResourceType, u32)>,
+    /// The caller's resource types so far, each with the number of the host
+    /// resource type standing in for it, and who provides it, if anyone.
+    stand_ins: Vec<(ResourceType, u32, Option<ProviderId>)>,
     /// What its calls of async functions take. (There is one other at most.)
     counts: Arc<serve::Counts>,
     /// The streams that they hold an end of in the caller's store, and those
@@ -688,7 +688,7 @@ impl<U: Send + 'static> Links<U> {
         Links {
             providers: Vec::new(),
             next_type: 0,
-            nothing: Vec::new(),
+            stand_ins: Vec::new(),
             counts: Arc::default(),
             streams: Streams::default(),
             scheduler,
@@ -780,7 +780,7 @@ impl<U: Send + 'static> Links<U> {
                 bail!("the provider does not export {name} in {interface}");
             };
             match item.ty {
-                ComponentItem::Resource(_) => {
+                ComponentItem::Resource(ty) => {
                     let Export::Resource(number) = *export else {
                         bail!("{name} in {interface} is not a resource in the provider");
                     };
@@ -793,23 +793,8 @@ impl<U: Send + 'static> Links<U> {
                             stand_in
                         }
                     };
-                    linker.resource_async(
-                        name,
-                        ResourceType::host_dynamic(stand_in),
-                        move |mut store, rep| {
-                            Box::new(async move {
-                                let links = get(store.data_mut());
-                                let scheduler = links.scheduler.clone();
-                                let provider = &mut links.providers[provider.0];
-                                let Some(held) = provider.handles.take(rep) else {
-                                    bail!("dropped an unknown handle");
-                                };
-                                let callee = provider.callee.clone();
-                                drop_resource(&callee, &scheduler, held).await;
-                                Ok(())
-                            })
-                        },
-                    )?;
+                    self.stand_ins.push((ty, stand_in, Some(provider)));
+                    define_resource(&mut linker, name, stand_in, provider, get)?;
                 }
                 ComponentItem::ComponentFunc(ty) => {
                     let Export::Func(index, ref func_ty) = *export else {
@@ -863,12 +848,16 @@ impl<U: Send + 'static> Links<U> {
     /// Define every function and resource of `component`'s import `name` in
     /// `linker`, for an import that nothing provides: each call fails with
     /// `why`, as one to a callee that is stopped does.
+    ///
+    /// A resource type that it shares with an import that is provided is that
+    /// provider's, so [`link`](Self::link) those first.
     pub fn link_nothing<T: Send + 'static>(
         &mut self,
         linker: &mut Linker<T>,
         component: &Component,
         name: &str,
         why: &str,
+        get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
         let engine = linker.engine().clone();
         let component = component.component_type();
@@ -883,15 +872,19 @@ impl<U: Send + 'static> Links<U> {
                 ComponentItem::Type(_) => {}
                 ComponentItem::Resource(ty) => {
                     // Another interface can `use` it: the same type.
-                    let stand_in = match self.nothing.iter().find(|(t, _)| *t == ty) {
-                        Some(&(_, stand_in)) => stand_in,
+                    let (stand_in, provider) = match self.stand_ins.iter().find(|(t, ..)| *t == ty) {
+                        Some(&(_, stand_in, provider)) => (stand_in, provider),
                         None => {
                             let stand_in = self.next_type;
                             self.next_type += 1;
-                            self.nothing.push((ty, stand_in));
-                            stand_in
+                            self.stand_ins.push((ty, stand_in, None));
+                            (stand_in, None)
                         }
                     };
+                    if let Some(provider) = provider {
+                        define_resource(&mut linker, name, stand_in, provider, get)?;
+                        continue;
+                    }
                     linker.resource(name, ResourceType::host_dynamic(stand_in), |_, _| {
                         bail!("dropped an unknown handle")
                     })?;
@@ -913,6 +906,34 @@ impl<U: Send + 'static> Links<U> {
         }
         Ok(())
     }
+}
+
+/// Define the resource `name` of a caller's import, for which the host
+/// resource type `stand_in` stands in: dropping one drops it in `provider`.
+fn define_resource<T: Send + 'static, U: Send + 'static>(
+    linker: &mut LinkerInstance<'_, T>,
+    name: &str,
+    stand_in: u32,
+    provider: ProviderId,
+    get: fn(&mut T) -> &mut Links<U>,
+) -> Result<()> {
+    linker.resource_async(
+        name,
+        ResourceType::host_dynamic(stand_in),
+        move |mut store, rep| {
+            Box::new(async move {
+                let links = get(store.data_mut());
+                let scheduler = links.scheduler.clone();
+                let provider = &mut links.providers[provider.0];
+                let Some(held) = provider.handles.take(rep) else {
+                    bail!("dropped an unknown handle");
+                };
+                let callee = provider.callee.clone();
+                drop_resource(&callee, &scheduler, held).await;
+                Ok(())
+            })
+        },
+    )
 }
 
 /// How a call reaches its caller's store.
