@@ -3,14 +3,15 @@
 //! the composition graph links to the device (milestone 8), or a virtio
 //! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
 //! the kernel in charge of its queues and memory (see [`crate::virtio`]).
+//! Or a USB host controller, as `squire:usb/host` (see [`crate::usb`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
 //! [`Interrupt`]). This module checks what a driver asks for against the
 //! device's [`Register`] list first: a driver can touch only those
 //! registers, and write only the bits of them that the list allows. A
-//! driver that tries more traps, and the kernel is none the worse. A virtio
-//! driver gets no registers at all.
+//! driver that tries more traps, and the kernel is none the worse. Drivers
+//! of the other kinds get no registers at all.
 //!
 //! [`Platform::devices`]: crate::Platform::devices
 
@@ -19,8 +20,11 @@ use crate::capabilities::squire::hw::{irq, mmio};
 use crate::{Guest, Platform};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
-use squire_sched::Signal;
+use core::task::Poll;
+use squire_sched::{Handle, Signal};
+use squire_usb::Controller;
 use squire_virtio::{Dma, Mmio, Session};
 use wasmtime::component::Resource;
 use wasmtime::{Result, bail, format_err};
@@ -76,6 +80,14 @@ pub enum Kind {
         /// Where its queues and its driver's buffers come from.
         dma: &'static dyn Dma,
     },
+    /// A USB host controller, through `squire:usb/host`: the kernel drives
+    /// it, and the driver gets the devices plugged into it.
+    Usb {
+        /// Its registers, which only the kernel touches.
+        registers: &'static dyn squire_usb::Registers,
+        /// Where its rings and the data of its transfers go.
+        dma: &'static dyn Dma,
+    },
 }
 
 /// A device that a driver can be given.
@@ -118,6 +130,7 @@ impl Device {
         match self.kind {
             Kind::Registers { .. } => crate::DEVICE,
             Kind::Virtio { .. } => crate::VIRTIO_DEVICE,
+            Kind::Usb { .. } => crate::USB_HOST,
         }
     }
 
@@ -144,6 +157,7 @@ impl Device {
         match self.kind {
             Kind::Registers { .. } => &crate::DEVICE_TYPES,
             Kind::Virtio { .. } => &crate::VIRTIO_TYPES,
+            Kind::Usb { .. } => &[],
         }
     }
 
@@ -162,11 +176,30 @@ impl Device {
     fn io(&self) -> Result<&'static dyn DeviceIo> {
         match self.kind {
             Kind::Registers { io, .. } => Ok(io),
-            Kind::Virtio { .. } => bail!(
-                "{} is a virtio device, with no registers for its driver",
-                self.name
-            ),
+            Kind::Virtio { .. } | Kind::Usb { .. } => bail!("{} has no registers for its driver", self.name),
         }
+    }
+
+    /// Wait for its interrupt, until `deadline` at the latest. Returns
+    /// whether it came. The line is unmasked only meanwhile.
+    pub(crate) async fn interrupted_by(&self, scheduler: &Handle, deadline: u64) -> bool {
+        let mut wait = core::pin::pin!(scheduler.wait(self.irq));
+        let mut sleep = core::pin::pin!(scheduler.sleep_until(deadline));
+        self.interrupt.unmask();
+        let interrupted = core::future::poll_fn(|cx| {
+            if wait.as_mut().poll(cx).is_ready() {
+                Poll::Ready(true)
+            } else if sleep.as_mut().poll(cx).is_ready() {
+                Poll::Ready(false)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if !interrupted {
+            self.interrupt.mask();
+        }
+        interrupted
     }
 }
 
@@ -180,6 +213,8 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
+    /// The USB controller, likewise.
+    pub(crate) controller: Option<Controller>,
 }
 
 impl Claim {
@@ -199,6 +234,7 @@ impl Claim {
             device,
             platform,
             session: None,
+            controller: None,
         })
     }
 }
@@ -215,6 +251,14 @@ impl Drop for Claim {
             crate::log!(
                 self.platform,
                 "wasm: reset {} as its driver went (requests in flight: {in_flight})",
+                self.device.name
+            );
+        }
+        if let Some(controller) = self.controller.take() {
+            drop(controller);
+            crate::log!(
+                self.platform,
+                "wasm: reset {} as its driver went",
                 self.device.name
             );
         }

@@ -61,6 +61,14 @@ pub struct Pcie {
     pub intid: u32,
 }
 
+impl Pcie {
+    /// Where the USB controller's registers can be: the window's first
+    /// MiB, where the kernel puts them. They take less.
+    pub fn usb_registers(&self) -> Range<usize> {
+        self.window.start..self.window.end.min(self.window.start + (1 << 20))
+    }
+}
+
 pub struct Machine {
     /// RAM, in whole pages, without what nothing may map (`no-map`,
     /// and the page at address 0).
@@ -236,6 +244,7 @@ impl Machine {
             .chain(self.rtc.clone())
             .chain(self.firmware_mailbox.clone())
             .chain(self.pcie.iter().map(|p| p.registers.clone()))
+            .chain(self.pcie.iter().map(Pcie::usb_registers))
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
             .chain(self.virtio_slots().map(|s| s.registers))
         {
@@ -558,7 +567,8 @@ mod tests {
             [
                 0xfd40_0000..0xfd60_0000,
                 0xfe00_0000..0xfe40_0000,
-                0xff80_0000..0xffa0_0000
+                0xff80_0000..0xffa0_0000,
+                0x6_0000_0000..0x6_0020_0000
             ]
         );
     }

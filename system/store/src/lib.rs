@@ -16,6 +16,7 @@ wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
         "../../wit/virtio.wit",
+        "../../wit/usb.wit",
         "../../wit/gen/squire-block.wit",
         "../../wit/storage.wit",
     ],

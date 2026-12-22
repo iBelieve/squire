@@ -35,6 +35,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
+        "../../wit/usb.wit",
         "../../wit/launch.wit",
         "../../wit/init.wit",
     ],

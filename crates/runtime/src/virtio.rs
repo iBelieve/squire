@@ -27,8 +27,6 @@ use crate::devices::{Device, Kind, Slot};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::future::Future;
-use core::task::Poll;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
 use wasmtime::component::Resource;
 use wasmtime::{Result, bail, format_err};
@@ -62,7 +60,7 @@ impl Guest {
         let device = self.device(slot)?;
         match device.kind {
             Kind::Virtio { io, dma, .. } => Ok((device, io, dma)),
-            Kind::Registers { .. } => bail!("{} is not a virtio device", device.name),
+            _ => bail!("{} is not a virtio device", device.name),
         }
     }
 
@@ -162,7 +160,7 @@ impl dma::Host for Guest {
         // go to any of the driver's.
         let dma = self.devices.iter().find_map(|claim| match claim.device.kind {
             Kind::Virtio { dma, .. } => Some(dma),
-            Kind::Registers { .. } => None,
+            _ => None,
         });
         let Some(dma) = dma else {
             bail!("{} has no virtio device", self.name);
@@ -289,22 +287,7 @@ impl virtqueue::HostQueue for Guest {
             if self.scheduler.now_ns() >= deadline {
                 return Ok(None);
             }
-            let mut wait = core::pin::pin!(self.scheduler.wait(device.irq));
-            let mut sleep = core::pin::pin!(self.scheduler.sleep_until(deadline));
-            device.interrupt.unmask();
-            let interrupted = core::future::poll_fn(|cx| {
-                if wait.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(true)
-                } else if sleep.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(false)
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-            if !interrupted {
-                device.interrupt.mask();
-            }
+            device.interrupted_by(&self.scheduler, deadline).await;
         }
     }
 

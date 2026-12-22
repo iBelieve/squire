@@ -40,9 +40,10 @@ interface kernel {
     /// The kernel, with the device of this name, such as `uart`: for a
     /// driver's `squire:hw/device` import (milestone 8), or its
     /// `squire:virtio/device` import for a virtio device such as
-    /// `virtio-rng`. The import has to say it is for that device, by one of
-    /// its IDs (see `squire:virtio/device`). A device has one driver at a time: an instance holds
-    /// it from its start until it is gone.
+    /// `virtio-rng`, or its `squire:usb/host` import for a USB controller.
+    /// The import has to say it is for that device, by one of its IDs (see
+    /// `squire:virtio/device`). A device has one driver at a time: an
+    /// instance holds it from its start until it is gone.
     device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
@@ -130,5 +131,6 @@ world capabilities {
   import squire:clock/wall-clock@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
+  import squire:usb/host@0.1.0;
   import squire:launch/launcher@0.1.0;
 }

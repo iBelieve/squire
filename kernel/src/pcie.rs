@@ -144,13 +144,14 @@ pub fn init(machine: &Machine, pcie: &Pcie) -> Result<UsbController, &'static st
     // How large its register window is: the address bits it lets change.
     bridge.write(CONFIG_DATA + BAR0, !0);
     let size = !(bridge.read(CONFIG_DATA + BAR0) & !0xf) as usize + 1;
-    if size > 1 << 20 {
+    let registers = pcie.usb_registers();
+    if size > registers.len() {
         return Err("the USB controller's register window is too large");
     }
     bridge.write(CONFIG_DATA + BAR0, pcie.window_target as u32);
     bridge.write(CONFIG_DATA + BAR1, (pcie.window_target >> 32) as u32);
     bridge.change(CONFIG_DATA + COMMAND, 0, COMMAND_MEMORY | COMMAND_MASTER);
-    Ok(UsbController(pcie.window.start..pcie.window.start + size))
+    Ok(UsbController(registers.start..registers.start + size))
 }
 
 /// Reset the bridge, set up its windows, and wait for the link.
