@@ -1,0 +1,171 @@
+// Several patterns in one arm: characters, numbers, strings and cases.
+fn kind(c: Char) -> Str {
+    match c {
+        '+' | '-' | '*' | '/' => "operator",
+        ' ' | '\t' |
+        '\n' => "space",
+        _ => "other",
+    }
+}
+print(kind('+'), kind('/'), kind('\t'), kind('\n'), kind('é'))
+enum Op { Add, Sub, Mul, Div }
+fn binds(op: Op) -> Int {
+    match op {
+        Add | Sub => 1
+        Mul | Div => 2
+    }
+}
+print(binds(Add), binds(Sub), binds(Mul), binds(Div))
+fn small(n: Int) -> Bool { match n { 1 | 2 | -3 => true, _ => false } }
+print(small(1), small(-3), small(3))
+fn yes(s: Str) -> Bool { match s { "y" | "yes" => true, _ => false } }
+print(yes("y"), yes("yes"), yes("no"))
+print(match true { true | false => "either" })
+---
+// Within a tuple, a case or a record; and one that names what it holds.
+enum Shape { Dot, Circle(Int), Square(Int), Rect { w: Int, h: Int }, Pair(Int) }
+fn size(s: Shape) -> Int {
+    match s {
+        Dot => 0,
+        Circle(n) | Square(n) | Rect { w: n, h: 1 } | Rect { w: 1, h: n } => n,
+        Rect { w, h } => w * h,
+        Pair(1 | 2) => 12,
+        Pair(n) => -n,
+    }
+}
+print(size(Circle(3)), size(Square(4)), size(Rect { w: 5, h: 1 }), size(Rect { w: 1, h: 6 }), size(Rect { w: 2, h: 3 }))
+print(size(Dot), size(Pair(2)), size(Pair(3)))
+fn either(a: Option<Int>, b: Option<Int>) -> Str {
+    match (a, b) {
+        (Some(x), Some(y)) => "both {x} {y}",
+        (Some(x), None) | (None, Some(x)) => "one {x}",
+        (None, None) => "none",
+    }
+}
+print(either(Some(1), Some(2)), either(Some(1), None), either(None, Some(2)), either(None, None))
+// Two names, in another order; one inside another.
+fn two(p: (Int, Int, Int)) -> Str {
+    match p {
+        (1, a, b) | (b, 1, a) => "{a} {b}",
+        (0, a, 2 | 3 | 4) => "in {a}",
+        _ => "no",
+    }
+}
+print(two((1, 5, 6)), two((7, 1, 8)), two((0, 9, 3)), two((0, 9, 4)), two((0, 9, 5)))
+fn deep(o: Option<Result<Int, Int>>) -> Int {
+    match o { Some(Ok(n) | Err(n)) => n, None => 0 }
+}
+print(deep(Some(Ok(1))), deep(Some(Err(2))), deep(None))
+// A closure keeps the names.
+fn adder(o: Result<Int, Int>) -> fn(Int) -> Int {
+    match o { Ok(n) | Err(n) => fn(m) { n + m } }
+}
+print(adder(Ok(1))(10), adder(Err(2))(10))
+// And in a while let.
+fn step(n: Int) -> Result<Int, Str> { if n < 3 { Ok(n) } else { Err("done") } }
+var n = 0
+while let Ok(0 | 1) = step(n) { n += 1 }
+print(n)
+---
+// Resources: those the fitting pattern does not name end at once, and what
+// it names with the arm.
+resource File { name: Str }
+fn File.drop(self) { print("closed {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+enum Held { One(File), Two { a: File, b: File }, Named(Str) }
+fn look(own h: Held) {
+    match h {
+        One(f) | Two { a: f, b: _ } => print("has {f.name}"),
+        Named(n) => print(n),
+    }
+    print("looked")
+}
+look(One(file("one")))
+look(Two { a: file("a"), b: file("b") })
+look(Named("none"))
+fn ignore(own h: Held) {
+    match h {
+        One(_) | Two { .. } => print("a file"),
+        Named(_) => print("a name"),
+    }
+}
+ignore(One(file("c")))
+ignore(Two { a: file("d"), b: file("e") })
+ignore(Named(""))
+// Nested, and one that fits only in part before another does.
+fn nested(own p: (Held, Held, Int)) {
+    match p {
+        (One(f) | Two { b: f, .. }, _, 1) | (_, One(f) | Two { a: f, .. }, 2) => print("{f.name}"),
+        _ => print("neither"),
+    }
+    print("end")
+}
+nested((One(file("f")), Two { a: file("g"), b: file("h") }, 1))
+nested((Two { a: file("i"), b: file("j") }, One(file("k")), 1))
+nested((Two { a: file("l"), b: file("m") }, Two { a: file("n"), b: file("o") }, 2))
+nested((One(file("p")), Named(""), 2))
+// A field is only looked at.
+resource Desk { var held: Held }
+fn Desk.show(self) {
+    match self.held { One(f) | Two { b: f, .. } => print("sees {f.name}"), Named(_) => print("sees none") }
+}
+fn round() {
+    let desk = Desk { held: Two { a: file("t"), b: file("u") } }
+    desk.show()
+    let files = [One(file("q")), Two { a: file("r"), b: file("s") }]
+    for h in files {
+        match h { One(f) | Two { a: f, b: _ } => print("sees {f.name}"), Named(_) => {} }
+    }
+}
+round()
+---
+// The names last over a wait.
+fn later(n: Int) -> Int { await yield_now(); n }
+fn sum(o: Result<Int, Int>) -> Int {
+    match o { Ok(n) | Err(n) => await later(n) + n }
+}
+print(await sum(Ok(1)), await sum(Err(2)))
+---
+// A character literal is a U8 where one is wanted.
+fn digit(b: U8) -> Bool { b >= '0' && b <= '9' }
+fn quote(b: U8) -> Str {
+    match b {
+        '"' | '\'' => "quote",
+        '\\' => "backslash",
+        0 => "zero",
+        _ => "other",
+    }
+}
+print(digit('7'), digit('x'), quote('"'), quote('\''), quote('\\'), quote(0), quote(200))
+let b: U8 = 'a'
+print(b, b == 'a', 'b' == b, b != 'a', b - 'A', 'z' - b, b | ' ')
+fn escape(b: U8) -> U8 {
+    match b {
+        'n' => '\n',
+        't' => { '\t' }
+        '0' => if digit(b) { '\0' } else { b }
+        other => other,
+    }
+}
+print(escape('n'), escape('t'), escape('0'), escape('q'))
+fn sign(negative: Bool) -> U8 { if negative { '-' } else { '+' } }
+print(sign(true), sign(false))
+fn early(b: Bool) -> U8 { if b { return '!' }; '?' }
+print(early(true), early(false))
+var out = bytes([])
+out.push('h')
+out.push('i')
+out[1] = 'o'
+let none: List<U8> = []
+let more = none + [b, 'c']
+print(more)
+print(out.utf8().unwrap_or(""))
+record Sep { by: U8 = ',' }
+print(Sep {}, Sep { by: ';' })
+var sum: U8 = 1
+sum += ' '
+print(sum)
+// Without a U8 to go by, it is a Char.
+let c = 'a'
+print(c, [c, 'b'], if true { 'x' } else { 'y' })
+print(match ("k", b) { ("k", 'a' | 'b') => "in a tuple", _ => "no" })

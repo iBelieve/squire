@@ -1,0 +1,70 @@
+operator operator space space other
+1 1 2 2
+true true false
+true true false
+either
+---
+3 4 5 6 6
+0 12 -3
+both 1 2 one 1 one 2 none
+5 6 8 7 in 9 in 9 no
+1 2 0
+11 12
+2
+---
+has one
+closed one
+looked
+closed b
+has a
+closed a
+looked
+none
+looked
+closed c
+a file
+closed e
+closed d
+a file
+a name
+closed h
+closed g
+f
+closed f
+end
+closed k
+closed i
+j
+closed j
+end
+closed o
+closed m
+closed l
+n
+closed n
+end
+closed p
+neither
+end
+sees u
+sees q
+sees r
+closed q
+closed s
+closed r
+closed u
+closed t
+---
+2 4
+---
+true false quote quote backslash zero other
+97 true false false 32 25 97
+10 9 0 113
+45 43
+33 63
+[97, 99]
+ho
+Sep { by: 44 } Sep { by: 59 }
+33
+a ['a', 'b'] x
+in a tuple

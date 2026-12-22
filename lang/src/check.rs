@@ -5190,6 +5190,7 @@ impl Checker {
             None => self.expect(value, ty, what),
             Some(op) => {
                 let value_ty = self.expr(value)?;
+                let value_ty = self.as_byte(value, value_ty, ty)?;
                 let result = self.arithmetic(op, ty, &value_ty)?;
                 self.want(&result, ty, what)
             }
@@ -5301,6 +5302,7 @@ impl Checker {
             }
             return Ok(());
         }
+        let body = self.block_as_byte(&def.body, body, &ret)?;
         if !self.unify(&body, &ret) {
             self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
             let name = def.name.as_deref().unwrap_or("this function");
@@ -5331,10 +5333,61 @@ impl Checker {
             return Ok(());
         }
         let ty = self.expr(expr)?;
+        let ty = self.as_byte(expr, ty, expected)?;
         let outer = std::mem::replace(&mut self.pos, expr.pos);
         self.want(&ty, expected, what)?;
         self.pos = outer;
         Ok(())
+    }
+
+    /// The type of `expr`, checked as of type `ty`, where a `wanted` goes:
+    /// a character literal is a `U8` where one is wanted, and so is an
+    /// `if`, a `match` or a block that gives one.
+    fn as_byte(&mut self, expr: &At<Expr>, ty: Ty, wanted: &Ty) -> Checked<Ty> {
+        const U8: Ty = Ty::Sized(Width::U8);
+        if self.resolve(wanted) != U8 || self.resolve(&ty) != Ty::Char || !gives_literal(expr) {
+            return Ok(ty);
+        }
+        self.make_byte(expr)?;
+        Ok(U8)
+    }
+
+    /// Make the character literals that `expr` gives (see
+    /// [`gives_literal`]) `U8`s.
+    fn make_byte(&mut self, expr: &At<Expr>) -> Checked<()> {
+        match &expr.node {
+            Expr::Char(c, byte) => {
+                if !c.is_ascii() {
+                    self.pos = expr.pos;
+                    return Err(not_a_byte(*c));
+                }
+                byte.set(true);
+            }
+            Expr::Block(block) => self.make_block_byte(block)?,
+            Expr::If(_, then, Some(otherwise)) => {
+                self.make_block_byte(then)?;
+                self.make_byte(otherwise)?;
+            }
+            Expr::Match(_, arms) => arms.iter().try_for_each(|arm| self.make_byte(&arm.body))?,
+            _ => {}
+        }
+        self.note_expr(expr, &Ty::Sized(Width::U8));
+        Ok(())
+    }
+
+    /// The type of `block`, as [`Self::as_byte`].
+    fn block_as_byte(&mut self, block: &Block, ty: Ty, wanted: &Ty) -> Checked<Ty> {
+        match block_value(block) {
+            Some(value) => self.as_byte(value, ty, wanted),
+            None => Ok(ty),
+        }
+    }
+
+    fn make_block_byte(&mut self, block: &Block) -> Checked<()> {
+        match block_value(block) {
+            Some(value) => self.make_byte(value),
+            None => Ok(()),
+        }
     }
 
     /// The type of `expr`. An error in it is where the innermost
@@ -5440,7 +5493,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
-            Expr::Char(_) => Ty::Char,
+            Expr::Char(..) => Ty::Char,
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -5498,6 +5551,10 @@ impl Checker {
             Expr::Binary(op, left, right) => {
                 let l = self.expr(left)?;
                 let r = self.expr(right)?;
+                let (l, r) = match op {
+                    BinOp::Shl | BinOp::Shr => (l, r),
+                    _ => (self.as_byte(left, l.clone(), &r)?, self.as_byte(right, r, &l)?),
+                };
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
@@ -5620,7 +5677,9 @@ impl Checker {
                 let then_ty = tys.pop().expect("two");
                 match otherwise {
                     None => Ty::Nil,
-                    Some(_) => {
+                    Some(otherwise) => {
+                        let then_ty = self.block_as_byte(then, then_ty, &else_ty)?;
+                        let else_ty = self.as_byte(otherwise, else_ty, &then_ty)?;
                         if !self.unify(&then_ty, &else_ty) {
                             return Err(format!(
                                 "the branches of this if give different types, {} and {}: end both with the same type",
@@ -5799,7 +5858,10 @@ impl Checker {
                         Ok(ty)
                     })
                 })?;
+                let byte = tys.iter().find(|ty| self.resolve(ty) == Ty::Sized(Width::U8));
+                let byte = byte.cloned().unwrap_or(Ty::Nil);
                 for (arm, ty) in arms.iter().zip(tys) {
+                    let ty = self.as_byte(&arm.body, ty, &byte)?;
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
                         return Err(format!(
@@ -6111,6 +6173,10 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
+            Pattern::Char(c) if self.resolve(ty) == Ty::Sized(Width::U8) => match c.is_ascii() {
+                true => Ok(()),
+                false => Err(not_a_byte(*c)),
+            },
             Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
@@ -6155,7 +6221,45 @@ impl Checker {
                 }
                 Ok(())
             }
+            Pattern::Or(either) => self.either(either, ty),
         }
+    }
+
+    /// Check the patterns `either` of a [`Pattern::Or`] as
+    /// [`Self::pattern`]: whichever fits, the same names are defined.
+    fn either(&mut self, either: &[Pattern], ty: &Ty) -> Checked<()> {
+        let mut scopes = Vec::with_capacity(either.len());
+        for pattern in either {
+            self.scopes.push(HashMap::new());
+            let checked = self.pattern(pattern, ty);
+            let scope = self.scopes.pop().expect("the pattern's");
+            checked?;
+            scopes.push(scope);
+        }
+        for name in either.iter().flat_map(Pattern::names) {
+            if !scopes.iter().all(|scope| scope.contains_key(name)) {
+                return Err(format!(
+                    "only some of the patterns between | name {name}: name it in each, or write _ for it"
+                ));
+            }
+        }
+        let mut scopes = scopes.into_iter();
+        let first = scopes.next().expect("two or more patterns");
+        for scope in scopes {
+            for name in either[0].names() {
+                if !self.unify(&first[name].ty, &scope[name].ty) {
+                    return Err(format!(
+                        "{name} is a different type in the patterns between |, {} and {}: use another name in an arm of its own",
+                        self.display(&first[name].ty),
+                        self.display(&scope[name].ty)
+                    ));
+                }
+            }
+        }
+        for name in either[0].names() {
+            self.define(name, first[name].ty.clone(), Kind::Let)?;
+        }
+        Ok(())
     }
 
     /// Fail if the pattern of a `let` or a `for` names a case: a value may be
@@ -6264,6 +6368,14 @@ impl Checker {
         let Some((ty, rest)) = tys.split_first() else {
             return rows.is_empty().then(Vec::new);
         };
+        // A row for each pattern between |s.
+        let mut either = Vec::with_capacity(rows.len());
+        for row in rows {
+            each_of(row[0], &mut |head| {
+                either.push(std::iter::once(head).chain(row[1..].iter().copied()).collect());
+            });
+        }
+        let rows: &[Vec<&Pattern>] = &either;
         if rows.is_empty() {
             return Some(vec!["_".into(); tys.len()]);
         }
@@ -6572,9 +6684,16 @@ impl Checker {
                 ));
             }
             *chosen.borrow_mut() = Callee::Builtin;
+            // What a List or a Bytes of U8s is given is one: `out.push('a')`.
+            let item = match self.resolve(&receiver_ty) {
+                Ty::Bytes => Ty::Sized(Width::U8),
+                Ty::List(item) => (*item).clone(),
+                _ => Ty::Nil,
+            };
             let mut tys = vec![receiver_ty];
             for arg in args {
-                tys.push(self.expr(arg)?);
+                let ty = self.expr(arg)?;
+                tys.push(self.as_byte(arg, ty, &item)?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
@@ -7260,6 +7379,40 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             .flat_map(|arm| outside(tails(&arm.body), &arm.pattern.names()))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Whether the value of `expr` is a character literal, whichever way it
+/// goes.
+fn gives_literal(expr: &Expr) -> bool {
+    let block = |block: &Block| block_value(block).is_some_and(|e| gives_literal(e));
+    match expr {
+        Expr::Char(..) => true,
+        Expr::Block(b) => block(b),
+        Expr::If(_, then, Some(otherwise)) => block(then) && gives_literal(otherwise),
+        Expr::Match(_, arms) => arms.iter().all(|arm| gives_literal(&arm.body)),
+        _ => false,
+    }
+}
+
+/// The expression on the last line of `block`, its value.
+fn block_value(block: &Block) -> Option<&At<Expr>> {
+    match block.stmts.last().map(|stmt| &stmt.kind) {
+        Some(StmtKind::Expr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+fn not_a_byte(c: char) -> String {
+    format!("{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one")
+}
+
+/// Call `f` with each pattern between `|`s in `pattern`, or with
+/// `pattern` itself.
+fn each_of<'a>(pattern: &'a Pattern, f: &mut impl FnMut(&'a Pattern)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| each_of(p, f)),
+        pattern => f(pattern),
     }
 }
 

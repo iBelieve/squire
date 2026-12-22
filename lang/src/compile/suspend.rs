@@ -115,7 +115,7 @@ impl FnGen {
         }
         match e {
             Expr::Nil
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)

@@ -86,6 +86,7 @@ pub const FORMS: &[&str] = &[
     "expr integer",
     "expr Float",
     "expr Char",
+    "expr Char for a U8",
     "expr Str",
     "expr list",
     "expr name",
@@ -138,6 +139,7 @@ pub const FORMS: &[&str] = &[
     "pattern name",
     "pattern integer",
     "pattern Char",
+    "pattern Char for a U8",
     "pattern Str",
     "pattern Bool",
     "pattern case",
@@ -145,6 +147,8 @@ pub const FORMS: &[&str] = &[
     "pattern tuple",
     "pattern record",
     "pattern case with fields",
+    "pattern |",
+    "pattern | with names",
     "callee built-in",
     "callee method",
     "callee static",
@@ -159,7 +163,8 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Bool(_) => "expr Bool",
         Expr::Int(..) => "expr integer",
         Expr::Float(_) => "expr Float",
-        Expr::Char(_) => "expr Char",
+        Expr::Char(_, byte) if byte.get() => "expr Char for a U8",
+        Expr::Char(..) => "expr Char",
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
@@ -232,6 +237,8 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Tuple(_) => "pattern tuple",
         // The compiler notes a case with fields too, by the type matched.
         Pattern::Fields(_) => "pattern record",
+        Pattern::Or(either) if either[0].names().is_empty() => "pattern |",
+        Pattern::Or(_) => "pattern | with names",
     }
 }
 
