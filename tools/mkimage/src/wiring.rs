@@ -399,11 +399,15 @@ struct Place {
     component: usize,
 }
 
+/// Who an instance of a per-app component is for: the service that uses it,
+/// by number, after those it is for itself if that one is per app too.
+/// Empty for an instance that is shared.
+type Client = Vec<usize>;
+
 /// An instance the graph starts.
 struct Instance {
     place: Place,
-    /// Who it is for, if its component is per app.
-    client: Option<String>,
+    client: Client,
     name: String,
 }
 
@@ -477,12 +481,16 @@ impl<'a> Linker<'a> {
         // come from the disk.
         let caches = self.providers(|interface| is_version_of(interface, COMPILE_CACHE));
         if let Some((_, place)) = self.only(COMPILE_CACHE, &caches)? {
-            let cache = self.provided(place, "kernel")?;
+            let cache = self.provided(place, &[])?;
             writeln!(self.graph, "keep-compiled {cache}")?;
         }
-        for (start, place) in starts.iter().zip(self.started.clone()) {
-            let name = self.instance(place, None)?;
+        for place in self.started.clone() {
+            let name = self.instance(place, Vec::new())?;
             writeln!(self.graph, "spawn {name}")?;
+        }
+        // Once everything is linked: another service may be what starts a
+        // component that uses them.
+        for start in starts {
             for give in &start.give {
                 if !self.used.contains(&(start.service.as_str(), give.as_str())) {
                     bail!(
@@ -558,7 +566,7 @@ impl<'a> Linker<'a> {
     /// Put an instance of the component at `place` in the graph, for
     /// `client` if it is per app, after what it is linked to. Returns its
     /// name; there is only one.
-    fn instance(&mut self, place: Place, client: Option<String>) -> Result<String> {
+    fn instance(&mut self, place: Place, client: Client) -> Result<String> {
         let started = |i: &&Instance| i.place == place && i.client == client;
         if let Some(instance) = self.instances.iter().find(started) {
             return Ok(instance.name.clone());
@@ -577,12 +585,9 @@ impl<'a> Linker<'a> {
         }
         self.starting.push(place);
 
-        let service = &self.services[place.service];
         // Who the instances of per-app components it uses are for.
-        let user = match &client {
-            Some(client) => format!("{client}-{}", service.name),
-            None => service.name.clone(),
-        };
+        let mut user = client.clone();
+        user.push(place.service);
         let mut links = Vec::new();
         for import in &component.imports {
             if let Some(provider) = self
@@ -595,10 +600,15 @@ impl<'a> Linker<'a> {
         links.sort();
         self.starting.pop();
 
-        let name = match &client {
-            Some(client) => format!("{client}-{}", component.name),
-            None => component.name.clone(),
+        let allow = match component.exports.iter().any(|e| is_version_of(e, EGRESS)) {
+            true => self.allow(component, &client)?,
+            false => &[],
         };
+        let mut name = String::new();
+        for &service in &client {
+            write!(name, "{}-", self.services[service].name)?;
+        }
+        name += &component.name;
         if self.instances.iter().any(|i| i.name == name) {
             bail!("two instances would be called {name}: rename a component");
         }
@@ -608,23 +618,16 @@ impl<'a> Linker<'a> {
         }
         // An instance that was run is not restarted: it would come back
         // without running, or without its configuration.
-        let restart = if component.runs { "" } else { " restart" };
+        let restart = match self.started.contains(&place) || !allow.is_empty() {
+            true => "",
+            false => " restart",
+        };
         writeln!(self.graph, "instance {name} = {}{restart}", component.name)?;
         for link in links {
             writeln!(self.graph, "    {link}")?;
         }
-        if component.exports.iter().any(|e| is_version_of(e, EGRESS))
-            && let Some(start) = self.starts.iter().find(|s| Some(&s.service) == client.as_ref())
-            && !start.allow.is_empty()
-        {
-            if !component.runs {
-                bail!(
-                    "{} takes no hosts to allow: it does not export run",
-                    component.path
-                );
-            }
-            writeln!(self.graph, "run {name} allow {}", start.allow.join(" "))?;
-            self.allowed.push(&start.service);
+        if !allow.is_empty() {
+            writeln!(self.graph, "run {name} allow {}", allow.join(" "))?;
         }
         self.instances.push(Instance {
             place,
@@ -634,10 +637,38 @@ impl<'a> Linker<'a> {
         Ok(name)
     }
 
+    /// The hosts that the egress `component` lets `client` reach. Only a
+    /// service the init graph starts can be allowed any: another's egress
+    /// would refuse every host, so it is an error.
+    fn allow(&mut self, component: &Component, client: &[usize]) -> Result<&'a [String]> {
+        let name = match *client {
+            [] => bail!(
+                "{} has to be provided per app: each client has its own hosts",
+                short_name(EGRESS)
+            ),
+            [.., service] => self.services[service].name.as_str(),
+        };
+        let start = self
+            .starts
+            .iter()
+            .find(|s| client.len() == 1 && s.service == name);
+        let Some(start) = start else {
+            bail!("{name} uses egress, but the init graph does not start it, so cannot allow it any hosts");
+        };
+        if !start.allow.is_empty() && !component.runs {
+            bail!(
+                "{} takes no hosts to allow: it does not export run",
+                component.path
+            );
+        }
+        self.allowed.push(&start.service);
+        Ok(&start.allow)
+    }
+
     /// Who the graph links `import` of the component at `place` to,
     /// started if it is an instance. `None` if another of its links covers
     /// it. `user` is who a per-app provider's instance would be for.
-    fn provider(&mut self, place: Place, import: &Import, user: &str) -> Result<Option<String>> {
+    fn provider(&mut self, place: Place, import: &Import, user: &[usize]) -> Result<Option<String>> {
         let component = self.component(place);
         let interface = import.interface.as_str();
         let short = short_name(interface);
@@ -699,7 +730,7 @@ impl<'a> Linker<'a> {
     }
 
     /// The instance at `provider`, for `user` if it is per app.
-    fn provided(&mut self, provider: Place, user: &str) -> Result<String> {
+    fn provided(&mut self, provider: Place, user: &[usize]) -> Result<String> {
         if self.started.contains(&provider) {
             bail!(
                 "{} runs from boot on, so it cannot serve calls",
@@ -707,7 +738,7 @@ impl<'a> Linker<'a> {
             );
         }
         let per_app = self.services[provider.service].is_per_app(provider.component);
-        self.instance(provider, per_app.then(|| user.to_string()))
+        self.instance(provider, if per_app { user.to_vec() } else { Vec::new() })
     }
 
     /// The kernel's device for `import`, a device import of `component`.
@@ -905,7 +936,7 @@ instance mail = mail
     egress <- mail-egress
 spawn mail
 
-instance chat-egress = egress
+instance chat-egress = egress restart
     console <- kernel
 
 component chat = services/chat/chat.wasm
@@ -914,6 +945,74 @@ instance chat = chat
 spawn chat
 "
         );
+    }
+
+    /// A service cannot get hosts that are not its own, nor an egress that
+    /// nothing could configure.
+    #[test]
+    fn only_started_services_are_allowed_hosts() {
+        let http = "squire:http/http@0.1.0";
+        for provides in ["provides http", "provides http per app"] {
+            let services = [
+                network(),
+                service("http", provides, vec![component("http/http", &[NET], &[http])]),
+                app("shell", &[http]),
+                app("shell-http", &[NET]),
+            ];
+            let message = error(&services, "start shell-http\n  allow secret.example\nstart shell");
+            assert!(
+                message.ends_with(
+                    "http uses egress, but the init graph does not start it, so cannot allow it any hosts"
+                ),
+                "{message}"
+            );
+        }
+        let shared = service(
+            "network",
+            "provides egress",
+            vec![component("network/egress", &[], &["run", NET])],
+        );
+        assert!(error(&[shared, app("shell", &[NET])], "start shell").contains("has to be provided per app"));
+    }
+
+    /// The order of the start lines does not matter, even if a service's
+    /// component is there for another service.
+    #[test]
+    fn gives_may_be_used_by_a_component_started_later() {
+        let search = "squire:search/search@0.1.0";
+        let notes = || {
+            service(
+                "notes",
+                "provides search",
+                vec![
+                    component("notes/notes", &[], &["run"]),
+                    component("notes/indexer", &[ZONES], &[search]),
+                ],
+            )
+        };
+        for init in [
+            "start notes\n  give zones\nstart shell",
+            "start shell\nstart notes\n  give zones",
+        ] {
+            graph(&[storage(), notes(), app("shell", &[search])], init).unwrap();
+        }
+    }
+
+    /// A component that could run, but serves calls instead, is restarted.
+    #[test]
+    fn what_is_not_run_is_restarted() {
+        let search = "squire:search/search@0.1.0";
+        let services = [
+            service(
+                "search",
+                "provides search",
+                vec![component("search/search", &[], &["run", search])],
+            ),
+            app("shell", &[search]),
+        ];
+        let graph = graph(&services, "start shell").unwrap();
+        assert!(graph.contains("instance search = search restart\n"), "{graph}");
+        assert!(graph.contains("instance shell = shell\n"), "{graph}");
     }
 
     #[test]

@@ -35,9 +35,9 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     echo "could not find cargo's target directory" >&2
     exit 1
 }
-wire=(--check)
+wire=(wire --check)
 if [[ "${1:-}" == --wire ]]; then
-    wire=()
+    wire=(wire)
     shift
 fi
 out="${1:-$target_dir/squire/boot.img}"
@@ -119,7 +119,7 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" wire "${wire[@]}" "$root/wit" "$root/system/init.graph" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.graph" \
     "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
