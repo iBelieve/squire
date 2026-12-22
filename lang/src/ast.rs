@@ -500,6 +500,9 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
+    /// Its type's byte layout gives it (`crate::layout`): it goes when the
+    /// type is defined again.
+    pub layout: bool,
 }
 
 impl FnDef {

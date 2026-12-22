@@ -2013,6 +2013,36 @@ fn byte_layouts() {
         "type error: b is not a var, so the Bytes in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)"
     );
     assert!(last(&[extent, "fn put(e: Extent, b: Bytes) { e.write_to(b, 0) }"]).contains("b is not a var"));
+    // Defined again without a layout, it loses the functions, unless code
+    // uses them.
+    let plain = "record Extent { start: U32 }";
+    assert_eq!(
+        last(&[extent, plain, "Extent.size()"]),
+        "type error: Extent has no static function size: fn Extent.size(...) defines one"
+    );
+    assert_eq!(
+        last(&[extent, "fn f() -> Int { Extent.size() }", plain]),
+        "type error: Extent.size would go, its type no longer having a byte layout, but f uses it: redefine it too, in the same input"
+    );
+    assert_eq!(
+        eval(&[
+            extent,
+            "record Extent be { start: U16 at 2 }",
+            "Extent { start: 1 }.to_bytes()"
+        ]),
+        ["bytes([0x00, 0x00, 0x00, 0x01]) : Bytes"]
+    );
+    // Code that lends it Bytes that cannot change does not keep doing so.
+    assert_eq!(
+        last(&[
+            "record E { a: U32 }",
+            "fn E.write_to(self, raw: Bytes, at: Int) -> Nil { print(self.a, raw, at) }",
+            "let b = bytes(4)",
+            "fn f() { E { a: 1 }.write_to(b, 0) }",
+            "record E le { a: U32 at 0 }",
+        ]),
+        "type error: E.write_to would change the Bytes it is given, but f uses it: redefine it too, in the same input"
+    );
     // Its functions are taken.
     assert!(
         last(&[&format!("{extent}; fn Extent.size() -> Int {{ 1 }}")])

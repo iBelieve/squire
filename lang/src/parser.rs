@@ -77,9 +77,10 @@ fn layout_functions(source: &str, line: u32) -> Parsed<Vec<Rc<FnDef>>> {
     });
     Ok(functions
         .map(|mut def| {
-            if def.method_name() == "write_to" {
-                let def = Rc::get_mut(&mut def).expect("just made");
-                for param in &mut def.params {
+            let made = Rc::get_mut(&mut def).expect("just made");
+            made.layout = true;
+            if made.method_name() == "write_to" {
+                for param in &mut made.params {
                     param.changes = &*param.name == layout::CHANGED;
                 }
             }
@@ -695,6 +696,7 @@ impl Parser<'_> {
             source: self.source[start..end].into(),
             pos,
             builtin: None,
+            layout: false,
         }))
     }
 
@@ -942,6 +944,7 @@ impl Parser<'_> {
                 source: self.source[start..end].trim_end().into(),
                 pos,
                 builtin: None,
+                layout: false,
             }),
             has_body,
         ))
@@ -1606,6 +1609,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         source: name.clone(),
         pos,
         builtin: Some(name),
+        layout: false,
     };
     At::new(pos, Expr::Fn(Rc::new(def)))
 }
