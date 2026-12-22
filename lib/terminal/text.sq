@@ -29,11 +29,18 @@ pub fn decode(data: Bytes) -> Str {
 /// `body` as lines of text for a terminal, each cut to `width` characters.
 pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
     let lines = decode(body).lines()
-    lines.iter().map(fn(line) { first(printable(line), width) }).to_list()
+    lines.iter().map(fn(line) { cut(line, width) }).to_list()
 }
 
-fn first(text: Str, n: Int) -> Str {
-    text.substring(0, min(n, text.char_len()))
+/// The first `width` characters of `text`, made `printable`: for text from
+/// someone else, which can be long.
+pub fn cut(text: Str, width: Int) -> Str {
+    printable(text.byte_slice(0, bytes_of(text, width)))
+}
+
+// How many bytes the first `n` characters of `text` take.
+fn bytes_of(text: Str, n: Int) -> Int {
+    text.chars().take(n).map(fn(c) { c.len_utf8() }).sum()
 }
 
 /// The words of `line`: what is between its spaces.
@@ -53,4 +60,25 @@ pub fn pad_start(text: Str, width: Int) -> Str {
 
 fn spaces(n: Int) -> Str {
     (0..max(n, 0)).iter().map(fn(_) { " " }).to_list().join("")
+}
+
+test "lines are cut, and safe for a terminal" {
+    let body = bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast")
+    assert_eq(text_lines(body, 6), ["a b?[3", "line 2", "?", "last"])
+}
+
+test "cut counts characters, not bytes" {
+    assert_eq(cut("né{char(10)}xyz", 4), "n??x")
+    assert_eq(cut("ab", 4), "ab")
+    assert_eq(cut("ab", 0), "")
+}
+
+test "words are what is between spaces" {
+    assert_eq(words("  todo add  milk "), ["todo", "add", "milk"])
+    assert_eq(words(" "), [])
+}
+
+test "padding fills up to a width, and never cuts" {
+    assert_eq([pad_end("ab", 4), pad_end("abcde", 4)], ["ab  ", "abcde"])
+    assert_eq([pad_start("12", 4), pad_start("12345", 4)], ["  12", "12345"])
 }

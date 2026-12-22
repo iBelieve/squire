@@ -7,10 +7,20 @@
 use squire:clock/Clock
 use squire:lang/Compiler
 use squire:launch/Launcher
-use @/files/name_of
+use @/args/one
+use @/files/{last_name, name_of}
 use @/place/Place
-use pure/{Import, instance_name, links_for, one, short, wasm_name}
-use terminal/pad_end
+use terminal/{cut, pad_end}
+
+// The interfaces the shell passes on to what it starts, when they import
+// them.
+let GIVES = ["squire:console/console@0.1.0", "squire:clock/clock@0.1.0", "squire:random/entropy@0.1.0"]
+
+// The longest name of an instance, but for the number after it.
+let MAX_NAME = 48
+
+// The most characters of a component's error `run` prints.
+let MAX_ERROR = 1000
 
 /// What the shell spawned, to stop. A handle is all that keeps an instance
 /// whose `run` is over (and its memory).
@@ -50,11 +60,16 @@ fn Spawned.forget_done(self) {
 pub fn run(place: Place, spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
     spawned.forget_done()
     let (instance, name, line) = start(place, args)?
-    let end = match instance.run(argv(name, args)) {
+    Ok([line, end_line(name, instance.run(argv(name, args)))])
+}
+
+// How the `run` of the instance `name` ended. Its error is its own words:
+// they are cut, and cannot start a line that looks like the shell's.
+fn end_line(name: Str, end: Result<Nil, Str>) -> Str {
+    match end {
         Ok(_) => "{name} finished",
-        Err(e) => "{name} failed: {e}",
+        Err(e) => "{name} failed: {cut(e, MAX_ERROR)}",
     }
-    Ok([line, end])
 }
 
 /// Start the component in a file, and leave its `run` in the background.
@@ -77,8 +92,7 @@ fn start(place: Place, args: List<Str>) -> Result<(Instance, Str, Str), Str> {
     let before = Clock.now()
     let file_name = name_of(file, args[0])
     let component = Component.compile(file_name, wasm)?
-    let imports = component.imports().iter().map(fn(i) { Import { name: i.name, interface: i.interface } }).to_list()
-    let links = links_for(imports)?
+    let links = links_for(component.imports())?
     let name = instance_name(file_name, Launcher.instances().iter().map(fn(i) { i.name }).to_list())
     let instance = Instance.start(name, component, links)?
     let given = if links.len() == 0 { "no links" } else { links.iter().map(fn(l) { short(l) }).to_list().join(", ") }
@@ -144,4 +158,109 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 
 fn ms_since(before: U64) -> U64 {
     (Clock.now() - before) / u64(1_000_000)
+}
+
+// The links to give a component with `imports`, by the names it gives
+// them: every import, if each is of one of the interfaces in `GIVES`. An
+// error names what else it wants. The interface decides, whatever the
+// component calls it.
+fn links_for(imports: List<ComponentImport>) -> Result<List<Str>, Str> {
+    let others = imports.iter().filter(fn(i) { !GIVES.contains(i.interface) })
+    let wants = others.map(fn(i) { short(i.interface) }).to_list()
+    if wants.len() > 0 {
+        return Err("it wants {wants.join(", ")}, and the shell gives only the console, the clock and entropy")
+    }
+    Ok(imports.iter().map(fn(i) { i.name }).to_list())
+}
+
+// `console` for `squire:console/console@0.1.0`.
+fn short(name: Str) -> Str {
+    last_name(name).split("@")[0]
+}
+
+// `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
+// build` saves the component, unless told.
+fn wasm_name(source: Str) -> Str {
+    "{without(source, ".sq")}.wasm"
+}
+
+// A name for an instance of the component in `file`, not among `taken`:
+// `hello` for `hello.wasm`, or `hello-2` and so on.
+fn instance_name(file: Str, taken: List<Str>) -> Str {
+    let plain = without(file, ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
+    let base = if plain.len() == 0 { "component" } else { plain.join("") }
+    var name = base
+    var n = 1
+    while taken.contains(name) {
+        n += 1
+        name = "{base}-{n}"
+    }
+    name
+}
+
+fn without(name: Str, ending: Str) -> Str {
+    if name.ends_with(ending) { name.byte_slice(0, name.byte_len() - ending.byte_len()) } else { name }
+}
+
+fn plain_char(c: Char) -> Char {
+    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }
+}
+
+let CONSOLE = "squire:console/console@0.1.0"
+let ZONES = "squire:storage/zones@0.1.0"
+
+fn import(name: Str, wants: Str) -> ComponentImport {
+    ComponentImport { name: name, interface: wants }
+}
+
+test "a component gets the console, the clock and entropy" {
+    assert_eq(links_for([]), Ok([]))
+    assert_eq(links_for([import(CONSOLE, CONSOLE)]), Ok([CONSOLE]))
+    // Whatever it calls them: the interface decides.
+    assert_eq(links_for([import("dice", "squire:random/entropy@0.1.0")]), Ok(["dice"]))
+}
+
+test "a component that wants anything else is refused" {
+    let why = "and the shell gives only the console, the clock and entropy"
+    assert_eq(links_for([import("console", ZONES)]), Err("it wants zones, {why}"))
+    let port = "squire:serial/port@0.1.0"
+    let greedy = [import(CONSOLE, CONSOLE), import(ZONES, ZONES), import(port, port)]
+    assert_eq(links_for(greedy), Err("it wants zones, port, {why}"))
+}
+
+test "an instance's name is free and plain" {
+    let taken = ["hello", "hello-2"]
+    assert_eq(instance_name("hello.wasm", []), "hello")
+    assert_eq(instance_name("hello.wasm", taken), "hello-3")
+    assert_eq(instance_name("my app!.wasm", []), "my_app_")
+    assert_eq(instance_name(".wasm", []), "component")
+    let long = (0..60).iter().map(fn(_) { "é" }).to_list().join("")
+    assert_eq(instance_name(long, []).byte_len(), MAX_NAME)
+}
+
+test "a build is saved next to its source" {
+    assert_eq([wasm_name("fib.sq"), wasm_name("dir/notes")], ["fib.wasm", "dir/notes.wasm"])
+}
+
+test "a component's error stays on its line, and is cut" {
+    assert_eq(end_line("a", Ok(nil)), "a finished")
+    assert_eq(end_line("a", Err("x\r\nFiles> ls")), "a failed: x??Files> ls")
+    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { u8('x') }).to_list()).utf8().unwrap_or("")
+    assert_eq(end_line("a", Err(long)).byte_len(), "a failed: ".byte_len() + MAX_ERROR)
+}
+
+test "what follows the file goes to the component, after its name" {
+    assert_eq(argv("hello-2", ["hello.wasm", "a", "b"]), ["hello-2", "a", "b"])
+}
+
+test "commands about components say how they are used" {
+    let place = Place()
+    let spawned = Spawned()
+    assert_eq(run(place, spawned, []), Err("give it a component's file"))
+    assert_eq(stop(spawned, []), Err("takes an instance's name"))
+    assert_eq(stop(spawned, ["a"]), Err("you spawned no a that still runs"))
+    let usage = Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
+    for args in [["build"], ["make", "a.sq"], ["build", "a.sq", "b.wasm", "c"]] {
+        assert_eq(build(place, args), usage)
+    }
 }

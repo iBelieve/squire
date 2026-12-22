@@ -80,3 +80,37 @@ pub fn Url.request(self) -> Bytes {
     ]
     bytes(lines.join("\r\n"))
 }
+
+test "a URL is taken apart" {
+    assert_eq(Url.parse("https://Example.com")?, Url { host: "example.com", port: 443, path: "/" })
+    assert_eq(Url.parse("https://h?q/r")?, Url { host: "h", port: 443, path: "/?q/r" })
+    assert_eq(
+        Url.parse("https://squire.test:8443/a/b?c=d#frag")?,
+        Url { host: "squire.test", port: 8443, path: "/a/b?c=d" },
+    )
+}
+
+test "a URL it cannot get is refused" {
+    for (url, why) in [
+        ("http://example.com", "only https:// URLs"),
+        ("example.com", "only https:// URLs"),
+        ("https://", "no host"),
+        ("https://u@h/", "no user names in URLs"),
+        ("https://h:x/", "a bad port"),
+        ("https://h:65536/", "a bad port"),
+        ("https://h:1:2/", "a bad port"),
+        ("https://h/a b", "spaces or control characters in the path"),
+    ] {
+        assert_eq(Url.parse(url), Err("{url}: {why}"))
+    }
+}
+
+test "a request names the host, and a port that is not 443" {
+    let rest = "User-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    for (url, start) in [
+        ("https://squire.test:8443/hello", "GET /hello HTTP/1.1\r\nHost: squire.test:8443"),
+        ("https://squire.test", "GET / HTTP/1.1\r\nHost: squire.test"),
+    ] {
+        assert_eq(Url.parse(url)?.request().utf8(), Some("{start}\r\n{rest}"))
+    }
+}

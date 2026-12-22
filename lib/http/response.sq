@@ -303,3 +303,119 @@ fn parse_hex(text: Str) -> Result<Int, Str> {
 fn digit(c: Char) -> Int {
     if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
 }
+
+/// For the tests: the response in `chunks`, given one at a time, of which
+/// it keeps `most` bytes.
+fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> {
+    let reader = ResponseReader(most)
+    for chunk in chunks {
+        reader.add(Some(bytes(chunk)))?
+    }
+    if !reader.is_done() {
+        reader.add(None)?
+    }
+    Ok(reader.response())
+}
+
+/// For the tests: `text`, cut at every character.
+fn cut(text: Str) -> List<Str> {
+    text.chars().map(fn(c) { str(c) }).to_list()
+}
+
+let SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
+let CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
+
+test "a body of a known length, however it is cut" {
+    for chunks in [[SIZED], cut(SIZED)] {
+        assert_eq(read(chunks, 1000)?, Response {
+            status: 200,
+            reason: "OK",
+            headers: [("content-length", "5"), ("x-a", "b")],
+            body: bytes("hello"),
+            truncated: false,
+        })
+    }
+    assert(!read([SIZED], 5)?.truncated, "all of it fits")
+}
+
+test "a header is found by its name in lower case" {
+    let response = read([SIZED], 5)?
+    assert_eq(response.header("x-a"), Some("b"))
+    assert_eq(response.header("x-b"), None)
+}
+
+test "a body in chunks, however it is cut" {
+    for chunks in [[CHUNKED], cut(CHUNKED)] {
+        assert_eq(read(chunks, 1000)?.body.utf8(), Some("hello world"))
+    }
+    let zeros = "0000000000000000005\r\nhello\r\n00000000000000000000\r\n"
+    let response = read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{zeros}"], 1000)?
+    assert_eq(response.body.utf8(), Some("hello"))
+}
+
+test "a body that ends with the connection" {
+    let response = read(["HTTP/1.0 404 Not Found\r\n\r\nnope", "!"], 1000)?
+    assert_eq((response.status, response.reason), (404, "Not Found"))
+    assert_eq(response.body.utf8(), Some("nope!"))
+    assert_eq(read(["HTTP/1.1 200\r\n\r\n"], 1000)?.body.len(), 0)
+}
+
+test "a body is cut at the most it keeps" {
+    let many = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
+    for (sent, most) in [
+        ("Content-Length: 10\r\n\r\n0123456789", 4),
+        ("\r\n01234", 4),
+        ("Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n", 7),
+        ("Transfer-Encoding: chunked\r\n\r\n{many}", 1999),
+    ] {
+        let reader = ResponseReader(most)
+        reader.add(Some(bytes("HTTP/1.1 200 OK\r\n{sent}")))?
+        assert(reader.is_done(), "it wants no more")
+        let response = reader.response()
+        assert_eq((response.body.len(), response.truncated), (most, true))
+    }
+}
+
+test "what a terminal should not see is replaced" {
+    let esc = char(27)
+    let head = "HTTP/1.1 200 {esc}]0;hi{char(7)}é\r\nContent-Length: 0\r\nA{esc}: {esc}[1m\r\n\r\n"
+    let response = read([head], 10)?
+    assert_eq(response.reason, "?]0;hi??")
+    assert_eq(response.headers, [("content-length", "0"), ("a?", "?[1m")])
+}
+
+test "a broken response is an error" {
+    let head = "HTTP/1.1 200 OK\r\n"
+    let chunks = "{head}Transfer-Encoding: chunked\r\n\r\n"
+    for (sent, why) in [
+        ("SSH-2.0\r\n\r\n", "not an HTTP response: SSH-2.0"),
+        (head, "the connection closed before the response's headers ended"),
+        ("HTTP/1.1 OK\r\n", "a bad status line: HTTP/1.1 OK"),
+        ("HTTP/1.1 99999 OK\r\n", "a bad status line: HTTP/1.1 99999 OK"),
+        ("HTTP/1.1 -1 OK\r\n", "a bad status line: HTTP/1.1 -1 OK"),
+        ("{head}Content-Length: 9\r\n\r\nshort", "the connection closed in the middle of the body"),
+        ("{head}Content-Length: -1\r\n\r\n", "a bad Content-Length: -1"),
+        ("{head}Content-Length: x\r\n\r\n", "a bad Content-Length: x"),
+        ("{chunks}5\r\nab", "the connection closed in the middle of the body"),
+        ("{chunks}5\r\nabcdefg\r\n", "a chunk longer than its size"),
+        ("{chunks}xyz\r\n", "a bad chunk size: xyz"),
+        ("{chunks}\r\n", "a bad chunk size: "),
+        ("{chunks}fffffffffffffffe\r\nX", "a chunk too big: fffffffffffffffe"),
+        ("{chunks}7fffffffffffffe\r\nX", "the connection closed in the middle of the body"),
+    ] {
+        assert_eq(read([sent], 100), Err(why))
+    }
+}
+
+test "headers that never end are an error" {
+    let reader = ResponseReader(100)
+    reader.add(Some(bytes("HTTP/1.1 200 OK\r\n")))?
+    let line = bytes("X: 0123456789012345678901234567890123456789012345678901234567890123456789\r\n")
+    var result: Result<Nil, Str> = Ok(nil)
+    var lines = 0
+    while result == Ok(nil) && lines < 2000 {
+        result = reader.add(Some(line))
+        lines += 1
+    }
+    assert_eq(result, Err("the response's headers are too long"))
+}

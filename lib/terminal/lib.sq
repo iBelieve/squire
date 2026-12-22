@@ -2,4 +2,4 @@
 // reach a terminal, so this one works on bytes and text: the program hands
 // each byte it receives to an `Editor`, and sends what that says to show.
 pub use @/editor/{Edit, Editor}
-pub use @/text/{decode, pad_end, pad_start, printable, text_lines, words}
+pub use @/text/{cut, decode, pad_end, pad_start, printable, text_lines, words}

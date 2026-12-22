@@ -14,17 +14,19 @@
 //
 // The commands are in files of their own: storage (files.sq, with the
 // shell's place in it in place.sq), components (components.sq), the
-// language's REPL (repl.sq) and other services (services.sq). What only
-// computes is a library, for its tests (pure/).
+// language's REPL (repl.sq) and other services (services.sq).
 use squire:clock/Clock
 use squire:serial/Port
+use @/args/one
 use @/components/{Spawned, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/repl/{Conversation, Entered}
 use @/services/{fetch, random, todo_list}
-use pure/{hours, one}
 use terminal/{Edit, Editor, words}
+
+// The most it gathers before it writes, in bytes.
+let MAX_WRITE = 4096
 
 // How many reads in a row may fail before the shell gives up.
 let MAX_FAILURES = 3
@@ -112,8 +114,8 @@ fn write(text: Str) {
 
 // Take the bytes `typed`.
 fn Shell.take(self, editor: Editor, typed: Bytes) {
-    // What to send to the terminal, gathered into as few writes as can be:
-    // each call to the driver waits its turn for the CPU.
+    // What to send to the terminal, gathered into few writes: each call to
+    // the driver waits its turn for the CPU.
     var out = StrBuilder()
     for byte in typed {
         match editor.feed(byte) {
@@ -131,7 +133,11 @@ fn Shell.take(self, editor: Editor, typed: Bytes) {
                 out.push("\r\n")
                 write(replace(out, StrBuilder()).to_str())
                 for shown in self.enter(line) {
-                    out.push("{shown}\r\n")
+                    out.push(shown)
+                    out.push("\r\n")
+                    if out.byte_len() > MAX_WRITE {
+                        write(replace(out, StrBuilder()).to_str())
+                    }
                 }
                 out.push(self.prompt())
             }
@@ -220,4 +226,46 @@ fn nothing(result: Result<Nil, Str>) -> Result<List<Str>, Str> {
 fn Shell.start_repl(self) -> Result<List<Str>, Str> {
     self.repl = Some(Conversation.open()?)
     Ok(["Squire language. :help for help, :quit to go back to the shell."])
+}
+
+// How long `ns` nanoseconds are, as hours, minutes and seconds.
+fn hours(ns: U64) -> Str {
+    let seconds = int(ns / u64(1_000_000_000))
+    "{seconds / 3600}:{two_digits(seconds / 60 % 60)}:{two_digits(seconds % 60)}"
+}
+
+fn two_digits(n: Int) -> Str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+fn new_shell() -> Shell {
+    Shell { place: Place(), spawned: Spawned(), repl: None }
+}
+
+test "without storage the prompt is the shell's name" {
+    assert_eq(new_shell().prompt(), "squire> ")
+}
+
+test "a line is a command and its words" {
+    let shell = new_shell()
+    assert_eq(shell.enter("  echo  hello,   squire "), ["hello, squire"])
+    assert_eq(shell.enter(""), [])
+    assert_eq(shell.enter("frob x"), ["unknown command: frob (try help)"])
+    assert_eq(shell.enter("help"), HELP)
+}
+
+test "a command that fails says which it is" {
+    let shell = new_shell()
+    assert_eq(shell.enter("fetch"), ["fetch: takes one URL"])
+    assert_eq(shell.enter("stop hello"), ["stop: you spawned no hello that still runs"])
+}
+
+test "every command in STORAGE_COMMANDS is one" {
+    for verb in STORAGE_COMMANDS {
+        assert(HELP.iter().any(fn(line) { line.starts_with("  {verb} ") }), "help has no {verb}")
+    }
+}
+
+test "uptime is hours, minutes and seconds" {
+    assert_eq(hours(u64(3_725_000_000_000)), "1:02:05")
 }

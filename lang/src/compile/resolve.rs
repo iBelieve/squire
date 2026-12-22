@@ -163,7 +163,7 @@ impl Resolver {
                     self.expr(value);
                 }
             }
-            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(e),
         }
     }
 

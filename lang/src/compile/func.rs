@@ -1184,7 +1184,7 @@ impl FnGen {
         let _ = stmt;
         note(|| coverage::stmt(kind).into());
         match kind {
-            StmtKind::Expr(e) => self.expr(c, e)?,
+            StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
             StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;

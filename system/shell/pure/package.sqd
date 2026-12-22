@@ -1,4 +1,0 @@
-// The parts of the shell that only compute. They are a library of their
-// own so that the tests can run them without a system around them
-// (lang/packages/shell).
-package: "squire:shell-pure@0.1.0"

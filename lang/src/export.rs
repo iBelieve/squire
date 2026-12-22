@@ -206,6 +206,34 @@ pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
     Some(out)
 }
 
+/// [`code_tokens`] without those of `test` blocks, which are not in what
+/// the file builds to: what the program itself calls.
+pub(crate) fn program_tokens(body: &str) -> Option<Vec<Token>> {
+    let tokens = code_tokens(body)?;
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
+            Tok::Ident(word)
+                if depth == 0
+                    && &**word == "test"
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Str(_)))
+                    && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::LBrace)) =>
+            {
+                i = closing(&tokens, i + 2).map_or(tokens.len(), |end| end + 1);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    Some(out)
+}
+
 /// The index of the token that closes the bracket opening at `open`.
 fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0;

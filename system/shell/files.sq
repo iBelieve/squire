@@ -1,10 +1,11 @@
 // The commands that browse and edit storage, in the shell's folder. Each
 // returns the lines to print.
+use @/args/{number, one}
 use @/place/Place
-use pure/{last_name, number, one}
 use terminal/{pad_end, pad_start, text_lines}
 
-// The most bytes `cat` prints.
+// The most bytes `cat` prints. The serial port is for ASCII, so any other
+// character shows as `?`.
 let MAX_CAT = 4096
 
 pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -92,4 +93,31 @@ pub fn name_of(file: File, path: Str) -> Str {
         Ok(name) => name,
         Err(_) => last_name(path),
     }
+}
+
+/// The last name in `path`.
+pub fn last_name(path: Str) -> Str {
+    let names = path.split("/")
+    names[names.len() - 1]
+}
+
+test "a folder's entries line up" {
+    assert_eq(entry_line(Entry { name: "apps", kind: Folder }), "apps/")
+    let file = Entry { name: "readme.txt", kind: File(FileInfo { size: u64(562), versions: u32(3) }) }
+    assert_eq(entry_line(file), "readme.txt                     562 bytes  v3")
+}
+
+test "the last name in a path" {
+    assert_eq([last_name("dir/notes"), last_name("notes")], ["notes", "notes"])
+}
+
+test "commands on files say how they are used" {
+    let place = Place()
+    assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
+    assert_eq(cat(place, []), Err("takes a file"))
+    assert_eq(write(place, []), Err("takes a file and its text"))
+    assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
+    assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
+    assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
+    assert_eq(cat(place, ["a"]), Err("there is no storage"))
 }

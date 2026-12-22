@@ -123,3 +123,17 @@ pub fn Place.rename(self, from: Str, to: Str) -> Result<Nil, Str> {
 fn Place.top(self) -> Result<Int, Str> {
     if self.steps.len() == 0 { Err("there is no storage") } else { Ok(self.steps.len() - 1) }
 }
+
+test "without storage there is no path, and no way to go" {
+    let place = Place()
+    assert_eq(place.path(), None)
+    assert_eq(place.cd(["apps"]), Err("there is no storage"))
+    assert_eq(place.cd([".."]), Err("this is the top of the zone"))
+    assert_eq(place.cd(["a", "b"]), Err("takes at most one path"))
+}
+
+test "only the three kinds of zone are zones" {
+    for args in [[], ["app"], ["home"], ["user", "a"], ["app", "a", "b"]] {
+        assert_eq(Place().go_to_zone(args), Err("the zones are user, system, and app NAME"))
+    }
+}

@@ -37,15 +37,14 @@ pub fn Conversation.cancel(self) {
 
 /// Take a typed `line`.
 pub fn Conversation.enter(self, line: Str) -> Entered {
-    let start = self.pending == ""
     let command = line.trim()
-    if start && (command == ":quit" || command == ":q") {
+    if self.pending == "" && (command == ":quit" || command == ":q") {
         return Quit([])
     }
-    if start && command == "" {
+    if self.pending == "" && command == "" {
         return Show([])
     }
-    let source = if start { line } else { "{self.pending}\n{line}" }
+    let source = gathered(self.pending, line)
     self.pending = ""
     match self.session.eval(source) {
         Ok(Incomplete) => {
@@ -67,4 +66,16 @@ fn Conversation.start_again(self, why: Str) -> Entered {
         }
         Err(e) => Quit([gone, "cannot start a new session: {e}"]),
     }
+}
+
+// The unfinished code `pending` with `line` after it.
+fn gathered(pending: Str, line: Str) -> Str {
+    if pending == "" { line } else { "{pending}\n{line}" }
+}
+
+test "lines gather with newlines" {
+    assert_eq(gathered("", "[1,"), "[1,")
+    assert_eq(gathered("[1,", "2]"), "[1,\n2]")
+    // An empty line ends unfinished code: the source ends in a newline.
+    assert_eq(gathered("[1,", ""), "[1,\n")
 }

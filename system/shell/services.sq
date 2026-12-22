@@ -2,7 +2,7 @@
 use squire:net/Http
 use squire:random/Entropy
 use squire:todo/Todos
-use pure/number
+use @/args/number
 use terminal/text_lines
 
 // The most bytes `random` prints, and how many a line.
@@ -15,26 +15,36 @@ let WIDTH = 100
 
 /// `random [N]`: N bytes from the entropy device, in hex.
 pub fn random(args: List<Str>) -> Result<List<Str>, Str> {
+    Ok(hex_lines(Entropy.read(random_count(args)?)?))
+}
+
+fn random_count(args: List<Str>) -> Result<U32, Str> {
     let count = number(args.get(0).unwrap_or("16")).unwrap_or(u32(0))
     if count < 1 || count > MAX_RANDOM {
         return Err("takes a count of 1 to {MAX_RANDOM}")
     }
-    let random = Entropy.read(count)?
-    Ok(random.chunks(RANDOM_WIDTH).map(fn(line) { line.hex() }).to_list())
+    Ok(count)
+}
+
+fn hex_lines(random: Bytes) -> List<Str> {
+    random.chunks(RANDOM_WIDTH).map(fn(line) { line.hex() }).to_list()
 }
 
 /// `fetch URL`: GET an `https` address, and print the start of the answer.
 /// It reaches the hosts the shell was granted, and nothing else.
 pub fn fetch(url: Str) -> Result<List<Str>, Str> {
-    let response = Http.get(url)?
+    Ok(page(Http.get(url)?))
+}
+
+fn page(response: Response) -> List<Str> {
     let cut = if response.truncated { ", cut short" } else { "" }
     let status = "{response.status} {response.reason} ({response.body.len()} bytes{cut})"
     let lines = text_lines(response.body, WIDTH)
     let shown = [status] + lines.iter().take(MAX_LINES).to_list()
     if lines.len() > MAX_LINES {
-        return Ok(shown + ["({lines.len() - MAX_LINES} more lines)"])
+        return shown + ["({lines.len() - MAX_LINES} more lines)"]
     }
-    Ok(shown)
+    shown
 }
 
 /// `todo`, `todo add TEXT` or `todo done N`: the to-do list. Every function
@@ -61,4 +71,40 @@ fn usage() -> Result<List<Str>, Str> {
 fn item_line(item: Item) -> Str {
     let mark = if item.done { "x" } else { " " }
     "[{mark}] {item.id} {item.text}"
+}
+
+test "random takes 1 to 256 bytes, and 16 if not told" {
+    assert_eq(random_count([]), Ok(u32(16)))
+    assert_eq(random_count(["256"]), Ok(MAX_RANDOM))
+    for bad in ["0", "257", "x"] {
+        assert_eq(random_count([bad]), Err("takes a count of 1 to 256"))
+    }
+}
+
+test "random bytes print in hex, 32 to a line" {
+    let lines = hex_lines(bytes((0..40).iter().map(fn(i) { u8(i) }).to_list()))
+    assert_eq(lines.len(), 2)
+    assert_eq(lines[0].byte_len(), 64)
+    assert_eq(lines[1], "2021222324252627")
+}
+
+fn response(body: Str, truncated: Bool) -> Response {
+    Response { status: u16(200), reason: "OK", headers: [], body: bytes(body), truncated: truncated }
+}
+
+test "fetch prints the status and the start of the page" {
+    let body = (1..26).iter().map(fn(i) { "line {i}\n" }).to_list().join("")
+    let lines = page(response(body, false))
+    assert_eq(lines.len(), 22)
+    assert_eq([lines[0], lines[1], lines[21]], ["200 OK (191 bytes)", "line 1", "(5 more lines)"])
+    assert_eq(page(response("a\tb", true)), ["200 OK (3 bytes, cut short)", "a b"])
+}
+
+test "todo shows what is done, and how it is used" {
+    let item = Item { id: u32(1), text: "buy milk", done: false }
+    assert_eq(item_line(item), "[ ] 1 buy milk")
+    assert_eq(item_line(Item { done: true, ..item }), "[x] 1 buy milk")
+    for args in [["frob"], ["done"], ["done", "x"], ["done", "1", "2"]] {
+        assert_eq(todo_list(args), usage())
+    }
 }

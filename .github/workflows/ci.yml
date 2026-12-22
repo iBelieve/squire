@@ -70,6 +70,9 @@ jobs:
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p web-printer -p rogue-driver -p wasi-adapter
+      - name: Squire code
+        # Its `test` blocks, each interpreted and compiled.
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
         run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p web-printer -p rogue-driver -p wasi-adapter

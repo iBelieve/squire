@@ -61,7 +61,7 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, Expr, FnDef, Holds, Mutable, StmtKind, TypeBody, UnOp};
+use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -244,6 +244,81 @@ pub fn world_module(
         },
     )?;
     Ok(linked)
+}
+
+/// Compile the last of `blocks` (all checked by `checker`, which recorded
+/// them) to run its `tests`: a core module like a program's ([`module`]),
+/// but instead of `run` it exports [`test_export`]`(i)` for each test,
+/// which sets the file's `let`s and `var`s and then runs that test, each
+/// in an instance of its own.
+///
+/// `imports` are those of the file's world. Nothing stands in for one, so
+/// calling it fails the test, but a top-level `let` that needs one (a
+/// driver's device) only stays unset: see [`crate::testing`].
+pub(crate) fn test_module(
+    checker: &Checker,
+    blocks: &[Block],
+    tests: &[&Stmt],
+    imports: &[TestImport],
+) -> Result<Vec<u8>, String> {
+    let rec = checker.recorded().expect("recording");
+    let all: Vec<&Block> = blocks.iter().collect();
+    let mut c = Compiler::new(checker, rec, &all);
+    let missing = c.missing_imports(imports);
+    let file = blocks.last().expect("the file");
+    let lets = crate::testing::lets(file);
+    c.define_globals(&lets);
+    let mut setup = Parts::default();
+    for stmt in lets {
+        let mut one = c.parts(&[stmt], "let")?;
+        if let Some(missing) = missing {
+            for part in &mut one.funcs {
+                *part = c.unless_missing(*part, missing)?;
+            }
+        }
+        setup.extend(one);
+    }
+    let end = c.drop_part()?;
+    for (i, test) in tests.iter().enumerate() {
+        let mut parts = setup.clone();
+        parts.extend(c.parts(&[*test], &format!("test.{i}"))?);
+        parts.funcs.extend(end);
+        let suspends = parts.suspends;
+        let main = c.join(&format!("test.{i}"), parts);
+        c.run_export(&test_export(i), main, suspends);
+    }
+    while let Some(job) = c.jobs.pop() {
+        c.generate(job)?;
+    }
+    c.m.finish()
+}
+
+/// The export of a [`test_module`] that runs test `i`, of `run`'s type.
+pub fn test_export(i: usize) -> String {
+    format!("test-{i}")
+}
+
+/// An import of a file's world, for [`test_module`]: what it takes and
+/// gives, and the error calling it is.
+pub(crate) struct TestImport {
+    pub params: Vec<Ty>,
+    pub result: Ty,
+    pub error: String,
+}
+
+/// The functions a program's top-level statements are compiled to, to be
+/// called in turn, and whether one can suspend.
+#[derive(Clone, Default)]
+struct Parts {
+    funcs: Vec<u32>,
+    suspends: bool,
+}
+
+impl Parts {
+    fn extend(&mut self, more: Parts) {
+        self.funcs.extend(more.funcs);
+        self.suspends |= more.suspends;
+    }
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The
@@ -477,18 +552,32 @@ impl<'a> Compiler<'a> {
     /// `run` export calls it, returning what it threw as its error.
     fn program(&mut self, program: &Block) -> Result<(), String> {
         let main = self.main(program, true)?;
-        self.run_export(main);
+        self.run_export("run", main, self.main_suspends);
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
         }
         Ok(())
     }
 
-    /// `main`, running the program's top-level statements, and then, if
-    /// `drop_globals` (the program ends there), dropping what its globals
-    /// hold.
+    /// `main`, running the program's top-level statements (its tests are
+    /// left out), and then, if `drop_globals` (the program ends there),
+    /// dropping what its globals hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
-        for stmt in &program.stmts {
+        let is_test = |s: &&Stmt| matches!(s.kind, StmtKind::Test(..));
+        let stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        self.define_globals(&stmts);
+        let mut parts = self.parts(&stmts, "main")?;
+        // Then what the globals hold drops.
+        if drop_globals {
+            parts.funcs.extend(self.drop_part()?);
+        }
+        self.main_suspends |= parts.suspends;
+        Ok(self.join("main", parts))
+    }
+
+    /// The globals the top-level statements `stmts` define.
+    fn define_globals(&mut self, stmts: &[&Stmt]) {
+        for stmt in stmts {
             let names = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
                 StmtKind::Unpack(pattern, _) => pattern.names(),
@@ -520,52 +609,66 @@ impl<'a> Compiler<'a> {
                 self.global_set.insert(name.clone(), set);
             }
         }
-        self.consts = constants(program);
+        self.consts = constants(stmts);
         self.consts
             .retain(|name, _| self.globals[name].1.width().is_some());
+    }
+
+    /// Functions running `stmts`, top-level statements, named after `name`.
+    fn parts(&mut self, mut stmts: &[&Stmt], name: &str) -> Result<Parts, String> {
         // The top-level statements share nothing but globals, so a long
         // program's go in several functions, which `main` calls in turn:
         // each statement's temporaries are locals, and a function can
         // have only so many.
         let main_ty = self.m.func_type(vec![], vec![]);
-        let mut parts = Vec::new();
-        let mut stmts = &program.stmts[..];
-        let mut suspends = false;
+        let mut parts = Parts::default();
         while !stmts.is_empty() {
             let part = self.m.add_func(main_ty);
             let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
-            f.name = format!("main.{}", parts.len() + 1);
+            f.name = format!("{name}.{}", parts.funcs.len() + 1);
             // A part that may hold code that suspends can.
             if stmts.iter().any(|s| f.stmt_has_sites(self, &s.kind)) {
                 f.begin_suspending();
             }
             let mut n = 0;
             while n < stmts.len() && f.locals() < MAIN_PART_LOCALS {
-                f.top_level(self, &stmts[n..n + 1])?;
+                f.top_level(self, std::slice::from_ref(stmts[n]))?;
                 n += 1;
             }
             stmts = &stmts[n..];
             if f.can_suspend() {
                 f.end_suspending(self, None)?;
-                suspends = true;
+                parts.suspends = true;
             }
             f.define(self, part)?;
-            parts.push(part);
+            parts.funcs.push(part);
         }
-        // Then what the globals hold drops.
-        if self.resources && drop_globals {
-            let part = self.m.add_func(main_ty);
-            let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
-            f.name = "main.drop".into();
-            f.drop_globals(self)?;
-            f.define(self, part)?;
-            parts.push(part);
+        Ok(parts)
+    }
+
+    /// A function dropping what the globals hold, if they can hold a
+    /// resource.
+    fn drop_part(&mut self) -> Result<Option<u32>, String> {
+        if !self.resources {
+            return Ok(None);
         }
+        let ty = self.m.func_type(vec![], vec![]);
+        let part = self.m.add_func(ty);
+        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+        f.name = "main.drop".into();
+        f.drop_globals(self)?;
+        f.define(self, part)?;
+        Ok(Some(part))
+    }
+
+    /// A function named `name` calling `parts` in turn.
+    fn join(&mut self, name: &str, parts: Parts) -> u32 {
+        let Parts { funcs, suspends } = parts;
         // Of the runtime's type, which `run_program` calls.
         let main = self.m.add_func(rt::ty::main_fn);
-        self.m.name_func(main, "main");
+        self.m.name_func(main, name);
         let mut code = Vec::new();
-        for (k, part) in parts.into_iter().enumerate() {
+        for (k, part) in funcs.into_iter().enumerate() {
             use wasm_encoder::{BlockType, Instruction as I};
             if !suspends {
                 code.push(I::Call(part));
@@ -592,9 +695,73 @@ impl<'a> Compiler<'a> {
         self.m.define_func(main, FuncBody::new([], &code));
         if suspends {
             self.m.declare(main);
-            self.main_suspends = true;
         }
-        Ok(main)
+        main
+    }
+
+    /// For [`test_module`], a function for each of `imports` that fails
+    /// with its error, and the global it sets to 1 first; none if there
+    /// are no imports.
+    fn missing_imports(&mut self, imports: &[TestImport]) -> Option<u32> {
+        use wasm_encoder::Instruction as I;
+        if imports.is_empty() {
+            return None;
+        }
+        let missing = self.m.add_global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            zero(ValType::I32),
+        );
+        self.m.name_global(missing, "test.missing");
+        for import in imports {
+            let params = import.params.iter().map(|t| self.val(t)).collect();
+            let result = self.val(&import.result);
+            let ty = self.m.func_type(params, vec![result]);
+            let index = self.m.add_func(ty);
+            let text = self.m.data(import.error.as_bytes());
+            let code = [
+                I::I32Const(1),
+                I::GlobalSet(missing),
+                I::I32Const(0),
+                I::I32Const(import.error.len() as i32),
+                I::ArrayNewData {
+                    array_type_index: rt::ty::bytes,
+                    array_data_index: text,
+                },
+                I::Call(rt::func::fail),
+                I::Unreachable,
+            ];
+            self.m.define_func(index, FuncBody::new([], &code));
+            self.host_imports.push(index);
+        }
+        Some(missing)
+    }
+
+    /// A function calling `part`, which fails if `part` does, unless it
+    /// failed by calling an import (see [`Self::missing_imports`]).
+    fn unless_missing(&mut self, part: u32, missing: u32) -> Result<u32, String> {
+        use wasm_encoder::{BlockType, Instruction as I};
+        let ty = self.m.func_type(vec![], vec![]);
+        let index = self.m.add_func(ty);
+        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+        f.name = "let.try".into();
+        let failed = f.local(reference(rt::ty::bytes));
+        f.guarded(self, failed, |f| {
+            f.emit(I::Call(part));
+            Ok(())
+        })?;
+        f.emit(I::GlobalGet(missing));
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.throw_first(failed);
+        f.close();
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalSet(missing));
+        f.define(self, index)?;
+        Ok(index)
     }
 
     /// A function of the runtime's type for `run_program` that calls
@@ -629,13 +796,14 @@ impl<'a> Compiler<'a> {
         AsTask { run, args, result }
     }
 
+    /// The export `name`, running `main`:
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
     /// lowers it: the arguments' address and length in, the result's
     /// address out.
-    fn run_export(&mut self, main: u32) {
+    fn run_export(&mut self, name: &str, main: u32, suspends: bool) {
         use wasm_encoder::{BlockType, Catch, Instruction as I};
         let run = self.m.add_func(rt::ty::run);
-        self.m.name_func(run, "run");
+        self.m.name_func(run, name);
         let bytes = ValType::Ref(RefType {
             nullable: true,
             heap_type: HeapType::Concrete(rt::ty::bytes),
@@ -652,7 +820,7 @@ impl<'a> Compiler<'a> {
             ),
         ];
         // A program that can suspend runs as tasks.
-        if self.main_suspends {
+        if suspends {
             code.extend([I::RefFunc(main), I::Call(rt::func::run_program)]);
         } else {
             code.push(I::Call(main));
@@ -665,7 +833,7 @@ impl<'a> Compiler<'a> {
             I::Call(rt::func::err_result),
         ]);
         self.m.define_func(run, FuncBody::new([], &code));
-        self.m.export_func("run", run);
+        self.m.export_func(name, run);
     }
 
     /// The function for the top-level function `name` with type arguments
@@ -1314,12 +1482,12 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 #[cfg(test)]
 mod tests;
 
-/// The top-level `let`s of `program` that are integer constants: an
+/// The top-level `let`s of a program (`stmts`) that are integer constants: an
 /// integer literal, defined once, with only definitions before it, so no
 /// code can read it before it has its value.
-fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
+fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
     let mut defined: HashMap<&str, usize> = HashMap::new();
-    for stmt in &program.stmts {
+    for stmt in stmts {
         let names = match &stmt.kind {
             StmtKind::Let(name, ..) => vec![name],
             StmtKind::Unpack(pattern, _) => pattern.names(),
@@ -1330,7 +1498,7 @@ fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
         }
     }
     let mut consts = HashMap::new();
-    for stmt in &program.stmts {
+    for stmt in stmts {
         match &stmt.kind {
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
             StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
