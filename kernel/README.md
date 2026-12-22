@@ -63,7 +63,7 @@ SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
 - **End-to-end test:** `../tools/qemu-test.sh` boots the kernel and the boot image in QEMU, types at the serial console, crashes a driver on purpose, checks the disk afterwards, and boots again from the same disk. The comment at the top of the script lists what it checks.
-- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, and checks that init gets through `system/boot.graph` with the serial driver running, and that the display shows what the serial console does. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
+- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, and checks that init gets through `system/boot.graph` with the serial driver and the shell running, though it has no disk or network card, and that the display shows what the serial console does. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

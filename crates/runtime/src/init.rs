@@ -13,6 +13,14 @@
 //! import left open, so taking a link out of the graph takes the capability
 //! away.
 //!
+//! A link can lead to an instance that is not there, though: the machine
+//! lacks the device it drives, or it failed to start. Its place is empty
+//! ([`squire_link::Callee::empty`]), and calls to it fail. What
+//! needs one that the machine cannot have is left out too, unless its import
+//! says that it is optional. Such an import can also be linked to nothing.
+//! What failed to start is as one that trapped: its users start, and those
+//! that say it is optional find that it is not there.
+//!
 //! Init is a task on the kernel's scheduler, and so is each instance it
 //! spawns: `spawn` runs an instance's `run` export in a task of its own,
 //! which outlives init's handle to the instance. Every instance alive is in
@@ -26,7 +34,7 @@
 //! kept across reboots: `keep-compiled` names the store.
 
 use crate::compiler::Compiler;
-use crate::instances::{Context, Loaded, Provided, Running, short_name};
+use crate::instances::{Context, Loaded, Outcome, Provided, Running, short_name};
 use crate::table::Table;
 use crate::{Budget, Guest, INIT, INSTANCES_MEMORY, Platform, console};
 use alloc::format;
@@ -58,7 +66,7 @@ mod bindings {
     });
 }
 
-use bindings::squire::init::kernel::{self, Link, OnTrap, Provider};
+use bindings::squire::init::kernel::{self, Link, OnTrap, Provider, Started};
 
 /// The most components init may hold at once.
 pub const MAX_COMPONENTS: usize = 64;
@@ -234,7 +242,7 @@ impl kernel::HostInstance for Init {
         component: Resource<Loaded>,
         links: Vec<Link>,
         on_trap: OnTrap,
-    ) -> Result<Result<Resource<Running>, String>> {
+    ) -> Result<Result<(Resource<Running>, Started), String>> {
         if self.instances.is_full() {
             return Ok(Err(format!("too many instances (at most {MAX_HANDLES})")));
         }
@@ -246,7 +254,7 @@ impl kernel::HostInstance for Init {
                     let found = self.context.platform.devices().iter().find(|d| d.name == device);
                     match found {
                         Some(device) => Provided::Device(device),
-                        None => return Ok(Err(format!("the kernel has no device called {device}"))),
+                        None => Provided::NoDevice(device),
                     }
                 }
                 Provider::Instance(instance) => {
@@ -259,15 +267,26 @@ impl kernel::HostInstance for Init {
                             provider.name
                         )));
                     }
-                    Provided::Instance(provider.callee.clone())
+                    provider.provided()
                 }
+                Provider::Nothing => Provided::Nothing,
             };
             providers.push((link.name, provider));
         }
         let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
         match self.context.start(name, loaded, providers, restart, 0).await? {
-            Ok(running) => self.instances.insert(running),
+            Ok((running, outcome)) => {
+                let started = match outcome {
+                    Outcome::Running => Started::Running,
+                    Outcome::Absent(why) => Started::Absent(why),
+                    Outcome::Failed(why) => Started::Failed(why),
+                };
+                Ok(self
+                    .instances
+                    .insert(running)?
+                    .map(|instance| (instance, started)))
+            }
             Err(e) => Ok(Err(e)),
         }
     }

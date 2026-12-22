@@ -22,6 +22,9 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+// Without a disk, its calls return errors.
+squire_optional::imports!("squire:block/block-device@0.1.0");
+
 use exports::squire::storage::files::{
     self, Entry, FileInfo, Guest as FilesGuest, GuestFile, GuestFolder, Kind, Version,
 };
