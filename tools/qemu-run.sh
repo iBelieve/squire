@@ -46,7 +46,9 @@ if [[ ! -x "$objcopy" ]]; then
     exit 1
 fi
 image="$kernel.bin"
-"$objcopy" -O binary "$kernel" "$image"
+# Renamed into place whole: tools/qemu-test.sh starts several of these at once.
+"$objcopy" -O binary "$kernel" "$image.$$"
+mv "$image.$$" "$image"
 
 boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
 disk="${SQUIRE_DISK:-$(dirname "$boot_image")/disk.img}"

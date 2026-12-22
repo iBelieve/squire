@@ -223,3 +223,31 @@ fn work(n: Str) {
     }
 }
 await at_once([fn() { await work("1") }, fn() { await work("2") }])
+---
+
+// Bodies and loops that end by leaving, whatever type their value has.
+fn last_return(x: Int) -> U32 {
+    await yield_now()
+    return u32(x)
+}
+fn branches_return(x: Int) -> Str {
+    await yield_now()
+    if x > 1 { return "big" } else { return "small" }
+}
+fn loop_leaves(xs: List<Int>) -> Float {
+    for x in xs.iter() {
+        await yield_now()
+        if x > 2 { return 1.5 } else { continue }
+    }
+    return 0.5
+}
+fn return_waits(x: Int) -> Str {
+    while true {
+        await yield_now()
+        if x > 1 { break }
+        return await branches_return(x)
+    }
+    return "done"
+}
+print(await last_return(7), await branches_return(2), await loop_leaves([1, 3]), await loop_leaves([1]))
+print(await return_waits(2), await return_waits(1))

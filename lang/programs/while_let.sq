@@ -207,3 +207,20 @@ for h in halves(20) {
     print("half", h)
 }
 print(halves(9).sum())
+---
+// A body that ends by leaving, whatever type its value has.
+fn step(n: Int) -> Option<Int> { if n < 5 { Some(n) } else { None } }
+fn leaves(limit: Int) -> Float {
+    var n = 0
+    while let Some(x) = step(n) {
+        await yield_now()
+        n += 1
+        if x > limit { return 1.5 } else { continue }
+    }
+    return 0.5
+}
+fn first() -> Str {
+    while let Some(x) = step(3) { return "got {x}" }
+    return "none"
+}
+print(await leaves(2), await leaves(9), first())

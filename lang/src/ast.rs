@@ -294,6 +294,20 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
+/// `fake Egress { ... }`: what stands in for an imported interface in a
+/// file's tests ([`crate::testing`]).
+#[derive(Debug)]
+pub struct Fake {
+    /// The interface, as the file calls it.
+    pub name: Rc<str>,
+    pub pos: Pos,
+    /// The line it ends on.
+    pub end: u32,
+    /// The state, types and functions in it, the functions named as they
+    /// are called (`Egress.connect`).
+    pub stmts: Vec<Stmt>,
+}
+
 /// A statement, where it starts and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
