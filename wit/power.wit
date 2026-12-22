@@ -1,0 +1,13 @@
+package squire:power@0.1.0;
+
+/// Turning the machine off and starting it again. A capability the kernel
+/// provides, like the launcher; init's graph gives it only to the shell.
+interface power {
+  /// Power the machine off once the work in the background is done, such as
+  /// saving compiled code, as pressing its power button does. This returns
+  /// right away. An error if the machine cannot.
+  off: func() -> result<_, string>;
+
+  /// The same, but start the machine again.
+  restart: func() -> result<_, string>;
+}

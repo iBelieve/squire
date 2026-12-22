@@ -47,11 +47,6 @@ pub fn init(button: Option<&PowerButton>) {
     BASE.store(base, Ordering::Relaxed);
 }
 
-/// Whether the machine has a power button the kernel found.
-pub fn present() -> bool {
-    BASE.load(Ordering::Relaxed) != 0
-}
-
 /// Whether the button was pressed since this last returned true.
 pub fn pressed() -> bool {
     let base = BASE.load(Ordering::Relaxed);

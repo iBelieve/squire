@@ -49,7 +49,8 @@
 #   reports the trap the instruction raised.
 # - bare: a machine with no network card and no disk. Init leaves their
 #   drivers out, the shell starts all the same, and `fetch` and `ls` say what
-#   is missing.
+#   is missing. Then `reboot` starts the machine again, and `shutdown` powers
+#   it off.
 #
 # Init and the services boot.graph starts come precompiled in the boot image
 # (Cranelift's code, compiled on the host); everything else is compiled on
@@ -442,8 +443,13 @@ bare_typist() {
     wait_for_line "ls: there is no storage" || return 0
     printf 'random 8\r'
     wait_for_match "^[0-9a-f]{16}\$" || return 0
+    printf 'reboot now\r'
+    wait_for_line "reboot: takes no arguments" || return 0
+    printf 'reboot\r'
+    wait_for_line "Squire shell. Type help for the commands." 2 || return 0
+    printf 'shutdown\r'
+    wait_for_line "shell: powering off once the work in the background is done" || return 0
     touch "$typing/done"
-    press_power_button
 }
 
 # The second boot's typing: the file saved in the first boot is there, and
@@ -578,7 +584,7 @@ expected_boot=(
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
 )
 
@@ -1153,9 +1159,15 @@ bare_machine() {
         "[init] shell-egress finished" \
         "[init] spawned shell" \
         "wasm: init finished"; do
-        has_line "$want" || fail "expected \"$want\""
+        has_line "$want" 2 || fail "expected \"$want\" in both boots"
     done
+    expect_in_order "hello from squire" \
+        "shell: restarting once the work in the background is done" "test run complete, restarting" \
+        "hello from squire" \
+        "shell: powering off once the work in the background is done" "test run complete, powering off"
     check_failures ""
+    ran=$(sed -nE 's/^ran ([0-9]+)s after init .*/\1/p' <<<"$serial" | tail -n 1)
+    ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: shutdown did not power it off"
 }
 
 # Boot the machines at the same time, and show what each did when it is done.

@@ -70,6 +70,7 @@ instance shell = shell
     http <- shell-http
     launcher <- kernel
     port <- pl011
+    power <- kernel
     repl <- lang
     todos <- todo
     zones <- store
