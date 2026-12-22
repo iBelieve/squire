@@ -14,11 +14,11 @@
 # part (its bindings and the WASI adapter) and what it loads is its
 # snapshot (about 8 MiB). tools/qemu-test.sh follows this graph right after
 # system/boot.graph, before the demos' spinners share the CPU.
-component virtio-rng = drivers/virtio-rng.wasm
+component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-4 = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng-4
-component pong = services/pong.wasm
+component pong = apps/pong.wasm
 instance ts-pong = pong
 component ts-hello-app = apps/ts-hello.wasm
 component wasi = system/wasi.wasm

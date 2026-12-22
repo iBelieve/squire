@@ -195,36 +195,37 @@ pub struct Options<'a> {
 }
 
 /// The console interface, which the kernel provides.
-const CONSOLE: &str = "squire:console/console@0.1.0";
+pub const CONSOLE: &str = "squire:console/console@0.1.0";
 
 /// The clock interface, which the kernel provides.
-const CLOCK: &str = "squire:clock/clock@0.1.0";
+pub const CLOCK: &str = "squire:clock/clock@0.1.0";
 
 /// The timer interface, which the kernel provides.
-const TIMER: &str = "squire:clock/timer@0.1.0";
+pub const TIMER: &str = "squire:clock/timer@0.1.0";
 
 /// The wall clock interface, which the kernel provides.
-const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+
 /// The launcher interface, which the kernel provides.
-const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
-const DEVICE: &str = "squire:hw/device@0.1.0";
+pub const DEVICE: &str = "squire:hw/device@0.1.0";
 
 /// The interfaces of a device's resources, which the kernel provides with
 /// [`DEVICE`]: a driver imports them too, and the device's link covers
 /// them.
-const DEVICE_TYPES: [&str; 2] = [MMIO, IRQ];
+pub const DEVICE_TYPES: [&str; 2] = [MMIO, IRQ];
 const MMIO: &str = "squire:hw/mmio@0.1.0";
 const IRQ: &str = "squire:hw/irq@0.1.0";
 
 /// The virtio device interface, which the kernel provides with a virtio
 /// device.
-const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
+pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 
 /// The interfaces of a virtio device's resources, which the kernel
 /// provides with [`VIRTIO_DEVICE`], as [`DEVICE_TYPES`] for [`DEVICE`].
-const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
+pub const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
 const DMA: &str = "squire:virtio/dma@0.1.0";
 const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
 
