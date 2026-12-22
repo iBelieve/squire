@@ -671,6 +671,14 @@ fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
     };
     let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
         .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    // Written only if it changed: the boot image is made again when a file
+    // that goes into it is newer.
+    if fs::read(out).is_ok_and(|old| old == joined) {
+        return Ok(());
+    }
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir)?;
+    }
     fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
 }
 

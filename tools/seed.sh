@@ -42,8 +42,8 @@ if [[ "${1:-}" == --verify ]]; then
     commit="$(sed -n 's/^commit //p' "$record")"
     # The source it was made from is the lexer in the commit on master that
     # added it, or for a new seed, the lexer as it is.
-    if git diff --quiet origin/master -- "$seed"; then
-        from="$(git log -1 --format=%H origin/master -- "$seed")"
+    if git diff --quiet origin/master -- "$seed" "$record"; then
+        from="$(git log -1 --format=%H origin/master -- "$seed" "$record")"
         git show "$from:lang/lexer/lexer.sq" >"$tree/lexer.sq"
     else
         from="this tree"
