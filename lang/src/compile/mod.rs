@@ -797,7 +797,7 @@ impl<'a> Compiler<'a> {
         }
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
-        let text = fn_text(&self.fns[name]);
+        let text = self.fns[name].shown();
         // The global names it: it is kept even if no code calls it.
         self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
@@ -1157,16 +1157,6 @@ impl<'a> Compiler<'a> {
     /// The type of field `field` of the closure environment `env`.
     pub fn env_field(&self, env: u32, field: u32) -> ValType {
         self.env_fields[&env][field as usize - 2]
-    }
-}
-
-/// How a function value prints, as in the interpreter: `fn name(a, b)`,
-/// or `fn(a, b)` for one without a name.
-pub fn fn_text(def: &crate::ast::FnDef) -> String {
-    let params: Vec<&str> = def.params.iter().map(|p| &*p.name).collect();
-    match &def.name {
-        Some(name) => format!("fn {}({})", crate::package::own_name(name), params.join(", ")),
-        None => format!("fn({})", params.join(", ")),
     }
 }
 

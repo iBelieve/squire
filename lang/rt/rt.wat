@@ -1006,6 +1006,14 @@
         (br $next)))
     (local.get $out))
 
+  ;; A copy of the bytes, as an array of just their length.
+  (func $bytes_items (param $b (ref null $buf)) (result (ref null $bytes))
+    (local $out (ref null $bytes))
+    (local.set $out (array.new_default $bytes (struct.get $buf $len (local.get $b))))
+    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
+    (local.get $out))
+
   ;; `list(b)`: a List<U8>.
   (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_int))
     (local $items (ref null $arr_int)) (local $i i32) (local $len i32)

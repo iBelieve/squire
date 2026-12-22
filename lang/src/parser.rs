@@ -75,6 +75,7 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, Syntax
         at: 0,
         nesting: 0,
         no_record: false,
+        locals: Vec::new(),
         shared,
     };
     let block = parser.stmts(&Tok::Eof)?;
@@ -90,6 +91,9 @@ struct Parser<'a> {
     /// Whether `Name {` starts a block, not a record: in the condition of
     /// an `if` or `while`, what a `for` loops over, what a `match` matches.
     no_record: bool,
+    /// The parameters and loop variables whose code this is: the only
+    /// names that may hide a built-in function's (see [`builtin_value`]).
+    locals: Vec<Rc<str>>,
     /// Whether other files can use what this one marks `pub`.
     shared: bool,
 }
@@ -557,7 +561,7 @@ impl Parser<'_> {
         }
         let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
-        let body = self.block()?;
+        let body = self.block_with(params.iter().map(|p| &p.name))?;
         // The closing brace is one byte.
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(FnDef {
@@ -570,6 +574,7 @@ impl Parser<'_> {
             body,
             source: self.source[start..end].into(),
             pos,
+            builtin: None,
         }))
     }
 
@@ -791,7 +796,7 @@ impl Parser<'_> {
         // is Nil.
         let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));
         let body = if need_body || *self.peek() == Tok::LBrace {
-            Some(self.block()?)
+            Some(self.block_with(params.iter().map(|p| &p.name))?)
         } else {
             None
         };
@@ -811,6 +816,7 @@ impl Parser<'_> {
                 body: body.unwrap_or_default(),
                 source: self.source[start..end].trim_end().into(),
                 pos,
+                builtin: None,
             }),
             has_body,
         ))
@@ -978,7 +984,11 @@ impl Parser<'_> {
         let no_record = std::mem::replace(&mut self.no_record, false);
         let mut args = Vec::new();
         while self.peek() != end {
-            args.push(self.expr()?);
+            let arg = self.expr()?;
+            args.push(match &arg.node {
+                Expr::Var(name) if !self.locals.contains(name) => builtin_value(arg),
+                _ => arg,
+            });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -986,6 +996,15 @@ impl Parser<'_> {
         self.expect(end)?;
         self.no_record = no_record;
         Ok(args)
+    }
+
+    /// A block whose code has the parameters or loop variable `names`.
+    fn block_with<'n>(&mut self, names: impl IntoIterator<Item = &'n Rc<str>>) -> Parsed<Block> {
+        let outer = self.locals.len();
+        self.locals.extend(names.into_iter().cloned());
+        let block = self.block();
+        self.locals.truncate(outer);
+        block
     }
 
     /// An expression where `Name {` starts a block, not a record.
@@ -1141,7 +1160,7 @@ impl Parser<'_> {
                 if awaited {
                     iter = At::new(iter.pos, Expr::Await(Box::new(iter)));
                 }
-                let mut body = self.block()?;
+                let mut body = self.block_with([&name])?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
                         0,
@@ -1370,6 +1389,7 @@ impl Parser<'_> {
                         at: 0,
                         nesting: self.nesting,
                         no_record: false,
+                        locals: self.locals.clone(),
                         shared: false,
                     };
                     // The string is closed: more lines cannot finish its code.
@@ -1412,6 +1432,55 @@ impl Parser<'_> {
             Expr::If(Box::new(cond), then, Some(Box::new(otherwise))),
         ))
     }
+}
+
+/// The argument `expr`, where the name of a built-in function is a
+/// function that calls it: `u32` in `xs.iter().map(u32)` is
+/// `fn(x) { u32(x) }`, which the checker, the interpreter and the compiler
+/// then take as any other. Only a parameter or a loop's variable can have
+/// a built-in function's name too ([`Parser::locals`]), and `expr` is not
+/// one.
+fn builtin_value(expr: At<Expr>) -> At<Expr> {
+    let Expr::Var(name) = &expr.node else {
+        return expr;
+    };
+    let Some(arity) = crate::builtins::arity_as_value(name) else {
+        return expr;
+    };
+    let (pos, name) = (expr.pos, name.clone());
+    // Names no program can write, so they hide none of its own.
+    let params: Vec<Rc<str>> = (0..arity).map(|i| format!("{name} {i}").into()).collect();
+    let var = |name: &Rc<str>| At::new(pos, Expr::Var(name.clone()));
+    let call = Expr::Call(
+        Box::new(var(&name)),
+        params.iter().map(var).collect(),
+        Default::default(),
+    );
+    let params = params.into_iter().map(|name| Param {
+        name,
+        ty: None,
+        own: false,
+    });
+    let def = FnDef {
+        name: None,
+        receiver: None,
+        generics: Vec::new(),
+        bounds: Vec::new(),
+        params: params.collect(),
+        ret: None,
+        body: Block {
+            stmts: vec![Stmt {
+                pos,
+                end: pos.line,
+                public: false,
+                kind: StmtKind::Expr(At::new(pos, call)),
+            }],
+        },
+        source: name.clone(),
+        pos,
+        builtin: Some(name),
+    };
+    At::new(pos, Expr::Fn(Rc::new(def)))
 }
 
 #[cfg(test)]
