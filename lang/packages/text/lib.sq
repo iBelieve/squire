@@ -1,0 +1,12 @@
+pub use @/ascii/parse/digits
+
+pub record Padded { text: Str, width: Int }
+
+pub fn Padded.show(self) -> Str {
+    let fill = (self.text.char_len()..self.width).iter().map(fn(_) { " " })
+    self.text + fill.to_list().join("") + "|"
+}
+
+pub fn shout(text: Str) -> Str { text + mark }
+
+let mark = "!"
