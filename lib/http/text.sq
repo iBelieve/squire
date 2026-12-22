@@ -33,5 +33,5 @@ pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
 }
 
 fn first(text: Str, n: Int) -> Str {
-    text.substring(0, min(n, text.char_len()))
+    text.substring(start: 0, end: min(n, text.char_len()))
 }

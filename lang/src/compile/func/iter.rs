@@ -121,12 +121,12 @@ impl FnGen {
                 _ => Err(format!("{name} is not an Iter here")),
             },
             Expr::Call(callee, args, new) => match (&callee.node, &*new.borrow()) {
-                (Expr::Var(name), None) => self.iter_call(c, e, name, None, args),
+                (Expr::Var(name), None) => self.iter_call(c, e, name, None, &args.all()),
                 _ => Err("this call cannot make an Iter".into()),
             },
             Expr::Method(receiver, _, args, chosen) => match chosen.borrow().clone() {
-                Callee::Method(method) => self.iter_call(c, e, &method, Some(receiver), args),
-                Callee::Static(f) => self.iter_call(c, e, &f, None, args),
+                Callee::Method(method) => self.iter_call(c, e, &method, Some(receiver), &args.all()),
+                Callee::Static(f) => self.iter_call(c, e, &f, None, &args.all()),
                 _ => Err("a trait's method cannot make an Iter (not yet)".into()),
             },
             _ => Err("only a call makes an Iter".into()),
@@ -141,7 +141,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Result<Rc<IterCall>, String> {
         let CalleeDef {
             def,
@@ -246,7 +246,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         f: &ClosureArg,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         self.inlining("a function")?;
         let Ty::Fn(params, ret, _) = &f.ty else {
@@ -451,7 +451,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
         // only its arguments.

@@ -6,7 +6,8 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Notes, Use, field_name, param_name,
+    type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -933,6 +934,8 @@ pub fn describe_as(
                             interface: interface.clone(),
                             name: "drop".into(),
                             params: vec![AbiType::Borrow(t)],
+                            names: vec!["self".into()],
+                            notes: Notes::default(),
                             result: None,
                             kind: FuncKind::Drop(t),
                             is_async: false,
@@ -978,6 +981,17 @@ pub fn describe_as(
                         f.name
                     ));
                 }
+                let params: Vec<String> = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| match kind {
+                        FuncKind::Method(_) if i == 0 => "self".into(),
+                        _ => param_name(&p.name),
+                    })
+                    .collect();
+                let docs = f.docs.contents.as_deref().unwrap_or_default();
+                let notes = Notes::read(docs, &params).map_err(|e| format!("{}: {e}", f.name))?;
                 let func = Func {
                     interface: interface.clone(),
                     name,
@@ -986,6 +1000,8 @@ pub fn describe_as(
                         .iter()
                         .map(|p| types.abi(&p.ty))
                         .collect::<Result<_, _>>()?,
+                    names: params,
+                    notes,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                     kind,
                     is_async: matches!(

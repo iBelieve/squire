@@ -55,7 +55,7 @@
 //! types, and a resource there gets no fields: whoever serves it has them.
 //! Line numbers stay the same.
 
-use crate::ast::{Block, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{Block, Constant, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use};
 use std::collections::{BTreeSet, HashMap};
@@ -232,6 +232,8 @@ fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
     while k < close {
         match tokens[k].tok {
             Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(close),
+            // `symmetric(a, b)` can have a line of its own.
+            Tok::Newline if matches!(&tokens[k + 1].tok, Tok::Ident(word) if &**word == "symmetric") => {}
             Tok::LBrace | Tok::Newline | Tok::Semi => break,
             _ => {}
         }
@@ -271,27 +273,46 @@ fn case_names(tokens: &[Token]) -> BTreeSet<&str> {
 
 /// What goes at the end of a contract's signature (its parameters from
 /// `open` to `end`, all of it to `k`), so that the checker reads its types:
-/// a body, never run, that calls the function itself, as `call`.
-fn stand_in(tokens: &[Token], open: usize, end: usize, k: usize, call: &str) -> String {
+/// a body, never run, that calls the function itself, as `call`. With what
+/// it changes in the file's text: where, and to what.
+fn stand_in(
+    body: &str,
+    tokens: &[Token],
+    open: usize,
+    end: usize,
+    k: usize,
+    call: &str,
+) -> Vec<(usize, usize, String)> {
     let mut args = Vec::new();
+    let mut depth = 0;
     for p in open + 1..end {
-        if let (Tok::Ident(a), Some(Tok::Colon)) = (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
+        match tokens[p].tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
+            _ => {}
+        }
+        // Not a field of a record that is a default.
+        if depth == 0
+            && let (Tok::Ident(a), Some(Tok::Colon)) = (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
             && &**a != "self"
             && matches!(
                 tokens[p - 1].tok,
                 Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
             )
         {
-            args.push(a.to_string());
+            args.push(format!("{a}: {a}"));
         }
     }
+    let mut edits = Vec::new();
     // With no result, it returns Nil, not what the call of itself would
     // make it.
-    let result = match (end..k).any(|p| tokens[p].tok == Tok::Arrow) {
-        true => "",
-        false => " -> Nil",
-    };
-    format!("{result} {{ {call}({}) }}", args.join(", "))
+    if tokens.get(end + 1).is_none_or(|t| t.tok != Tok::Arrow) {
+        let at = tokens[end].pos + 1;
+        edits.push((at, at, " -> Nil".to_string()));
+    }
+    let at = after_signature(body, tokens, k);
+    edits.push((at, at, format!(" {{ {call}({}) }}", args.join(", "))));
+    edits
 }
 
 /// Take a package file's blocks out of `body` (the file, its header
@@ -494,9 +515,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                 true => format!("self.{f}"),
                                 false => format!("{ty}.{f}"),
                             };
-                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
-                            let end = after_signature(body, &tokens, k);
-                            edits.push((end, end, stand_in));
+                            edits.extend(stand_in(body, &tokens, params_open, params_end, k, &call));
                             j = k;
                         }
                         (_, false) => {
@@ -546,9 +565,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         }
                         (Kind::Contract, false) => {
                             let call = format!("{name}.{f}");
-                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
-                            let end = after_signature(body, &tokens, k);
-                            edits.push((end, end, stand_in));
+                            edits.extend(stand_in(body, &tokens, params_open, params_end, k, &call));
                             contracts.push((name.clone(), f.to_string()));
                             j = k;
                         }
@@ -1087,6 +1104,7 @@ impl<'a> Contract<'a> {
                     }
                     let (params, result) = self.signature(def, &full, *line)?;
                     self.doc(out, &full, &inner);
+                    self.notes(out, &full, def, &inner)?;
                     let wait = if suspends(&full) { "async " } else { "" };
                     if f == "new" && !method {
                         if !matches!(&def.ret, Some(TypeExpr::Named(n, a)) if **n == *name && a.is_empty()) {
@@ -1221,6 +1239,34 @@ impl<'a> Contract<'a> {
         Ok((params.join(", "), result))
     }
 
+    /// What WIT cannot say of the parameters of `def` (documented as `key`),
+    /// for its Squire callers: those a call can leave out and what they are
+    /// then (callers in other languages pass them all), and those it
+    /// treats alike. [`crate::module::Notes`] reads it back.
+    fn notes(&self, out: &mut String, key: &str, def: &FnDef, indent: &str) -> Result<(), String> {
+        let mut notes = Vec::new();
+        for p in &def.params {
+            if let Some(default) = &p.default {
+                notes.push(format!("@default {} = {}", wit_name(&p.name)?, Constant(default)));
+            }
+        }
+        if !def.symmetric.is_empty() {
+            let names: Vec<String> = def
+                .symmetric
+                .iter()
+                .map(|n| wit_name(n))
+                .collect::<Result<_, _>>()?;
+            notes.push(format!("@symmetric {}", names.join(", ")));
+        }
+        if !notes.is_empty() && self.exports.docs.contains_key(key) {
+            _ = writeln!(out, "{indent}///");
+        }
+        for note in notes {
+            _ = writeln!(out, "{indent}/// {note}");
+        }
+        Ok(())
+    }
+
     /// The function `Iface.f` of an interface, as a WIT function.
     fn func(
         &self,
@@ -1237,6 +1283,7 @@ impl<'a> Contract<'a> {
             .ok_or_else(|| format!("{full} is missing"))?;
         let (params, result) = self.signature(def, &full, line)?;
         self.doc(out, &full, "  ");
+        self.notes(out, &full, def, "  ")?;
         let kind = if suspends { "async func" } else { "func" };
         _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())

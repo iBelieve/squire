@@ -55,8 +55,8 @@ fn read_args(args: List<Str>) -> Result<Request, Str> {
             }
             "--header" => {
                 let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
-                let rest = value.byte_slice(colon + 1, value.byte_len())
-                headers.push(Header { name: value.byte_slice(0, colon), value: rest.trim() })
+                let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
+                headers.push(Header { name: value.byte_slice(start: 0, end: colon), value: rest.trim() })
             }
             _ => { return Err(usage) }
         }

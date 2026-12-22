@@ -1483,6 +1483,9 @@ impl Names<'_, '_> {
                     if let Some(ty) = &mut param.ty {
                         n.ty(ty);
                     }
+                    if let Some(default) = &mut param.default {
+                        n.expr(default);
+                    }
                     n.define(&param.name);
                 }
                 if let Some(ret) = &mut def.ret {
@@ -1579,7 +1582,7 @@ impl Names<'_, '_> {
             }
             Expr::Call(f, args, _) => {
                 self.expr(f);
-                self.exprs(args);
+                self.exprs(&mut args.given);
             }
             Expr::Method(base, _, args, _) => {
                 match &mut base.node {
@@ -1589,7 +1592,7 @@ impl Names<'_, '_> {
                     }
                     _ => self.expr(base),
                 }
-                self.exprs(args);
+                self.exprs(&mut args.given);
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {

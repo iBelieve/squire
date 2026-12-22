@@ -161,9 +161,9 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     var back = used.buffers
     let status_back = back.pop()
     let data_back = if size > 0 { back.pop() } else { unused.pop() }
-    let code = int(status_back.read(u32(0), u32(1))[0])
+    let code = int(status_back.read(offset: u32(0), len: u32(1))[0])
     let result = match code {
-        0 => Ok(if kind == READ { data_back.read(u32(0), u32(size)) } else { bytes(0) }),
+        0 => Ok(if kind == READ { data_back.read(offset: u32(0), len: u32(size)) } else { bytes(0) }),
         2 => Err("the disk does not support that"),
         _ => Err("the disk failed (status {code})"),
     }

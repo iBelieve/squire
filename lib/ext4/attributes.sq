@@ -41,7 +41,7 @@ pub fn in_inode(rest: Bytes) -> Result<List<Attribute>, Str> {
         return Ok([])
     }
     // The values' places are counted from the first entry.
-    parse(rest.slice(INODE_HEADER, rest.len()), 0)
+    parse(rest.slice(start: INODE_HEADER, end: rest.len()), 0)
 }
 
 /// The attributes in `block`, a block of them.
@@ -69,10 +69,10 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
         if name_end > area.len() || value_end > area.len() || in_other_inode {
             return damaged()
         }
-        match (prefix, area.slice(at + HEAD, name_end).utf8()) {
+        match (prefix, area.slice(start: at + HEAD, end: name_end).utf8()) {
             (Some(start), Some(rest)) => found.push(Attribute {
                 name: start + rest,
-                value: area.slice(value_at, value_end),
+                value: area.slice(start: value_at, end: value_end),
             }),
             _ => { return damaged() }
         }

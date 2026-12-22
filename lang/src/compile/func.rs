@@ -1558,28 +1558,32 @@ impl FnGen {
                 self.expr(c, end)?;
                 self.emit(I::StructNew(rt::ty::range));
             }
-            Expr::Call(callee, args, new) => match &*new.borrow() {
-                // `Counter(args)`: `Counter.new(args)`.
-                Some(f) => self.call_global(c, e, f, None, args)?,
-                None => self.call(c, e, callee, args)?,
-            },
+            Expr::Call(callee, args, new) => {
+                coverage::args(args);
+                match &*new.borrow() {
+                    // `Counter(args)`: `Counter.new(args)`.
+                    Some(f) => self.call_global(c, e, f, None, &args.all())?,
+                    None => self.call(c, e, callee, &args.all())?,
+                }
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 let chosen = chosen.borrow().clone();
+                coverage::args(args);
                 note(|| coverage::callee(&chosen).into());
                 match chosen {
-                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), args)?,
-                    Callee::Static(f) => self.call_global(c, e, &f, None, args)?,
+                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), &args.all())?,
+                    Callee::Static(f) => self.call_global(c, e, &f, None, &args.all())?,
                     // With the program's types known, a trait's method is
                     // the method of the receiver's type.
                     Callee::Trait(_) => {
                         let ty = self.ty(c, receiver);
                         let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
                         let method: Rc<str> = format!("{key}.{name}").into();
-                        self.call_global(c, e, &method, Some(receiver), args)?;
+                        self.call_global(c, e, &method, Some(receiver), &args.all())?;
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&Expr> = vec![receiver];
-                        all.extend(args.iter().map(|a| &a.node));
+                        all.extend(args.given.iter().map(|a| &a.node));
                         self.builtin(c, e, name, &all)?;
                     }
                 }
@@ -1963,7 +1967,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         let callee_ty = self.concrete(
             c.rec
@@ -1992,7 +1996,7 @@ impl FnGen {
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
     /// take) in the place, leaving what it held on the stack.
-    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[At<Expr>]) -> Gen {
+    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&At<Expr>]) -> Gen {
         let ty = self.ty(c, e);
         let val = c.val(&ty);
         // The place's object first, then the new value, as for an
@@ -2061,7 +2065,7 @@ impl FnGen {
         Ok(())
     }
 
-    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[At<Expr>]) -> Gen {
+    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2156,7 +2160,7 @@ impl FnGen {
 
     /// `__host(i, args...)`, in the preamble of a world's file: call
     /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[At<Expr>]) -> Gen {
+    fn host(&mut self, c: &mut Compiler, args: &[&At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),

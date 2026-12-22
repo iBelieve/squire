@@ -1,0 +1,49 @@
+hello ann!
+bye ann!
+hello ann!!!
+<hey ann!>
+hello dee!! <hello carl!> <hello carl>
+12 15 72 34
+---
+a to b x2 a to disk x3
+2 4
+true false
+[2, 3] él cd
+a+b+c
+---
+say 1
+say 2
+say 3
+1 2 10 3 30
+say 1
+say 2
+say 3
+1 x 2 20 3
+---
+Point { x: 3, y: 0 } Point { x: 1, y: 2 } Point { x: 3, y: 0 } Point { x: 3, y: 1 } Point { x: 6, y: 5 }
+["> one", "> two", "> two"] ["- three"] []
+7: hi false 7: hi true
+done 7
+closed 7
+enough 8
+closed 8
+---
+**** ## oo*
+.9* both o
+** *** --* (**)
+,2* ,3* both - (,2*)
+---
+1 [] None Slow(2) Options { depth: 4, tags: ["a"] } (1, -2.5) 200 { a "b" {c}
+x ["y"] None Fast Options { depth: 4, tags: ["a"] } (1, -2.5) 3 { a "b" {c}
+1.5 [] Some(2.5) Slow(2) Options { depth: 3, tags: ["a"] } (1, -2.5) 200 { a "b" {c}
+709
+[1] [2] [9, 3]
+2 [0, 1]
+---
+[0, 1, 2] [0, 10, 20] [5, 6]
+[0, 1] [0, 2, 4, 6]
+8
+9
+10
+z woke short
+["z", "b"]

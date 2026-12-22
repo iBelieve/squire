@@ -21,7 +21,9 @@
 //! `squire health` lists the shorter repeats too, so a file's distance
 //! to the limit shows before it is reached.
 
-use crate::ast::{At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk};
+use crate::ast::{
+    Args, At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk,
+};
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use std::collections::{HashMap, HashSet};
@@ -522,6 +524,10 @@ impl Items<'_> {
             self.label(format!("param own={}", param.own));
             self.bind(&param.name);
             self.ty(&param.ty);
+            if let Some(default) = &param.default {
+                self.label("default");
+                self.expr(default);
+            }
         }
         self.ty(&def.ret);
         self.block(&def.body);
@@ -592,6 +598,13 @@ impl Items<'_> {
         }
     }
 
+    fn args(&mut self, args: &Args) {
+        for name in args.names.iter().flatten() {
+            self.label(format!("name {}", name.node));
+        }
+        self.exprs("args", &args.given);
+    }
+
     fn expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Nil => self.label("nil"),
@@ -653,12 +666,12 @@ impl Items<'_> {
                         self.expr(callee);
                     }
                 }
-                self.exprs("args", args);
+                self.args(args);
             }
             Expr::Method(base, name, args, callee) => {
                 self.label(format!("method {name} {:?}", callee.borrow()));
                 self.expr(base);
-                self.exprs("args", args);
+                self.args(args);
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {

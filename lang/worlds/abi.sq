@@ -49,7 +49,7 @@ fn take_all(x: All) -> All {
     var longer = bytes(0)
     for n in 0..20 {
         let raw = Host.echo_all(All { raw: longer, ..x }).raw
-        print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(0, n)])}")
+        print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(start: 0, end: n)])}")
         longer = longer + bytes([u8(200 + n)])
     }
     back

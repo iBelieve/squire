@@ -68,6 +68,9 @@ interface host {
   echo-all: func(x: all) -> all;
   echo-shape: func(x: shape) -> shape;
   /// `a + 1000` if `f`, else `a`.
+  ///
+  /// @default e = 'x'
+  /// @default f = false
   many: func(a: u8, b: f32, c: option<f64>, d: shape, e: char, f: bool) -> u32;
   echo-color: func(c: color) -> color;
   echo-char: func(c: char) -> char;

@@ -56,7 +56,7 @@ fn exchange(request: Sent) -> Result<Response, Str> {
     let host = request.url.host
     let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
     let connection = Egress.connect(host, request.url.port)?
-    let sent = write(connection, head, request.body, end)
+    let sent = write(connection, head, body: request.body, end)
     // A server may refuse a request before it has all of it, and stop
     // reading: its answer says more than the write that failed.
     let response = match read(connection, request.method, end) {
@@ -79,11 +79,11 @@ fn exchange(request: Sent) -> Result<Response, Str> {
 fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
     // The start of the body goes with the head: most requests are one write.
     var at = min(PIECE, body.len())
-    connection.write(head + body.slice(0, at))?
+    connection.write(head + body.slice(start: 0, end: at))?
     while at < body.len() {
         in_time(end)?
         let next = min(at + PIECE, body.len())
-        connection.write(body.slice(at, next))?
+        connection.write(body.slice(start: at, end: next))?
         at = next
     }
     Ok(nil)
