@@ -16,7 +16,7 @@
 //! | Char | i32, its code point |
 //! | Str | a GC array of UTF-8 bytes |
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
-//! | `List<T>` | a GC struct: its length, and a GC array with room for more |
+//! | `List<T>` | a GC struct: its length, and a GC array with room for more; small integers take only their own size in it (`List<U16>` has an array of i16) |
 //! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
@@ -65,7 +65,7 @@ use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, U
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
-use crate::types::{Eff, Ty};
+use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
@@ -264,17 +264,15 @@ pub(crate) fn test_module(
     let rec = checker.recorded().expect("recording");
     let all: Vec<&Block> = blocks.iter().collect();
     let mut c = Compiler::new(checker, rec, &all);
-    let missing = c.missing_imports(imports);
+    c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
     c.define_globals(&lets);
     let mut setup = Parts::default();
     for stmt in lets {
         let mut one = c.parts(&[stmt], "let")?;
-        if let Some(missing) = missing {
-            for part in &mut one.funcs {
-                *part = c.unless_missing(*part, missing)?;
-            }
+        for part in &mut one.funcs {
+            *part = c.unless_missing(*part, stmt)?;
         }
         setup.extend(one);
     }
@@ -291,6 +289,15 @@ pub(crate) fn test_module(
         c.generate(job)?;
     }
     c.m.finish()
+}
+
+/// The names a top-level `let` or `var` defines.
+pub(crate) fn let_names(stmt: &Stmt) -> Vec<&Rc<str>> {
+    match &stmt.kind {
+        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Unpack(pattern, _) => pattern.names(),
+        _ => Vec::new(),
+    }
 }
 
 /// The export of a [`test_module`] that runs test `i`, of `run`'s type.
@@ -429,6 +436,13 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// In a [`test_module`] whose file has imports, the global set to 1 by
+    /// an error a `let` may stay unset for: calling an import, or reading
+    /// a global that is unset for that.
+    missing: Option<u32>,
+    /// There, for each top-level variable, a global: whether it is unset
+    /// for that.
+    pub unset: HashMap<Rc<str>, u32>,
     /// Top-level `let`s of an integer literal that has its value before
     /// any code can run (only definitions come before it): each read is
     /// that number, as the i64 it is held as.
@@ -527,6 +541,8 @@ impl<'a> Compiler<'a> {
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            missing: None,
+            unset: HashMap::new(),
             consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
@@ -578,12 +594,7 @@ impl<'a> Compiler<'a> {
     /// The globals the top-level statements `stmts` define.
     fn define_globals(&mut self, stmts: &[&Stmt]) {
         for stmt in stmts {
-            let names = match &stmt.kind {
-                StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
-                _ => Vec::new(),
-            };
-            for name in names {
+            for name in let_names(stmt) {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
                 let ty = concrete(&ty, &[]);
                 let val = self.val(&ty);
@@ -607,6 +618,10 @@ impl<'a> Compiler<'a> {
                 );
                 self.m.name_global(set, format!("{name}.set"));
                 self.global_set.insert(name.clone(), set);
+                if self.missing.is_some() {
+                    let unset = self.flag(&format!("{name}.unset"));
+                    self.unset.insert(name.clone(), unset);
+                }
             }
         }
         self.consts = constants(stmts);
@@ -700,22 +715,14 @@ impl<'a> Compiler<'a> {
     }
 
     /// For [`test_module`], a function for each of `imports` that fails
-    /// with its error, and the global it sets to 1 first; none if there
-    /// are no imports.
-    fn missing_imports(&mut self, imports: &[TestImport]) -> Option<u32> {
+    /// with its error, having set the global `missing`.
+    fn missing_imports(&mut self, imports: &[TestImport]) {
         use wasm_encoder::Instruction as I;
         if imports.is_empty() {
-            return None;
+            return;
         }
-        let missing = self.m.add_global(
-            GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
-                shared: false,
-            },
-            zero(ValType::I32),
-        );
-        self.m.name_global(missing, "test.missing");
+        let missing = self.flag("test.missing");
+        self.missing = Some(missing);
         for import in imports {
             let params = import.params.iter().map(|t| self.val(t)).collect();
             let result = self.val(&import.result);
@@ -737,13 +744,30 @@ impl<'a> Compiler<'a> {
             self.m.define_func(index, FuncBody::new([], &code));
             self.host_imports.push(index);
         }
-        Some(missing)
     }
 
-    /// A function calling `part`, which fails if `part` does, unless it
-    /// failed by calling an import (see [`Self::missing_imports`]).
-    fn unless_missing(&mut self, part: u32, missing: u32) -> Result<u32, String> {
+    /// A global that is 0 or 1, and starts as 0.
+    fn flag(&mut self, name: &str) -> u32 {
+        let flag = self.m.add_global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            zero(ValType::I32),
+        );
+        self.m.name_global(flag, name);
+        flag
+    }
+
+    /// A function calling `part`, the code of the `let` `stmt`, which fails
+    /// if `part` does, unless that set `missing`: then the `let` stays
+    /// unset.
+    fn unless_missing(&mut self, part: u32, stmt: &Stmt) -> Result<u32, String> {
         use wasm_encoder::{BlockType, Instruction as I};
+        let Some(missing) = self.missing else {
+            return Ok(part);
+        };
         let ty = self.m.func_type(vec![], vec![]);
         let index = self.m.add_func(ty);
         let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
@@ -757,6 +781,11 @@ impl<'a> Compiler<'a> {
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
         f.throw_first(failed);
+        f.emit(I::Else);
+        for name in let_names(stmt) {
+            f.emit(I::I32Const(1));
+            f.emit(I::GlobalSet(self.unset[name]));
+        }
         f.close();
         f.emit(I::I32Const(0));
         f.emit(I::GlobalSet(missing));
@@ -1059,18 +1088,25 @@ impl<'a> Compiler<'a> {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,
                 },
-                // Sized integers are i64s too.
-                Ty::Int | Ty::Sized(_) => Lowered::List {
+                Ty::Sized(Width::U8 | Width::S8) => Lowered::List {
+                    list: rt::ty::list_8,
+                    array: rt::ty::bytes,
+                },
+                Ty::Sized(Width::U16 | Width::S16) => Lowered::List {
+                    list: rt::ty::list_16,
+                    array: rt::ty::arr_16,
+                },
+                Ty::Char | Ty::Sized(Width::U32 | Width::S32) => Lowered::List {
+                    list: rt::ty::list_32,
+                    array: rt::ty::arr_32,
+                },
+                Ty::Int | Ty::Sized(Width::U64 | Width::S64) => Lowered::List {
                     list: rt::ty::list_int,
                     array: rt::ty::arr_int,
                 },
                 Ty::Float => Lowered::List {
                     list: rt::ty::list_float,
                     array: rt::ty::arr_float,
-                },
-                Ty::Char => Lowered::List {
-                    list: rt::ty::list_char,
-                    array: rt::ty::arr_char,
                 },
                 item => {
                     let list = self.m.reserve_type();

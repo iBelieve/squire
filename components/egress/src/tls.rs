@@ -31,7 +31,7 @@ pub struct Session<T> {
     plaintext: Vec<u8>,
     /// The peer sent `close_notify`.
     peer_closed: bool,
-    /// We sent `close_notify`.
+    /// We sent `close_notify`, or sending failed: we send nothing more.
     we_closed: bool,
 }
 
@@ -135,8 +135,7 @@ impl<T: Transport> Session<T> {
                     None
                 }
                 ConnectionState::TransmitTlsData(transmit) => {
-                    self.transport.send(&self.outgoing)?;
-                    self.outgoing.clear();
+                    transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     transmit.done();
                     None
                 }
@@ -157,8 +156,7 @@ impl<T: Transport> Session<T> {
                         }
                     }
                     if !self.outgoing.is_empty() {
-                        self.transport.send(&self.outgoing)?;
-                        self.outgoing.clear();
+                        transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     }
                     Some(Progress::Done)
                 }
@@ -225,6 +223,20 @@ impl<T: Transport> Session<T> {
         }
         Ok(())
     }
+}
+
+/// Send the records in `outgoing`. If that fails, a part of them may be
+/// gone, so nothing can follow them: they are dropped and `closed` is set.
+/// What the peer sent can still be read.
+fn transmit_records(
+    transport: &mut impl Transport,
+    outgoing: &mut Vec<u8>,
+    closed: &mut bool,
+) -> Result<(), String> {
+    let sent = transport.send(outgoing);
+    outgoing.clear();
+    *closed |= sent.is_err();
+    sent
 }
 
 /// What went wrong, in words: rustls without `std` describes some errors

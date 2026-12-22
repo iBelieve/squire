@@ -343,6 +343,32 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "push_bytes",
+        // As push_str, it charges for what it copies.
+        walks: false,
+        method: true,
+        compile: compiled::push_bytes,
+        doc: "b.push_bytes(more)  add a copy of the Bytes more to the end of the Bytes b",
+        check: |c, args| {
+            arity(args, 2)?;
+            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+            c.want(&args[1], &Ty::Bytes, "the Bytes to add")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, args| {
+            let (Value::Bytes(bytes), Value::Bytes(more)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            interp.charge_builtin(more.borrow().len())?;
+            // A copy first: they can be the same Bytes.
+            let more = more.borrow().clone();
+            let mut bytes = bytes.borrow_mut();
+            Interp::check_len(bytes.len() + more.len())?;
+            bytes.extend_from_slice(&more);
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
         name: "pop",
         walks: false,
         method: true,

@@ -51,6 +51,9 @@ cargo test -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -
 step "unit tests of the Squire code"
 cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
 
+step "unit tests of the Squire code"
+cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"
     (cd kernel && cargo +nightly miri test --lib --target "$host")

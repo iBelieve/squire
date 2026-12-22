@@ -25,7 +25,8 @@
 //! A test has no other components: calling an imported interface fails it.
 //! But a driver's `let registers = Device.mmio()` must not fail every test
 //! of the functions beside it, so a top-level `let` that calls one only
-//! stays unset, and a test fails if it uses it.
+//! stays unset, as does one that reads that `let`, and a test fails if it
+//! uses it.
 //!
 //! A [`Suite`] is a file's or package's tests. It runs each in the
 //! interpreter ([`Suite::interpret`]) and compiles them
@@ -34,7 +35,7 @@
 
 use crate::ast::{At, Block, Expr, Stmt, StmtKind};
 use crate::check::Checker;
-use crate::compile::TestImport;
+use crate::compile::{TestImport, let_names};
 use crate::interp::{self, Frame, HostFn, Interp};
 use crate::module::{Descriptor, type_name};
 use crate::package::{Source, Wrong, own_name};
@@ -88,6 +89,14 @@ pub struct Failure {
 pub(crate) fn lets(file: &Block) -> Vec<&Stmt> {
     let is_let = |s: &&Stmt| matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..));
     file.stmts.iter().filter(is_let).collect()
+}
+
+/// If `message` is the error of reading a global in `unset`, why that is
+/// unset.
+fn why_unset(unset: &[(Rc<str>, String)], message: &str) -> Option<String> {
+    let name = message.split_once(" has no value yet")?.0;
+    let (_, why) = unset.iter().find(|(n, _)| **n == *name)?;
+    Some(why.clone())
 }
 
 impl Suite {
@@ -203,10 +212,8 @@ impl Suite {
         let result = self.run(&mut interp, body, &missing, &mut unset);
         let failure = result.err().map(|e| Failure {
             within: self.within(&e.frames),
-            note: unset
-                .into_iter()
-                .find(|(name, _)| e.message.starts_with(&format!("{name} has no value yet")))
-                .map(|(name, why)| format!("the let that sets {} could not run: {why}", own_name(&name))),
+            note: why_unset(&unset, &e.message)
+                .map(|why| format!("the let that sets it could not run: {why}")),
             line: e.line,
             limit: interp::is_limit(&e.message),
             message: e.message,
@@ -250,15 +257,17 @@ impl Suite {
             interp.hoist_globals(block);
             for stmt in lets(block) {
                 match interp.run_top(stmt) {
-                    Err(e) if missing.take() => {
-                        let names = match &stmt.kind {
-                            StmtKind::Let(name, ..) => vec![name],
-                            StmtKind::Unpack(pattern, _) => pattern.names(),
-                            _ => Vec::new(),
+                    Ok(_) => {}
+                    Err(e) => {
+                        let why = match missing.take() {
+                            true => e.message.clone(),
+                            false => match why_unset(unset, &e.message) {
+                                Some(why) => why,
+                                None => return Err(e),
+                            },
                         };
-                        unset.extend(names.into_iter().map(|n| (n.clone(), e.message.clone())));
+                        unset.extend(let_names(stmt).into_iter().map(|n| (n.clone(), why.clone())));
                     }
-                    result => _ = result?,
                 }
             }
         }

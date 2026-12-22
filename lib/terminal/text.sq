@@ -67,6 +67,16 @@ test "lines are cut, and safe for a terminal" {
     assert_eq(text_lines(body, 6), ["a b?[3", "line 2", "?", "last"])
 }
 
+test "text is decoded as UTF-8, or else as its ASCII" {
+    let e_acute = bytes([u8(0xc3), u8(0xa9)])
+    assert_eq(decode(bytes("caf") + e_acute), "caf{char(0xe9)}")
+    assert_eq(decode(bytes("a") + bytes([u8(0xc3)]) + bytes("b")), "a?b")
+}
+
+test "only printable ASCII is left as it is" {
+    assert_eq(printable("a ~\t{char(0)}{char(127)}{char(0xe9)}"), "a ~ ???")
+}
+
 test "cut counts characters, not bytes" {
     assert_eq(cut("né{char(10)}xyz", 4), "n??x")
     assert_eq(cut("ab", 4), "ab")

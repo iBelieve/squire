@@ -337,11 +337,13 @@ struct Tcp(TcpConnection);
 
 impl tls::Transport for Tcp {
     fn send(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        // For all of them: a peer that takes a byte now and then does not
+        // hold the caller for ever.
         let until = deadline(IO_TIMEOUT_NS);
         while !bytes.is_empty() {
             let sent = self.0.send(bytes)? as usize;
             bytes = &bytes[sent..];
-            if sent == 0 && past(until) {
+            if !bytes.is_empty() && past(until) {
                 return Err("sending timed out".into());
             }
         }

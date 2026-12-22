@@ -144,11 +144,19 @@ fn message(flow: Flow) -> String {
 }
 
 /// Whether `message` is the error of running into one of the
-/// interpreter's limits, which compiled code does not have.
+/// interpreter's limits, which compiled code does not have: on steps,
+/// output and nesting, and on comparing and hashing (`crate::value`). A
+/// program's own error may read the same.
 pub fn is_limit(message: &str) -> bool {
-    ["stopped after ", "nested too deeply", "printed more than "]
-        .iter()
-        .any(|limit| message.starts_with(limit))
+    [
+        "stopped after ",
+        "printed more than ",
+        "nested too deeply",
+        "too big to compare",
+        "too big to hash",
+    ]
+    .iter()
+    .any(|limit| message.contains(limit))
 }
 
 /// How evaluation leaves an expression early.

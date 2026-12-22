@@ -1,0 +1,197 @@
+use @/disk/{Disk, SECTOR, read_bytes}
+
+/// What the superblock says of how the file system is laid out.
+pub record Superblock {
+    /// A block's size in bytes, and how many there are.
+    block_size: Int,
+    blocks: Int,
+    /// The first block group's first block: 1 with blocks of 1 KiB, else 0.
+    first_block: Int,
+    blocks_per_group: Int,
+    inodes: Int,
+    inodes_per_group: Int,
+    inode_size: Int,
+    /// The size of a block group's descriptor.
+    descriptor_size: Int,
+    uuid: Bytes,
+    label: Str,
+}
+
+/// Where the superblock is, and its size, in bytes.
+let START = 1024
+let SIZE = 1024
+
+let MAGIC = 0xef53
+
+/// Features a program has to know to read the disk ("incompat"): those this
+/// one needs or can read, then the names of those it cannot. Others only
+/// matter for writing, or can be ignored.
+let FILE_TYPES = u32(0x2)
+let EXTENTS = u32(0x40)
+let WIDE = u32(0x80)
+let FLEXIBLE_GROUPS = u32(0x200)
+let CHECKSUM_SEED = u32(0x2000)
+let LARGE_FOLDERS = u32(0x4000)
+let KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
+
+let REFUSED = [
+    (u32(0x1), "compression"),
+    (u32(0x4), "changes in its journal that are not replayed"),
+    (u32(0x8), "only a journal, for another disk"),
+    (u32(0x10), "meta block groups"),
+    (u32(0x100), "protection against several mounts"),
+    (u32(0x400), "attributes in inodes of their own"),
+    (u32(0x1000), "data in folder entries"),
+    (u32(0x8000), "files inside inodes"),
+    (u32(0x10000), "encryption"),
+]
+
+/// The superblock of the file system on `disk`, or why this cannot read it.
+pub fn Superblock.read<D: Disk>(disk: D) -> Result<Superblock, Str> {
+    let size = disk.sectors()? * SECTOR
+    if size < START + SIZE {
+        return Err("the disk is too small to have a file system")
+    }
+    let raw = read_bytes(disk, START, SIZE)?
+    if int(raw.u16_le(0x38)) != MAGIC {
+        return Err("the disk has no ext4 file system")
+    }
+    if raw.u32_le(0x4c) == 0 {
+        return Err("the file system is of the first ext2 version, which has no features")
+    }
+    check_features(raw.u32_le(0x60))?
+
+    let block_shift = int(raw.u32_le(0x18))
+    if block_shift > 5 {
+        return Err("the file system's blocks are larger than 32 KiB")
+    }
+    let block_size = 1024 << block_shift
+    let wide = raw.u32_le(0x60) & WIDE != 0
+    let superblock = Superblock {
+        block_size: block_size,
+        blocks: int(raw.u32_le(0x4)) + if wide { int(raw.u32_le(0x150)) << 32 } else { 0 },
+        first_block: int(raw.u32_le(0x14)),
+        blocks_per_group: int(raw.u32_le(0x20)),
+        inodes: int(raw.u32_le(0x0)),
+        inodes_per_group: int(raw.u32_le(0x28)),
+        inode_size: int(raw.u16_le(0x58)),
+        descriptor_size: if wide { int(raw.u16_le(0xfe)) } else { 32 },
+        uuid: raw.slice(0x68, 0x78),
+        label: label(raw.slice(0x78, 0x88)),
+    }
+    superblock.check(size)?
+    Ok(superblock)
+}
+
+fn check_features(features: U32) -> Result<Nil, Str> {
+    let refused = REFUSED.iter().filter(fn(f) { features & f.0 != 0 }).map(fn(f) { f.1 }).to_list()
+    if refused.len() > 0 {
+        return Err("the file system has {refused.join(", ")}, which cannot be read yet")
+    }
+    let unknown = features & !KNOWN
+    if unknown != 0 {
+        return Err("the file system has unknown features ({unknown.hex()})")
+    }
+    if features & FILE_TYPES == 0 || features & EXTENTS == 0 {
+        return Err("the file system is older than ext4: its files have no extents, or its folders no types")
+    }
+    Ok(nil)
+}
+
+/// Fail unless the sizes and counts fit each other and a disk of
+/// `disk_size` bytes, so that all that is worked out from them is on it.
+fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
+    let first_block = if self.block_size == 1024 { 1 } else { 0 }
+    let most_per_group = self.block_size * 8
+    let sizes_fit = is_power_of_2(self.inode_size) && self.inode_size >= 128 &&
+        self.inode_size <= self.block_size && is_power_of_2(self.descriptor_size) &&
+        self.descriptor_size >= 32 && self.descriptor_size <= self.block_size
+    let counts_fit = self.first_block == first_block && self.blocks > first_block &&
+        in_group(self.blocks_per_group, most_per_group) &&
+        in_group(self.inodes_per_group, most_per_group)
+    if !sizes_fit || !counts_fit {
+        return damaged()
+    }
+    // First, as the sums below are only sure to fit for a disk there can be.
+    if self.blocks > disk_size / self.block_size {
+        return Err("the file system is larger than its disk")
+    }
+    if self.inodes != self.groups() * self.inodes_per_group {
+        return damaged()
+    }
+    Ok(nil)
+}
+
+fn damaged() -> Result<Nil, Str> {
+    Err("the file system's superblock is damaged")
+}
+
+/// How many block groups there are: the last may be smaller.
+fn Superblock.groups(self) -> Int {
+    (self.blocks - self.first_block + self.blocks_per_group - 1) / self.blocks_per_group
+}
+
+fn in_group(count: Int, most: Int) -> Bool {
+    count > 0 && count <= most
+}
+
+fn is_power_of_2(n: Int) -> Bool {
+    n > 0 && n & (n - 1) == 0
+}
+
+/// The text in `field`, up to its first zero byte: none if it is not text.
+fn label(field: Bytes) -> Str {
+    var end = 0
+    while end < field.len() && field[end] != 0 {
+        end += 1
+    }
+    field.slice(0, end).utf8().unwrap_or("")
+}
+
+test "features this cannot read are named" {
+    assert_eq(check_features(KNOWN), Ok(nil))
+    assert_eq(
+        check_features(KNOWN | 0x4 | 0x10000),
+        Err("the file system has changes in its journal that are not replayed, encryption, which cannot be read yet"),
+    )
+    assert_eq(check_features(KNOWN | 0x8000_0000), Err("the file system has unknown features (80000000)"))
+    assert_eq(
+        check_features(FILE_TYPES),
+        Err("the file system is older than ext4: its files have no extents, or its folders no types"),
+    )
+}
+
+test "a superblock whose numbers do not fit is refused" {
+    let good = Superblock {
+        block_size: 1024,
+        blocks: 9000,
+        first_block: 1,
+        blocks_per_group: 8192,
+        inodes: 256,
+        inodes_per_group: 128,
+        inode_size: 256,
+        descriptor_size: 32,
+        uuid: bytes(16),
+        label: "",
+    }
+    let disk = 9000 * 1024
+    assert_eq(good.groups(), 2)
+    assert_eq(good.check(disk), Ok(nil))
+    assert_eq(good.check(disk - 1), Err("the file system is larger than its disk"))
+    for bad in [
+        Superblock { inodes: 255, ..good },
+        Superblock { inode_size: 200, ..good },
+        Superblock { descriptor_size: 16, ..good },
+        Superblock { first_block: 0, ..good },
+        Superblock { blocks_per_group: 0, ..good },
+        Superblock { inodes_per_group: 8193, ..good },
+    ] {
+        assert_eq(bad.check(disk), damaged())
+    }
+}
+
+test "a label ends at its first zero" {
+    assert_eq(label(bytes("squire") + bytes(10)), "squire")
+    assert_eq(label(bytes("sixteen letters!")), "sixteen letters!")
+    assert_eq(label(bytes([u8(0xff)])), "")
+}
