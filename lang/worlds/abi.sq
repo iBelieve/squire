@@ -102,6 +102,22 @@ fn take_f32(x: Float) -> Float {
 fn take_s8(x: S8) -> S8 {
     let back = Host.echo_s8(x)
     print("take_s8 {x} -> {back}")
+    // Many items at a time, then the rest, of each size.
+    for n in 0..20 {
+        let sent = Numbers {
+            s8s: (0..n).iter().map(fn(i) { s8(i * 13 - 128) }).to_list(),
+            u16s: (0..n).iter().map(fn(i) { u16(65535 - i * 257) }).to_list(),
+            s16s: (0..n).iter().map(fn(i) { s16(i * 3000 - 32768) }).to_list(),
+            u32s: (0..n).iter().map(fn(i) { u32(0xffff_ffff - i * 0x0102_0304) }).to_list(),
+            s32s: (0..n).iter().map(fn(i) { s32(i * 0x0c0b_0a09 - 0x8000_0000) }).to_list(),
+            u64s: (0..n).iter().map(fn(i) { u64(0xffff_ffff_ffff_ffff) - u64(i * 0x0102_0304_0506) }).to_list(),
+            s64s: (0..n).iter().map(fn(i) { i * 0x0102_0304_0506_0708 - 0x7fff_ffff_ffff_ffff }).to_list(),
+            f64s: (0..n).iter().map(fn(i) { float(i) / 3.0 }).to_list(),
+            chars: (0..n).iter().map(fn(i) { char(i * 6000) }).to_list(),
+        }
+        let got = Host.echo_numbers(sent)
+        print("{n} numbers: {got == sent} {got}")
+    }
     print("names {Host.echo_names([])} {Host.echo_names(["x", "yz"])}")
     print("maybe {Host.maybe(None)} {Host.maybe(Some(u16(65535)))}")
     back

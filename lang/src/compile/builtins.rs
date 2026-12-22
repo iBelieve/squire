@@ -340,12 +340,12 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &**item {
         Ty::Float => f.emit(I::Call(rt::func::sort_float)),
         Ty::Str => f.emit(I::Call(rt::func::sort_str)),
-        Ty::Char => f.emit(I::Call(rt::func::sort_char)),
-        Ty::Sized(Width::U64) => {
-            let sort = helpers::sort_u64(c);
+        Ty::Char => f.emit(I::Call(rt::func::sort_32)),
+        Ty::Int => f.emit(I::Call(rt::func::sort_int)),
+        Ty::Sized(_) => {
+            let sort = helpers::sort_sized(c, &tys[0]);
             f.emit(I::Call(sort));
         }
-        ty if ty.width().is_some() => f.emit(I::Call(rt::func::sort_int)),
         _ => return Err(bad("sort", tys)),
     }
     Ok(())
