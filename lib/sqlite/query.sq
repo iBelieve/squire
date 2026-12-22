@@ -61,7 +61,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
                     return Err("no such table: {of.unwrap_or("")}")
                 }
                 for column in table.columns {
-                    exprs.push(Expr.Name { table: Some(name), name: column.name, quoted: true })
+                    exprs.push(Expr.Name { table: Some(name), name: column.name, quotes: .Other })
                     names.push(column.name)
                 }
             }
@@ -178,6 +178,10 @@ fn name_of(expr: Expr, table: Table) -> Option<Str> {
     match expr {
         .Name { name, .. } => match table.column(name) {
             Some(i) => Some(table.columns[i].name),
+            None if table.is_rowid(name) => Some(match table.rowid_column {
+                Some(i) => table.columns[i].name,
+                None => "rowid",
+            }),
             None => None,
         },
         _ => None,

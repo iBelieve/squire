@@ -1,7 +1,7 @@
 // What the aggregate functions gather, row by row.
 use @/bind/Aggregate
 use @/code/Row
-use @/number/find_number
+use @/number/{MOST, TOO_BIG, find_number, nearest_int, whole_number}
 use @/value/{Value, joined, key_of, real}
 
 /// The most different values that DISTINCT can tell apart.
@@ -16,6 +16,8 @@ pub class Tally {
     /// Whether they all were integers, and their sum if not.
     var integers: Bool,
     var total: Float,
+    /// What `total` lost to rounding: Kahan and Babuska's way to add up.
+    var lost: Float,
     /// The greatest, the least, or the text so far.
     var best: Value,
     /// Those there were, if each only counts once.
@@ -23,7 +25,7 @@ pub class Tally {
 }
 
 pub fn Tally.new(of: Aggregate) -> Tally {
-    Tally { of: of, count: 0, whole: Some(0), integers: true, total: 0.0, best: .Null, seen: Set() }
+    Tally { of: of, count: 0, whole: Some(0), integers: true, total: 0.0, lost: 0.0, best: .Null, seen: Set() }
 }
 
 /// Add what `row` has for it. Gives whether that is a new greatest or least.
@@ -73,26 +75,66 @@ pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
 }
 
 fn Tally.sum(self, value: Value) {
-    self.total = self.total + value.as_float()
     let integer = match value {
         .Integer(n) => Some(n),
         .Text(s) => {
             let found = find_number(s)
-            match value.number() {
-                .Integer(n) if found.alone => Some(n),
-                _ => None,
-            }
+            if found.alone { whole_number(s.byte_slice(start: found.start, end: found.end)) } else { None }
         }
         _ => None,
     }
     match (integer, self.whole) {
-        (None, _) => { self.integers = false }
-        (_, None) => {}
         (Some(n), Some(so_far)) => {
             let sum = so_far.wrapping_add(n)
-            self.whole = if (so_far ^ sum) & (n ^ sum) < 0 { None } else { Some(sum) }
+            if (so_far ^ sum) & (n ^ sum) >= 0 {
+                self.whole = Some(sum)
+                return
+            }
+        }
+        _ => {}
+    }
+    // The sum of the integers before it is right to the last digit.
+    if let Some(so_far) = self.whole {
+        self.whole = None
+        self.add_int(so_far)
+    }
+    match integer {
+        Some(n) => self.add_int(n),
+        None => {
+            self.integers = false
+            match value.number() {
+                .Integer(n) => self.add_int(n),
+                .Real(x) => self.add_float(x),
+                _ => {}
+            }
         }
     }
+}
+
+fn Tally.add_float(self, x: Float) {
+    let sum = self.total + x
+    let lost = if self.total.abs() > x.abs() { self.total - sum + x } else { x - sum + self.total }
+    self.lost = self.lost + lost
+    self.total = sum
+}
+
+/// Add `n` as the Float next to it, and then the rest.
+fn Tally.add_int(self, n: Int) {
+    let near = float(n)
+    self.add_float(near)
+    // The Float next to the greatest integers is 2^63.
+    let rest = if near == TOO_BIG { n - MOST - 1 } else { n - nearest_int(near) }
+    self.add_float(float(rest))
+}
+
+/// The sum as a Float.
+fn Tally.as_float(self) -> Float {
+    if let Some(n) = self.whole {
+        return float(n)
+    }
+    let whole = self.total + self.lost
+    // There is nothing to put right in an infinite sum.
+    if whole != whole { self.total } else { whole }
 }
 
 /// What it gives for the rows there were.
@@ -100,14 +142,14 @@ pub fn Tally.result(self) -> Result<Value, Str> {
     Ok(match self.of.kind {
         .Count => .Integer(self.count),
         .Max | .Min | .Concat => self.best,
-        .Total => real(self.total),
-        .Average => if self.count == 0 { .Null } else { real(self.total / float(self.count)) },
+        .Total => real(self.as_float()),
+        .Average => if self.count == 0 { .Null } else { real(self.as_float() / float(self.count)) },
         .Sum => {
             if self.count == 0 {
                 return Ok(.Null)
             }
             match self.whole {
-                _ if !self.integers => real(self.total),
+                _ if !self.integers => real(self.as_float()),
                 Some(n) => .Integer(n),
                 None => { return Err("integer overflow") }
             }

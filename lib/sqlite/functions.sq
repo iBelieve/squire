@@ -1,6 +1,7 @@
 // The functions that SQL calls with values, and get a value.
 use @/matching/fits
-use @/number/{LEAST, MOST, round_to}
+use @/number/{LEAST, MOST}
+use @/digits/round_to
 use @/value/{Collation, MAX_SIZE, Value, joined, lower, too_big, truth, upper}
 
 pub enum Function {
@@ -72,6 +73,14 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
             let same = !values[0].is_null() && values[0].compare(values[1], collation) == 0
             return Ok(if same { .Null } else { values[0] })
         }
+        // With nothing to replace, it does not matter if there is nothing to
+        // put there.
+        .Replace if seen(values[1].as_text()?.unwrap_or("NULL")) == "" => {
+            return Ok(match values[0].as_text()? {
+                Some(s) => .Text(s),
+                None => .Null,
+            })
+        }
         _ => {}
     }
     if values.iter().any(fn(v) { v.is_null() }) {
@@ -89,7 +98,7 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
         .OctetLength => .Integer(first.as_bytes().len()),
         .Length => match first {
             .Blob(b) => .Integer(b.len()),
-            _ => .Integer(length(first.text())),
+            _ => .Integer(seen(first.text()).char_len()),
         },
         .Round => {
             let places = if values.len() > 1 { values[1].as_int() } else { 0 }
@@ -123,18 +132,21 @@ fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
         .LTrim => .Text(trim(s: first, removed, start: true, end: false)),
         .RTrim => .Text(trim(s: first, removed, start: false, end: true)),
         .Replace => replaced(s: first, from: texts[1], to: texts[2])?,
-        .Unicode => if first == "" { .Null } else { .Integer(int(first.char_at_byte(0))) },
+        .Unicode => if seen(first) == "" { .Null } else { .Integer(int(first.char_at_byte(0))) },
         // The pattern is first.
-        .Glob => truth(fits(text: texts[1], pattern: first, .Glob)),
+        .Glob => truth(fits(text: seen(texts[1]), pattern: seen(first), .Glob)),
         _ => {
             let escape = match texts.get(2) {
-                Some(s) if s == "" || s.char_at_byte(0).len_utf8() != s.byte_len() => {
-                    return Err("ESCAPE expression must be a single character")
+                Some(s) => {
+                    let escape = seen(s)
+                    if escape == "" || escape.char_at_byte(0).len_utf8() != escape.byte_len() {
+                        return Err("ESCAPE expression must be a single character")
+                    }
+                    Some(escape.char_at_byte(0))
                 }
-                Some(s) => Some(s.char_at_byte(0)),
                 None => None,
             }
-            truth(fits(text: texts[1], pattern: first, .Like { escape }))
+            truth(fits(text: seen(texts[1]), pattern: seen(first), .Like { escape }))
         }
     })
 }
@@ -186,7 +198,7 @@ fn quote(value: Value) -> Result<Value, Str> {
     match value {
         .Null => Ok(.Text("NULL")),
         .Text(s) => {
-            let .Text(quoted) = replaced(s: s, from: "'", to: "''")? else { return Ok(.Null) }
+            let .Text(quoted) = replaced(s: seen(s), from: "'", to: "''")? else { return Ok(.Null) }
             Ok(.Text(joined(joined("'", quoted)?, "'")?))
         }
         .Blob(b) => {
@@ -195,6 +207,8 @@ fn quote(value: Value) -> Result<Value, Str> {
             }
             Ok(.Text("X'{upper(b.hex())}'"))
         }
+        // No number that is written gives the text `Inf`.
+        .Real(x) if x.abs() == 1.0 / 0.0 => Ok(.Text(if x > 0.0 { "9.0e+999" } else { "-9.0e+999" })),
         _ => Ok(.Text(value.text())),
     }
 }
@@ -213,11 +227,12 @@ fn extreme(values: List<Value>, sign: Int, collation: Collation) -> Value {
     best
 }
 
-/// How many characters `s` has before the first that is 0.
-fn length(s: Str) -> Int {
+/// `s` up to the first NUL. Some functions only see that much of it, and
+/// others all of it.
+fn seen(s: Str) -> Str {
     match s.byte_find("\0") {
-        Some(end) => s.byte_slice(start: 0, end: end).char_len(),
-        None => s.char_len(),
+        Some(end) => s.byte_slice(start: 0, end: end),
+        None => s,
     }
 }
 
@@ -257,9 +272,13 @@ fn substr(values: List<Value>) -> Result<Value, Str> {
     let whole = values[0]
     let place = values[1].as_int()
     let count = if values.len() > 2 { values[2].as_int() } else { MOST }
+    let text = match whole {
+        .Blob(_) => "",
+        _ => seen(whole.text()),
+    }
     let size = match whole {
         .Blob(b) => b.len(),
-        _ => whole.text().char_len(),
+        _ => text.char_len(),
     }
     let from = if place < 0 { size + 1 + place } else { place }
     let start = max(1, min(from, plus(from, count)))
@@ -272,13 +291,13 @@ fn substr(values: List<Value>) -> Result<Value, Str> {
     }
     Ok(match whole {
         .Blob(b) => .Blob(b[start - 1..end - 1]),
-        _ => .Text(whole.text().substring(start: start - 1, end: end - 1)),
+        _ => .Text(text.substring(start: start - 1, end: end - 1)),
     })
 }
 
 /// `s` without the characters of `removed` at its start, its end or both.
 fn trim(s: Str, removed: Str, start: Bool, end: Bool) -> Str {
-    let gone = Set.from(removed.chars())
+    let gone = Set.from(seen(removed).chars())
     let chars = list(s)
     var from = 0
     var to = chars.len()

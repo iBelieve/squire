@@ -216,9 +216,9 @@ fn constant(expr: Expr) -> Option<Value> {
     match expr {
         .Constant(value) => Some(value),
         // SQLite takes a name for text here.
-        .Name { name, quoted, .. } => Some(match lower(name) {
-            "true" if !quoted => .Integer(1),
-            "false" if !quoted => .Integer(0),
+        .Name { name, quotes, .. } => Some(match lower(name) {
+            "true" if quotes == .None => .Integer(1),
+            "false" if quotes == .None => .Integer(0),
             _ => .Text(name),
         }),
         .Unary { op: .Plus, of } => constant(of),
@@ -286,6 +286,14 @@ fn number_of(name: Str, names: List<Str>) -> Option<Int> {
 /// The number of the column `name`.
 pub fn Table.column(self, name: Str) -> Option<Int> {
     number_of(name, self.columns.iter().map(fn(c) { c.name }).to_list())
+}
+
+/// Whether `name` is another name of the rowid.
+pub fn Table.is_rowid(self, name: Str) -> Bool {
+    match lower(name) {
+        "rowid" | "oid" | "_rowid_" => self.has_rowid,
+        _ => false,
+    }
 }
 
 fn places_of(sql: Str) -> Result<List<(Str, Int)>, Str> {

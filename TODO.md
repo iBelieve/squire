@@ -31,6 +31,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
 - Read a value larger than 1 MiB, the most that Bytes can hold.
+- Allow expressions of 1000 levels, as SQLite does. It is 200 now.
+- Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
 ## Language
@@ -43,7 +45,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
-- Let `int` take -2^63 as a Float. It is refused, though it fits.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.

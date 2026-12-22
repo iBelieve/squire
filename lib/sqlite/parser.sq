@@ -16,10 +16,14 @@ pub enum Binary {
 
 pub enum Unary { Not, Negate, Plus, Invert }
 
+/// What a name was in. One in any quotes is never `true` or `false`, and one
+/// in double quotes is text if nothing has that name.
+pub enum Quotes { None, Double, Other }
+
 pub enum Expr {
     Constant(Value),
-    /// A column. One in quotes is never `true` or `false`.
-    Name { table: Option<Str>, name: Str, quoted: Bool },
+    /// A column, or something else that has a name.
+    Name { table: Option<Str>, name: Str, quotes: Quotes },
     /// Counted from 1.
     Parameter(Int),
     Unary { op: Unary, of: Expr },
@@ -508,7 +512,7 @@ fn Parser.primary(self) -> Result<Expr, Str> {
 let MAX_PARAMETERS = 32766
 
 fn Parser.column(self) -> Result<Expr, Str> {
-    var quoted = self.is_quoted()
+    var quotes = self.quotes()
     var name = self.name()?
     var table = None
     // The name of the database, which is main, can be before the table's.
@@ -518,17 +522,23 @@ fn Parser.column(self) -> Result<Expr, Str> {
             return Err("no such database: {table.unwrap_or("")}")
         }
         table = Some(name)
-        quoted = self.is_quoted()
+        quotes = self.quotes()
         name = self.name()?
         parts += 1
     }
-    Ok(.Name { table, name, quoted })
+    Ok(.Name { table, name, quotes })
 }
 
-fn Parser.is_quoted(self) -> Bool {
-    match self.peek() {
-        .Quoted(_) => true,
-        _ => false,
+/// What the next token is in.
+fn Parser.quotes(self) -> Quotes {
+    let start = self.tokens[self.at].start
+    if start == self.sql.byte_len() {
+        return .None
+    }
+    match self.sql.byte_at(start) {
+        '"' => .Double,
+        '`' | '[' => .Other,
+        _ => .None,
     }
 }
 

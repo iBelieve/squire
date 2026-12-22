@@ -74,9 +74,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: install SQLite for its tests
+        # Its answers change from version to version.
+        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
       - name: host tools and apps
-        # The store's tests check disks with e2fsprogs, and lib/sqlite with
-        # Python's SQLite (both on the runner).
+        # The store's tests check disks with e2fsprogs (on the runner), and
+        # lib/sqlite with the real SQLite.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel

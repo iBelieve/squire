@@ -4,6 +4,10 @@
 // (https://sqlite.org/lang.html). Where they leave something open, it does
 // what the real SQLite was seen to do. None of it is from SQLite's code.
 //
+// It gives exactly what SQLite 3.55 does, down to the last digit of a number,
+// also where that is odd: "x" in double quotes is text if nothing has that
+// name.
+//
 // A library cannot reach a file, so the program hands it one, as a type of
 // its own with a `File` impl:
 //
@@ -19,13 +23,10 @@
 // changes left in a journal, and those with text in UTF-16. What is in a file
 // is not trusted: a damaged one gives errors, and never stops the program.
 //
-// It differs from SQLite in these:
-// - "x" is always a name. SQLite takes it as text if nothing has that name,
-//   which hides mistakes.
-// - A number with a point becomes the shortest text that gives it back, as
-//   everywhere in Squire. SQLite's may end in other digits.
-// - Text, BLOBs and rows have at most 1 MiB, and text is always UTF-8: a BLOB
-//   that is not gives an error where text is made of it.
+// What it cannot do as SQLite does gives an error, never another answer:
+// - Text, BLOBs and rows have at most 1 MiB.
+// - Text is always UTF-8. A BLOB that is not cannot become text.
+// - An expression has at most 200 levels. SQLite allows 1000.
 pub use @/file/File
 pub use @/database/Database
 pub use @/query/Rows

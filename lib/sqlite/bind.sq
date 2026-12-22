@@ -3,7 +3,7 @@
 use @/code/{Arm, Code, Rule}
 use @/functions/Function
 use @/number/LEAST
-use @/parser/Expr
+use @/parser/{Expr, Quotes}
 use @/schema/Table
 use @/value/{Affinity, Collation, Value, lower, same_name}
 
@@ -85,7 +85,7 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
     match expr {
         .Constant(value) => Ok(plain(.Constant(value), None)),
         .Parameter(n) => Ok(plain(.Constant(self.parameters[n - 1]), None)),
-        .Name { table, name, quoted } => self.column(table, name, quoted),
+        .Name { table, name, quotes } => self.column(table, name, quotes),
         .Unary { op, of } => {
             let bound = self.bind(of)?
             Ok(match op {
@@ -144,7 +144,7 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
 /// What `expr` is if it is just `true` or `false`.
 fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
     match expr {
-        .Name { table: None, name, quoted: false } => self.truth_named(name),
+        .Name { table: None, name, quotes: .None } => self.truth_named(name),
         _ => None,
     }
 }
@@ -177,7 +177,7 @@ fn Binder.truth_named(self, name: Str) -> Option<Bool> {
     }
 }
 
-fn Binder.column(self, table: Option<Str>, name: Str, quoted: Bool) -> Result<Bound, Str> {
+fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<Bound, Str> {
     let missing = match table {
         Some(t) => "no such column: {t}.{name}",
         None => "no such column: {name}",
@@ -199,11 +199,7 @@ fn Binder.column(self, table: Option<Str>, name: Str, quoted: Bool) -> Result<Bo
             column: Some(column.collation),
         })
     }
-    let is_rowid = match lower(name) {
-        "rowid" | "oid" | "_rowid_" => self.table.has_rowid,
-        _ => false,
-    }
-    if is_rowid {
+    if self.table.is_rowid(name) {
         return Ok(Bound { code: .Rowid, affinity: Some(.Integer), explicit: None, column: Some(.Binary) })
     }
     if table != None {
@@ -214,9 +210,13 @@ fn Binder.column(self, table: Option<Str>, name: Str, quoted: Bool) -> Result<Bo
             return self.of_alias(expr)
         }
     }
-    match self.truth_named(name) {
-        Some(b) if !quoted => Ok(plain(.Constant(.Integer(if b { 1 } else { 0 })), None)),
-        _ => Err(if quoted { "{missing} (text goes in single quotes)" } else { missing }),
+    match quotes {
+        .Double => Ok(plain(.Constant(.Text(name)), None)),
+        .Other => Err(missing),
+        .None => match self.truth_named(name) {
+            Some(b) => Ok(plain(.Constant(.Integer(if b { 1 } else { 0 })), None)),
+            None => Err(missing),
+        },
     }
 }
 

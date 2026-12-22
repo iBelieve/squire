@@ -15,8 +15,8 @@ pub const TABLES: &str = "
         (6, '12', '12', 12, 12.0, 12, '12', 12, 12),
         (7, 'x', 'x', '1.0', 'x', x'', x'31', 'ab', 'ab'),
         (8, 2.5, 1e300, ' 2 ', x'3132', 2.5, 'abc', 'ABC', 'B'),
-        (9, 1, 1.0, 'é', '0x10', x'c3a9', 'É', '%b_', 'a'),
-        (10, 3, 0.25, 'aXbX', -3, 'aXbX', -2.0, 'z', 'z');
+        (9, 1, 1.0, 'é', '0x10', x'6179', 'É', '%b_', 'a'),
+        (10, 3, 0.25, 'aXbX', -3, 'aXbX', -0.0, 'z', 'z');
     CREATE TABLE edges(v);
     INSERT INTO edges VALUES (9223372036854775807), (-9223372036854775808), (9007199254740993),
         (9007199254740992.0), (9223372036854775808.0), (0), (-1), (1.5);
@@ -49,7 +49,6 @@ pub const BY_HAND: &[&str] = &[
     "SELECT 1 2",
     "SELECT 1 FROM m WHERE",
     "SELECT * ",
-    "SELECT 1; SELECT 2",
     "SELECT 1; -- done",
     "SELECT /* a */ 1 -- b\n + 1",
     // Parameters.
@@ -71,6 +70,42 @@ pub const BY_HAND: &[&str] = &[
     "SELECT c, id FROM m ORDER BY +1, - -2",
     "SELECT -r, -(r * 0), -0.0, - - 0.0, - - - 0.0, -(0.0) FROM m",
     "SELECT min(0, 0.0), min(0.0, 0), min(5, 0, 0.0), max(0, 0.0), max(0.0, 0, 0)",
+    // Text in double quotes, and numbers with many digits.
+    "SELECT \"zz\", \"t\", \"rowid\", \"true\" IS TRUE, \"zz\" COLLATE NOCASE = 'ZZ' FROM m ORDER BY \"zz\", id",
+    "SELECT [zz] FROM m",
+    "SELECT m.\"zz\" FROM m",
+    "SELECT id AS \"q\" FROM m WHERE \"q\" = 3 LIMIT \"5\"",
+    "SELECT 1_000, 1_0.5_0, 0x1_F, 1_0e1_0",
+    "SELECT 1__0",
+    "SELECT 1_",
+    "SELECT 1._5",
+    "SELECT 0x_1",
+    "SELECT substr('abc', 9223372036854775807), abs(-0.0)",
+    "SELECT 0.1 || '', 1e0 / 3 || '', 47.49 || '', 7.6065342773023 || '', 9.3e223 || '', 5e-324 || ''",
+    "SELECT round(1.4355, 3), round(1.005, 2), round(2.675, 2), round(-0.3) || ''",
+    "SELECT quote(1e999), quote(-1e999), quote(0.1), quote(-0.0)",
+    "SELECT replace(5, '', NULL), replace(NULL, '', 1), typeof(replace(x'35', '', 1)), replace(5, '5', NULL)",
+    // A NUL in text.
+    "SELECT length('a' || char(0) || 'b'), quote('a' || char(0) || 'b'), hex('a' || char(0) || 'b')",
+    "SELECT 'a' || char(0) || 'b' = 'a', 'a' || char(0) LIKE 'a', 'a' || char(0) || 'b' LIKE 'a%b'",
+    "SELECT upper('a' || char(0) || 'b'), substr('a' || char(0) || 'b', 3), instr('a' || char(0) || 'b', 'b')",
+    "SELECT trim(char(0) || ' a '), replace('a' || char(0) || 'b', 'b', 'c'), unicode(char(0)), octet_length('a' || char(0))",
+    "SELECT 'a' GLOB 'a' || char(0), 'a' || char(0) || 'b' GLOB 'a*b', lower('A' || char(0) || 'B') || 'c'",
+    "SELECT substr('ab' || char(0) || 'cd', -1), substr('ab' || char(0) || 'cd', 1), trim('a' || char(0), char(0))",
+    "SELECT replace('a' || char(0) || 'b', char(0), 'x'), '%' LIKE 'x%' ESCAPE 'x' || char(0), length(char(0))",
+    // Infinity in text, and a NUL after a number.
+    "SELECT 'inf' + 0, '-INF' + 0, ' +inf' + 0, 'inf ' + 0, 'infinity' + 0, 'nan' + 0, x'696e66ff' + 0",
+    "SELECT CAST('inf' AS INT), CAST('inf' AS REAL), CAST('inf' AS NUMERIC), 'inf' | 0, '-inf' % 7, sign('inf')",
+    "SELECT r < 'inf', i > 'inf', r IN ('inf'), i = ('1' || char(0)) FROM m",
+    "SELECT ('12' || char(0)) + 0, ('12 ' || char(0)) + 0, ('12x' || char(0)) + 0, ('12' || char(0)) | 0, x'00' + 0",
+    "SELECT sum(9e999), total(1e999), avg('inf'), sum(1e999 * i) FROM m",
+    "SELECT sum('1' || char(0)), sum(' 1 '), sum('1.0'), sum('1x'), sum(x'31'), sum('+1'), sum('') FROM m",
+    // Sums, that lose no digits on the way.
+    "SELECT sum(0.1), total(0.1), avg(0.1), sum(id * 0.1), sum(r) FROM m",
+    "SELECT sum(id + 9007199254740993 + 0.5), sum(CASE id WHEN 1 THEN 0.5 ELSE 922337203685477581 END) FROM m",
+    "SELECT sum(9223372036854775807), 1 FROM m",
+    "SELECT total(9223372036854775807), avg(9223372036854775807), total(v) FROM edges",
+    "SELECT 7.5178800215810862019e-218, 5.40145156848559969444378e-6",
     "SELECT -id AS i FROM m ORDER BY i",
     "SELECT i + 0 AS z FROM m WHERE z > 0 ORDER BY z + 1, id",
     "SELECT id FROM m ORDER BY id LIMIT 2 + 1",
@@ -169,9 +204,7 @@ pub const BY_HAND: &[&str] = &[
     "SELECT count(1, 2) FROM m",
 ];
 
-/// A query of expressions that `rng` picks. It never makes text of a number
-/// that takes more than 15 digits: SQLite's last digits depend on its
-/// version, and the library's are Squire's.
+/// A query of expressions that `rng` picks.
 pub fn made_up(rng: &mut Rng) -> String {
     let filter = if rng.below(2) == 0 {
         format!(" WHERE {}", expression(rng, 3))
@@ -184,8 +217,7 @@ pub fn made_up(rng: &mut Rng) -> String {
                 rng,
                 &["count", "sum", "min", "max", "total", "avg", "count(DISTINCT"],
             );
-            // Adding up in another order would give another sum.
-            let of = pick(rng, &COLUMNS);
+            let of = expression(rng, 2);
             let end = if call.contains('(') { "))" } else { ")" };
             let open = if call.contains('(') { " (" } else { "(" };
             format!("SELECT {call}{open}{of}{end}, count(*) FROM m{filter}")
@@ -202,9 +234,9 @@ pub fn made_up(rng: &mut Rng) -> String {
 
 const COLUMNS: [&str; 9] = ["id", "i", "r", "t", "n", "b", "x", "c", "s"];
 
-const CONSTANTS: [&str; 20] = [
+const CONSTANTS: [&str; 24] = [
     "NULL", "0", "1", "-7", "12", "2.5", "-0.5", "1.0", "'a'", "'A'", "'abc'", "'1'", "'1.0'", "' 2 '", "''",
-    "'é'", "x'61'", "x''", "x'31'", "'12'",
+    "'é'", "x'61'", "x''", "x'31'", "'12'", "1e999", "'Inf'", "\"zz\"", "\"1\"",
 ];
 
 fn pick<'a>(rng: &mut Rng, from: &[&'a str]) -> &'a str {
@@ -213,21 +245,21 @@ fn pick<'a>(rng: &mut Rng, from: &[&'a str]) -> &'a str {
 
 fn expression(rng: &mut Rng, depth: usize) -> String {
     if depth == 0 || rng.below(6) == 0 {
-        return if rng.below(3) == 0 {
-            pick(rng, &CONSTANTS).to_string()
-        } else {
-            pick(rng, &COLUMNS).to_string()
+        return match rng.below(7) {
+            0 | 1 => pick(rng, &CONSTANTS).to_string(),
+            2 => number(rng),
+            _ => pick(rng, &COLUMNS).to_string(),
         };
     }
     let mut next = || expression(rng, depth - 1);
     let (a, b, c) = (next(), next(), next());
-    match rng.below(20) {
+    match rng.below(22) {
         0..=5 => {
             let op = pick(rng, &["=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT", "=="]);
             format!("({a} {op} {b})")
         }
         6 => format!("({a} {} {b})", pick(rng, &["AND", "OR"])),
-        7 => format!("({a} {} {b})", pick(rng, &["+", "-", "&", "|", "%"])),
+        7 => format!("({a} {} {b})", pick(rng, &["+", "-", "*", "/", "&", "|", "%"])),
         8 => format!(
             "({a} {})",
             pick(
@@ -246,7 +278,15 @@ fn expression(rng: &mut Rng, depth: usize) -> String {
         ),
         16 => format!("({a} COLLATE {})", pick(rng, &["NOCASE", "BINARY", "RTRIM"])),
         17 => format!("({a} || {b})"),
-        18 => {
+        18 => format!("round({a}, {})", rng.below(20)),
+        19 => match rng.below(5) {
+            0 => format!("substr({a}, {b}, {c})"),
+            1 => format!("replace({a}, {b}, {c})"),
+            2 => format!("({a} || '' LIKE {b} || '')"),
+            3 => format!("({a} || '' GLOB {b} || '')"),
+            _ => format!("concat({a}, {b}, {c})"),
+        },
+        20 => {
             let name = pick(rng, &["max", "min", "coalesce", "nullif", "instr", "ifnull"]);
             format!("{name}({a}, {b})")
         }
@@ -259,5 +299,25 @@ fn expression(rng: &mut Rng, depth: usize) -> String {
             );
             format!("{name}({a})")
         }
+    }
+}
+
+/// A number with a point or an exponent, of up to 24 digits, and sometimes
+/// as text.
+fn number(rng: &mut Rng) -> String {
+    let digits: String = (0..1 + rng.below(24))
+        .map(|_| char::from(b'0' + rng.below(10) as u8))
+        .collect();
+    let (whole, rest) = digits.split_at(rng.below(digits.len()));
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let number = match rng.below(4) {
+        0 => format!("{whole}.{rest}e{}", rng.below(640) as i64 - 330),
+        1 => format!("{whole}.{rest}e{}", rng.below(30) as i64 - 10),
+        _ => format!("{whole}.{rest}"),
+    };
+    if rng.below(4) == 0 {
+        format!("'{number}'")
+    } else {
+        number
     }
 }

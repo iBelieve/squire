@@ -1,5 +1,6 @@
 // Values, how they turn into one another, and how they compare.
-use @/number/{TOO_BIG, compare_mixed, exact_int, find_number, nearest_int, real_text, whole_number}
+use @/digits/{real_in, real_text}
+use @/number/{TOO_BIG, compare_mixed, exact_int, find_number, nearest_int, whole_number}
 
 /// What a column of a row holds.
 pub enum Value {
@@ -98,24 +99,36 @@ pub fn Value.number(self) -> Value {
     }
 }
 
-/// `b` as text to find a number in: up to the first byte that no number has.
+/// `b` as text to find a number in: up to the first byte that no number has,
+/// and then something else that none has.
 fn latin(b: Bytes) -> Str {
     var end = 0
     while end < b.len() && b[end] < 0x80 {
         end += 1
     }
-    b[0..end].utf8().unwrap_or("")
+    let s = b[0..end].utf8().unwrap_or("")
+    if end < b.len() { "{s}?" } else { s }
 }
 
 fn number_in(s: Str) -> Value {
     let found = find_number(s)
     if found.start == found.end {
-        return .Integer(0)
+        return infinite(s.byte_slice(start: found.start, end: s.byte_len()))
     }
     let number = s.byte_slice(start: found.start, end: found.end)
     match whole_number(number) {
-        Some(n) if !found.real => .Integer(n),
-        _ => .Real(float(number)),
+        Some(n) if !found.real && !found.cut => .Integer(n),
+        _ => .Real(real_in(number)),
+    }
+}
+
+/// The number that `s` is if it starts with none: only `inf` is one.
+fn infinite(s: Str) -> Value {
+    let end = s.byte_find("\0").unwrap_or(s.byte_len())
+    match lower(s.byte_slice(start: 0, end: end)) {
+        "inf" | "+inf" => .Real(1.0 / 0.0),
+        "-inf" => .Real(-1.0 / 0.0),
+        _ => .Integer(0),
     }
 }
 

@@ -964,7 +964,9 @@
   ;; `int(x)` for a Float: rounded toward zero.
   (func $float_to_int (param $x f64) (result i64)
     (local $ptr i32)
-    (if (i32.eqz (f64.lt (f64.abs (local.get $x)) (f64.const 9.2e18)))
+    (if (i32.eqz (i32.and
+          (f64.ge (local.get $x) (f64.const -9223372036854775808))
+          (f64.lt (local.get $x) (f64.const 9223372036854775808))))
       (then
         (local.set $ptr (call $scratch (i32.const 336)))
         (throw $fail

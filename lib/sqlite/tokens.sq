@@ -1,4 +1,5 @@
 // SQL text to tokens.
+use @/digits/real_in
 use @/number/{is_space, whole_number}
 use @/value/{Value, upper}
 
@@ -64,9 +65,14 @@ fn Lexer.skip_name(self) {
 }
 
 fn Lexer.skip_digits(self) {
-    while self.peek(0).is_ascii_digit() {
+    while self.peek(0).is_ascii_digit() || self.at_joint() {
         self.at += 1
     }
+}
+
+/// Whether a `_` between two digits is next.
+fn Lexer.at_joint(self) -> Bool {
+    self.peek(0) == '_' && self.at > 0 && digit(self.sql.byte_at(self.at - 1)) >= 0 && digit(self.peek(1)) >= 0
 }
 
 fn Lexer.text_from(self, start: Int) -> Str {
@@ -181,7 +187,11 @@ fn Lexer.number(self) -> Result<Tok, Str> {
         self.at += 2
         var number = 0
         var digits = 0
-        while digit(self.peek(0)) >= 0 {
+        while digit(self.peek(0)) >= 0 || self.at_joint() {
+            if self.peek(0) == '_' {
+                self.at += 1
+                continue
+            }
             number = number << 4 | digit(self.peek(0))
             // Zeros in front do not count.
             digits += if number == 0 { 0 } else { 1 }
@@ -212,10 +222,10 @@ fn Lexer.number(self) -> Result<Tok, Str> {
         self.skip_name()
         return Err("not a number, nor a name: {self.text_from(start)}")
     }
-    let text = self.text_from(start)
+    let text = self.text_from(start).replace(from: "_", to: "")
     match whole_number(text) {
         Some(n) if !real => Ok(.Constant(.Integer(n))),
-        _ => Ok(.Constant(.Real(float(text)))),
+        _ => Ok(.Constant(.Real(real_in(text)))),
     }
 }
 

@@ -1,4 +1,9 @@
-"""The real SQLite, for the tests in main.rs: the one Python comes with.
+"""The real SQLite, for the tests in main.rs: the one in the package apsw.
+
+SQLite's answers change from version to version, so it has to be the one that
+lib/sqlite follows:
+
+    pip install apsw==3.55.0.0
 
     judge.py version       prints its version
     judge.py make PATH     makes the database PATH with the SQL on stdin
@@ -6,8 +11,10 @@
                            and prints what program/main.sq does
 """
 
-import sqlite3
 import sys
+
+import apsw
+import apsw.ext
 
 
 def shown(value):
@@ -19,26 +26,19 @@ def shown(value):
         return f"R{value!r}"
     if isinstance(value, bytes):
         return f"B{value.hex()}"
-    return f"T{value.data.hex()}"
-
-
-class Text:
-    """Text as its bytes, to tell it from a BLOB."""
-
-    def __init__(self, data):
-        self.data = data
+    return f"T{value.encode().hex()}"
 
 
 def show(db, query):
     print("query")
     sql, *parameters = query.split("|?")
     try:
-        cursor = db.execute(sql, parameters)
-        rows = cursor.fetchall()
-    except sqlite3.Error as error:
+        info = apsw.ext.query_info(db, sql, parameters)
+        rows = list(db.execute(sql, parameters))
+    except apsw.Error as error:
         print(f"error {error}")
         return
-    names = "|".join(column[0] for column in cursor.description)
+    names = "|".join(column[0] for column in info.description)
     print("columns " + names.replace("\n", " "))
     for row in rows:
         print("row " + " ".join(shown(value) for value in row))
@@ -48,15 +48,14 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     what = sys.argv[1]
     if what == "version":
-        print(sqlite3.sqlite_version)
+        print(apsw.sqlite_lib_version())
         return
     given = sys.stdin.buffer.read().decode()
-    db = sqlite3.connect(sys.argv[2], isolation_level=None)
+    db = apsw.Connection(sys.argv[2])
     if what == "make":
-        db.executescript(given)
+        db.execute(given)
         db.close()
         return
-    db.text_factory = Text
     for query in given.split("\0"):
         show(db, query)
 

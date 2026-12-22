@@ -3,8 +3,8 @@
 //! damaged database has to give errors, never a trap.
 //!
 //! `program`, a Squire app compiled here, uses the library. The real SQLite
-//! is the one that Python has (`judge.py`), whose code nobody who works on
-//! the library looks at. Without Python the tests are skipped, unless
+//! is the one in the Python package apsw (`judge.py`), whose code nobody who
+//! works on the library looks at. Without it the tests are skipped, unless
 //! SQUIRE_REQUIRE_JUDGES is 1.
 
 #[path = "../common/mod.rs"]
@@ -31,12 +31,12 @@ impl Judge {
         std::fs::create_dir_all(&dir).unwrap();
         let judge = Judge { dir };
         let found = judge.python(&["version"]).output();
-        if found.is_ok_and(|out| out.status.success()) {
+        if found.is_ok_and(|out| out.stdout.starts_with(b"3.55.")) {
             return Some(judge);
         }
         let required = std::env::var("SQUIRE_REQUIRE_JUDGES").is_ok_and(|v| v == "1");
-        assert!(!required, "Python with its sqlite3 module is needed");
-        eprintln!("skipped: there is no Python with SQLite");
+        assert!(!required, "SQLite 3.55 is needed: pip install apsw==3.55.0.0");
+        eprintln!("skipped: SQLite 3.55 is not here: pip install apsw==3.55.0.0");
         None
     }
 
@@ -118,7 +118,7 @@ fn answers<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Answer> {
         let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
         match (kind, all.last_mut()) {
             ("query", _) => all.push(Ok(Vec::new())),
-            ("columns", _) => {}
+            ("columns", Some(Ok(rows))) => rows.push(rest.to_string()),
             ("row", Some(Ok(rows))) => rows.push(same_numbers(rest)),
             // It can come after some rows.
             ("error", Some(answer)) => *answer = Err(rest.to_string()),
