@@ -553,6 +553,8 @@ impl Source {
         if !self.packages.is_empty() {
             let mut modules = Modules::new(self, &headers, &bases, world);
             modules.faked = faked_names(&fakes);
+            modules.faked_types = fakes.iter().flat_map(|f| &f.types).map(|t| t.pos).collect();
+            modules.left_out = has_fakes && !self.testing;
             modules.collect(&blocks);
             modules.imports();
             for (i, block) in blocks.iter_mut().enumerate() {
@@ -881,6 +883,11 @@ struct Modules<'a> {
     private: Private,
     /// What the files' fakes stand in for ([`faked_names`]).
     faked: HashSet<Rc<str>>,
+    /// Where the fakes define the types they stand in for.
+    faked_types: HashSet<Pos>,
+    /// Whether the files' tests and fakes were left out, which may be all
+    /// that uses a name.
+    left_out: bool,
     errors: Vec<(Pos, String)>,
 }
 
@@ -910,6 +917,8 @@ impl<'a> Modules<'a> {
             order: Vec::new(),
             private: Private::new(),
             faked: HashSet::new(),
+            faked_types: HashSet::new(),
+            left_out: false,
             errors: Vec::new(),
         }
     }
@@ -960,7 +969,7 @@ impl<'a> Modules<'a> {
                         add(def.name.as_ref().expect("named"), stmt.public, Vec::new());
                     }
                     StmtKind::Trait(def) => add(&def.name, stmt.public, Vec::new()),
-                    StmtKind::Type(def) if !self.faked.contains(&def.name) => {
+                    StmtKind::Type(def) if !self.faked_types.contains(&stmt.pos) => {
                         let cases = match &def.body {
                             TypeBody::Enum(cases) => cases
                                 .iter()
@@ -1198,7 +1207,7 @@ impl<'a> Modules<'a> {
                 let here = alias.as_ref().unwrap_or(name).as_str();
                 // One with an error of its own has no meaning.
                 let known = self.scopes[file].get(here).is_some_and(|m| m.import.is_some());
-                if known && !one.public && !used.contains(here) {
+                if known && !one.public && !used.contains(here) && !self.left_out {
                     self.errors.push((
                         Pos::line(one.line as u32),
                         format!(

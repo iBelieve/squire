@@ -572,6 +572,58 @@ mod tests {
         );
     }
 
+    /// A package whose fake and tests alone use an item of a module, which
+    /// has a private type with a faked one's name; and a fake that replaces a
+    /// record. An async function's fake can end in a `return`.
+    #[test]
+    fn fakes_leave_the_rest_of_a_package_alone() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-names-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/box.wit",
+            "package test:box@0.1.0;\ninterface boxes {\n  record found { size: u32 }\n  resource thing { name: func() -> string; }\n  find: func() -> found;\n  count: async func() -> u32;\n  make: func() -> thing;\n}\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/util.sq",
+            "pub fn seven() -> Int { 7 }\npub class Thing { var n: Int }\npub fn Thing.up(self) { self.n += 1 }\npub fn Thing.new() -> Thing { Thing { n: 1 } }\n",
+        );
+        let main = "use test:box/Boxes\nuse @/util/{seven, Thing as Mine}\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    let mine = Mine()\n    mine.up()\n    print(mine.n + int(await Boxes.count()))\n    print(Boxes.make().name())\n    print(Boxes.find().size)\n    Ok(nil)\n}\ntest \"t\" { assert_eq(await Boxes.count(), u32(seven())); assert_eq(Boxes.make().name(), \"a\"); await run([])? }\n";
+        write(
+            "p/main.sq",
+            &format!(
+                "{main}fake Boxes {{\n    resource Thing {{ s: Str }}\n    fn Thing.name(self) -> Str {{ self.s }}\n    fn make() -> Thing {{ Thing {{ s: \"a\" }} }}\n    fn find() -> Found {{ Found {{ size: u32(1) }} }}\n    fn count() -> U32 {{ return u32(seven()) }}\n}}\n"
+            ),
+        );
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        write(
+            "p/main.sq",
+            &format!(
+                "{main}fake Boxes {{\n    resource Found {{ size: Str }}\n    fn find() -> Found {{ Found {{ size: \"big\" }} }}\n}}\n"
+            ),
+        );
+        let replaced = lang::wit::diagnostics(&Source::load(&dir.join("p")).unwrap(), &dir.join("wit"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            shown.unwrap(),
+            [format!("ok    {}: t", dir.join("p/main.sq").display())]
+        );
+        let replaced = replaced.unwrap();
+        assert!(
+            replaced[0].message.starts_with("the interface defines Found"),
+            "{replaced:?}"
+        );
+    }
+
     /// A `let` that needs one that is unset for want of an import is
     /// unset too, and fails no test beside it; one that fails for another
     /// reason does.

@@ -1470,23 +1470,25 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
             ));
             continue;
         }
-        for ty in fake.types.iter().filter(|t| !t.is_resource) {
-            let has = desc.types.iter().find(|t| t.name() == &*ty.name);
-            wrong.push((
-                ty.pos,
-                match has {
-                    Some(TypeDef::Resource { .. }) => {
-                        format!(
-                            "{0} is a resource of the interface: write resource {0} {{ ... }}",
-                            ty.name
-                        )
-                    }
-                    _ => format!(
+        for ty in &fake.types {
+            let of_world = desc.types.iter().find(|t| t.name() == &*ty.name);
+            let resource = matches!(of_world, Some(TypeDef::Resource { .. }));
+            let why = match (resource, ty.is_resource) {
+                (true, true) => continue,
+                (true, false) => {
+                    format!(
+                        "{0} is a resource of the interface: write resource {0} {{ ... }}",
+                        ty.name
+                    )
+                }
+                (false, _) => {
+                    format!(
                         "the interface defines {}, and its fake uses that: leave it out here",
                         ty.name
-                    ),
-                },
-            ));
+                    )
+                }
+            };
+            wrong.push((ty.pos, why));
         }
         for func in &desc.imports {
             let Some(resource) = func.kind.resource() else {
