@@ -34,7 +34,7 @@ pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
         for path in FOLDERS {
             store.make_folders(path)?
         }
-        if store.volume.find(FORMAT)?.is_none() {
+        if store.volume.find(FORMAT)? is None {
             let _ = store.make_file(FORMAT, bytes(FORMAT_TEXT))?
         }
         Ok(nil)

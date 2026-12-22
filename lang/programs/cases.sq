@@ -47,6 +47,13 @@ for i in 0..4 {
     at = match i { 0 => .Turn(0), 1 => { .Stop }, _ => .Go }
 }
 print(seen, at)
+var many = [Step.Go]
+many += [.Stop]
+w.past += [.Turn(3)]
+var lists = Map()
+lists[Step.Go] = [Step.Go]
+lists[.Go] += [.Turn(2)]
+print(many, w.past, lists)
 ---
 // A line that starts with a case is the next arm; a method goes on with a
 // chain.

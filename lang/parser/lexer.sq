@@ -645,7 +645,7 @@ fn described_token(tok: Tok, source: Str) -> Str {
 }
 
 fn is_refused(source: Str) -> Bool {
-    toks(source).is_err()
+    match toks(source) { Err(_) => true, Ok(_) => false }
 }
 
 test "characters" {

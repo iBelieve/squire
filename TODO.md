@@ -28,14 +28,18 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `is_some`, `is_none`, `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
 - Let a line start with an operator, such as `&&`.
+- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
+- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
-- Pass resources to generic functions.
+- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Implement traits for generic types that hold a resource, such as `Box<File>`.
+- Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 

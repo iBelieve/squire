@@ -71,12 +71,15 @@ interface virtqueue {
     poll: func() -> option<used>;
 
     /// Wait for the device to be done with a chain, and return it. Other
-    /// tasks run meanwhile.
+    /// programs run meanwhile. Traps if a `wait-up-to` waits for the same
+    /// device.
     wait: func() -> used;
 
     /// Like `wait`, but for `timeout-ns` nanoseconds at most: none if the
-    /// device was not done with a chain by then.
-    wait-up-to: func(timeout-ns: u64) -> option<used>;
+    /// device was not done with a chain by then. An async function, so the
+    /// driver's own other tasks run meanwhile too. Traps if another
+    /// wait for the same device is under way.
+    wait-up-to: async func(timeout-ns: u64) -> option<used>;
   }
 }
 

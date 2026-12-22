@@ -414,8 +414,8 @@ mod tests {
 
     #[test]
     fn a_test_has_no_other_components() {
-        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
-        let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
+        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert(run([]) is Ok(_), \"it runs\") }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
+        let source = source.replace("assert(run([]) is Ok(_), \"it runs\")", "run([])?");
         let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         assert_eq!(
             run(Source::from(source.as_str())),
@@ -432,7 +432,7 @@ mod tests {
     /// A file that uses the clock and egress, with `rest`: its fakes and
     /// tests.
     fn with_egress(rest: &str) -> Source {
-        let code = "use squire:clock/Clock\nuse squire:net/Egress\nlet start = Clock.now()\nfn ask(host: Str) -> Result<Bytes, Str> {\n    let c = Egress.connect(host, u16(443))?\n    c.write(bytes(host))?\n    Ok(match c.read()? { Some(b) => b, None => bytes(0) })\n}\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(ask(\"a\")?.len())\n    print(start)\n    Ok(nil)\n}\n";
+        let code = "use squire:clock/Clock\nuse squire:net/Egress\nlet start = Clock.now()\nfn ask(host: Str) -> Result<Bytes, Str> {\n    let c = await Egress.connect(host, u16(443))?\n    await c.write(bytes(host))?\n    Ok(match await c.read()? { Some(b) => b, None => bytes(0) })\n}\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print((await ask(\"a\")?).len())\n    print(start)\n    Ok(nil)\n}\n";
         Source::from(format!("{code}{rest}").as_str())
     }
 
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn fakes_stand_in_for_interfaces() {
         let clock = "fake Clock {\n    var time = u64(7)\n    fn now() -> U64 { time += u64(1); time }\n}\n";
-        let tests = "test \"asks\" {\n    assert_eq(ask(\"ab\")?, bytes(3))\n    assert_eq(log, [\"ab got 2\", \"ab dropped\"])\n    assert_eq(start, u64(8))\n}\ntest \"anew\" {\n    assert_eq(ask(\"\"), Err(\"no host\"))\n    assert_eq(log.len(), 0)\n    assert_eq(Clock.now(), u64(9))\n}\ntest \"lacks\" {\n    let c = Egress.connect(\"a\", u16(1))?\n    c.close()?\n}\n";
+        let tests = "test \"asks\" {\n    assert_eq(await ask(\"ab\")?, bytes(3))\n    assert_eq(log, [\"ab got 2\", \"ab dropped\"])\n    assert_eq(start, u64(8))\n}\ntest \"anew\" {\n    assert_eq(await ask(\"\"), Err(\"no host\"))\n    assert_eq(log.len(), 0)\n    assert_eq(Clock.now(), u64(9))\n}\ntest \"lacks\" {\n    let c = await Egress.connect(\"a\", u16(1))?\n    c.close()?\n}\n";
         for source in [
             format!("{clock}{EGRESS}{tests}"),
             format!("{tests}{EGRESS}{clock}"),

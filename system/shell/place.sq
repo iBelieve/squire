@@ -69,7 +69,7 @@ pub fn Place.cd(self, args: List<Str>) -> Result<Nil, Str> {
 /// gone, so go back to the user's zone (or try to, if there was no
 /// storage). The lines to print about it, if anything changed.
 pub fn Place.check(self) -> List<Str> {
-    if self.entries().is_ok() {
+    if self.entries() is Ok(_) {
         return []
     }
     let had = self.steps.len() > 0

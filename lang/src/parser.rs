@@ -80,18 +80,21 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<F
         end: given.number(),
         stmts: given.block().stmts,
     });
-    Ok((block, fakes))
+    match given.failed {
+        Some(e) => Err(e),
+        None => Ok((block, fakes)),
+    }
 }
 
 /// The functions in `source`, which [`layout::functions`] wrote for a record
 /// on line `line`.
-fn layout_functions(source: &str, line: u32) -> Vec<Rc<FnDef>> {
-    let (block, _) = parse_file(source, line, false).expect("they parse");
+fn layout_functions(source: &str, line: u32) -> Result<Vec<Rc<FnDef>>, SyntaxError> {
+    let (block, _) = parse_file(source, line, false)?;
     let functions = block.stmts.into_iter().filter_map(|stmt| match stmt.kind {
         StmtKind::Fn(def) => Some(def),
         _ => None,
     });
-    functions
+    Ok(functions
         .map(|mut def| {
             let made = Rc::get_mut(&mut def).expect("just made");
             made.layout = true;
@@ -102,7 +105,7 @@ fn layout_functions(source: &str, line: u32) -> Vec<Rc<FnDef>> {
             }
             def
         })
-        .collect()
+        .collect())
 }
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
@@ -216,7 +219,11 @@ impl Encoded<'_> {
                 });
                 let places: Vec<layout::Field> = places.collect();
                 let order = if self.flag() { Order::Big } else { Order::Little };
-                self.made = layout_functions(&layout::functions(&name, order, &places), pos.line);
+                match layout_functions(&layout::functions(&name, order, &places), pos.line) {
+                    Ok(made) => self.made = made,
+                    // So many fields that this is too much source.
+                    Err(e) => self.failed = Some(e),
+                }
                 plain(fields)
             }
             kind => unknown("type", kind),
@@ -406,6 +413,7 @@ impl Encoded<'_> {
             0 => Form::Match,
             1 => Form::IfLet,
             2 => Form::IfLetElse,
+            3 => Form::Is,
             form => unknown("match", form),
         };
         let subject = self.boxed();
@@ -681,5 +689,31 @@ mod tests {
             };
             assert_eq!(found.owner.as_ref(), Some(&owner));
         }
+    }
+
+    #[test]
+    fn a_layout_has_a_type_s_name() {
+        let e = parse("record header le { a: U8 at 0 }").expect_err("its name is not a type's");
+        assert_eq!(
+            e.message,
+            "type names start with a capital letter: header does not"
+        );
+    }
+
+    #[test]
+    fn a_layout_with_too_many_fields_is_an_error() {
+        let name = "long_name_".repeat(6);
+        let fields: String = (0..7000).map(|i| format!("{name}{i}: U8 at {i}, ")).collect();
+        let e = parse(&format!("record Wide le {{ {fields} }}")).err();
+        let e = e.expect("its functions are too much source");
+        assert!(e.message.starts_with("source text can be at most"), "{e}");
+    }
+
+    #[test]
+    fn more_numbers_than_a_list_holds_are_no_problem() {
+        let either = vec!["_"; 480_000].join("|");
+        parse(&format!("match 1 {{ {either} => 1 }}")).expect("it parses");
+        let parts = vec!["A"; 300_000].join(",");
+        parse(&format!("fn f(x: ({parts})) {{}}")).expect("it parses");
     }
 }

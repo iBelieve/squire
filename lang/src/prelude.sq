@@ -559,17 +559,6 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 
 // Option.
 
-fn Option<T>.is_some(self) -> Bool {
-    match self {
-        Some(_) => true
-        None => false
-    }
-}
-
-fn Option<T>.is_none(self) -> Bool {
-    !self.is_some()
-}
-
 fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value
@@ -578,17 +567,6 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
 }
 
 // Result.
-
-fn Result<T, E>.is_ok(self) -> Bool {
-    match self {
-        Ok(_) => true
-        Err(_) => false
-    }
-}
-
-fn Result<T, E>.is_err(self) -> Bool {
-    !self.is_ok()
-}
 
 // The result with its error, if it has one, changed by f:
 //
@@ -759,7 +737,10 @@ fn Str.find(self, part: Str) -> Option<Int> {
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    self.byte_find(part).is_some()
+    match self.byte_find(part) {
+        Some(_) => true
+        None => false
+    }
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

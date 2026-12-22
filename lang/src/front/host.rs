@@ -78,12 +78,12 @@ fn load(wasm: &[u8]) -> Component {
 /// [`current`]'s native code, kept from an earlier run of this program in a
 /// file next to it: compiling the parser takes a good part of a second, which
 /// each command and each test would take. The file starts with which build of
-/// the program wrote it, and counts only if it is the program's owner's.
+/// the program wrote it, and counts only if it is the program's owner's, who alone can write it.
 mod kept {
     use super::*;
     use std::fs::{self, File};
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
 
     struct Place {
@@ -98,7 +98,13 @@ mod kept {
         let built = fs::metadata(&program).ok()?;
         Some(Place {
             file: program.with_extension("parser"),
-            build: format!("{}.{:09} {}\n", built.mtime(), built.mtime_nsec(), built.len()),
+            build: format!(
+                "{}.{:09} {} {}\n",
+                built.mtime(),
+                built.mtime_nsec(),
+                built.len(),
+                fingerprint()
+            ),
             owner: built.uid(),
         })
     }
@@ -106,7 +112,8 @@ mod kept {
     pub fn load() -> Option<Component> {
         let place = place()?;
         let mut file = File::open(place.file).ok()?;
-        if file.metadata().ok()?.uid() != place.owner {
+        let found = file.metadata().ok()?;
+        if found.uid() != place.owner || found.mode() & 0o022 != 0 {
             return None;
         }
         let mut kept = Vec::new();
@@ -124,7 +131,14 @@ mod kept {
         };
         // Whole or not at all, whoever else writes it now.
         let new = file.with_extension(format!("parser-{}", std::process::id()));
-        if fs::write(&new, [build.as_bytes(), &code].concat()).is_ok() && fs::rename(&new, file).is_err() {
+        let written = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&new)
+            .and_then(|mut out| out.write_all(&[build.as_bytes(), &code].concat()))
+            .and_then(|()| fs::rename(&new, file));
+        if written.is_err() {
             let _ = fs::remove_file(new);
         }
     }

@@ -157,7 +157,7 @@ provide squire:storage/Zones {
 
 fn zone(zone: Zone) -> Result<Folder, Str> {
     let place = Place.of(zone)?
-    if look(store()?, place)?.is_none() {
+    if look(store()?, place)? is None {
         create_folder(store()?, place)?
     }
     Ok(Folder { place })

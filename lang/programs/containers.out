@@ -96,8 +96,8 @@ b
 ---
 [5, 4, 3, 2, 1, 0, -1, -3, -5, -4, -2, 0, 0, 10, 20, 30, 40, 50] 18
 [[1], [4, 3], [2]] [200]
-Some(5) Some(50) true false
-None false true
+Some(5) Some(50)
+None
 error: insert: index 19 is out of range (the length is 18)
 ---
 error: insert: index -1 is out of range (the length is 2)

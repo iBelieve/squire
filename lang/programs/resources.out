@@ -222,3 +222,25 @@ closing first
 closing a
 closing b
 error: insert: index 2 is out of range (the length is 1)
+---
+closing other
+File { name: "b" } a
+ending
+closing a
+3
+out boxed
+guarded
+guard of File { name: "guarded" }
+closing guarded
+closing boxed
+closing b
+3 Some("s")
+---
+[4] [4]
+0 [4]
+["two"] ["two"]
+0 ["two"]
+closing b
+[1] [1]
+0 [1]
+closing a

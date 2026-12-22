@@ -222,9 +222,9 @@ fn nested() {
     print(rows, small)
 }
 nested()
-print(xs.first(), xs.last(), xs.first().is_some(), xs.first().is_none())
+print(xs.first(), xs.last())
 let none: List<Str> = []
-print(none.first(), none.first().is_some(), none.first().is_none())
+print(none.first())
 xs.insert(19, 1)
 ---
 var xs = [1, 2]

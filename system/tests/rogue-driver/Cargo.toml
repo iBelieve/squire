@@ -9,4 +9,4 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
