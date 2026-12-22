@@ -2359,6 +2359,67 @@ fn static_functions() {
     );
 }
 
+#[test]
+fn while_let_loops_while_the_pattern_fits() {
+    let next = "fn next(n: Int) -> Option<Int> { if n < 3 { Some(n) } else { None } }";
+    let run = |code: &str| eval(&[next, code]);
+    assert_eq!(
+        run("{ var n = 0; while let Some(x) = next(n) { n = x + 1 }; n }"),
+        ["3 : Int"]
+    );
+    // A pattern that always fits would never end the loop.
+    assert_eq!(
+        run("while let x = next(0) { print(x) }"),
+        [
+            "type error: this pattern fits every Option<Int>, so the while let would never end: use while true, with a let in it"
+        ]
+    );
+    assert_eq!(
+        run("while let Ok(x) = next(0) { print(x) }"),
+        ["type error: Ok is a case of Result<_, _>, but this matches a Option<Int>"]
+    );
+    // The body's names, value and moves follow the rules of any loop's.
+    assert_eq!(
+        run("while let Some(x) = next(3) { }"),
+        ["type error: x is never used: use it, delete it, or name it _x"]
+    );
+    assert_eq!(
+        run("while let Some(x) = next(3) { x }"),
+        ["type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."]
+    );
+    assert_eq!(
+        run("{ while let Some(x) = next(3) { print(x) }; x }"),
+        ["type error: x is not defined"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn next(own f: File) -> Option<Int> { None }",
+            "fn f() { let f = File { name: \"x\" }; while let Some(n) = next(f) { print(n) } }"
+        ]),
+        [
+            "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn next(own f: File) -> Option<Int> { None }",
+            "fn f() { let f = File { name: \"x\" }; while let Some(_) = next(f) { return }; print(f.name) }"
+        ]),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // What it matches in a field is lent to the body.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "resource Holder { var file: Option<File> }",
+            "fn Holder.f(self) { while let Some(_) = self.file { self.file = None } }"
+        ]),
+        ["type error: self.file is lent to this while let, so it cannot be changed in it"]
+    );
+}
+
 const FILE: &str = "resource File { name: Str }";
 const CLOSE: &str = "fn File.drop(self) { print(\"closing {self.name}\") }";
 
@@ -2688,6 +2749,30 @@ fn ownership_holes_stay_closed() {
             "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
         ]
     );
+    // It has moved what it moves, however soon the loop ends.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn done(own f: File) -> Bool { false }",
+            "fn f() { let f = File { name: \"x\" }; while done(f) { return }; print(f.name) }"
+        ]),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A break in a loop's head leaves the loop around it.
+    for head in [
+        "let Some(_) = if true { drop(f); break } else { Some(1) }",
+        "if true { drop(f); break } else { true }",
+    ] {
+        assert_eq!(
+            eval(&[
+                FILE,
+                &format!(
+                    "fn f() {{ let f = File {{ name: \"x\" }}; while true {{ while {head} {{ print(1) }}; return }}; print(f.name) }}"
+                ),
+            ]),
+            ["type error: f was moved on line 1, so it cannot be used after that"]
+        );
+    }
     // A lent value of a type found out later still cannot escape.
     assert_eq!(
         eval(&[

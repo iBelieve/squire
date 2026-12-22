@@ -211,6 +211,13 @@ impl Resolver {
                 self.expr(cond);
                 self.block(body);
             }
+            Expr::WhileLet(pattern, value, body) => {
+                self.expr(value);
+                self.scopes.push(Vec::new());
+                self.pattern(pattern);
+                self.block(body);
+                self.scopes.pop();
+            }
             Expr::For(name, iter, body) => {
                 self.expr(iter);
                 self.scopes.push(Vec::new());
@@ -309,7 +316,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(otherwise, add);
             }
         }
-        Expr::While(cond, body) => {
+        Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
             walk(cond, add);
             walk_block(body, add);
         }

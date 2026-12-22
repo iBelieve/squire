@@ -3918,6 +3918,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",
             "0 3",
             "1 3",
+            "Square(2)",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
         ]
     };

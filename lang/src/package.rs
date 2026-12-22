@@ -1778,6 +1778,14 @@ impl Names<'_, '_> {
                 self.expr(cond);
                 self.block(body);
             }
+            Expr::WhileLet(pattern, value, body) => {
+                self.expr(value);
+                self.pos = pattern.pos;
+                self.scoped(|n| {
+                    n.pattern(&mut pattern.node);
+                    n.block(body);
+                });
+            }
             Expr::For(name, iter, body) => {
                 self.expr(iter);
                 self.scoped(|n| {

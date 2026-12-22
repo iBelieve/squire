@@ -1340,11 +1340,7 @@ impl Parser<'_> {
             Tok::Fn => return at(Expr::Fn(self.function()?)),
             Tok::If => return self.if_expr(),
             Tok::Match => return self.match_expr(),
-            Tok::While => {
-                self.next();
-                let cond = self.head()?;
-                return at(Expr::While(Box::new(cond), self.block()?));
-            }
+            Tok::While => return self.while_expr(),
             Tok::For => {
                 self.next();
                 // `for await x in it`: the loop can suspend as it asks
@@ -1415,6 +1411,22 @@ impl Parser<'_> {
             Ok(())
         })?;
         Ok(At::new(pos, Expr::Record(name, fields, base, OnceCell::new())))
+    }
+
+    /// `while condition { ... }` or `while let pattern = value { ... }`, at
+    /// `while`.
+    fn while_expr(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
+        self.expect(&Tok::While)?;
+        if !self.eat(&Tok::Let) {
+            let cond = self.head()?;
+            return Ok(At::new(pos, Expr::While(Box::new(cond), self.block()?)));
+        }
+        let pattern = Box::new(At::new(self.pos(), self.pattern()?));
+        self.expect(&Tok::Assign)?;
+        let value = self.head()?;
+        let body = self.block_with(pattern.names())?;
+        Ok(At::new(pos, Expr::WhileLet(pattern, Box::new(value), body)))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.
