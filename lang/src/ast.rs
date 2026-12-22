@@ -76,7 +76,7 @@ pub enum Expr {
     Interp(Vec<Piece>),
     /// `Name { field: value, ..base }`, and the fields left out that have
     /// defaults, with those (the checker fills them in).
-    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Filled>),
+    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Box<Filled>>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -114,7 +114,7 @@ pub struct Filled {
 
 impl Filled {
     /// The fields left out of `filled`'s, if the checker filled any in.
-    pub fn defaults(filled: &OnceCell<Filled>) -> &[(Rc<str>, At<Expr>)] {
+    pub fn defaults(filled: &OnceCell<Box<Filled>>) -> &[(Rc<str>, At<Expr>)] {
         filled.get().map_or(&[], |filled| &filled.defaults)
     }
 }

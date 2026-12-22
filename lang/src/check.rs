@@ -6714,7 +6714,7 @@ impl Checker {
         name: &Rc<str>,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
-        filled: &OnceCell<Filled>,
+        filled: &OnceCell<Box<Filled>>,
     ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
             return self.case_with_fields(name, fields, base);
@@ -6784,17 +6784,20 @@ impl Checker {
                     .defaults
                     .iter()
                     .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
-                let filled = filled.get_or_init(|| Filled {
-                    defaults: defaulted
-                        .map(|(f, value)| {
-                            let constant = value.constant(&|_| true).expect("checked where it is defined");
-                            (f.clone(), At::new(value.pos, constant))
-                        })
-                        .collect(),
-                    resources: match info.resource {
-                        true => vars.iter().map(|_| Cell::default()).collect(),
-                        false => TypeArgs::default(),
-                    },
+                let filled = filled.get_or_init(|| {
+                    Box::new(Filled {
+                        defaults: defaulted
+                            .map(|(f, value)| {
+                                let constant =
+                                    value.constant(&|_| true).expect("checked where it is defined");
+                                (f.clone(), At::new(value.pos, constant))
+                            })
+                            .collect(),
+                        resources: match info.resource {
+                            true => vars.iter().map(|_| Cell::default()).collect(),
+                            false => TypeArgs::default(),
+                        },
+                    })
                 });
                 for (i, ty) in vars.iter().enumerate().take(filled.resources.len()) {
                     self.type_args.push((ty.clone(), filled.resources.clone(), i));
