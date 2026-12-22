@@ -1010,7 +1010,7 @@ shell_machine() {
 demos_machine() {
     local app row beat spinner rounds lines after_init
     first_boot demos "$demos_graphs" "${expected_demos[@]}"
-    check_compiled "beat" "hello pong ping ping+pong spinner"
+    check_compiled "" "beat hello pong ping ping+pong spinner"
     check_failures "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
 wasm: init failed: 2 steps failed"
@@ -1031,8 +1031,6 @@ wasm: init failed: 2 steps failed"
     # ping+pong, composed twice, came from the compile cache the second time.
     grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
         fail "expected ping+pong from the compile cache"
-    grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
-        fail "expected a component optimized in the background"
     # The milestone 6 check: with init done, both spinners kept counting, each
     # printing a line about once a second, though neither ever waits. Their
     # counts only go up.
@@ -1074,6 +1072,8 @@ wasm: divide trapped: wasm trap: integer divide by zero
 wasm: init failed: 12 steps failed"
     grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
         fail "expected Winch to refuse the GC component for its GC"
+    grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
+        fail "expected a component optimized in the background"
     # The rogue driver's buffer was in flight when it trapped on purpose (the
     # kernel counts what the driver has not taken back), and the kernel reset
     # the device before the trap was even reported.
