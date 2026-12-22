@@ -1,5 +1,4 @@
-// The shell: what typing at Squire's serial console reaches (milestone 8,
-// and the storage milestone).
+// The shell: what typing at Squire's serial console reaches.
 //
 // A console app: besides the console, its `use` lines, and those of its
 // other files, name what it reaches, which the build links it to

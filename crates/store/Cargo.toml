@@ -12,7 +12,7 @@ wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-cop
 
 # The tests compile the store, and a program that uses lib/ext4.
 [dev-dependencies]
-lang = { path = "../../lang", default-features = false, features = ["wit"] }
+lang = { path = "../../lang", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

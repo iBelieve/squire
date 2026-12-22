@@ -25,6 +25,10 @@ fn interpret(source: &str) -> Run {
 }
 
 fn engine() -> Engine {
+    Engine::new(&config()).expect("an engine")
+}
+
+fn config() -> Config {
     let mut config = Config::new();
     config.wasm_gc(true);
     config.wasm_function_references(true);
@@ -32,7 +36,7 @@ fn engine() -> Engine {
     config.wasm_multibyte_array_access(true);
     // `use` lines with `for`, or with an interface used twice.
     config.wasm_component_model_implements(true);
-    Engine::new(&config).expect("an engine")
+    config
 }
 
 fn compiled(source: &str) -> Run {
@@ -47,10 +51,14 @@ fn compiled(source: &str) -> Run {
         std::fs::write("/tmp/squire-invalid.wasm", &wasm).ok();
         panic!("the compiled module does not validate: {e} (saved as /tmp/squire-invalid.wasm)\n{source}");
     }
-    let engine = engine();
-    let module = Module::new(&engine, &wasm).expect("the module compiles");
+    run(&engine(), &wasm)
+}
+
+/// Run a compiled program.
+fn run(engine: &Engine, wasm: &[u8]) -> Run {
+    let module = Module::new(engine, wasm).expect("the module compiles");
     let lines = Arc::new(Mutex::new(Vec::new()));
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     let out = lines.clone();
     linker
         .func_wrap(
@@ -64,7 +72,7 @@ fn compiled(source: &str) -> Run {
             },
         )
         .unwrap();
-    let mut store = Store::new(&engine, ());
+    let mut store = Store::new(engine, ());
     let instance = linker.instantiate(&mut store, &module).expect("it instantiates");
     let run = instance
         .get_typed_func::<(i32, i32), i32>(&mut store, "run")
@@ -852,6 +860,28 @@ fn out_text(run: &Run) -> String {
     text
 }
 
+/// Programs made for browsers do the same, but that an error is a trap.
+#[test]
+fn plain_programs_run_the_same() {
+    let mut config = config();
+    config.wasm_multibyte_array_access(false);
+    config.wasm_exceptions(false);
+    let engine = Engine::new(&config).expect("an engine");
+    let wide = ["bytes.sq", "integers.sq", "strings.sq"];
+    for (path, cases) in programs()
+        .iter()
+        .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))
+    {
+        for case in cases {
+            let wasm = super::build(case, false).expect("it compiles");
+            let plain = super::plain::plain(&wasm).expect("it has a plain version");
+            let ((lines, error), (expected, stops)) = (run(&engine, &plain), compiled(case));
+            assert_eq!(lines, expected, "{path:?}\n{case}");
+            assert_eq!(error.is_some(), stops.is_some(), "{path:?}\n{case}");
+        }
+    }
+}
+
 /// Each test program's cases, run both ways, against its `.out` file
 /// (`SQUIRE_BLESS=1` writes the interpreter's output there instead).
 #[test]
@@ -1103,11 +1133,11 @@ fn programs_cover_the_language() {
 
 #[test]
 fn a_file_that_names_a_world_is_not_a_program() {
-    let err = super::module("// A spinner.\nworld squire:demo/spinner\n\nfn run() -> Int { 1 }")
+    let err = super::module("// A spinner.\nworld squire:console/app\n\nfn run() -> Int { 1 }")
         .err()
         .unwrap();
     assert!(
-        err.starts_with("this file is a component of the world squire:demo/spinner:"),
+        err.starts_with("this file is a component of the world squire:console/app:"),
         "{err}"
     );
     let err = super::module("use squire:todo/Todos\n\nTodos.all()")

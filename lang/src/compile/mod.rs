@@ -57,6 +57,8 @@ mod ints;
 mod layout;
 mod link;
 mod module;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plain;
 mod resolve;
 pub mod rt;
 mod suspend;

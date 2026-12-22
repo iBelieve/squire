@@ -51,7 +51,6 @@ components=(
     init=system/init.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
-    lang=services/language/lang.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -82,7 +81,7 @@ disk_files=(
     lang/examples/fib.sq=user/fib.sq
 )
 
-wasm_crates=(-p squire-compiler)
+wasm_crates=(-p squire-compiler -p lang)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
 done
@@ -98,6 +97,10 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
+# The language, whose lexer is written in Squire.
+lang="$target_dir/squire/lang.wasm"
+"$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
+files+=("services/language/lang.wasm=$lang")
 # Components written in Squire: mkimage checks each file (or package, a
 # folder of files) against its WIT
 # world (or the one its use lines and exports make) and compiles it to

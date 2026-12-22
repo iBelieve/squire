@@ -5,8 +5,7 @@ package squire:virtio@0.1.0;
 /// A buffer is physically contiguous memory from the kernel, zeroed when it
 /// is made. Its holder reads and writes its bytes, but never learns where
 /// it is: only the kernel puts addresses in front of a device. That is what
-/// keeps a driver untrusted although its device writes to memory (the
-/// virtio foundation milestone).
+/// keeps a driver untrusted although its device writes to memory.
 interface dma {
   resource buffer {
     /// How many bytes it has.
