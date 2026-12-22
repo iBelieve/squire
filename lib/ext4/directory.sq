@@ -40,7 +40,7 @@ fn place(block: Bytes, at: Int) -> Result<Place, Str> {
 }
 
 fn Place.name(self, block: Bytes) -> Bytes {
-    block.slice(start: self.at + HEAD, end: self.at + HEAD + self.name_length)
+    block.slice(self.at + HEAD..self.at + HEAD + self.name_length)
 }
 
 /// The entries in `block`, one of a folder's, other than `.` and `..`.

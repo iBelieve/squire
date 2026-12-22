@@ -1,7 +1,7 @@
 // Strings: each method says whether it counts UTF-8 bytes or characters.
 // Characters, building, searching, trimming, lines and parsing.
 let s = "héllo, wörld"
-print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(start: 0, end: 3), s.substring(start: 0, end: 3))
+print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(0..3), s.substring(0..3))
 print(s.find("wö"), s.byte_find("wö"), s.find("x"), s.byte_find("x"), s.contains("llo"), s.char_at_byte(1), s.char_at_byte(3))
 var at = 0
 while at < s.byte_len() {
@@ -56,19 +56,19 @@ fn tokens(src: Str) -> List<Str> {
                 continue
             }
         }
-        out.push(src.byte_slice(start: start, end: i))
+        out.push(src.byte_slice(start..i))
     }
     out
 }
 print(tokens("let x1 = 42 + y → z"))
 ---
-print("héllo".byte_slice(start: 0, end: 2))
+print("héllo".byte_slice(0..2))
 ---
-print("héllo".byte_slice(start: 2, end: 9))
+print("héllo".byte_slice(2..9))
 ---
-print("héllo".substring(start: 2, end: 9))
+print("héllo".substring(2..9))
 ---
-print("héllo".substring(start: -1, end: 2))
+print("héllo".substring(-1..2))
 ---
 print("héllo".char_at_byte(2))
 ---
@@ -92,3 +92,10 @@ print(u8('€'))
 ---
 var b = bytes(1048575)
 b.push_str("ab")
+---
+// A part is a range, made in place or not.
+let part = 1..3
+let xs = [1, 2, 3, 4]
+print("héllo".substring(part), "hello".byte_slice(part), xs.slice(part), bytes("abcd").slice(part).utf8())
+print(xs.slice(0..0), xs.slice(xs.len() - 1..xs.len()), "abc".substring(if xs.len() > 3 { 0..1 } else { 1..2 }))
+print(xs.slice(3..1))

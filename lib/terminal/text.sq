@@ -35,7 +35,7 @@ pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
 /// The first `width` characters of `text`, made `printable`: for text from
 /// someone else, which can be long.
 pub fn cut(text: Str, width: Int) -> Str {
-    printable(text.byte_slice(start: 0, end: bytes_of(text, width)))
+    printable(text.byte_slice(0..bytes_of(text, width)))
 }
 
 // How many bytes the first `n` characters of `text` take.

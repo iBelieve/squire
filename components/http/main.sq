@@ -196,11 +196,11 @@ fn reversed(own kept: List<Kept>) -> List<Kept> {
 fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
     // The start of the body goes with the head: most requests are one write.
     var at = min(PIECE, body.len())
-    connection.write(head + body.slice(start: 0, end: at))?
+    connection.write(head + body.slice(0..at))?
     while at < body.len() {
         in_time(end)?
         let next = min(at + PIECE, body.len())
-        connection.write(body.slice(start: at, end: next))?
+        connection.write(body.slice(at..next))?
         at = next
     }
     Ok(nil)

@@ -24,7 +24,7 @@
 //! use squire:todo/Todos
 //!
 //! fn run(args: List<Str>) -> Result<Nil, Str> {
-//!     for text in args.slice(start: 1, end: args.len()) {
+//!     for text in args.slice(1..args.len()) {
 //!         Todos.add(text)?
 //!     }
 //!     Ok(nil)

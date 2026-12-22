@@ -293,7 +293,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `xs.slice(start: a, end: b)`: a new list (`list(xs)` copies it whole).
+/// `xs.slice(a..b)`: a new list (`list(xs)` copies it whole).
 pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
     helper(

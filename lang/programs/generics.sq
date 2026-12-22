@@ -58,7 +58,7 @@ print(cell.value)
 record Stack<T> { items: List<T> }
 fn Stack<T>.new() -> Stack<T> { Stack { items: [] } }
 fn Stack<T>.push(self, item: T) -> Stack<T> {
-    var items = self.items.slice(start: 0, end: self.items.len())
+    var items = self.items.slice(0..self.items.len())
     items.push(item)
     Stack { items: items }
 }
@@ -111,8 +111,8 @@ fn Table<K, V>.get(self, key: K) -> Option<V> {
     None
 }
 fn Table<K, V>.with(self, key: K, value: V) -> Table<K, V> {
-    var keys = self.keys.slice(start: 0, end: self.keys.len())
-    var values = self.values.slice(start: 0, end: self.values.len())
+    var keys = self.keys.slice(0..self.keys.len())
+    var values = self.values.slice(0..self.values.len())
     keys.push(key)
     values.push(value)
     Table { keys: keys, values: values }

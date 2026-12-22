@@ -126,6 +126,10 @@ pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 /// The start and end of the range on the stack.
 fn range_ends(f: &mut FnGen) {
+    // `xs.slice(a..b)`: they are there, so no range is made.
+    if f.unmake_range() {
+        return;
+    }
     let r = f.local(reference(rt::ty::range));
     f.emit(I::LocalTee(r));
     f.emit(I::StructGet {
@@ -193,11 +197,13 @@ pub fn char_at_byte(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 }
 
 pub fn byte_slice(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    range_ends(f);
     f.emit(I::Call(rt::func::str_byte_slice));
     Ok(())
 }
 
 pub fn substring(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    range_ends(f);
     f.emit(I::Call(rt::func::str_substring));
     Ok(())
 }
@@ -352,6 +358,7 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 }
 
 pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    range_ends(f);
     match &tys[0] {
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_slice)),
         list @ Ty::List(_) => {

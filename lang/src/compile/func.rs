@@ -212,6 +212,16 @@ impl FnGen {
         }
     }
 
+    /// If the range on the stack was made just now, leave its start and end
+    /// there instead.
+    pub(super) fn unmake_range(&mut self) -> bool {
+        let made = matches!(self.code.last(), Some(I::StructNew(rt::ty::range)));
+        if made {
+            self.code.pop();
+        }
+        made
+    }
+
     /// How many instructions so far.
     pub(super) fn code_len(&self) -> usize {
         self.code.len()

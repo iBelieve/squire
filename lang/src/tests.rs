@@ -374,7 +374,7 @@ fn calls_name_their_arguments() {
         ),
         (
             "[1, 2].slice(0, 1)",
-            "name this argument of slice, as start: ... (start and end are of one type",
+            "slice: takes the part as one range, like 1..3",
         ),
         (
             "[1, 2].push(item: 1)",
@@ -418,6 +418,7 @@ fn calls_name_their_arguments() {
             e if e.starts_with("the default of") => "default-value",
             e if e.contains("should be") => "type-mismatch",
             e if e.contains("no function named") => "undefined",
+            e if e.contains("as one range") => code,
             e if e.contains("at most") => code,
             e if e.contains("as trait T says") => "trait-rules",
             _ => "argument-names",
@@ -878,12 +879,12 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
     assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
     assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
-    assert_eq!(one("\"héllo\".substring(start: 1, end: 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".substring(1..3)"), "\"él\" : Str");
     assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
     assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
     assert_eq!(
         one("\"héllo\".len()"),
-        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)"
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a..b) or s.substring(a..b)"
     );
     assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
     assert_eq!(
@@ -1251,7 +1252,7 @@ fn built_ins_are_called_one_way() {
     assert_eq!(one("len([1])"), "type error: len is a method: write xs.len()");
     assert_eq!(
         one("slice([1], 0, 1)"),
-        "type error: slice is a method: write xs.slice(start: a, end: b)"
+        "type error: slice is a method: write xs.slice(a..b)"
     );
     assert_eq!(
         one("[1].print()"),
@@ -1575,10 +1576,7 @@ fn bytes() {
         one("bytes([1, 2]) + bytes([3])"),
         "bytes([0x01, 0x02, 0x03]) : Bytes"
     );
-    assert_eq!(
-        one("bytes([1, 2, 3]).slice(start: 1, end: 3)"),
-        "bytes([0x02, 0x03]) : Bytes"
-    );
+    assert_eq!(one("bytes([1, 2, 3]).slice(1..3)"), "bytes([0x02, 0x03]) : Bytes");
     assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
     assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
     assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
