@@ -112,7 +112,9 @@ instance ssh = ssh
     clock <- kernel
     console <- kernel
     entropy <- virtio-rng
+    files <- store
     listen <- netstack
     shells <- ssh-shell
     timer <- kernel
+    zones <- store
 spawn-with ssh system/ssh.conf
