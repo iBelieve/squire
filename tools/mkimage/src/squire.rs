@@ -310,6 +310,7 @@ mod tests {
             "apps/hello.sq",
             "apps/beat.sq",
             "apps/spinner.sq",
+            "system/init",
             "apps/ping.sq",
             "apps/fetch",
             "components/http",
