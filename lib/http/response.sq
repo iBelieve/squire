@@ -1,0 +1,305 @@
+use @/text/{decode, printable}
+use @/url/lower
+
+/// A response.
+pub record Response {
+    status: Int,
+    /// Printable ASCII only, as the headers' values are, so a terminal can
+    /// show the server's words safely.
+    reason: Str,
+    /// Names in lower case, printable ASCII too.
+    headers: List<(Str, Str)>,
+    body: Bytes,
+    /// Whether the body was longer than the reader keeps, and cut there.
+    truncated: Bool,
+}
+
+/// The first header called `name` (lower case).
+pub fn Response.header(self, name: Str) -> Option<Str> {
+    find(self.headers, name)
+}
+
+fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
+    match headers.iter().find(fn(h) { h.0 == name }) {
+        Some((_, value)) => Some(value),
+        None => None,
+    }
+}
+
+/// The most bytes of headers a response may have.
+let MAX_HEADERS = 65536
+
+/// What a reader reads next.
+enum Next {
+    Status,
+    Header,
+    /// The line with a chunk's size (RFC 9112, section 7.1).
+    ChunkSize,
+    /// This many more bytes of a chunk, and the end of its line.
+    Chunk(Int),
+    /// This many more bytes, which end the body.
+    Sized(Int),
+    /// A body that ends where the connection does.
+    ToEnd,
+    Finished,
+}
+
+/// Puts a response together from the bytes a connection gives, however
+/// they are cut.
+pub class ResponseReader {
+    max_body: Int,
+    var next: Next,
+    /// What came, and how many bytes of it are read.
+    var pending: Bytes,
+    var at: Int,
+    /// The bytes of the status line and headers read.
+    var head: Int,
+    var status: Int,
+    var reason: Str,
+    var headers: List<(Str, Str)>,
+    var body: Bytes,
+    var truncated: Bool,
+}
+
+/// A reader that keeps `max_body` bytes of the body at most.
+pub fn ResponseReader.new(max_body: Int) -> ResponseReader {
+    ResponseReader {
+        max_body: max_body,
+        next: Status,
+        pending: bytes(0),
+        at: 0,
+        head: 0,
+        status: 0,
+        reason: "",
+        headers: [],
+        body: bytes(0),
+        truncated: false,
+    }
+}
+
+/// Whether it needs no more bytes.
+pub fn ResponseReader.is_done(self) -> Bool {
+    self.next == Finished
+}
+
+/// The response, once `is_done`.
+pub fn ResponseReader.response(self) -> Response {
+    assert(self.is_done(), "the response is not all there yet")
+    Response {
+        status: self.status,
+        reason: self.reason,
+        headers: list(self.headers),
+        body: bytes(self.body),
+        truncated: self.truncated,
+    }
+}
+
+/// Take the next bytes of the connection, or None at its end. An error if
+/// they are no response, or end too soon.
+pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
+    match more {
+        Some(data) => {
+            self.pending = self.pending.slice(self.at, self.pending.len()) + data
+            self.at = 0
+            while self.step()? {}
+            Ok(nil)
+        }
+        None => self.end(),
+    }
+}
+
+fn ResponseReader.end(self) -> Result<Nil, Str> {
+    match self.next {
+        Finished => Ok(nil),
+        ToEnd => {
+            self.next = Finished
+            Ok(nil)
+        }
+        Status => Err("the connection closed before the response's headers ended"),
+        Header => Err("the connection closed before the response's headers ended"),
+        _ => Err("the connection closed in the middle of the body"),
+    }
+}
+
+/// How many bytes came that are not read yet.
+fn ResponseReader.waiting(self) -> Int {
+    self.pending.len() - self.at
+}
+
+/// Whether what it reads next is a line.
+fn Next.is_line(self) -> Bool {
+    match self {
+        Status => true,
+        Header => true,
+        ChunkSize => true,
+        Chunk(left) => left == 0,
+        _ => false,
+    }
+}
+
+/// Read one more part of what is pending: whether there may be another.
+fn ResponseReader.step(self) -> Result<Bool, Str> {
+    if self.next.is_line() {
+        return match self.line()? {
+            Some(line) => {
+                self.read_line(line)?
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    match self.next {
+        Sized(0) => {
+            self.next = Finished
+            Ok(false)
+        }
+        Chunk(left) => {
+            let n = min(left, self.waiting())
+            self.next = Chunk(left - n)
+            Ok(self.keep(n))
+        }
+        Sized(left) => {
+            let n = min(left, self.waiting())
+            self.next = Sized(left - n)
+            Ok(self.keep(n))
+        }
+        ToEnd => Ok(self.keep(self.waiting())),
+        _ => Ok(false),
+    }
+}
+
+/// Read `line`, the next one.
+fn ResponseReader.read_line(self, line: Str) -> Result<Nil, Str> {
+    match self.next {
+        Status => self.read_status(line),
+        Header => self.read_header(line),
+        ChunkSize => self.read_size(line),
+        // The end of a chunk's line.
+        _ => {
+            self.next = ChunkSize
+            if line == "" { Ok(nil) } else { Err("a chunk longer than its size") }
+        }
+    }
+}
+
+/// Move `n` pending bytes to the body, up to the most it keeps: whether
+/// there were any.
+fn ResponseReader.keep(self, n: Int) -> Bool {
+    let kept = min(n, self.max_body - self.body.len())
+    // Added in place: a server picks how many parts the body comes in, so
+    // a part must not cost a copy of all before it.
+    for i in self.at..self.at + kept {
+        self.body.push(self.pending[i])
+    }
+    self.at += n
+    if kept < n {
+        self.truncated = true
+        self.next = Finished
+    }
+    n > 0
+}
+
+/// The next line, without its end, if all of it is there.
+fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
+    match line_end(self.pending, self.at) {
+        Some(end) => {
+            let line = decode(self.pending.slice(self.at, end))
+            self.at = end + 2
+            Ok(Some(line))
+        }
+        None => if self.waiting() > MAX_HEADERS {
+            Err("the response has a line that is too long")
+        } else {
+            Ok(None)
+        },
+    }
+}
+
+/// Where the first `\r\n` in `data` from byte `start` on is.
+fn line_end(data: Bytes, start: Int) -> Option<Int> {
+    for i in start..data.len() - 1 {
+        if data[i] == 13 && data[i + 1] == 10 {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
+    let line = printable(sent)
+    if !line.starts_with("HTTP/1.") {
+        return Err("not an HTTP response: {line}")
+    }
+    let parts = line.split(" ")
+    self.status = match parts.get(1).unwrap_or("").parse_int() {
+        Ok(status) => if status >= 100 && status <= 999 {
+            status
+        } else {
+            return Err("a bad status line: {line}")
+        },
+        Err(_) => { return Err("a bad status line: {line}") }
+    }
+    self.reason = parts.slice(2, max(2, parts.len())).join(" ")
+    self.next = Header
+    Ok(nil)
+}
+
+fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
+    self.head += line.byte_len()
+    if self.head > MAX_HEADERS {
+        return Err("the response's headers are too long")
+    }
+    if line == "" {
+        self.next = self.body_kind()?
+        return Ok(nil)
+    }
+    match line.byte_find(":") {
+        Some(colon) => {
+            let name = lower(printable(line.byte_slice(0, colon).trim()))
+            let value = printable(line.byte_slice(colon + 1, line.byte_len()).trim())
+            self.headers.push((name, value))
+        }
+        None => {}
+    }
+    Ok(nil)
+}
+
+/// How the body ends, as the headers say.
+fn ResponseReader.body_kind(self) -> Result<Next, Str> {
+    if lower(find(self.headers, "transfer-encoding").unwrap_or("")).contains("chunked") {
+        return Ok(ChunkSize)
+    }
+    match find(self.headers, "content-length") {
+        Some(length) => match length.parse_int() {
+            Ok(n) => if n >= 0 { Ok(Sized(n)) } else { Err("a bad Content-Length: {length}") },
+            Err(_) => Err("a bad Content-Length: {length}"),
+        },
+        None => Ok(ToEnd),
+    }
+}
+
+fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str> {
+    let size = parse_hex(line.split(";")[0].trim())?
+    self.next = if size == 0 { Finished } else { Chunk(size) }
+    Ok(nil)
+}
+
+/// The size `text` writes in hexadecimal digits.
+fn parse_hex(text: Str) -> Result<Int, Str> {
+    if text == "" || !text.chars().all(fn(c) { c.is_ascii_hexdigit() }) {
+        return Err("a bad chunk size: {printable(text)}")
+    }
+    var size = 0
+    for c in text.chars() {
+        // One more digit might not fit an Int.
+        if size >= 1 << 56 {
+            return Err("a chunk too big: {text}")
+        }
+        size = size * 16 + digit(c.to_ascii_lowercase())
+    }
+    Ok(size)
+}
+
+fn digit(c: Char) -> Int {
+    if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
+}

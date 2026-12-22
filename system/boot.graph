@@ -48,6 +48,11 @@ instance shell-egress = egress
     wall-clock <- kernel
 run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
+component http = services/network/http.wasm
+instance shell-http = http restart
+    clock <- kernel
+    egress <- shell-egress
+
 component lang = services/language/lang.wasm
 instance lang = lang restart
 
@@ -60,9 +65,9 @@ instance shell = shell
     clock <- kernel
     compiler <- lang
     console <- kernel
-    egress <- shell-egress
     entropy <- virtio-rng
     files <- store
+    http <- shell-http
     launcher <- kernel
     port <- pl011
     repl <- lang

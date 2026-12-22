@@ -29,6 +29,7 @@ fn engine() -> Engine {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
     // `use` lines with `for`, or with an interface used twice.
     config.wasm_component_model_implements(true);
     Engine::new(&config).expect("an engine")
@@ -724,6 +725,7 @@ fn programs_are_components_in_the_app_world() {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
     config.wasm_component_model_async(true);
     let engine = Engine::new(&config).unwrap();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
@@ -1675,6 +1677,26 @@ fn worlds_agree(source: impl Into<Source>, steps: &[Step]) -> Vec<String> {
 
 fn abi_source() -> String {
     std::fs::read_to_string(world_dir().join("abi.sq")).unwrap()
+}
+
+/// Strings and `Bytes` are copied to and from linear memory in steps of 16
+/// and 8 bytes, with a last step that may overlap (`rt.wat`, `$from_mem`
+/// and `$start_to_mem`).
+#[test]
+fn strings_of_every_length_cross_a_world() {
+    const TEXT: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let named = |text| Arg::Case("named", Some(Box::new(Arg::Str(text))));
+    let steps: Vec<Step> = (0..=TEXT.len())
+        .map(|len| ("take-shape", vec![named(&TEXT[..len])]))
+        .collect();
+    let printed = worlds_agree(abi_source(), &steps);
+    for len in 0..=TEXT.len() {
+        let quoted = format!("\"{}\"", &TEXT[..len]);
+        assert!(
+            printed.iter().any(|line| line.contains(&quoted)),
+            "{quoted} in {printed:?}"
+        );
+    }
 }
 
 #[test]
@@ -3736,4 +3758,64 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
+}
+
+/// `lib/http`, by the app in `lang/packages/http`.
+#[test]
+fn the_http_library_reads_what_servers_send() {
+    let run = |what: &'static str| {
+        worlds_agree(package("http"), &[("run", vec![Arg::Strs(vec!["http", what])])]).join("\n")
+    };
+    assert_eq!(
+        run("urls"),
+        r#"Ok(Url { host: "example.com", port: 443, path: "/" })
+Ok(Url { host: "squire.test", port: 8443, path: "/a/b?c=d" })
+Ok(Url { host: "h", port: 443, path: "/?q/r" })
+Err("http://example.com: only https:// URLs")
+Err("example.com: only https:// URLs")
+Err("https://: no host")
+Err("https://u@h/: no user names in URLs")
+Err("https://h:x/: a bad port")
+Err("https://h:65536/: a bad port")
+Err("https://h:1:2/: a bad port")
+Err("https://h/a b: spaces or control characters in the path")
+Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")"#
+    );
+    assert_eq!(
+        run("responses"),
+        r#"200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
+200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
+200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
+200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
+200 OK [("transfer-encoding", "chunked")] Some("hello") false
+1999 true
+404 Not Found [] Some("nope!") false
+200  [] Some("") false
+200 OK [("content-length", "10")] Some("0123") true
+200 OK [("transfer-encoding", "Chunked")] Some("hello w") true
+(it was done before more)
+200 OK [] Some("0123") true
+200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
+200 ?]0;hi?? [("content-length", "0"), ("a?", "?[1m")] Some("") false
+Some("b") None"#
+    );
+    assert_eq!(
+        run("broken"),
+        "error: not an HTTP response: SSH-2.0
+error: the connection closed before the response's headers ended
+error: a bad status line: HTTP/1.1 OK
+error: a bad status line: HTTP/1.1 99999 OK
+error: a bad status line: HTTP/1.1 -1 OK
+error: the connection closed in the middle of the body
+error: a bad Content-Length: -1
+error: a bad Content-Length: x
+error: the connection closed in the middle of the body
+error: a chunk longer than its size
+error: a bad chunk size: xyz
+error: a bad chunk size: 
+error: a chunk too big: fffffffffffffffe
+error: the connection closed in the middle of the body
+error: the response's headers are too long"
+    );
+    assert_eq!(run("text"), r#"["a b?[3", "line 2", "?", "last"]"#);
 }
