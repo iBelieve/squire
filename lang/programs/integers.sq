@@ -1087,3 +1087,93 @@ for chunk in [1, 2, 3, 300, 4].iter().map(u8).chunks(2) {
 for chunk in bytes([1, 2, 200]).iter().map(s8).chunks(2) {
     print(chunk)
 }
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s16(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(int(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(u8(x))
+---
+// Not a constant: checked where it is.
+var x = u64(128)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = -1
+x = x + 0
+print(u64(x))
+---
+// Not a constant: checked where it is.
+var x = s8(-1)
+x = x + 0
+print(u64(x))
+---
+// Not a constant: checked where it is.
+var x = s32(-1)
+x = x + 0
+print(u32(x))
+---
+// Not a constant: checked where it is.
+var x = s16(256)
+x = x + 0
+print(u8(x))
+---
+// Not a constant: checked where it is.
+var x = u8(128)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = u16(32768)
+x = x + 0
+print(s16(x))
+---
+// Not a constant: checked where it is.
+var x = u32(2147483648)
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = 2147483648
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = 65536
+x = x + 0
+print(u16(x))
+---
+// A constant.
+print(u8(u16(300)))
+---
+// A constant.
+print(u32(s8(-1)))
+---
+// A constant.
+print(s8(u8(200)))
+---
+// A constant.
+print(s8(127))
+---
+// A constant.
+print(u64(18446744073709551615))
