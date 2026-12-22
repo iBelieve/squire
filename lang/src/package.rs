@@ -637,14 +637,18 @@ impl Source {
             lets.append(&mut rest);
             blocks = vec![Block { stmts: lets }];
         }
-        // What a fake holds is set first, so that the file's own lets can
-        // call it.
+        // What a fake holds is set before the package's own lets, so that
+        // they can call it, but after its libraries', which it can use.
         if !fakes.is_empty() {
-            let in_fake = |s: &Stmt| {
-                matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..))
-                    && faked_lines.iter().any(|lines| lines.contains(&s.pos.line))
-            };
-            blocks[0].stmts.sort_by_key(|s| !in_fake(s));
+            blocks[0].stmts.sort_by_key(|s| match s.kind {
+                StmtKind::Let(..) | StmtKind::Unpack(..) if !self.is_own(s.pos.line) => 0,
+                StmtKind::Let(..) | StmtKind::Unpack(..)
+                    if faked_lines.iter().any(|lines| lines.contains(&s.pos.line)) =>
+                {
+                    1
+                }
+                _ => 2,
+            });
         }
         Ok(Read {
             header,

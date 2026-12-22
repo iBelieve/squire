@@ -738,6 +738,31 @@ mod tests {
         );
     }
 
+    /// What a fake holds can be made with a library, whose own lets are set
+    /// before it, and the program's after it.
+    #[test]
+    fn a_fake_can_use_a_library() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-library-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("dice/package.sqd", "package: \"test:dice@0.1.0\"\n");
+        write("dice/lib.sq", "let sides = 6\npub fn highest() -> Int { sides }\n");
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary dice { path: \"../dice\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use squire:clock/Clock\nuse dice/highest\nlet start = Clock.now()\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(start)\n    Ok(nil)\n}\nfake Clock {\n    let time = highest()\n    fn now() -> U64 { u64(time) }\n}\ntest \"t\" { assert_eq(start, 6) }\n",
+        );
+        let shown = Source::load(&dir.join("p")).map(run);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown.unwrap(), [format!("ok    {}: t", dir.join("p/main.sq").display())]);
+    }
+
     /// A `let` that needs one that is unset for want of an import is
     /// unset too, and fails no test beside it; one that fails for another
     /// reason does.
