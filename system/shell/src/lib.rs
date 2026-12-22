@@ -49,7 +49,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
-        "../../wit/serial.wit",
+        "../../wit/gen/squire-serial.wit",
         "../../wit/gen/squire-random.wit",
         "../../wit/net.wit",
         "../../wit/lang.wit",

@@ -39,9 +39,13 @@
 //! `squire-mkimage` compiles it ([`compile::world_module`]), and
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
+//!
+//! A program can be a folder of files, its modules, and use libraries:
+//! see [`package`].
 
 pub mod abi;
 pub mod ast;
+pub mod auto_traits;
 pub mod builtins;
 pub mod check;
 pub mod compile;
@@ -52,6 +56,7 @@ pub mod export;
 pub mod interp;
 pub mod lexer;
 pub mod module;
+pub mod package;
 pub mod parser;
 pub mod session;
 /// Numbers and strings as text, shared with compiled programs' runtime.

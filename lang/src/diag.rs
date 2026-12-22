@@ -13,8 +13,10 @@ use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
 use crate::lexer::{Pos, SyntaxError};
+use crate::package::{Source, Wrong};
 use crate::parser::parse;
 use crate::session::PRELUDE;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// A kind of error, named so that it never changes.
@@ -95,6 +97,11 @@ impl Diagnostic {
         Diagnostic::new(Kind::Type, error.at(), error.message.clone())
     }
 
+    /// As text, without a file: `type error: line 3: ...`.
+    pub fn text(&self) -> String {
+        format!("{} error: line {}: {}", self.kind.name(), self.line, self.message)
+    }
+
     /// As a person reads it: `file:3:7: type error[unused-name]: ...`.
     pub fn show(&self, file: &str) -> String {
         format!(
@@ -145,20 +152,23 @@ pub fn json_str(text: &str) -> String {
 /// a syntax error alone, or every type error, in line order.
 /// Then, once it has no other errors, every repeat of
 /// [`dupes::LIMIT`] code lines or more ([`dupes`]).
-pub fn check_program(source: &str) -> Vec<Diagnostic> {
+pub fn check_program(source: impl Into<Source>) -> Vec<Diagnostic> {
     match checked_program(source) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
-/// `source`, a program, parsed and checked; or its errors (a syntax
+/// `source`, a program (or a library), parsed and checked; or its errors (a syntax
 /// error alone, or every type error and `todo()`, in line order).
-pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
-    let program = parse(source).map_err(|e| vec![Diagnostic::syntax(&e)])?;
+pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnostic>> {
+    let source = source.into();
+    let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
+    let program = read.block;
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
+    checker.private = read.private;
     let found = match checker.check_program_all(&program) {
         Ok(_) => Vec::new(),
         Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
@@ -168,8 +178,8 @@ pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
         return Err(found);
     }
     Ok(Checked {
-        source: source.to_string(),
-        program,
+        source: read.text,
+        program: source.own_code(program),
         todos: found,
     })
 }
@@ -304,6 +314,67 @@ static CODES: &[Code] = &[
         patterns: &["code lines; a repeat may have at most"],
     },
     Code {
+        name: "private-item",
+        title: "a name another file keeps to itself",
+        explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
+                  files can use it, by a use line (use @/url/Url), and call its pub methods. A library offers\n\
+                  only what its lib.sq marks pub or passes on (pub use @/url/Url).\n\n\
+                  pub record Url { host: Str }\n\
+                  pub fn Url.parse(text: Str) -> Url { ... }",
+        patterns: &["is private to", "mark it pub", "nothing in it is pub"],
+    },
+    Code {
+        name: "module-use",
+        title: "a use line that names nothing usable, or a name no use line brings",
+        explain: "In a package (a folder with a file named package), a file names what it takes from another:\n\
+                  use @/commands/ls/run takes the item run of commands/ls.sq: @ is the package's folder. use http/Url\n\
+                  takes what a library offers, by the name the manifest gives it. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
+                  uses it. A line naming something the file never uses is an error.",
+        patterns: &[
+            "there is no module",
+            "there is no library ",
+            "names no module",
+            "a use line",
+            "the use line",
+            "this line out",
+            "has no item",
+            "is already a name in this file",
+            "is a case of both",
+            "which brings its cases along",
+            "the root, which",
+            "is an interface this file does not use",
+            "a package calls an interface the same",
+            "a package uses one",
+            "only a library's lib.sq passes on",
+            "and only what its lib.sq offers",
+        ],
+    },
+    Code {
+        name: "package-rules",
+        title: "something a package's file cannot do",
+        explain: "Only main.sq has code that runs by itself: the other files define things. A library's files\n\
+                  work with what they are passed, naming no interface of their own. A package gives methods to\n\
+                  its own types (a program's, to built-in ones too), and a trait to a type when one of the two\n\
+                  is its own, so two packages never do the same thing to one type.",
+        patterns: &[
+            "a module's top level only defines",
+            "a library uses no interfaces",
+            "a library cannot name",
+            "only a package's main.sq names a world",
+            "is not this package's",
+            "neither is this package's",
+        ],
+    },
+    Code {
+        name: "set-later",
+        title: "a let that needs a later one",
+        explain: "A module's lets and vars are set in order, and those of the modules a module\n\
+                  uses are set before its own. One whose value calls a function that reads a later one would\n\
+                  find nothing there: define that one first. If two modules use each other, move what both\n\
+                  need as they start to a third.",
+        patterns: &["is set before ", "is not set yet when"],
+    },
+    Code {
         name: "todo",
         title: "code not written yet",
         explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\
@@ -373,7 +444,7 @@ static CODES: &[Code] = &[
                   var xs = [1]; xs.push(2)\n\
                   fn add(own xs: List<Int>) -> List<Int> { xs.push(1); xs }\n\
                   var copy = list(xs); copy.push(2)",
-        patterns: &["so the list in it cannot change", "so neither does the list in"],
+        patterns: &["in it cannot change", "so neither does the"],
     },
     Code {
         name: "shared-list",
@@ -382,7 +453,7 @@ static CODES: &[Code] = &[
                   changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
                   let xs = [1]\n\
                   var ys = list(xs)   // not: var ys = xs",
-        patterns: &["would share its list"],
+        patterns: &["so changing one would change both"],
     },
     Code {
         name: "list-moved",
@@ -417,8 +488,7 @@ static CODES: &[Code] = &[
                   fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
                   fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
         patterns: &[
-            "which cannot keep the list",
-            "which cannot keep the Bytes",
+            "or give it a second name",
             "so it cannot be kept or given a second name",
             "a list lent to the function around it",
         ],
@@ -602,6 +672,21 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "auto-trait",
+        title: "a type that cannot be compared, ordered or used as a key",
+        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
+                  implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
+                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
+                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
+                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+        patterns: &[
+            "does not implement Eq",
+            "does not implement Hash",
+            "does not implement Ord",
+            "is not implemented by hand",
+        ],
+    },
+    Code {
         name: "trait-rules",
         title: "a trait, an impl or a bound that does not fit",
         explain: "A type has a trait's methods once an impl gives them; a generic function asks for the\n\
@@ -695,6 +780,8 @@ static CODES: &[Code] = &[
             "is not a function",
             "is static",
             "calls the function",
+            "is its own",
+            "fields are its own",
             "is an enum, not a record",
             "takes own parameters, so it is only called",
             "Self is the type",
@@ -709,6 +796,7 @@ static CODES: &[Code] = &[
         patterns: &[
             "cannot match",
             "cannot order",
+            "cannot loop over",
             "but this function returns",
             "give different types",
             "but this matches",

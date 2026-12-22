@@ -7,6 +7,9 @@
 //! squire explain                              every code
 //! ```
 //!
+//! FILE can be a package's folder (one with a file named `package`: see
+//! `lang::package`), or a file in one, which checks the whole package.
+//!
 //! `check` reads a program (top-level code) or a component: a file whose
 //! first lines name a world (`world squire:demo/spinner`), the interfaces
 //! it uses (`use squire:todo/Todos`) or the package it serves, checked
@@ -29,6 +32,7 @@
 
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
+use lang::package::Source;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -87,27 +91,31 @@ fn files(args: &[String]) -> Result<Options, ExitCode> {
 
 /// `file`, read, parsed and checked against the WIT files in `wit`; an
 /// error of its own (exit with 2) if it cannot be read or its world found.
-fn read(file: &str, wit: &Path) -> Result<Checked, ExitCode> {
-    let checked = std::fs::read_to_string(file)
-        .map_err(|e| e.to_string())
-        .and_then(|source| checked_source(&source, wit));
-    checked.map_err(|e| {
-        eprintln!("{file}: {e}");
+fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
+    let failed = |e: String| {
+        eprintln!("{e}");
         ExitCode::from(2)
-    })
+    };
+    let source = Source::load(Path::new(file)).map_err(failed)?;
+    let checked = checked_source(&source, wit).map_err(|e| failed(format!("{file}: {e}")))?;
+    Ok((source, checked))
 }
 
 fn check(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let ci = diag::in_ci();
     for file in &options.files {
-        let found = match read(file, &options.wit) {
-            Ok(Ok(checked)) => checked.diagnostics(),
-            Ok(Err(errors)) => errors,
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
             Err(code) => return code,
         };
+        let found = match checked {
+            Ok(checked) => checked.diagnostics(),
+            Err(errors) => errors,
+        };
         for d in &found {
-            println!("{}", if options.json { d.json(file) } else { d.show(file) });
+            let (path, d) = source.place(d);
+            println!("{}", if options.json { d.json(path) } else { d.show(path) });
         }
         // A todo() fails the check only in CI: see lang::diag::in_ci.
         if found.iter().any(|d| d.code != "todo" || ci) {
@@ -132,9 +140,13 @@ fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
     for file in &options.files {
-        let checked = match read(file, &options.wit) {
-            Ok(Ok(checked)) => checked,
-            Ok(Err(errors)) => {
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
+            Err(code) => return code,
+        };
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(errors) => {
                 status = ExitCode::from(1);
                 if options.json {
                     println!(
@@ -150,7 +162,6 @@ fn health(options: &Options) -> ExitCode {
                 }
                 continue;
             }
-            Err(code) => return code,
         };
         // Down to repeats of two lines, for the longest; of SHOWN, to list.
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);
@@ -161,7 +172,7 @@ fn health(options: &Options) -> ExitCode {
         }
         let shown = repeats.iter().filter(|r| r.lines >= SHOWN);
         if options.json {
-            let list: Vec<String> = shown.map(repeat_json).collect();
+            let list: Vec<String> = shown.map(|r| repeat_json(r, &source)).collect();
             println!(
                 "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}]}}",
                 diag::json_str(file),
@@ -182,7 +193,11 @@ fn health(options: &Options) -> ExitCode {
                 .copies
                 .iter()
                 .map(|c| {
-                    let mut text = format!("{}-{}", c.line, c.end);
+                    let ((path, line), (_, end)) = (source.place_line(c.line), source.place_line(c.end));
+                    let mut text = format!("{line}-{end}");
+                    if path != file {
+                        text = format!("{path}:{text}");
+                    }
                     if !c.differs.is_empty() {
                         text.push_str(&format!(" ({})", c.differs.join(", ")));
                     }
@@ -195,16 +210,17 @@ fn health(options: &Options) -> ExitCode {
     status
 }
 
-fn repeat_json(repeat: &dupes::Repeat) -> String {
+/// `repeat`, in `source`: each copy with the file it is in.
+fn repeat_json(repeat: &dupes::Repeat, source: &Source) -> String {
     let copies: Vec<String> = repeat
         .copies
         .iter()
         .map(|c| {
             let differs: Vec<String> = c.differs.iter().map(|d| diag::json_str(d)).collect();
+            let ((path, line), (_, end)) = (source.place_line(c.line), source.place_line(c.end));
             format!(
-                "{{\"line\":{},\"end\":{},\"differs\":[{}]}}",
-                c.line,
-                c.end,
+                "{{\"file\":{},\"line\":{line},\"end\":{end},\"differs\":[{}]}}",
+                diag::json_str(path),
                 differs.join(",")
             )
         })
@@ -217,11 +233,8 @@ type Checked = Result<diag::Checked, Vec<Diagnostic>>;
 
 /// `source`, parsed and checked, as a program or as a component whose
 /// world is in `wit`; an error of its own if its world cannot be found.
-fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
-    if matches!(
-        lang::module::header(source),
-        Ok((lang::module::Header::Program, _))
-    ) {
+fn checked_source(source: &Source, wit: &Path) -> Result<Checked, String> {
+    if matches!(source.header(), Ok(lang::module::Header::Program)) {
         return Ok(diag::checked_program(source));
     }
     lang::wit::checked_file(source, wit)
@@ -229,8 +242,8 @@ fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
 
 /// Every error in `source`, as `check` finds them.
 #[cfg(test)]
-fn check_source(source: &str, wit: &Path) -> Result<Vec<Diagnostic>, String> {
-    Ok(match checked_source(source, wit)? {
+fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>, String> {
+    Ok(match checked_source(&source.into(), wit)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -357,27 +370,14 @@ mod tests {
             "node_modules",
             "lang/programs",
             "lang/worlds",
+            "lang/packages",
             "lang/src",
         ];
-        let mut files = Vec::new();
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                let relative = path.strip_prefix(&root).unwrap();
-                if skip.iter().any(|s| relative == Path::new(s)) {
-                    continue;
-                }
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "sq") {
-                    files.push(path);
-                }
-            }
-        }
+        let skip = |path: &Path| skip.iter().any(|s| path == root.join(s));
+        let files = lang::package::sources(&root, &skip).unwrap();
         assert!(files.len() >= 7, "{files:?}");
         for file in files {
-            let source = std::fs::read_to_string(&file).unwrap();
+            let source = Source::load(&file).unwrap();
             assert_eq!(check_source(&source, &wit()), Ok(vec![]), "{}", file.display());
         }
     }
@@ -385,7 +385,8 @@ mod tests {
     #[test]
     fn health_lists_repeats_below_the_limit() {
         let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
-        let Ok(Ok(checked)) = checked_source(source, &wit()) else {
+        let source = Source::from(source);
+        let Ok(Ok(checked)) = checked_source(&source, &wit()) else {
             panic!("it checks")
         };
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);
@@ -396,8 +397,8 @@ mod tests {
             ["1 vs 2", "\"a\" vs \"b\"", "true vs false"]
         );
         assert_eq!(
-            repeat_json(&repeats[0]),
-            r#"{"lines":3,"copies":[{"line":2,"end":4,"differs":[]},{"line":5,"end":7,"differs":["1 vs 2","\"a\" vs \"b\"","true vs false"]}]}"#
+            repeat_json(&repeats[0], &source),
+            r#"{"lines":3,"copies":[{"file":"","line":2,"end":4,"differs":[]},{"file":"","line":5,"end":7,"differs":["1 vs 2","\"a\" vs \"b\"","true vs false"]}]}"#
         );
     }
 }

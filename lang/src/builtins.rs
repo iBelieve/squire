@@ -4,11 +4,12 @@
 //! `lang/programs` must call each with every kind of argument its type
 //! rule takes, and run the same both ways (`compile::tests`).
 
+use crate::auto_traits::Auto;
 use crate::check::Checker;
 use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value, float_plain, quote};
+use crate::value::{Held, Value, float_plain, hash, quote};
 
 /// A built-in function.
 ///
@@ -516,7 +517,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: false,
         compile: compiled::min,
-        doc: "min(a, b)           the smaller of two integers, Floats or Strs",
+        doc: "min(a, b)           the smaller of two integers, Floats, Chars or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
@@ -525,7 +526,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: false,
         compile: compiled::max,
-        doc: "max(a, b)           the larger of two integers, Floats or Strs",
+        doc: "max(a, b)           the larger of two integers, Floats, Chars or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
@@ -550,14 +551,15 @@ pub const BUILTINS: &[Builtin] = &[
         walks: true,
         method: true,
         compile: compiled::sort,
-        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats or Strs",
+        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats, Chars or Strs",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
             match c.resolve(&item) {
                 _ if c.is_integer(&item) => Ok(args[0].clone()),
-                Ty::Float | Ty::Str => Ok(args[0].clone()),
+                ty if c.is_ordered(&ty) => Ok(args[0].clone()),
+                ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| args[0].clone()),
                 Ty::Var(_) => Err("cannot tell what the list holds: add a type".into()),
                 ty => Err(format!("cannot sort {}s", c.display(&ty))),
             }
@@ -572,6 +574,7 @@ pub const BUILTINS: &[Builtin] = &[
                 (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1).cmp(&b.int().map(|i| i.1)),
                 (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
                 (Value::Str(a), Value::Str(b)) => a.cmp(b),
+                (Value::Char(a), Value::Char(b)) => a.cmp(b),
                 _ => std::cmp::Ordering::Equal,
             });
             Ok(Value::list(items))
@@ -866,6 +869,27 @@ pub const BUILTINS: &[Builtin] = &[
                 Ok(Value::str(&text))
             }
             _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "hash",
+        walks: false,
+        method: true,
+        compile: compiled::hash,
+        doc: "x.hash() -> Int     a number that is the same for equal values: what a Map finds its keys by",
+        check: |c, args| {
+            arity(args, 1)?;
+            if let Ty::Var(_) = c.resolve(&args[0]) {
+                return Err("cannot tell the type of this: add a type".into());
+            }
+            c.require(&args[0], Auto::Hash)?;
+            Ok(Ty::Int)
+        },
+        run: |interp, args| {
+            let mut work = 0;
+            let hash = hash(&args[0], &mut work)?;
+            interp.charge_builtin(work)?;
+            Ok(Value::Int(hash))
         },
     },
     Builtin {
@@ -1196,8 +1220,12 @@ fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
     c.want(&args[1], &args[0], "the second argument")?;
     match c.resolve(&args[0]) {
         _ if c.is_integer(&args[0]) => Ok(args[0].clone()),
-        ty @ (Ty::Float | Ty::Str) => Ok(ty),
-        ty => Err(format!("takes integers, Floats or Strs, not {}", c.display(&ty))),
+        ty if c.is_ordered(&ty) => Ok(ty),
+        ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| ty),
+        ty => Err(format!(
+            "takes integers, Floats, Chars or Strs, not {}",
+            c.display(&ty)
+        )),
     }
 }
 
@@ -1210,6 +1238,7 @@ fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
         (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1) <= b.int().map(|i| i.1),
         (Value::Float(x), Value::Float(y)) => x <= y,
         (Value::Str(x), Value::Str(y)) => x <= y,
+        (Value::Char(x), Value::Char(y)) => x <= y,
         _ => true,
     };
     if less == smaller { a } else { b }
