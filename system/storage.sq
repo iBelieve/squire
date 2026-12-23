@@ -35,9 +35,9 @@ interface Files {
         size: U64,
         /// How many versions it has.
         versions: U32,
-        /// Whether it changes in place: then it has no versions, and
-        /// `open_data` opens it to change it.
-        in_place: Bool,
+        /// Whether it has no versions, and changes in place:
+        /// `open_unversioned` opens it to change it.
+        unversioned: Bool,
     }
 
     /// One version of a file.
@@ -66,12 +66,12 @@ interface Files {
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str>
 
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`. One that changes in place can only be read as a File.
+    /// `create`. An unversioned one can only be read as a File.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
 
-    /// The file `path` inside it that changes in place, which has to exist,
-    /// or is made empty if `create`.
-    fn Folder.open_data(self, path: Str, create: Bool) -> Result<Data, Str>
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str>
 
     /// Remove the file, or empty folder, `path`.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
@@ -92,7 +92,7 @@ interface Files {
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
     ///
-    /// The copy of one that changes in place does so too. It takes the place
+    /// The copy of an unversioned file is one too. It takes the place
     /// of `copy_path` in one step, which can't be a file with versions, and
     /// the number returned is 0. The file is copied a part at a time: what is
     /// written to it meanwhile can be in the copy or not.
@@ -105,8 +105,8 @@ interface Files {
 
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong. A file that
-    /// changes in place has no hash, and what is written to it meanwhile can
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
     /// be in what comes or not.
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
 
@@ -135,30 +135,30 @@ interface Files {
     /// Its labels, such as "private" for the user's content.
     fn File.labels(self) -> Result<List<Str>, Str>
 
-    /// A file that changes in place, for a database: one that reads and
-    /// writes small parts of a large file, and that has its own way to keep
-    /// it whole. It has no versions, and nothing checks what is read. As a
+    /// A file without versions, which changes in place, for a database: one
+    /// that reads and writes small parts of a large file, and that has its
+    /// own way to keep it whole. Nothing checks what is read. As a
     /// File it can be read and copied, and not saved over.
-    resource Data
+    resource UnversionedFile
 
     /// Its size in bytes.
-    fn Data.size(self) -> Result<U64, Str>
+    fn UnversionedFile.size(self) -> Result<U64, Str>
 
     /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
     /// ends.
-    fn Data.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
 
     /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
     /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
     /// as it was.
-    fn Data.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
 
     /// Make it `size` bytes long. What it gets more of is zeros, also after a
     /// crash.
-    fn Data.set_size(self, size: U64) -> Result<Nil, Str>
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str>
 
     /// Return once all that was written will survive a loss of power.
-    fn Data.flush(self) -> Result<Nil, Str>
+    fn UnversionedFile.flush(self) -> Result<Nil, Str>
 }
 
 /// The zones: the system's storage, the user's content, and one private

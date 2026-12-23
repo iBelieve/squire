@@ -738,16 +738,16 @@ fn damaged_contents_are_noticed() {
     }
 }
 
-/// The files that change in place, with what they hold.
-const DATA: [&str; 2] = ["app.db", "app.db-journal"];
+/// The unversioned files, with what they hold.
+const UNVERSIONED: [&str; 2] = ["app.db", "app.db-journal"];
 
 fn contents(store: &mut Store, path: &str) -> Vec<u8> {
-    let size = store.data_size(Zone::User, path).unwrap() as usize;
+    let size = store.unversioned_size(Zone::User, path).unwrap() as usize;
     let mut all = Vec::new();
     while all.len() < size {
         all.extend(
             store
-                .read_data(Zone::User, path, all.len() as u64, 1 << 20)
+                .read_at(Zone::User, path, all.len() as u64, 1 << 20)
                 .unwrap(),
         );
     }
@@ -755,50 +755,52 @@ fn contents(store: &mut Store, path: &str) -> Vec<u8> {
 }
 
 #[test]
-fn files_that_change_in_place_are_no_files_with_versions() {
-    let Some(judges) = judges("in-place") else { return };
+fn unversioned_files_change_in_place() {
+    let Some(judges) = judges("unversioned") else {
+        return;
+    };
     let data = Arc::new(Mutex::new(judges.mkfs()));
     let mut store = open(&data, &Arc::default());
     let user = Zone::User;
-    assert!(store.data_size(user, "a.db").is_err(), "it is not there");
-    store.create_data(user, "a.db").unwrap();
+    assert!(store.unversioned_size(user, "a.db").is_err(), "it is not there");
+    store.create_unversioned(user, "a.db").unwrap();
     store.write(user, "note", b"hi").unwrap();
 
     // Neither is opened as the other.
-    assert!(store.create_data(user, "note").is_err());
+    assert!(store.create_unversioned(user, "note").is_err());
     assert!(store.write(user, "a.db", b"hi").is_err());
     assert!(store.write_all(user, "a.db", b"hi").is_err());
     assert!(store.read(user, "a.db", Some(1)).is_err());
     assert!(store.copy(user, "note", "a.db").is_err());
 
     // It has no bytes past its end, and new ones are zeros.
-    assert!(store.write_data(user, "a.db", 0, b"x").is_err());
-    store.resize_data(user, "a.db", 10_000).unwrap();
-    store.write_data(user, "a.db", 4090, b"0123456789").unwrap();
-    assert!(store.write_data(user, "a.db", 9_999, b"xy").is_err());
-    assert!(store.write_data(user, "a.db", u64::MAX, b"xy").is_err());
-    store.resize_data(user, "a.db", 4095).unwrap();
-    store.resize_data(user, "a.db", 9000).unwrap();
+    assert!(store.write_at(user, "a.db", 0, b"x").is_err());
+    store.resize(user, "a.db", 10_000).unwrap();
+    store.write_at(user, "a.db", 4090, b"0123456789").unwrap();
+    assert!(store.write_at(user, "a.db", 9_999, b"xy").is_err());
+    assert!(store.write_at(user, "a.db", u64::MAX, b"xy").is_err());
+    store.resize(user, "a.db", 4095).unwrap();
+    store.resize(user, "a.db", 9000).unwrap();
     let mut expected = vec![0; 9000];
     expected[4090..4095].copy_from_slice(b"01234");
     assert!(contents(&mut store, "a.db") == expected);
-    assert_eq!(store.read_data(user, "a.db", 9000, 5).unwrap(), b"");
+    assert_eq!(store.read_at(user, "a.db", 9000, 5).unwrap(), b"");
 
-    // It can be read as a file, and a copy changes in place too.
+    // It can be read as a file, and a copy is unversioned too.
     assert!(store.read(user, "a.db", None).unwrap() == expected);
     assert!(store.read_all(user, "a.db").unwrap() == expected);
     assert!(store.copy(user, "a.db", "note").is_err());
     assert_eq!(store.copy(user, "a.db", "b.db"), Ok(0));
     assert!(contents(&mut store, "b.db") == expected);
-    store.write_data(user, "b.db", 0, b"new").unwrap();
+    store.write_at(user, "b.db", 0, b"new").unwrap();
     assert!(contents(&mut store, "a.db") == expected);
     store.remove(user, "b.db").unwrap();
 
     // Also if that takes more than one part.
-    store.create_data(user, "big.db").unwrap();
-    store.resize_data(user, "big.db", 700_000).unwrap();
-    store.write_data(user, "big.db", 262_000, &[7; 300_000]).unwrap();
-    store.create_data(user, "big").unwrap();
+    store.create_unversioned(user, "big.db").unwrap();
+    store.resize(user, "big.db", 700_000).unwrap();
+    store.write_at(user, "big.db", 262_000, &[7; 300_000]).unwrap();
+    store.create_unversioned(user, "big").unwrap();
     assert_eq!(store.copy(user, "big.db", "big"), Ok(0));
     assert!(contents(&mut store, "big") == contents(&mut store, "big.db"));
     store.remove(user, "big").unwrap();
@@ -812,12 +814,12 @@ fn files_that_change_in_place_are_no_files_with_versions() {
         .iter()
         .map(|e| (e.name.as_str(), e.file.as_ref().unwrap()));
     let info: Vec<_> = info
-        .map(|(name, i)| (name, i.size, i.versions, i.in_place))
+        .map(|(name, i)| (name, i.size, i.versions, i.unversioned))
         .collect();
     assert_eq!(info, [("c.db", 9000, 0, true), ("note", 2, 1, false)]);
     store.remove(user, "c.db").unwrap();
     drop(store);
-    judges.check(&data.lock().unwrap(), false, "after files changed in place");
+    judges.check(&data.lock().unwrap(), false, "after changing unversioned files");
 }
 
 /// After a crash, all until the last flush is there, and of what was written
@@ -825,7 +827,7 @@ fn files_that_change_in_place_are_no_files_with_versions() {
 /// had there before.
 #[test]
 fn a_crash_loses_only_what_was_not_flushed() {
-    let Some(judges) = judges("in-place-crash") else {
+    let Some(judges) = judges("unversioned-crash") else {
         return;
     };
     let mut image = judges.mkfs();
@@ -841,8 +843,8 @@ fn a_crash_loses_only_what_was_not_flushed() {
         let data = Arc::new(Mutex::new(image.clone()));
         let log: Arc<Mutex<Vec<Op>>> = Arc::default();
         let mut store = open(&data, &Arc::default());
-        for path in DATA {
-            store.create_data(Zone::User, path).unwrap();
+        for path in UNVERSIONED {
+            store.create_unversioned(Zone::User, path).unwrap();
         }
         drop(store);
         let base = data.lock().unwrap().clone();
@@ -854,28 +856,30 @@ fn a_crash_loses_only_what_was_not_flushed() {
             let which = below(2) as usize;
             if below(16) == 0 {
                 // The other becomes a copy, in one step.
-                store.copy(Zone::User, DATA[which], DATA[1 - which]).unwrap();
+                store
+                    .copy(Zone::User, UNVERSIONED[which], UNVERSIONED[1 - which])
+                    .unwrap();
                 held[1 - which] = held[which].clone();
                 states.push((log.lock().unwrap().len(), true, held.clone()));
                 continue;
             }
-            let (path, now) = (DATA[which], &mut held[which]);
+            let (path, now) = (UNVERSIONED[which], &mut held[which]);
             let durable = match below(16) {
                 0 => {
                     // As at the end of a transaction.
                     let size = [0, below(300_000), now.len() as u64 / 2][below(3) as usize];
-                    store.resize_data(Zone::User, path, size).unwrap();
+                    store.resize(Zone::User, path, size).unwrap();
                     now.resize(size as usize, 0);
                     true
                 }
                 1 => {
                     let size = now.len() as u64 + 1 + below(70_000);
-                    store.resize_data(Zone::User, path, size).unwrap();
+                    store.resize(Zone::User, path, size).unwrap();
                     now.resize(size as usize, 0);
                     true
                 }
                 2..5 => {
-                    store.flush_data(Zone::User, path).unwrap();
+                    store.flush(Zone::User, path).unwrap();
                     true
                 }
                 5 => {
@@ -889,12 +893,12 @@ fn a_crash_loses_only_what_was_not_flushed() {
                     let at = below(now.len() as u64) as usize;
                     let count = (1 + below(most) as usize).min(now.len() - at);
                     let new = vec![1 + round.wrapping_mul(40).wrapping_add(step) % 250; count];
-                    store.write_data(Zone::User, path, at as u64, &new).unwrap();
+                    store.write_at(Zone::User, path, at as u64, &new).unwrap();
                     now[at..at + count].copy_from_slice(&new);
                     false
                 }
             };
-            for (path, now) in DATA.iter().zip(&held) {
+            for (path, now) in UNVERSIONED.iter().zip(&held) {
                 assert!(
                     contents(&mut store, path) == *now,
                     "round {round}, step {step}: {path}"
@@ -936,7 +940,7 @@ fn a_crash_loses_only_what_was_not_flushed() {
                 .rposition(|(end, durable, _)| *durable && *end <= crash)
                 .unwrap();
             let last = states.iter().position(|(end, ..)| *end >= crash).unwrap();
-            for (which, path) in DATA.iter().enumerate() {
+            for (which, path) in UNVERSIONED.iter().enumerate() {
                 let found = contents(&mut store, path);
                 let can: Vec<&Vec<u8>> = states[first..=last.max(first)]
                     .iter()

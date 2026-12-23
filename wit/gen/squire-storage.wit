@@ -37,9 +37,9 @@ interface files {
     size: u64,
     /// How many versions it has.
     versions: u32,
-    /// Whether it changes in place: then it has no versions, and
-    /// `open_data` opens it to change it.
-    in-place: bool,
+    /// Whether it has no versions, and changes in place:
+    /// `open_unversioned` opens it to change it.
+    unversioned: bool,
   }
 
   /// One version of a file.
@@ -63,11 +63,11 @@ interface files {
     /// return it.
     create-folder: func(path: string) -> result<folder, string>;
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`. One that changes in place can only be read as a File.
+    /// `create`. An unversioned one can only be read as a File.
     open-file: func(path: string, create: bool) -> result<file, string>;
-    /// The file `path` inside it that changes in place, which has to exist,
-    /// or is made empty if `create`.
-    open-data: func(path: string, create: bool) -> result<data, string>;
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    open-unversioned: func(path: string, create: bool) -> result<unversioned-file, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
@@ -86,7 +86,7 @@ interface files {
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
     ///
-    /// The copy of one that changes in place does so too. It takes the place
+    /// The copy of an unversioned file is one too. It takes the place
     /// of `copy_path` in one step, which can't be a file with versions, and
     /// the number returned is 0. The file is copied a part at a time: what is
     /// written to it meanwhile can be in the copy or not.
@@ -98,8 +98,8 @@ interface files {
     name: func() -> result<string, string>;
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong. A file that
-    /// changes in place has no hash, and what is written to it meanwhile can
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
     /// be in what comes or not.
     read: async func() -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
     /// Its newest version's contents, which can be at most 1 MiB.
@@ -122,11 +122,11 @@ interface files {
     labels: func() -> result<list<string>, string>;
   }
 
-  /// A file that changes in place, for a database: one that reads and
-  /// writes small parts of a large file, and that has its own way to keep
-  /// it whole. It has no versions, and nothing checks what is read. As a
+  /// A file without versions, which changes in place, for a database: one
+  /// that reads and writes small parts of a large file, and that has its
+  /// own way to keep it whole. Nothing checks what is read. As a
   /// File it can be read and copied, and not saved over.
-  resource data {
+  resource unversioned-file {
     /// Its size in bytes.
     size: func() -> result<u64, string>;
     /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it

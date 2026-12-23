@@ -1,6 +1,6 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, load, load_all, too_many}
-use @/data/{is_data, mark, parts}
+use @/unversioned/{is_unversioned, mark, parts}
 use @/place/Place
 use @/store/{PART, Store, TMP}
 use @/versions/{Saved, no_versions, parse}
@@ -14,8 +14,8 @@ pub enum Found {
     Folder,
     /// How many bytes its newest version has, and how many versions it has.
     File { size: Int, versions: Int },
-    /// A file that changes in place (data.sq), with this many bytes.
-    Data(Int),
+    /// An unversioned file (unversioned.sq), with this many bytes.
+    Unversioned(Int),
 }
 
 /// What a folder has.
@@ -38,8 +38,8 @@ fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(.Folder)
     }
-    if is_data(store, inode)? {
-        return Ok(.Data(inode.size))
+    if is_unversioned(store, inode)? {
+        return Ok(.Unversioned(inode.size))
     }
     let versions = listed(store, inode)?
     let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
@@ -76,7 +76,7 @@ fn folder<D: Disk>(store: Store<D>, path: Str) -> Result<Inode, Str> {
 /// The file at `place`.
 fn file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     let there = any_file(store, place)?
-    if is_data(store, there)? { Err("that file changes in place, and has no versions") } else { Ok(there) }
+    if is_unversioned(store, there)? { Err("that file is unversioned") } else { Ok(there) }
 }
 
 /// The file at `place`, of either kind.
@@ -137,11 +137,11 @@ pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, S
     listed(store, file(store, place)?)
 }
 
-/// The contents of the file `place`: version `number`, or the newest. One
-/// that changes in place has no number.
+/// The contents of the file `place`: version `number`, or the newest. An
+/// unversioned one has no number.
 pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Stream<Bytes, Str>, Str> {
     let there = any_file(store, place)?
-    if number is None && is_data(store, there)? {
+    if number is None && is_unversioned(store, there)? {
         return Ok(parts(store, place, there))
     }
     let versions = versions(store, place)?
@@ -157,11 +157,11 @@ fn nothing() -> Stream<Bytes, Str> {
     }
 }
 
-/// The contents of the newest version of the file `place`, or of one that
-/// changes in place, which can be at most `MAX_READ`.
+/// The contents of the newest version of the file `place`, or of an
+/// unversioned one, which can be at most `MAX_READ`.
 pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
     let there = any_file(store, place)?
-    if is_data(store, there)? {
+    if is_unversioned(store, there)? {
         return if there.size > MAX_READ { too_many(there.size) } else { store.contents(there) }
     }
     let versions = versions(store, place)?
@@ -258,11 +258,11 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
 /// Save the newest version of the file `from` as the newest of the file
 /// `to`, which is made if it is not there. Gives the version's number.
 ///
-/// The copy of one that changes in place does so too, and has no number: 0.
+/// The copy of an unversioned file is one too, and has no number: 0.
 pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
-    if is_data(store, any_file(store, from)?)? {
+    if is_unversioned(store, any_file(store, from)?)? {
         let draft = Draft.new(store)
-        let result = await copy_data(store, from, to, draft)
+        let result = await copy_unversioned(store, from, to, draft)
         if result is Err(_) {
             draft.discard(store)
         }
@@ -276,8 +276,8 @@ pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str
     store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
 }
 
-/// Copy the file `from`, which changes in place, to `to`, through `draft`.
-fn copy_data<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Draft) -> Result<Nil, Str> {
+/// Copy the unversioned file `from` to `to`, through `draft`.
+fn copy_unversioned<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Draft) -> Result<Nil, Str> {
     if from.path() == to.path() {
         return Err("a file cannot be copied to itself")
     }
@@ -294,14 +294,14 @@ fn copy_data<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Draft) -> 
     })
 }
 
-/// Fail if a file that changes in place can't take the place of `to`.
+/// Fail if an unversioned file can't take the place of `to`.
 fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
     match look(store, to)? {
         None => {
             let _ = folder(store, to.folder)?
             Ok(nil)
         }
-        Some(.Data(_)) => Ok(nil),
+        Some(.Unversioned(_)) => Ok(nil),
         Some(.Folder) => Err("that is a folder"),
         Some(.File { .. }) => Err("a file with versions is there, which would be lost: remove it first, or pick another name"),
     }
