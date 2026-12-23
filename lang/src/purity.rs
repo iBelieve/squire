@@ -322,6 +322,7 @@ impl Types<'_> {
             }
             match &ty {
                 Ty::Nil | Ty::Bool | Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Range => {}
+                Ty::U8x16 | Ty::Mask16 => {}
                 Ty::Bytes => holds.fixed = false,
                 Ty::Param(_) => (holds.fixed, holds.functions, holds.any) = (false, true, true),
                 Ty::List(item) => {

@@ -50,7 +50,7 @@ test "calls, more" {
     all_answer([
         ("{{ let m = Map.from([(1, 2)].iter()); m.insert(2, 3); m.len() }}", "1:40: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"),
         ("trait T {{ fn f(self, a: Int, b: Int) -> Int }}; fn g<X: T>(x: X) -> Int {{ x.f(1, 2) }}", "1:78: name this argument of T.f, as a: ... (a and b are of one type, so nothing would tell if they were swapped)"),
-        ("let p: Port = 3; print(p.foo())", "1:1: unknown type Port (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums); 1:26: cannot tell the type of this, for its .foo(): add a type"),
+        ("let p: Port = 3; print(p.foo())", "1:1: unknown type Port (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums); 1:26: cannot tell the type of this, for its .foo(): add a type"),
         ("type A = Int where self > 0\ntrait Show {{ fn show(self) -> Str }}\nimpl Show for Int {{ fn show(self) -> Str {{ \"a\" }} }}\nfn p<T: Show>(x: T) -> Str {{ x.show() }}\nfn q(a: A) -> Str {{ p(a) + a.show() }}", "type A; trait Show; impl Show for Int; p: fn<T: Show>(T) -> Str; q: fn(A) -> Str"),
     ])
 }
