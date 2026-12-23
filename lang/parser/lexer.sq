@@ -26,6 +26,8 @@ pub enum Tok {
     Arrow, FatArrow, Question, Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, AmpAssign,
     PipeAssign, CaretAssign, ShlAssign, ShrAssign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash,
     Percent, Amp, Pipe, Caret, Shl, Shr, Bang, AndAnd, OrOr,
+    /// Only in a file's first lines: `squire:clock/Timer@0.1`, `@/url/Url`.
+    At,
     Newline,
     Eof,
 }
@@ -65,7 +67,7 @@ pub fn lex_code(source: Str, start: U32, end: U32, at: Pos) -> Result<List<Token
         source, end: int(end), i: int(start), line: int(at.line), col: int(at.col), counted: int(start), tokens: [], open: [],
     }
     lexer.run()?
-    Ok(replace(lexer.tokens, []))
+    Ok(lexer.tokens)
 }
 
 /// How it is written, or what it is, for errors.
@@ -150,6 +152,7 @@ pub fn Tok.shown(self) -> Str {
         .Bang => "!",
         .AndAnd => "&&",
         .OrOr => "||",
+        .At => "@",
     }
 }
 
@@ -349,6 +352,7 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         ';' => .Semi,
         '?' => .Question,
         '%' => .Percent,
+        '@' => .At,
         '.' => if self.take('.') { self.or_equals(alone: .DotDot, equals: .DotDotEq) } else { .Dot },
         '+' => self.or_equals(alone: .Plus, equals: .PlusAssign),
         '*' => self.or_equals(alone: .Star, equals: .StarAssign),
@@ -642,6 +646,29 @@ fn is_refused(source: Str) -> Bool {
     toks(source) is Err(_)
 }
 
+test "code in a string ends at its own brace" {
+    let cases = [
+        ("a}}", Some(1)),
+        ("{{a}}}}", Some(3)),
+        ("'}}'}}", Some(3)),
+        ("'\\''}}", Some(4)),
+        ("'\\u{{7d}}'}}", Some(8)),
+        ("'é'}}", Some(4)),
+        ("\"}}\"}}", Some(3)),
+        ("\"\\\"}}\"}}", Some(5)),
+        ("a", None),
+        ("a\n}}", None),
+        ("'", None),
+        ("'\\n", None),
+        ("'\\n\n'}}", None),
+        ("\"a\n\"}}", None),
+        ("\"a", None),
+    ]
+    for (code, end) in cases {
+        assert_eq(code_end(code, start: 0, end: code.byte_len()), end)
+    }
+}
+
 test "characters" {
     assert_eq(toks("'a' '\\n' '\\'' 'é' \"{{'}}'}}\"")?, ["char a", "char \n", "char '", "char é", "1:21['}}']", "eof"])
     for bad in ["''", "'ab'", "'a", "'\\q'", "'\n'"] {
@@ -663,7 +690,7 @@ test "numbers, ranges and strings" {
     assert_eq(toks("0xff 0b1010 0o17 0xFFFF_FFFF_FFFF_FFFF 18446744073709551615")?, [
         "int 255", "int 10", "int 15", "int 18446744073709551615", "int 18446744073709551615", "eof",
     ])
-    for bad in ["99999999999999999999", "0x1_0000_0000_0000_0000", "0x", "0b2", "\"open", "@"] {
+    for bad in ["99999999999999999999", "0x1_0000_0000_0000_0000", "0x", "0b2", "\"open", "#"] {
         assert(is_refused(bad), "{bad} should not lex")
     }
 }
@@ -685,6 +712,16 @@ test "strings with code in them" {
     assert_eq(toks("\"{{{{x}}}}\"")?, ["str {{x}}", "eof"])
     for bad in ["\"a }} b\"", "\"a {{x\"", "\"a {{}}\""] {
         assert(is_refused(bad), "{bad} should not lex")
+    }
+}
+
+test "keywords and operators are shown as they are written" {
+    let all = "let var record class resource own enum trait impl use pub provide interface match await fn if " +
+        "else while for in return yield break continue true false nil ( ) [ ] {{ }} , : ; . .. ..= -> => " +
+        "? = += -= *= /= &= |= ^= <<= >>= == != < <= > >= + - * / % & | ^ << >> ! && ||"
+    for text in all.split(" ") {
+        let shown = lex(text, 1).map_err(fn(e) { e.message })?[0].tok.shown()
+        assert_eq(shown, text)
     }
 }
 

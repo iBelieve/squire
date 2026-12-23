@@ -15,7 +15,7 @@
 
 use super::func::FnGen;
 use super::{Compiler, Lowered, reference, rt};
-use crate::ast::Expr;
+use crate::ast::{At, Expr};
 use crate::types::Ty;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
@@ -142,7 +142,7 @@ impl FnGen {
     }
 
     /// `yield value`, in a Stream's writer.
-    pub(super) fn yield_part(&mut self, c: &mut Compiler, value: &Expr) -> Gen {
+    pub(super) fn yield_part(&mut self, c: &mut Compiler, value: &At<Expr>) -> Gen {
         let writer = self.writer.ok_or("yield outside a Stream's writer")?;
         let ty = self.ty(c, value);
         self.take(c, value)?;

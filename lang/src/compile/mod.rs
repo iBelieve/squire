@@ -103,7 +103,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`), which squire-mkimage compiles.
     // Here, a program is its top-level code.
-    match crate::module::header(source)?.0 {
+    match crate::package::Source::from(source).header()? {
         crate::module::Header::Program => {}
         crate::module::Header::World(world) => {
             return Err(format!(
@@ -124,7 +124,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     }
     let prelude = prelude();
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
-    let mut checker = Checker::recording();
+    let mut checker = Checker::default();
     checker
         .check_program(&prelude)
         .map_err(|e| format!("the prelude: {e}"))?;
@@ -134,7 +134,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
     c.m.finish()
@@ -151,14 +151,14 @@ pub fn world_module(
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
     }
-    let mut checker = Checker::recording();
+    let mut checker = Checker::default();
     let checked = crate::module::check_world(desc, &mut checker)?;
     if crate::diag::in_ci()
         && let Some(error) = crate::diag::todo_error(&checker)
     {
         return Err(error);
     }
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);
     // The imports first: the file's top-level code may call them.
@@ -327,7 +327,7 @@ pub(crate) fn test_module(
     tests: &[&Stmt],
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
     let mut c = Compiler::new(checker, rec, &all);
     c.missing_imports(imports);
@@ -357,10 +357,11 @@ pub(crate) fn test_module(
     c.m.finish()
 }
 
-/// The names a top-level `let` or `var` defines.
+/// The names a top-level `let` or `var` defines. `_` is none: no code can
+/// read it, and each may have a type of its own.
 pub(crate) fn let_names(stmt: &Stmt) -> Vec<&Rc<str>> {
     match &stmt.kind {
-        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Let(name, ..) if &**name != "_" => vec![name],
         StmtKind::Unpack(pattern, _) => pattern.names(),
         _ => Vec::new(),
     }
@@ -686,18 +687,8 @@ impl<'a> Compiler<'a> {
         for stmt in stmts {
             for name in let_names(stmt) {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
-                let ty = concrete(&ty, &[]);
-                let val = self.val(&ty);
-                let index = self.m.add_global(
-                    GlobalType {
-                        val_type: val,
-                        mutable: true,
-                        shared: false,
-                    },
-                    zero(val),
-                );
-                self.m.name_global(index, name.to_string());
-                self.globals.insert(name.clone(), (index, ty));
+                let ty = self.checker.plain(&concrete(&ty, &[]));
+                self.define_global(name, ty);
                 let set = self.m.add_global(
                     GlobalType {
                         val_type: ValType::I32,
@@ -716,7 +707,23 @@ impl<'a> Compiler<'a> {
         }
         self.consts = constants(stmts);
         self.consts
-            .retain(|name, _| self.globals[name].1.width().is_some());
+            .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
+    }
+
+    /// Add the global that holds `name`, a value of type `ty`.
+    pub(super) fn define_global(&mut self, name: &Rc<str>, ty: Ty) -> u32 {
+        let val = self.val(&ty);
+        let index = self.m.add_global(
+            GlobalType {
+                val_type: val,
+                mutable: true,
+                shared: false,
+            },
+            zero(val),
+        );
+        self.m.name_global(index, name.to_string());
+        self.globals.insert(name.clone(), (index, ty));
+        index
     }
 
     /// Functions running `stmts`, top-level statements, named after `name`.
@@ -979,7 +986,7 @@ impl<'a> Compiler<'a> {
     /// The parameter and result types of `name` with type arguments `args`.
     fn signature(&self, name: &str, args: &[Ty]) -> Result<(Vec<Ty>, Ty), String> {
         let scheme = &self.checker.globals()[name].scheme;
-        match concrete(&scheme.ty, args) {
+        match concrete(&self.checker.plain(&scheme.ty), args) {
             Ty::Fn(params, ret, _) => Ok((params.to_vec(), (*ret).clone())),
             ty => Err(format!("{name} is a {ty}, not a function")),
         }
@@ -990,7 +997,7 @@ impl<'a> Compiler<'a> {
     pub fn type_args(&self, name: &str, ty: &Ty) -> Vec<Ty> {
         let scheme = &self.checker.globals()[name].scheme;
         let mut args = vec![None; scheme.params.len()];
-        bind(&scheme.ty, ty, &mut args);
+        bind(&self.checker.plain(&scheme.ty), ty, &mut args);
         args.into_iter().map(|a| a.unwrap_or(Ty::Nil)).collect()
     }
 
@@ -1325,11 +1332,12 @@ impl<'a> Compiler<'a> {
             Ty::Named(name, args) => {
                 let info = self.checker.type_info(name).expect("a known type");
                 match &info.body {
+                    Body::Refined(_) => unreachable!("code runs with what it is made of"),
                     Body::Record(fields) => {
                         let index = self.m.reserve_type();
                         let fields: Vec<(Rc<str>, Ty)> = fields
                             .iter()
-                            .map(|(f, t)| (f.clone(), replace_params(t, args)))
+                            .map(|(f, t)| (f.clone(), self.checker.plain(&replace_params(t, args))))
                             .collect();
                         let lowered = Lowered::Record {
                             ty: index,
@@ -1356,7 +1364,7 @@ impl<'a> Compiler<'a> {
                         for (case, holds) in cases {
                             let body = (*holds != Holds::Nothing).then(|| CaseBody {
                                 ty: self.m.reserve_type(),
-                                holds: holds.map(|t| replace_params(t, args)),
+                                holds: holds.map(|t| self.checker.plain(&replace_params(t, args))),
                             });
                             out.push((case.clone(), body));
                         }

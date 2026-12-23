@@ -7,8 +7,8 @@
 // each time until Squire's partition was found: a disk without one is not
 // a reason to stop.
 use squire:block/BlockDevice as Driver
-use disk/{Disk, Part}
-use @/part/squire_part
+use disk/{Disk, Part, SECTOR}
+use @/part/{example, squire_part}
 
 /// The whole disk.
 record Whole {}
@@ -55,4 +55,55 @@ provide squire:block/BlockDevice {
     }
 
     fn flush() -> Result<Nil, Str> { part()?.flush() }
+}
+
+/// A disk of 1000 sectors, with Squire's partition from sector 200 to 299.
+fake Driver {
+    var stored = example(1) + bytes(997 * SECTOR)
+    var flushes = 0
+
+    fn sectors() -> Result<U64, Str> { Ok(u64(stored.len() / SECTOR)) }
+
+    fn read_only() -> Result<Bool, Str> { Ok(false) }
+
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> {
+        let at = int(sector) * SECTOR
+        Ok(stored[at..at + int(count) * SECTOR])
+    }
+
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> {
+        stored.set_bytes(int(sector) * SECTOR, data)
+        Ok(nil)
+    }
+
+    fn flush() -> Result<Nil, Str> {
+        flushes += 1
+        Ok(nil)
+    }
+}
+
+test "the store gets Squire's partition as a disk" {
+    assert_eq(BlockDevice.sectors()?, 100)
+    assert(!BlockDevice.read_only()?, "it can be written")
+    let data = bytes("Squire") + bytes(SECTOR - 6)
+    BlockDevice.write(u64(99), data)?
+    BlockDevice.flush()?
+    assert_eq(flushes, 1)
+    assert_eq(BlockDevice.read(u64(99), u32(1))?, data)
+    assert_eq(Driver.read(u64(299), u32(1))?, data)
+}
+
+test "the rest of the disk is out of reach" {
+    let before = stored
+    assert(BlockDevice.read(u64(99), u32(2)) is Err(_), "it read past the partition")
+    assert(BlockDevice.write(u64(100), bytes(SECTOR)) is Err(_), "it wrote past the partition")
+    assert_eq(stored, before)
+}
+
+test "Squire's partition can come later" {
+    let table = stored
+    stored = bytes(1000 * SECTOR)
+    assert_eq(BlockDevice.sectors(), Err("the disk has no partition table"))
+    stored = bytes(table)
+    assert_eq(BlockDevice.sectors(), Ok(100))
 }

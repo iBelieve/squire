@@ -14,7 +14,7 @@ This is a hobby project, built for fun and curiosity. It runs in QEMU today. Not
 
 Everything above the kernel is a WebAssembly component: drivers, services, the shell and apps. Each has typed imports and exports, described in [WIT](https://component-model.bytecodealliance.org/design/wit.html).
 
-At boot the kernel starts one component, **init**, which follows a graph ([`system/boot.graph`](system/boot.graph)) that lists every component to start and what each import is linked to. That graph is the boot configuration and the security policy in one. The build generates it from what each service says it provides and what the components import, and it is checked in, so a review shows every link that changes.
+At boot the kernel starts one component, **init**, which follows a graph ([`system/boot.sqd`](system/boot.sqd)) that lists every component to start and what each import is linked to. That graph is the boot configuration and the security policy in one. The build generates it from what each service says it provides and what the components import, and it is checked in, so a review shows every link that changes.
 
 Components run as native code. What boot needs is compiled when the image is built. Everything else is compiled on the device by a compiler that is itself a component: quickly at first (with Winch), then again in the background for speed (with Cranelift).
 
@@ -32,7 +32,7 @@ Components run as native code. What boot needs is compiled when the image is bui
 sq> fn fib(n: Int) -> Int {
 ..>   if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 ..> }
-fib : fn(Int) -> Int
+fib : fn(Int) -> Int, pure
 sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 [89, 144, 233] : List<Int>
 ```
@@ -80,6 +80,7 @@ To work on Squire code from the host:
 
 ```sh
 cargo run -p squire-cli -- check app.sq            # type-check a file or package
+cargo run -p squire-cli -- api lib/http            # what a file or package offers, as signatures
 cargo run -p squire-cli -- test apps components    # run the `test` blocks in files, packages or folders
 ```
 
@@ -90,7 +91,7 @@ To check a change:
 ```sh
 tools/check.sh                # everything CI runs
 tools/qemu-test.sh            # just the end-to-end test in QEMU
-tools/build-image.sh --wire   # build the boot image, updating system/boot.graph after a change to a service
+tools/build-image.sh --wire   # build the boot image, updating system/boot.sqd after a change to a service
 ```
 
 ## Repository layout

@@ -20,6 +20,8 @@ pub enum Code {
     /// A column of the table, by its number.
     Column(Int),
     Rowid,
+    /// A column of the row that an INSERT could not add.
+    Other(Int),
     /// What an aggregate of the query gave.
     Aggregate(Int),
     Not(Code),
@@ -48,18 +50,31 @@ pub record Arm { test: Code, rule: Rule, then: Code }
 pub class Row {
     table: Table,
     record: Record,
+    /// Its values by the numbers of the columns, if it is not in the table
+    /// yet: the record has only its rowid then.
+    values: Option<List<Value>>,
+    /// The row that an INSERT could not add, and its rowid after the rest.
+    other: List<Value>,
     /// What the query's aggregates gave.
     aggregates: List<Value>,
     /// Whether there is one. If not, every column of it is NULL.
     exists: Bool,
 }
 
-fn Row.rowid(self) -> Value {
+pub fn Row.rowid(self) -> Value {
     if self.exists { .Integer(self.record.rowid()) } else { .Null }
 }
 
+/// The row of `table` in `record`.
+pub fn Row.new(table: Table, from: Record) -> Row {
+    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true }
+}
+
 /// Column `i`'s value.
-fn Row.column(self, i: Int) -> Result<Value, Str> {
+pub fn Row.column(self, i: Int) -> Result<Value, Str> {
+    if let Some(values) = self.values {
+        return Ok(values[i])
+    }
     if self.table.rowid_column == Some(i) {
         return Ok(self.rowid())
     }
@@ -85,6 +100,7 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
         .Constant(value) => Ok(value),
         .Column(i) => row.column(i),
         .Rowid => Ok(row.rowid()),
+        .Other(i) => Ok(row.other[i]),
         .Aggregate(i) => Ok(row.aggregates[i]),
         .Math { op, left, right } => math(op, left: left.of(row)?, right: right.of(row)?),
         .Compare { op, left, right, rule } => Ok(compare(op, left: left.of(row)?, right: right.of(row)?, rule)),
@@ -107,41 +123,15 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
         }
         .Between { of, low, high, low_rule, high_rule } => {
             let value = of.of(row)?
-            let above = compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true()
-            let below = compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true()
-            Ok(match (above, below) {
-                (Some(false), _) | (_, Some(false)) => truth(false),
-                (Some(_), Some(_)) => truth(true),
-                _ => .Null,
-            })
+            Ok(both(
+                compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true(),
+                compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true(),
+            ))
         }
         .In { of, items, rule } => is_in(of.of(row)?, items, rule, row),
         .Truth { of, wanted, negated } => Ok(truth((of.of(row)?.is_true() == Some(wanted)) != negated)),
-        .Case { base, arms, other } => {
-            let value = match base {
-                Some(code) => Some(code.of(row)?),
-                None => None,
-            }
-            for arm in arms {
-                let fits = match value {
-                    Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
-                    None => arm.test.holds(row, false)?,
-                }
-                if fits {
-                    return arm.then.of(row)
-                }
-            }
-            other.of(row)
-        }
-        .Coalesce(codes) => {
-            for code in codes {
-                let value = code.of(row)?
-                if !value.is_null() {
-                    return Ok(value)
-                }
-            }
-            Ok(.Null)
-        }
+        .Case { base, arms, other } => fitting(base, arms, other: other, row),
+        .Coalesce(codes) => first_there(codes, row),
         .Cast { of, affinity } => of.of(row)?.cast(affinity),
         .Call { function, arguments, collation } => {
             var values = []
@@ -151,6 +141,46 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
             function.call(values, collation)
         }
     }
+}
+
+/// Whether `a` and `b` are true.
+fn both(a: Option<Bool>, b: Option<Bool>) -> Value symmetric(a, b) {
+    if a == Some(false) || b == Some(false) {
+        truth(false)
+    } else if a == None || b == None {
+        .Null
+    } else {
+        truth(true)
+    }
+}
+
+/// What a CASE gives.
+fn fitting(base: Option<Code>, arms: List<Arm>, other: Code, row: Row) -> Result<Value, Str> {
+    let value = match base {
+        Some(code) => Some(code.of(row)?),
+        None => None,
+    }
+    for arm in arms {
+        let fits = match value {
+            Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
+            None => arm.test.holds(row, false)?,
+        }
+        if fits {
+            return arm.then.of(row)
+        }
+    }
+    other.of(row)
+}
+
+/// The first of `codes` that is not NULL.
+fn first_there(codes: List<Code>, row: Row) -> Result<Value, Str> {
+    for code in codes {
+        let value = code.of(row)?
+        if !value.is_null() {
+            return Ok(value)
+        }
+    }
+    Ok(.Null)
 }
 
 /// Whether the expression is true for `row`, or `unknown` if it is NULL. As
@@ -227,7 +257,7 @@ fn math(op: Binary, left: Value, right: Value) -> Result<Value, Str> {
         return Ok(.Null)
     }
     if op == .Join {
-        return Ok(.Text(joined(left.as_text()?.unwrap_or(""), right.as_text()?.unwrap_or(""))?))
+        return Ok(.Text(joined(s: left.not_null_text()?, more: right.not_null_text()?)?))
     }
     let a = left.number()
     let b = right.number()

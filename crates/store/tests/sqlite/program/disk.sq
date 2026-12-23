@@ -1,0 +1,90 @@
+// A database and its journal on a disk. The first two sectors have their
+// sizes, and each has half of the rest.
+use squire:block/BlockDevice
+use sqlite/File
+
+let SECTOR = 512
+
+pub record Part { of_journal: Bool, log: Bool }
+
+/// The sector that has its size.
+fn Part.number(self) -> Int { if self.of_journal { 1 } else { 0 } }
+
+/// The sector it starts at.
+fn Part.start(self) -> Result<Int, Str> {
+    let half = (int(BlockDevice.sectors()?) - 2) / 2
+    Ok(2 + if self.of_journal { half } else { 0 })
+}
+
+/// The whole sectors around the `count` bytes at `at`, and where in them
+/// those start.
+fn Part.around(self, at: Int, count: Int) -> Result<(Bytes, Int), Str> {
+    let first = at / SECTOR
+    let end = (at + count + SECTOR - 1) / SECTOR
+    var data = bytes(0)
+    var next = first
+    while next < end {
+        let more = min(128, end - next)
+        data.push_bytes(BlockDevice.read(u64(self.start()? + next), u32(more))?)
+        next += more
+    }
+    Ok((data, at - first * SECTOR))
+}
+
+/// Write `data` at byte `at`, which can be after its end.
+fn Part.put(self, at: Int, data: Bytes) -> Result<Nil, Str> {
+    let (old, skipped) = self.around(at, count: data.len())?
+    var all = bytes(old)
+    all.set_bytes(skipped, data)
+    var done = 0
+    while done < all.len() {
+        let more = min(128 * SECTOR, all.len() - done)
+        BlockDevice.write(u64(self.start()? + (at + done) / SECTOR), all[done..done + more])?
+        done += more
+    }
+    Ok(nil)
+}
+
+impl File for Part {
+    fn size(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.read(u64(self.number()), 1)?.u64_be(0)))
+    }
+
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> {
+        assert(count >= 1 && count <= 65536 && at >= 0 && at + count <= self.size()?, "a read of the file")
+        let (data, skipped) = self.around(at, count)?
+        Ok(data[skipped..skipped + count])
+    }
+
+    fn write(self, at: Int, data: Bytes) -> Result<Nil, Str> {
+        assert(data.len() >= 1 && data.len() <= 65536 && at >= 0 && at + data.len() <= self.size()?, "a write of the file")
+        self.put(at, data)
+    }
+
+    fn set_size(self, size: Int) -> Result<Nil, Str> {
+        let half = (int(BlockDevice.sectors()?) - 2) / 2
+        if size > half * SECTOR {
+            return Err("the disk is full")
+        }
+        // What is new is zeros, also after a crash.
+        var at = self.size()?
+        if size > at {
+            while at < size {
+                let more = min(65536, size - at)
+                self.put(at, bytes(more))?
+                at += more
+            }
+            BlockDevice.flush()?
+        }
+        var sector = bytes(SECTOR)
+        sector.set_be(0, size)
+        BlockDevice.write(u64(self.number()), sector)
+    }
+
+    fn flush(self) -> Result<Nil, Str> { BlockDevice.flush() }
+
+    fn has_log(self) -> Result<Bool, Str> { Ok(self.log) }
+
+    // 2000-02-29 12:34:56.
+    fn now(self) -> Result<Int, Str> { Ok(951827696) }
+}

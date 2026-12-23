@@ -19,9 +19,10 @@
 //! Each line sets a field, and one that is left out has its default:
 //!
 //! - `field: value`, a setting. A value is written as in Squire: `12`,
-//!   `-1.5`, `true`, `'a'`, `"text"`, `[1, 2]`, an enum's case, by its name
-//!   (an `Option`'s value without `Some`), or a record, in braces and
-//!   without its type's name: `size: { width: 3 }`.
+//!   `-1.5`, `true`, `'a'`, `"text"`, `[1, 2]`, an enum's case, with what
+//!   it holds (`.Fast`, `.Device("uart")`, `.Size { width: 3 }`), or a
+//!   record, in braces and without its type's name: `size: { width: 3 }`.
+//!   An `Option`'s value is written without `Some`.
 //! - `field value`, an item: a field that is a `List` has a line for each
 //!   of its items, in order. If they are records, the value goes into the
 //!   field called `name`, which the record has to have, and braces hold the
@@ -31,6 +32,9 @@
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
 //! Squire.
+//!
+//! A Squire program reads one with `Service.from_sqd(text)`
+//! ([`crate::sqd`]), and this module reads those the tools need.
 //!
 //! What reads a file knows its schema. So that other tools do too, the
 //! files the system knows have names that say it ([`Schema::of_file`]);
@@ -43,9 +47,10 @@
 //! That is a label, not a choice: a reader that expects another record
 //! refuses the file ([`read`]).
 
-use crate::ast::{At, Block, Expr, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
+use crate::ast::{At, Block, Expr, Fields, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, Token, lex};
+use crate::rules::{self, Fixed};
 use crate::types::Width;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -71,8 +76,8 @@ pub enum Value {
     Float(f64),
     Char(char),
     Str(Rc<str>),
-    /// An enum's case.
-    Case(Rc<str>),
+    /// An enum's case, and what it holds: a record, if that is named fields.
+    Case(Rc<str>, Option<Box<At<Value>>>),
     /// An `Option`, `None` or not.
     Option(Option<Box<At<Value>>>),
     List(Vec<At<Value>>),
@@ -121,6 +126,8 @@ pub struct Schema {
     name: String,
     root: Rc<str>,
     types: HashMap<Rc<str>, Rc<TypeDef>>,
+    /// The functions that check the rules of those that have some.
+    rules: HashMap<Rc<str>, Rc<FnDef>>,
 }
 
 impl Schema {
@@ -142,11 +149,21 @@ impl Schema {
                 _ => None,
             })
             .collect();
+        let rules = types.keys().filter_map(|ty| {
+            block.stmts.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) if def.source == types[ty].source && def.checks(ty) => {
+                    Some((ty.clone(), def.clone()))
+                }
+                _ => None,
+            })
+        });
+        let rules = rules.collect();
         match types.get(root) {
             Some(def) if matches!(def.body, TypeBody::Record(_)) => Ok(Schema {
                 name: name.into(),
                 root: root.into(),
                 types,
+                rules,
             }),
             Some(_) => Err(format!("{name} is not a record")),
             None => Err(format!("there is no record {name}")),
@@ -239,10 +256,30 @@ enum Raw {
     Str(Rc<str>),
     /// A name without quotes.
     Name(Rc<str>),
-    /// An enum's case: `.Fast`.
-    Case(Rc<str>),
+    /// An enum's case, `.Fast`, and what it holds.
+    Case(Rc<str>, Holding),
     List(Vec<At<Raw>>),
     Braces(Vec<Entry>),
+}
+
+/// What a case is written with.
+#[derive(Debug)]
+enum Holding {
+    /// `.Fast`.
+    Nothing,
+    /// `.Device("uart")`.
+    One(Box<At<Raw>>),
+    /// `.Size { width: 3 }`.
+    Fields(Pos, Vec<Entry>),
+}
+
+/// How a case is written, for an error.
+fn case_written(case: &str, held: &Holding) -> String {
+    match held {
+        Holding::Nothing => format!(".{case}"),
+        Holding::One(_) => format!(".{case}(...)"),
+        Holding::Fields(..) => format!(".{case} {{ ... }}"),
+    }
 }
 
 fn parse(text: &str) -> Result<Vec<Entry>, Diagnostic> {
@@ -402,8 +439,26 @@ impl Parser<'_> {
                 return Ok(At::new(pos, Raw::List(items)));
             }
             Tok::Dot if let Some(Tok::Ident(case)) = self.tokens.get(self.at + 1).map(|t| t.tok.clone()) => {
-                self.at += 1;
-                Raw::Case(case)
+                self.at += 2;
+                let held = match self.peek() {
+                    Tok::LParen => {
+                        self.at += 1;
+                        self.nest()?;
+                        let held = self.value()?;
+                        if !self.eat(&Tok::RParen) {
+                            return Err(self.unexpected(")"));
+                        }
+                        self.nesting -= 1;
+                        Holding::One(Box::new(held))
+                    }
+                    Tok::LBrace => {
+                        let pos = self.pos();
+                        self.at += 1;
+                        Holding::Fields(pos, self.entries(&Tok::RBrace)?)
+                    }
+                    _ => Holding::Nothing,
+                };
+                return Ok(At::new(pos, Raw::Case(case, held)));
             }
             _ => match self.name() {
                 Some(name) => return Ok(At::new(pos, Raw::Name(name))),
@@ -452,6 +507,21 @@ impl Reader<'_> {
                 format!("{own} has type parameters, so a data file cannot hold one"),
             );
         }
+        let value = self.fields(own, fields, &def.defaults, pos, word, entries)?;
+        self.keeps_rules(name, value)
+    }
+
+    /// The `fields` of a `own`, a record or a case, as [`Reader::record`]
+    /// reads a record's.
+    fn fields(
+        &mut self,
+        own: &str,
+        fields: &[(Rc<str>, TypeExpr)],
+        defaults: &Fields,
+        pos: Pos,
+        word: Option<(&str, &At<Raw>)>,
+        entries: &[Entry],
+    ) -> Option<At<Value>> {
         let mut values: Vec<Option<At<Value>>> = fields.iter().map(|_| None).collect();
         // Those written, whether they could be read or not.
         let mut set = vec![false; fields.len()];
@@ -516,7 +586,7 @@ impl Reader<'_> {
         let mut out = Vec::with_capacity(fields.len());
         let mut whole = true;
         for (((field, ty), value), set) in fields.iter().zip(values).zip(set) {
-            let default = def.defaults.iter().find(|(f, _)| f == field);
+            let default = defaults.iter().find(|(f, _)| f == field);
             let value = match (value, default) {
                 (Some(value), _) => Some(value),
                 (None, _) if set => None,
@@ -528,7 +598,41 @@ impl Reader<'_> {
                 None => whole = false,
             }
         }
-        whole.then(|| At::new(pos, Value::Record(out)))
+        match whole {
+            true => Some(At::new(pos, Value::Record(out))),
+            false => None,
+        }
+    }
+
+    /// `value`, of the type `ty`, if it keeps the rules of that.
+    fn keeps_rules(&mut self, ty: &Rc<str>, value: At<Value>) -> Option<At<Value>> {
+        let schema = self.schema;
+        for rule in schema.rules.get(ty).into_iter().flat_map(|def| rules::rules(def)) {
+            let holds = fixed(&value.node).and_then(|value| rules::holds(&rule.condition, &value));
+            let why = match holds {
+                Some(true) => continue,
+                Some(false) => format!("this is not so: {}", rule.title),
+                None => format!(
+                    "a data file cannot hold a {}: whether {} takes running code to tell",
+                    crate::package::own_name(ty),
+                    rule.title
+                ),
+            };
+            return self.error(value.pos, why);
+        }
+        Some(value)
+    }
+
+    /// The type that `ty` is some of the values of, if it is made with a
+    /// `where`, and its name.
+    fn refined<'t>(&self, ty: &'t TypeExpr) -> Option<(&'t Rc<str>, TypeExpr)> {
+        let TypeExpr::Named(name, _) = ty else {
+            return None;
+        };
+        match &self.schema.types.get(name)?.body {
+            TypeBody::Refined(base) => Some((name, base.clone())),
+            _ => None,
+        }
     }
 
     /// The item an entry adds to a list of `ty`s.
@@ -555,6 +659,7 @@ impl Reader<'_> {
                 Some(At {
                     pos,
                     node: Raw::Name(text),
+                    ..
                 }),
                 TypeExpr::Named(ty, _),
             ) if &**ty == "Str" => Some(At::new(*pos, Value::Str(text.clone()))),
@@ -573,9 +678,26 @@ impl Reader<'_> {
         }
     }
 
+    /// What the case `case` of the enum `ty` holds, if that is one of the
+    /// schema's and has it.
+    fn case(&self, ty: &TypeExpr, case: &str) -> Option<Holds<TypeExpr>> {
+        let TypeExpr::Named(name, _) = ty else {
+            return None;
+        };
+        let TypeBody::Enum(cases) = &self.schema.types.get(name)?.body else {
+            return None;
+        };
+        let (_, holds) = cases.iter().find(|(c, _)| **c == *case)?;
+        Some(holds.clone())
+    }
+
     /// `raw` as a `ty`, for `field`.
     fn value(&mut self, raw: &At<Raw>, ty: &TypeExpr, field: &str) -> Option<At<Value>> {
         let pos = raw.pos;
+        if let Some((name, base)) = self.refined(ty) {
+            let value = self.value(raw, &base, field)?;
+            return self.keeps_rules(name, value);
+        }
         if let Some(name) = self.record_type(ty) {
             return match &raw.node {
                 Raw::Braces(entries) => self.record(&name, pos, None, entries),
@@ -620,12 +742,30 @@ impl Reader<'_> {
                         format!("a data file cannot hold {field}: a {name} is not data"),
                     );
                 };
-                let plain = cases.iter().filter(|(_, held)| matches!(held, Holds::Nothing));
-                let names: Vec<String> = plain.map(|(case, _)| format!(".{case}")).collect();
-                match &raw.node {
-                    Raw::Case(case) if names.contains(&format!(".{case}")) => Value::Case(case.clone()),
-                    _ => return self.wrong(raw, field, &format!("one of {}", names.join(", "))),
-                }
+                let known = match &raw.node {
+                    Raw::Case(case, held) => cases.iter().find(|(c, _)| c == case).map(|c| (c, held)),
+                    _ => None,
+                };
+                let held = match known {
+                    Some(((_, Holds::Nothing), Holding::Nothing)) => None,
+                    Some(((_, Holds::One(ty)), Holding::One(held))) => {
+                        Some(Box::new(self.value(held, ty, field)?))
+                    }
+                    Some(((case, Holds::Fields(fields)), Holding::Fields(pos, entries))) => Some(Box::new(
+                        self.fields(case, fields, &Vec::new(), *pos, None, entries)?,
+                    )),
+                    _ => {
+                        let written = |(case, holds): &(Rc<str>, Holds<TypeExpr>)| match holds {
+                            Holds::Nothing => format!(".{case}"),
+                            Holds::One(_) => format!(".{case}(...)"),
+                            Holds::Fields(_) => format!(".{case} {{ ... }}"),
+                        };
+                        let all: Vec<String> = cases.iter().map(written).collect();
+                        return self.wrong(raw, field, &format!("one of {}", all.join(", ")));
+                    }
+                };
+                let ((case, _), _) = known.expect("it was found");
+                Value::Case(case.clone(), held)
             }
         };
         Some(At::new(pos, value))
@@ -639,7 +779,7 @@ impl Reader<'_> {
             Raw::Char(_) => "a character".into(),
             Raw::Str(_) => "a string".into(),
             Raw::Name(name) => name.to_string(),
-            Raw::Case(name) => format!(".{name}"),
+            Raw::Case(name, held) => case_written(name, held),
             Raw::List(_) => "a list".into(),
             Raw::Braces(_) => "braces".into(),
         };
@@ -649,6 +789,10 @@ impl Reader<'_> {
     /// The default `expr` of a field of type `ty`, as if it were written
     /// at `pos`.
     fn default(&mut self, expr: &Expr, ty: &TypeExpr, pos: Pos) -> Option<At<Value>> {
+        if let Some((name, base)) = self.refined(ty) {
+            let value = self.default(expr, &base, pos)?;
+            return self.keeps_rules(name, value);
+        }
         let held = match ty {
             TypeExpr::Named(_, args) => args.first(),
             _ => None,
@@ -669,12 +813,31 @@ impl Reader<'_> {
                 Value::List(items.into_iter().collect::<Option<_>>()?)
             }
             Expr::Case(none) if is_named("Option") && &*none.name == "None" => Value::Option(None),
-            Expr::Case(case) => Value::Case(case.name.clone()),
+            Expr::Case(case) => Value::Case(case.name.clone(), None),
             Expr::Call(some, args, _)
                 if let (Expr::Case(some), [arg], Some(held)) = (&some.node, args.given.as_slice(), held)
                     && &*some.name == "Some" =>
             {
                 Value::Option(Some(Box::new(self.default(arg, held, pos)?)))
+            }
+            Expr::Call(case, args, _)
+                if let (Expr::Case(case), [arg]) = (&case.node, args.given.as_slice())
+                    && let Some(Holds::One(ty)) = self.case(ty, &case.name) =>
+            {
+                Value::Case(case.name.clone(), Some(Box::new(self.default(arg, &ty, pos)?)))
+            }
+            Expr::Record(Maker::Case(case), given, ..)
+                if let Some(Holds::Fields(types)) = self.case(ty, &case.name) =>
+            {
+                let mut out = Vec::new();
+                for (field, ty) in &types {
+                    let Some((_, value)) = given.iter().find(|(f, _)| f == field) else {
+                        return self.error(pos, format!("the schema's default {case} needs {field}"));
+                    };
+                    out.push((field.clone(), self.default(value, ty, pos)?));
+                }
+                let held = At::new(pos, Value::Record(out));
+                Value::Case(case.name.clone(), Some(Box::new(held)))
             }
             Expr::Record(Maker::Record(name), fields, ..)
                 if let Some(def) = self.schema.types.get(name).cloned() =>
@@ -696,12 +859,30 @@ impl Reader<'_> {
                     out.push((field.clone(), self.default(value, ty, pos)?));
                 }
                 self.nesting -= 1;
-                Value::Record(out)
+                return self.keeps_rules(name, At::new(pos, Value::Record(out)));
             }
             _ => return self.error(pos, "the schema's default for this is not data".into()),
         };
         Some(At::new(pos, value))
     }
+}
+
+/// `value`, for a rule to be checked of it.
+fn fixed(value: &Value) -> Option<Fixed> {
+    Some(match value {
+        Value::Bool(b) => Fixed::Bool(*b),
+        Value::Int(n) => Fixed::Int(*n),
+        Value::Float(x) => Fixed::Float(*x),
+        Value::Char(c) => Fixed::Char(*c),
+        Value::Str(text) => Fixed::Str(text.to_string()),
+        Value::Record(fields) => {
+            let known = fields
+                .iter()
+                .filter_map(|(f, v)| Some((f.clone(), fixed(&v.node)?)));
+            Fixed::Record(known.collect())
+        }
+        Value::Case(..) | Value::Option(_) | Value::List(_) => return None,
+    })
 }
 
 /// The integer type `name`.
@@ -820,7 +1001,8 @@ mod tests {
             Value::Float(x) => format!("{x:?}"),
             Value::Char(c) => format!("{c:?}"),
             Value::Str(text) => format!("{text:?}"),
-            Value::Case(name) => format!(".{name}"),
+            Value::Case(name, None) => format!(".{name}"),
+            Value::Case(name, Some(held)) => format!(".{name}({})", text(held)),
             Value::Option(None) => "None".into(),
             Value::Option(Some(held)) => format!("Some({})", text(held)),
             Value::List(items) => format!("[{}]", list(items.iter().map(|i| text(i)).collect())),
@@ -882,6 +1064,29 @@ mod tests {
         );
     }
 
+    /// What is true of a type's values is true of those in a file.
+    #[test]
+    fn a_file_s_values_keep_their_types_rules() {
+        let types = "
+            type Port = U16 where self != 0
+            fn even(n: Int) -> Bool { n % 2 == 0 }
+            type Even = Int where even(self)
+            record Span { lo: Int, hi: Int = 9 } where lo <= hi
+            record Settings { port: Port = 80, more: List<Port> = [], span: Span = Span { lo: 1 }, even: Option<Even> = None }";
+        assert_eq!(
+            read_as(types, "more 1\nmore 2\nspan: { lo: 9 }").unwrap(),
+            "{port: 80, more: [1, 2], span: {lo: 9, hi: 9}, even: None}"
+        );
+        let wrong = "port: 0\nmore 0\nspan: { lo: 10 }\neven: 2";
+        assert_eq!(
+            read_as(types, wrong).unwrap_err(),
+            "1:7: this is not so: Port needs self != 0\n\
+             2:6: this is not so: Port needs self != 0\n\
+             3:7: this is not so: Span needs lo <= hi\n\
+             4:7: a data file cannot hold a Even: whether Even needs even(self) takes running code to tell"
+        );
+    }
+
     /// Squire's keywords mean nothing in a file.
     #[test]
     fn any_field_s_name_works() {
@@ -899,7 +1104,7 @@ mod tests {
                     host: \"x\"\nfolder \"/a\"\nratio: 1\nratio: 2.0\nhost a { b: 1 }\nhost\nnote: hi\ncolor: 1";
         assert_eq!(
             read_as(TYPES, file).unwrap_err(),
-            "1:8: level should be one of .Low, .High, not Medium\n\
+            "1:8: level should be one of .Low, .High, .Custom(...), not Medium\n\
              2:16: 256 does not fit in a U8\n\
              2:21: a Size has no field depth: it has width, height\n\
              3:1: this Skip needs the field name\n\
@@ -995,14 +1200,22 @@ mod tests {
             assert_eq!(crate::diag::check_program(source), [], "{name}");
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut files = vec![root.join("system/init.sqd")];
+        let mut files = vec![
+            root.join("system/init.sqd"),
+            root.join("system/boot.sqd"),
+            root.join("system/demos.sqd"),
+        ];
+        let tests = std::fs::read_dir(root.join("system/tests"))
+            .unwrap()
+            .map(|e| e.unwrap().path());
+        files.extend(tests.filter(|f| f.extension().is_some_and(|e| e == "sqd")));
         for (dir, name) in [("services", "service.sqd"), ("lang/packages", "package.sqd")] {
             let folders = std::fs::read_dir(root.join(dir))
                 .unwrap()
                 .map(|e| e.unwrap().path());
             files.extend(folders.filter(|f| f.is_dir()).map(|f| f.join(name)));
         }
-        assert!(files.len() > 8);
+        assert!(files.len() > 16);
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
             let schema = Schema::find(&file, &text).unwrap().unwrap();

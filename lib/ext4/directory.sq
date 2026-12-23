@@ -10,7 +10,7 @@ pub record Entry {
     name: Str,
     inode: Int,
     kind: Kind,
-}
+} where name != "" && inode > 0
 
 /// An entry on the disk: its name follows.
 record Head le {
@@ -28,7 +28,7 @@ record Place {
     name_at: Int,
     name_end: Int,
     end: Int,
-}
+} where 0 <= name_at && name_at <= name_end && name_end <= end
 
 fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: a folder's entries make no sense")
@@ -48,7 +48,9 @@ fn place(block: Bytes, at: Int) -> Result<Place, Str> {
     Ok(Place { head: head, name_at: name_at, name_end: name_end, end: end })
 }
 
-fn Place.name(self, block: Bytes) -> Bytes {
+fn Place.name(self, block: Bytes) -> Bytes
+    requires self.name_end <= block.len()
+{
     block[self.name_at..self.name_end]
 }
 
@@ -210,7 +212,10 @@ fn entry_size(length: Int) -> Int {
 }
 
 /// `block`, with an entry named `name` for `inode`; None if it has no room.
-pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Option<Bytes>, Str> {
+pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Option<Bytes>, Str>
+    requires name.len() >= 1 && name.len() <= MAX_NAME
+    ensures Ok(Some(new)) => new.len() == old(block.len())
+{
     let needed = entry_size(name.len())
     var at = 0
     while at < block.len() {
@@ -229,7 +234,9 @@ pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Opti
 }
 
 /// `block`, without the entry named `name`; None if it has none.
-pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str> {
+pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str>
+    ensures Ok(Some(new)) => new.len() == old(block.len())
+{
     var at = 0
     // Where the entry before it starts.
     var before = 0
@@ -264,18 +271,27 @@ pub fn with_parent(own block: Bytes, parent: Int) -> Result<Bytes, Str> {
 
 /// The first block, of `size` bytes, of the new folder `inode` in the folder
 /// `parent`.
-pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes {
+pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes
+    requires size % 4 == 0 && size >= entry_size(1) + entry_size(2)
+    ensures result.len() == size
+{
     let own_size = entry_size(1)
     put(put(bytes(size), at: 0, end: own_size, bytes("."), inode, .Folder), at: own_size, end: size, bytes(".."), parent, .Folder)
 }
 
 /// Another block of `size` bytes, with an entry.
-pub fn next_block(name: Bytes, inode: Int, kind: Kind, size: Int) -> Bytes {
+pub fn next_block(name: Bytes, inode: Int, kind: Kind, size: Int) -> Bytes
+    requires size % 4 == 0 && size >= entry_size(name.len())
+    ensures result.len() == size
+{
     put(bytes(size), at: 0, end: size, name, inode, kind)
 }
 
 /// `block`, with an entry from byte `at` to `end`.
-fn put(own block: Bytes, at: Int, end: Int, name: Bytes, inode: Int, kind: Kind) -> Bytes {
+fn put(own block: Bytes, at: Int, end: Int, name: Bytes, inode: Int, kind: Kind) -> Bytes
+    requires at >= 0 && at % 4 == 0 && end % 4 == 0 && end <= block.len()
+    requires at + entry_size(name.len()) <= end
+{
     let head = Head { inode: u32(inode), size: u16(end - at), name_length: u8(name.len()), kind: code(kind) }
     head.write_to(block, at)
     block.set_bytes(at + Head.size(), name)

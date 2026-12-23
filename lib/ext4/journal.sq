@@ -126,6 +126,9 @@ pub class Journal {
     /// Whether a commit failed: until the journal is opened again, and
     /// replayed, nobody knows what is on the disk.
     var broken: Bool,
+    invariant first > 0 && first < places.len()
+    // The smallest block of ext4.
+    invariant log.len() >= 1024
 }
 
 /// The journal in the blocks `places`, after finishing what a crash left in
@@ -174,7 +177,9 @@ fn Journal.tags_per_block(self) -> Int {
 }
 
 /// The most blocks a transaction can change.
-pub fn Journal.capacity(self) -> Int {
+pub fn Journal.capacity(self) -> Int
+    ensures result >= 0 && result < self.places.len()
+{
     // All but the block that ends it, less a block of tags for so many.
     let most = self.places.len() - self.first - 1
     let per_block = self.tags_per_block() + 1
@@ -183,7 +188,9 @@ pub fn Journal.capacity(self) -> Int {
 
 /// Write the first block: transactions start at `start`, or there are none
 /// (0).
-fn Journal.write_log<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<Nil, Str> {
+fn Journal.write_log<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<Nil, Str>
+    requires start == 0 || start >= self.first && start < self.places.len()
+{
     let log = Log.from_bytes(self.log, 0)?
     Log { sequence: self.sequence, start: u32(start), ..log }.write_to(self.log, 0)
     blocks.queue(self.places[0] * blocks.size, self.log)
@@ -267,7 +274,10 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
 
 /// Write the blocks `numbers`, as `blocks` has them changed, to the journal,
 /// each lot behind a block of tags. Gives the journal's block after them.
-fn Journal.write_blocks<D: Disk>(self, blocks: Blocks<D>, numbers: List<Int>) -> Result<Int, Str> {
+fn Journal.write_blocks<D: Disk>(self, blocks: Blocks<D>, numbers: List<Int>) -> Result<Int, Str>
+    requires numbers.len() <= self.capacity()
+    ensures Ok(end) => end < self.places.len()
+{
     let size = blocks.size
     var at = self.first
     var done = 0
@@ -317,31 +327,7 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, 
         if !sound && !found.copies.iter().any(fn(copy) { copy.to == START / blocks.size }) {
             return damaged_superblock()
         }
-        // Where a block is in several transactions, the last one holds.
-        var latest: Map<Int, Int> = Map()
-        for i in 0..found.copies.len() {
-            latest.insert(found.copies[i].to, i)
-        }
-        for i in 0..found.copies.len() {
-            let copy = found.copies[i]
-            if latest[copy.to] != i || found.revoked.get(copy.to).unwrap_or(0) >= copy.transaction {
-                continue
-            }
-            var data = read_block(blocks, self.places[copy.from])?
-            if let Some(sum) = copy.sum {
-                if crc32c(sum.start, data) != sum.sum {
-                    return needs_repair()
-                }
-            }
-            if copy.escaped {
-                data.set_be(0, MAGIC)
-            }
-            if copy.to == START / blocks.size {
-                // Until all blocks are where they belong.
-                data = recovering(data, START % blocks.size, true)
-            }
-            blocks.queue(copy.to * blocks.size, data)?
-        }
+        self.put_back(blocks, found)?
         blocks.flush()?
     }
     if log.start == 0 && !sound {
@@ -361,6 +347,36 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, 
     if recovering(bytes(superblock), 0, false) != superblock {
         write_superblock(blocks, bytes(superblock), false)?
         blocks.flush()?
+    }
+    Ok(nil)
+}
+
+/// Put the blocks that `found` has where they belong.
+fn Journal.put_back<D: Disk>(self, blocks: Blocks<D>, found: Ended) -> Result<Nil, Str> {
+    // Where a block is in several transactions, the last one holds.
+    var latest: Map<Int, Int> = Map()
+    for i in 0..found.copies.len() {
+        latest.insert(found.copies[i].to, i)
+    }
+    for i in 0..found.copies.len() {
+        let copy = found.copies[i]
+        if latest[copy.to] != i || found.revoked.get(copy.to).unwrap_or(0) >= copy.transaction {
+            continue
+        }
+        var data = read_block(blocks, self.places[copy.from])?
+        if let Some(sum) = copy.sum {
+            if crc32c(sum.start, data) != sum.sum {
+                return needs_repair()
+            }
+        }
+        if copy.escaped {
+            data.set_be(0, MAGIC)
+        }
+        if copy.to == START / blocks.size {
+            // Until all blocks are where they belong.
+            data = recovering(data, START % blocks.size, true)
+        }
+        blocks.queue(copy.to * blocks.size, data)?
     }
     Ok(nil)
 }
@@ -508,7 +524,10 @@ fn Journal.has_end<D: Disk>(self, blocks: Blocks<D>, form: Form) -> Result<Bool,
 }
 
 /// The journal's block after its block `at`, which can be its first again.
-fn Journal.after(self, at: Int) -> Int {
+fn Journal.after(self, at: Int) -> Int
+    requires at >= self.first && at < self.places.len()
+    ensures result >= self.first && result < self.places.len()
+{
     if at + 1 < self.places.len() { at + 1 } else { self.first }
 }
 

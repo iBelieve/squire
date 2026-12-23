@@ -26,9 +26,10 @@ impl Disk for Small {
     }
 }
 
-/// A disk with a partition of 100 sectors for other files, from sector 100
-/// on, and `count` more of as many for Squire.
-fn example(count: Int) -> Small {
+/// The first three sectors of a disk with a partition of 100 sectors for
+/// other files, from sector 100 on, and `count` more of as many for Squire,
+/// for tests.
+pub fn example(count: Int) -> Bytes {
     // The kinds as a table has them, where the first three parts of a GUID
     // have the lowest byte first: files on Windows and macOS, and SQUIRE.
     let files = [0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7]
@@ -59,20 +60,20 @@ fn example(count: Int) -> Small {
     header.set_le(16, crc32(header))
     first.set_bytes(SECTOR, header)
     first.set_bytes(2 * SECTOR, entries)
-    Small { first: first }
+    first
 }
 
 test "Squire's partition is found by its kind" {
-    assert_eq(squire_part(example(1))?.sectors()?, 100)
+    assert_eq(squire_part(Small { first: example(1) })?.sectors()?, 100)
 }
 
 test "without exactly one, the disk is left alone" {
-    for (disk, why) in [
+    for (first, why) in [
         (example(0), "the disk has no partition for Squire's files"),
         (example(2), "the disk has 2 partitions for Squire's files, and only one can be used"),
-        (Small { first: bytes(3 * SECTOR) }, "the disk has no partition table"),
+        (bytes(3 * SECTOR), "the disk has no partition table"),
     ] {
-        match squire_part(disk) {
+        match squire_part(Small { first: first }) {
             Ok(_) => assert(false, why),
             Err(e) => assert_eq(e, why),
         }

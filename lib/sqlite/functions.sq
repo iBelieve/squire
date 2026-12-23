@@ -58,39 +58,8 @@ pub fn Function.named(name: Str, count: Int) -> Result<Function, Str> {
 /// What the function gives for `values`. `collation` is how it compares
 /// them, if it does.
 pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<Value, Str> {
-    // These have something to say about NULL.
-    match self {
-        .Like | .Glob => {
-            let size = values[0].as_bytes().len()
-            if size > MAX_PATTERN {
-                return Err("LIKE or GLOB pattern too complex")
-            }
-            if values.len() > 2 {
-                let _ = escape_in(values[2])?
-            }
-        }
-        .Char => { return characters(values) }
-        .Concat => { return concat(values, "") }
-        .Quote => { return quote(values[0]) }
-        .TypeOf => { return Ok(.Text(type_name(values[0]))) }
-        .ConcatWs => {
-            let Some(separator) = values[0].as_text()? else { return Ok(.Null) }
-            return concat(values[1..values.len()], separator)
-        }
-        .Hex => { return in_hex(values[0].as_bytes()) }
-        .NullIf => {
-            let same = !values[0].is_null() && values[0].compare(values[1], collation) == 0
-            return Ok(if same { .Null } else { values[0] })
-        }
-        // With nothing to replace, it does not matter if there is nothing to
-        // put there.
-        .Replace if seen(values[1].as_text()?.unwrap_or("NULL")) == "" => {
-            return Ok(match values[0].as_text()? {
-                Some(s) => .Text(s),
-                None => .Null,
-            })
-        }
-        _ => {}
+    if let Some(value) = self.with_null(values, collation)? {
+        return Ok(value)
     }
     if values.iter().any(fn(v) { v.is_null() }) {
         return Ok(.Null)
@@ -114,8 +83,8 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
             .Real(round_to(first.as_float(), max(0, min(places, 30))))
         }
         .Sign => match first.with_affinity(.Numeric) {
-            .Integer(n) => .Integer(if n > 0 { 1 } else if n < 0 { -1 } else { 0 }),
-            .Real(x) => .Integer(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
+            .Integer(n) => sign_of(number: n, zero: 0),
+            .Real(x) => sign_of(number: x, zero: 0.0),
             _ => .Null,
         },
         .Instr => instr(whole: first, part: values[1])?,
@@ -123,11 +92,51 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
         _ => {
             var texts = []
             for value in values {
-                texts.push(value.as_text()?.unwrap_or(""))
+                texts.push(value.not_null_text()?)
             }
             self.of_text(texts)?
         }
     })
+}
+
+/// What it gives if it has something to say about NULL, or about how big a
+/// pattern is; None for the others.
+fn Function.with_null(self, values: List<Value>, collation: Collation) -> Result<Option<Value>, Str> {
+    Ok(match self {
+        .Like | .Glob => {
+            if values[0].as_bytes().len() > MAX_PATTERN {
+                return Err("LIKE or GLOB pattern too complex")
+            }
+            if values.len() > 2 {
+                let _ = escape_in(values[2])?
+            }
+            None
+        }
+        .Char => Some(characters(values)?),
+        .Concat => Some(concat(values, "")?),
+        .Quote => Some(quote(values[0])?),
+        .TypeOf => Some(.Text(type_name(values[0]))),
+        .ConcatWs => Some(match values[0].as_text()? {
+            Some(separator) => concat(values[1..values.len()], separator)?,
+            None => .Null,
+        }),
+        .Hex => Some(in_hex(values[0].as_bytes())?),
+        .NullIf => {
+            let same = !values[0].is_null() && values[0].compare(values[1], collation) == 0
+            Some(if same { .Null } else { values[0] })
+        }
+        // With nothing to replace, it does not matter if there is nothing to
+        // put there.
+        .Replace if seen(values[1].as_text()?.unwrap_or("NULL")) == "" => Some(match values[0].as_text()? {
+            Some(s) => .Text(s),
+            None => .Null,
+        }),
+        _ => None,
+    })
+}
+
+fn sign_of<T: Ord>(number: T, zero: T) -> Value {
+    .Integer(if number > zero { 1 } else if number < zero { -1 } else { 0 })
 }
 
 /// What it gives for text.
@@ -196,7 +205,7 @@ fn concat(values: List<Value>, separator: Str) -> Result<Value, Str> {
     for value in values {
         if let Some(text) = value.as_text()? {
             all = Some(match all {
-                Some(before) => joined(joined(before, separator)?, text)?,
+                Some(before) => joined(s: joined(s: before, more: separator)?, more: text)?,
                 None => text,
             })
         }
@@ -217,7 +226,7 @@ fn quote(value: Value) -> Result<Value, Str> {
         .Null => Ok(.Text("NULL")),
         .Text(s) => {
             let .Text(quoted) = replaced(s: seen(s), from: "'", to: "''")? else { return Ok(.Null) }
-            Ok(.Text(joined(joined("'", quoted)?, "'")?))
+            Ok(.Text(joined(s: joined(s: "'", more: quoted)?, more: "'")?))
         }
         .Blob(b) => {
             if b.len() > MAX_SIZE / 2 - 2 {
@@ -265,11 +274,8 @@ fn instr(whole: Value, part: Value) -> Result<Value, Str> {
         }
         return Ok(.Integer(0))
     }
-    let text = whole.as_text()?.unwrap_or("")
-    Ok(.Integer(match text.find(part.as_text()?.unwrap_or("")) {
-        Some(at) => at + 1,
-        None => 0,
-    }))
+    let text = whole.not_null_text()?
+    Ok(.Integer(text.find(part.not_null_text()?).map(fn(at) { at + 1 }).unwrap_or(0)))
 }
 
 /// a + b, or the Int nearest to it.

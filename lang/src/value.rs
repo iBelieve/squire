@@ -5,12 +5,23 @@ use crate::interp::{Env, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 /// The longest text a value prints as; longer text ends in `...`.
 pub const MAX_TEXT: usize = 64 * 1024;
+
+/// `text`, cut after `most` bytes (on a character's edge) and ending in
+/// `...` if it is longer.
+pub fn clip(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most));
+        text.push_str("...");
+    }
+    text
+}
 
 /// How deep records and cases print and compare: a record can hold
 /// another of its type (a linked list), so they nest deeper than lists,
@@ -33,7 +44,7 @@ pub enum Value {
     Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
-    Bytes(Rc<RefCell<Vec<u8>>>),
+    Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -98,7 +109,8 @@ impl Drop for Tuple {
 /// A list's items, and whether they are resources (known from its type,
 /// so even an empty list of them is moved rather than shared).
 pub struct List {
-    pub items: RefCell<Vec<Value>>,
+    /// Other lists can have the same items: the first to change copies them.
+    pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
     /// How many loops are walking the list: while any is, it cannot
     /// change, so loops need not copy it.
@@ -116,10 +128,25 @@ impl List {
             _ => Err(WALKED.into()),
         }
     }
+
+    /// The items, to change: this list's alone.
+    pub fn change(&self) -> RefMut<'_, Vec<Value>> {
+        let mut items = self.items.borrow_mut();
+        if Rc::get_mut(&mut items).is_none() {
+            *items = Rc::new(copied(&items));
+        }
+        RefMut::map(items, |items| Rc::get_mut(items).expect("just made"))
+    }
+}
+
+/// Copies of a list's items, for another list: an item that is a list
+/// then has two names.
+pub fn copied(items: &[Value]) -> Vec<Value> {
+    items.iter().map(Value::second_name).collect()
 }
 
 impl std::ops::Deref for List {
-    type Target = RefCell<Vec<Value>>;
+    type Target = RefCell<Rc<Vec<Value>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.items
@@ -277,8 +304,10 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                 }
             }
             Value::List(list) => {
-                if let Ok(list) = Rc::try_unwrap(list) {
-                    stack.extend(list.items.into_inner());
+                if let Ok(list) = Rc::try_unwrap(list)
+                    && let Ok(items) = Rc::try_unwrap(list.items.into_inner())
+                {
+                    stack.extend(items);
                 }
             }
             _ => {}
@@ -356,7 +385,82 @@ impl Value {
     }
 
     pub fn bytes(bytes: Vec<u8>) -> Value {
-        Value::Bytes(Rc::new(RefCell::new(bytes)))
+        Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
+    }
+
+    /// Another name for the value. For a list (or Bytes, a Map or a Set)
+    /// that is a list with the same items, and the first of the two to
+    /// change copies them.
+    pub fn second_name(&self) -> Value {
+        match self {
+            Value::List(list) if !list.owns => Value::List(Rc::new(List {
+                items: RefCell::new(list.borrow().clone()),
+                owns: false,
+                walkers: Default::default(),
+            })),
+            Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
+                let fields = object.fields.borrow();
+                Value::Object(Rc::new(Object {
+                    name: object.name.clone(),
+                    fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
+                    resource: object.resource,
+                    resources: object.resources,
+                }))
+            }
+            value => value.clone(),
+        }
+    }
+
+    /// What `take` leaves where it takes the value from: None, or an empty
+    /// list, Bytes, Map or Set.
+    pub fn emptied(&self) -> Value {
+        match self {
+            Value::List(list) => Value::list_of(Vec::new(), list.owns),
+            Value::Bytes(_) => Value::bytes(Vec::new()),
+            // A Map's lists and how many keys it has, or a Set's Map.
+            Value::Object(object) => Value::Object(Rc::new(Object {
+                name: object.name.clone(),
+                fields: RefCell::new(
+                    object
+                        .fields
+                        .borrow()
+                        .iter()
+                        .map(|(f, v)| (f.clone(), v.emptied()))
+                        .collect(),
+                ),
+                resource: false,
+                resources: 0,
+            })),
+            Value::Int(_) => Value::Int(0),
+            _ => Value::Case("Option.None".into(), None),
+        }
+    }
+
+    /// Give a list items of its own, as code is to change one where it is:
+    /// `xs[0].push(1)`.
+    pub fn own_items(&self) {
+        if let Value::List(list) = self
+            && !list.owns
+        {
+            drop(list.change());
+        }
+    }
+
+    /// The length of a list or Bytes that shares its items, so that the
+    /// next change copies them.
+    pub fn shared_len(&self) -> Option<usize> {
+        match self {
+            Value::List(list) => {
+                let items = list.borrow();
+                (Rc::strong_count(&items) > 1).then(|| items.len())
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                (Rc::strong_count(&bytes) > 1).then(|| bytes.len())
+            }
+            _ => None,
+        }
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -366,7 +470,7 @@ impl Value {
     /// A list, of resources if `owns`.
     pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
         Value::List(Rc::new(List {
-            items: RefCell::new(items),
+            items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
         }))
@@ -398,15 +502,7 @@ impl Value {
     pub fn repr(&self) -> String {
         let mut out = String::new();
         self.write_repr(&mut out, 0, 0);
-        if out.len() > MAX_TEXT {
-            let mut end = MAX_TEXT;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
-            out.push_str("...");
-        }
-        out
+        clip(out, MAX_TEXT)
     }
 
     /// `depth` counts every level, `lists` only lists and objects in
@@ -753,6 +849,47 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
     })
 }
 
+/// How [`compare`] orders Floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Floats {
+    /// As numbers, like `<`: NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs
+    /// at the ends.
+    Placed,
+}
+
+/// Which of two values of one type that has `Ord` comes first: of records
+/// and tuples, by the first field or part that differs. None if that is a
+/// NaN, as [`Floats::Numbers`]. It adds the values and bytes it looked at
+/// to `work`.
+pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
+    *work += 1;
+    let mut first = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| {
+        for (a, b) in pairs {
+            match compare(a, b, floats, work) {
+                Some(Ordering::Equal) => {}
+                decided => return decided,
+            }
+        }
+        Some(Ordering::Equal)
+    };
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            *work += a.len().min(b.len());
+            Some(a.cmp(b))
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
+        (Value::Record(a), Value::Record(b)) => {
+            first(&mut a.fields.iter().zip(&b.fields).map(|((_, a), (_, b))| (a, b)))
+        }
+        _ => Some(a.int()?.1.cmp(&b.int()?.1)),
+    }
+}
+
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
 /// records, cases, Maps and Sets part by part, other objects only to
 /// themselves. `work` counts the values it looked at.
@@ -910,11 +1047,11 @@ mod tests {
     fn a_list_that_holds_itself_still_prints() {
         let list = Value::list(vec![]);
         let Value::List(items) = &list else { unreachable!() };
-        items.borrow_mut().push(list.clone());
+        items.change().push(list.clone());
         assert!(list.repr().contains("[...]"));
         assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
         // Break the cycle so the test does not leak.
-        items.borrow_mut().clear();
+        items.change().clear();
     }
 
     #[test]
