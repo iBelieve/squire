@@ -3,21 +3,21 @@ record Rec { a: Int, b: Str }
 enum Shape { Dot, Box(Int) }
 class Counter { var n: Int }
 fn twice(x: Int) -> Int { x * 2 }
-let values_nil = nil
-let r = Rec { a: 1, b: "one" }
+const values_nil = nil
+const r = Rec { a: 1, b: "one" }
 let c = Counter { n: 0 }
-let some: Option<Int> = Some(3)
-let ok: Result<Int, Str> = Ok(4)
-let err: Result<Int, Str> = Err("no")
+const some: Option<Int> = Some(3)
+const ok: Result<Int, Str> = Ok(4)
+const err: Result<Int, Str> = Err("no")
 let f = twice
-let bs = bytes("ab")
-let u8s: List<U8> = [1, 2, 3]
-let u64s: List<U64> = [18446744073709551615, 2]
-let floats = [2.5, -1.0, 0.1]
-let strs = ["b", "a", "c"]
-let chars = ['b', 'é', '\n']
-let ints = [3, 1, 2]
-let recs = [r, Rec { a: 2, b: "two" }]
+const bs = bytes("ab")
+const u8s: List<U8> = [1, 2, 3]
+const u64s: List<U64> = [18446744073709551615, 2]
+const floats = [2.5, -1.0, 0.1]
+const strs = ["b", "a", "c"]
+const chars = ['b', 'é', '\n']
+const ints = [3, 1, 2]
+const recs = [r, Rec { a: 2, b: "two" }]
 print()
 print("Nil:", nil, str(nil))
 print(nil)

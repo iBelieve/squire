@@ -9,7 +9,7 @@ use @/lexer/Pos
 use @/notes/Note
 use @/own/{Collection, LoopMoves, collection, lent_list_error}
 use @/places/{ITEM, Place}
-use @/scope/{Has, Move}
+use @/scope/{Has, Local, Move}
 use @/tree/{Expr, Stmt}
 use @/types/Ty
 
@@ -22,6 +22,9 @@ pub enum Dest {
     Keep,
     /// A `let` name.
     Let,
+    /// A `var` that the code never changes the list of: a name as a `let` is, until it is
+    /// assigned again.
+    OnlyRead,
     /// Something that can change it: a `var`, an own parameter, a class's var field, an
     /// item of a list.
     Change,
@@ -31,13 +34,16 @@ pub enum Dest {
 /// using that local, the two share the items.
 pub record HandedOn { depth: Int, name: Str, note: Note }
 
-/// A `let` name for a list in a place that can change: it does not follow the place's
-/// changes, so it is out of date after one.
+/// A name for a list in a place that can change, which only reads it (a `let`, or a `var`
+/// that the code never changes the list of): it does not follow the place's changes, so it
+/// is out of date after one.
 pub record Snapshot {
     /// The depth of its scope, and the name in it.
     depth: Int,
     name: Str,
     place: Place,
+    /// The depth of the scope of the place's variable, unless that is a global.
+    place_depth: Option<Int>,
     at: Pos,
 }
 
@@ -51,7 +57,7 @@ pub fn Snapshots.with(self, more: Snapshots) -> Snapshots {
     if new.len() == 0 { self } else { Snapshots { all: self.all + new } }
 }
 
-fn Snapshots.only(self, stays: fn(Snapshot) -> Bool) -> Snapshots {
+pub fn Snapshots.only(self, stays: fn(Snapshot) -> Bool) -> Snapshots {
     if await self.all.iter().all(stays) { self } else { Snapshots { all: await self.all.iter().filter(stays).to_list() } }
 }
 
@@ -197,7 +203,7 @@ pub fn Checker.hand_on(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, Str>
 }
 
 /// Fail if the list that `expr`, no place, gives stays in what it is out of.
-fn Checker.not_kept_in(self, expr: Expr, kind: Collection) -> Result<Nil, Str> {
+pub fn Checker.not_kept_in(self, expr: Expr, kind: Collection) -> Result<Nil, Str> {
     if let .Try(inner) = expr.kind {
         for tail in inner.tails() {
             let Some(place) = tail.place() else { continue }
@@ -215,7 +221,7 @@ fn Checker.not_kept_in(self, expr: Expr, kind: Collection) -> Result<Nil, Str> {
 
 /// What the local at `place` has of the lists in it, and its scope's depth, if it can hand
 /// them on: it is one of the function being checked, that no function in it uses.
-fn Checker.gives_all(self, place: Place) -> Option<(Int, Has)> {
+pub fn Checker.gives_all(self, place: Place) -> Option<(Int, Has)> {
     let (depth, local) = self.local(place.root)?
     let is_own = match self.functions.last() { Some(f) => depth >= f.base, None => true }
     if place.fields.len() == 0 && is_own && local.captured is None && local.has != .Some { Some((depth, local.has)) } else { None }
@@ -237,6 +243,7 @@ fn Checker.hand_on_place(self, dest: Dest, expr: Expr, place: Place, kind: Optio
     }
     if let Some((depth, has)) = self.gives_all(place) {
         expr.note.shares(if has == .Out { .IfHeld } else { .No })
+        self.kept_by_other(root)
         self.handed_on.push(HandedOn { depth, name: root, note: expr.note })
         if dest == .Keep && kind is Some(_) && !is_frozen {
             let so_far = self.moved.all.get((depth, root)).unwrap_or(Move.none(self.at))
@@ -255,39 +262,77 @@ fn Checker.stays(self, place: Place, kind: Option<Collection>, is_frozen: Bool, 
     if kind is None {
         return !(self.resolve(ty) is .Var(_) | .Param(_))
     }
-    let is_lent = match self.local(place.root) { Some((_, local)) => local.lender is Some(_), None => false }
-    is_frozen && !(is_lent && place.only_items())
+    let (is_lent, reads) = match self.local(place.root) { Some((_, local)) => (local.lender is Some(_), local.reads is Some(_)), None => (false, false) }
+    // The items of a list that a name only reads may change where that is, once the name is done.
+    is_frozen && !reads && !(is_lent && place.only_items())
 }
 
 /// The list at `place` goes to something that can change it: whether it moves there. Fail if it
 /// can still change where it is.
 fn Checker.moves_list(self, place: Place, kind: Collection, is_frozen: Bool) -> Result<Bool, Str> {
+    if let Some(why) = self.why_not_moved(place, kind, is_frozen) {
+        return Err(why)
+    }
+    if let (0, Some((depth, local))) = (place.fields.len(), self.local(place.root)) {
+        if local.gives_away() {
+            self.moved.all.insert((depth, place.root), Move.sure(self.at))
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a list in it can move to something that can change it.
+fn Local.gives_away(self) -> Bool { self.kind == .Var || self.is_owned }
+
+/// Why the list at `place` cannot go to something that can change it, if it cannot: it can still
+/// change where it is.
+pub fn Checker.why_not_moved(self, place: Place, kind: Collection, is_frozen: Bool) -> Option<Str> {
     let root = place.root
     let (shown, is_whole) = (place.shown(), place.fields.len() == 0)
     let copy = kind.copy(place.copied())
     let found = self.local(root)
-    if let Some((depth, local)) = found {
+    if let Some((_, local)) = found {
         if let (true, Some(lender)) = (place.only_items(), local.lender) {
-            return Err(lent_list_error(shown, root, lender, kind, copy))
+            return Some(lent_list_error(shown, root, lender, kind, copy))
         }
-        if is_whole && (local.kind == .Var || local.is_owned) {
-            if let Some(line) = local.captured {
-                return Err("{root} is used by the function on line {line}, which could still change it, so the {kind.noun()} cannot move out of {root}: keep a copy: {copy}")
-            }
-            self.moved.all.insert((depth, root), Move.sure(self.at))
-            return Ok(true)
+        if is_whole && local.gives_away() {
+            let line = local.captured?
+            return Some("{root} is used by the function on line {line}, which could still change it, so the {kind.noun()} cannot move out of {root}: keep a copy: {copy}")
         }
     }
     if is_frozen {
-        return Ok(false)
+        return None
     }
-    Err(if found is None && is_whole {
+    Some(if found is None && is_whole {
         "{shown} is a global var, so what it holds stays in it: keep a copy: {copy}"
     } else if place.only_items() {
         "{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}"
     } else {
         "{shown} is a var field, so what it holds stays in it: keep a copy: {copy}, or take it, leaving none there: take({shown})"
     })
+}
+
+/// The `let` name `local` was given the list, if it is one, that `value`, of type `ty`, gives: if
+/// that is a place, the name only reads it, so far. What it goes on to then has to share it.
+pub fn Checker.reads_at(self, local: Local, value: Expr, ty: Ty) {
+    if value.is_place() && self.list_like(value, ty) is Some(_) && local.has != .Some {
+        value.note.only_read = true
+        local.reads = Some(value.note)
+        if value.note.share == .Yes {
+            local.has = .Some
+        }
+    }
+}
+
+/// The list in the variable `root` itself goes on to something that may keep it.
+fn Checker.kept_by_other(self, root: Str) {
+    if let Some((_, local)) = self.local(root) {
+        if let Some(note) = local.reads {
+            note.only_read = false
+            local.reads = None
+        }
+    }
 }
 
 /// Something names the value in the variable `root`, or a part of it, and so may have lists of it
@@ -335,6 +380,9 @@ pub fn Checker.used_after(self, name: Str, depth: Int) {
 pub fn Checker.names_differ(self, expr: Expr) -> Result<Nil, Str> {
     let Some(place) = expr.place() else { return Ok(nil) }
     let root = place.root
+    for around in self.loops + self.heads {
+        around.places_changed.push(place)
+    }
     if let (true, Some((depth, _))) = (place.only_items(), self.local(root)) {
         if let Some(Move { at, is_kept: true, .. }) = self.moved.all.get((depth, root)) {
             let kind = self.kind_at(root)
@@ -356,7 +404,7 @@ pub fn Checker.names_differ(self, expr: Expr) -> Result<Nil, Str> {
 }
 
 /// Whether `other` is it, or an item in the lists in it.
-fn Place.holds_items(self, other: Place) -> Bool {
+pub fn Place.holds_items(self, other: Place) -> Bool {
     let size = self.fields.len()
     if self.root != other.root || other.fields.len() < size {
         return false
@@ -393,22 +441,48 @@ pub fn Checker.changing_places(self, value: Expr) -> Result<List<Place>, Str> {
     var places: List<Place> = []
     for tail in value.tails() {
         let Some(place) = tail.place() else { continue }
-        if self.is_value(place.root) && self.list_frozen(tail)? is None {
+        places = places + self.also_at(place)
+        let walked = match self.local(place.root) { Some((_, local)) => local.item_of, None => None }
+        if let Some(items) = walked {
+            let walked_at = Place { root: items.root, fields: items.fields + place.fields }
+            places = places + self.also_at(walked_at)
+            places.push(walked_at)
+        } else if self.is_value(place.root) && self.list_frozen(tail)? is None {
             places.push(place)
         }
     }
     Ok(places)
 }
 
-/// The `let` name just defined, `name`, is for the list at `place`.
-pub fn Checker.note_name(self, name: Str, place: Place) {
-    let one = Snapshot { depth: self.scopes.len() - 1, name, place, at: self.at }
-    self.snapshots = Snapshots { all: self.snapshots.all + [one] }
+/// The other places that `place` is, if its variable is another name for a list.
+fn Checker.also_at(self, place: Place) -> List<Place> {
+    let Some((depth, _)) = self.local(place.root) else { return [] }
+    self.named_places(depth, place.root).iter().map(fn(named) { Place { root: named.root, fields: named.fields + place.fields } }).to_list()
 }
 
-/// Forget the names in the scope at `depth`, which is closed, and what its variables handed on.
+/// The places that `name`, of the scope at `depth`, is another name for.
+pub fn Checker.named_places(self, depth: Int, name: Str) -> List<Place> {
+    self.snapshots.all.iter().filter(fn(s) { s.depth == depth && s.name == name }).map(fn(s) { s.place }).to_list()
+}
+
+/// The variable `name`, of the scope at `depth`, is a name for the list at one of `places`.
+pub fn Checker.note_name(self, depth: Int, name: Str, places: List<Place>) {
+    let of = fn(place: Place) {
+        let place_depth = match self.local(place.root) { Some((at, _)) => Some(at), None => None }
+        Snapshot { depth, name, place, place_depth, at: self.at }
+    }
+    self.snapshots = self.snapshots.with(Snapshots { all: places.iter().map(of).to_list() })
+}
+
+/// The variable `name`, of the scope at `depth`, is no name for a list in another place any more.
+pub fn Checker.no_name(self, depth: Int, name: Str) {
+    self.snapshots = self.snapshots.only(fn(s) { s.depth != depth || s.name != name })
+}
+
+/// Forget the names in the scope at `depth`, which is closed, those for what is in it, and what its
+/// variables handed on.
 pub fn Checker.forget_names(self, depth: Int) {
-    self.snapshots = self.snapshots.only(fn(s) { s.depth != depth })
+    self.snapshots = self.snapshots.only(fn(s) { s.depth != depth && s.place_depth != Some(depth) })
     if self.handed_on.iter().any(fn(h) { h.depth == depth }) {
         self.handed_on = self.handed_on.iter().filter(fn(h) { h.depth != depth }).to_list()
     }

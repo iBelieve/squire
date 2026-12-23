@@ -20,10 +20,10 @@ pub trait Disk {
 }
 
 /// A sector's size in bytes.
-pub let SECTOR = 512
+pub const SECTOR = 512
 
 /// The most sectors one read or write of a Disk is of.
-pub let MAX_SECTORS = 128
+pub const MAX_SECTORS = 128
 
 /// The `count` bytes from byte `start` of `disk`, both whole sectors.
 pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str>

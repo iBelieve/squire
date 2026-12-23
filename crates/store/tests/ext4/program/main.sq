@@ -31,7 +31,7 @@ impl Disk for Device {
 }
 
 // Folders deeper than this are a damaged disk's circles.
-let MAX_DEPTH = 8
+const MAX_DEPTH = 8
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     if args.get(1) == Some("change") {

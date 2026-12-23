@@ -18,6 +18,7 @@ let HAS_LOOKS = u32(8)
 let ITEM_CHANGES = u32(16)
 let IF_HELD = u32(32)
 let SHARES = u32(64)
+let ONLY_READ = u32(128)
 
 fn bit(is_set: Bool, of: U32) -> U32 { if is_set { of } else { 0 } }
 
@@ -35,6 +36,7 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
             | bit(note.is_endless, IS_ENDLESS)
             | bit(note.looks is Some(_), HAS_LOOKS)
             | bit(note.item_changes, ITEM_CHANGES)
+            | bit(note.only_read, ONLY_READ)
             | share,
     )
     if let Some(ty) = note.ty {

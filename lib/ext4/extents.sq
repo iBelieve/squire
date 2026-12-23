@@ -15,7 +15,7 @@ pub record Run {
     count: Int,
 } where count > 0
 
-let MAGIC = u16(0xf30a)
+const MAGIC = u16(0xf30a)
 
 /// What a node starts with.
 record Header le {
@@ -43,14 +43,14 @@ record Branch le {
 }
 
 /// The size of the header, and of each entry.
-let ENTRY = 12
+const ENTRY = 12
 
 /// The deepest a tree gets.
-let MAX_DEPTH = 5
+const MAX_DEPTH = 5
 
 /// An extent longer than this is one that was set aside but not written: it
 /// is this much shorter, and reads as zeros.
-let UNWRITTEN = 32768
+const UNWRITTEN = 32768
 
 fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: a file's extents make no sense")
@@ -63,7 +63,7 @@ pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, 
     requires block >= 0 && block < end
     ensures Ok(run) => block + run.count <= end
 {
-    var node = bytes(root)
+    var node = root
     var depth = check_node(node)?
     // The first block after those the node is about.
     var node_end = end
@@ -151,7 +151,7 @@ fn next_start(node: Bytes, at: Int) -> Int {
 }
 
 /// More than the number of any block of a file.
-let NO_BLOCK = 1 << 32
+const NO_BLOCK = 1 << 32
 
 /// A run of a file's blocks from its block `block` on: `count` blocks from
 /// the disk's block `start` on. One that is not `written` reads as zeros.
@@ -179,8 +179,8 @@ fn most(written: Bool) -> Int {
 
 /// The most pieces a file can be in: to be read, so that it can be cut or
 /// removed, and to be written.
-let MAX_READ = 1_000_000
-let MAX_PIECES = 80_000
+const MAX_READ = 1_000_000
+const MAX_PIECES = 80_000
 
 /// All of a file's extents, to change them.
 pub class Tree {
@@ -346,7 +346,7 @@ pub fn Tree.size(self) -> Int {
 }
 
 /// The size of the root, which is in the inode.
-pub let ROOT_SIZE = 60
+pub const ROOT_SIZE = 60
 
 fn per_node(size: Int) -> Int { size / ENTRY - 1 }
 

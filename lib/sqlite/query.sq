@@ -285,7 +285,7 @@ pub fn size_of(values: List<Value>) -> Int {
 }
 
 /// A limit that is more than can be sorted.
-let NO_LIMIT = 1_000_000
+const NO_LIMIT = 1_000_000
 
 pub fn Rows<F>.new(query: Query, pages: Pages<F>, turn: Turn) -> Result<Rows<F>, Str> {
     let table = query.table

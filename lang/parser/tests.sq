@@ -149,6 +149,8 @@ test "lets, and what they take apart" {
         ("fn f() {{ let .Red | .Green = x else {{ return }}; let 5 = y else {{ return 6 }} }}", "f Red Green x y"),
         ("x = 1; y -= 2; z *= 3; w /= 4; a.b &= 5; c |= 6; d ^= 7; e <<= 8; f >>= 9", "x y z w a b c d e f"),
         ("let x =\n  5", "x"),
+        ("const A: Int = 1\npub const B =\n  A\ncomptime assert(B == 1, \"b\")", "A Int B assert b"),
+        ("let const = 1; const + 1", "const"),
     ])
 }
 
@@ -271,7 +273,10 @@ test "what is wrong with a let" {
         ("pub var x = 5", "1:5: a var is its module's to change: give others a pub function that reads or changes it"),
         ("pub let (a, b) = c", "1:5: pub goes with one name: pub let x = ..."),
         ("pub impl A for B {{}}", "1:5: an impl's methods can be called wherever the type is: it takes no pub"),
-        ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum, trait or type, found 5"),
+        ("pub 5", "1:5: expected what pub marks: fn, let, const, record, class, resource, enum, trait or type, found 5"),
+        ("fn f() {{ const X = 1 }}", "1:10: a const is defined at the top level: inside a block, use let"),
+        ("fn f() {{ comptime assert(x, \"x\") }}", "1:10: comptime assert goes at the top level: inside a block, use assert"),
+        ("comptime assert", "1:10: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
         ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
     ])

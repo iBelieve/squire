@@ -17,26 +17,26 @@ use @/ntp/{request, time_in}
 use dates/date_and_time
 use dns/{addresses, query}
 
-let NTP_PORT = u16(123)
-let DNS_PORT = u16(53)
+const NTP_PORT = u16(123)
+const DNS_PORT = u16(53)
 
-let SECOND = u64(1_000_000_000)
+const SECOND = u64(1_000_000_000)
 
 // How long to wait for an answer, in seconds, and how often to ask a DNS
 // server. A time server is asked once: the next one may do better.
-let ANSWER_SECONDS = 2
-let DNS_TRIES = 3
+const ANSWER_SECONDS = 2
+const DNS_TRIES = 3
 
 // The most addresses of a name to ask.
-let MAX_ADDRESSES = 4
+const MAX_ADDRESSES = 4
 
 // How long to wait before asking again, in seconds: after an answer, at least
 // 4 hours and at most an hour more, so that machines that start together do
 // not keep asking together. After a failure less, but twice as long each time.
-let AFTER_ANSWER = 4 * 3600
-let UP_TO_MORE = 3600
-let AFTER_FAILURE = 15
-let MAX_AFTER_FAILURE = 3600
+const AFTER_ANSWER = 4 * 3600
+const UP_TO_MORE = 3600
+const AFTER_FAILURE = 15
+const MAX_AFTER_FAILURE = 3600
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let config = Config.from_sqd(args.get(1).ok_or("it needs its configuration")?)?
@@ -263,7 +263,7 @@ fake SetClock {
 }
 
 // 2027-01-15 08:00.
-let THEN = u64(1_800_000_000) * SECOND
+const THEN = u64(1_800_000_000) * SECOND
 
 fn setter(server: List<Str>, dns: Option<Str> = None) -> Setter {
     Setter { config: Config { server, dns }, is_set: false, failed_last: None, pause: AFTER_FAILURE }

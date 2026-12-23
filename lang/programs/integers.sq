@@ -1,29 +1,29 @@
 // Integers: Int and the sized ones, each with every operator and built-in.
 // Cases are separated by lines of three dashes; each runs on its own.
-let a_u8: U8 = 200
-let b_u8: U8 = 7
-let n_u8: U8 = 3
-let a_u16: U16 = 60000
-let b_u16: U16 = 7
-let n_u16: U16 = 3
-let a_u32: U32 = 4000000000
-let b_u32: U32 = 7
-let n_u32: U32 = 3
-let a_u64: U64 = 18000000000000000000
-let b_u64: U64 = 7
-let n_u64: U64 = 3
-let a_s8: S8 = -100
-let b_s8: S8 = 7
-let n_s8: S8 = 3
-let a_s16: S16 = -30000
-let b_s16: S16 = 7
-let n_s16: S16 = 3
-let a_s32: S32 = -2000000000
-let b_s32: S32 = 7
-let n_s32: S32 = 3
-let a_int: Int = -9000000000000000000
-let b_int: Int = 7
-let n_int: Int = 3
+const a_u8: U8 = 200
+const b_u8: U8 = 7
+const n_u8: U8 = 3
+const a_u16: U16 = 60000
+const b_u16: U16 = 7
+const n_u16: U16 = 3
+const a_u32: U32 = 4000000000
+const b_u32: U32 = 7
+const n_u32: U32 = 3
+const a_u64: U64 = 18000000000000000000
+const b_u64: U64 = 7
+const n_u64: U64 = 3
+const a_s8: S8 = -100
+const b_s8: S8 = 7
+const n_s8: S8 = 3
+const a_s16: S16 = -30000
+const b_s16: S16 = 7
+const n_s16: S16 = 3
+const a_s32: S32 = -2000000000
+const b_s32: S32 = 7
+const n_s32: S32 = 3
+const a_int: Int = -9000000000000000000
+const b_int: Int = 7
+const n_int: Int = 3
 print("U8", a_u8 + b_u8, a_u8 - b_u8, b_u8 * b_u8, a_u8 / b_u8, a_u8 % b_u8, a_u8 == b_u8, a_u8 != b_u8, a_u8 < b_u8, a_u8 <= b_u8, a_u8 > b_u8, a_u8 >= b_u8, a_u8 & b_u8, a_u8 | b_u8, a_u8 ^ b_u8, !a_u8)
 print("U8 built-ins", min(a_u8, b_u8), max(a_u8, b_u8), a_u8.abs(), a_u8.hex(), float(a_u8), int(b_u8), str(a_u8), a_u8.wrapping_add(a_u8), b_u8.wrapping_sub(a_u8), a_u8.wrapping_mul(a_u8), a_u8.signed())
 print("U8 to", u8(b_u8), u16(b_u8), u32(b_u8), u64(b_u8), s8(b_u8), s16(b_u8), s32(b_u8), int(b_u8))
@@ -90,8 +90,8 @@ drop(a_int)
 print([a_int, b_int], [a_int, b_int, n_int].sort(), "{a_int}")
 print((255).hex(), (-1).hex(), u8(10).hex(), s16(-2).hex(), u64(1).hex(), (255).wrapping_add(1))
 print(int(u64(9223372036854775807)), float(u64(18446744073709551615)), u64(18446744073709551615).signed(), (-1).unsigned())
-let int_min: Int = -9223372036854775808
-let s8_min: S8 = -128
+const int_min: Int = -9223372036854775808
+const s8_min: S8 = -128
 print(int_min % -1, s8_min % -1, int_min / 1)
 var x: U16 = 1
 x <<= 15
@@ -99,837 +99,837 @@ x >>= u8(3)
 x += 1
 print(x)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(m + o)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(z - o)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(m * m)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(o / zero)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(o % zero)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(o << 8)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(zero - o)
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(u16(m), u16(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(u32(m), u32(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(u64(m), u64(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(s8(m), s8(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(s16(m), s16(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(s32(m), s32(z))
 ---
-let m: U8 = 255
-let z: U8 = 0
-let o: U8 = 1
-let zero: U8 = 0
+const m: U8 = 255
+const z: U8 = 0
+const o: U8 = 1
+const zero: U8 = 0
 print(int(m), int(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(m + o)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(z - o)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(m * m)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(o / zero)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(o % zero)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(o << 16)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(zero - o)
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(u8(m), u8(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(u32(m), u32(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(u64(m), u64(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(s8(m), s8(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(s16(m), s16(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(s32(m), s32(z))
 ---
-let m: U16 = 65535
-let z: U16 = 0
-let o: U16 = 1
-let zero: U16 = 0
+const m: U16 = 65535
+const z: U16 = 0
+const o: U16 = 1
+const zero: U16 = 0
 print(int(m), int(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(m + o)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(z - o)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(m * m)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(o / zero)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(o % zero)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(o << 32)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(zero - o)
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(u8(m), u8(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(u16(m), u16(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(u64(m), u64(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(s8(m), s8(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(s16(m), s16(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(s32(m), s32(z))
 ---
-let m: U32 = 4294967295
-let z: U32 = 0
-let o: U32 = 1
-let zero: U32 = 0
+const m: U32 = 4294967295
+const z: U32 = 0
+const o: U32 = 1
+const zero: U32 = 0
 print(int(m), int(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(m + o)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(z - o)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(m * m)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(o / zero)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(o % zero)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(o << 64)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(zero - o)
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(u8(m), u8(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(u16(m), u16(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(u32(m), u32(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(s8(m), s8(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(s16(m), s16(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(s32(m), s32(z))
 ---
-let m: U64 = 18446744073709551615
-let z: U64 = 0
-let o: U64 = 1
-let zero: U64 = 0
+const m: U64 = 18446744073709551615
+const z: U64 = 0
+const o: U64 = 1
+const zero: U64 = 0
 print(int(m), int(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(m + o)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(z - o)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(m * m)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(o / zero)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(o % zero)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(o << 8)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(z / -o)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(-z)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(z.abs())
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(o >> -o)
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(u8(m), u8(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(u16(m), u16(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(u32(m), u32(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(u64(m), u64(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(s16(m), s16(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(s32(m), s32(z))
 ---
-let m: S8 = 127
-let z: S8 = -128
-let o: S8 = 1
-let zero: S8 = 0
+const m: S8 = 127
+const z: S8 = -128
+const o: S8 = 1
+const zero: S8 = 0
 print(int(m), int(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(m + o)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(z - o)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(m * m)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(o / zero)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(o % zero)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(o << 16)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(z / -o)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(-z)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(z.abs())
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(o >> -o)
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(u8(m), u8(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(u16(m), u16(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(u32(m), u32(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(u64(m), u64(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(s8(m), s8(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(s32(m), s32(z))
 ---
-let m: S16 = 32767
-let z: S16 = -32768
-let o: S16 = 1
-let zero: S16 = 0
+const m: S16 = 32767
+const z: S16 = -32768
+const o: S16 = 1
+const zero: S16 = 0
 print(int(m), int(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(m + o)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(z - o)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(m * m)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(o / zero)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(o % zero)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(o << 32)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(z / -o)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(-z)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(z.abs())
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(o >> -o)
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(u8(m), u8(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(u16(m), u16(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(u32(m), u32(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(u64(m), u64(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(s8(m), s8(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(s16(m), s16(z))
 ---
-let m: S32 = 2147483647
-let z: S32 = -2147483648
-let o: S32 = 1
-let zero: S32 = 0
+const m: S32 = 2147483647
+const z: S32 = -2147483648
+const o: S32 = 1
+const zero: S32 = 0
 print(int(m), int(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(m + o)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(z - o)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(m * m)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(o / zero)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(o % zero)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(o << 64)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(z / -o)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(-z)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(z.abs())
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(o >> -o)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(u8(m), u8(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(u16(m), u16(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(u32(m), u32(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(u64(m), u64(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(s8(m), s8(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(s16(m), s16(z))
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
-let o: Int = 1
-let zero: Int = 0
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
+const o: Int = 1
+const zero: Int = 0
 print(s32(m), s32(z))
 ---
 // Ints times, over and modulo a number written in the code: checked
 // without a call, failing as with any other number.
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m / 3 * 3, z / 3 * 3, -7 / 2, 7 % 3, -7 % 3, z % 7, m % 1000, z / 1)
 print(m / 2 * -2, z / -2 * -2, (m / 7) * 7, (z / 7) * 7, 5 * 1, 5 * 0, 5 * -1)
 print(m - 1 + 1, z + 1 - 1)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m / 3 * 3 + m * 3)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print((m / 3 + 1) * 3)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print((z / 3 - 1) * 3)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print((m / 2 + 1) * -2)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print((z / 2) * -2)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(z * 2)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m + 1)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(z - 1)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(z + -1)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m - -1)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m % 0)
 ---
-let m: Int = 9223372036854775807
-let z: Int = -9223372036854775808
+const m: Int = 9223372036854775807
+const z: Int = -9223372036854775808
 print(m / 0)
 ---
 // Constants (a top-level let of an integer literal, with only definitions
 // before it) and division by powers of two.
-let per: U64 = 4096
-let k: U8 = 16
-let neg = -7
-let big: U64 = 18446744073709551615
-let top: U64 = 9223372036854775808
+const per: U64 = 4096
+const k: U8 = 16
+const neg = -7
+const big: U64 = 18446744073709551615
+const top: U64 = 9223372036854775808
 fn f(x: U64) -> U64 { x % per + x / per }
 print(f(u64(10000)), f(big), big % top, big / top)
-let x: U8 = 200
+const x: U8 = 200
 print(x / k, x % k, x % u8(3), x / u8(7), x / u8(1), x % u8(1))
 print(17 / neg, 17 % neg, -17 % 8, -17 / 8)
 print(u32(4000000000) % u32(65536), u32(4000000000) / u32(1024))
 print(s8(-128) % s8(-1), s16(-32768) / s16(2), s8(-127) / s8(-1))
 ---
-// A let that something reads before it runs is not a constant.
+// A const has its value before any code runs, even code above it.
 let first = early()
-let later = 5
+const later = 5
 fn early() -> Int { later }
 print(first)
 ---
-let z: U8 = 0
+const z: U8 = 0
 print(u8(5) / z)
 ---
-let m: U64 = 18446744073709551615
+const m: U64 = 18446744073709551615
 print(m + u64(1))
 ---
-let one: S8 = -1
+const one: S8 = -1
 print(s8(-128) / one)
 ---
-let zero: U64 = 0
+const zero: U64 = 0
 print(u64(5) % zero)
 ---
 // Lists of integers, held at their own size: every operation that reads or
@@ -947,37 +947,37 @@ fn ends<T: Ord + Eq>(low: T, high: T, some: T) -> Nil {
     }
     print(xs.iter().to_list(), at_once([fn() { low }, fn() { high }]))
 }
-let low_u8: U8 = 0
-let high_u8: U8 = 255
-let some_u8: U8 = 100
+const low_u8: U8 = 0
+const high_u8: U8 = 255
+const some_u8: U8 = 100
 ends(low: low_u8, high: high_u8, some: some_u8)
-let low_u16: U16 = 0
-let high_u16: U16 = 65535
-let some_u16: U16 = 100
+const low_u16: U16 = 0
+const high_u16: U16 = 65535
+const some_u16: U16 = 100
 ends(low: low_u16, high: high_u16, some: some_u16)
-let low_u32: U32 = 0
-let high_u32: U32 = 4294967295
-let some_u32: U32 = 100
+const low_u32: U32 = 0
+const high_u32: U32 = 4294967295
+const some_u32: U32 = 100
 ends(low: low_u32, high: high_u32, some: some_u32)
-let low_u64: U64 = 0
-let high_u64: U64 = 18446744073709551615
-let some_u64: U64 = 100
+const low_u64: U64 = 0
+const high_u64: U64 = 18446744073709551615
+const some_u64: U64 = 100
 ends(low: low_u64, high: high_u64, some: some_u64)
-let low_s8: S8 = -128
-let high_s8: S8 = 127
-let some_s8: S8 = -7
+const low_s8: S8 = -128
+const high_s8: S8 = 127
+const some_s8: S8 = -7
 ends(low: low_s8, high: high_s8, some: some_s8)
-let low_s16: S16 = -32768
-let high_s16: S16 = 32767
-let some_s16: S16 = 100
+const low_s16: S16 = -32768
+const high_s16: S16 = 32767
+const some_s16: S16 = 100
 ends(low: low_s16, high: high_s16, some: some_s16)
-let low_s32: S32 = -2147483648
-let high_s32: S32 = 2147483647
-let some_s32: S32 = 100
+const low_s32: S32 = -2147483648
+const high_s32: S32 = 2147483647
+const some_s32: S32 = 100
 ends(low: low_s32, high: high_s32, some: some_s32)
-let low_int: Int = -9223372036854775808
-let high_int: Int = 9223372036854775807
-let some_int: Int = 100
+const low_int: Int = -9223372036854775808
+const high_int: Int = 9223372036854775807
+const some_int: Int = 100
 ends(low: low_int, high: high_int, some: some_int)
 ---
 // Making every integer of a list or Bytes bigger is one step, whatever its
@@ -1182,7 +1182,7 @@ print(u64(18446744073709551615))
 // of a small function.
 fn turned(x: U32, by: Int) -> U32 { (x >> by) | (x << (32 - by)) }
 fn low(x: S8, by: U8) -> S8 { (x << by) >> by }
-let x = u32(0x8000_0001)
+const x = u32(0x8000_0001)
 print(turned(x, 1), turned(x, 31), turned(x, 16).hex(), low(s8(-1), 7), low(s8(127), 0))
 print(u8(255) << 7, s16(-32768) >> 15, u64(1) << 63, 1 << 63, -1 >> 63)
 print(turned(x, 0))
@@ -1218,19 +1218,19 @@ fn later(x: U32) -> U32 {
     await yield_now()
     !x
 }
-let words: List<U32> = [0, 1, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
+const words: List<U32> = [0, 1, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
 for w in words {
     print(w, turned(w, 1), turned(w, 31), w << 0, w >> 0, w << 31, w >> 31, mixed(x: w, y: 0x8765_4321))
     print(w == !(!w), (w ^ 0xffff_ffff) > 5, int(w | 0x8000_0000), u64(w & 0xf000_0000) + 1, float(w ^ 1))
 }
-let numbers: List<S32> = [0, 1, -1, -2147483648, 2147483647, 305419896]
+const numbers: List<S32> = [0, 1, -1, -2147483648, 2147483647, 305419896]
 for n in numbers {
     print(n, squeezed(n), n << 31, n >> 31, n ^ -1, int(n & -2) - 1)
 }
 print(await slowly(words))
 ---
-let x: U32 = 1
+const x: U32 = 1
 print(x << 32)
 ---
-let x: S32 = 1
+const x: S32 = 1
 print(x >> 32)

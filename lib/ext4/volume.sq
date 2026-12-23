@@ -8,13 +8,13 @@ use @/superblock/Superblock
 use disk/Disk
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
-pub let MAX_READ = 1048576
+pub const MAX_READ = 1048576
 
 /// The most names `Volume.list` lists.
-let MAX_ENTRIES = 1000000
+const MAX_ENTRIES = 1000000
 
 /// The root folder's inode.
-pub let ROOT = 2
+pub const ROOT = 2
 
 /// The file system on a disk.
 pub class Volume<D: Disk> {
