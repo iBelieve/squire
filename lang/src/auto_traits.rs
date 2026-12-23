@@ -107,6 +107,11 @@ impl Search<'_> {
             match ty {
                 Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Var(_) => return None,
                 Ty::Param(i) if self.bound(*i) => return None,
+                Ty::Bool => {
+                    return no(
+                        "neither true nor false comes first by itself: say which with true_first(x) or false_first(x)",
+                    );
+                }
                 // By what they hold, below.
                 Ty::Tuple(_) => {}
                 Ty::Named(name, _) if self.is_record(name) => {}

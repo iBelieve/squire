@@ -229,6 +229,9 @@ print(orders((s8(-1), u8(200)), (s8(1), u8(100))), orders(((1, 2), "x"), ((1, 1)
 let nan = 0.0 / 0.0
 print(tests((1.0, 1), (nan, 1)), tests((nan, 1), (1.0, 2)), tests((1, nan), (2, nan)), min((1.0, 1), (nan, 1)))
 print(orders((0.0, 2), (-0.0, 1)), [(0.0, 1), (-0.0, 2), (-1.5, 3)].sort(), [2.5, -0.0, 0.0].sort_by(fn(x) { x }))
+print(errors.sort_by(fn(e) { (true_first(e.at.line == 3), e.text) }).iter().map(fn(e) { e.text }).to_list())
+print(errors.sort_by(fn(e) { (false_first(e.at.line == 1), e.text) }).iter().map(fn(e) { e.text }).to_list())
+print(errors.sort_by(fn(e) { false_first(e.at.line == 3) }).iter().map(fn(e) { e.at.column }).to_list())
 let none: List<(Int, Str)> = []
 print(none.sort(), [(1, 2)].sort(), none.sort_by(fn(x) { x.1 }))
 var many = []

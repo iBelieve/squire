@@ -73,7 +73,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
-- Order Bools, enums (Options too) and lists with `<`, and sort by them, so that a key can be `(is_file, name)`.
+- Order enums (Options too) and lists with `<`, and sort by them.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
