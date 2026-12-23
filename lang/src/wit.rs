@@ -6,8 +6,8 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, Use, field_name,
-    param_name, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
+    field_name, param_name, type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -993,6 +993,8 @@ pub fn describe_as(
         defs: Vec::new(),
         ids: HashMap::new(),
         exported_interfaces: exported_interfaces.clone(),
+        streams: Vec::new(),
+        stream_ids: Vec::new(),
     };
     let mut desc = Descriptor {
         source,
@@ -1175,6 +1177,22 @@ pub fn describe_as(
                             | FunctionKind::AsyncStatic(_)
                     ),
                 };
+                // Each kind of stream it passes first: the intrinsics for
+                // those are named after a function that does.
+                let found = f.find_futures_and_streams(resolve);
+                for (stream, future) in types.stream_ids.drain(..) {
+                    let place = |id| found.iter().position(|t| *t == id);
+                    names.streams.push(StreamNames {
+                        module: if imports {
+                            module.clone()
+                        } else {
+                            format!("[export]{module}")
+                        },
+                        func: f.name.clone(),
+                        stream: place(stream).ok_or("a stream that its function does not pass")?,
+                        future: place(future).ok_or("a future that its function does not pass")?,
+                    });
+                }
                 if imports {
                     desc.imports.push(func);
                     names.imports.push((module.clone(), f.name.clone()));
@@ -1196,6 +1214,7 @@ pub fn describe_as(
         }
     }
     desc.types = types.defs;
+    desc.streams = types.streams;
     note_case_fields(&mut desc.types);
     Ok((desc, names))
 }
@@ -1208,6 +1227,10 @@ struct Types<'a> {
     /// The interfaces the world exports: a resource defined in one is
     /// the file's.
     exported_interfaces: Vec<InterfaceId>,
+    /// The kinds of streams ([`Descriptor::streams`]), and the types of the
+    /// stream and the future of those found since it was last emptied.
+    streams: Vec<Option<AbiType>>,
+    stream_ids: Vec<(TypeId, TypeId)>,
 }
 
 impl Types<'_> {
@@ -1247,6 +1270,45 @@ impl Types<'_> {
         Ok(index)
     }
 
+    /// What `ty` is, whatever other names it has.
+    fn plain(&self, ty: &Type) -> Option<(TypeId, &TypeDefKind)> {
+        let Type::Id(mut id) = *ty else {
+            return None;
+        };
+        while let TypeDefKind::Type(Type::Id(of)) = &self.resolve.types[id].kind {
+            id = *of;
+        }
+        Some((id, &self.resolve.types[id].kind))
+    }
+
+    /// The Stream that a tuple of `parts` is, if it is one.
+    fn stream(&mut self, parts: &[Type]) -> Result<Option<AbiType>, String> {
+        let [stream, future] = parts else {
+            return Ok(None);
+        };
+        let (
+            Some((stream, TypeDefKind::Stream(Some(Type::U8)))),
+            Some((future, TypeDefKind::Future(Some(end)))),
+        ) = (self.plain(stream), self.plain(future))
+        else {
+            return Ok(None);
+        };
+        let Some((_, TypeDefKind::Result(wit_parser::Result_ { ok: None, err }))) = self.plain(end) else {
+            return Ok(None);
+        };
+        let err = *err;
+        let error = err.as_ref().map(|t| self.abi(t)).transpose()?;
+        let index = match self.streams.iter().position(|e| *e == error) {
+            Some(index) => index,
+            None => {
+                self.streams.push(error);
+                self.stream_ids.push((stream, future));
+                self.streams.len() - 1
+            }
+        };
+        Ok(Some(AbiType::Stream(index as u32)))
+    }
+
     fn abi(&mut self, ty: &Type) -> Result<AbiType, String> {
         Ok(match ty {
             Type::Bool => AbiType::Bool,
@@ -1278,6 +1340,7 @@ impl Types<'_> {
                         let err = r.err.as_ref().map(|t| self.abi(t).map(Box::new)).transpose()?;
                         return Ok(AbiType::Result(ok, err));
                     }
+                    TypeDefKind::Tuple(t) if let Some(stream) = self.stream(&t.types)? => return Ok(stream),
                     TypeDefKind::Tuple(t) if t.types.len() < 2 => {
                         return Err("a Squire tuple has two parts or more, so Squire modules cannot use WIT's shorter ones".into());
                     }
@@ -1319,6 +1382,13 @@ impl Types<'_> {
                         return Ok(AbiType::Borrow(self.resource(*r)?));
                     }
                     TypeDefKind::Resource => return Ok(AbiType::Own(self.resource(*id)?)),
+                    TypeDefKind::Stream(_) | TypeDefKind::Future(_) => {
+                        return Err(format!(
+                            "{}: Squire modules cannot use {} types yet, but for a Stream<Bytes, E>: a tuple<stream<u8>, future<result<_, e>>>",
+                            def.name.as_deref().unwrap_or("a type"),
+                            def.kind.as_str()
+                        ));
+                    }
                     kind => {
                         return Err(format!(
                             "{}: Squire modules cannot use {} types yet",
