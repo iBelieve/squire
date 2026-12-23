@@ -273,10 +273,7 @@ fake Kernel {
     resource Instance { name: Str }
 
     fn read(path: Str) -> Result<Str, Str> {
-        match files.get(path) {
-            Some(text) => Ok(text),
-            None => Err("the boot image has no {path}"),
-        }
+        files.get(path).ok_or("the boot image has no {path}")
     }
 
     fn keep_compiled(cache: Instance) -> Result<Nil, Str> {

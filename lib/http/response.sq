@@ -9,7 +9,7 @@ pub record Head {
     reason: Str,
     /// Names in lower case, printable ASCII too.
     headers: List<(Str, Str)>,
-}
+} where 100 <= status && status <= 999
 
 /// The first header called `name` (lower case).
 pub fn Head.header(self, name: Str) -> Option<Str> {
@@ -17,14 +17,14 @@ pub fn Head.header(self, name: Str) -> Option<Str> {
 }
 
 fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
-    match headers.iter().find(fn(h) { h.0 == name }) {
-        Some((_, value)) => Some(value),
-        None => None,
-    }
+    headers.iter().find(fn(h) { h.0 == name }).map(fn(h) { h.1 })
 }
 
 /// The most bytes of headers a response may have.
 let MAX_HEADERS = 65536
+
+/// How many bytes are left.
+type Left = Int where self >= 0
 
 /// What a reader reads next.
 enum Next {
@@ -33,9 +33,9 @@ enum Next {
     /// The line with a chunk's size (RFC 9112, section 7.1).
     ChunkSize,
     /// This many more bytes of a chunk, and the end of its line.
-    Chunk(Int),
+    Chunk(Left),
     /// This many more bytes, which end the body.
-    Sized(Int),
+    Sized(Left),
     /// The lines after the last chunk, up to an empty one.
     Trailer,
     /// A body that ends where the connection does.
@@ -62,6 +62,8 @@ pub class ResponseReader {
     var body: Bytes,
     /// Whether the server leaves the connection open, as far as is known.
     var open: Bool,
+    invariant at >= 0 && at <= pending.len()
+    invariant next is .Status || status >= 100 && status <= 999
 }
 
 /// A reader of the response to a `method` request.
@@ -105,10 +107,7 @@ pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
     for part in said.split(",") {
         let words = part.split("=")
         if words.len() == 2 && words[0].trim() == "timeout" {
-            return match words[1].trim().parse_int() {
-                Ok(seconds) => Some(max(0, seconds)),
-                Err(_) => None,
-            }
+            return words[1].trim().parse_int().ok().map(fn(seconds) { max(0, seconds) })
         }
     }
     None
@@ -191,12 +190,12 @@ fn ResponseReader.step(self) -> Result<Bool, Str> {
         }
         .Chunk(left) => {
             let n = min(left, self.waiting())
-            self.next = .Chunk(left - n)
+            self.next = .Chunk(Left(left - n))
             Ok(self.keep(n))
         }
         .Sized(left) => {
             let n = min(left, self.waiting())
-            self.next = .Sized(left - n)
+            self.next = .Sized(Left(left - n))
             Ok(self.keep(n))
         }
         .ToEnd => Ok(self.keep(self.waiting())),
@@ -264,7 +263,9 @@ fn line_end(data: Bytes, start: Int) -> Option<Int> {
     None
 }
 
-fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str>
+    requires self.next is .Status
+{
     self.count(sent)?
     let line = printable(sent)
     if !line.starts_with("HTTP/1.") {
@@ -282,7 +283,9 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str>
+    requires self.next is .Header
+{
     self.count(line)?
     if line == "" {
         return self.end_headers()
@@ -301,7 +304,9 @@ fn ResponseReader.count(self, line: Str) -> Result<Nil, Str> {
     if self.head_size > MAX_HEADERS { Err("the response's headers are too long") } else { Ok(nil) }
 }
 
-fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
+fn ResponseReader.end_headers(self) -> Result<Nil, Str>
+    requires self.next is .Header
+{
     if self.status == 101 {
         return Err("the server switched to another protocol")
     }
@@ -338,7 +343,7 @@ fn ResponseReader.body_kind(self) -> Result<Next, Str> {
     }
     match find(self.headers, "content-length") {
         Some(length) => match length.parse_int() {
-            Ok(n) if n >= 0 => Ok(.Sized(n)),
+            Ok(n) if n >= 0 => Ok(.Sized(Left(n))),
             Ok(_) | Err(_) => Err("a bad Content-Length: {length}"),
         },
         None => {
@@ -348,9 +353,11 @@ fn ResponseReader.body_kind(self) -> Result<Next, Str> {
     }
 }
 
-fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
+    requires self.next is .ChunkSize
+{
     let size = parse_hex(line.split(";")[0].trim())?
-    self.next = if size == 0 { .Trailer } else { .Chunk(size) }
+    self.next = if size == 0 { .Trailer } else { .Chunk(Left(size)) }
     Ok(nil)
 }
 

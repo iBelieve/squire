@@ -157,6 +157,19 @@ fn closures_count() {
 }
 
 #[test]
+fn an_underscore_is_no_name() {
+    let error = "type error: _ is no name: it drops a value on purpose, so give the value a name to use it";
+    for code in [
+        "fn f() -> Int { let _ = 5; _ + 1 }",
+        "fn f() { var _ = 5; _ = 7 }",
+        "record P { x: Int }; fn f(p: P) -> Int { let _ = p; _.x }",
+    ] {
+        assert_eq!(eval(&[code]).last().unwrap(), error, "{code}");
+    }
+    assert_eq!(eval(&["let _ = 5", "_ + 1"]).last().unwrap(), error);
+}
+
+#[test]
 fn type_errors_stop_a_program_before_it_runs() {
     assert_eq!(
         one("1 + \"a\""),
@@ -713,6 +726,11 @@ fn a_name_is_defined_once_per_block() {
     // An inner block may not hide it either.
     assert_eq!(
         one("{ let x = 1; let f = fn() { x }; { let x = \"s\" }; f() }"),
+        "type error: x is already defined on line 1: pick another name for this one"
+    );
+    // Nor may a parameter, also of a function inside a loop.
+    assert_eq!(
+        one("for x in [1] { let f = fn(x: Int) { x }; let _ = f(x) }"),
         "type error: x is already defined on line 1: pick another name for this one"
     );
 }
@@ -2306,7 +2324,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2402,7 +2420,7 @@ fn byte_layouts() {
     );
     assert_eq!(
         last(&[extent, "fn f() -> Int { Extent.size() }", plain]),
-        "type error: Extent.size would go, its type no longer having a byte layout, but f uses it: redefine it too, in the same input"
+        "type error: Extent.size would go, its type no longer giving it, but f uses it: redefine it too, in the same input"
     );
     assert_eq!(
         eval(&[
@@ -3272,6 +3290,237 @@ fn contracts_say_what_is_true_of_a_call() {
         ["type error: a contract only looks at values, but that of pick calls small, which prints"]
     );
     assert_eq!(eval(&[small, pick, noisy, "pick(2)"]), ["2 : Int"]);
+}
+
+#[test]
+fn types_say_what_is_true_of_their_values() {
+    let port = "type Port = U16 where self != 0";
+    let cases = [
+        (
+            "let p: Port = 0",
+            "type error: 0 is not a value of Port: Port needs self != 0",
+        ),
+        (
+            "let x: U16 = 5; let p: Port = x",
+            "type error: p should be Port, not U16",
+        ),
+        (
+            "fn f(p: Port) -> Port { p + 1 }; print(f(3))",
+            "type error: f should return Port, but its last line is U16",
+        ),
+        (
+            "let p: Port = 70000",
+            "type error: 70000 does not fit in a U16 (0 to 65535)",
+        ),
+        ("let p: Port = \"a\"", "type error: p should be Port, not Str"),
+        ("let p = Port(0)", ""),
+        (
+            "fn Port.new(x: U16) -> Int { 1 }",
+            "type error: Port.new comes with the type Port, whose where it checks: pick another name",
+        ),
+        (
+            "let p: List<Port> = [1, 0]",
+            "type error: 0 is not a value of Port: Port needs self != 0",
+        ),
+        (
+            "fn f(xs: List<U16>) -> Int { xs.len() }; let p: List<Port> = [1]; print(f(p))",
+            "type error: argument 1 of f should be List<U16>, not List<Port>",
+        ),
+        (
+            "type L = List<Int> where self.len() > 0",
+            "type error: a type with a where is made of numbers, Chars or Strs, not List<Int>: a record can have a where too",
+        ),
+        (
+            "type L = Int where self",
+            "type error: a contract's condition should be Bool, not Int",
+        ),
+        (
+            "type L = Int; 1",
+            "syntax error: expected where, and what is true of every L, like where self != 0, found ;",
+        ),
+        (
+            "type l = Int where self > 0",
+            "syntax error: type names start with a capital letter: l does not",
+        ),
+        (
+            "fn ok(n: Int) -> Bool { n > 0 }; type L = Int where ok(self); let l: L = 5",
+            "type error: whether 5 is a value of L is known only when the program runs: write L(5), which fails if it is not",
+        ),
+        (
+            "fn ok(n: Int) -> Bool { print(n);  n > 0 }; type L = Int where ok(self)",
+            "type error: a contract only looks at values, but that of L calls ok, which prints",
+        ),
+        ("record S { a: Int } where b > 0", "type error: b is not defined"),
+        (
+            "record S { a: Int } where a",
+            "type error: a contract's condition should be Bool, not Int",
+        ),
+        (
+            "record S le { a: U8 at 0 } where a > 0",
+            "syntax error: a record with a byte layout takes no where: check what S.decode gives",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0, var m: Int }",
+            "syntax error: an invariant goes after all the fields of C",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.items(self) -> Iter<Int> { self.n = 0;  yield 1 }",
+            "type error: C.items makes an Iter, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.items(self) -> Stream<Int, Str> { self.n = 0;  yield 1 }",
+            "type error: C.items writes a Stream, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list",
+        ),
+        (
+            "type Digit = Char where self is '0'..='9' | '_'; let _ = ['1' == Digit('1')]; let _d: Digit = 'a'",
+            "type error: 'a' is not a value of Digit: Digit needs self is '0'..='9' | '_'",
+        ),
+        (
+            "class C { var n: Int, invariant self.bump() > 0 }; fn C.bump(self) -> Int { self.n += 1;  self.n }",
+            "type error: a contract only looks at values, but that of C calls C.bump, which changes self",
+        ),
+        (
+            "type P = Int where self > 0 && self < 10; fn f(p: P) -> Str { match p { 1 => \"a\" } }",
+            "type error: this match does not cover every P: add an arm _ => ...",
+        ),
+        (
+            "let p = Port.from(1); match p { Some(0) => print(1), _ => print(2) }",
+            "",
+        ),
+        (
+            "print(Port)",
+            "type error: Port is a type: make one with Port(x), or Port.from(x)",
+        ),
+        ("let p: Port = 3; print(p.x)", "type error: a U16 has no field x"),
+        (
+            "let p: Port = 3; print(p.foo())",
+            "type error: Port has no method foo: fn Port.foo(self) defines one",
+        ),
+        ("let type = 3; print(type)", ""),
+        (
+            "enum E { A } where true",
+            "syntax error: expected the end of the line or ;, found where",
+        ),
+        // A class's list in a field changes in its own methods only.
+        (
+            "class C { var xs: List<Int>, invariant xs.len() > 0 }; let c = C { xs: [1] }; c.xs.push(2)",
+            "type error: C has an invariant, so only its own methods change what is in its xs: add one that does this",
+        ),
+        // Nor is a field changed in a way that nothing would check.
+        (
+            "class C { var n: Int, invariant n > 0 }; let c = C { n: 1 }; let _ = replace(c.n, -5)",
+            "type error: C has an invariant, so only its own methods change its n like this: assign to it, or add a method that does this",
+        ),
+        (
+            "class C { var n: Option<Int>, invariant n is Some(_) }; let c = C { n: Some(1) }; print(take(c.n))",
+            "type error: C has an invariant, so only its own methods change its n like this: assign to it, or add a method that does this",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.swap(self, n: Int) -> Int { replace(self.n, n) }",
+            "",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.later(self) -> fn() -> Nil { fn() { self.n = -5 } }",
+            "type error: C has an invariant, which its methods check as they return, but the function in this one can run after that: change it in the method itself, in a for loop, say",
+        ),
+        (
+            "class C { var xs: List<Int>, invariant xs.len() > 0 }; fn C.later(self) -> fn() -> Nil { fn() { self.xs.push(5) } }",
+            "type error: C has an invariant, so only its own methods change what is in its xs: add one that does this",
+        ),
+        (
+            "resource R { var n: Int, invariant n > 0 }; fn R.reset(own self) -> R { self.n = -5; self }",
+            "type error: R has an invariant, which its methods check as they return, but this one takes its object for good: take self without own",
+        ),
+        // Nor can a rule be about what changes by itself.
+        (
+            "class Inner { var n: Int }; record Outer { inner: Inner } where inner.n > 0",
+            "type error: Outer needs inner.n > 0 cannot be kept: inner holds an object (Inner) that can change with nothing to check this",
+        ),
+        (
+            "class C { names: Map<Str, Int>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.names.len() }",
+            "type error: C needs self.count() > 0 cannot be kept: names holds an object (Map) that can change with nothing to check this",
+        ),
+        (
+            "class Fixed { n: Int }; class C { fixed: Fixed, names: Map<Str, Int>, var n: Int, invariant n > fixed.n }",
+            "",
+        ),
+        // What a call gives is looked at once.
+        (
+            "class C { var n: Int, invariant n > 0 }; fn make(own xs: List<Int>) -> C { C { n: xs.len() } }; fn f(own xs: List<Int>) { make(xs).n = 1 }",
+            "",
+        ),
+        (
+            "trait T { fn t(self) }; impl T for Port { fn t(self) { print(1) } }",
+            "type error: Port has the traits that U16 has: write impl T for U16",
+        ),
+        ("var p: Port = 1; p += 1", "type error: p should be Port, not U16"),
+    ];
+    for (code, want) in cases {
+        let got = eval(&[port, code]);
+        match want {
+            "" => {
+                assert!(
+                    !got.iter().any(|line| line.contains("type error")),
+                    "{code}: {got:?}"
+                )
+            }
+            want => assert_eq!(got, [want], "{code}"),
+        }
+    }
+    // One that takes its object checks it too, as others can have it.
+    let class = "class C { var n: Int, invariant n > 0 }";
+    let reset = "fn C.reset(own self) -> C { self.n = -5; self }";
+    assert_eq!(
+        eval(&[class, reset, "C { n: 1 }.reset()"]),
+        ["error: C needs n > 0, but n is -5 (in C.reset line 1)"]
+    );
+    // A match's names, a let's and a loop's are not the fields.
+    let node = "record Node { id: Int, up: Option<Int> } where match up { Some(id) => id > 0, None => true }";
+    assert_eq!(
+        eval(&[node, "Node { id: 5, up: Some(-1) }"]),
+        ["error: Node needs match up { Some(id) => id > 0, None => true }, but that is false"]
+    );
+    let line = "record Line { a: Int, b: Int } where { let (b, a) = (a, b); a > b }";
+    assert_eq!(eval(&[line, "Line { a: 1, b: 2 }.b"]), ["2 : Int"]);
+    let sums = "record Sums { a: Int, all: List<(Int, Int)> } where { var ok = true; for (a, b) in all { ok = ok && a > b }; ok }";
+    assert_eq!(eval(&[sums, "Sums { a: 0, all: [(2, 1)] }.a"]), ["0 : Int"]);
+    // Code and values of a type hold for its rules as they were.
+    let below = "type Port = U16 where self < 80";
+    for (first, user) in [(port, "let p: Port = 80"), (port, "fn p() -> Port { 80 }")] {
+        assert_eq!(
+            eval(&[first, user, below]),
+            ["type error: Port would change, but p uses it: redefine it too, in the same input"]
+        );
+        assert_eq!(eval(&[first, user, first]), ["type Port"]);
+    }
+    let class = "class S { var n: Int }";
+    let kept = "class S { var n: Int, invariant n > 0 }";
+    let set = "fn S.set(self) { self.n = 0 }";
+    assert_eq!(
+        eval(&[class, set, kept]),
+        ["type error: S would change, but S.set uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[class, set, &format!("{kept}; {set}; S {{ n: 1 }}.set()")]),
+        [
+            "class S",
+            "S.set : fn(S)",
+            "error: S needs n > 0, but n is 0 (in S.set line 1)"
+        ]
+    );
+    // What a rule calls can change, but still only looks.
+    let (ok, list) = ("fn ok(n: Int) -> Bool { n > 0 }", "type L = Int where ok(self)");
+    assert_eq!(
+        eval(&[ok, list, "fn ok(n: Int) -> Bool { print(n); n > 0 }"]),
+        ["type error: a contract only looks at values, but that of L calls ok, which prints"]
+    );
+    assert_eq!(
+        eval(&[ok, list, "fn ok(n: Int) -> Bool { n > 5 }; L(3)"]),
+        ["ok : fn(Int) -> Bool", "error: L needs ok(self), but self is 3"]
+    );
+    assert_eq!(eval(&[port, "Port(80)"]), ["80 : Port"]);
+    assert_eq!(eval(&[port, "Port.from(0)"]), ["None : Option<Port>"]);
+    assert_eq!(eval(&[port, "[Port(80), 443]"]), ["[80, 443] : List<Port>"]);
 }
 
 #[test]

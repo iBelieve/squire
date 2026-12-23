@@ -1,0 +1,254 @@
+// Changing the cells of a page of a tree. A page that changes is packed:
+// its cells are at its end, with nothing between them.
+use @/btree/{Page, size_here, varint}
+use @/file/damaged
+
+/// How many bytes of a page a cell of `size` bytes takes, without its place.
+fn taken(size: Int) -> Int { max(size, 4) }
+
+/// How many bytes of a page `cell` takes with its place.
+pub fn size_of(cell: Bytes) -> Int { taken(cell.len()) + 2 }
+
+/// How many bytes of a page `cells` take with their places.
+pub fn size_of_all(cells: List<Bytes>) -> Int {
+    cells.iter().map(size_of).sum()
+}
+
+/// The number `n` in one to nine bytes.
+pub fn varint_of(n: Int) -> Bytes {
+    if n >= 0 && n < 0x80 {
+        return bytes([u8(n)])
+    }
+    var rest = n
+    var parts = []
+    // Eight groups of 7 bits after a byte of 8, if it takes them all.
+    if n < 0 || n >> 56 != 0 {
+        parts.push(u8(rest & 0xff))
+        rest = rest >> 8 & 0xff_ffff_ffff_ffff
+        for _ in 0..8 {
+            parts.push(u8(rest & 0x7f | 0x80))
+            rest >>= 7
+        }
+    } else {
+        parts.push(u8(rest & 0x7f))
+        rest >>= 7
+        while rest > 0 {
+            parts.push(u8(rest & 0x7f | 0x80))
+            rest >>= 7
+        }
+    }
+    bytes(parts.reverse())
+}
+
+/// What a cell with a record says: how large the record is, how much of it
+/// is in the cell, and where that ends in `raw`. The number of the page with
+/// the rest is there.
+pub record Extent { size: Int, here: Int, end: Int }
+
+/// The extent of the record of the cell at byte `at` of `raw`.
+pub fn Extent.of(raw: Bytes, at: Int, table: Bool, usable: Int) -> Result<Extent, Str> {
+    let (size, after) = varint(raw, at)?
+    let start = if table { varint(raw, after)?.1 } else { after }
+    if size < 0 {
+        return damaged("a row's size makes no sense")
+    }
+    let here = size_here(size, table, usable)
+    Ok(Extent { size, here, end: start + here })
+}
+
+/// Where cell `i` ends.
+fn Page.end_of(self, i: Int, usable: Int) -> Result<Int, Str> {
+    let at = self.place(i)
+    let end = if self.table && !self.leaf {
+        varint(self.raw, at + 4)?.1
+    } else {
+        let extent = Extent.of(self.raw, at: if self.leaf { at } else { at + 4 }, self.table, usable)?
+        extent.end + if extent.here < extent.size { 4 } else { 0 }
+    }
+    if at < self.cells + self.count * 2 || end > usable {
+        return damaged("a cell is not on its page")
+    }
+    Ok(end)
+}
+
+/// The bytes of cell `i`.
+pub fn Page.cell(self, i: Int, usable: Int) -> Result<Bytes, Str> {
+    let end = self.end_of(i, usable)?
+    Ok(self.raw[self.place(i)..end])
+}
+
+/// The bytes of all its cells.
+pub fn Page.all_cells(self, usable: Int) -> Result<List<Bytes>, Str> {
+    var all = []
+    for i in 0..self.count {
+        all.push(self.cell(i, usable)?)
+    }
+    Ok(all)
+}
+
+/// Where its cells begin.
+fn Page.content(self) -> Int {
+    let at = int(self.raw.u16_be(self.start() + 5))
+    if at == 0 { 65536 } else { at }
+}
+
+fn Page.set_content(self, at: Int) {
+    self.raw.set_be(self.start() + 5, u16(at & 0xffff))
+}
+
+fn Page.set_count(self, count: Int) {
+    self.count = count
+    self.raw.set_be(self.start() + 3, u16(count))
+}
+
+/// How many bytes for cells and their places it has left, once it is
+/// packed.
+pub fn Page.room(self) -> Int {
+    self.content() - self.cells - self.count * 2
+}
+
+/// How many bytes for cells and their places it has.
+pub fn Page.space(self, usable: Int) -> Int { usable - self.cells }
+
+/// Move its cells to its end, unless they are there already.
+pub fn Page.pack(self, usable: Int) -> Result<Nil, Str> {
+    if self.packed {
+        return Ok(nil)
+    }
+    let start = self.start()
+    let content = self.content()
+    var size = 0
+    var fits = true
+    for i in 0..self.count {
+        let at = self.place(i)
+        size += taken(self.end_of(i, usable)? - at)
+        fits = fits && at >= content
+    }
+    let no_gaps = self.raw.u16_be(start + 1) == 0 && self.raw[start + 7] == 0
+    if fits && no_gaps && content + size == usable {
+        self.packed = true
+        return Ok(nil)
+    }
+    let cells = self.all_cells(usable)?
+    if size_of_all(cells) > self.space(usable) {
+        return damaged("cells of a page share bytes")
+    }
+    self.fill(cells, last: self.last, usable)
+    Ok(nil)
+}
+
+/// Make it a node with no cells.
+pub fn Page.clear(self, table: Bool, leaf: Bool, usable: Int) {
+    let start = self.start()
+    self.table = table
+    self.leaf = leaf
+    self.cells = start + if leaf { 8 } else { 12 }
+    self.raw[start] = match (table, leaf) {
+        (true, true) => 13,
+        (true, false) => 5,
+        (false, true) => 10,
+        (false, false) => 2,
+    }
+    self.checked = true
+    self.fill([], last: 0, usable)
+}
+
+/// Make `cells`, which fit, all it has, with `last` the child after them.
+pub fn Page.fill(self, cells: List<Bytes>, last: Int, usable: Int) {
+    let start = self.start()
+    self.raw.set_bytes(start + 1, bytes(self.cells - start - 1))
+    var at = usable
+    for (i, cell) in cells.iter().enumerate() {
+        at -= taken(cell.len())
+        self.put(at, cell)
+        self.raw.set_be(self.cells + i * 2, u16(at))
+    }
+    self.set_count(cells.len())
+    self.set_content(at)
+    self.last = last
+    if !self.leaf {
+        self.raw.set_be(start + 8, u32(last))
+    }
+    self.packed = true
+}
+
+fn Page.put(self, at: Int, cell: Bytes) {
+    self.raw.set_bytes(at, cell)
+    if cell.len() < 4 {
+        self.raw.set_bytes(at + cell.len(), bytes(4 - cell.len()))
+    }
+}
+
+/// Put `cell` before cell `i`. The page is packed, and has the room.
+pub fn Page.insert_cell(self, i: Int, cell: Bytes) {
+    let at = self.content() - taken(cell.len())
+    self.put(at, cell)
+    let place = self.cells + i * 2
+    self.raw.set_bytes(place + 2, self.raw[place..self.cells + self.count * 2])
+    self.raw.set_be(place, u16(at))
+    self.set_count(self.count + 1)
+    self.set_content(at)
+}
+
+/// Take cell `i` out of the page, which is packed.
+pub fn Page.remove_cell(self, i: Int, usable: Int) -> Result<Nil, Str> {
+    let at = self.place(i)
+    let size = taken(self.end_of(i, usable)? - at)
+    let content = self.content()
+    self.raw.set_bytes(content + size, self.raw[content..at])
+    let place = self.cells + i * 2
+    self.raw.set_bytes(place, self.raw[place + 2..self.cells + self.count * 2])
+    self.set_count(self.count - 1)
+    for j in 0..self.count {
+        let other = self.place(j)
+        if other < at {
+            self.raw.set_be(self.cells + j * 2, u16(other + size))
+        }
+    }
+    self.set_content(content + size)
+    Ok(nil)
+}
+
+/// Point the child before cell `i`, or the last, to page `number`.
+pub fn Page.set_child(self, i: Int, number: Int) {
+    if i == self.count {
+        self.last = number
+        self.raw.set_be(self.start() + 8, u32(number))
+    } else {
+        self.raw.set_be(self.place(i), u32(number))
+    }
+}
+
+test "numbers in as few bytes as they take" {
+    for (n, size) in [
+        (0, 1), (127, 1), (128, 2), (16383, 2), (16384, 3), (1 << 49, 8), ((1 << 56) - 1, 8), (1 << 56, 9), (-1, 9),
+        (-9223372036854775807, 9), (9223372036854775807, 9),
+    ] {
+        let raw = varint_of(n)
+        assert_eq(raw.len(), size)
+        assert_eq(varint(raw, 0), Ok((n, size)))
+    }
+}
+
+test "cells go in and out of a page" {
+    let page = Page.new(1, bytes(512))
+    page.clear(table: false, leaf: true, 512)
+    // Records of no bytes, of one, and of nine.
+    let cells = [bytes([u8(0)]), bytes([u8(1), 7]), bytes([u8(9), 1, 2, 3, 4, 5, 6, 7, 8, 9])]
+    for cell in cells {
+        page.insert_cell(0, cell)
+    }
+    assert_eq(page.room(), 404 - size_of_all(cells))
+    assert_eq(page.all_cells(512)?, cells.reverse())
+    page.remove_cell(i: 1, usable: 512)?
+    assert_eq(page.all_cells(512)?, [cells[2], cells[0]])
+    // A page with gaps, as SQLite leaves them.
+    page.packed = false
+    page.raw.set_be(105, u16(300))
+    page.pack(512)?
+    assert_eq(page.all_cells(512)?, [cells[2], cells[0]])
+    assert_eq(page.room(), 404 - 16 - 2)
+    page.raw.set_be(108, u16(600))
+    page.packed = false
+    assert(page.pack(512) is Err(_), "a cell past the end")
+}

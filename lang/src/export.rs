@@ -41,6 +41,17 @@
 //! Name` blocks ([`wit`]), so components in any language can import it,
 //! and the component exports the `provide` blocks. A type a contract
 //! uses lives in its block; one outside every block is the file's own.
+//! In a package, a block can take a record or an enum from a module or a
+//! library instead, and the other blocks and the file's code can then name it
+//! too:
+//!
+//! ```text
+//! provide Syntax {
+//!     use @/package/{Problem, Sources}
+//!
+//!     fn check(sources: Sources) -> List<Problem> { ... }
+//! }
+//! ```
 //!
 //! The parser (`lang/parser/parser.sq`) gives what a block defines as code
 //! that the language already knows: a block becomes a type of its
@@ -58,6 +69,7 @@ use crate::ast::{
     Args, At, Block, CaseName, Constant, Expr, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr,
 };
 use crate::module::{Package, Use, field_name, type_name};
+use crate::package::own_name;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -107,7 +119,7 @@ pub struct Interface {
     /// constructor, a function with `self` a method, any other a static
     /// function, and a resource's `drop` its own, not the contract's.
     pub methods: Vec<(String, String, u32)>,
-    /// The types it defines, with their lines.
+    /// The types it defines or takes from other files, with their lines.
     pub types: Vec<(String, u32)>,
     /// The functions that a contract says are async: `Todos.add`.
     pub waits: Vec<String>,
@@ -293,7 +305,7 @@ impl<'a> Contract<'a> {
                         .iter()
                         .flat_map(|(_, holds)| holds.types())
                         .any(|t| self.has_stream(t, seen)),
-                    TypeBody::Class(_) | TypeBody::Resource(_) => false,
+                    TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => false,
                 }
             }
             TypeExpr::Fn(..) => false,
@@ -310,7 +322,7 @@ impl<'a> Contract<'a> {
                 .iter()
                 .flat_map(|(_, holds)| holds.types())
                 .for_each(|t| self.named(t, &mut out)),
-            TypeBody::Class(_) | TypeBody::Resource(_) => {}
+            TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => {}
         }
         out
     }
@@ -379,6 +391,16 @@ impl<'a> Contract<'a> {
                         }
                     }
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
+                    (name, 0) if self.defined.contains(name) && name.contains('/') => {
+                        let own = own_name(name);
+                        let line = match name.contains(':') {
+                            true => format!("a line like use LIBRARY/{own}"),
+                            false => format!("use @/{name}"),
+                        };
+                        return wrong(&format!(
+                            "{own} is another file's type, and a contract's types are in its interface or provide block: name it at the top of the block, with {line}"
+                        ));
+                    }
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
                             "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or provide block"
@@ -442,15 +464,17 @@ impl<'a> Contract<'a> {
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
+        let placed = |e: String| format!("line {}: {e}", def.pos.line);
         // The records of an enum's cases with named fields, after it.
         let mut records = String::new();
         match &def.body {
+            TypeBody::Refined(_) => unreachable!("refused where its block is read"),
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));
                 }
                 _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
-                self.fields(out, name, fields, &inner)?;
+                self.fields(out, name, fields, &inner).map_err(placed)?;
             }
             TypeBody::Enum(cases) => {
                 // WIT's cases have no named fields: a record holds them,
@@ -472,7 +496,8 @@ impl<'a> Contract<'a> {
                                 wit_name(case)?
                             );
                             _ = writeln!(records, "{indent}record {} {{", wit_name(&record)?);
-                            self.fields(&mut records, &member(case), fields, &inner)?;
+                            self.fields(&mut records, &member(case), fields, &inner)
+                                .map_err(placed)?;
                             _ = writeln!(records, "{indent}}}");
                         }
                         Holds::One(TypeExpr::Named(held, _)) if **held == *record => {
@@ -491,7 +516,7 @@ impl<'a> Contract<'a> {
                     self.doc(out, &member(case), &inner);
                     match holds {
                         Holds::One(ty) => {
-                            let ty = self.wit_type(ty, &format!("{name}.{case}"))?;
+                            let ty = self.wit_type(ty, &member(case)).map_err(placed)?;
                             _ = writeln!(out, "{inner}{}({ty}),", wit_name(case)?);
                         }
                         Holds::Fields(_) => {
