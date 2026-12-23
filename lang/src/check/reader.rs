@@ -136,6 +136,8 @@ impl Reader<'_> {
             2 => Callee::Method(self.text()),
             3 => Callee::Static(self.text()),
             4 => Callee::Trait(self.text()),
+            5 => Callee::Cases(self.text()),
+            6 => Callee::CaseIndex,
             kind => panic!("the checker gave a callee of kind {kind}, which this compiler does not know"),
         };
         args.defaults = self.list(|p| (p.number() as usize, p.expr()));
@@ -203,6 +205,8 @@ impl Reader<'_> {
             13 => Ty::Named(self.text(), self.known_types().into()),
             14 => Ty::Var(self.number()),
             15 => Ty::Param(self.number()),
+            16 => Ty::U8x16,
+            17 => Ty::Mask16,
             kind => panic!("the checker gave a type of kind {kind}, which this compiler does not know"),
         }
     }
