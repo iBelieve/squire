@@ -12,7 +12,7 @@ use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 /// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
-const MAX_LEN: i32 = 1 << 20;
+pub const MAX_LEN: i32 = 1 << 20;
 
 /// The helper `kind` for `ty`, if made already; or else reserve its index
 /// and have `make` generate it with `params` and result `ret`.
@@ -40,7 +40,7 @@ pub(super) fn helper(
     Ok(index)
 }
 
-fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
+pub fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
     let Ty::List(item) = list_ty else {
         unreachable!("not a list type")
     };
@@ -528,7 +528,7 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
 
 /// The first `n` items of the array `new` were copied there from another,
 /// which still has them.
-fn items_copied(
+pub fn items_copied(
     c: &mut Compiler,
     f: &mut FnGen,
     n: u32,

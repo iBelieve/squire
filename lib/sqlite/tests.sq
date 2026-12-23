@@ -228,7 +228,7 @@ fn sample() -> Bytes {
 
 /// `count` of the character `s`.
 fn many(s: Str, count: Int) -> Str {
-    (0..count).iter().map(fn(_) { s }).to_list().join("")
+    [s].repeat(count).join("")
 }
 
 fn shown(value: Value) -> Str {
@@ -279,7 +279,7 @@ test "tables, with and without rowids" {
         ),
         ("SELECT main.m.id, rowid, oid, m._rowid_ FROM m WHERE i = 1", "1, 1, 1, 1"),
         ("SELECT * FROM bag", "'a', 1; 'b', 1; 'c', 2; 'd', 3; 'e', 5; 'f', 8; 'g', 13"),
-        ("SELECT * FROM bag AS \"\" WHERE n = 5", "'e', 5"),
+        (r#"SELECT * FROM bag AS "" WHERE n = 5"#, "'e', 5"),
         ("SELECT bag.k FROM bag WHERE n > 1 ORDER BY n DESC", "'g'; 'f'; 'e'; 'd'; 'c'"),
         ("SELECT length(t), substr(t, 1999) FROM long", "2000, 'xx'; 5, ''"),
         ("SELECT name, type FROM sqlite_schema WHERE name < 'lost' ORDER BY name", "'bag', 'table'; 'long', 'table'"),
@@ -463,11 +463,11 @@ test "an error only counts where it is worked out" {
 test "names, and what they are if nothing has them" {
     check([
         (
-            "SELECT \"zz\", \"t\", \"rowid\", \"true\" IS TRUE, \"zz\" COLLATE NOCASE = 'ZZ', [t], `t` FROM m WHERE id = 1",
+            r#"SELECT "zz", "t", "rowid", "true" IS TRUE, "zz" COLLATE NOCASE = 'ZZ', [t], `t` FROM m WHERE id = 1"#,
             "'zz', 'a', 1, 0, 1, 'a', 'a'",
         ),
         ("SELECT current_time, CURRENT_DATE", "'12:34:56', '2000-02-29'"),
-        ("SELECT id AS \"q\" FROM m WHERE \"q\" = 3 LIMIT \"5\"", "3"),
+        (r#"SELECT id AS "q" FROM m WHERE "q" = 3 LIMIT "5""#, "3"),
         ("SELECT id 'the id' FROM m u WHERE u.id = 1", "1"),
         ("SELECT id FROM m WHERE c = 'ABC'", "5"),
         ("SELECT id FROM m WHERE 'ABC' = c COLLATE BINARY", ""),
@@ -522,7 +522,7 @@ test "functions" {
             "'Aé😀�', '', 'a1', 'a,1', NULL",
         ),
         (
-            "SELECT 'a' LIKE 'A', 'abc' LIKE 'a\\_c' ESCAPE '\\', 'a_c' LIKE 'a\\_c' ESCAPE '\\', 'a' NOT GLOB 'A', 'a' LIKE 'a' ESCAPE NULL",
+            r"SELECT 'a' LIKE 'A', 'abc' LIKE 'a\_c' ESCAPE '\', 'a_c' LIKE 'a\_c' ESCAPE '\', 'a' NOT GLOB 'A', 'a' LIKE 'a' ESCAPE NULL",
             "1, 0, 1, 1, NULL",
         ),
         ("SELECT id FROM m WHERE t LIKE '%1%' OR c GLOB 'A*'", "2; 5; 6; 7"),

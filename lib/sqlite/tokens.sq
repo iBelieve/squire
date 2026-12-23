@@ -258,8 +258,8 @@ fn toks(sql: Str) -> Result<List<Tok>, Str> {
 }
 
 test "tokens" {
-    assert_eq(toks("select \"a \"\"b\" , [c d]`e`")?, [
-        .Word("SELECT"), .Quoted("a \"b"), .Sign(","), .Quoted("c d"), .Quoted("e"), .End,
+    assert_eq(toks(r#"select "a ""b" , [c d]`e`"#)?, [
+        .Word("SELECT"), .Quoted(r#"a "b"#), .Sign(","), .Quoted("c d"), .Quoted("e"), .End,
     ])
     assert_eq(toks("'it''s' x'0aFF' 12 0x1F .5 1.e2 9223372036854775808")?, [
         .Constant(.Text("it's")), .Constant(.Blob(bytes([u8(10), 255]))), .Constant(.Integer(12)),

@@ -261,7 +261,7 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
     }
     if let Some(t) = table {
         if !self.with_rowid {
-            return Err("the \".\" operator prohibited in index expressions")
+            return Err(r#"the "." operator prohibited in index expressions"#)
         }
         if !same_name(t, self.name) {
             return Err(missing)
