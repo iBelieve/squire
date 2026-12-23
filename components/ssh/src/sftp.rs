@@ -21,8 +21,10 @@ use std::rc::Rc;
 /// The longest message to take. Clients send 32 KiB of a file at a time.
 const MAX_MESSAGE: usize = 256 * 1024;
 
-/// The most bytes of a file to answer with at a time.
-const MAX_READ: usize = 32 * 1024;
+/// The most bytes of a file to answer with at a time: what OpenSSH's server
+/// gives. A client that gets fewer than it asked for asks for the rest, which
+/// is out of order if it has asked for more meanwhile.
+const MAX_READ: usize = 255 * 1024;
 
 /// The most files and folders a client can have open.
 const MAX_OPEN: usize = 16;
@@ -168,15 +170,43 @@ struct Large<R> {
     /// What came last, from byte `start` of the file on.
     data: Vec<u8>,
     start: u64,
+    /// Why no more of it comes. Every read then fails, so that no client takes
+    /// what came for all of it.
+    failed: Option<String>,
 }
 
 impl<R: Reading> Large<R> {
+    /// Get the next part: false at the end.
+    async fn more(&mut self) -> Result<bool, Failure> {
+        let part = self.parts.next().await;
+        let came = self.start + self.data.len() as u64;
+        let result = match part {
+            Ok(Some(part)) if came + part.len() as u64 <= self.size => {
+                self.data.extend(part);
+                return Ok(true);
+            }
+            Ok(None) if came == self.size => return Ok(false),
+            // Another version of it than the one that was listed.
+            Ok(_) => "the file changed: try again".to_string(),
+            Err(e) => e,
+        };
+        self.failed = Some(result.clone());
+        Err(failure(result))
+    }
+
     /// The `length` bytes from `offset` on, or fewer at the end.
     async fn read(&mut self, offset: u64, length: usize) -> Result<&[u8], Failure> {
+        if let Some(why) = &self.failed {
+            return Err(failure(why.clone()));
+        }
         if offset < self.start {
             return Err(failure("a large file can only be read in order"));
         }
         if offset >= self.size {
+            // Once all of it came, this checks that nothing follows.
+            if self.start + self.data.len() as u64 == self.size {
+                self.more().await?;
+            }
             return Ok(&[]);
         }
         loop {
@@ -186,9 +216,8 @@ impl<R: Reading> Large<R> {
             if self.start == offset && self.data.len() >= length {
                 break;
             }
-            match self.parts.next().await.map_err(failure)? {
-                Some(part) => self.data.extend(part),
-                None => break,
+            if !self.more().await? {
+                break;
             }
         }
         Ok(&self.data[..self.data.len().min(length)])
@@ -485,6 +514,7 @@ impl<F: Files> Sftp<F> {
                             parts: self.files.read(&path).await.map_err(failure)?,
                             data: Vec::new(),
                             start: 0,
+                            failed: None,
                         }));
                     }
                     old_size = size;
@@ -493,6 +523,7 @@ impl<F: Files> Sftp<F> {
                 (None, size) => {
                     // Before the store sends it.
                     self.check_room(size)?;
+                    let _reserved = Held::new(&self.held, size as usize);
                     self.read(&path, size).await?
                 }
             };
@@ -572,6 +603,7 @@ impl<F: Files> Sftp<F> {
         }
         let part = file.data.drain(..count).collect();
         self.held.set(self.held.get() - count);
+        let _sent = Held::new(&self.held, count);
         file.passed_on += count as u64;
         // One that was removed goes nowhere.
         let Some(path) = &file.path else { return Ok(()) };
@@ -615,6 +647,7 @@ impl<F: Files> Sftp<F> {
             return Ok(());
         };
         self.held.set(self.held.get() - file.data.len());
+        let _sent = Held::new(&self.held, file.data.len());
         match file.path {
             Some(_) if file.is_broken => Err(failure("not saved: some of it is missing")),
             Some(_) if file.is_changed && file.has_old_rest() => Err(no_part()),
@@ -734,6 +767,28 @@ impl<F: Files> Sftp<F> {
         }
         let entries = self.files.entries(folder).map_err(failure)?;
         entries.into_iter().find(|e| e.name == *name).ok_or_else(no_file)
+    }
+}
+
+/// Bytes that are held while the store sends or takes them.
+struct Held {
+    all: Rc<Cell<usize>>,
+    count: usize,
+}
+
+impl Held {
+    fn new(all: &Rc<Cell<usize>>, count: usize) -> Held {
+        all.set(all.get() + count);
+        Held {
+            all: all.clone(),
+            count,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.set(self.all.get() - self.count);
     }
 }
 

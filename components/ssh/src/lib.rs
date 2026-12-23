@@ -402,6 +402,8 @@ async fn serve_files(login: &Rc<Login>, number: u32) -> Result<bool, String> {
         if input.is_empty() {
             return Ok(false);
         }
+        // There is room for more.
+        login.step();
         sftp.input(&input);
         loop {
             match sftp.answer().await {
