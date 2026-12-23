@@ -227,6 +227,55 @@ const none: List<Str> = []
 print(none.first())
 xs.insert(19, 1)
 ---
+// Taking items off the front, as from a queue.
+class Frame { name: Str }
+fn queue() {
+    var frames = [Frame { name: "a" }]
+    for name in ["b", "c", "d"] {
+        frames.push(Frame { name })
+        let first = frames.pop_first()
+        frames.push(Frame { name: first.name + first.name })
+        print(first.name, frames.len(), frames.iter().map(fn(f) { f.name }).to_list())
+    }
+    while frames.len() > 0 {
+        print(frames.pop_first().name)
+    }
+    frames.push(Frame { name: "again" })
+    print(frames.pop_first().name, frames.len())
+}
+queue()
+// Another name for the list keeps what it had.
+fn shared() {
+    let all = [[1], [2, 3], [4]]
+    var left = list(all)
+    print(left.pop_first())
+    var middle = left.pop_first()
+    middle.push(5)
+    print(all, left, middle)
+}
+shared()
+// So does one that only reads a field.
+class Line { var items: List<Int>, var data: Bytes }
+fn Line.take_first(self) -> Int { self.items.pop_first() + int(self.data.pop_first()) }
+fn Line.next(self) -> Int {
+    let items = self.items
+    let data = self.data
+    let first = self.take_first()
+    print(items, self.items, data, self.data)
+    first
+}
+let line = Line { items: [1, 2, 3], data: bytes("abc") }
+print(line.next(), line.next(), line.items)
+var small: List<U8> = [200, 7]
+print(small.pop_first(), small, small.pop_first(), small)
+print(small.pop_first())
+---
+var xs = [1, 2]
+fn shrink() { let _ = xs.pop_first() }
+for _ in xs {
+    shrink()
+}
+---
 var xs = [1, 2]
 xs.insert(-1, 0)
 ---

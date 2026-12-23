@@ -11,10 +11,10 @@
 // Its numbers are big-endian, unlike the rest of ext4's. Of its features
 // (checksums, wider block numbers, blocks not to be replayed) it uses none
 // to write, but can replay a journal that Linux wrote with them.
-use @/blocks/Blocks
+use @/blocks/{BlockNumber, Blocks}
 use @/checksum/{NOTHING, crc32c, sum_without}
-use @/superblock/{START, SIZE, damaged_superblock, recovering}
-use disk/{Disk, read_bytes}
+use @/superblock/{START, SIZE, damaged_superblock, place_of_start, recovering}
+use disk/{Disk, SECTOR, read_bytes}
 
 /// What each of its own blocks starts with.
 record Header be {
@@ -113,8 +113,10 @@ pub const MAX_JOURNAL = 500_000
 
 pub class Journal {
     /// Where each of its blocks is on the disk.
-    places: List<Int>,
+    places: List<BlockNumber>,
     first: Int,
+    /// The size of each.
+    size: Int,
     uuid: Bytes,
     /// Its first block.
     var log: Bytes,
@@ -128,13 +130,13 @@ pub class Journal {
     var broken: Bool,
     invariant first > 0 && first < places.len()
     // The smallest block of ext4.
-    invariant log.len() >= 1024
+    invariant size >= 1024 && size <= 32768 && size % SECTOR == 0 && log.len() == size
 }
 
 /// The journal in the blocks `places`, after finishing what a crash left in
 /// it. If the superblock on the disk is not `sound`, that has to give it a new
 /// one. It still says that there may be something to replay, until `rest`.
-pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>, sound: Bool) -> Result<Journal, Str> {
+pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<BlockNumber>, sound: Bool) -> Result<Journal, Str> {
     if places.len() < 2 {
         return damaged()
     }
@@ -147,8 +149,9 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>, sound: Bo
         return damaged()
     }
     let journal = Journal {
-        places: places.iter().take(length).to_list(),
+        places: places[0..length],
         first: first,
+        size: blocks.size,
         uuid: raw[0x30..0x40],
         log: bytes(raw),
         sequence: log.sequence,
@@ -167,19 +170,20 @@ fn needs_repair<T>() -> Result<T, Str> {
     Err("the file system's journal is damaged: let e2fsck repair it")
 }
 
-fn read_block<D: Disk>(blocks: Blocks<D>, number: Int) -> Result<Bytes, Str> {
+fn read_block<D: Disk>(blocks: Blocks<D>, number: Int) -> Result<Bytes, Str>
+    requires number >= 0
+    ensures Ok(data) => data.len() == blocks.size
+{
     read_bytes(blocks.disk, start: number * blocks.size, count: blocks.size)
 }
 
 /// How many tags fit in a block: the first has a UUID after it.
 fn Journal.tags_per_block(self) -> Int {
-    (self.log.len() - Header.size() - UUID_SIZE) / Tag.size()
+    (self.size - Header.size() - UUID_SIZE) / Tag.size()
 }
 
 /// The most blocks a transaction can change.
-pub fn Journal.capacity(self) -> Int
-    ensures result >= 0 && result < self.places.len()
-{
+pub fn Journal.capacity(self) -> Int {
     // All but the block that ends it, less a block of tags for so many.
     let most = self.places.len() - self.first - 1
     let per_block = self.tags_per_block() + 1
@@ -206,7 +210,9 @@ fn Journal.write_empty<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
 
 /// Say on the disk whether the journal has changes to replay: `raw` is the
 /// superblock as it is, or will be.
-fn write_superblock<D: Disk>(blocks: Blocks<D>, own raw: Bytes, replay: Bool) -> Result<Nil, Str> {
+fn write_superblock<D: Disk>(blocks: Blocks<D>, own raw: Bytes, replay: Bool) -> Result<Nil, Str>
+    requires raw.len() == SIZE
+{
     blocks.queue(START, recovering(raw, 0, replay))
 }
 
@@ -234,10 +240,10 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
 
     // 1. The blocks go to the journal, and the superblock says to look in
     // it. The journal still says that it has nothing.
-    let (home, at) = (START / size, START % size)
+    let (home, at) = place_of_start(size)
     if blocks.changed.contains_key(home) {
         // Its copy says so too: who finishes this may be cut short as well.
-        blocks.put(home, recovering(bytes(blocks.changed[home]), at, true))
+        blocks.put(home, recovering(blocks.superblock()?, at, true))
     }
     let end = self.write_blocks(blocks, numbers)?
     write_superblock(blocks, bytes(superblock), true)?
@@ -324,7 +330,8 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, 
     let features = if log.kind == LOG_2 { Features.from_bytes(self.log, 0)? } else { NO_FEATURES }
     if log.start != 0 {
         let found = self.ended(blocks, int(log.start), self.form(features)?)?
-        if !sound && !found.copies.iter().any(fn(copy) { copy.to == START / blocks.size }) {
+        let (home, _) = place_of_start(blocks.size)
+        if !sound && !found.copies.iter().any(fn(copy) { copy.to == home }) {
             return damaged_superblock()
         }
         self.put_back(blocks, found)?
@@ -378,9 +385,10 @@ fn Journal.put_back<D: Disk>(self, blocks: Blocks<D>, found: Ended) -> Result<Ni
         if copy.escaped {
             data.set_be(0, MAGIC)
         }
-        if copy.to == START / blocks.size {
+        let (home, at) = place_of_start(blocks.size)
+        if copy.to == home {
             // Until all blocks are where they belong.
-            data = recovering(data, START % blocks.size, true)
+            data = recovering(data, at, true)
         }
         blocks.queue(copy.to * blocks.size, data)?
     }
@@ -437,7 +445,7 @@ record Copy {
     sum: Option<Sum>,
     /// The transaction it is of: they count from 1.
     transaction: Int,
-}
+} where from >= 0 && to >= 0
 
 /// What transactions that have an end say.
 record Ended {
@@ -479,35 +487,38 @@ fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int, form: Form) -> Re
             }
             break
         }
-        if header.kind == TAGS {
-            for tag in form.tags_in(raw, self.sequence)? {
-                if !blocks.has(start: tag.to, count: 1) && tag.to != START / blocks.size {
-                    return damaged()
+        match header.kind {
+            TAGS => {
+                for tag in form.tags_in(raw, self.sequence)? {
+                    if !blocks.has(start: tag.to, count: 1) && tag.to != place_of_start(blocks.size).0 {
+                        return damaged()
+                    }
+                    copies.push(Copy { from: at, transaction: transaction, ..tag })
+                    at = self.after(at)
+                    left -= 1
                 }
-                copies.push(Copy { from: at, transaction: transaction, ..tag })
-                at = self.after(at)
-                left -= 1
             }
-        } else if header.kind == REVOKED {
-            for block in form.revoked_in(raw)? {
-                revokes.insert(block)
+            REVOKED => {
+                for block in form.revoked_in(raw)? {
+                    revokes.insert(block)
+                }
+                if revokes.len() + revoked.len() > MAX_REVOKED {
+                    return needs_repair()
+                }
             }
-            if revokes.len() + revoked.len() > MAX_REVOKED {
-                return needs_repair()
+            END => {
+                for copy in copies {
+                    ended.push(copy)
+                }
+                for block in revokes.iter() {
+                    revoked.insert(block, transaction)
+                }
+                copies = []
+                revokes = Set()
+                transaction += 1
+                self.sequence = self.sequence.wrapping_add(1)
             }
-        } else if header.kind == END {
-            for copy in copies {
-                ended.push(copy)
-            }
-            for block in revokes.iter() {
-                revoked.insert(block, transaction)
-            }
-            copies = []
-            revokes = Set()
-            transaction += 1
-            self.sequence = self.sequence.wrapping_add(1)
-        } else {
-            break
+            _ => break,
         }
     }
     Ok(Ended { copies: ended, revoked: revoked })

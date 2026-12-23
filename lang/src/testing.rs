@@ -51,9 +51,10 @@
 //! that comes along with it (`Buffer`, with a device whose queues take
 //! them). Each function must be as the interface has it, with the names
 //! calls give; the interface's defaults are its own. It can leave
-//! some out, and calling one of those fails the test. Its `let`s and
-//! `var`s are the file's, for tests to set and look at, and start anew for
-//! each test, before the file's own `let`s, which can call the fake. A
+//! some out, and calling one of those fails the test. Its `const`s, `let`s
+//! and `var`s are the file's, for tests to set and look at, and start anew
+//! for each test, before the file's own `let`s, which can call the fake. So
+//! what they start as can use the file's `const`s, but none of its `let`s. A
 //! function the interface does not have (`fn answer`) is a helper for the
 //! tests, `Clock.answer(...)`. An async function's fake lets other tasks run
 //! before it starts, as a call to another component does.
@@ -85,6 +86,7 @@ use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, own_name};
+use crate::prove::Proofs;
 use crate::risk::{Risk, Taken};
 use crate::types::Ty;
 use crate::value::Value;
@@ -155,23 +157,51 @@ fn why_unset(unset: &[(Rc<str>, String)], message: &str) -> Option<String> {
     Some(why.clone())
 }
 
+/// A program or a library, checked: the prelude and its code.
+fn program(source: &Source) -> Result<(Checker, Vec<Block>), String> {
+    let (mut checker, prelude) = Checker::new();
+    source
+        .read_for(&mut checker, &HashSet::new())
+        .map_err(|wrong| source.locate(wrong.message()))?;
+    let checked = source
+        .check(&mut checker, None, false)
+        .map_err(|refusal| source.locate(refusal.message()))?;
+    crate::comptime::build(
+        &mut checker,
+        &[&prelude.block, &checked.block],
+        Some(source.embed()),
+    )
+    .map_err(|e| source.locate(format!("type error: {e}")))?;
+    Ok((checker, vec![prelude.block, checked.block]))
+}
+
+/// The contracts of a program or a library, and which of them compiled code
+/// does not check. A program that uses a library calls what it has marked
+/// `pub`; tests are left out.
+pub fn proofs(source: &Source) -> Result<Proofs, String> {
+    let (checker, blocks) = program(source)?;
+    Ok(crate::compile::proofs(
+        &checker,
+        &blocks,
+        &crate::diag::public(&blocks[1]),
+    ))
+}
+
+/// The same of a world's file.
+pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
+    let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
+    Ok(crate::compile::proofs(
+        &checked.checker,
+        &checked.blocks,
+        &desc.called_by_glue(),
+    ))
+}
+
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
-        let (mut checker, prelude) = Checker::new();
-        source
-            .read_for(&mut checker, &HashSet::new())
-            .map_err(|wrong| source.locate(wrong.message()))?;
-        let checked = source
-            .check(&mut checker, None, false)
-            .map_err(|refusal| source.locate(refusal.message()))?;
-        crate::comptime::build(
-            &mut checker,
-            &[&prelude.block, &checked.block],
-            Some(source.embed()),
-        )
-        .map_err(|e| source.locate(format!("type error: {e}")))?;
-        Ok(Suite::new(source, checker, vec![prelude.block, checked.block]))
+        let (checker, blocks) = program(source)?;
+        Ok(Suite::new(source, checker, blocks))
     }
 
     /// The tests of a world's file.

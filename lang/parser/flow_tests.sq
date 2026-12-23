@@ -213,3 +213,56 @@ test "matches, conditions and loops, one input after another" {
         ],
     ])
 }
+
+test "consts in patterns" {
+    all_answer([
+        ("const A: U8 = 2\nconst B = u8(5) + 1\nfn f(n: U8) -> Int {{ match n {{ A | B => 1, _ => 0 }} }}", "A: U8; B: U8; f: fn(U8) -> Int"),
+        ("const ON = true\nfn f(b: (Bool, Int)) -> Int {{ match b {{ (ON, n) => n, (false, _) => 0 }} }}", "ON: Bool; f: fn((Bool, Int)) -> Int"),
+        ("const ON = true\nfn f(b: Bool) -> Int {{ match b {{ ON => 1 }} }}", "2:34: this match does not cover false: add an arm for it"),
+        ("const N = 9\nfn f(n: Int) -> Int {{ match n {{ ..9 => 0, N => 1, 10.. => 2 }} }}", "N: Int; f: fn(Int) -> Int"),
+        ("const N = 10\nfn f(n: Int) -> Int {{ match n {{ ..9 => 0, N => 1, _ => 2 }} }}", "2:33: ..9 leaves out 9, and no arm has it, though one starts at 10: write ..=9, or give 9 an arm"),
+        ("const A = 'a'\nfn f(n: U8) -> Bool {{ n is A }}\nfn g(s: Str) -> Bool {{ s is A }}", "3:29: the pattern A is a const of type U8, but this matches a Str"),
+        ("record P {{ x: Int }}\nfn f(p: P) -> Int {{ match p {{ P => 1 }} }}", "2:31: P is a type, not a const: a pattern of one has its fields, like P {{ .. }}"),
+        ("enum C {{ Red, Blue }}\nfn f(c: C) -> Int {{ match c {{ Red => 1, _ => 2 }} }}", "2:31: Red is not defined: the case of C is .Red, or C.Red where nothing says its type"),
+        ("fn f(N: Int, n: Int) -> Bool {{ n is N }}", "1:37: N is not a const, so it cannot be a pattern: use a condition, like x if x == N (in a pattern, a name with a capital is a const, and a new name starts with a small letter)"),
+    ])
+}
+
+test "consts whose value a match does not know" {
+    let unknown = fn(at: Str) {
+        "{at}: a match has to know what A is before the program runs, so a const in a pattern is a number, a character, a Str or a Bool, worked out with no function and no shift: use a condition, like x if x == A"
+    }
+    all_answer([
+        ("fn g() -> Int {{ 1 }}\nconst A = g()\nfn f(n: Int) -> Bool {{ n is A }}", unknown("3:29")),
+        ("const A = [1]\nfn f(n: List<Int>) -> Bool {{ n is A }}", unknown("2:35")),
+        ("const A = 1.5\nfn f(n: Float) -> Bool {{ n is A }}", unknown("2:31")),
+    ])
+}
+
+test "a const that a match knows keeps its value" {
+    all_follow([
+        [
+            ("const A = 1", "A: Int"),
+            ("fn f(n: Int) -> Bool {{ n is A }}", "f: fn(Int) -> Bool"),
+            ("fn g(n: Int) -> Bool {{ n == A }}", "g: fn(Int) -> Bool"),
+            ("const A = 1", "A: Int"),
+            ("const A = 2", "1:1: A would have another value, but f uses it: redefine it too, in the same input"),
+            ("const A = 2\nfn f(n: Int) -> Bool {{ n is A }}", "A: Int; f: fn(Int) -> Bool"),
+        ],
+        [
+            ("const A = 1", "A: Int"),
+            ("1 is A", "Bool"),
+            ("let b = 1 is A", "b: Bool"),
+            ("fn f(n: Int) -> Bool {{ n is A }}\nconst A = 2", "1:29: A is defined again further down, so this match cannot tell which of its values to fit: define it before this"),
+            ("2 is A\nlet A = 2", "1:6: A is defined again further down, so this match cannot tell which of its values to fit: define it before this"),
+            ("const A = 2", "A: Int"),
+            ("2 is A", "Bool"),
+        ],
+        [
+            ("const A = 1", "A: Int"),
+            ("resource File {{ fd: Int }}", "resource File"),
+            ("fn keep<T>(own t: T, n: Int) -> T {{ if n is A {{ return t }}; t }}", "keep: fn<T>(T, Int) -> T"),
+            ("fn f(own a: File) -> File {{ keep(a, 1) }}", "f: fn(File) -> File"),
+        ],
+    ])
+}

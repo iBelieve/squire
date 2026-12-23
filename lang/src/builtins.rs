@@ -8,7 +8,7 @@ use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::Width;
-use crate::value::{Floats, Held, Value, compare, copied, float_plain, hash, quote};
+use crate::value::{Floats, Held, Value, compare, copied, float_plain, graft, hash, quote};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -63,7 +63,15 @@ pub fn owns(name: &str, i: usize) -> bool {
 pub fn changes(name: &str) -> bool {
     matches!(
         name,
-        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+        "push"
+            | "insert"
+            | "pop"
+            | "pop_first"
+            | "push_str"
+            | "push_bytes"
+            | "set_be"
+            | "set_le"
+            | "set_bytes"
     )
 }
 
@@ -392,6 +400,34 @@ pub const BUILTINS: &[Builtin] = &[
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),
             },
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "pop_first",
+        // As insert, it charges for the items it moves.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        compile: compiled::pop_first,
+        doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
+        run: |interp, args| match &args[0] {
+            Value::List(items) => {
+                items.changeable()?;
+                if items.borrow().is_empty() {
+                    return Err("the list is empty".into());
+                }
+                interp.charge_builtin(items.borrow().len())?;
+                Ok(items.change().remove(0))
+            }
+            Value::Bytes(bytes) => {
+                if bytes.borrow().is_empty() {
+                    return Err("the Bytes are empty".into());
+                }
+                interp.charge_builtin(bytes.borrow().len())?;
+                let byte = Rc::make_mut(&mut bytes.borrow_mut()).remove(0);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
             _ => Err("bad argument".into()),
         },
     },
@@ -879,6 +915,36 @@ pub const BUILTINS: &[Builtin] = &[
             let hash = hash(&args[0], &mut work)?;
             interp.charge_builtin(work)?;
             Ok(Value::Int(hash))
+        },
+    },
+    Builtin {
+        name: "__key_order",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::key_order,
+        doc: "x.__key_order(y) -> Int   below 0, 0 or above 0: an order for a Map's keys, whatever their type",
+        run: |interp, args| {
+            let mut work = 0;
+            let order = compare(&args[0], &args[1], Floats::Placed, &mut work);
+            interp.charge_builtin(work)?;
+            Ok(Value::Int(order.ok_or("these keys have no order")? as i64))
+        },
+    },
+    Builtin {
+        name: "__graft",
+        walks: false,
+        method: false,
+        effect: Does::Changes,
+        compile: compiled::graft,
+        doc: "__graft(tree, path, number)    put an entry in a Map's tree",
+        run: |_, args| {
+            let [Value::List(tree), Value::Int(path), Value::Int(number)] = &args[..] else {
+                return Err("bad argument".into());
+            };
+            tree.changeable()?;
+            graft(&mut tree.change(), *path, *number);
+            Ok(Value::Nil)
         },
     },
     Builtin {

@@ -240,3 +240,68 @@ for i in 0..1000 {
 }
 let sorted = many.sort()
 print((1..1000).iter().all(fn(i) { sorted[i - 1] < sorted[i] }), many.sort_by(fn(x) { x.0 })[0..40])
+---
+// Keys picked to have one hash, or to go to one place, of every type a key
+// can have: the map finds each, however many there are. The numbers are
+// checked against a list.
+record Point { x: Int, y: Int }
+enum Shape { Dot(Point), Named(Str), Nothing }
+fn check<K: Hash>(what: Str, keys: List<K>) -> Nil {
+    var m = Map()
+    // Each key's value, or -1 when the map should not have it.
+    var held = keys.iter().map(fn(_k) { -1 }).to_list()
+    // All go in, then some come out or change.
+    var random = 1
+    for step in 0..190 {
+        random = (random * 1103515245 + 12345) % 2147483648
+        let i = if step < keys.len() { step } else { random / 65536 % keys.len() }
+        if step >= keys.len() && random / 1024 % 2 == 0 {
+            let had = m.remove(keys[i])
+            assert(had == (if held[i] < 0 { None } else { Some(held[i]) }), "remove")
+            held[i] = -1
+        } else {
+            m[keys[i]] = step
+            held[i] = step
+        }
+    }
+    for i in 0..keys.len() {
+        assert(m.get(keys[i]).unwrap_or(-1) == held[i], "get {i}")
+        assert(m.contains_key(keys[i]) == (held[i] >= 0), "contains_key {i}")
+    }
+    // The same in another order, so in another tree.
+    var other = Map()
+    for i in keys.iter().enumerate().map(fn(p) { keys.len() - 1 - p.0 }) {
+        if held[i] >= 0 {
+            other[keys[i]] = held[i]
+        }
+    }
+    assert(m == other && other == m && m == m.copy(), "equal")
+    let (key, value) = m.iter().to_list()[0]
+    other[key] = value + 1
+    assert(m != other, "not equal")
+    print(what, keys.len(), m.len(), m.values().sum())
+}
+// Ints that go to one place in a table of 256.
+check("Int", (0..40000).iter().filter(fn(i) { i.hash() & 255 == 7 }).take(90).to_list())
+// (a, b) hashes a, and mixes b into that: these all have one hash.
+fn same<T: Hash>(xs: List<T>) -> List<(T, Int)> {
+    xs.iter().map(fn(x) { (x, x.hash() ^ 5) }).to_list()
+}
+let several = (0..90).iter().to_list()
+check("(Int, Int)", same(several))
+check("U64", same(several.iter().map(fn(i) { 0xffff_ffff_ffff_ffff - u64(i) }).to_list()))
+check("S32", same(several.iter().map(fn(i) { s32(i - 50) }).to_list()))
+let narrow = several.iter().map(fn(i) {
+    let held: Result<U8, S8> = if i % 2 == 0 { Ok(u8(i)) } else { Err(s8(-i)) }
+    (u16(i / 50), s16(-(i / 20)), u32(i / 10), held)
+}).to_list()
+check("the other integers", same(narrow))
+check("Char", same(several.iter().map(fn(i) { char(i * 500) }).to_list()))
+check("Str", same(several.iter().map(fn(i) { "k{i}" }).to_list()))
+check("Range", same(several.iter().map(fn(i) { i / 10..i }).to_list()))
+check("Nil and Bool", same(several.iter().map(fn(i) { (nil, i % 2 == 0, i) }).to_list()))
+check("Option", same(several.iter().map(fn(i) { if i == 0 { None } else { Some(i) } }).to_list()))
+check("record", same(several.iter().map(fn(i) { Point { x: i % 9, y: i } }).to_list()))
+check("enum", same([Shape.Nothing] + several.iter().map(fn(i) {
+    if i % 2 == 0 { Shape.Dot(Point { x: i % 9, y: i }) } else { Shape.Named("{i}") }
+}).to_list()))

@@ -15,7 +15,7 @@ use @/own/collection
 let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
 
 /// Their methods that only their other methods call: they could break what the class keeps true.
-let COLLECTION_OWN = ["Map.at", "Map.entry_of", "Map.place", "Map.rebuild"]
+let COLLECTION_OWN = ["Map.at", "Map.code", "Map.entry_of", "Map.place", "Map.rebuild", "Map.search"]
 
 /// What the code made for a world's imports calls: `__host(import, owns, args...)`.
 let HOST = "__host"
@@ -227,12 +227,12 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
 }
 
 /// Fail if a resource is passed to a built-in that would keep or copy it: only print, str and drop take one, and len,
-/// push, insert and pop a list of them.
+/// push, insert, pop and pop_first a list of them.
 fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
     if types.iter().any(fn(ty) { self.resolve(ty) is .Iter { .. } }) {
         return Err("{name} cannot take an Iter: use its items, like it.to_list()")
     }
-    let takes_list = ["len", "push", "insert", "pop"].contains(name) && types.len() > 0 && self.resolve(types[0]) is .List(_) | .Var(_)
+    let takes_list = ["len", "push", "insert", "pop", "pop_first"].contains(name) && types.len() > 0 && self.resolve(types[0]) is .List(_) | .Var(_)
     if ["print", "str", "drop"].contains(name) || takes_list {
         return Ok(nil)
     }

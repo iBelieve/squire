@@ -51,9 +51,14 @@ let receiving = queues.pop()
 
 let mac_address = read_mac()
 
-// Transmit buffers allocated so far, at most `QUEUE_SIZE`: the card has
-// them, or is done with them and they wait in its queue for `free_buffer`.
-var allocated = 0
+// Transmit buffers allocated so far: the card has them, or is done with them
+// and they wait in its queue for `free_buffer`.
+class Allocated {
+    var count: Int,
+    invariant 0 <= count && count <= QUEUE_SIZE
+}
+
+let allocated = Allocated { count: 0 }
 
 // Frames that `arrival` took from the card, for the next `receive`.
 var held: List<Bytes> = []
@@ -133,25 +138,22 @@ fn mac_text() -> Str {
 
 // A buffer to send a frame in: one the card is done with, or a new one, or
 // none if the card has all there may be.
-fn free_buffer() -> Result<Option<Buffer>, Str>
-    ensures allocated <= QUEUE_SIZE
-{
+fn free_buffer() -> Result<Option<Buffer>, Str> {
     if let Some(used) = transmitting.poll() {
         return Ok(Some(buffer_of(used)))
     }
-    if allocated == QUEUE_SIZE {
+    if allocated.count >= QUEUE_SIZE {
         return Ok(None)
     }
     let buffer = Dma.allocate(BUFFER)?
-    allocated += 1
+    allocated.count += 1
     Ok(Some(buffer))
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
-fn buffer_of(own used: Used) -> Buffer
-    requires used.buffers.len() == 1
-{
+fn buffer_of(own used: Used) -> Buffer {
     var buffers = used.buffers
+    assert(buffers.len() == 1, "the card gave back a chain it was not given")
     buffers.pop()
 }
 
@@ -225,12 +227,11 @@ fake Device {
         if (writes && incoming.len() == 0) || (!writes && !works) {
             return None
         }
-        var chain = self.chains.pop()
+        var chain = self.chains.pop_first()
         let part = chain.pop()
         var written = 0
         if writes {
-            let frame = bytes(incoming[0])
-            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            let frame = incoming.pop_first()
             part.buffer.bytes.set_bytes(0, frame)
             written = frame.len()
         } else {

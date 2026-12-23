@@ -131,6 +131,7 @@ fn Checker.trial(self) -> Checker {
     trial.private = self.private.copy()
     trial.optional = self.optional.copy()
     trial.faked = self.faked.copy()
+    trial.consts = self.consts.copy()
     trial.in_prelude = self.in_prelude
     trial.is_trial = true
     trial

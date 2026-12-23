@@ -9,6 +9,7 @@
 //! makes one.
 
 use super::{Encoded, Problem, Refusal, Sources, World};
+use crate::compile::Profile;
 use crate::lexer::SyntaxError;
 use crate::package::Source;
 use std::cell::{Cell, RefCell};
@@ -52,6 +53,10 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("checks.sq", include_str!("../../parser/checks.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    (
+        "const_patterns.sq",
+        include_str!("../../parser/const_patterns.sq"),
+    ),
     ("consts.sq", include_str!("../../parser/consts.sq")),
     ("covers.sq", include_str!("../../parser/covers.sq")),
     ("data_files.sq", include_str!("../../parser/data_files.sq")),
@@ -288,7 +293,8 @@ fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, Stri
             .map_err(|e| format!("{e:#}"))?;
         let source = Source::of_files("lang/parser", FILES)?;
         let (wit, world, desc, names) = crate::wit::world_in(source, wit, &[])?;
-        let mut core = crate::compile::world_module(&desc, &names).map_err(|e| desc.source.locate(e))?;
+        let mut core = crate::compile::world_module(&desc, &names, Profile::Release)
+            .map_err(|e| desc.source.locate(e))?;
         if plain {
             core = crate::compile::plain::plain(&core)?;
         }

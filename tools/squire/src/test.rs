@@ -41,7 +41,7 @@ const FUEL: u64 = 50_000_000_000;
 const MAX_PRINTED: usize = 16 << 20;
 
 /// The stack tests run on: the interpreter recurses deeply.
-const STACK: usize = 256 << 20;
+pub(crate) const STACK: usize = 256 << 20;
 
 pub fn run(options: Options, only: Option<String>) -> ExitCode {
     let tests = programs(&options.files)
@@ -213,7 +213,7 @@ fn test_file(
 ) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
-    if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
+    if let Err(errors) = checked_source(&source, &options.wit, false).map_err(in_file)? {
         totals.broken += 1;
         shown(&source, &errors, options.json).for_each(show);
         return Ok(());
@@ -706,6 +706,16 @@ mod tests {
         }
     }
 
+    /// A fake's vars can use the file's consts, wherever they are, and its own.
+    #[test]
+    fn fakes_use_consts() {
+        let fakes = "fn twice(n: U64) -> U64 { n * 2 }\nfake Clock {\n    var time = twice(FIRST) + STEP\n    var names = list(NAMES)\n    const STEP = u64(5)\n    fn now() -> U64 { time += STEP; time }\n}\nconst FIRST = u64(100)\nconst NAMES = [\"a\"]\n";
+        let test = "test \"t\" {\n    names.push(\"b\")\n    assert_eq((start, NAMES.len(), names.len()), (FIRST * 2 + STEP * 2, 1, 2))\n}\ntest \"anew\" { assert_eq(names, NAMES) }\n";
+        for source in [format!("{EGRESS}{fakes}{test}"), format!("{test}{fakes}{EGRESS}")] {
+            assert_eq!(run(with_egress(&source)), ["ok    : t", "ok    : anew"]);
+        }
+    }
+
     /// What is wrong with a fake, each at its place.
     #[test]
     fn a_fake_is_held_to_its_interface() {
@@ -718,10 +728,15 @@ mod tests {
                 .collect()
         };
         assert_eq!(errors(EGRESS), Vec::<String>::new());
-        // A fake holds no consts, so its data lets are not asked to be ones.
-        let stepping = "fake Clock {\n    let step: U64 = 500\n    fn now() -> U64 { step }\n}";
-        assert_eq!(errors(&format!("{EGRESS}{stepping}")), Vec::<String>::new());
         for (fake, want) in [
+            (
+                "fake Clock {\n    let step: U64 = 500\n    fn now() -> U64 { step }\n}",
+                "2:5[use-const]: step is data fixed before the program runs, so it is a const: const step = ...",
+            ),
+            (
+                "fake Clock {\n    const STEP: U64 = 500\n    fn now() -> U64 { STEP }\n}\nfn f() { print(STEP) }",
+                "5:16[undefined]: STEP is not defined",
+            ),
             (
                 "fake Clock {\n    fn now() -> Int { 1 }\n}",
                 "2:5[fake]: the interface has Clock.now : fn() -> U64, not fn() -> Int",
@@ -748,7 +763,7 @@ mod tests {
             ),
             (
                 "fake Clock {\n    print(1)\n}",
-                "2:5[syntax]: a fake holds what stands in for the interface: functions, types, and the lets and vars they use",
+                "2:5[syntax]: a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use",
             ),
             (
                 "fn f() { fake Clock { } }",

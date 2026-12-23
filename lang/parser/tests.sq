@@ -275,6 +275,8 @@ test "what is wrong with a let" {
         ("pub impl A for B {{}}", "1:5: an impl's methods can be called wherever the type is: it takes no pub"),
         ("pub 5", "1:5: expected what pub marks: fn, let, const, record, class, resource, enum, trait or type, found 5"),
         ("fn f() {{ const X = 1 }}", "1:10: a const is defined at the top level: inside a block, use let"),
+        ("fake A {{ const X = 1; fn f() {{ const Y = 1 }} }}", "1:32: a const is defined at the top level: inside a block, use let"),
+        ("fake A {{ const X = 1 }}; test \"t\" {{ const Y = 1 }}", "1:36: a const is defined at the top level: inside a block, use let"),
         ("fn f() {{ comptime assert(x, \"x\") }}", "1:10: comptime assert goes at the top level: inside a block, use assert"),
         ("comptime assert", "1:10: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
@@ -428,7 +430,7 @@ test "what is wrong with a function" {
         ("fake A {{}}\nfake A {{}}", "2:1: the file has two fakes of A: one is on line 1"),
         (
             "fake A {{ print(1) }}",
-            "1:10: a fake holds what stands in for the interface: functions, types, and the lets and vars they use",
+            "1:10: a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use",
         ),
     ])
 }
@@ -464,11 +466,12 @@ test "what is wrong with code" {
         ("match a {{}}", "1:11: a match needs at least one arm: pattern => value..."),
         ("match a {{ 5 }}", "1:13: expected =>, found }}"),
         ("match a {{ 5 => }}", "1:16: expected an expression, found }}"),
-        ("match a {{ Red => 5 }}", "1:11: in a pattern, a case has a dot before its name: .Red"),
+        ("match a {{ Red(x) => 5 }}", "1:11: in a pattern, a case has a dot before its name: .Red"),
+        ("match a {{ LOW.. => 5 }}", "1:14: a range in a pattern is between two values that are written out, not a const's: use a condition, like n if n >= LOW"),
         ("match a {{ - => 5 }}", "1:16: expected a number after -, found 5"),
         (
             "match a {{ + => 5 }}",
-            "1:11: expected a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a name, a tuple or _), found +",
+            "1:11: expected a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a const, a name, a tuple or _), found +",
         ),
         ("match a {{ (b) => 5 }}", "1:15: a tuple pattern has two or more parts, like (a, _)"),
         ("match a {{ -5..b => 5 }}", "1:15: expected =>, found b"),

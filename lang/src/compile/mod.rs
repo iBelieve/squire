@@ -67,6 +67,7 @@ mod wit_stream;
 
 use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
+use crate::prove::Proofs;
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -76,6 +77,17 @@ use std::rc::Rc;
 use wasm_encoder::{
     ArrayType, CompositeInnerType, FieldType, GlobalType, HeapType, RefType, StorageType, StructType, ValType,
 };
+
+/// What compiled code does with the contracts in it (`requires`, `ensures`,
+/// `where` and `invariant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Check each as the program runs. The compiler is quick.
+    Debug,
+    /// Leave out those that the prover ([`crate::prove`]) shows to be true,
+    /// and refuse one that is never true somewhere. That takes longer.
+    Release,
+}
 
 /// Compile `source` to a component in the `squire:console/app` world: its
 /// `run` runs the program, printing through the console.
@@ -91,12 +103,13 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// A `todo()` in it compiles (and fails when it runs), except in CI
 /// ([`crate::diag::in_ci`]), which refuses it.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
-    build(source, crate::diag::in_ci())
+    build(source, crate::diag::in_ci(), true)
 }
 
 /// Compile `source` as [`module`] does; with `refuse_todo`, a `todo()`
-/// in it is an error.
-pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
+/// in it is an error, and with `refuse_mistakes`, a contract that is never
+/// true somewhere, which the tests make on purpose to see it fail.
+pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`), which squire-mkimage compiles.
     // Here, a program is its top-level code.
@@ -130,7 +143,10 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let mut c = Compiler::new(&checker, &[&prelude.block, &program]);
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some(&[]));
+    if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
     c.program(&program)?;
     c.m.finish(true)
 }
@@ -142,6 +158,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
 pub fn world_module(
     desc: &crate::module::Descriptor,
     names: &crate::module::CoreNames,
+    profile: Profile,
 ) -> Result<Vec<u8>, String> {
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
@@ -154,7 +171,12 @@ pub fn world_module(
         return Err(error);
     }
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let mut c = Compiler::new(checker, &blocks);
+    let roots = desc.called_by_glue();
+    let prove = (profile == Profile::Release).then_some(&roots[..]);
+    let mut c = Compiler::new(checker, &blocks, prove);
+    if let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
     // The imports first: the file's top-level code may call them. These are
     // each exported resource's intrinsics.
     let mut intrinsics = HashMap::new();
@@ -286,6 +308,14 @@ pub fn world_module(
     c.m.finish(false)
 }
 
+/// The contracts of the last of `blocks` (all checked by `checker`, which
+/// recorded them), and those that compiled code does not check. `roots` are
+/// the functions that other code calls.
+pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
+    let all: Vec<&Block> = blocks.iter().collect();
+    Compiler::new(checker, &all, Some(roots)).proofs
+}
+
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
 /// them) to run its `tests`: a core module like a program's ([`module`]),
 /// but instead of `run` it exports [`test_export`]`(i)` for each test,
@@ -302,7 +332,7 @@ pub(crate) fn test_module(
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, &all);
+    let mut c = Compiler::new(checker, &all, None);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -516,6 +546,8 @@ pub struct Compiler<'a> {
     /// tag and what they hold (see [`Compiler::constant_case`]).
     constant_cases: HashMap<(u32, i32, Constant), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
+    /// The contracts that cannot fail, which are not checked.
+    pub proofs: Proofs,
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
@@ -534,7 +566,9 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(checker: &'a Checker, blocks: &[&'a Block]) -> Compiler<'a> {
+    /// With `prove`, the functions that other code calls, compiled code does
+    /// not check the contracts that are proved.
+    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<&[Rc<str>]>) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -594,8 +628,12 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
+        let proofs = prove.map_or_else(Proofs::default, |roots| {
+            crate::prove::prove(checker, &fns, &prelude, blocks, roots)
+        });
         Compiler {
             checker,
+            proofs,
             m: ModuleBuilder::default(),
             fns,
             prelude,
@@ -1008,7 +1046,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Fail if the prover left the function `name` out, taking it for one that
+    /// nothing calls.
+    pub fn expected(&self, name: &str) -> Result<(), String> {
+        match self.proofs.covers(&self.fns[name]) {
+            true => Ok(()),
+            false => Err(format!("the prover did not expect a call of {name}")),
+        }
+    }
+
     fn generate(&mut self, job: Job) -> Result<(), String> {
+        self.expected(&job.name)?;
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);
@@ -1644,7 +1692,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// What `Side.cases().len()` or `Side.Word.index()` gives, if `e` is one: the
 /// definition of the enum says it.
