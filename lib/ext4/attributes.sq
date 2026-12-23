@@ -2,6 +2,7 @@
 // They are in the rest of its inode, and in a block of their own when they
 // do not all fit there. In both, entries with the names come first, up to
 // four zero bytes, and say where their values are.
+use @/checksum/{crc32c, sum_without}
 
 /// An extended attribute, such as `user.squire.labels`.
 pub record Attribute {
@@ -96,6 +97,17 @@ record BlockHeader le {
     magic: U32 at 0
     files: U32 at 4
     blocks: U32 at 8
+}
+
+/// Where in a block of attributes its checksum is.
+pub let SUM_AT = 16
+
+/// The checksum of `block`, the attributes in the disk's block `number`, on
+/// a file system whose checksums go on from `seed`.
+pub fn block_sum(seed: U32, number: Int, block: Bytes) -> U32 {
+    var place = bytes(8)
+    place.set_le(0, u64(number))
+    sum_without(crc32c(seed, place), block, at: SUM_AT, size: 4)
 }
 
 /// Fail unless `name` can be an attribute's: what it is for, a dot, and more.

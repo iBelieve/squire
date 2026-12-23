@@ -4,7 +4,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## ext4 in Squire (`lib/ext4`)
 
-- Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
+- Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
+- Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
+- Remove files that Linux left without a name after a crash (its orphans), and finish its fast commits. Such a disk needs `e2fsck` before Squire can write to it.
+- Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
@@ -40,6 +43,22 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
 - Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
+## SQLite in Squire (`lib/sqlite`)
+
+- Write to databases, with transactions and SQLite's own journal. It can only read them.
+- Read a database that has a journal next to it. It is refused, even when what is in the journal no longer counts.
+- Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
+- Use indexes, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table.
+- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
+- Views, virtual tables, and tables with generated columns.
+- The functions for dates, JSON and windows, and `printf` and `random`.
+- Text in UTF-16. Such databases are refused.
+- Read a value larger than 1 MiB, the most that Bytes can hold.
+- Sort, and tell apart for `DISTINCT`, more rows than fit in 16 MiB of memory: about 50,000 small ones. More is an error, unless a `LIMIT` leaves few.
+- Allow expressions of 1000 levels, as SQLite does. It is 200 now.
+- Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
+- Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
+
 ## Language
 
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
@@ -57,6 +76,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
+- Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.

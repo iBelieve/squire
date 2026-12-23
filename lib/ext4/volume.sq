@@ -1,8 +1,8 @@
 use @/attributes/{Attribute, in_block, in_inode}
 use @/blocks/Blocks
-use @/directory/{Entry, entries, inode_of}
+use @/directory/{Entry, entries, inode_of, without_tail}
 use @/extents/{Run, find_run}
-use @/inode/Inode
+use @/inode/{Inode, sealed}
 use @/journal/Journal
 use @/superblock/Superblock
 use disk/Disk
@@ -35,7 +35,7 @@ pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
 }
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
-    let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks)
+    let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks, seed: superblock.seed)
     Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
 }
 
@@ -64,8 +64,19 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
     if number < 1 || number > layout.inodes {
         return Err("the file system is damaged: it has no inode {number}")
     }
+    Inode.parse(number, self.raw_inode(number)?, layout.block_size, seed: layout.seed)
+}
+
+/// The bytes of inode `number`, one of the disk's.
+pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str> {
     let (block, at) = self.place_of(number)?
-    Inode.parse(number, self.blocks.block(block)?[at..at + layout.inode_size], layout.block_size)
+    let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
+    if let Some(seed) = self.superblock.seed {
+        if sealed(bytes(raw), number, seed) != raw {
+            return Err("the file system is damaged: inode {number} is not as it was written")
+        }
+    }
+    Ok(raw)
 }
 
 /// The block with inode `number`, one of the disk's, and where in it.
@@ -126,7 +137,7 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
 }
 
 /// The first block of `folder` from its block `from` on that is not a hole,
-/// and its number in the folder.
+/// without its checksum, and its number in the folder.
 pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str>
     requires from >= 0
 {
@@ -137,7 +148,8 @@ pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(
     while i < self.blocks_of(folder) {
         let run = self.run(folder, i)?
         if let Some(at) = run.start {
-            return Ok(Some((i, self.blocks.block(at)?)))
+            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
+            return Ok(Some((i, if self.superblock.seed == None { block } else { without_tail(block)? })))
         }
         i += run.count
     }
@@ -145,7 +157,7 @@ pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(
 }
 
 /// How many blocks the contents of `file` take, holes included.
-fn Volume<D>.blocks_of(self, file: Inode) -> Int {
+pub fn Volume<D>.blocks_of(self, file: Inode) -> Int {
     (file.size + self.superblock.block_size - 1) / self.superblock.block_size
 }
 
@@ -153,7 +165,7 @@ pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
     if !file.has_extents {
         return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
     }
-    find_run(self.blocks, file.map, block, end: self.blocks_of(file))
+    find_run(self.blocks, file.map, file.seed, block, end: self.blocks_of(file))
 }
 
 /// The `count` bytes from byte `start` of `file`, or fewer where it ends:
@@ -210,7 +222,7 @@ pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
 pub fn Volume<D>.attributes(self, file: Inode) -> Result<List<Attribute>, Str> {
     var all = in_inode(file.attributes)?
     if file.attribute_block != 0 {
-        for attribute in in_block(self.blocks.block(file.attribute_block)?)? {
+        for attribute in in_block(self.blocks.block(file.attribute_block, .Attributes)?)? {
             all.push(attribute)
         }
     }

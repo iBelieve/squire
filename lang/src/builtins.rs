@@ -548,7 +548,8 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
-            Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
+            // From -2^63 to the last Float before 2^63.
+            Value::Float(x) if (-TWO_TO_63..TWO_TO_63).contains(x) => Ok(Value::Int(*x as i64)),
             Value::Float(x) => Err(format!("{} does not fit in an Int", float_plain(*x))),
             Value::Str(s) => crate::text::parse_int(s.as_bytes())
                 .map(Value::Int)
@@ -1297,6 +1298,9 @@ pub const BUILTINS: &[Builtin] = &[
     },
 ];
 /// Why `s.len()` and `s.slice(...)` take no string: it has two units.
+/// The first Float above every Int.
+const TWO_TO_63: f64 = 9223372036854775808.0;
+
 const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
 
 /// `i` as an index into something `len` long, if it is one.
