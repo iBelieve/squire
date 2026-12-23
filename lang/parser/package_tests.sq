@@ -164,7 +164,7 @@ test "a fake's lets come after every const, and before the program's lets" {
         (0, "m", "pub let b = 1\npub const D = 3\n"),
         (1, "", "pub let y = 1\n"),
     ]
-    assert_eq(defined(program_of(files, tests: true)?).iter().take(6).to_list(), ["y", "D", "E", "F", "n", "b"])
+    assert_eq(defined(program_of(files, tests: true)?).iter().take(6).to_list(), ["D", "y", "E", "F", "n", "b"])
     // Without its fakes, the code stays in order.
     assert_eq(defined(program_of(files)?), ["y", "b", "D", "a", "E"])
 }
