@@ -45,12 +45,14 @@ pub record Received { address: U32, port: U16, data: Bytes }
 pub class Socket {
     port: U16,
     var received: List<Received>,
+    invariant received.len() <= MAX_DATAGRAMS
 }
 
 /// A port that takes connections, with those nobody accepted yet.
 pub class Listener {
     port: U16,
     var called: List<Connection>,
+    invariant called.len() <= BACKLOG
 }
 
 pub class Stack {
@@ -70,7 +72,7 @@ pub class Stack {
     /// The frames to send, the first first.
     var to_send: List<Bytes>,
     var packet_id: U16,
-    invariant to_send.len() <= MAX_WAITING
+    invariant to_send.len() <= MAX_WAITING && sockets.len() <= MAX_SOCKETS
 }
 
 /// A stack for the card with the address `mac`, which gets its IP address
@@ -182,12 +184,17 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
 
 fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, now: Int) {
     match self.sockets.iter().find(fn(socket) { socket.port == datagram.target }) {
-        Some(socket) => if socket.received.len() < MAX_DATAGRAMS {
-            socket.received.push(Received { address: packet.source, port: datagram.source, data: datagram.data })
-        }
+        Some(socket) => socket.keep(Received { address: packet.source, port: datagram.source, data: datagram.data })
         None => if is_mine && is_machine(packet.source) {
             self.send(no_port(packet), now)
         }
+    }
+}
+
+/// Keep a datagram that arrived, if there is room.
+fn Socket.keep(self, one: Received) {
+    if self.received.len() < MAX_DATAGRAMS {
+        self.received.push(one)
     }
 }
 
@@ -232,7 +239,9 @@ fn Listener.has_room(self) -> Bool {
     self.called.len() < BACKLOG
 }
 
-fn Listener.add(self, connection: Connection) {
+fn Listener.add(self, connection: Connection)
+    requires self.called.len() < BACKLOG
+{
     self.called.push(connection)
 }
 
@@ -355,7 +364,7 @@ pub fn Stack.take_news(self) -> List<Str> {
 /// When there is something to do next, unless a frame arrives before.
 pub fn Stack.next_due(self) -> Int {
     let next = min(self.dhcp.next(), self.neighbors.next())
-    self.connections.iter().map(fn(connection) { connection.next_due() }).reduce(next, min)
+    self.connections.iter().map(Connection.next_due).reduce(next, min)
 }
 
 /// Use what DHCP has given, or lost, by now.

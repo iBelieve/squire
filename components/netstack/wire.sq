@@ -390,7 +390,7 @@ test "a packet reads as it was written, and damage shows" {
     for at in 0..raw.len() {
         var bad = bytes(raw)
         bad[at] ^= 4
-        let read = Packet.from_bytes(bad, 0).and_then(fn(got) { Datagram.from_packet(got) })
+        let read = Packet.from_bytes(bad, 0).and_then(Datagram.from_packet)
         assert(read is Err(_), "byte {at} is damaged, and nothing shows")
     }
     for size in [0, 10, 20, 27, 32] {

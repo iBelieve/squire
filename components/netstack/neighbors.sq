@@ -23,11 +23,20 @@ class Question {
     var tries: Int,
     /// When to ask again, or to give up.
     var next: Int,
+    invariant held.len() <= MAX_HELD
+}
+
+/// Keep `packet` too, if there is room.
+fn Question.hold(self, own packet: Bytes) {
+    if self.held.len() < MAX_HELD {
+        self.held.push(packet)
+    }
 }
 
 pub class Neighbors {
     var known: Map<U32, Known>,
     var questions: List<Question>,
+    invariant known.len() <= MAX_KNOWN && questions.len() <= MAX_ASKED
 }
 
 pub fn Neighbors.new() -> Neighbors {
@@ -44,9 +53,7 @@ pub fn Neighbors.find(self, address: U32, now: Int) -> Option<Bytes> {
 pub fn Neighbors.hold(self, address: U32, own packet: Bytes, now: Int) {
     for question in self.questions {
         if question.address == address {
-            if question.held.len() < MAX_HELD {
-                question.held.push(packet)
-            }
+            question.hold(packet)
             return
         }
     }

@@ -91,9 +91,9 @@ fn Net.pass(self, time: Int) {
 }
 
 /// Go on until `is_done`, for two minutes at most.
-fn Net.until(self, is_done: fn() -> Bool) -> Result<Nil, Str> {
+fn Net.until(self, is_done: sync fn() -> Bool) -> Result<Nil, Str> {
     let end = self.now + 120 * SECOND
-    while !await is_done() {
+    while !is_done() {
         if self.now >= end {
             return Err("it takes forever")
         }

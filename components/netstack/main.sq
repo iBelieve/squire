@@ -112,7 +112,7 @@ fn turn(stack: Stack) -> Result<Bool, Str> {
 /// Each call that waits does this. A frame wakes all of them, and the first
 /// to look takes it in for the others. `seen` has the driver end a wait that
 /// begins only after that.
-fn until(stack: Stack, is_ready: fn() -> Bool) -> Result<Nil, Str> {
+fn until(stack: Stack, is_ready: sync fn() -> Bool) -> Result<Nil, Str> {
     if !available Link {
         return Err(Link.why_missing().message())
     }
@@ -120,7 +120,7 @@ fn until(stack: Stack, is_ready: fn() -> Bool) -> Result<Nil, Str> {
     while true {
         let took_any = turn(stack)?
         let left = deadline - now()
-        if await is_ready() || left <= 0 {
+        if is_ready() || left <= 0 {
             return Ok(nil)
         }
         if took_any {
@@ -356,7 +356,7 @@ fake Link {
 
     // Answer as a DHCP server, if that is asked.
     fn give(frame: Bytes) {
-        let asked = Packet.from_bytes(frame, 14).and_then(fn(packet) { Asked.from_packet(packet) })
+        let asked = Packet.from_bytes(frame, 14).and_then(Asked.from_packet)
         if let (Ok(datagram), Some(near)) = (asked, started) {
             if datagram.target == 67 {
                 let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
