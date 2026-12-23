@@ -194,7 +194,7 @@ let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), (
 fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
 
 fn optional_name(text: Option<Str>) -> Option<Name> {
-    match text { Some(name) => Some(Name.of(name)), None => None }
+    text.map(fn(name) { Name.of(name) })
 }
 
 fn named_type(name: Str) -> Type { .Named { name: Name.of(name), args: [] } }
@@ -1650,7 +1650,7 @@ fn Parser.function(self) -> Result<Function, SyntaxError> { self.with_body(self.
 
 /// The function `def`, whose contracts and body are next.
 fn Parser.with_body(self, def: Function) -> Result<Function, SyntaxError> {
-    let claims = self.claims(match def.name { Some(name) => Some(name.text), None => None }, def.params)?
+    let claims = self.claims(def.name.map(fn(name) { name.text }), def.params)?
     let body = self.body(claims, def.params)?
     Ok(Function { requires: claims.needs, body, end: self.end(), ..def })
 }

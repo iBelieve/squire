@@ -8034,6 +8034,9 @@ impl Checker {
                             Ok(args[0].clone())
                         }
                         Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
+                        Ty::Named(name, _) if &*name == "Option" && self.in_test => {
+                            Err("? in a test needs to say why it fails, which a None does not: write .ok_or(\"why\")? on this Option".into())
+                        }
                         ty => {
                             let (place, fails) = match self.in_test {
                                 true => ("a test", "test"),
