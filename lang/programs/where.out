@@ -55,3 +55,5 @@ Span { lo: -2, hi: 2 }
 error: Span needs lo <= hi, but lo is 4 and hi is 2
 ---
 error: Pair needs n > 0, but n is 0
+---
+1

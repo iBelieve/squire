@@ -3372,6 +3372,49 @@ fn types_say_what_is_true_of_their_values() {
             "class C { var xs: List<Int>, invariant xs.len() > 0 }; let c = C { xs: [1] }; c.xs.push(2)",
             "type error: C has an invariant, so only its own methods change what is in its xs: add one that does this",
         ),
+        // Nor is a field changed in a way that nothing would check.
+        (
+            "class C { var n: Int, invariant n > 0 }; let c = C { n: 1 }; let _ = replace(c.n, -5)",
+            "type error: C has an invariant, so only its own methods change its n like this: assign to it, or add a method that does this",
+        ),
+        (
+            "class C { var n: Option<Int>, invariant n is Some(_) }; let c = C { n: Some(1) }; print(take(c.n))",
+            "type error: C has an invariant, so only its own methods change its n like this: assign to it, or add a method that does this",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.swap(self, n: Int) -> Int { replace(self.n, n) }",
+            "",
+        ),
+        (
+            "class C { var n: Int, invariant n > 0 }; fn C.later(self) -> fn() -> Nil { fn() { self.n = -5 } }",
+            "type error: C has an invariant, which its methods check as they return, but the function in this one can run after that: change it in the method itself, in a for loop, say",
+        ),
+        (
+            "class C { var xs: List<Int>, invariant xs.len() > 0 }; fn C.later(self) -> fn() -> Nil { fn() { self.xs.push(5) } }",
+            "type error: C has an invariant, so only its own methods change what is in its xs: add one that does this",
+        ),
+        (
+            "resource R { var n: Int, invariant n > 0 }; fn R.reset(own self) -> R { self.n = -5; self }",
+            "type error: R has an invariant, which its methods check as they return, but this one takes its object for good: take self without own",
+        ),
+        // Nor can a rule be about what changes by itself.
+        (
+            "class Inner { var n: Int }; record Outer { inner: Inner } where inner.n > 0",
+            "type error: Outer needs inner.n > 0 cannot be kept: inner holds an object (Inner) that can change with nothing to check this",
+        ),
+        (
+            "class C { names: Map<Str, Int>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.names.len() }",
+            "type error: C needs self.count() > 0 cannot be kept: names holds an object (Map) that can change with nothing to check this",
+        ),
+        (
+            "class Fixed { n: Int }; class C { fixed: Fixed, names: Map<Str, Int>, var n: Int, invariant n > fixed.n }",
+            "",
+        ),
+        // What a call gives is looked at once.
+        (
+            "class C { var n: Int, invariant n > 0 }; fn make(own xs: List<Int>) -> C { C { n: xs.len() } }; fn f(own xs: List<Int>) { make(xs).n = 1 }",
+            "",
+        ),
         (
             "trait T { fn t(self) }; impl T for Port { fn t(self) { print(1) } }",
             "type error: Port has the traits that U16 has: write impl T for U16",
@@ -3382,11 +3425,31 @@ fn types_say_what_is_true_of_their_values() {
         let got = eval(&[port, code]);
         match want {
             "" => {
-                assert!(!got.iter().any(|line| line.contains("type error")), "{code}: {got:?}")
+                assert!(
+                    !got.iter().any(|line| line.contains("type error")),
+                    "{code}: {got:?}"
+                )
             }
             want => assert_eq!(got, [want], "{code}"),
         }
     }
+    // One that takes its object checks it too, as others can have it.
+    let class = "class C { var n: Int, invariant n > 0 }";
+    let reset = "fn C.reset(own self) -> C { self.n = -5; self }";
+    assert_eq!(
+        eval(&[class, reset, "C { n: 1 }.reset()"]),
+        ["error: C needs n > 0, but n is -5 (in C.reset line 1)"]
+    );
+    // A match's names, a let's and a loop's are not the fields.
+    let node = "record Node { id: Int, up: Option<Int> } where match up { Some(id) => id > 0, None => true }";
+    assert_eq!(
+        eval(&[node, "Node { id: 5, up: Some(-1) }"]),
+        ["error: Node needs match up { Some(id) => id > 0, None => true }, but that is false"]
+    );
+    let line = "record Line { a: Int, b: Int } where { let (b, a) = (a, b); a > b }";
+    assert_eq!(eval(&[line, "Line { a: 1, b: 2 }.b"]), ["2 : Int"]);
+    let sums = "record Sums { a: Int, all: List<(Int, Int)> } where { var ok = true; for (a, b) in all { ok = ok && a > b }; ok }";
+    assert_eq!(eval(&[sums, "Sums { a: 0, all: [(2, 1)] }.a"]), ["0 : Int"]);
     // Code and values of a type hold for its rules as they were.
     let below = "type Port = U16 where self < 80";
     for (first, user) in [(port, "let p: Port = 80"), (port, "fn p() -> Port { 80 }")] {

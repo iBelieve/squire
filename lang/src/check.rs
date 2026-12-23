@@ -1142,7 +1142,9 @@ impl Checker {
             Some((depth, _)) if depth >= self.fns.last().map_or(0, |f| f.base) => {
                 "this one takes its object for good: take self without own"
             }
-            _ => "the function in this one can run after that: change it in the method itself, in a for loop, say",
+            _ => {
+                "the function in this one can run after that: change it in the method itself, in a for loop, say"
+            }
         };
         format!("{class} has an invariant, which its methods check as they return, but {why}")
     }
@@ -6536,11 +6538,8 @@ impl Checker {
         let (Some(def), Body::Record(fields)) = (&info.rules, &info.body) else {
             return Ok(());
         };
-        let can_change = |ty: &Ty| {
-            self.object_in(ty, &mut Vec::new(), &|info| {
-                info.class && !info.vars.is_empty()
-            })
-        };
+        let can_change =
+            |ty: &Ty| self.object_in(ty, &mut Vec::new(), &|info| info.class && !info.vars.is_empty());
         let changing: Vec<(&Rc<str>, Rc<str>)> = fields
             .iter()
             .filter_map(|(field, ty)| Some((field, can_change(ty)?)))
@@ -6565,7 +6564,7 @@ impl Checker {
                 return Err((
                     rule.condition.pos,
                     format!(
-                        "{} cannot depend on {field}, a {class}: that can change with nothing to check this then",
+                        "{} cannot be kept: {field} holds an object ({class}) that can change with nothing to check this",
                         rule.title
                     ),
                 ));
@@ -6634,7 +6633,7 @@ impl Checker {
     /// same one when the function returns, with the changes made to it.
     fn stays_old(&self, name: &str, ty: &Ty) -> Checked<()> {
         let ty = self.resolve_deep(ty);
-        match self.object_in(&ty, &mut Vec::new()) {
+        match self.object_in(&ty, &mut Vec::new(), &|info| info.class) {
             None => Ok(()),
             Some(class) => Err(format!(
                 "{name} would be the same {class} as at the end, with its changes: take the old value of what matters in it, like old(x.count)"
@@ -6642,12 +6641,12 @@ impl Checker {
         }
     }
 
-    /// A class or resource that values of `ty` are, or hold.
-    fn object_in(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Rc<str>> {
+    /// A type of which `is` is true that values of `ty` are, or hold.
+    fn object_in(&self, ty: &Ty, seen: &mut Vec<Ty>, is: &impl Fn(&TypeInfo) -> bool) -> Option<Rc<str>> {
         let Ty::Named(name, args) = ty else {
             return match ty {
-                Ty::List(item) => self.object_in(item, seen),
-                Ty::Tuple(parts) => parts.iter().find_map(|part| self.object_in(part, seen)),
+                Ty::List(item) => self.object_in(item, seen, is),
+                Ty::Tuple(parts) => parts.iter().find_map(|part| self.object_in(part, seen, is)),
                 _ => None,
             };
         };
@@ -6656,11 +6655,14 @@ impl Checker {
         }
         seen.push(ty.clone());
         let info = self.type_info(name)?;
-        if info.class {
+        if is(&info) {
             return Some(name.clone());
         }
-        let args = args.iter().find_map(|arg| self.object_in(arg, seen));
-        args.or_else(|| info.body.types().find_map(|part| self.object_in(part, seen)))
+        let args = args.iter().find_map(|arg| self.object_in(arg, seen, is));
+        args.or_else(|| {
+            let mut parts = info.body.types();
+            parts.find_map(|part| self.object_in(part, seen, is))
+        })
     }
 
     // Expressions.

@@ -397,11 +397,14 @@ static CODES: &[Code] = &[
                   other U16 with Port(x), which fails if it is not one, or Port.from(x), which gives an\n\
                   Option<Port>. A sum of Ports is a U16. A class's invariants are checked again whenever\n\
                   one of its methods that changes the object returns, and when other code sets a field: so\n\
-                  only its methods change a list in it.",
+                  only its methods change a list in it. None can be about an object the value holds, such as a\n\
+                  Map: that can change by itself.",
         patterns: &[
             " is not a value of ",
             "is known only when the program runs",
             "has an invariant, so only its own methods",
+            "has an invariant, which its methods check",
+            "that can change with nothing to check this",
             "a type with a where is made of",
             "has the traits that",
             "and the invariant could not be checked after them",

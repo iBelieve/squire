@@ -1067,6 +1067,33 @@ print(a([1]) + b([2]) + c([3]))
     }
 
     #[test]
+    fn long_rules_of_two_types_are_no_repeat() {
+        let of = |name: &str, base: &str, parts: [&str; 5]| {
+            format!(
+                "type {name} = {base}\n    where {}\n",
+                parts.join(" &&\n        ")
+            )
+        };
+        let low = of(
+            "Low",
+            "Int",
+            ["self > 0", "self < 90", "self != 7", "self != 8", "self != 9"],
+        );
+        let word = of(
+            "Word",
+            "Str",
+            [
+                "self.byte_len() > 0",
+                "!self.contains(\" \")",
+                "self.char_len() < 9",
+                "self != \"a\"",
+                "!self.starts_with(\"-\")",
+            ],
+        );
+        assert_eq!(errors(&format!("{low}{word}")).len(), 0);
+    }
+
+    #[test]
     fn todos_do_not_stop_the_check() {
         let source = SUMS.replace(
             "print(total",
