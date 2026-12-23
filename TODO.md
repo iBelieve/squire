@@ -28,9 +28,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Partitions (`lib/disk`)
 
-- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
-- Use the second copy of a GPT when the first is damaged. It is an error now.
-- Make and change partition tables. They can only be read.
+- Make and change partition tables, and repair a GPT of which one copy is damaged. They can only be read, and a program is not told that a copy is damaged.
+- Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
 - Use disks with sectors other than 512 bytes.
 
 ## The store (`system/store`)
