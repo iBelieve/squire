@@ -650,6 +650,29 @@ fn is_refused(source: Str) -> Bool {
     toks(source) is Err(_)
 }
 
+test "code in a string ends at its own brace" {
+    let cases = [
+        ("a}}", Some(1)),
+        ("{{a}}}}", Some(3)),
+        ("'}}'}}", Some(3)),
+        ("'\\''}}", Some(4)),
+        ("'\\u{{7d}}'}}", Some(8)),
+        ("'é'}}", Some(4)),
+        ("\"}}\"}}", Some(3)),
+        ("\"\\\"}}\"}}", Some(5)),
+        ("a", None),
+        ("a\n}}", None),
+        ("'", None),
+        ("'\\n", None),
+        ("'\\n\n'}}", None),
+        ("\"a\n\"}}", None),
+        ("\"a", None),
+    ]
+    for (code, end) in cases {
+        assert_eq(code_end(code, start: 0, end: code.byte_len()), end)
+    }
+}
+
 test "characters" {
     assert_eq(toks("'a' '\\n' '\\'' 'é' \"{{'}}'}}\"")?, ["char a", "char \n", "char '", "char é", "1:21['}}']", "eof"])
     for bad in ["''", "'ab'", "'a", "'\\q'", "'\n'"] {
@@ -693,6 +716,16 @@ test "strings with code in them" {
     assert_eq(toks("\"{{{{x}}}}\"")?, ["str {{x}}", "eof"])
     for bad in ["\"a }} b\"", "\"a {{x\"", "\"a {{}}\""] {
         assert(is_refused(bad), "{bad} should not lex")
+    }
+}
+
+test "keywords and operators are shown as they are written" {
+    let all = "let var record class resource own enum trait impl use pub provide interface match await fn if " +
+        "else while for in return yield break continue true false nil ( ) [ ] {{ }} , : ; . .. ..= -> => " +
+        "? = += -= *= /= &= |= ^= <<= >>= == != < <= > >= + - * / % & | ^ << >> ! && ||"
+    for text in all.split(" ") {
+        let shown = lex(text, 1).map_err(fn(e) { e.message })?[0].tok.shown()
+        assert_eq(shown, text)
     }
 }
 

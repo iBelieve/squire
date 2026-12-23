@@ -63,22 +63,32 @@
 //! tests, and then with them. A package has one fake of an interface, in any
 //! of its files that use it, for the tests of them all.
 //!
+//! Tests also have to reach enough of the code. `squire test` notes which
+//! ways they make it go, and a function that is both complex and little
+//! tested is an error ([`crate::risk`]). So is one that no test calls,
+//! itself or through another, if other components can call it: one of a
+//! world's exports, or of a `provide` block.
+//!
 //! A [`Suite`] is a file's or package's tests. It runs each in the
 //! interpreter ([`Suite::interpret`]) and compiles them
 //! ([`Suite::compile`]) for the caller to run in a WebAssembly engine:
 //! both must do the same.
 
-use crate::ast::{At, Block, Expr, Stmt, StmtKind};
+use crate::ast::{At, Block, Expr, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::compile::{TestImport, let_names};
+use crate::diag::{Diagnostic, Kind};
 use crate::interp::{self, Frame, Host, Interp};
-use crate::module::{Descriptor, IMPORTS_LINE, type_name};
+use crate::lexer::Pos;
+use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, Wrong, own_name};
 use crate::parser::prelude;
+use crate::risk::{Risk, Taken};
 use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 /// The tests of a file or a package (not its libraries', which are run
@@ -93,6 +103,12 @@ pub struct Suite {
     imports: Vec<TestImport>,
     /// Which statements of the file are its tests, by line.
     tests: Vec<usize>,
+    /// The functions its world exports, by global name.
+    exports: Vec<String>,
+    /// The lines of its fakes.
+    faked: Vec<RangeInclusive<u32>>,
+    /// The ways its code went in the tests that ran.
+    taken: Rc<Taken>,
 }
 
 /// What a test did.
@@ -149,7 +165,7 @@ impl Suite {
         checker
             .check_program(&read.block)
             .map_err(|e| source.locate(format!("type error: {e}")))?;
-        Ok(Suite::new(source, checker, vec![prelude, read.block], Vec::new()))
+        Ok(Suite::new(source, checker, vec![prelude, read.block]))
     }
 
     /// The tests of a world's file.
@@ -178,10 +194,20 @@ impl Suite {
                 }
             })
             .collect();
-        Ok(Suite::new(&desc.source, checker, checked.blocks, imports))
+        // A resource's `drop` runs when a value ends, not when called.
+        let exports = desc
+            .exports
+            .iter()
+            .filter(|f| !matches!(f.kind, FuncKind::Drop(_)));
+        Ok(Suite {
+            imports,
+            exports: exports.map(|f| desc.export_name(f)).collect(),
+            faked: read.fakes.iter().map(|f| f.lines.clone()).collect(),
+            ..Suite::new(&desc.source, checker, checked.blocks)
+        })
     }
 
-    fn new(source: &Source, checker: Checker, blocks: Vec<Block>, imports: Vec<TestImport>) -> Suite {
+    fn new(source: &Source, checker: Checker, blocks: Vec<Block>) -> Suite {
         let file = blocks.last().expect("the file");
         let mut tests: Vec<usize> = (0..file.stmts.len())
             .filter(|&i| {
@@ -194,8 +220,11 @@ impl Suite {
             source: source.clone(),
             checker,
             blocks,
-            imports,
+            imports: Vec::new(),
             tests,
+            exports: Vec::new(),
+            faked: Vec::new(),
+            taken: Rc::default(),
         }
     }
 
@@ -247,6 +276,7 @@ impl Suite {
             })
         };
         interp.host = Some(host);
+        interp.taken = Some(self.taken.clone());
         interp.start();
         let mut unset = Vec::new();
         let result = self.run(&mut interp, body, &missing, &mut unset);
@@ -262,6 +292,64 @@ impl Suite {
             printed: interp.output.take(),
             failure,
         }
+    }
+
+    /// The functions of the file or package, in order: not its libraries',
+    /// its fakes', nor those that the compiler writes: a record's layout's, and
+    /// what passes a world's streams on.
+    fn functions(&self) -> Vec<&FnDef> {
+        let mut out: Vec<&FnDef> = Vec::new();
+        for stmt in &self.file().stmts {
+            let line = stmt.pos.line;
+            if line >= IMPORTS_LINE || self.faked.iter().any(|lines| lines.contains(&line)) {
+                continue;
+            }
+            match &stmt.kind {
+                StmtKind::Fn(def) => out.push(def),
+                StmtKind::Impl(imp) => out.extend(imp.methods.iter().map(|m| &**m)),
+                StmtKind::Trait(def) => {
+                    out.extend(def.methods.iter().filter(|m| m.default).map(|m| &*m.def));
+                }
+                _ => {}
+            }
+        }
+        out.retain(|def| !def.layout && self.source.is_own(def.pos.line));
+        out.sort_by_key(|def| def.pos);
+        out
+    }
+
+    /// How risky each function is, in order, after the tests that ran
+    /// ([`Suite::interpret`]).
+    pub fn risks(&self) -> Vec<Risk> {
+        let name = |def: &FnDef| own_name(def.name.as_deref().expect("named")).to_string();
+        let functions = self.functions().into_iter();
+        functions
+            .map(|def| Risk::of(def, &name(def), &self.taken))
+            .collect()
+    }
+
+    /// What the tests leave out, once they all ran: each function that is
+    /// too risky ([`crate::risk`]), and each that other components can call
+    /// but no test does. In line order.
+    pub fn untested(&self) -> Vec<Diagnostic> {
+        let at = |pos: Pos, message: String| {
+            let col = pos.col;
+            Diagnostic::new(Kind::Type, Pos { col, ..pos }, message)
+        };
+        let risks = self.risks().into_iter().filter(Risk::is_over);
+        let mut found: Vec<Diagnostic> = risks.map(|r| at(r.pos, r.message())).collect();
+        for def in self.functions() {
+            let name = def.name.as_deref().expect("named");
+            if self.exports.iter().any(|e| e == name) && !self.taken.called(def) {
+                let message = format!(
+                    "no test calls {}, which other components can call: write a test that does",
+                    own_name(name)
+                );
+                found.push(at(def.pos, message));
+            }
+        }
+        found.sort_by_key(|d| (d.line, d.col));
+        found
     }
 
     /// The functions `frames` are in, but for those that say nothing of

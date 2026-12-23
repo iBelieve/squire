@@ -720,7 +720,7 @@ fn Names.function(self, def: Function, place: Place) {
     for needed in def.requires {
         // An interface, whose name is the program's; one of the file's own is
         // the checker's to refuse.
-        let _ = self.meaning(needed.name)
+        self.global(needed.name)
     }
     self.block(def.body)
     self.leave()
@@ -776,6 +776,10 @@ fn Names.stmt(self, kind: StmtKind) {
             self.expr(value)
         }
         .Return(Some(value)) | .Yield(value) | .Expr(value) => self.expr(value),
+        .Contract(claim) => {
+            self.expr(claim.condition)
+            self.values(claim.shown)
+        }
         .Return(None) | .Break | .Continue => {}
         // Errors inside a block, which the checker reports.
         .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
@@ -813,7 +817,7 @@ fn Names.expr(self, expr: Expr) {
         .Var(name) | .Argument(name) => self.value(name),
         .Available(asked) => {
             self.at = asked.at
-            let _ = self.meaning(asked.name)
+            self.global(asked.name)
         }
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),
@@ -826,7 +830,7 @@ fn Names.expr(self, expr: Expr) {
             self.expr(base)
             self.args(args)
         }
-        .Block(stmts) => self.block(stmts),
+        .Block(stmts) | .Body(stmts) => self.block(stmts),
         .If { cond, then, otherwise } => {
             self.expr(cond)
             self.block(then)
