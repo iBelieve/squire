@@ -3,6 +3,7 @@
 //! changes of a commit, or none.
 
 use crate::common::{Judges, bytes, judges, sum};
+use crate::machine::crashes;
 use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::collections::BTreeMap;
@@ -831,40 +832,6 @@ fn a_crash_after_a_crash_brings_nothing_back() {
         judges.check(&machine.data, false, &what);
         same(&walk(&machine.data, &what), &whole, &what);
     });
-}
-
-/// The disks that a crash could leave of `disk` while `log` is done to it:
-/// for each flush, with none, all and some of the writes before it, and
-/// how much of the log was surely done.
-fn crashes(disk: &Arc<Vec<u8>>, log: &[Op], rng: &mut Rng) -> Vec<(Arc<Vec<u8>>, usize)> {
-    let mut all = Vec::new();
-    let mut now = disk.clone();
-    let mut start = 0;
-    while start < log.len() {
-        let len = log[start..]
-            .iter()
-            .take_while(|op| matches!(op, Op::Write(..)))
-            .count();
-        all.push((now.clone(), start));
-        // A disk may tear a write between its blocks.
-        let mut some = now.clone();
-        for op in &log[start..start + len] {
-            let Op::Write(sector, data) = op else { continue };
-            for (i, part) in data.chunks(4096).enumerate() {
-                let at = *sector as usize * SECTOR_SIZE + i * 4096;
-                Arc::make_mut(&mut now)[at..at + part.len()].copy_from_slice(part);
-                if rng.below(2) == 0 {
-                    Arc::make_mut(&mut some)[at..at + part.len()].copy_from_slice(part);
-                }
-            }
-        }
-        if len > 0 {
-            all.push((some, start));
-        }
-        start += len + 1;
-    }
-    all.push((now, log.len()));
-    all
 }
 
 /// When the disk fails in the middle, nothing more is written, and opening

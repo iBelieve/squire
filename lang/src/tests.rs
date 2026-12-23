@@ -728,6 +728,11 @@ fn a_name_is_defined_once_per_block() {
         one("{ let x = 1; let f = fn() { x }; { let x = \"s\" }; f() }"),
         "type error: x is already defined on line 1: pick another name for this one"
     );
+    // Nor may a parameter, also of a function inside a loop.
+    assert_eq!(
+        one("for x in [1] { let f = fn(x: Int) { x }; let _ = f(x) }"),
+        "type error: x is already defined on line 1: pick another name for this one"
+    );
 }
 
 #[test]
