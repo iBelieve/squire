@@ -61,6 +61,8 @@ pub class LoopMoves {
     handed_on: Int,
     /// The names for lists there are where it is left early, or goes round early.
     var names_after: Snapshots,
+    /// Those there are where it goes round again.
+    var names_again: Snapshots,
     /// The places of the lists that it changes.
     var places_changed: List<Place>,
 }
@@ -525,7 +527,7 @@ pub fn Checker.loop_can_end(self) {
                 this.at_breaks.add(depth: key.0, key.1, moved)
             }
         }
-        this.names_after = this.names_after.with(self.snapshots)
+        this.names_after = this.names_after.with(self.names_outside(this))
     }
 }
 

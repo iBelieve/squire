@@ -245,7 +245,7 @@ pub fn Checker.note_read(self, name: Str) {
 pub fn Checker.note_change(self, name: Str) {
     if let Some((depth, local)) = self.local(name) {
         local.is_changed = true
-        for around in self.loops {
+        for around in self.loops + self.heads {
             around.changed.insert((depth, name))
         }
     }

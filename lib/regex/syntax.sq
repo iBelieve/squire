@@ -30,7 +30,7 @@ pub record Pattern {
 
 /// How many levels of groups a pattern can have. Each takes some of the
 /// stack.
-let MAX_DEPTH = 50
+const MAX_DEPTH = 50
 
 /// What `(?ims)` changes, up to the end of its group.
 record Flags {

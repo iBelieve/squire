@@ -11,7 +11,7 @@ use @/value/{lower, same_name}
 use @/write/Target
 
 /// The most columns a table can have, as in SQLite.
-let MAX_COLUMNS = 2000
+const MAX_COLUMNS = 2000
 
 fn list_of<F: File>(pages: Pages<F>) -> Tree<F> {
     Tree { pages: pages, root: 1, order: None }
@@ -90,7 +90,7 @@ pub fn create_table<F: File>(pages: Pages<F>, read: Table, unless_exists: Bool, 
 }
 
 /// The table with the greatest rowid of each table that counts them.
-pub let SEQUENCE = "sqlite_sequence"
+pub const SEQUENCE = "sqlite_sequence"
 
 /// Fail if a new table cannot be as `table` says.
 fn check_table(table: Table, now: Result<Int, Str>) -> Result<Nil, Str> {

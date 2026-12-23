@@ -1,10 +1,11 @@
 // The CRC-32 checksum, as in Ethernet, gzip and GPT.
 
 /// Its polynomial, with the lowest bit first.
-let POLYNOMIAL = u32(0xedb8_8320)
+const POLYNOMIAL = u32(0xedb8_8320)
 
-/// What each byte does to the sum.
-let TABLE: List<U32> = (0..256).iter().map(entry).to_list()
+/// What each byte does to the sum: worked out as the program is built.
+const TABLE: List<U32> = (0..256).iter().map(entry).to_list()
+comptime assert(TABLE[1] == 0x7707_3096 && TABLE[255] == 0x2d02_ef8d, "the table of the standard")
 
 fn entry(byte: Int) -> U32 {
     var sum = u32(byte)

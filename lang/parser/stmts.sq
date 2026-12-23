@@ -274,8 +274,7 @@ fn Checker.leaves_round(self, is_break: Bool) -> Result<Ty, Str> {
         self.loop_can_end()
     } else if let Some(this) = self.loops.last() {
         self.not_moved_again(this)?
-        self.names_still_follow(this)?
-        this.names_after = this.names_after.with(self.snapshots)
+        self.goes_round(this)
     }
     self.diverges = true
     Ok(self.unknowns.fresh())
@@ -332,16 +331,20 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
     self.not_lent_place(target.place(), "changed")?
     self.note_type(target, ty)
     self.assign(ty, op, value, name)?
+    let found = self.local(name)
     if op is Some(_) {
+        // What that gives is a new list.
+        if let Some((depth, _)) = found {
+            self.no_name(depth, name)
+        }
         return self.moves_in(op, value, ty)
     }
-    let found = self.local(name)
     let is_own = match found { Some((depth, _)) => depth >= self.function_base(), None => false }
     let given = self.give_var(name, value, ty, is_own)?
     self.filled_again(name, op)
     self.new_in(target)
     if let Some((depth, local)) = found {
-        self.snapshots = self.snapshots.only(fn(s) { s.depth != depth || s.name != name })
+        self.no_name(depth, name)
         self.note_name(depth, name, given.places)
         self.var_given(local, given)?
     }

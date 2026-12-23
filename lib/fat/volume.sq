@@ -6,10 +6,10 @@ use @/table/Table
 use disk/{Disk, SECTOR}
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
-pub let MAX_READ = 1048576
+pub const MAX_READ = 1048576
 
 /// How many sectors of a root folder without clusters are read at a time.
-let ROOT_PIECE = 32
+const ROOT_PIECE = 32
 
 /// The file system on a disk.
 pub class Volume<D: Disk> {

@@ -4,10 +4,10 @@
 pub record Span { low: Int, high: Int } where 0 <= low && low <= high && high <= LAST
 
 /// The last character there is.
-pub let LAST = 0x10_ffff
+pub const LAST = 0x10_ffff
 
 /// The numbers from here up to 0xdfff are of no character.
-let SURROGATES = 0xd800
+const SURROGATES = 0xd800
 
 pub fn one(c: Char) -> Span { Span { low: int(c), high: int(c) } }
 

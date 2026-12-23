@@ -51,11 +51,11 @@ fn fits(steps: List<Step>, slots: Int, step: Step) -> Bool {
 
 /// The most steps a program can have, and the most work it can be to make
 /// it. Twice as many are all numbers of characters, which dfa.sq needs.
-let MAX_STEPS = 20_000
+const MAX_STEPS = 20_000
 
 /// The most numbers that the places of the groups can take, if a text is at
 /// all the steps at once.
-let MAX_PLACES = 1_000_000
+const MAX_PLACES = 1_000_000
 
 class Builder {
     var steps: List<Step>,

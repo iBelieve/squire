@@ -10,9 +10,9 @@ use squire:serial/Port
 use squire:shells/Shells
 
 // How many reads in a row may fail before the terminal gives up.
-let MAX_FAILURES = 3
+const MAX_FAILURES = 3
 
-let CTRL_C = u8(0x03)
+const CTRL_C = u8(0x03)
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
     var shell = await Shells.open(true)?

@@ -195,6 +195,8 @@ pub class Checker {
     var in_map_at: Bool,
     /// Each loop being checked, innermost last.
     var loops: List<LoopMoves>,
+    /// The `while` loops whose heads are being checked, which run again each time round too.
+    var heads: List<LoopMoves>,
     /// What the function just checked uses that was lent to a function around it.
     var last_lent: Option<Str>,
     /// The closures that use a list lent to the function around them, by where they
@@ -222,6 +224,18 @@ pub class Checker {
     /// Whether this only finds out what a generic function can take, so that what it
     /// notes about the code is not kept.
     var is_trial: Bool,
+    /// Whether the top-level statement being checked runs as the program is built: a
+    /// `const` or a `comptime assert`, which can embed files.
+    var in_const: Bool,
+    /// The globals that are `const`s.
+    var consts: Set<Str>,
+    /// Whether a top-level `let` of data may stay a `let`: anywhere but in a program's
+    /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
+    /// a seed knows `const`.
+    var data_lets: Bool,
+    /// Whether each statement of the input is a fake's, whose lets stand in for an
+    /// interface's: a fake holds no consts.
+    var in_fakes: List<Bool>,
 }
 
 pub let NO_GENERICS = Generics { names: [], bounds: [] }
@@ -280,6 +294,7 @@ pub fn Checker.new() -> Checker {
         snapshots: NO_SNAPSHOTS,
         in_map_at: false,
         loops: [],
+        heads: [],
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],
@@ -291,6 +306,10 @@ pub fn Checker.new() -> Checker {
         instances: [],
         given: [],
         is_trial: false,
+        in_const: false,
+        consts: Set(),
+        data_lets: true,
+        in_fakes: [],
     }
 }
 

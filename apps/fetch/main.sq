@@ -12,14 +12,14 @@ use squire:net/Http
 use terminal/text_lines
 
 // The lines it prints, and how much of each.
-let MAX_LINES = 40
-let WIDTH = 120
+const MAX_LINES = 40
+const WIDTH = 120
 
 // The most of an unfinished line that `--stream` holds back.
-let MAX_REST = 16 * 1024
+const MAX_REST = 16 * 1024
 
 // The most requests at once: the HTTP service takes 8 from an app.
-let AT_ONCE = 8
+const AT_ONCE = 8
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let asked = read_args(args)?

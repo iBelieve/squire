@@ -5,14 +5,14 @@ use @/program/{Program, Side, Thread, Walker, byte_or_end, compile, side_of}
 use @/syntax/parse
 
 /// The row of the table for the state that finds nothing more.
-let DEAD = 1
+const DEAD = 1
 
 /// How many numbers a table and its states can hold together, but for the last
 /// state. When it is full it starts again.
-let MAX_KEPT = 300_000
+const MAX_KEPT = 300_000
 
 /// How many bytes are looked for at once: with more, one is soon there.
-let MAX_NEEDLES = 6
+const MAX_NEEDLES = 6
 
 /// The steps to go on from, in the order in which they count, and what the
 /// byte before was. Which places are here depends on the next byte too.

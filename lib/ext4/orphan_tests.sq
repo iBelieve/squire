@@ -9,9 +9,9 @@ use @/volume/Volume
 
 /// Where the superblock has the first of the list, the features that only
 /// matter for writing, and the orphan file.
-let FIRST = START + 0xe8
-let FEATURES = START + 0x64
-let LIST = START + 0x280
+const FIRST = START + 0xe8
+const FEATURES = START + 0x64
+const LIST = START + 0x280
 
 /// What the checksums of a disk in memory go on from.
 fn disk_seed() -> U32 { crc32c(NOTHING, bytes(16)) }

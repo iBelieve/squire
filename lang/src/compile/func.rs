@@ -30,9 +30,11 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod constant;
 mod filled;
 mod iter;
 mod small;
+mod text;
 
 pub(super) use small::Small;
 
@@ -62,6 +64,9 @@ pub(super) enum Binding {
     Constant(I<'static>),
     /// Code that makes the value, once it is needed (see [`small`]).
     Late(Rc<[I<'static>]>),
+    /// The parts of a string that is made once it is needed, or never (see
+    /// [`text`]).
+    Text(Rc<[text::Part]>),
 }
 
 /// The most locals a function may have: what engines accept
@@ -69,7 +74,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 16] = [
+const NEVER_RETURN: [u32; 17] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -86,6 +91,7 @@ const NEVER_RETURN: [u32; 16] = [
     rt::func::fail_slice,
     rt::func::fail_slice_in,
     rt::func::fail_byte_at,
+    rt::func::fail_added,
 ];
 
 /// A step on the way to an item that changes where it is: the locals of
@@ -486,6 +492,7 @@ impl FnGen {
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
+            Binding::Text(_) => unreachable!("only a name's value makes the string"),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -566,7 +573,9 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
-            Binding::Constant(_) | Binding::Late(_) => unreachable!("a constant never changes"),
+            Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+                unreachable!("a constant never changes")
+            }
         }
     }
 
@@ -581,6 +590,21 @@ impl FnGen {
                 let mut made = None;
                 match &stmt.kind {
                     StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    // The build checked it.
+                    StmtKind::Expr(_) if stmt.comptime => note(|| "stmt comptime assert".into()),
+                    // The build worked it out: its value goes in as it is.
+                    StmtKind::Let(name, ..) if stmt.comptime => {
+                        note(|| "stmt const".into());
+                        let value = c
+                            .checker
+                            .built
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("{name} has no value from the build"))?;
+                        let ty = c.globals[name].1.clone();
+                        f.constant_value(c, &value, &ty)?;
+                        f.set_global(c, name);
+                    }
                     // A resource it holds drops once the program is done:
                     // the next `_`, maybe of another type, retires it.
                     StmtKind::Let(name, _, value, _) if &**name == "_" => {
@@ -862,7 +886,7 @@ impl FnGen {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Iter(_) => ValType::I32,
-                Binding::Constant(_) | Binding::Late(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
@@ -899,7 +923,7 @@ impl FnGen {
                             field,
                         }
                     }
-                    Binding::Constant(_) | Binding::Late(_) => {
+                    Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                         unreachable!("code compiled in place makes no function")
                     }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
@@ -924,7 +948,7 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
-                Binding::Constant(_) | Binding::Late(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
@@ -1925,7 +1949,14 @@ impl FnGen {
                     return Err("a list of a type that is not a list".into());
                 };
                 self.emit(I::I32Const(items.len() as i32));
-                if items.is_empty() {
+                let numbers = match &ty {
+                    Ty::List(item_ty) if items.len() > 1 => constant::literal_numbers(items, item_ty),
+                    _ => None,
+                };
+                if let Some(bytes) = numbers {
+                    note(|| "expr list of number literals".into());
+                    self.data(c, &bytes, array, items.len());
+                } else if items.is_empty() {
                     self.emit(I::I32Const(4));
                     self.emit(I::ArrayNewDefault(array));
                 } else {
@@ -2202,31 +2233,7 @@ impl FnGen {
                 let ty = self.ty(e);
                 self.closure(c, def, &ty)?;
             }
-            Expr::Interp(pieces) => {
-                self.text(c, "");
-                for piece in pieces {
-                    note(|| coverage::piece(piece).into());
-                    match piece {
-                        Piece::Text(s) => self.text(c, s),
-                        Piece::Code(e) => {
-                            let ty = self.ty(e);
-                            self.expr(c, e)?;
-                            // A resource made just to show ends once shown.
-                            if !is_place(e) && c.checker.affine(&ty) {
-                                let v = self.local(c.val(&ty));
-                                self.emit(I::LocalTee(v));
-                                self.display(c, &ty)?;
-                                self.emit(I::LocalGet(v));
-                                let drop = helpers::drop(c, &ty)?;
-                                self.emit(I::Call(drop));
-                            } else {
-                                self.display(c, &ty)?;
-                            }
-                        }
-                    }
-                    self.emit(I::Call(rt::func::concat));
-                }
-            }
+            Expr::Interp(pieces) => self.interpolated(c, pieces)?,
             Expr::Case(case) => {
                 let ty = self.ty(e);
                 self.case(c, &case.name, &ty, None)?;
@@ -2548,6 +2555,9 @@ impl FnGen {
     /// The value of the name `name`, of type `ty`.
     fn var(&mut self, c: &mut Compiler, name: &Rc<str>, ty: &Ty) -> Gen {
         if let Some(binding) = self.lookup(name) {
+            if let Binding::Text(parts) = &binding {
+                return self.make_text(c, parts);
+            }
             self.get(&binding);
             return Ok(());
         }
@@ -3813,16 +3823,34 @@ impl FnGen {
         Ok(())
     }
 
+    /// Note a call of the built-in `name`, for the tests.
+    fn note_builtin(&self, c: &Compiler, name: &str, args: &[&At<Expr>]) {
+        note(|| format!("call {name}/{}", args.len()));
+        for (i, arg) in args.iter().enumerate() {
+            note(|| {
+                format!(
+                    "call {name}/{} {i} {}",
+                    args.len(),
+                    kind(c.checker, &self.ty(arg))
+                )
+            });
+        }
+    }
+
     /// A call of the built-in `name` (the method-call form passes the
     /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &At<Expr>, name: &str, args: &[&At<Expr>]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
         let result = self.ty(e);
-        note(|| format!("call {name}/{}", tys.len()));
-        for (i, ty) in tys.iter().enumerate() {
-            note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
+        if let ("push_str", [bytes, text]) = (name, args)
+            && self.push_text(c, bytes, text)?
+        {
+            self.note_builtin(c, name, args);
+            self.emit(I::I32Const(0));
+            return self.site(c, e);
         }
+        self.note_builtin(c, name, args);
         // A message is made only for a check that fails.
         if let ("assert", [ok, why]) = (name, args)
             && self.can_wait(c, why)
