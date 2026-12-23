@@ -808,7 +808,6 @@ pub fn component_as(source: impl Into<Source>, wit_dir: &Path, profile: Profile)
 
 /// Compile the Squire file `source` to a component of its world, from
 /// the WIT `resolve` holds (see [`world_in`]), as a release build.
-#[cfg(test)]
 pub fn component_in(
     source: impl Into<Source>,
     resolve: Resolve,
