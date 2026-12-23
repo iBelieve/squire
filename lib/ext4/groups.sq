@@ -1,7 +1,7 @@
 // What is in use: the disk is in groups of blocks, each with a map of its
 // blocks and one of its inodes, a bit for each, and a table of its inodes.
 // A group's descriptor says where these are, and how much is free.
-use @/checksum/{Holds, crc32c, sum_without}
+use @/checksum/{crc32c, sum_without}
 use @/volume/Volume
 
 /// A descriptor on the disk. Its numbers go on in Wide where descriptors
@@ -90,7 +90,7 @@ fn Volume<D>.descriptor(self, number: Int) -> (Int, Int) {
 
 pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
     let (block, at) = self.descriptor(number)
-    let raw = self.blocks.block(block, Several)?
+    let raw = self.blocks.block(block, .Several)?
     if self.superblock.seed != None && raw.u16_le(at + SUM_AT) != self.descriptor_sum(number, raw, at) {
         return Err("the file system is damaged: block group {number}'s descriptor is not as it was written")
     }
@@ -146,7 +146,7 @@ fn Volume<D>.block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
         return self.new_block_map(number, group)
     }
     let size = self.superblock.blocks_per_group / 8
-    self.blocks.block(group.block_map, InUse { sum: group.block_map_sum, size: size, mask: self.map_mask() })
+    self.blocks.block(group.block_map, .InUse { sum: group.block_map_sum, size: size, mask: self.map_mask() })
 }
 
 fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str> {
@@ -155,7 +155,7 @@ fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str> {
         let size = self.superblock.block_size
         return Ok(with_bits(bytes(size), from: count, end: size * 8))
     }
-    self.blocks.block(group.inode_map, InUse { sum: group.inode_map_sum, size: count / 8, mask: self.map_mask() })
+    self.blocks.block(group.inode_map, .InUse { sum: group.inode_map_sum, size: count / 8, mask: self.map_mask() })
 }
 
 /// The map of the blocks of group `number`, which has none yet: only the file
@@ -176,6 +176,9 @@ fn Volume<D>.new_block_map(self, number: Int, group: Group) -> Result<Bytes, Str
     for other in home..min(home + layout.groups_together, layout.groups()) {
         let its = self.group(other)?
         for (start, length) in [(its.block_map, 1), (its.inode_map, 1), (its.inode_table, table)] {
+            if !self.blocks.has(start, count: length) {
+                return damaged()
+            }
             map = with_bits(map, from: max(0, start - first), end: min(count, start + length - first))
         }
     }
@@ -190,7 +193,7 @@ fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str> {
     self.check_counts(before)?
     self.check_counts(group)?
     let (block, at) = self.descriptor(number)
-    var raw = self.blocks.block(block, Several)?
+    var raw = self.blocks.block(block, .Several)?
     Narrow {
         free_blocks: u16(group.free_blocks & 0xffff),
         free_inodes: u16(group.free_inodes & 0xffff),

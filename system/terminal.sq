@@ -52,11 +52,11 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
 fn show(shell: Shell, first: Result<Shown, Str>) -> Result<Bool, Str> {
     var shown = first?
     write(shown.text)
-    while shown.doing == Running {
+    while shown.doing == .Running {
         shown = await shell.more()?
         write(shown.text)
     }
-    Ok(shown.doing != Over)
+    Ok(shown.doing != .Over)
 }
 
 // Send `text` to the terminal. If the port fails, say so on the console:

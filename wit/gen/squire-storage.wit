@@ -13,6 +13,9 @@ package squire:storage@0.1.0;
 /// one can be read or made the newest again. Contents are checked against
 /// their hash when they are read.
 ///
+/// A file can be of any size, so its contents come and go as streams. For
+/// small ones, `read_all` and `write_all` are less work.
+///
 /// Every function returns a result with a message as the error, so a caller
 /// linked to the store through the kernel gets an error, not a trap, if the
 /// store traps. Folders and files from a store that trapped are gone with
@@ -61,24 +64,40 @@ interface files {
     open-file: func(path: string, create: bool) -> result<file, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
-    /// Move the file or folder `old_path` to `new_path`, both inside it. In
-    /// one step, a file replaces a file that is there, which goes with its
-    /// versions, and a folder replaces an empty one.
-    rename: func(old-path: string, new-path: string) -> result<_, string>;
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, which goes with its versions, and a folder
+    /// replaces an empty one.
+    ///
+    /// @default replace = false
+    rename: func(old-path: string, new-path: string, replace: bool) -> result<_, string>;
+    /// Save the newest version of the file `path` as the newest of the file
+    /// `copy_path`, which is made if it is not there, and return the
+    /// version's number. Both are inside it. The contents take no more
+    /// room, however large they are.
+    copy: func(path: string, copy-path: string) -> result<u32, string>;
   }
 
   resource file {
     /// Its name, for people: "note.txt".
     name: func() -> result<string, string>;
-    /// Its newest version's contents.
-    read: func() -> result<list<u8>, string>;
+    /// Its newest version's contents. The last part comes once all of them
+    /// were found to match their hash: if they do not, the stream ends with
+    /// an error instead, and what came before it may be wrong.
+    read: async func() -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
+    /// Its newest version's contents, which can be at most 1 MiB.
+    read-all: func() -> result<list<u8>, string>;
+    /// Save `data` as its newest version, and return its number. There is no
+    /// new version until `data` has ended, and none if it ends with an
+    /// error.
+    write: async func(data: tuple<stream<u8>, future<result<_, string>>>) -> result<u32, string>;
     /// Save `data`, at most 1 MiB, as its newest version, and return its
     /// number.
-    write: func(data: list<u8>) -> result<u32, string>;
+    write-all: func(data: list<u8>) -> result<u32, string>;
     /// Its versions, oldest first.
     versions: func() -> result<list<version>, string>;
-    /// The contents of version `number`.
-    read-version: func(number: u32) -> result<list<u8>, string>;
+    /// The contents of version `number`, as `read` gives them.
+    read-version: async func(number: u32) -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
     /// Make version `number` the newest again, as a new version, and return
     /// the new version's number.
     revert: func(number: u32) -> result<u32, string>;

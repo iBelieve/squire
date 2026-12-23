@@ -14,9 +14,30 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
 - Test with disks that the Linux kernel's own driver wrote. The tests only use e2fsprogs.
 
+## FAT in Squire (`lib/fat`)
+
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
+- Rename in one step. A crash in the middle of it can leave a file with both names.
+- Change part of a file, or add to its end. Files are written whole now.
+- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
+- Read exFAT, which SD cards and USB sticks larger than 32 GB have.
+- Say how much room is free.
+- Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
+
+## Partitions (`lib/disk`)
+
+- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
+- Use the second copy of a GPT when the first is damaged. It is an error now.
+- Make and change partition tables. They can only be read.
+- Use disks with sectors other than 512 bytes.
+
 ## The store (`system/store`)
 
-- Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
+- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
@@ -28,8 +49,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
-- Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
+- Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
+- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
+- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
@@ -39,6 +62,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Let the interpreter pass Streams between components. Only compiled ones can.
+- Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
+- Drop resources that a component's globals replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 
 ## System
 
@@ -53,6 +79,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
-- Copy files over SSH, with `scp` and `sftp`.
+- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
+- Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
+- Show when files changed over `sftp`, which the store knows.
+- Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

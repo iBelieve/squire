@@ -20,7 +20,7 @@ use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
     Target, UnOp,
 };
-use crate::check::{built_in_case, map_types, type_key};
+use crate::check::{map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -164,6 +164,9 @@ pub struct FnGen {
     top: bool,
     /// The function's name, for the name section and its closures' names.
     pub name: String,
+    /// If its code writes a Stream, the local holding the writer (see
+    /// `stream`).
+    pub(super) writer: Option<u32>,
     /// Its parameters' and locals' names, for the name section.
     local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
@@ -204,6 +207,7 @@ impl FnGen {
             deferred: None,
             top,
             name: String::new(),
+            writer: None,
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
@@ -711,9 +715,18 @@ impl FnGen {
                     }
                 }
             }
-            Ok(())
+            // Never read: it ends as it starts.
+            match f.writer {
+                Some(writer) => f.leave_if_stopped(c, writer),
+                None => Ok(()),
+            }
         })?;
         self.block_in_scope(c, &def.body)?;
+        if self.writer.is_some() {
+            // Its last line has no value.
+            self.emit(I::Drop);
+            self.ended_well(c)?;
+        }
         self.scopes.pop();
         self.close_frame(c)?;
         self.settle_deferred(c);
@@ -938,7 +951,7 @@ impl FnGen {
 
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
-    fn leave(&mut self, c: &mut Compiler) -> Gen {
+    pub(super) fn leave(&mut self, c: &mut Compiler) -> Gen {
         if self.leave_inline(c)? {
             return Ok(());
         }
@@ -1312,6 +1325,7 @@ impl FnGen {
         note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
+            StmtKind::Yield(value) if self.is_writers() => self.yield_part(c, value)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
             StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
@@ -1529,6 +1543,7 @@ impl FnGen {
             StmtKind::Return(value) => {
                 match value {
                     Some(value) => self.take(c, value)?,
+                    None if self.is_writers() => self.ended_well(c)?,
                     None => self.emit(I::I32Const(0)),
                 }
                 self.leave(c)?;
@@ -1845,7 +1860,11 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
-            Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                note(|| "for Stream".into());
+                self.for_stream(c, e, iter, stream)?;
+            }
+            Expr::For(name, iter, body, _) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
                 self.closure(c, def, &ty)?;
@@ -1875,6 +1894,10 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
+            Expr::Case(case) => {
+                let ty = self.ty(c, e);
+                self.case(c, &case.name, &ty, None)?;
+            }
             Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
@@ -1882,7 +1905,7 @@ impl FnGen {
                     Lowered::Record { ty, fields } => (ty, fields, None),
                     Lowered::Enum { cases, .. } => {
                         note(|| "expr case with fields".into());
-                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        let (tag, st, fields) = case_fields(&ty, cases, name.own())?;
                         (st, fields, Some(tag))
                     }
                     _ => return Err(format!("{name} is not a record")),
@@ -1997,7 +2020,14 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                let lends = self.subject(c, subject)?;
+                let lends = match form {
+                    // It only looks at a variable too.
+                    Form::Is if is_place(subject) => {
+                        self.expr(c, subject)?;
+                        true
+                    }
+                    _ => self.subject(c, subject)?,
+                };
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
@@ -2135,6 +2165,37 @@ impl FnGen {
         self.discard(c, &ty)
     }
 
+    /// A loop over the Stream `iter` (the loop `e`): it takes the Stream,
+    /// runs the `while let` that `stream` is, and drops it.
+    fn for_stream(&mut self, c: &mut Compiler, e: &Expr, iter: &Expr, stream: &Expr) -> Gen {
+        let iter = crate::ast::loop_head(iter);
+        let ty = self.ty(c, iter);
+        self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        let sites = self.has_sites(c, iter);
+        let result = self
+            .resumable(c, sites, None, |f, c| {
+                f.take(c, iter)?;
+                f.bind_value(c, &crate::ast::LOOP_STREAM.into(), key(e), &ty);
+                Ok(())
+            })
+            .and_then(|()| self.expr(c, stream));
+        self.scopes.pop();
+        result?;
+        self.close_frame(c)
+    }
+
+    /// Whether the code being compiled is the function's own, not another's
+    /// compiled into it.
+    pub(super) fn in_own_code(&self) -> bool {
+        self.inline.is_none() && self.expansions.is_empty()
+    }
+
+    /// The type of what the code being compiled returns.
+    pub(super) fn ret_ty(&self) -> Ty {
+        self.ret.clone()
+    }
+
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
         let (number, at, text) = c.m.text(s.as_bytes());
@@ -2168,9 +2229,6 @@ impl FnGen {
             let global = c.fn_value(name, args, ty)?;
             self.emit(I::GlobalGet(global));
             return Ok(());
-        }
-        if c.checker.case_type(name).is_some() {
-            return self.case(c, name, ty, None);
         }
         let _ = self.top;
         Err(format!("{name} is not defined"))
@@ -2346,6 +2404,10 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
+        if let Expr::Case(case) = callee {
+            let ty = self.ty(c, e);
+            return self.case(c, &case.name, &ty, args.first().map(|a| &a.node));
+        }
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2358,10 +2420,6 @@ impl FnGen {
             if !is_local && !is_global_var {
                 if c.fns.contains_key(name) {
                     return self.call_global(c, e, name, None, args);
-                }
-                if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
-                    let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first().map(|a| &a.node));
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2696,7 +2754,7 @@ impl FnGen {
                 };
                 let tag = cases
                     .iter()
-                    .position(|(n, _)| n == name)
+                    .position(|(n, _)| *n == name.name)
                     .ok_or_else(|| format!("{ty} has no case {name}"))?;
                 self.emit(I::LocalGet(s));
                 self.emit(I::StructGet {
@@ -2726,7 +2784,7 @@ impl FnGen {
                 }
                 Lowered::Enum { base, cases } => {
                     note(|| "pattern case with fields".into());
-                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    let (tag, st, fields) = case_fields(ty, cases, pattern.name.own())?;
                     self.emit(I::LocalGet(s));
                     self.emit(I::StructGet {
                         struct_type_index: base,
@@ -3356,11 +3414,11 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,
-        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, p.name.own())?.2,
         (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
             let held = cases
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| *n == name.name)
                 .and_then(|(_, body)| body.as_ref());
             let held = held
                 .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?

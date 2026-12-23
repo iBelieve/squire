@@ -4,8 +4,9 @@
 // lead to the nodes below it. All entries are sorted by the file's block
 // they start at. The root is in the inode, the other nodes have a block
 // each.
-use @/checksum/{Holds, crc32c}
-use @/disk/{Blocks, Disk}
+use @/blocks/Blocks
+use @/checksum/crc32c
+use disk/Disk
 
 /// A run of a file's blocks: where it starts on the disk, or None if it is
 /// all zeros, with nothing on the disk to read; and how many there are.
@@ -70,7 +71,7 @@ pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, 
             return Ok(Run { start: None, count: node_end - block })
         }
         let branch = Branch.from_bytes(node, at)?
-        node = blocks.block(int(branch.node_low) | int(branch.node_high) << 32, Extents { seed: seed })?
+        node = blocks.block(int(branch.node_low) | int(branch.node_high) << 32, .Extents { seed: seed })?
         if check_node(node)? != depth - 1 {
             return damaged()
         }
@@ -199,7 +200,7 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
         if depth > 0 {
             let branch = Branch.from_bytes(node, at)?
             let number = int(branch.node_low) | int(branch.node_high) << 32
-            let below = blocks.block(number, Extents { seed: self.seed })?
+            let below = blocks.block(number, .Extents { seed: self.seed })?
             if check_node(below)? != depth - 1 || self.nodes.len() > MAX_PIECES {
                 return damaged()
             }

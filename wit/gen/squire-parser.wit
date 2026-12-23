@@ -1,0 +1,38 @@
+// Generated from lang/parser by squire-mkimage (squire-mkimage wit). Do not edit:
+// change lang/parser and run it again.
+package squire:parser@0.1.0;
+
+interface syntax {
+  /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+  ///
+  /// It is not types of its own because a compiler reads the parser's
+  /// source with the parser from before a change to it (the seed): new
+  /// syntax must not change what the two agree on.
+  record encoded {
+    /// All of the numbers are one list, in parts because a list holds
+    /// only so many.
+    numbers: list<list<u32>>,
+    /// Names and strings, which the numbers count from 0.
+    texts: list<string>,
+    floats: list<f64>,
+  }
+
+  /// Why source text is not a program, and where: a line and a column (in
+  /// characters), from 1.
+  record syntax-error {
+    line: u32,
+    col: u32,
+    message: string,
+    /// Whether the source just stopped too soon: more lines could finish
+    /// it.
+    incomplete: bool,
+  }
+
+  /// The tokens of `source`, whose first line is number `line`.
+  lex: func(source: string, line: u32) -> result<encoded, syntax-error>;
+
+  /// The syntax tree of the file `source`, whose first line is number
+  /// `line`. If others can use what it defines (`shared`), it marks that
+  /// `pub`.
+  parse: func(source: string, line: u32, shared: bool) -> result<encoded, syntax-error>;
+}

@@ -74,11 +74,11 @@ pub enum Holds {
 /// system whose checksums go on from `start`.
 pub fn Holds.is_sound(self, start: U32, number: Int, data: Bytes) -> Bool {
     match self {
-        Several => true,
-        InUse { sum, size, mask } => crc32c(start, data[0..size]) & mask == sum,
-        Extents { seed } => is_sound_node(data, seed),
-        Entries { seed } => is_sound_folder(data, seed),
-        Attributes => data.u32_le(SUM_AT) == block_sum(start, number, data),
+        .Several => true,
+        .InUse { sum, size, mask } => crc32c(start, data[0..size]) & mask == sum,
+        .Extents { seed } => is_sound_node(data, seed),
+        .Entries { seed } => is_sound_folder(data, seed),
+        .Attributes => data.u32_le(SUM_AT) == block_sum(start, number, data),
     }
 }
 

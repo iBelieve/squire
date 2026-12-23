@@ -1,11 +1,11 @@
 use @/attributes/{Attribute, in_block, in_inode}
-use @/checksum/Holds
+use @/blocks/Blocks
 use @/directory/{Entry, entries, inode_of, without_tail}
-use @/disk/{Blocks, Disk}
 use @/extents/{Run, find_run}
-use @/inode/{Inode, Kind, sealed}
+use @/inode/{Inode, sealed}
 use @/journal/Journal
 use @/superblock/Superblock
+use disk/Disk
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
 pub let MAX_READ = 1048576
@@ -52,7 +52,7 @@ pub fn Volume<D>.uuid(self) -> Bytes {
 /// Its root folder.
 pub fn Volume<D>.root(self) -> Result<Inode, Str> {
     let root = self.inode(ROOT)?
-    if root.kind != Folder {
+    if root.kind != .Folder {
         return Err("the file system is damaged: its root is not a folder")
     }
     Ok(root)
@@ -70,7 +70,7 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
 /// The bytes of inode `number`, one of the disk's.
 pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str> {
     let (block, at) = self.place_of(number)?
-    let raw = self.blocks.block(block, Several)?[at..at + self.superblock.inode_size]
+    let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
     if let Some(seed) = self.superblock.seed {
         if sealed(bytes(raw), number, seed) != raw {
             return Err("the file system is damaged: inode {number} is not as it was written")
@@ -95,7 +95,7 @@ pub fn Volume<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
         if name == "" {
             continue
         }
-        if here.kind != Folder {
+        if here.kind != .Folder {
             return Ok(None)
         }
         let Some(inode) = self.lookup(here, name)? else { return Ok(None) }
@@ -137,14 +137,14 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
 /// The first block of `folder` from its block `from` on that is not a hole,
 /// without its checksum, and its number in the folder.
 pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
-    if folder.kind != Folder {
+    if folder.kind != .Folder {
         return Err("inode {folder.number} is not a folder")
     }
     var i = from
     while i < self.blocks_of(folder) {
         let run = self.run(folder, i)?
         if let Some(at) = run.start {
-            let block = self.blocks.block(at, Entries { seed: folder.seed })?
+            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
             return Ok(Some((i, if self.superblock.seed == None { block } else { without_tail(block)? })))
         }
         i += run.count
@@ -195,7 +195,7 @@ pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes
 /// Where the link `link` leads: a path, from its own folder unless it
 /// starts with `/`.
 pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
-    if link.kind != Link {
+    if link.kind != .Link {
         return Err("inode {link.number} is not a link")
     }
     let target = if link.has_extents {
@@ -216,7 +216,7 @@ pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
 pub fn Volume<D>.attributes(self, file: Inode) -> Result<List<Attribute>, Str> {
     var all = in_inode(file.attributes)?
     if file.attribute_block != 0 {
-        for attribute in in_block(self.blocks.block(file.attribute_block, Attributes)?)? {
+        for attribute in in_block(self.blocks.block(file.attribute_block, .Attributes)?)? {
             all.push(attribute)
         }
     }

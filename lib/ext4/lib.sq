@@ -24,7 +24,7 @@
 // (superblock.sq). On disks with checksums, it checks those of all it reads,
 // but files' contents, which have none (checksum.sq). What is on a disk is
 // not trusted: a damaged one gives errors, and never stops the program.
-pub use @/disk/Disk
+pub use disk/Disk
 pub use @/volume/{Volume, MAX_READ}
 pub use @/inode/{Inode, Kind}
 pub use @/directory/Entry

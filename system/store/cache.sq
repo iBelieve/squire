@@ -1,13 +1,9 @@
 // The compile cache: compiled components, each a file named by its key.
-use @/store/{Store, TMP}
+use @/store/{PART, Store, TMP}
 use @/versions/is_hash
 use ext4/Disk
 
 let CACHE = "/squire/compile-cache"
-
-/// The most bytes one call reads or writes, so that the store's other
-/// callers do not wait long.
-let PART = 256 * 1024
 
 fn check_key(key: Str) -> Result<Nil, Str> {
     if is_hash(key) { Ok(nil) } else { Err("a compile cache key is 64 lowercase hex digits") }
@@ -63,7 +59,7 @@ pub fn put_done<D: Disk>(store: Store<D>, key: Str, size: Int) -> Result<Nil, St
         if there != size {
             return Err("that entry is not all there")
         }
-        store.volume.rename(store.inode(TMP)?, key, store.inode(CACHE)?, key)
+        store.volume.rename(store.inode(TMP)?, key, store.inode(CACHE)?, key, replace: true)
     })?
     prune(store, key)
 }

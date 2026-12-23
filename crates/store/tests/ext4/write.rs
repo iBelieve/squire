@@ -36,6 +36,13 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').unwrap().0
 }
 
+/// How deep names can be for `program/main.sq` to print them.
+const DEEPEST: usize = 9;
+
+fn level(path: &str) -> usize {
+    path.matches('/').count()
+}
+
 /// Whether `path` is `folder`, or in it.
 fn is_in(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder)
@@ -252,7 +259,9 @@ impl Script {
 
     fn some_folder(&mut self) -> String {
         let folders = self.model.folders.keys();
-        let near: Vec<&String> = folders.filter(|p| p.len() < 300 && *p != "/lost+found").collect();
+        let near: Vec<&String> = folders
+            .filter(|p| p.len() < 300 && level(p) < DEEPEST && *p != "/lost+found")
+            .collect();
         near[self.rng.below(near.len())].clone()
     }
 
@@ -260,6 +269,14 @@ impl Script {
         let names = self.model.names.iter().filter(|(_, id)| id.is_some());
         let files: Vec<&String> = names.map(|(path, _)| path).collect();
         (!files.is_empty()).then(|| files[self.rng.below(files.len())].clone())
+    }
+
+    /// Whether `folder` can move into `to`, or take its place, with nothing in
+    /// it then too deep.
+    fn fits(&self, folder: &str, to: &str) -> bool {
+        let inside = self.model.names.keys().filter(|p| is_in(p, folder));
+        let height = inside.map(|p| level(p)).max().unwrap() - level(folder);
+        level(to) + 1 + height <= DEEPEST
     }
 
     fn empty_folder(&mut self) -> Option<String> {
@@ -346,18 +363,18 @@ impl Script {
             24 => {
                 // To another folder, with all that is in it.
                 let (folder, to) = (self.some_folder(), self.some_folder());
-                if folder.is_empty() || is_in(&to, &folder) {
+                if folder.is_empty() || is_in(&to, &folder) || !self.fits(&folder, &to) {
                     return None;
                 }
                 format!("rename|{folder}|{}", self.new_path_in(&to))
             }
-            25 => format!("rename|{}|{}", self.some_file()?, self.some_file()?),
+            25 => format!("rename|{}|{}|replace", self.some_file()?, self.some_file()?),
             26 => {
                 let (folder, to) = (self.some_folder(), self.empty_folder()?);
-                if folder.is_empty() || is_in(&to, &folder) {
+                if folder.is_empty() || is_in(&to, &folder) || !self.fits(&folder, &to) {
                     return None;
                 }
-                format!("rename|{folder}|{to}")
+                format!("rename|{folder}|{to}|replace")
             }
             _ => {
                 let path = self.some_file()?;
@@ -371,22 +388,31 @@ impl Script {
     fn bad_change(&mut self) -> Option<String> {
         let names: Vec<&String> = self.model.names.keys().collect();
         let taken = names[self.rng.below(names.len())].clone();
-        Some(match self.rng.below(10) {
+        Some(match self.rng.below(12) {
             0 => format!("file|{taken}"),
             1 => format!("folder|{taken}"),
             2 => format!("remove|{}", self.new_path()),
             3 => format!("remove|{}", parent(&self.some_file()?)),
             4 => format!("link|/lost+found|{}", self.new_path()),
+            // Over what is there, without being told to replace it.
+            10 => format!("rename|/lost+found|{}", self.empty_folder()?),
+            11 => {
+                let (file, other) = (self.some_file()?, self.some_file()?);
+                if self.model.names[&file] == self.model.names[&other] {
+                    return None;
+                }
+                format!("rename|{file}|{other}")
+            }
             // A file over a folder, and a folder over a file, over one that is
             // not empty, and into itself.
-            5 => format!("rename|{}|/lost+found", self.some_file()?),
-            7 => format!("rename|/lost+found|{}", self.some_file()?),
+            5 => format!("rename|{}|/lost+found|replace", self.some_file()?),
+            7 => format!("rename|/lost+found|{}|replace", self.some_file()?),
             8 => {
                 let file = self.some_file()?;
                 if parent(&file).is_empty() {
                     return None;
                 }
-                format!("rename|/lost+found|{}", parent(&file))
+                format!("rename|/lost+found|{}|replace", parent(&file))
             }
             9 => {
                 let folder = self.some_folder();

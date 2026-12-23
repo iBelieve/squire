@@ -1,0 +1,109 @@
+// Streams that cross a component's boundary, both ways.
+package test:streams@0.1.0
+
+use test:flow/Source
+
+resource Guard { name: Str }
+fn Guard.drop(self) { print("{self.name} is done") }
+
+/// Streams of bytes.
+provide Flow {
+    /// `n` parts of `size` bytes each.
+    fn parts(n: U32, size: U32) -> Stream<Bytes, Str> {
+        let guard = Guard { name: "parts" }
+        for i in 0..int(n) {
+            print("part {i}")
+            yield bytes(int(size))
+        }
+    }
+
+    /// `b`, in two parts.
+    fn halves(own b: Bytes) -> Stream<Bytes, Str> {
+        let middle = b.len() / 2
+        yield b.slice(start: 0, end: middle)
+        yield b.slice(start: middle, end: b.len())
+    }
+
+    /// How many bytes `s` has.
+    fn total(own s: Stream<Bytes, Str>) -> Result<U32, Str> {
+        var n = 0
+        for await part? in s {
+            n += part.len()
+        }
+        Ok(u32(n))
+    }
+
+    /// The first part of `s` only.
+    fn first(own s: Stream<Bytes, Str>) -> U32 {
+        for await part in s {
+            return match part { Ok(b) => u32(b.len()), Err(_) => u32(0) }
+        }
+        u32(0)
+    }
+
+    /// `s`, each byte one more.
+    fn more(own s: Stream<Bytes, Str>) -> Stream<Bytes, Str> {
+        let guard = Guard { name: "more" }
+        for await part in s {
+            var all = part?
+            for i in 0..all.len() {
+                all[i] = all[i] + u8(1)
+            }
+            yield all
+        }
+    }
+
+    /// Reads what the import gives, and gives it one.
+    fn both(n: U32) -> Str {
+        let there = await total_of(await Source.open(n, false))
+        let failed = await total_of(await Source.open(n, true))
+        let back = await Source.take(Flow.more(parts_of(3)))
+        "{there}, {failed}, {back}"
+    }
+
+    /// Returns before what it gave away is written.
+    fn leave() -> U32 {
+        await Source.keep(parts_of(4))
+        print("leaving")
+        u32(7)
+    }
+}
+
+provide test:flow/Answers {
+    /// One that fails after a part, or before.
+    fn reply(at: U32) -> Answer {
+        reply_at(at)
+    }
+
+    /// As `reply`, if there is an answer.
+    fn ask(at: U32) -> Result<Answer, Str> {
+        if at > u32(5) {
+            return Err("no answer")
+        }
+        Ok(reply_at(at))
+    }
+}
+
+fn reply_at(at: U32) -> Answer {
+    Answer { code: u32(200), body: body(at) }
+}
+
+fn body(at: U32) -> Stream<Bytes, Broke> {
+    if at == u32(0) {
+        Err(Broke.Empty)?
+    }
+    yield bytes("hello")
+    Err(Broke.At(at))?
+}
+
+fn parts_of(n: Int) -> Stream<Bytes, Str> {
+    for i in 0..n {
+        print("wrote {i}")
+        yield bytes("part {i};")
+        await yield_now()
+    }
+}
+
+fn total_of(own s: Stream<Bytes, Str>) -> Str {
+    str(await Flow.total(s))
+}
