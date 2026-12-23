@@ -111,11 +111,7 @@ fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str>
     let wide = boot.table_sectors == 0
     // Its sectors can be larger than the disk's.
     let scale = int(boot.sector_size) / SECTOR
-    let per_cluster = int(boot.cluster_sectors)
-    let cluster_sectors = per_cluster * scale
-    if per_cluster == 0 || per_cluster & (per_cluster - 1) != 0 || cluster_sectors * SECTOR > MAX_CLUSTER {
-        return Err(DAMAGED)
-    }
+    let cluster_sectors = sectors_of_cluster(boot, scale)?
     let sectors = scale * if boot.few_sectors != 0 { int(boot.few_sectors) } else { int(boot.sectors) }
     if sectors > disk_sectors {
         return Err("the file system is larger than its disk")
@@ -165,6 +161,16 @@ fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str>
         label: if wide { more.label } else { boot.label },
         unclosed: (if wide { more.state } else { boot.state }) & 1 != 0,
     })
+}
+
+/// How many of the disk's sectors a cluster has, if one of the volume's has
+/// `scale`.
+fn sectors_of_cluster(boot: Boot, scale: Int) -> Result<Int, Str> {
+    let count = int(boot.cluster_sectors)
+    if count == 0 || count & (count - 1) != 0 || count * scale * SECTOR > MAX_CLUSTER {
+        return Err(DAMAGED)
+    }
+    Ok(count * scale)
 }
 
 /// A cluster's size in bytes.

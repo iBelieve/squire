@@ -1,11 +1,11 @@
 // A SELECT, ready to run, and its rows.
 use @/aggregate/Tally
-use @/bind/{Aggregate, Binder}
+use @/bind/{Aggregate, Binder, Bound}
 use @/btree/{Cursor, find_row}
 use @/code/{Code, Row}
 use @/file/{File, Pages}
 use @/number/LEAST
-use @/parser/{Expr, Select}
+use @/parser/{Expr, Order, Output, Select}
 use @/record/{Record, no_record}
 use @/room/{EACH, Room}
 use @/schema/{Table, no_table}
@@ -53,48 +53,22 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         }
     }).to_list()
     let name = match select.table {
-        Some((_, name)) => name,
-        None => "",
+        Some((_, name)) => Some(name),
+        None => None,
     }
-    var exprs = []
-    var names = []
-    var aliases = []
-    for output in select.outputs {
-        match output {
-            .All(of) => {
-                if select.table == None {
-                    return Err("there is no table for * to be the columns of")
-                }
-                if !same_name(of.unwrap_or(name), name) {
-                    return Err("no such table: {of.unwrap_or("")}")
-                }
-                for column in table.columns {
-                    exprs.push(Expr.Name { table: Some(name), name: column.name, quotes: .Other })
-                    names.push(column.name)
-                }
-            }
-            .One { expr, name: alias, text } => {
-                exprs.push(expr)
-                names.push(alias.unwrap_or(name_of(expr, table).unwrap_or(text)))
-                if let Some(new) = alias {
-                    aliases.push((new, expr))
-                }
-            }
-        }
-    }
-
+    let outputs = outputs_of(select.outputs, table, name)?
     let binder = Binder {
         table: table,
-        name: name,
+        name: name.unwrap_or(""),
         parameters: list(given),
-        aliases: aliases,
+        aliases: outputs.aliases,
         with_aliases: false,
         with_aggregates: true,
         aggregates: [],
         most: 0,
     }
     var bounds = []
-    for expr in exprs {
+    for expr in outputs.exprs {
         bounds.push(binder.bind(expr)?)
     }
     // An aggregate of what it gives makes it one row, and only then can it
@@ -102,35 +76,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
     let of_all = binder.aggregates.len() > 0
     binder.with_aliases = true
     binder.with_aggregates = of_all
-    var order = []
-    for (i, term) in select.order.iter().enumerate() {
-        // What says how to compare them can come after the number.
-        var by = term.by
-        var explicit = None
-        while let .Collate { of, name: way } = by {
-            // The last one says it.
-            if explicit == None {
-                explicit = Some(Collation.named(way)?)
-            }
-            by = of
-        }
-        let bound = match column_number(by) {
-            // A number is one of the columns it gives.
-            Some(n) => {
-                if n < 1 || n > bounds.len() {
-                    return Err("ORDER BY term {i + 1} is not from 1 to {bounds.len()}, the columns there are")
-                }
-                bounds[n - 1]
-            }
-            None => binder.order_term(by)?,
-        }
-        order.push(Term {
-            code: bound.code,
-            collation: explicit.unwrap_or(bound.collation()),
-            descending: term.descending,
-            nulls_first: term.nulls_first,
-        })
-    }
+    let order = terms_of(select.order, binder, bounds)?
     binder.with_aggregates = false
     let filter = match select.filter {
         Some(expr) => Some(binder.bind(expr)?.code),
@@ -146,7 +92,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
     }
     Ok(Query {
         table: table,
-        names: names,
+        names: outputs.names,
         outputs: bounds.iter().map(fn(b) { b.code }).to_list(),
         collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
         distinct: select.distinct,
@@ -179,6 +125,77 @@ fn column_number(by: Expr) -> Option<Int> {
         .Unary { op: .Plus, of } => column_number(of),
         _ => None,
     }
+}
+
+/// What a query gives: each expression, and its name; and those that were
+/// given their name.
+record Outputs {
+    exprs: List<Expr>,
+    names: List<Str>,
+    aliases: List<(Str, Expr)>,
+}
+
+/// What `outputs` are of `table`, which the query calls `name`, if it has one.
+fn outputs_of(outputs: List<Output>, table: Table, name: Option<Str>) -> Result<Outputs, Str> {
+    var exprs = []
+    var names = []
+    var aliases = []
+    for output in outputs {
+        match output {
+            .All(of) => {
+                let Some(called) = name else { return Err("there is no table for * to be the columns of") }
+                if !same_name(of.unwrap_or(called), called) {
+                    return Err("no such table: {of.unwrap_or("")}")
+                }
+                for column in table.columns {
+                    exprs.push(Expr.Name { table: name, name: column.name, quotes: .Other })
+                    names.push(column.name)
+                }
+            }
+            .One { expr, name: alias, text } => {
+                exprs.push(expr)
+                names.push(alias.unwrap_or(name_of(expr, table).unwrap_or(text)))
+                if let Some(new) = alias {
+                    aliases.push((new, expr))
+                }
+            }
+        }
+    }
+    Ok(Outputs { exprs, names, aliases })
+}
+
+/// What an ORDER BY sorts by. `bounds` are the columns the query gives.
+fn terms_of(terms: List<Order>, binder: Binder, bounds: List<Bound>) -> Result<List<Term>, Str> {
+    var order = []
+    for (i, term) in terms.iter().enumerate() {
+        // What says how to compare them can come after the number.
+        var by = term.by
+        var explicit = None
+        while let .Collate { of, name: way } = by {
+            // The last one says it.
+            if explicit == None {
+                explicit = Some(Collation.named(way)?)
+            }
+            by = of
+        }
+        let bound = match column_number(by) {
+            // A number is one of the columns it gives.
+            Some(n) => {
+                if n < 1 || n > bounds.len() {
+                    return Err("ORDER BY term {i + 1} is not from 1 to {bounds.len()}, the columns there are")
+                }
+                bounds[n - 1]
+            }
+            None => binder.order_term(by)?,
+        }
+        order.push(Term {
+            code: bound.code,
+            collation: explicit.unwrap_or(bound.collation()),
+            descending: term.descending,
+            nulls_first: term.nulls_first,
+        })
+    }
+    Ok(order)
 }
 
 /// The name of the column that `expr` is, as the table has it.
@@ -465,14 +482,19 @@ fn Rows<F>.next_sorted(self) -> Result<Option<List<Value>>, Str> {
     Ok(Some(replace(stack.entries.pop().row, [])))
 }
 
-/// All rows that can be needed, in their order.
-fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
-    let order = self.query.order
-    // With a limit, only so many of them are ever given.
-    let needed = match self.left {
+/// How many rows of those to be sorted can be needed: with a limit, only so
+/// many are ever given.
+fn Rows<F>.needed(self) -> Int {
+    match self.left {
         Some(n) if n < NO_LIMIT && self.skip < NO_LIMIT => n + self.skip,
         _ => NO_LIMIT * 2,
     }
+}
+
+/// All rows that can be needed, in their order.
+fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
+    let order = self.query.order
+    let needed = self.needed()
     let room = self.room
     let all = room.left
     var entries = []
@@ -487,10 +509,7 @@ fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
         // big. Unless that makes much room, it would be too often.
         if entries.len() > needed && (entries.len() >= needed * 2 + 1000 || size > room.left) {
             entries = sorted(entries, order)[0..needed]
-            var kept = 0
-            for entry in entries {
-                kept += entry.size
-            }
+            let kept = entries.iter().map(fn(entry) { entry.size }).sum()
             room.give_back(all - room.left - kept)
             if kept > all / 2 {
                 room.take(all)?

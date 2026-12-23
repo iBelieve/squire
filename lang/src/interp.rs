@@ -12,6 +12,7 @@ use crate::ast::{
 };
 use crate::builtins;
 use crate::check::is_self;
+use crate::risk::{self, Taken};
 use crate::rules::KEEPER;
 use crate::types::Width;
 use crate::value::{Closure, Held, IterCall, Object, Record, Value, clip, equal};
@@ -261,6 +262,8 @@ pub struct Interp {
     /// Where printed lines go, if not to [`output`](State::output): a
     /// module's console. Then there is no limit on output.
     pub print_to: Option<Rc<PrintFn>>,
+    /// Where it notes the ways the code goes, if that is wanted.
+    pub taken: Option<Rc<Taken>>,
 }
 
 impl std::ops::Deref for Interp {
@@ -568,6 +571,7 @@ impl Default for Interp {
             max_steps: MAX_STEPS,
             host: None,
             print_to: None,
+            taken: None,
         }
     }
 }
@@ -928,6 +932,20 @@ impl Interp {
         })
     }
 
+    /// The code goes `way` at `node`.
+    fn goes<T>(&self, node: &T, way: usize) {
+        if let Some(taken) = &self.taken {
+            taken.note(node, way);
+        }
+    }
+
+    /// The code goes in at `node`, a choice with two ways, or past it.
+    /// Gives `goes_in` back.
+    fn chooses<T>(&self, node: &T, goes_in: bool) -> bool {
+        self.goes(node, if goes_in { risk::IN } else { risk::PAST });
+        goes_in
+    }
+
     fn fail<T>(&self, message: String) -> Result<T, Flow> {
         Err(Flow::Error(self.error(message)))
     }
@@ -1215,9 +1233,11 @@ impl Interp {
                     if !lends {
                         self.drop_value(subject)?;
                     }
+                    self.goes(otherwise, risk::PAST);
                     Box::pin(self.block(otherwise, env)).await?;
                     return self.fail("the else of this let did not leave".into());
                 };
+                self.goes(otherwise, risk::IN);
                 drop(subject);
                 self.drop_all(unbound)?;
                 for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
@@ -1339,11 +1359,20 @@ impl Interp {
     }
 
     /// `for name in it { body }`, over an Iter: its code runs between
-    /// rounds, and ends with the loop, however the loop ends.
-    async fn for_iter(&self, name: &Rc<str>, it: &IterCall, body: &Block, env: &Option<Env>) -> Eval {
+    /// rounds, and ends with the loop, however the loop ends. `expr` is the
+    /// whole loop.
+    async fn for_iter(
+        &self,
+        expr: &Expr,
+        name: &Rc<str>,
+        it: &IterCall,
+        body: &Block,
+        env: &Option<Env>,
+    ) -> Eval {
         let mut running = self.start_iter(it)?;
         while let Some(item) = running.next(self).await {
             let item = item?;
+            self.goes(expr, risk::IN);
             // The round owns its item, unless it moves it on.
             let scope = Scope::new(env.clone());
             scope.define(name, item);
@@ -1363,7 +1392,7 @@ impl Interp {
                 Ok(()) | Err(Flow::Continue) => {}
                 Err(Flow::Break) => {
                     running.stop(self).await?;
-                    break;
+                    return Ok(Value::Nil);
                 }
                 // Nothing drops once the program failed.
                 Err(Flow::Error(e)) => return Err(Flow::Error(e)),
@@ -1373,6 +1402,7 @@ impl Interp {
                 }
             }
         }
+        self.goes(expr, risk::PAST);
         Ok(Value::Nil)
     }
 
@@ -1597,10 +1627,12 @@ impl Interp {
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
-                Value::Bool(self.truth(left, env).await? && self.truth(right, env).await?)
+                let asks = self.truth(left, env).await?;
+                Value::Bool(self.chooses(expr, asks) && self.truth(right, env).await?)
             }
             Expr::Or(left, right) => {
-                Value::Bool(self.truth(left, env).await? || self.truth(right, env).await?)
+                let asks = !self.truth(left, env).await?;
+                Value::Bool(!self.chooses(expr, asks) || self.truth(right, env).await?)
             }
             Expr::Range(start, end) => match (self.expr(start, env).await?, self.expr(end, env).await?) {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
@@ -1648,7 +1680,8 @@ impl Interp {
                 result => result?,
             },
             Expr::If(cond, then, otherwise) => {
-                if self.truth(cond, env).await? {
+                let holds = self.truth(cond, env).await?;
+                if self.chooses(expr, holds) {
                     let value = self.block(then, env).await?;
                     match otherwise {
                         Some(_) => value,
@@ -1734,7 +1767,7 @@ impl Interp {
                     _ => self.subject(subject_expr, env).await?,
                 };
                 let line = self.line.get();
-                for arm in arms {
+                for (i, arm) in arms.iter().enumerate() {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
                         if let Some(guard) = &arm.guard {
                             self.line.set(arm.pos.line);
@@ -1746,7 +1779,10 @@ impl Interp {
                             self.line.set(line);
                             match passes {
                                 Ok(true) => {}
-                                Ok(false) => continue,
+                                Ok(false) => {
+                                    self.goes(expr, risk::guard_fails(i));
+                                    continue;
+                                }
                                 // Leaving ends the value matched.
                                 Err(flow) => {
                                     return Err(match lends {
@@ -1756,6 +1792,7 @@ impl Interp {
                                 }
                             }
                         }
+                        self.goes(expr, risk::arm(i));
                         drop(subject);
                         self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
@@ -1781,9 +1818,13 @@ impl Interp {
             }
             Expr::Try(inner) => match self.take(inner, env).await? {
                 Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
+                    self.goes(expr, risk::IN);
                     value.value().clone()
                 }
-                done @ Value::Case(..) => return Err(Flow::Return(done)),
+                done @ Value::Case(..) => {
+                    self.goes(expr, risk::PAST);
+                    return Err(Flow::Return(done));
+                }
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
         })
@@ -1793,7 +1834,11 @@ impl Interp {
     async fn eval_loop(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::While(cond, body) => {
-                while self.truth(cond, env).await? {
+                loop {
+                    let holds = self.truth(cond, env).await?;
+                    if !self.chooses(expr, holds) {
+                        break;
+                    }
                     match self.block(body, env).await {
                         Ok(value) => self.drop_value(value)?,
                         Err(Flow::Continue) => {}
@@ -1808,11 +1853,13 @@ impl Interp {
                     let (subject, lends) = self.subject(value_expr, env).await?;
                     let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
                         // What does not fit ends here, and so does the loop.
+                        self.goes(expr, risk::PAST);
                         if !lends {
                             self.drop_value(subject)?;
                         }
                         break;
                     };
+                    self.goes(expr, risk::IN);
                     drop(subject);
                     self.drop_all(unbound)?;
                     let scope = Some(scope);
@@ -1871,10 +1918,12 @@ impl Interp {
                         self.charge(s.len())?;
                         Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
                     }
-                    Value::Iter(it) => return self.for_iter(name, &it, body, env).await,
+                    Value::Iter(it) => return self.for_iter(expr, name, &it, body, env).await,
                     _ => return self.fail("cannot loop over that".into()),
                 };
+                let mut whole = true;
                 for item in items {
+                    self.goes(expr, risk::IN);
                     // A scope for each round, so closures keep their round's item.
                     let scope = Scope::new(env.clone());
                     // Lent its item: a match on it, or a let taking it
@@ -1885,12 +1934,18 @@ impl Interp {
                     let ended = match self.block(body, &Some(scope)).await {
                         Ok(value) => self.drop_value(value),
                         Err(Flow::Continue) => Ok(()),
-                        Err(Flow::Break) => break,
+                        Err(Flow::Break) => {
+                            whole = false;
+                            break;
+                        }
                         Err(flow) => Err(flow),
                     };
                     if let Err(flow) = ended {
                         return Err(self.abandon(flow, temp.into_iter().collect()));
                     }
+                }
+                if whole {
+                    self.goes(expr, risk::PAST);
                 }
                 if let Some(temp) = temp {
                     self.drop_value(temp)?;
@@ -2457,6 +2512,7 @@ impl Interp {
                 args.len()
             ));
         }
+        self.goes(&**def, risk::IN);
         // A function made in another's code is in that call still.
         let resources = resources | resources_in(&f.env);
         let scope = Scope::of_call(f.env.clone(), resources);

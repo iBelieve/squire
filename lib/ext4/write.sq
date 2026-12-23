@@ -507,25 +507,34 @@ fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str, r
         if old.number == inode.number {
             return Ok(nil)
         }
-        if !replace {
-            return taken(new_name)
-        }
-        if old.kind == .Folder && inode.kind != .Folder {
-            return Err("there is a folder named '{new_name}' already")
-        }
-        if old.kind != .Folder && inode.kind == .Folder {
-            return Err("there is something named '{new_name}' already, which is not a folder")
-        }
-        self.unlink(target, new_name)?
+        self.make_way(folder: target, old: old, new: inode, new_name, replace)?
     }
     self.enter(self.now_of_kind(target, .Folder)?, new_name, inode.number, inode.kind)?
     self.leave(self.now_of_kind(from, .Folder)?, name)?
-    if moves {
-        self.put_parent(folder: inode, parent: target)?
-        self.add_links(from, -1)?
-        self.add_links(target, 1)?
+    if moves { self.change_parent(folder: inode, from: from, to: target) } else { Ok(nil) }
+}
+
+/// Say in `folder` and the folders around it that it went from one to the
+/// other.
+fn Volume<D>.change_parent(self, folder: Inode, from: Inode, to: Inode) -> Result<Nil, Str> {
+    self.put_parent(folder: folder, parent: to)?
+    self.add_links(from, -1)?
+    self.add_links(to, 1)
+}
+
+/// Remove `old`, which has the name `name` in `folder`, if `new` can take its
+/// place.
+fn Volume<D>.make_way(self, folder: Inode, old: Inode, new: Inode, name: Str, replace: Bool) -> Result<Nil, Str> {
+    if !replace {
+        return taken(name)
     }
-    Ok(nil)
+    if old.kind == .Folder && new.kind != .Folder {
+        return Err("there is a folder named '{name}' already")
+    }
+    if old.kind != .Folder && new.kind == .Folder {
+        return Err("there is something named '{name}' already, which is not a folder")
+    }
+    self.unlink(folder, name)
 }
 
 /// Whether `folder` is `outer`, or in it.
