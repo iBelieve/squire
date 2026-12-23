@@ -1,0 +1,152 @@
+// Uses lib/fat as the tests in ../main.rs tell it to:
+//
+//     program walk MOST          prints every file, with a sum of its first MOST
+//                                bytes
+//     program read START COUNT PATH    prints a sum of a part of one file
+//     program label              prints the volume's name
+//     program change CHANGE...   makes changes, such as "save|/a.txt|100|7":
+//                                see `make`
+use @/data/{SUM, made_up, sum}
+use fat/{Disk, Entry, MAX_READ, Volume}
+use squire:block/BlockDevice
+
+record Device {}
+
+impl Disk for Device {
+    fn sectors(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.sectors()?))
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        BlockDevice.read(u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        BlockDevice.write(u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        BlockDevice.flush()
+    }
+}
+
+// Folders deeper than this are a damaged disk's circles.
+let MAX_DEPTH = 8
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    if args[1] == "change" {
+        let changed = Volume.open_to_write(Device {})?
+        for line in args.iter().skip(2) {
+            change(changed, line)?
+            print("done")
+        }
+        return Ok(nil)
+    }
+    let volume = Volume.open(Device {})?
+    match args[1] {
+        "walk" => walk(volume, volume.root(), "", most: args[2].parse_int()?, depth: 0),
+        "label" => {
+            print(volume.label()?)
+            Ok(nil)
+        }
+        _ => {
+            let Some(file) = volume.find(args[4])? else { return Err("no {args[4]}") }
+            let data = volume.read(file, start: args[2].parse_int()?, count: args[3].parse_int()?)?
+            print(data.len(), sum(SUM, data).hex())
+            Ok(nil)
+        }
+    }
+}
+
+// Print `folder`, which is at `path`, and all in it. What cannot be read is
+// printed as an error, and the walk goes on.
+fn walk(volume: Volume<Device>, folder: Entry, path: Str, most: Int, depth: Int) -> Result<Nil, Str> {
+    for entry in volume.list(folder)? {
+        let name = "{path}/{entry.name}"
+        let marks = "{if entry.read_only { "r" } else { "" }}{if entry.hidden { "h" } else { "" }}"
+        if entry.kind == .Folder {
+            print("{name} Folder {entry.modified} {marks}")
+            if depth < MAX_DEPTH {
+                if let Err(e) = walk(volume, entry, name, most, depth: depth + 1) {
+                    print("{name} error: {e}")
+                }
+            }
+            continue
+        }
+        match sum_of(volume, entry, most) {
+            Ok(all) => print("{name} File {entry.modified} {marks} {entry.size} {all}"),
+            Err(e) => print("{name} error: {e}"),
+        }
+    }
+    Ok(nil)
+}
+
+fn sum_of(volume: Volume<Device>, file: Entry, most: Int) -> Result<Str, Str> {
+    let end = min(file.size, most)
+    var all = SUM
+    var at = 0
+    while at < end {
+        let data = volume.read(file, start: at, count: min(end - at, MAX_READ))?
+        all = sum(all, data)
+        at += data.len()
+    }
+    Ok(all.hex())
+}
+
+// Make the change `line`. One that starts with `!` has to fail: its error is
+// printed.
+fn change(volume: Volume<Device>, line: Str) -> Result<Nil, Str> {
+    if !line.starts_with("!") {
+        return make(volume, line)
+    }
+    let refused = line.byte_slice(start: 1, end: line.byte_len())
+    match make(volume, refused) {
+        Ok(_) => Err("this did not fail: {refused}"),
+        Err(why) => {
+            print(why)
+            Ok(nil)
+        }
+    }
+}
+
+fn make(volume: Volume<Device>, line: Str) -> Result<Nil, Str> {
+    let parts = line.split("|")
+    let path = parts[1]
+    match parts[0] {
+        "time" => volume.set_time(path.parse_int()?),
+        // COUNT|SEED
+        "save" => volume.save(path, made_up(count: parts[2].parse_int()?, seed: parts[3].parse_int()?))?,
+        // The same in parts of EACH bytes, while another new file grows, which
+        // is discarded: COUNT|SEED|EACH
+        "parts" => {
+            let data = made_up(count: parts[2].parse_int()?, seed: parts[3].parse_int()?)
+            let each = parts[4].parse_int()?
+            let file = volume.new_file()?
+            let other = volume.new_file()?
+            for part in data.chunks(each) {
+                file.add(part)?
+                other.add(part)?
+            }
+            other.discard()?
+            file.save(path)?
+        }
+        "folder" => volume.create_folder(path)?,
+        "remove" => volume.remove(path)?,
+        "rename" => volume.rename(path, new_path: parts[2])?,
+        // COUNT files, with NAME before their number: COUNT|NAME
+        "files" => {
+            for i in 0..parts[2].parse_int()? {
+                volume.save("{path}/{parts[3]}{i}", bytes(0))?
+            }
+        }
+        // As many bytes as fit, a megabyte at a time.
+        "fill" => {
+            let file = volume.new_file()?
+            while true {
+                file.add(bytes(1048576))?
+            }
+        }
+        _ => { return Err("no change is called {parts[0]}") }
+    }
+    Ok(nil)
+}
