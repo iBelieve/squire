@@ -5,8 +5,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## ext4 in Squire (`lib/ext4`)
 
 - Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
-- Move a folder into another folder.
-- Rename over a name that exists, replacing it in one step.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
@@ -34,12 +32,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The store (`system/store`)
 
-- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
-- Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
-- Give files the time they changed. The disk says 1970 for all of them.
+- Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
+- Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
+- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
 ## SQLite in Squire (`lib/sqlite`)
 
@@ -62,10 +61,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
+- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give Bytes `insert`. Only lists have it.
+- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
+- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
-- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
@@ -77,12 +78,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop resources that a component's globals replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 
 ## System
 
+- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
@@ -92,8 +96,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
-- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
-- Keep the times and permissions of copied files (`scp -p`). The store has neither.
+- Show when files changed over `sftp`, which the store knows.
+- Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

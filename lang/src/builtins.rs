@@ -40,9 +40,19 @@ pub struct Builtin {
 }
 
 /// Whether the built-in `name` takes its argument `i` for good, rather
-/// than being lent it: `push` its item.
+/// than being lent it: `push` and `insert` their item.
 pub fn owns(name: &str, i: usize) -> bool {
-    name == "push" && i == 1
+    item_of(name) == Some(i)
+}
+
+/// Which argument of the built-in `name` is the item it puts in the list
+/// that is its first, if it does.
+pub fn item_of(name: &str) -> Option<usize> {
+    match name {
+        "push" => Some(1),
+        "insert" => Some(2),
+        _ => None,
+    }
 }
 
 impl Builtin {
@@ -336,6 +346,37 @@ pub const BUILTINS: &[Builtin] = &[
             let mut items = items.borrow_mut();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
+        name: "insert",
+        // It charges for the items it moves: few near the end.
+        walks: false,
+        method: true,
+        compile: compiled::insert,
+        doc: "xs.insert(i, x)     put x in the list xs before item i (or at the end, if i is its length)",
+        check: |c, args| {
+            arity(args, 3)?;
+            c.want(&args[0], &Ty::list(args[2].clone()), "the list")?;
+            c.want(&args[1], &Ty::Int, "the index")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, mut args| {
+            let item = args.pop().expect("three arguments");
+            let (Value::List(items), Value::Int(i)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            items.changeable()?;
+            let mut items = items.borrow_mut();
+            let len = items.len();
+            let at = match usize::try_from(*i) {
+                Ok(at) if at <= len => at,
+                _ => return Err(format!("index {i} is out of range (the length is {len})")),
+            };
+            interp.charge_builtin(len - at)?;
+            Interp::check_len(len + 1)?;
+            items.insert(at, item);
             Ok(Value::Nil)
         },
     },

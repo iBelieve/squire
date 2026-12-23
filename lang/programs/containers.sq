@@ -204,3 +204,38 @@ fn hand_over() {
     print(kept, built)
 }
 hand_over()
+---
+// Putting an item in a list, anywhere up to its end; the array grows.
+var xs: List<Int> = []
+for i in 0..6 {
+    xs.insert(0, i)
+    xs.insert(xs.len(), i * 10)
+    xs.insert(xs.len() / 2, -i)
+}
+print(xs, xs.len())
+fn nested() {
+    var rows = [[1], [2]]
+    rows.insert(1, [3])
+    rows[1].insert(0, 4)
+    var small: List<U8> = []
+    small.insert(0, 200)
+    print(rows, small)
+}
+nested()
+print(xs.first(), xs.last())
+let none: List<Str> = []
+print(none.first())
+xs.insert(19, 1)
+---
+var xs = [1, 2]
+xs.insert(-1, 0)
+---
+var xs = [1, 2]
+fn grow() { xs.insert(0, 3) }
+for _ in xs {
+    grow()
+}
+---
+// A list holds so much and no more.
+var xs = list(0..1048576)
+xs.insert(5, 0)
