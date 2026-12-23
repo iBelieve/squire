@@ -99,9 +99,10 @@ let LOOP_ITEM = "(item)"
 pub fn parse(source: Str, line: U32, shared: Bool) -> Result<File, SyntaxError> {
     let parser = Parser.new(source, lex(source, line)?, shared)
     let header = parser.header()?
+    let start = parser.at
     let stmts = parser.stmts(.Eof)?
     parser.expect(.Eof)?
-    parser.uses_no_contract(stmts)?
+    parser.uses_no_contract(stmts, start)?
     Ok(File {
         header,
         contracts: replace(parser.contracts, []),
@@ -825,7 +826,7 @@ fn Function.calling_itself(self, of: Str, name: Str) -> Function {
 
 /// Fail if the file's code uses what only an interface block says there is:
 /// nothing here serves it.
-fn Parser.uses_no_contract(self, stmts: List<Stmt>) -> Result<Nil, SyntaxError> {
+fn Parser.uses_no_contract(self, stmts: List<Stmt>, start: Int) -> Result<Nil, SyntaxError> {
     let only = self.contracts.iter().filter(fn(c) { c.kind == .Interface }).to_list()
     for Mention { at, of, name, .. } in self.mentions {
         if only.iter().any(fn(c) { c.name == of && c.fns.iter().any(fn(f) { f.name == name }) }) {
@@ -845,7 +846,7 @@ fn Parser.uses_no_contract(self, stmts: List<Stmt>) -> Result<Nil, SyntaxError> 
     if resources.len() == 0 {
         return Ok(nil)
     }
-    var from = 0
+    var from = start
     for (first, after) in self.interfaces {
         self.names_none(self.tokens[from..first], resources, stmts)?
         from = after
@@ -1196,7 +1197,7 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
             if keyword != .Record && !mutable {
                 let _ = self.eat(.Let)
             }
-            let field = self.field_name(name, fields)?
+            let field = self.field_name(name, fields, shared: keyword == .Record)?
             let ty = self.ty()?
             if ordered {
                 places.push(self.place(field, ty, fields, places)?)
@@ -1224,14 +1225,14 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
 }
 
 /// The name of a field of `owner`, which has `fields` so far, and the colon
-/// after it.
-fn Parser.field_name(self, owner: Str, fields: List<FieldDef>) -> Result<Str, SyntaxError> {
+/// after it. If others see it (`shared`: a class keeps its own), so is its doc.
+fn Parser.field_name(self, owner: Str, fields: List<FieldDef>, shared: Bool) -> Result<Str, SyntaxError> {
     let (at, start) = (self.pos(), self.start())
     let name = self.name()?
     if fields.iter().any(fn(f) { f.name == name }) {
         return Err(self.error("{owner} has two fields named {name}"))
     }
-    if self.in_contract {
+    if shared && self.in_contract {
         self.note_doc("{owner}.{name}", at, start)
     }
     self.expect(.Colon)?
@@ -1275,7 +1276,7 @@ fn Parser.case_fields(self, owner: Str, name: Str) -> Result<List<FieldDef>, Syn
     var fields: List<FieldDef> = []
     let outer = self.open()?
     while !self.at_close(.RBrace) {
-        let field = self.field_name("{owner}.{name}", fields)?
+        let field = self.field_name("{owner}.{name}", fields, shared: true)?
         fields.push(FieldDef { name: field, ty: self.ty()?, mutable: false })
         self.separator(.RBrace)?
     }
