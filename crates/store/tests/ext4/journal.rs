@@ -149,9 +149,9 @@ fn it_finishes_what_others_left() {
     }
 }
 
-/// With checksums, a transaction whose end or list of blocks is damaged was
-/// never whole, as far as anyone can tell, but blocks of a whole one that
-/// are damaged must not go on the disk.
+/// With checksums, a last transaction whose end is damaged was never whole, as
+/// far as anyone can tell, but nothing of a whole one may be left out, or go on
+/// the disk damaged.
 #[test]
 fn it_notices_damage_in_a_journal() {
     let Some(judges) = judges("ext4-journal-damage") else {
@@ -174,7 +174,8 @@ fn it_notices_damage_in_a_journal() {
         (result, machine)
     };
     let first = finished(&empty, &all[..1]);
-    for (block, at) in [(6, 20), (10, 16), (10, 500)] {
+    for at in [16, 500] {
+        let block = 10;
         let (result, machine) = after_damage(block, at);
         assert_eq!(result, Ok(()));
         assert!(
@@ -183,6 +184,10 @@ fn it_notices_damage_in_a_journal() {
         );
     }
     for (block, why) in [
+        // Blocks of tags, and the first end: another end is after them.
+        (1, "the file system's journal is damaged: let e2fsck repair it"),
+        (6, "the file system's journal is damaged: let e2fsck repair it"),
+        (5, "the file system's journal is damaged: let e2fsck repair it"),
         (8, "the file system's journal is damaged: let e2fsck repair it"),
         (0, "the file system's journal is damaged"),
     ] {
@@ -193,6 +198,80 @@ fn it_notices_damage_in_a_journal() {
             "nothing is written to a disk that needs repair"
         );
     }
+}
+
+/// A transaction can change a block and say, after that, that it is not to be
+/// changed: `debugfs` makes none, so this puts one together from two.
+#[test]
+fn a_transaction_can_take_back_its_own_blocks() {
+    let Some(judges) = judges("ext4-journal-own") else {
+        return;
+    };
+    let (open, features) = FORMS[2];
+    let empty = judges.empty(&["-q", "-F", "-t", "ext4", "-b", "1024", "-O", features], 32);
+    let write = |to: usize, count: usize, revoked: &[usize]| Transaction {
+        blocks: (to..to + count).map(|b| (b, bytes(BLOCK, b as u8))).collect(),
+        revoked: revoked.to_vec(),
+    };
+    let all = [write(FREE, 2, &[]), write(FREE + 50, 1, &[FREE])];
+    let mut disk = judges.log(&empty, open, &all).to_vec();
+    let journal = judges.journal(&disk);
+    // The tags, two blocks and the end of the first, then what is not to be
+    // changed and the end of the second.
+    let block = |i: usize| journal + i * BLOCK..journal + (i + 1) * BLOCK;
+    let kinds = [1, 4, 5, 6].map(|i| disk[block(i)][7]);
+    assert_eq!(kinds, [1, 2, 5, 2]);
+    let sequence = disk[block(1)][8..12].to_vec();
+    disk.copy_within(block(5).start..block(6).end, block(4).start);
+    for i in [4, 5] {
+        disk[block(i)][8..12].copy_from_slice(&sequence);
+    }
+    disk[block(6)].fill(0);
+    let logged = Arc::new(disk);
+
+    let mut wanted = empty.to_vec();
+    wanted[(FREE + 1) * BLOCK..(FREE + 2) * BLOCK].copy_from_slice(&all[0].blocks[&(FREE + 1)]);
+    judges.check(&logged, true, "by e2fsck");
+    assert!(changed(&judges.checked()) == changed(&wanted), "by e2fsck");
+    let mut machine = Machine::on(&logged);
+    assert_eq!(run(&mut machine, &["change"], "its own blocks"), Ok(()));
+    judges.check(&machine.data, false, "its own blocks");
+    assert!(changed(&machine.data) == changed(&wanted));
+}
+
+/// A journal that names more blocks not to be changed than any would.
+#[test]
+fn too_many_taken_back_do_not_stop_it() {
+    let Some(judges) = judges("ext4-journal-many") else {
+        return;
+    };
+    let (open, features) = FORMS[3];
+    let empty = judges.empty(&["-q", "-F", "-t", "ext4", "-b", "1024", "-O", features], 64);
+    let one = Transaction {
+        blocks: BTreeMap::from([(FREE, bytes(BLOCK, 1))]),
+        revoked: vec![FREE],
+    };
+    let mut disk = judges.log(&empty, open, &[one]).to_vec();
+    let journal = judges.journal(&disk);
+    let mut block = disk[journal + BLOCK..journal + 2 * BLOCK].to_vec();
+    assert_eq!(block[7], 5, "a list of blocks not to be changed");
+    // How many bytes of it are used: all, with a number that nothing else has
+    // in each four.
+    block[12..16].copy_from_slice(&(BLOCK as u32).to_be_bytes());
+    let mut number = 0u32;
+    for i in 1..=2100 {
+        for at in (16..BLOCK).step_by(4) {
+            number += 1;
+            block[at..at + 4].copy_from_slice(&number.to_be_bytes());
+        }
+        disk[journal + i * BLOCK..journal + (i + 1) * BLOCK].copy_from_slice(&block);
+    }
+    let mut machine = Machine::on(&Arc::new(disk));
+    assert_eq!(
+        run(&mut machine, &["change"], "too many"),
+        Err("the file system's journal is damaged: let e2fsck repair it".into())
+    );
+    assert!(machine.log.is_empty(), "nothing is written");
 }
 
 /// Whatever a damaged journal says, opening the disk gives an error or

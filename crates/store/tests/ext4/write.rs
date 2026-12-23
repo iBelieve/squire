@@ -697,6 +697,80 @@ fn a_crash_leaves_all_of_a_commit_or_none() {
     });
 }
 
+/// A disk can also tear the superblock, which has two sectors: only one of
+/// them may be new, with a checksum that is not of both. (`e2fsck` uses a copy
+/// of it then, so the library alone has to recover these.)
+#[test]
+fn a_crash_can_tear_the_superblock() {
+    let mut kinds = kinds();
+    // Without checksums, nothing in its second sector changes.
+    kinds.retain(|kind| !kind.args.iter().any(|arg| arg.contains("^metadata_csum")));
+    assert_eq!(kinds.len(), 4);
+    in_threads("ext4-torn", 2 * kinds.len(), |seed, judges| {
+        let kind = &kinds[seed % kinds.len()];
+        let what = format!("{}, seed {seed}", kind.name);
+        let empty = judges.empty(&kind.args, kind.least);
+        let mut machine = Machine::on(&empty);
+        let mut script = Script::new(3000 + seed as u64, kind);
+        while script.states.len() < 4 {
+            script.batch(8);
+        }
+        assert_eq!(run(&mut machine, &script.args(), &what), Ok(()), "{what}");
+        let committed = machine.lines.iter().filter(|(line, _)| line == "committed");
+        let commits: Vec<usize> = committed.map(|l| l.1).collect();
+        let states: Vec<Vec<String>> = script.states.iter().map(Model::lines).collect();
+
+        let recover = |disk: &Arc<Vec<u8>>, what: &str| {
+            let mut machine = Machine::on(disk);
+            assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+            judges.check(&machine.data, false, what);
+            let found = walk(&machine.data, what);
+            not_read_half_done(disk, &found, what);
+            (found, machine.log)
+        };
+        let all = torn(&empty, &machine.log);
+        assert!(all.len() >= 2 * commits.len(), "{what}: {} torn", all.len());
+        for (disk, at) in all {
+            let what = format!("{what}: torn by write {at}");
+            let done = commits.iter().filter(|&&end| end <= at).count();
+            let (found, log) = recover(&disk, &what);
+            assert!(
+                states[done..states.len().min(done + 2)].contains(&found),
+                "{what}: {found:#?}"
+            );
+            // The recovery can tear it, too.
+            for (disk, at) in torn(&disk, &log) {
+                let what = format!("{what}, and again by {at}");
+                same(&recover(&disk, &what).0, &found, &what);
+            }
+        }
+    });
+}
+
+/// The disks that `log` leaves of `disk` if it stops at a write that changes
+/// both sectors of the superblock, with only one of them written; and the
+/// number of that write.
+fn torn(disk: &Arc<Vec<u8>>, log: &[Op]) -> Vec<(Arc<Vec<u8>>, usize)> {
+    let mut all = Vec::new();
+    let mut now = disk.to_vec();
+    for (i, op) in log.iter().enumerate() {
+        let Op::Write(sector, data) = op else { continue };
+        let start = *sector as usize * SECTOR_SIZE;
+        let mut after = now.clone();
+        after[start..start + data.len()].copy_from_slice(data);
+        let halves = [2, 3].map(|s| s * SECTOR_SIZE..(s + 1) * SECTOR_SIZE);
+        if halves.iter().all(|half| now[half.clone()] != after[half.clone()]) {
+            for half in halves {
+                let mut one = now.clone();
+                one[half.clone()].copy_from_slice(&after[half]);
+                all.push((Arc::new(one), i));
+            }
+        }
+        now = after;
+    }
+    all
+}
+
 /// A disk whose journal has changes to finish cannot be opened to read only.
 fn not_read_half_done(disk: &Arc<Vec<u8>>, whole: &[String], what: &str) {
     let mut machine = Machine::on(disk);
@@ -1100,6 +1174,25 @@ fn impossible_numbers_do_not_stop_its_changes() {
     }
     let why = "the file system is damaged: what it says is free is not";
     assert_eq!(change(disk, "remove|/a"), Err(why.into()));
+
+    // The map of a group has to be made, of others that are not on the disk:
+    // the last numbers there are, or below 0.
+    for high in [0x7fff_ffffu32, 0xffff_ffff] {
+        let free = "the file system is damaged: what it says is free is not";
+        let inodes = "the file system is damaged: a block group's inodes are not on the disk";
+        for (at, why) in [(0x20, free), (0x24, free), (0x28, inodes)] {
+            let mut disk = good.to_vec();
+            disk[2048 + 0x12] |= 2;
+            let low = at - 0x20;
+            disk[2048 + 64 + low..2048 + 64 + low + 4].fill(0xff);
+            disk[2048 + 64 + at..2048 + 64 + at + 4].copy_from_slice(&high.to_le_bytes());
+            assert_eq!(
+                change(disk, "write|/a|5000|9000|1"),
+                Err(why.into()),
+                "{high:x} at {at:x}"
+            );
+        }
+    }
 
     // A folder ends where no file can.
     let path = judges.dir.join("folder.img");
