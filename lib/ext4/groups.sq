@@ -120,11 +120,12 @@ fn Volume<D>.is_wide(self) -> Bool {
     self.superblock.descriptor_size >= 64
 }
 
-/// The checksum of group `number`'s descriptor, at byte `at` of `raw`.
+/// The checksum of group `number`'s descriptor, at byte `at` of `raw`, on a
+/// disk that has them.
 fn Volume<D>.descriptor_sum(self, number: Int, raw: Bytes, at: Int) -> U16 {
     var group = bytes(4)
     group.set_le(0, u32(number))
-    let start = crc32c(self.superblock.seed.unwrap_or(0), group)
+    let start = crc32c(self.superblock.seed.expect("the disk has checksums"), group)
     let all = raw[at..at + self.superblock.descriptor_size]
     u16(sum_without(start, all, at: SUM_AT, size: 2) & 0xffff)
 }

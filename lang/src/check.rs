@@ -30,10 +30,10 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Contract, Expr, Fields, FieldsPattern, Filled,
-    FnDef, Form, Holds, ImplDef, LOOP_STREAM, MAX_RESOURCE_PARAMS, Maker, Node, Owns, Pattern, Piece, Pos,
-    RangePattern, Share, Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, Uses,
-    asks_about, over_stream, same_constants, walk,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Constant, Contract, Expr, Fields,
+    FieldsPattern, Filled, FnDef, Form, Holds, ImplDef, LOOP_STREAM, MAX_RESOURCE_PARAMS, Maker, Node, Owns,
+    Pattern, Piece, Pos, RangePattern, Share, Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef,
+    TypeExpr, UnOp, Uses, asks_about, over_stream, same_constants, walk,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -42,6 +42,7 @@ use crate::interp::is_place;
 use crate::package::own_name;
 use crate::parser::case_shown;
 use crate::purity::{Defs, Pass};
+use crate::rules::{self, Fixed};
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -112,8 +113,8 @@ pub struct Global {
     pub moves: Rc<[Moves]>,
     /// For a function, the parameter whose Bytes it changes, if any.
     pub changes: Option<usize>,
-    /// Whether its type's byte layout gives it.
-    pub layout: bool,
+    /// Whether its type's definition gives it: a byte layout or a `where`.
+    pub given: bool,
     /// For a function, the interfaces that have to be there to call it:
     /// `requires available Clock`.
     pub requires: Rc<[Rc<str>]>,
@@ -182,6 +183,9 @@ pub enum Body {
     /// A record's fields, or a class's.
     Record(Vec<(Rc<str>, Ty)>),
     Enum(Vec<(Rc<str>, Holds<Ty>)>),
+    /// `type Port = U16 where self != 0`: the type it is some of the values
+    /// of. Code runs with that one ([`Checker::plain`]).
+    Refined(Ty),
 }
 
 impl Body {
@@ -189,7 +193,7 @@ impl Body {
     pub fn case(&self, name: &str) -> Option<&Holds<Ty>> {
         match self {
             Body::Enum(cases) => Some(&cases.iter().find(|(c, _)| **c == *name)?.1),
-            Body::Record(_) => None,
+            Body::Record(_) | Body::Refined(_) => None,
         }
     }
 
@@ -200,12 +204,13 @@ impl Body {
 
     /// The types its fields or cases hold, in order.
     pub fn types(&self) -> impl Iterator<Item = &Ty> {
-        let (fields, cases) = match self {
-            Body::Record(fields) => (&fields[..], &[][..]),
-            Body::Enum(cases) => (&[][..], &cases[..]),
+        let (fields, cases, refined) = match self {
+            Body::Record(fields) => (&fields[..], &[][..], None),
+            Body::Enum(cases) => (&[][..], &cases[..], None),
+            Body::Refined(base) => (&[][..], &[][..], Some(base)),
         };
         let held = cases.iter().flat_map(|(_, holds)| holds.types());
-        fields.iter().map(|(_, ty)| ty).chain(held)
+        fields.iter().map(|(_, ty)| ty).chain(held).chain(refined)
     }
 }
 
@@ -230,6 +235,9 @@ pub struct TypeInfo {
     pub vars: Rc<[Rc<str>]>,
     /// Its fields that can be left out, and what they are then.
     pub defaults: Rc<Fields>,
+    /// The function that checks what is true of every value of it, if
+    /// something is said to be ([`crate::rules`]).
+    pub rules: Option<Rc<FnDef>>,
     /// Its definition, for `:show`.
     pub source: Rc<str>,
 }
@@ -935,6 +943,9 @@ pub struct Checker {
     /// (it returned, broke out or continued), so what it moved does not
     /// count after it.
     diverges: bool,
+    /// The type with a `where` whose own functions this is the code of: what
+    /// they give as a Port has been checked.
+    making: Option<Rc<str>>,
     /// Whether the input is the prelude, which defines the first types.
     in_prelude: bool,
     /// The type arguments chosen for generic functions in the current
@@ -1088,21 +1099,26 @@ impl Checker {
         self.recording.endless.insert(expr);
     }
 
+    /// `ty` as the code this input recorded it for runs with it.
+    fn runs(&self, ty: &Ty) -> Ty {
+        self.plain(&self.zonk(ty))
+    }
+
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
         let now = std::mem::take(&mut self.recording);
         let mut done = std::mem::take(&mut self.recorded);
         done.exprs
-            .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+            .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.runs(&ty))));
         done.callees
-            .extend(now.callees.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+            .extend(now.callees.into_iter().map(|(k, ty)| (k, self.runs(&ty))));
         done.fns
-            .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+            .extend(now.fns.into_iter().map(|(k, ty)| (k, self.runs(&ty))));
         done.targets
-            .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+            .extend(now.targets.into_iter().map(|(k, ty)| (k, self.runs(&ty))));
         done.endless.extend(now.endless);
         done.looks.extend(now.looks.into_iter().map(|(k, names)| {
-            let names = names.into_iter().map(|(name, ty)| (name, self.zonk(&ty)));
+            let names = names.into_iter().map(|(name, ty)| (name, self.runs(&ty)));
             (k, names.collect())
         }));
         self.recorded = done;
@@ -1156,6 +1172,85 @@ impl Checker {
     /// The record or enum `name`, built in or defined.
     pub fn type_info(&self, name: &str) -> Option<TypeInfo> {
         self.types.get(name).cloned()
+    }
+
+    /// `ty`, or the type it is some of the values of, if it is made with a
+    /// `where`: what can be done with a Port is what can be with a U16.
+    pub fn base(&self, ty: &Ty) -> Ty {
+        let ty = self.resolve(ty);
+        match self.refined(&ty) {
+            Some(base) => base.clone(),
+            None => ty,
+        }
+    }
+
+    /// The type that `ty` (solved) is some of the values of.
+    fn refined(&self, ty: &Ty) -> Option<&Ty> {
+        match ty {
+            Ty::Named(name, _) => match &self.types.get(name)?.body {
+                Body::Refined(base) => Some(base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `ty` as code runs with it: a Port, anywhere in it, is a U16.
+    pub fn plain(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::List(item) => Ty::list(self.plain(item)),
+            Ty::Iter(item, eff) => Ty::iter_eff(self.plain(item), eff.clone()),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.plain(p)).collect()),
+            Ty::Fn(params, ret, eff) => Ty::func_eff(
+                params.iter().map(|p| self.plain(p)).collect(),
+                self.plain(ret),
+                eff.clone(),
+            ),
+            Ty::Named(name, args) => match self.refined(ty) {
+                Some(base) => base.clone(),
+                None => Ty::Named(name.clone(), args.iter().map(|a| self.plain(a)).collect()),
+            },
+            ty => ty.clone(),
+        }
+    }
+
+    /// The class of `ty`, if it has `invariant`s.
+    fn ruled(&self, ty: &Ty) -> Option<Rc<str>> {
+        let Ty::Named(name, _) = self.resolve(ty) else {
+            return None;
+        };
+        let info = self.types.get(&name)?;
+        (info.class && info.rules.is_some()).then_some(name)
+    }
+
+    /// Whether what is done to the object `base` is checked when the method
+    /// it is in returns: it is the method's own, which still has it then.
+    fn checked_at_end(&self, base: &Expr) -> bool {
+        // A function in the method can run after it.
+        let inside = self.fns.last().map_or(0, |f| f.base);
+        is_self(base)
+            && self
+                .local_at("self")
+                .is_some_and(|(depth, local)| depth >= inside && !(local.own && self.affine(&local.ty)))
+    }
+
+    /// Why the field `field` of `base`, an object of the `class` that has an
+    /// invariant, cannot change here, where nothing would check it.
+    fn unchecked_change(&self, class: &str, base: &Expr, field: &str) -> String {
+        if !is_self(base) {
+            return format!(
+                "{class} has an invariant, so only its own methods change its {field} like this: assign to it, or add a method that does this"
+            );
+        }
+        let why = match self.local_at("self") {
+            Some((depth, _)) if depth >= self.fns.last().map_or(0, |f| f.base) => {
+                "this one takes its object for good: take self without own"
+            }
+            _ => {
+                "the function in this one can run after that: change it in the method itself, in a for loop, say"
+            }
+        };
+        format!("{class} has an invariant, which its methods check as they return, but {why}")
     }
 
     /// Check a top-level `program`. On success its globals are defined;
@@ -1236,7 +1331,11 @@ impl Checker {
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .and_then(|()| {
                     self.keep_recorded();
-                    self.contracts_are_pure(program)
+                    self.contracts_are_pure(program)?;
+                    self.note_keepers(program).map_err(|(pos, message)| {
+                        self.pos = pos;
+                        message
+                    })
                 })
                 .map(|()| shown),
             Err(e) => Err(e),
@@ -1254,6 +1353,8 @@ impl Checker {
                     _ => vec![TypeError::new(self.pos, message)],
                 };
                 errors.sort_by_key(|e| e.at());
+                // A type's `where` is the code of two functions.
+                errors.dedup_by_key(|e| e.at());
                 self.restore(saved);
                 Err(errors)
             }
@@ -1401,7 +1502,10 @@ impl Checker {
                 let uses = std::mem::take(&mut self.uses);
                 self.globals.get_mut(name).expect("defined").uses = uses;
                 users = Some(vec![name.clone()]);
-                (Shown::Defined(name.clone(), String::new()), None)
+                match &stmt.kind {
+                    StmtKind::Fn(def) if def.is_check() => (Shown::Nothing, None),
+                    _ => (Shown::Defined(name.clone(), String::new()), None),
+                }
             }
             // Each global it defines uses what the statement does.
             StmtKind::Unpack(..) => {
@@ -1421,6 +1525,7 @@ impl Checker {
                     TypeBody::Class(_) => "class",
                     TypeBody::Resource(_) => "resource",
                     TypeBody::Enum(_) => "enum",
+                    TypeBody::Refined(_) => "type",
                 };
                 let params = if def.generics.is_empty() {
                     String::new()
@@ -1550,7 +1655,7 @@ impl Checker {
                             slots: None,
                             moves: Rc::new([]),
                             changes: None,
-                            layout: false,
+                            given: false,
                             requires: Rc::new([]),
                             checks_caller: false,
                         },
@@ -1809,6 +1914,7 @@ impl Checker {
                 && old.resource == new.resource
                 && old.vars == new.vars
                 && same_constants(&old.defaults, &new.defaults)
+                && rules::same(old.rules.as_deref(), new.rules.as_deref())
             {
                 continue;
             }
@@ -1858,7 +1964,7 @@ impl Checker {
                 ));
             }
         }
-        // A method an impl or a byte layout lost goes only if nothing uses it.
+        // A method that an impl or a type's definition gave goes only if nothing uses it.
         for name in self.removed.clone() {
             if defined.contains(&name) {
                 continue;
@@ -1891,7 +1997,7 @@ impl Checker {
                     .map_or(self.pos, |s| s.pos);
                 self.pos = line;
                 let why = match saved.globals.get(&name) {
-                    Some(global) if global.layout => "its type no longer having a byte layout",
+                    Some(global) if global.given => "its type no longer giving it",
                     _ => "its trait no longer having it",
                 };
                 return Err(format!(
@@ -2605,10 +2711,46 @@ impl Checker {
         }
     }
 
+    /// Whether a value of type `found` can go where an `expected` is wanted:
+    /// it is one, or it is a Port and a U16 is wanted.
+    fn fits(&mut self, found: &Ty, expected: &Ty) -> bool {
+        let (found, expected) = (self.resolve(found), self.resolve(expected));
+        if self.unify(&found, &expected) {
+            return true;
+        }
+        if let Some(base) = self.refined(&found).cloned()
+            && self.unify(&base, &expected)
+        {
+            return true;
+        }
+        // What makes a Port has checked that this is one.
+        match self.refined(&expected).cloned() {
+            Some(base) => self.making.as_deref() == type_key(&expected) && self.unify(&found, &base),
+            None => false,
+        }
+    }
+
+    /// The types of what the branches of an `if` or `match` give, which are to
+    /// be one type: a Port in one and a U16 in another are both a U16.
+    fn alike<T: AsRef<[Ty]> + AsMut<[Ty]>>(&self, mut tys: T) -> T {
+        // An unknown may be of a branch that gives nothing: it leaves.
+        let known = |ty: &Ty| !matches!(self.resolve(ty), Ty::Var(_)) || self.is_int_var(ty);
+        let mut all = tys
+            .as_ref()
+            .iter()
+            .filter(|ty| known(ty))
+            .map(|ty| self.resolve(ty));
+        let first = all.next();
+        if all.any(|ty| Some(ty) != first) {
+            tys.as_mut().iter_mut().for_each(|ty| *ty = self.base(ty));
+        }
+        tys
+    }
+
     /// Unify, or say what was expected.
     pub fn want(&mut self, found: &Ty, expected: &Ty, what: &str) -> Checked<()> {
         self.eff_error = None;
-        if self.unify(found, expected) {
+        if self.fits(found, expected) {
             return Ok(());
         }
         if let Some(e) = self.eff_error.take() {
@@ -2882,6 +3024,7 @@ impl Checker {
         impls: &mut Vec<Rc<str>>,
     ) -> Checked<()> {
         let ty = self.zonk(ty);
+        let ty = self.refined(&ty).cloned().unwrap_or(ty);
         if let Some(which) = Auto::named(trait_name) {
             let mut looked = BTreeSet::new();
             which.check(self, &ty, &o.generics, &o.bounds, &mut looked)?;
@@ -2930,6 +3073,9 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if name == "_" {
+            return Err(UNNAMED.into());
+        }
         if let Some((depth, _)) = self.local_at(name) {
             let key = (depth, Rc::from(name));
             if let Some(Move {
@@ -3029,13 +3175,16 @@ impl Checker {
             });
         }
         if let Some(info) = self.type_info(name) {
-            if let Some(f) = self.statics_of(name).first() {
+            if let Some(f) = self.statics_of(name).first()
+                && !matches!(info.body, Body::Refined(_))
+            {
                 return Err(format!(
                     "{name} is a type: call {name}.{f}(...), or make one with {name} {{ ... }}"
                 ));
             }
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
+                Body::Refined(_) => format!("{name} is a type: make one with {name}(x), or {name}.from(x)"),
                 Body::Enum(_) => format!(
                     "{name} is a type: make one with one of its cases, like {}",
                     case_of(name, &info.body)
@@ -3188,7 +3337,7 @@ impl Checker {
                         slots: None,
                         moves: Rc::new([]),
                         changes: None,
-                        layout: false,
+                        given: false,
                         requires: Rc::new([]),
                         checks_caller: false,
                     },
@@ -3366,6 +3515,20 @@ impl Checker {
             }
         }
         for stmt in &block.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind
+                && !def.is_check()
+                && let Some((of, "new" | "from")) = def.name.as_deref().and_then(|n| n.split_once('.'))
+                && self
+                    .types
+                    .get(of)
+                    .is_some_and(|info| matches!(info.body, Body::Refined(_)))
+            {
+                self.pos = stmt.pos;
+                return Err(format!(
+                    "{} comes with the type {of}, whose where it checks: pick another name",
+                    def.name.as_deref().expect("named")
+                ));
+            }
             if let StmtKind::Impl(def) = &stmt.kind {
                 self.pos = stmt.pos;
                 if !self.scopes.is_empty() {
@@ -3433,7 +3596,11 @@ impl Checker {
                     global.owns = def.params.iter().map(|p| p.own).collect();
                     global.slots = slots;
                     global.changes = def.params.iter().position(|p| p.changes);
-                    global.layout = def.layout;
+                    // Its source is the type's definition.
+                    let by_type = name.split_once('.').and_then(|(key, _)| self.types.get(key));
+                    let by_type = by_type.is_some_and(|info| info.source == def.source);
+                    let global = self.globals.get_mut(name).expect("defined");
+                    global.given = def.layout || by_type;
                     global.requires = def.requires.iter().map(|r| r.node.clone()).collect();
                     global.checks_caller = def.checks_caller();
                 } else if def.params.iter().any(|p| p.own) {
@@ -3475,9 +3642,9 @@ impl Checker {
         Ok(())
     }
 
-    /// The type of `base.field`, a field that can change: a class's (or
-    /// resource's) `var` field.
-    fn changeable_field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<Ty> {
+    /// The types of `base` and `base.field`, a field that can change: a
+    /// class's (or resource's) `var` field.
+    fn changeable_field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<(Ty, Ty)> {
         let base_ty = self.expr(base)?;
         let field_ty = self.field_of(&base_ty, field)?;
         // A resource made just for this would never be dropped.
@@ -3504,7 +3671,7 @@ impl Checker {
                 "the field {field} of {name} does not change: declare it var {field} to make it change"
             ));
         }
-        Ok(field_ty)
+        Ok((base_ty, field_ty))
     }
 
     /// The type of the place `expr` that `take` or `replace` changes: a
@@ -3526,7 +3693,15 @@ impl Checker {
                 Some(_) => return Err(format!("{f} changes {name}, so define it with var {name} = ...")),
                 None => return Err(format!("{name} is not defined")),
             },
-            Expr::Field(base, field) => self.changeable_field(base, field)?,
+            Expr::Field(base, field) => {
+                let (base_ty, field_ty) = self.changeable_field(base, field)?;
+                if let Some(class) = self.ruled(&base_ty)
+                    && !self.checked_at_end(base)
+                {
+                    return Err(self.unchecked_change(&class, base, field));
+                }
+                field_ty
+            }
             _ => return Err(format!("{f} changes a variable or a field, like {f}(x.file)")),
         };
         self.not_lent_place(place_path(expr), "changed")?;
@@ -3779,6 +3954,13 @@ impl Checker {
                     }
                     return Err(format!("unknown type {name}"));
                 };
+                if let Body::Refined(base) = &info.body {
+                    let base = self.display(base);
+                    return Err(format!(
+                        "{name} has the traits that {base} has: write impl {} for {base}",
+                        def.trait_name
+                    ));
+                }
                 arity(info.params)?;
                 return Ok(Ty::Named(def.target.clone(), args.into()));
             }
@@ -4014,7 +4196,7 @@ impl Checker {
                     slots: m.slots.clone(),
                     moves: Rc::new([]),
                     changes: None,
-                    layout: false,
+                    given: false,
                     requires: Rc::new([]),
                     checks_caller: false,
                 },
@@ -4113,10 +4295,10 @@ impl Checker {
                 );
             }
             let name = &def.name;
-            // What an earlier byte layout gave it goes: a new one gives it
+            // What its earlier definition gave it goes: the new one gives it
             // again.
             let prefix = format!("{name}.");
-            let given = |global: &str, g: &Global| g.layout && global.starts_with(&prefix);
+            let given = |global: &str, g: &Global| g.given && global.starts_with(&prefix);
             let stale: Vec<Rc<str>> = self
                 .globals
                 .iter()
@@ -4147,10 +4329,15 @@ impl Checker {
                 return Err(format!("{name} is a trait: pick another name"));
             }
             for param in &def.generics {
+                // A module or a library does not see the program's own types
+                // (the root's, the world's, and those a block takes), so its
+                // type parameters can have their names.
+                let sees_them = !name.contains('/');
                 let a_type = BUILT_IN_TYPES.contains(&&**param)
-                    || &**param == "Self"
-                    || defs.iter().any(|(_, d)| d.name == *param)
-                    || self.types.contains_key(param);
+                    || COLLECTIONS.contains(&&**param)
+                    || matches!(&**param, "Self" | STREAM)
+                    || sees_them
+                        && (defs.iter().any(|(_, d)| d.name == *param) || self.types.contains_key(param));
                 if a_type {
                     return Err(format!(
                         "{param} is a type: name {name}'s type parameter something else, like {name}<T>"
@@ -4170,6 +4357,10 @@ impl Checker {
                     generics: def.generics.iter().cloned().collect(),
                     bounds: def.bounds.iter().map(|b| b.iter().cloned().collect()).collect(),
                     body: Body::Record(Vec::new()),
+                    rules: block.stmts.iter().find_map(|s| match &s.kind {
+                        StmtKind::Fn(f) if f.source == def.source && f.checks(name) => Some(f.clone()),
+                        _ => None,
+                    }),
                     class: matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)),
                     resource: matches!(def.body, TypeBody::Resource(_)),
                     vars: match &def.body {
@@ -4201,6 +4392,7 @@ impl Checker {
                     .flatten()
                     .map(|(f, _)| f)
                     .collect(),
+                TypeBody::Refined(_) => Vec::new(),
             };
             if !self.host_lines.contains(&def.pos.line)
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
@@ -4215,6 +4407,7 @@ impl Checker {
                     fields.iter().map(|(_, te, _)| te).collect()
                 }
                 TypeBody::Enum(cases) => cases.iter().flat_map(|(_, holds)| holds.types()).collect(),
+                TypeBody::Refined(base) => vec![base],
             };
             if field_types.into_iter().any(names_iter) {
                 return Err(format!(
@@ -4642,6 +4835,18 @@ impl Checker {
                 }
                 Body::Enum(out)
             }
+            TypeBody::Refined(base) => {
+                let ty = self.type_expr(base)?;
+                match ty.width() {
+                    None if !matches!(ty, Ty::Float | Ty::Char | Ty::Str) => {
+                        return Err(format!(
+                            "a type with a where is made of numbers, Chars or Strs, not {}: a record can have a where too",
+                            self.display(&ty)
+                        ));
+                    }
+                    _ => Body::Refined(ty),
+                }
+            }
         })
     }
 
@@ -4686,7 +4891,7 @@ impl Checker {
                 let ty = replace_params(ty, &args);
                 self.affine_in(&ty, seen)
             }),
-            Body::Record(_) => false,
+            Body::Record(_) | Body::Refined(_) => false,
         }
     }
 
@@ -5855,7 +6060,7 @@ impl Checker {
             Body::Record(fields) if !info.class => {
                 fields.iter().map(|(_, ty)| replace_params(ty, args)).collect()
             }
-            Body::Record(_) => Vec::new(),
+            Body::Record(_) | Body::Refined(_) => Vec::new(),
         }
     }
 
@@ -6280,6 +6485,7 @@ impl Checker {
             }
             StmtKind::Assign(target, op, value) => {
                 match target {
+                    Target::Var(name) if &**name == "_" => return Err(UNNAMED.into()),
                     Target::Var(name) => {
                         match self.kind_of(name) {
                             Some(Kind::Var) => {}
@@ -6374,7 +6580,16 @@ impl Checker {
                         self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
-                        let field_ty = self.changeable_field(base, field)?;
+                        let (base_ty, field_ty) = self.changeable_field(base, field)?;
+                        // A method's own object is checked when it returns.
+                        if let Some(class) = self.ruled(&base_ty)
+                            && !self.checked_at_end(base)
+                        {
+                            if is_self(base) {
+                                return Err(self.unchecked_change(&class, base, field));
+                            }
+                            self.keeps_rules(&class, &base_ty);
+                        }
                         // A function cannot tell whether code that called it
                         // is looking at what this replaces.
                         if !self.fns.is_empty()
@@ -6503,8 +6718,10 @@ impl Checker {
         match op {
             None => self.expect(value, ty, what),
             Some(op) => {
-                let value_ty = self.expr_for(value, Some(ty))?;
-                let result = self.arithmetic(op, ty, &value_ty)?;
+                let of = self.base(ty);
+                let value_ty = self.expr_for(value, Some(&of))?;
+                let value_ty = self.base(&value_ty);
+                let result = self.arithmetic(op, &of, &value_ty)?;
                 self.want(&result, ty, what)
             }
         }
@@ -6621,6 +6838,11 @@ impl Checker {
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
         self.scopes.push(scope);
+        let making = def.receiver.as_ref().and_then(|receiver| match receiver {
+            TypeExpr::Named(of, _) if self.types.get(of)?.source == def.source => Some(of.clone()),
+            _ => None,
+        });
+        let making = std::mem::replace(&mut self.making, making);
         let diverges = std::mem::take(&mut self.diverges);
         // Its body may run after the loops around it end (the run time
         // checks a call while they walk).
@@ -6635,6 +6857,7 @@ impl Checker {
         let endless = std::mem::replace(&mut self.diverges, diverges);
         self.pop_scope(body.is_ok());
         let ctx = self.fns.pop();
+        let making = std::mem::replace(&mut self.making, making);
         let returns = ctx.as_ref().is_some_and(|f| f.returns);
         self.last_fn_lent = ctx.and_then(|f| f.uses_lent);
         self.under = under;
@@ -6668,7 +6891,10 @@ impl Checker {
             }
             return Ok(());
         }
-        self.gives(name, &def.body, &body, &ret, endless && !returns)
+        let made = std::mem::replace(&mut self.making, making);
+        let gives = self.gives(name, &def.body, &body, &ret, endless && !returns);
+        self.making = made;
+        gives
     }
 
     /// Fail unless `found`, what the code `body` of the function `name` gives
@@ -6678,7 +6904,7 @@ impl Checker {
         if endless && matches!(self.resolve(ret), Ty::Var(_)) {
             self.unify(ret, &Ty::Nil);
         }
-        if self.unify(found, ret) {
+        if self.fits(found, ret) {
             return Ok(());
         }
         self.pos = body.stmts.last().map_or(self.pos, |s| s.pos);
@@ -6774,6 +7000,104 @@ impl Checker {
         Ok(())
     }
 
+    /// Note which methods in `program` can change an object that has
+    /// `invariant`s, which they check when they return.
+    fn note_keepers(&self, program: &Block) -> Result<(), (Pos, String)> {
+        let mut methods: Vec<&Rc<FnDef>> = Vec::new();
+        for stmt in &program.stmts {
+            match &stmt.kind {
+                StmtKind::Fn(def) => methods.push(def),
+                StmtKind::Impl(def) => methods.extend(&def.methods),
+                _ => {}
+            }
+        }
+        for stmt in &program.stmts {
+            if let StmtKind::Type(def) = &stmt.kind {
+                self.rules_stay_true(&def.name)?;
+            }
+        }
+        let mut pass = Pass::new(self);
+        for def in methods {
+            let Some(name) = &def.name else { continue };
+            let of_ruled = name
+                .split_once('.')
+                .and_then(|(ty, _)| self.types.get(ty))
+                .is_some_and(|info| info.class && info.rules.is_some());
+            if !of_ruled || def.is_static() || !pass.changes_self(name) {
+                continue;
+            }
+            // One that takes a resource for good leaves none to check.
+            if let Ty::Fn(params, ..) = &self.globals[name].scheme.ty
+                && def.params[0].own
+                && self.affine(&params[0])
+            {
+                continue;
+            }
+            let later = match &self.globals[name].scheme.ty {
+                Ty::Fn(_, ret, _) => match &**ret {
+                    Ty::Iter(..) => Some("makes an Iter"),
+                    Ty::Named(ty, _) if &**ty == STREAM && crate::ast::yields(&def.body) => {
+                        Some("writes a Stream")
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(later) = later {
+                return Err((
+                    def.pos,
+                    format!(
+                        "{name} {later}, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"
+                    ),
+                ));
+            }
+            def.keeps.set(true);
+        }
+        Ok(())
+    }
+
+    /// Fail if a rule of the type `name` reads an object in it: that can
+    /// change without its rules being checked.
+    fn rules_stay_true(&self, name: &Rc<str>) -> Result<(), (Pos, String)> {
+        let info = &self.types[name];
+        let (Some(def), Body::Record(fields)) = (&info.rules, &info.body) else {
+            return Ok(());
+        };
+        let can_change =
+            |ty: &Ty| self.object_in(ty, &mut Vec::new(), &|info| info.class && !info.vars.is_empty());
+        let changing: Vec<(&Rc<str>, Rc<str>)> = fields
+            .iter()
+            .filter_map(|(field, ty)| Some((field, can_change(ty)?)))
+            .collect();
+        for rule in rules::rules(def) {
+            let mut read = None;
+            // The whole of self is all of its fields, but for where it is
+            // only what one field is of.
+            let mut whole = 0;
+            crate::ast::walk_expr(&rule.condition, true, &mut |node, _| match node {
+                Node::Expr(Expr::Field(base, field)) if is_self(base) => {
+                    whole -= 1;
+                    read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                }
+                Node::Expr(expr) if is_self(expr) => whole += 1,
+                _ => {}
+            });
+            if whole > 0 {
+                read = read.or(changing.first());
+            }
+            if let Some((field, class)) = read {
+                return Err((
+                    rule.condition.pos,
+                    format!(
+                        "{} cannot be kept: {field} holds an object ({class}) that can change with nothing to check this",
+                        rule.title
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Fail unless the function `def`, which writes a Stream, keeps what it
     /// is passed (its parameters' types are `params`): it runs as the
     /// Stream is read, after the call that made it.
@@ -6834,7 +7158,7 @@ impl Checker {
     /// same one when the function returns, with the changes made to it.
     fn stays_old(&self, name: &str, ty: &Ty) -> Checked<()> {
         let ty = self.resolve_deep(ty);
-        match self.object_in(&ty, &mut Vec::new()) {
+        match self.object_in(&ty, &mut Vec::new(), &|info| info.class) {
             None => Ok(()),
             Some(class) => Err(format!(
                 "{name} would be the same {class} as at the end, with its changes: take the old value of what matters in it, like old(x.count)"
@@ -6842,12 +7166,12 @@ impl Checker {
         }
     }
 
-    /// A class or resource that values of `ty` are, or hold.
-    fn object_in(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Rc<str>> {
+    /// A type of which `is` is true that values of `ty` are, or hold.
+    fn object_in(&self, ty: &Ty, seen: &mut Vec<Ty>, is: &impl Fn(&TypeInfo) -> bool) -> Option<Rc<str>> {
         let Ty::Named(name, args) = ty else {
             return match ty {
-                Ty::List(item) => self.object_in(item, seen),
-                Ty::Tuple(parts) => parts.iter().find_map(|part| self.object_in(part, seen)),
+                Ty::List(item) => self.object_in(item, seen, is),
+                Ty::Tuple(parts) => parts.iter().find_map(|part| self.object_in(part, seen, is)),
                 _ => None,
             };
         };
@@ -6856,11 +7180,14 @@ impl Checker {
         }
         seen.push(ty.clone());
         let info = self.type_info(name)?;
-        if info.class {
+        if is(&info) {
             return Some(name.clone());
         }
-        let args = args.iter().find_map(|arg| self.object_in(arg, seen));
-        args.or_else(|| info.body.types().find_map(|part| self.object_in(part, seen)))
+        let args = args.iter().find_map(|arg| self.object_in(arg, seen, is));
+        args.or_else(|| {
+            let mut parts = info.body.types();
+            parts.find_map(|part| self.object_in(part, seen, is))
+        })
     }
 
     // Expressions.
@@ -7034,9 +7361,47 @@ impl Checker {
         !count(self, ty, &mut budget)
     }
 
+    /// The type of the literal `expr` where a `wanted` goes: if that is a
+    /// Port, and it is one, a Port.
+    fn refined_literal(&mut self, expr: &Expr, wanted: &Ty) -> Checked<Option<Ty>> {
+        let wanted = self.resolve(wanted);
+        let (Some(base), Some(value)) = (self.refined(&wanted).cloned(), Fixed::literal(expr)) else {
+            return Ok(None);
+        };
+        let ty = self.expr_type(expr)?;
+        if !self.unify(&ty, &base) {
+            return Ok(Some(ty));
+        }
+        let name = type_key(&wanted).expect("a type with a where has a name");
+        self.use_type(&Rc::from(name));
+        let maker = self
+            .type_info(name)
+            .and_then(|info| info.rules)
+            .expect("it has one");
+        let name = own_name(name);
+        for rule in rules::rules(&maker) {
+            let shown = Constant(expr);
+            match rules::holds(&rule.condition, &value) {
+                Some(true) => {}
+                Some(false) => return Err(format!("{shown} is not a value of {name}: {}", rule.title)),
+                None => {
+                    return Err(format!(
+                        "whether {shown} is a value of {name} is known only when the program runs: write {name}({shown}), which fails if it is not"
+                    ));
+                }
+            }
+        }
+        Ok(Some(wanted))
+    }
+
     fn expr_type(&mut self, expr: &Expr) -> Checked<Ty> {
         let wanted = self.wanted.take();
         let wanted = wanted.as_ref();
+        if let Some(wanted) = wanted
+            && let Some(ty) = self.refined_literal(expr, wanted)?
+        {
+            return Ok(ty);
+        }
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,
@@ -7084,6 +7449,7 @@ impl Checker {
             Expr::Case(case) => self.case_made(case, None, wanted)?,
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
+                let ty = self.base(&ty);
                 if self.is_int_var(&ty) {
                     // Its type is not known yet: it must turn out signed.
                     if *op == UnOp::Neg {
@@ -7112,7 +7478,9 @@ impl Checker {
             }
             Expr::Binary(op, left, right) => {
                 let l = self.expr(left)?;
+                let l = self.base(&l);
                 let r = self.expr_for(right, Some(&l))?;
+                let r = self.base(&r);
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
@@ -7260,6 +7628,7 @@ impl Checker {
                 match otherwise {
                     None => Ty::Nil,
                     Some(_) => {
+                        let [then_ty, else_ty] = self.alike([then_ty, else_ty]);
                         if !self.unify(&then_ty, &else_ty) {
                             return Err(format!(
                                 "the branches of this if give different types, {} and {}: end both with the same type",
@@ -7320,6 +7689,7 @@ impl Checker {
                 let walked_here = iter;
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
+                let iter_ty = self.base(&iter_ty);
                 let item = match self.concrete(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
@@ -7486,7 +7856,7 @@ impl Checker {
                         Ok(ty)
                     })
                 })?;
-                for (arm, ty) in arms.iter().zip(tys) {
+                for (arm, ty) in arms.iter().zip(self.alike(tys)) {
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
                         let (first, second) = (self.display(&result), self.display(&ty));
@@ -7722,7 +8092,20 @@ impl Checker {
                 }
             }
         }
+        if info.rules.is_some() {
+            self.keeps_rules(name, &ty);
+        }
         Ok(ty)
+    }
+
+    /// Code here checks the rules of the type `name`, of the `ty` it makes
+    /// or changes.
+    fn keeps_rules(&mut self, name: &str, ty: &Ty) {
+        let keeper = format!("{name}.{}", rules::KEEPER);
+        let scheme = self.scheme_of(&keeper).expect("it comes with the type");
+        if let Ty::Fn(params, ..) = self.instantiate(&scheme, &keeper) {
+            self.unify(&params[0], ty);
+        }
     }
 
     /// `name { fields }`, making a case with named fields.
@@ -7809,6 +8192,7 @@ impl Checker {
                         }
                         None => Err(no_field(&name, field, fields)),
                     },
+                    Body::Refined(base) => self.field_of(&base.clone(), field),
                     Body::Enum(_) => Err(format!(
                         "{} is an enum: match on it to see what it holds",
                         self.display(&ty)
@@ -7842,7 +8226,8 @@ impl Checker {
     /// Check that `pattern` can match a `ty`, and define the names it binds.
     fn pattern(&mut self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
         let literal = |c: &mut Self, lit: Ty, text: String| {
-            if c.unify(ty, &lit) {
+            let of = c.base(ty);
+            if c.unify(&of, &lit) {
                 Ok(())
             } else {
                 Err(format!(
@@ -8188,7 +8573,7 @@ impl Checker {
         // No row looks into this value: only the rows' other parts can
         // leave something out, so try those, not every case of this one.
         let looks = rows.iter().any(|row| !wild(row[0]));
-        match self.resolve(ty) {
+        match self.base(ty) {
             _ if !looks => {
                 let rows = specialize(0, &|_| None);
                 self.missing_in(&rows, rest).map(|found| with("_".into(), found))
@@ -8216,6 +8601,7 @@ impl Checker {
                 let (cases, an_enum) = match info.body {
                     Body::Enum(cases) => (cases, true),
                     Body::Record(fields) => (vec![(name.clone(), Holds::Fields(fields))], false),
+                    Body::Refined(_) => unreachable!("this is what it is made of"),
                 };
                 cases.iter().find_map(|(case, holds)| {
                     let held = holds.types().map(|ty| replace_params(ty, &args));
@@ -8510,8 +8896,16 @@ impl Checker {
         {
             return self.static_call(call, ty_name, name, args, chosen);
         }
-        let receiver_ty = self.expr(receiver)?;
-        let resolved = self.concrete(&receiver_ty);
+        let mut receiver_ty = self.expr(receiver)?;
+        let mut resolved = self.concrete(&receiver_ty);
+        // A Port has its own methods, and a U16's.
+        let has = |ty: &Ty| type_key(ty).is_some_and(|key| self.is_method(&format!("{key}.{name}")));
+        if let Some(base) = self.refined(&resolved)
+            && !has(&resolved)
+            && (has(base) || builtins::find(name).is_some())
+        {
+            (receiver_ty, resolved) = (base.clone(), base.clone());
+        }
         if &**name == "drop" && self.affine(&receiver_ty) {
             return Err("drop runs by itself when the owner is done with it: drop(x) ends it early".into());
         }
@@ -8600,7 +8994,11 @@ impl Checker {
             };
             for (i, arg) in args.iter().enumerate() {
                 let index = &**name == "insert" && i == 0;
-                tys.push(self.expr_for(arg, if index { Some(&Ty::Int) } else { item.as_deref() })?);
+                let ty = self.expr_for(arg, if index { Some(&Ty::Int) } else { item.as_deref() })?;
+                tys.push(match &item {
+                    Some(item) if self.resolve(item) == self.resolve(&ty) => ty,
+                    _ => self.base(&ty),
+                });
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
@@ -8645,6 +9043,11 @@ impl Checker {
                 ))
             }
         }
+    }
+
+    /// Whether the global `name` is a method, not a static function.
+    fn is_method(&self, name: &str) -> bool {
+        self.globals.get(name).is_some_and(|g| !g.static_fn)
     }
 
     /// Check a call of the method `method`, of type `ty`, on a
@@ -8906,7 +9309,10 @@ impl Checker {
                         self.expect(arg, &width.ty(), "the argument")?;
                         width.ty()
                     }
-                    _ => self.expr(arg)?,
+                    _ => {
+                        let ty = self.expr(arg)?;
+                        self.base(&ty)
+                    }
                 });
             }
             self.builtin_takes(name, &tys)?;
@@ -9055,6 +9461,19 @@ impl Checker {
         Ok(())
     }
 
+    /// The class with an `invariant` whose field holds the list at `list`,
+    /// if this is not the code of a method of that object.
+    fn ruled_around(&mut self, list: &Expr) -> Checked<Option<Rc<str>>> {
+        match list {
+            Expr::Index(base, _) => self.ruled_around(base),
+            Expr::Field(base, _) if !self.checked_at_end(base) => {
+                let ty = self.expr(base)?;
+                Ok(self.ruled(&ty))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Why the list (or Bytes) at `list` cannot change, if it cannot: what
     /// holds it is not a var, an own parameter or a class's var field.
     /// A value that is not a place is new, so it can.
@@ -9067,6 +9486,12 @@ impl Checker {
                 _ => None,
             });
         };
+        if let Some(class) = self.ruled_around(list)? {
+            return Ok(Some(format!(
+                "{class} has an invariant, so only its own methods change what is in its {}: add one that does this",
+                path.iter().rfind(|f| &***f != "[]").map_or("fields", |f| f)
+            )));
+        }
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
             let kind = self.kind_at(&root);
             if self
@@ -9292,6 +9717,10 @@ fn called(name: &Rc<str>) -> Rc<str> {
     }
 }
 
+/// The error for code that reads `_`, or assigns it.
+pub(crate) const UNNAMED: &str =
+    "_ is no name: it drops a value on purpose, so give the value a name to use it";
+
 /// Whether a function's parameter `own` has the name `wanted` that its
 /// trait or contract gives it.
 pub(crate) fn same_param(wanted: &str, own: &str) -> bool {
@@ -9361,15 +9790,20 @@ fn no_case(owner: &str, case: &str, info: &TypeInfo) -> String {
             let cases: Vec<&str> = cases.iter().map(|(c, _)| &**c).collect();
             format!("{owner} has no case {case} (its cases: {})", cases.join(", "))
         }
-        Body::Record(_) => format!("{owner} is no enum, so it has no case {case}"),
+        Body::Record(_) | Body::Refined(_) => format!("{owner} is no enum, so it has no case {case}"),
     }
+}
+
+/// Whether `expr` is the object that the method it is in is called on.
+pub fn is_self(expr: &Expr) -> bool {
+    matches!(expr, Expr::Var(name) if &**name == "self")
 }
 
 /// How to write a case of the enum `name`, as an example.
 fn case_of(name: &str, body: &Body) -> String {
     match body {
         Body::Enum(cases) => format!("{}.{}", own_name(name), cases.first().map_or("Case", |(c, _)| c)),
-        Body::Record(_) => name.into(),
+        Body::Record(_) | Body::Refined(_) => name.into(),
     }
 }
 

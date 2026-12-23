@@ -167,7 +167,7 @@ pub fn things<F: File>(pages: Pages<F>) -> Result<List<Thing>, Str> {
 /// of the database.
 pub fn find_table(all: List<Thing>, name: Str, format: Int) -> Result<Table, Str> {
     if is_schema(name) {
-        return parse_table(SCHEMA, name: name, root: 1)
+        return parse_table(sql: SCHEMA, name: name, root: 1)
     }
     let Some(found) = all.iter().find(fn(t) { same_name(t.name, name) && (t.kind == "table" || t.kind == "view") }) else {
         return Err("no such table: {name}")
@@ -282,7 +282,7 @@ pub fn Parser.parts(self, text_names: Bool) -> Result<List<Part>, Str> {
 
 /// What the CREATE TABLE statement `sql` says of the table `name`, which is
 /// in the tree with the root `root`.
-fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> symmetric(sql, name) {
+fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> {
     let parser = Parser(sql)?
     parser.expect_word("CREATE")?
     if parser.word("VIRTUAL") {
@@ -731,10 +731,7 @@ fn constant(expr: Expr) -> Option<Value> {
             _ => .Text(name),
         }),
         .Unary { op: .Plus, of } => constant(of),
-        .Cast { of, name } => match constant(of)?.cast(Affinity.of_cast(name)) {
-            Ok(value) => Some(value),
-            Err(_) => None,
-        },
+        .Cast { of, name } => constant(of)?.cast(Affinity.of_cast(name)).ok(),
         .Unary { op: .Negate, of } => match constant(of)?.cast(.Numeric) {
             Ok(.Integer(n)) if n != LEAST => Some(.Integer(-n)),
             Ok(.Integer(n)) => Some(.Real(-float(n))),
@@ -993,7 +990,7 @@ test "which column is the rowid" {
         ("b, a INTEGER, PRIMARY KEY(a DESC)", Some(1)),
         ("a INTEGER, b, PRIMARY KEY(a, b)", None),
     ] {
-        assert_eq(parse_table("CREATE TABLE t({columns})", name: "t", root: 2)?.rowid_column, number)
+        assert_eq(parse_table(sql: "CREATE TABLE t({columns})", name: "t", root: 2)?.rowid_column, number)
     }
 }
 
@@ -1030,7 +1027,7 @@ test "values for rows from before a column" {
         ("a TEXT DEFAULT (-99999999999999999999)", .Text("-99999999999999999999")),
         ("a TEXT DEFAULT 1.50", .Text("1.5")),
     ] {
-        assert_eq((column, parse_table("CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
+        assert_eq((column, parse_table(sql: "CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
     }
-    assert(parse_table("CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
+    assert(parse_table(sql: "CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
 }

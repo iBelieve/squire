@@ -302,6 +302,7 @@ impl Session {
                                 Body::Record(_) if info.class => "class",
                                 Body::Record(_) => "record",
                                 Body::Enum(_) => "enum",
+                                Body::Refined(_) => "type",
                             };
                             format!("{kind} {name}")
                         }),

@@ -280,7 +280,7 @@ pub fn Parser.qualified(self) -> Result<(Str, Str), Str> {
 }
 
 /// `name`, if `database` is main, the only one there is.
-pub fn in_main(database: Str, name: Str) -> Result<Str, Str> symmetric(database, name) {
+pub fn in_main(database: Str, name: Str) -> Result<Str, Str> {
     if same_name(database, "main") { Ok(name) } else { Err("no such database: {database}") }
 }
 
@@ -602,8 +602,10 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if parts == 2 && !same_name(table.unwrap_or(""), "main") {
-            return Err("no such database: {table.unwrap_or("")}")
+        if let Some(database) = table {
+            if !same_name(database, "main") {
+                return Err("no such database: {database}")
+            }
         }
         table = Some(name)
         quotes = self.quotes()

@@ -529,3 +529,48 @@ fn pair<A, B>(own file: A, own n: B) -> Pair<A, B> { Pair { file: file, n: n } }
     let _passed = pair(File { name: "b" }, "two")
     let _plain = pair(3, 4)
 }
+---
+// The methods of Option and Result with a resource: map and and_then lend it
+// to f, and ok_or, ok and map_err move it into what they return.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(name: Str) -> Option<File> { if name == "" { None } else { Some(File { name: name }) } }
+fn go() -> Result<Nil, Str> {
+    print(open("a").map(fn(f) { f.name }), open("").map(fn(f) { f.name }))
+    let b = open("b").ok_or("no b")?
+    let c = open("c").ok_or("no c").map_err(fn(e) { e.byte_len() }).ok()
+    print(b.name, c is Some(_))
+    print(open("d").ok_or("no d").map(fn(f) { f.name }), open("d").and_then(fn(f) { f.name.byte_find("d") }))
+    let kept = open("d").expect("it has a name")
+    print(kept.name)
+    let made = Some("e").map(fn(name) { File { name: name } })
+    print(made is Some(_))
+    let as_error = Some(1).ok_or(File { name: "error" })
+    print(as_error is Ok(_))
+    let _f = open("").ok_or("no f")?
+    Ok(nil)
+}
+print(go())
+---
+// `let _ =` drops values of any types, and keeps resources to the end.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Lock { n: Int }
+fn Lock.drop(self) { print("unlocking {self.n}") }
+let _ = 1
+let _ = "a"
+let _ = File { name: "a" }
+print("between")
+let _ = Lock { n: 1 }
+let zfile = File { name: "z" }
+let _ = [1.5]
+let _ = File { name: "b" }
+let _ = nil
+let _ = Lock { n: 2 }
+let _: Option<Int> = None
+let _ = Some(File { name: "last" })
+print("end")
+---
+let _ = 5
+let _ = -3
+print("alone")
