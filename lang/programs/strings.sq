@@ -1,6 +1,6 @@
 // Strings: each method says whether it counts UTF-8 bytes or characters.
 // Characters, building, searching, trimming, lines and parsing.
-let s = "héllo, wörld"
+const s = "héllo, wörld"
 print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(start: 0, end: 3), s.substring(start: 0, end: 3))
 print(s.find("wö"), s.byte_find("wö"), s.find("x"), s.byte_find("x"), s.contains("llo"), s.char_at_byte(1), s.char_at_byte(3))
 var at = 0
@@ -97,7 +97,7 @@ b.push_str("ab")
 ---
 // Texts of each length, equal and not in each place: long ones compare
 // 8 bytes at a time.
-let base = "abcdefghijklmnopqrstuvwxyz"
+const base = "abcdefghijklmnopqrstuvwxyz"
 for n in 0..27 {
     let text = base.byte_slice(start: 0, end: n)
     assert(text == "{text}", "{n} bytes are the same")

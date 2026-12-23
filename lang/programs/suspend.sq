@@ -257,6 +257,6 @@ fn slow(n: Int) -> Int {
     await yield_now()
     n + 1
 }
-let one: Result<Int, Str> = Ok(1)
+const one: Result<Int, Str> = Ok(1)
 print(await Some(1).map(slow), await one.map(slow))
 print(await Some(1).and_then(fn(n) { Some(await slow(n)) }), await one.and_then(fn(n) { Err("{await slow(n)}") }))
