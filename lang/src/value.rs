@@ -749,7 +749,7 @@ impl Entries {
             return Ok(false);
         }
         for i in self.numbers() {
-            let Some(j) = other.find(&self.keys.borrow()[i], depth, lists, comparing)? else {
+            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, comparing)? else {
                 return Ok(false);
             };
             if !equal_at(
@@ -766,10 +766,11 @@ impl Entries {
     }
 
     /// The number of the entry with the key `key` (the prelude's
-    /// `Map.entry_of`).
+    /// `Map.search`). `code` is its hash, or 0 if that is not worked out.
     fn find<E>(
         &self,
         key: &Value,
+        code: i64,
         depth: u32,
         lists: u32,
         comparing: &mut Comparing<E>,
@@ -783,8 +784,12 @@ impl Entries {
             }
             return Ok(None);
         }
-        let code = hash(key, comparing.work).map_err(|_| Stopped::TooMuch("a key is too big to hash"))?;
-        let code = code & i64::MAX;
+        let code = match code {
+            // The limit on work is for comparing: compiled programs hash the
+            // key too, and have no limit.
+            0 => hash(key, &mut 0).map_err(|_| Stopped::TooMuch("a key is too big to hash"))? & i64::MAX,
+            code => code,
+        };
         let mask = table.len() as i64 - 1;
         let mut at = code & mask;
         for step in 1..=MAX_PROBES {

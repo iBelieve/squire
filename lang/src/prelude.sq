@@ -427,7 +427,7 @@ fn Map<K, V>.at(self, key: K) -> V {
 // Give the key this value: a new key goes last, and one already there
 // keeps its place. m[key] = value does this.
 fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
-    let code = self.code(key)
+    var code = self.code(key)
     let i = self.search(key, code)
     if i >= 0 {
         self.values[i] = value
@@ -436,6 +436,15 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     if self.count >= 600000 {
         assert(false, "a Map can hold at most 600000 keys")
     }
+    // The ninth entry makes a table of all of them. Their hashes come
+    // before any change, as a key can be nested too deeply to have one.
+    let size = self.table.len()
+    if size == 0 && self.count == 8 {
+        for j in 0..8 {
+            self.hashes[j] = self.keys[j].hash() & 9223372036854775807
+        }
+        code = key.hash() & 9223372036854775807
+    }
     // The hashes first: if a loop is walking the map this fails, with
     // nothing changed yet.
     self.hashes.push(code)
@@ -443,7 +452,6 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     self.values.push(value)
     self.count += 1
     // At least a quarter of the table stays free, so searches are short.
-    let size = self.table.len()
     if self.hashes.len() > (if size == 0 { 8 } else { size / 4 * 3 }) {
         self.rebuild()
     } else if size > 0 {
@@ -517,13 +525,7 @@ fn Map<K, V>.rebuild(self) -> Nil {
     }
     self.table = table
     for i in 0..self.hashes.len() {
-        let key = self.keys[i]
-        var code = self.hashes[i]
-        if code == 0 {
-            code = self.code(key)
-            self.hashes[i] = code
-        }
-        self.place(number: i + 1, missing: self.search(key, code))
+        self.place(number: i + 1, missing: self.search(self.keys[i], self.hashes[i]))
     }
 }
 

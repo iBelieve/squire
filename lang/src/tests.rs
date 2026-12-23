@@ -1394,6 +1394,39 @@ fn an_address_book_without_nil() {
 }
 
 #[test]
+fn a_map_stays_whole_when_a_key_has_no_hash() {
+    // One nested too deeply for a hash goes in while the map is small. The
+    // key that makes it need a table is refused then, before any change.
+    let mut inputs = vec![
+        "enum T { Leaf(Int), Node(T) }",
+        "fn deep(n: Int) -> T { var t = T.Leaf(0); for _ in 0..n { t = T.Node(t) }; t }",
+        "var m: Map<T, Int> = Map()",
+        "m[deep(300)] = 1",
+        "for i in 1..8 { m[T.Leaf(i)] = i }",
+        "m[T.Leaf(8)] = 8",
+    ];
+    let lines = eval(&inputs);
+    assert!(
+        lines[0].starts_with("error: hash: this value is nested too deeply to hash"),
+        "{lines:?}"
+    );
+    inputs.push("(m.len(), m.keys().count(), m.get(T.Leaf(7)), m.contains_key(T.Leaf(8)))");
+    assert!(eval(&inputs)[0].starts_with("(8, 8, Some(7), false) : "));
+}
+
+#[test]
+fn maps_with_long_keys_compare() {
+    // Their keys' hashes are known, and do not count as work to compare.
+    let lines = eval(&[
+        "let long = [\"0123456789abcdef\"].repeat(32768).join(\"\")",
+        "var m: Map<Str, Int> = Map()",
+        "for i in 0..40 { m[long + str(i)] = i }",
+        "m == m.copy()",
+    ]);
+    assert_eq!(lines.last().unwrap(), "true : Bool");
+}
+
+#[test]
 fn long_chains_of_records_print_compare_and_go() {
     let node = "record Node { value: Int, next: Option<Node> }";
     let chain = |n: u32| {
