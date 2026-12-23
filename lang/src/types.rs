@@ -25,6 +25,9 @@ pub enum Ty {
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter(Rc<Ty>, Eff),
+    /// What writes a Stream, in the prelude's `Stream`: the call of the
+    /// function that yields its items, under way.
+    Writer,
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
@@ -344,6 +347,7 @@ impl fmt::Display for Show<'_> {
             Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
+            Ty::Writer => f.write_str("Writer"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Tuple(parts) => {

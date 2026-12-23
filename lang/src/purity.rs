@@ -33,8 +33,8 @@
 //! that has checked, with the types that the checker noted.
 
 use crate::ast::{
-    Args, At, Block, Callee, Expr, FieldsPattern, Filled, FnDef, ImplDef, Maker, Pattern, Piece, Pos, Stmt,
-    StmtKind, Target, asks_about, loop_head,
+    Args, At, Block, Callee, Expr, FieldsPattern, Filled, FnDef, ImplDef, LOOP_STREAM, Maker, Pattern, Piece,
+    Pos, Stmt, StmtKind, Target, asks_about, loop_head,
 };
 use crate::builtins::{self, Does};
 use crate::check::{Body, Checker, Kind, collection};
@@ -271,7 +271,9 @@ impl Types<'_> {
                     holds.fixed = false;
                     next.push((**item).clone());
                 }
-                Ty::Iter(..) | Ty::Fn(..) | Ty::Var(_) => (holds.fixed, holds.functions) = (false, true),
+                Ty::Iter(..) | Ty::Fn(..) | Ty::Writer | Ty::Var(_) => {
+                    (holds.fixed, holds.functions) = (false, true)
+                }
                 Ty::Tuple(parts) => next.extend(parts.iter().cloned()),
                 Ty::Named(name, args) => match self.checker.type_info(name) {
                     Some(info) => {
@@ -1334,17 +1336,25 @@ impl<'p, 'a> Walk<'p, 'a> {
                 self.scopes.pop();
                 Things::new()
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, stream) => {
                 let iter = match &iter.node {
                     Expr::Await(inner) => inner,
                     _ => iter,
                 };
                 debug_assert!(std::ptr::eq(loop_head(iter), &iter.node));
                 let items = self.expr(iter);
-                let items = self.held(&items);
                 self.scopes.push(HashMap::new());
-                self.define(node, name, items);
-                self.block(body);
+                match stream.get() {
+                    Some(stream) => {
+                        self.define(node, &LOOP_STREAM.into(), items);
+                        self.expr(stream);
+                    }
+                    None => {
+                        let items = self.held(&items);
+                        self.define(node, name, items);
+                        self.block(body);
+                    }
+                }
                 self.scopes.pop();
                 Things::new()
             }
@@ -1591,6 +1601,8 @@ fn own_doing(name: &str) -> String {
     match name {
         "print" => "prints".into(),
         "yield_now" => "lets other tasks run".into(),
+        "__written" => "runs what writes the Stream".into(),
+        "__stop" => "ends what writes the Stream".into(),
         _ => format!("calls {name}"),
     }
 }
@@ -1792,6 +1804,33 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
     }
 
     #[test]
+    fn reading_a_stream_counts_and_writing_one_may_not() {
+        says(&[
+            (
+                "fn f(n: Int) -> Stream<Int, Str> { for i in 0..n { yield i } }",
+                "pure",
+            ),
+            (
+                "fn f() -> Stream<Int, Str> { print(1); yield 1 }",
+                "not pure: it prints",
+            ),
+            (
+                "fn f(s: Stream<Int, Str>) -> Nil { while let Some(_) = await s.next() { } }",
+                "not pure: it calls Stream.next, which runs what writes the Stream",
+            ),
+            // The loop owns the Stream, and drops it.
+            (
+                "fn count(n: Int) -> Stream<Int, Str> { for i in 0..n { yield i } }\nfn f() -> Int { var n = 0; for await _ in count(3) { n += 1 }; n }",
+                "not pure: it calls Stream.drop, which ends what writes the Stream",
+            ),
+            (
+                "fn f(own s: Stream<Int, Str>) -> Int { 1 }",
+                "not pure: it calls Stream.drop, which ends what writes the Stream",
+            ),
+        ]);
+    }
+
+    #[test]
     fn functions_it_is_passed_decide() {
         says(&[
             (
@@ -1916,6 +1955,8 @@ Map.rebuild is not pure: it changes self
 Set.insert is not pure: it calls Map.insert, which changes self
 Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
+Stream.next is not pure: it runs what writes the Stream
+Stream.drop is not pure: it ends what writes the Stream
 Result.map_err is pure if the functions it is passed are
 StrBuilder.push is not pure: it changes self
 StrBuilder.push_char is not pure: it changes self";

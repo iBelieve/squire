@@ -32,7 +32,7 @@
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
 //!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
-//!          | "for" ["await"] (NAME | tuple) "in" expr block
+//!          | "for" ["await"] (NAME | tuple) ["?"] "in" expr block
 //!          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
 //! case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
@@ -65,7 +65,8 @@
 //!          | "(" type "," type {"," type} ")"
 //! ```
 //!
-//! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
+//! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
+//! and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 
 use crate::ast::{
     AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef,
@@ -1725,46 +1726,7 @@ impl Parser<'_> {
             Tok::If => return self.if_expr(),
             Tok::Match => return self.match_expr(),
             Tok::While => return self.while_expr(),
-            Tok::For => {
-                self.next();
-                // `for await x in it`: the loop can suspend as it asks
-                // for items (and its head, as `for x in await ...`).
-                let awaited = *self.peek() == Tok::Await;
-                if awaited {
-                    self.next();
-                }
-                let unpack = match self.takes_apart(self.at) {
-                    true => {
-                        let pattern = self.pattern()?;
-                        self.unpacks(&pattern)?;
-                        Some(pattern)
-                    }
-                    false => None,
-                };
-                let name: Rc<str> = match unpack {
-                    // A name no program can write.
-                    Some(_) => "(item)".into(),
-                    None => self.name()?,
-                };
-                self.expect(&Tok::In)?;
-                let mut iter = self.head()?;
-                if awaited {
-                    iter = At::new(iter.pos, Expr::Await(Box::new(iter)));
-                }
-                let mut body = self.block_with([&name])?;
-                if let Some(pattern) = unpack {
-                    body.stmts.insert(
-                        0,
-                        Stmt {
-                            pos,
-                            end: pos.line,
-                            public: false,
-                            kind: StmtKind::Unpack(pattern, At::new(pos, Expr::Var(name.clone()))),
-                        },
-                    );
-                }
-                return at(Expr::For(name, Box::new(iter), Rc::new(body)));
-            }
+            Tok::For => return self.for_expr(),
             _ => return Err(self.unexpected("an expression")),
         };
         self.next();
@@ -1808,13 +1770,81 @@ impl Parser<'_> {
         self.expect(&Tok::While)?;
         if !self.eat(&Tok::Let) {
             let cond = self.head()?;
-            return Ok(At::new(pos, Expr::While(Box::new(cond), self.block()?)));
+            return Ok(At::new(pos, Expr::While(Box::new(cond), Rc::new(self.block()?))));
         }
         let pattern = Box::new(At::new(self.pos(), self.pattern()?));
         self.expect(&Tok::Assign)?;
         let value = self.head()?;
         let body = self.block_with(pattern.names())?;
-        Ok(At::new(pos, Expr::WhileLet(pattern, Box::new(value), body)))
+        Ok(At::new(
+            pos,
+            Expr::WhileLet(pattern, Box::new(value), Rc::new(body)),
+        ))
+    }
+
+    /// `for x in xs { ... }`, at `for`. (On its own, so that `primary`, which
+    /// nests, takes less stack.)
+    fn for_expr(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
+        self.next();
+        // `for await x in it`: the loop can suspend as it asks
+        // for items (and its head, as `for x in await ...`).
+        let awaited = *self.peek() == Tok::Await;
+        if awaited {
+            self.next();
+        }
+        let unpack = match self.takes_apart(self.at) {
+            true => {
+                let pattern = self.pattern()?;
+                self.unpacks(&pattern)?;
+                Some(pattern)
+            }
+            false => None,
+        };
+        let name = match unpack {
+            Some(_) => None,
+            None => Some(self.name()?),
+        };
+        // `for x? in xs`: each item is a Result, whose Err leaves
+        // the function.
+        let tried = self.pos();
+        let tries = self.eat(&Tok::Question);
+        // A name no program can write, if the body starts with what
+        // makes the program's names of it.
+        let item: Rc<str> = match &name {
+            Some(name) if !tries => name.clone(),
+            _ => "(item)".into(),
+        };
+        self.expect(&Tok::In)?;
+        let mut iter = self.head()?;
+        if awaited {
+            iter = At::new(iter.pos, Expr::Await(Box::new(iter)));
+        }
+        let mut body = self.block_with([name.as_ref().unwrap_or(&item)])?;
+        let mut value = At::new(pos, Expr::Var(item.clone()));
+        if tries {
+            value = At::new(tried, Expr::Try(Box::new(value)));
+        }
+        let first = match (unpack, name) {
+            (Some(pattern), _) => Some(StmtKind::Unpack(pattern, value)),
+            (None, Some(name)) if tries => Some(StmtKind::Let(name, None, value, Mutable(false))),
+            _ => None,
+        };
+        if let Some(kind) = first {
+            body.stmts.insert(
+                0,
+                Stmt {
+                    pos,
+                    end: pos.line,
+                    public: false,
+                    kind,
+                },
+            );
+        }
+        Ok(At::new(
+            pos,
+            Expr::For(item, Box::new(iter), Rc::new(body), OnceCell::new()),
+        ))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.

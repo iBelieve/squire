@@ -7,6 +7,7 @@
 use crate::auto_traits::Auto;
 use crate::check::{Checker, Slot, Slots};
 use crate::compile::builtins as compiled;
+use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
 use crate::value::{Held, Value, float_plain, hash, quote};
@@ -50,7 +51,7 @@ pub enum Does {
     Runs,
     /// It prints.
     Prints,
-    /// It lets other tasks run.
+    /// It lets other code run: other tasks, or what writes a Stream.
     Waits,
 }
 
@@ -97,8 +98,14 @@ pub fn arity_as_value(name: &str) -> Option<usize> {
     match builtin.name {
         "min" | "max" => Some(2),
         "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        name if is_internal(name) => None,
         _ => Some(1),
     }
+}
+
+/// Whether the built-in `name` is one only the prelude calls.
+pub fn is_internal(name: &str) -> bool {
+    name.starts_with("__")
 }
 
 /// Built-in functions that change the place their first argument names
@@ -796,6 +803,63 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Err("runs only in a task".into()),
     },
     Builtin {
+        name: "__written",
+        walks: false,
+        method: false,
+        effect: Does::Waits,
+        compile: stream::written,
+        doc: "__written(w) -> Bool  run the Stream's writer w until it yields (true) or ends",
+        check: |c, args| {
+            of_writer(c, args)?;
+            c.suspends_here("a Stream")?;
+            Ok(Ty::Bool)
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__item",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: stream::given,
+        doc: "__item(w) -> T      what the writer w yielded",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(c.fresh())
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__outcome",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: stream::given,
+        doc: "__outcome(w) -> Result<Nil, E>  how the writer w, which ended, did",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(Ty::result(Ty::Nil, c.fresh()))
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__stop",
+        walks: false,
+        method: false,
+        effect: Does::Waits,
+        compile: stream::stop,
+        doc: "__stop(w)           end the writer w at the yield where it waits",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
         name: "u8",
         walks: false,
         method: false,
@@ -1402,6 +1466,16 @@ fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
         _ => true,
     };
     if less == smaller { a } else { b }
+}
+
+/// The type rule of the built-ins the prelude's Stream is made of: they
+/// take its writer, and only the prelude calls them.
+fn of_writer(c: &mut Checker, args: &[Ty]) -> Result<(), String> {
+    if !c.in_prelude() {
+        return Err("only the prelude's Stream uses this".into());
+    }
+    arity(args, 1)?;
+    c.want(&args[0], &Ty::Writer, "the writer")
 }
 
 #[cfg(test)]
