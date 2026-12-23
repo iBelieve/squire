@@ -1407,7 +1407,7 @@ fn long_chains_of_records_print_compare_and_go() {
         eval(&[node, &chain(500), "a == chain(500)"]),
         ["error: records nested too deeply to compare"]
     );
-    let tree = "enum Tree { Leaf, Of(List<Tree>) }\nfn tree(n: Int) -> Tree { if n == 0 { .Leaf } else { .Of([tree(n - 1)]) } }";
+    let tree = "enum Tree { Leaf, Of(List<Tree>) }\nfn tree(n: Int) -> Tree { var out = Tree.Leaf; for _ in 0..n { out = .Of([out]) }; out }";
     assert_eq!(eval(&[tree, "tree(64) == tree(64)"]), ["true : Bool"]);
     assert_eq!(
         eval(&[tree, "tree(150) == tree(150)"]),
