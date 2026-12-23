@@ -1057,6 +1057,8 @@ fn programs_cover_the_language() {
         Ty::Char,
         Ty::Str,
         Ty::Bytes,
+        Ty::U8x16,
+        Ty::Mask16,
         Ty::Range,
     ];
     samples.extend(

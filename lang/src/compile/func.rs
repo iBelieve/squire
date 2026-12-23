@@ -1986,6 +1986,7 @@ impl FnGen {
                     },
                     UnOp::Not => match ty {
                         Ty::Bool => self.emit(I::I32Eqz),
+                        Ty::Mask16 => self.emit(I::V128Not),
                         ty => match ty.width() {
                             Some(width) => ints::not(self, width),
                             None => return Err(format!("! takes a Bool or an integer, not a {ty}")),
@@ -3701,6 +3702,11 @@ impl FnGen {
                     self.emit(test);
                 }
             },
+            BitAnd | BitOr | BitXor if *ty == Ty::Mask16 => self.emit(match op {
+                BitAnd => I::V128And,
+                BitOr => I::V128Or,
+                _ => I::V128Xor,
+            }),
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
         Ok(())
@@ -3776,6 +3782,10 @@ impl FnGen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
+            Ty::U8x16 | Ty::Mask16 => {
+                self.emit(I::I8x16Eq);
+                self.emit(I::I8x16AllTrue);
+            }
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
@@ -3958,6 +3968,7 @@ pub fn emit_zero(f: &mut FnGen, val: ValType) {
         ValType::I32 => I::I32Const(0),
         ValType::I64 => I::I64Const(0),
         ValType::F64 => I::F64Const(0.0.into()),
+        ValType::V128 => I::V128Const(0),
         ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     });

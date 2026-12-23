@@ -178,6 +178,8 @@ fn Writer.known_type(self, ty: Ty) {
             self.known_type(ret)
             self.effect(eff)
         }
+        .U8x16 => self.put(16),
+        .Mask16 => self.put(17),
         .Named { name, args } => {
             self.put(13)
             self.text(name)
@@ -379,6 +381,8 @@ test "types are sent as numbers" {
         (.Named { name: "Box", args: [big] }, [13, 0, 1, 2, 7]),
         (.Var(4), [14, 4]),
         (.Param(1), [15, 1]),
+        (.U8x16, [16]),
+        (.Mask16, [17]),
     ]
     for (ty, numbers) in cases {
         assert_eq(sent(fn(writer) { writer.known_type(ty) }).0, numbers)

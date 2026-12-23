@@ -1,0 +1,63 @@
+// Sixteen bytes at once: reading them, comparing each, and how far the first is.
+let text = "a \"quoted\" word, and é after it"
+let v = text.u8x16_at(0)
+print(v, bytes(text).u8x16_at(1) == text.u8x16_at(1), v == text.u8x16_at(1), v != v)
+let quotes = v.equals('"')
+let low = v.less_than(' ') | v.less_than(33)
+print(quotes, low, quotes | low, quotes & !low, quotes ^ quotes, !quotes)
+print(quotes.before_first(), (quotes & low).before_first(), quotes.any_set(), (quotes & low).any_set())
+print(quotes == v.equals(34), quotes != low, "{low} {str(quotes)}")
+// Bytes above 127 are not less than those below.
+print(text.u8x16_at(15).less_than(0x80), text.u8x16_at(15).less_than(0xff).before_first())
+for i in 0..16 {
+    var one = bytes(16)
+    one[i] = 1
+    print(one.u8x16_at(0).equals(1), one.u8x16_at(0).equals(1).before_first())
+}
+---
+// They are values like others: in lists, records, closures and generic functions.
+record Part { name: Str, mask: Mask16, at: Int, bytes: U8x16, last: Bool }
+enum Found { Nothing, Some16(Mask16), Both { v: U8x16, m: Mask16 } }
+fn same<T: Eq>(a: T, b: T) -> (T, Bool) { (a, a == b) }
+var all = bytes(48)
+for i in 0..48 {
+    all[i] = u8(i)
+}
+var parts: List<U8x16> = []
+for i in 0..40 {
+    parts.push(all.u8x16_at(i % 33))
+}
+print(parts.len(), parts[39], parts[1] == all.u8x16_at(1), parts == list(parts))
+parts[1] = parts[2]
+print(parts[1].equals(2), parts.iter().filter(fn(p) { p.equals(20).any_set() }).count())
+let part = Part { name: "p", mask: parts[0].equals(3), at: 7, bytes: parts[5], last: true }
+print(part, part == Part { mask: parts[0].equals(4), ..part })
+print(same(a: part.mask, b: part.mask), same(a: part.bytes, b: parts[0]).1, Found.Both { v: parts[3], m: part.mask })
+let test = fn(b: U8) { part.bytes.equals(b).before_first() }
+print(test(9), test(99))
+fn has(m: Mask16) -> Found { if m.any_set() { .Some16(m) } else { .Nothing } }
+print(has(part.mask), has(part.mask & !part.mask))
+print(part.mask)
+print(part.mask, str(part.bytes))
+drop(part.mask)
+drop(part.bytes)
+var kept: Option<Mask16> = None
+kept = Some(part.mask)
+print(kept)
+---
+// A task keeps its own while others run.
+fn waits(b: U8) -> Int {
+    let v = "0123456789abcdef".u8x16_at(0)
+    let mask = v.equals(b)
+    await yield_now()
+    if v.equals(b) == mask { mask.before_first() } else { -1 }
+}
+print(await at_once([fn() { await waits('7') }, fn() { await waits('f') }, fn() { await waits('g') }]))
+---
+print("0123456789abcde".u8x16_at(0))
+---
+print("0123456789abcdef".u8x16_at(-1))
+---
+print("0123456789abcdef".u8x16_at(9223372036854775807))
+---
+print(bytes(20).u8x16_at(5))

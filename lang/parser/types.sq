@@ -13,6 +13,10 @@ pub enum Ty {
     Str,
     /// A buffer of bytes, which can change.
     Bytes,
+    /// Sixteen bytes that code works on at once.
+    U8x16,
+    /// Which of sixteen bytes something holds for.
+    Mask16,
     /// `start..end`: a range of Ints.
     Range,
     List(Ty),
@@ -227,6 +231,8 @@ pub fn Ty.shown(self, names: List<Str> = []) -> Str {
         .Char => "Char",
         .Str => "Str",
         .Bytes => "Bytes",
+        .U8x16 => "U8x16",
+        .Mask16 => "Mask16",
         .Range => "Range",
         .Writer => "Writer",
         .List(item) => "List<{item.shown(names)}>",
@@ -296,8 +302,8 @@ test "types print as source" {
     let items = Ty.Iter { item: .Range, eff: .Suspends }
     assert_eq(mono(.Fn { params: [], ret: items, eff: .Suspends }).shown(), "fn() -> Iter<Range>, its items suspend")
     assert_eq(result(ok: option(INT), err: .Str).shown(), "Result<Option<Int>, Str>")
-    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .Writer, .Var(3)])
-    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, Writer, _)")
+    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .U8x16, .Mask16, .Writer, .Var(3)])
+    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, U8x16, Mask16, Writer, _)")
 }
 
 test "widths hold their numbers" {
