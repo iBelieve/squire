@@ -24,7 +24,7 @@ pub enum Collation {
 }
 
 /// The most bytes that text or a BLOB can have.
-pub let MAX_SIZE = 1048576
+pub const MAX_SIZE = 1048576
 
 pub fn truth(b: Bool) -> Value {
     .Integer(if b { 1 } else { 0 })
@@ -211,7 +211,7 @@ fn without_point(x: Float) -> Value {
 
 /// Text with a point only becomes an integer in a CAST, or in a sum, from the
 /// negative of this to one less.
-pub let MAX_SMALL = 2251799813685248
+pub const MAX_SMALL = 2251799813685248
 
 /// CAST to a type with `affinity`.
 pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {

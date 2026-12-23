@@ -17,15 +17,15 @@ use disk/Disk
 
 /// The most links a file has, and folders a folder: more are counted as 1,
 /// for "many".
-let MAX_LINKS = 65000
+const MAX_LINKS = 65000
 
 /// Where a file can end: extents count its blocks in 32 bits.
-let MAX_BLOCKS = 0xffff_ffff
+const MAX_BLOCKS = 0xffff_ffff
 
 /// What the modes of new files and folders say: their owner may read and
 /// write them, and others read them.
-let FILE_MODE = 0x1a4
-let FOLDER_MODE = 0x1ed
+const FILE_MODE = 0x1a4
+const FOLDER_MODE = 0x1ed
 
 /// The file system on `disk`, to read it and write to it, after finishing
 /// what a crash left in its journal, and removing the files that were only
@@ -110,7 +110,7 @@ pub fn Volume<D>.room(self) -> Int {
     }
 }
 
-let READ_ONLY = "the volume was opened only to read it"
+const READ_ONLY = "the volume was opened only to read it"
 
 /// Fail unless changes can be made.
 fn Volume<D>.writable(self) -> Result<Nil, Str> {

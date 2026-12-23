@@ -1,12 +1,12 @@
 // The checks that need to know which functions are pure (purity.sq): that a contract
-// only looks at values, and a class's `eq` too, and which methods can change an object
-// that has `invariant`s. They come last, once an input is right in every other way and
+// only looks at values, and a class's `eq` too, that what runs as the program is built
+// only works with values, and which methods can change an object that has `invariant`s. They come last, once an input is right in every other way and
 // the types in its notes are solved.
 use @/known/{Known, TypeInfo}
 use @/lexer/Pos
 use @/package/Problem
 use @/purity/{Purity, Why}
-use @/scope/method_parts
+use @/scope/{method_parts, own_name}
 use @/tree/{Claim, Expr, Function, Stmt}
 use @/types/Ty
 use @/walk/{any_in, any_node, yields}
@@ -90,6 +90,7 @@ pub fn Purity.keepers(self, program: List<Stmt>) -> Result<List<Str>, Problem> {
     let changes = known.is_changed_by(program)
     known.add_code(program)
     self.contracts_are_pure(program, changes)?
+    self.consts_are_pure(program)?
     self.eqs_are_pure(program)?
     for stmt in program {
         if let .Type(def) = stmt.kind {
@@ -132,6 +133,26 @@ fn Purity.contracts_are_pure(self, program: List<Stmt>, with_known: Bool) -> Res
 }
 
 fn Purity.why_not_look(self, look: Look) -> Option<Why> { self.why_not(look.expr.note.looks?, look.expr) }
+
+/// Fail if a `const` or a `comptime assert` in `program` is not pure: it is worked out as
+/// the program is built. consts.sq saw that it reads only other consts, and holds only
+/// data.
+fn Purity.consts_are_pure(self, program: List<Stmt>) -> Result<Nil, Problem> {
+    for stmt in program {
+        if !stmt.comptime {
+            continue
+        }
+        let (what, expr) = match stmt.kind {
+            .Let { name, value, .. } => ("const {own_name(name.means)}", value),
+            .Expr(call) => ("comptime assert", call),
+            _ => continue,
+        }
+        if let Some(why) = self.why_not([], expr) {
+            return Err(wrong(why.at, "{what} is worked out as the program is built, so it only works with values, but {why.text()}"))
+        }
+    }
+    Ok(nil)
+}
 
 /// Fail if a class's `eq` is not pure, or one from before is not any more, now that
 /// `program` is defined: `==` looks at its values, however often it calls `eq` for that.
@@ -232,8 +253,8 @@ fn Known.changing_in(self, ty: Ty) -> Option<Str> {
         let parts = match next.pop() {
             .List(item) => [item],
             .Tuple(parts) => parts,
-            .Named { name, args } if !seen.contains(Ty.Named { name, args }.shown()) => {
-                seen.insert(Ty.Named { name, args }.shown())
+            .Named { name, args } if !seen.contains(Ty.Named { name, args }.unique()) => {
+                seen.insert(Ty.Named { name, args }.unique())
                 match self.types.get(name) {
                     Some(info) if info.is_class && info.vars.len() > 0 => return Some(name),
                     Some(info) => args + info.body.types(),

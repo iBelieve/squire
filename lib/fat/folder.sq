@@ -5,10 +5,10 @@ use @/names/{checksum, from_short, from_units, units}
 use @/times/{from_fat, to_fat}
 
 /// A slot's size in bytes.
-pub let SLOT = 32
+pub const SLOT = 32
 
 /// The most slots a folder has.
-pub let MAX_SLOTS = 65536
+pub const MAX_SLOTS = 65536
 
 /// A file or a folder, as it was when it was found: it is out of date once
 /// the volume changes it.
@@ -67,28 +67,28 @@ record Part le {
 }
 
 /// What marks say.
-let READ_ONLY = u8(0x01)
-let HIDDEN = u8(0x02)
+const READ_ONLY = u8(0x01)
+const HIDDEN = u8(0x02)
 /// The slot has the volume's name.
-let LABEL = u8(0x08)
-let FOLDER = u8(0x10)
+const LABEL = u8(0x08)
+const FOLDER = u8(0x10)
 /// It changed since it was last backed up.
-let CHANGED = u8(0x20)
+const CHANGED = u8(0x20)
 /// All of those that a part of a long name has, and those it has not.
-let LONG = u8(0x0f)
-let LONG_MASK = u8(0x3f)
+const LONG = u8(0x0f)
+const LONG_MASK = u8(0x3f)
 
-let REMOVED = u8(0xe5)
+const REMOVED = u8(0xe5)
 /// What a name has first that should start with the byte `REMOVED`.
-let NOT_REMOVED = u8(0x05)
+const NOT_REMOVED = u8(0x05)
 
-let LAST_PART = 0x40
-let PER_PART = 13
-let MAX_PARTS = 20
+const LAST_PART = 0x40
+const PER_PART = 13
+const MAX_PARTS = 20
 
 /// The names of a folder itself, and of the one it is in.
-let SELF = bytes(".          ")
-let PARENT = bytes("..         ")
+const SELF = bytes(".          ")
+const PARENT = bytes("..         ")
 
 /// The slots of a folder, as they are on the disk.
 pub class Slots {

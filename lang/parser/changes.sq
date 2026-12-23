@@ -34,6 +34,7 @@ pub fn Checker.fork(self) -> Checker {
     other.known = self.known.copy()
     other.pinned = self.pinned.copy()
     other.gives = self.gives.copy()
+    other.consts = self.consts.copy()
     other
 }
 

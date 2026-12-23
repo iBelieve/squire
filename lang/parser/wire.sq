@@ -340,7 +340,21 @@ fn Writer.one_stmt(self, stmt: Stmt) {
     self.pos(stmt.at)
     self.put(stmt.end)
     self.flag(stmt.public)
-    self.stmt(stmt.kind)
+    // What runs as the program is built has kinds of its own, which the seed does
+    // not write.
+    match (stmt.comptime, stmt.kind) {
+        (true, .Let { name, ty, value, .. }) => {
+            self.put(15)
+            self.name(name)
+            self.optional_type(ty)
+            self.expr(value)
+        }
+        (true, .Expr(call)) => {
+            self.put(16)
+            self.expr(call)
+        }
+        _ => self.stmt(stmt.kind),
+    }
 }
 
 fn Writer.stmt(self, kind: StmtKind) {

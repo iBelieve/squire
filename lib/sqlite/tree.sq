@@ -378,7 +378,7 @@ fn Tree<F>.spread(self, found: Found, own own_cells: List<Bytes>, own_last: Int)
             continue
         }
         let (above, after) = self.share(found.path[level - 1], page, cells, last)?
-        cells = list(above)
+        cells = above
         last = after
         let _ = found.path.pop()
     }

@@ -178,7 +178,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
     var next = [ty]
     while next.len() > 0 {
         let one = next.pop()
-        let text = one.shown()
+        let text = one.unique()
         if types.contains(text) {
             continue
         }
@@ -234,7 +234,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
 /// input.
 pub class Purity {
     checker: Checker,
-    /// What types can hold, by their texts.
+    /// What types can hold, by `Ty.unique`.
     var held: Map<Str, Holds>,
     /// What is known so far.
     var summaries: Map<Str, Summary>,
@@ -249,7 +249,7 @@ pub class Purity {
 pub fn Purity.new(checker: Checker) -> Purity { Purity { checker, held: Map(), summaries: Map(), users: Map(), next: [], done: Set() } }
 
 pub fn Purity.holds(self, ty: Ty) -> Holds {
-    let text = ty.shown()
+    let text = ty.unique()
     if let Some(known) = self.held.get(text) {
         return known
     }

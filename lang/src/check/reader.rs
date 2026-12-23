@@ -15,6 +15,7 @@ const IS_ENDLESS: u32 = 4;
 const ITEM_CHANGES: u32 = 8;
 const IF_HELD: u32 = 16;
 const SHARES: u32 = 32;
+const ONLY_READ: u32 = 64;
 
 /// What an input defines.
 pub struct Defined {
@@ -105,6 +106,7 @@ impl Reader<'_> {
                 _ => Share::No,
             },
             changes: has & ITEM_CHANGES != 0,
+            only_read: has & ONLY_READ != 0,
         }))
     }
 

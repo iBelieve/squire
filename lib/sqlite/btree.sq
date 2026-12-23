@@ -179,7 +179,7 @@ class Step {
 }
 
 /// No tree is this deep: a node has at least two children.
-pub let MAX_DEPTH = 64
+pub const MAX_DEPTH = 64
 
 /// Goes through a tree from its first cell to its last.
 pub class Cursor<F: File> {

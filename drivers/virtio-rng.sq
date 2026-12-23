@@ -24,10 +24,10 @@ use squire:virtio/Device for "virtio:rng"
 use squire:virtio/Dma
 
 // The size of its one queue (requestq): one buffer at a time is plenty.
-let QUEUE_SIZE = u16(4)
+const QUEUE_SIZE = u16(4)
 
 // The most bytes one `read` returns.
-let MAX_READ = 4096
+const MAX_READ = 4096
 
 // The device's queue, which the driver sets up as it starts: if it
 // cannot, the `?` fails the start with the message.

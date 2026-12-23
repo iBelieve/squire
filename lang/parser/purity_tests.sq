@@ -210,3 +210,37 @@ test "what a function does to its arguments" {
     let _ = session.code("class C {{ var n: Int, invariant n > 0 }}\nfn C.set(self) {{ self.n = 2 }}\nfn C.get(self) -> Int {{ self.n }}", 1, None).map_err(why)?
     assert_eq((session.stays_inside("C.set"), purity.changes_self("C.set")), (true, true))
 }
+
+test "what runs as the program is built is pure" {
+    let shared = "fn f(n: Int) -> Int {{ print(n); n }}\nfn g(n: Int) -> Int {{ n + 1 }}\n"
+    let what = "is worked out as the program is built, so it only works with values, but calls f, which prints"
+    let session = begun()?
+    let told = fn(source: Str) {
+        match session.code(shared + source, 1, None) {
+            Ok(_) => {
+                session.undo()
+                "fine"
+            }
+            Err(e) => why(e),
+        }
+    }
+    assert_eq(told("const A: Int = g(1)\ncomptime assert(g(1) == 2, \"g adds 1\")"), "fine")
+    assert_eq(told("const A: Int = f(1)"), "3: const A {what}")
+    assert_eq(told("comptime assert(f(1) == 1, \"f gives it back\")"), "3: comptime assert {what}")
+}
+
+test "a type of the program that is named like a type parameter or a built-in type is another" {
+    for name in ["T0", "Writer", "Tzero"] {
+        let source = [
+            "class Counter {{ var n: Int }}",
+            "trait Has {{ fn k(self) -> Counter }}",
+            "record H {{ c: Counter }}",
+            "impl Has for H {{ fn k(self) -> Counter {{ self.c }} }}",
+            "record {name} {{ z: Int }}",
+            "fn u(t: {name}) -> Bool {{ t.z > 0 }}",
+            "fn b<T: Has>(x: T) -> Bool {{ x.k().n = 7; true }}",
+            "fn try_it(h: H, t: {name}) -> Int requires u(t) && b(h) {{ h.c.n }}",
+        ].join("\n")
+        assert_eq(known_of(begun()?, source), "8: a contract only looks at values, but that of try_it calls b, which changes something it did not make")
+    }
+}

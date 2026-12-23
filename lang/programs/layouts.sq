@@ -4,7 +4,7 @@ record Extent le {
     length: U16 at 4, start_high: U16 at 0x6
     start: U32 at 8
 }
-let e = Extent { block: 1, length: 2, start_high: 3, start: 0xffffffff }
+const e = Extent { block: 1, length: 2, start_high: 3, start: 0xffffffff }
 // What no field has stays as it is.
 var b = bytes(14)
 b[13] = 9
@@ -23,7 +23,7 @@ record Every be {
     type: S8 at 2, id: Bytes at 3..6
     a: U8 at 6, b: S16 at 8, c: U32 at 12, d: S32 at 16, e: U64 at 24, f: Int at 32
 }
-let every = Every { last: -1, type: -2, id: bytes("abc"), a: 255, b: -3, c: 4000000000, d: -4, e: 0xffff_ffff_ffff_fff0, f: -5 }
+const every = Every { last: -1, type: -2, id: bytes("abc"), a: 255, b: -3, c: 4000000000, d: -4, e: 0xffff_ffff_ffff_fff0, f: -5 }
 let raw = every.to_bytes()
 print(raw.hex(), Every.size())
 print(Every.from_bytes(raw, 0))

@@ -113,7 +113,7 @@ pub fn no_table() -> Table {
 }
 
 /// The table with every table in it. The database does not have a row for it.
-let SCHEMA = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage integer, sql text)"
+const SCHEMA = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage integer, sql text)"
 
 /// Whether `name` is that table.
 pub fn is_schema(name: Str) -> Bool {

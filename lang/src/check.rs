@@ -347,6 +347,9 @@ pub struct Checker {
     todos: Vec<Pos>,
     /// Whether each import of the world waits.
     pub(crate) host_async: Vec<bool>,
+    /// The values of the program's `const`s, once [`crate::comptime::build`]
+    /// worked them out.
+    pub built: Rc<crate::comptime::Constants>,
 }
 
 /// An input that is right.
@@ -397,6 +400,7 @@ impl Checker {
             before: Rc::default(),
             todos: Vec::new(),
             host_async: Vec::new(),
+            built: Rc::default(),
         };
         let prelude = checker.keep(Ok(prelude), &[PRELUDE]);
         let prelude = prelude.unwrap_or_else(|e| no_prelude(&e));
@@ -488,6 +492,14 @@ impl Checker {
     /// change, and calls no function they hold.
     pub fn stays_inside(&self, name: &str) -> bool {
         self.part.stays_inside(name)
+    }
+}
+
+pub(crate) fn wrong(pos: Pos, message: String) -> Problem {
+    Problem {
+        pos,
+        message,
+        is_syntax: false,
     }
 }
 

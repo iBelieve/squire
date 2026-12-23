@@ -85,6 +85,11 @@ fn Checker.captures(self, name: Str, depth: Int, local: Local) -> Result<Nil, St
     if local.captured == None {
         local.captured = Some(self.at.line)
     }
+    // The function may run after a list that is in another place too changed there, so this takes
+    // only lists of its own.
+    if local.kind == .Var && collection(ty) is Some(_) {
+        self.var_changes(local)?
+    }
     Ok(nil)
 }
 
