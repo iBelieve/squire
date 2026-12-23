@@ -35,6 +35,8 @@ pub class Store<D: Disk> {
     var unsure: Bool,
     /// When old files in the trash were last erased, or 0.
     var cleaned: Int,
+    /// The highest number that a file in the trash has, once one was deleted.
+    var deletions: Option<Int>,
     /// How many drafts there were (blobs.sq).
     var drafts: Int,
     /// Those that could not be removed when they were discarded.
@@ -44,7 +46,7 @@ pub class Store<D: Disk> {
 /// The store on `disk`, after finishing what a crash left half done, and
 /// making its folders if they are missing.
 pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
-    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false, cleaned: 0, drafts: 0, leftovers: [] }
+    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false, cleaned: 0, deletions: None, drafts: 0, leftovers: [] }
     store.change(fn() {
         for path in FOLDERS {
             store.make_folders(path)?

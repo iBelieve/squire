@@ -19,14 +19,15 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn entry_line(entry: Entry) -> Str {
-    let modified = when(entry.modified)
     match entry.file {
-        None => "{modified}  {entry.name}/",
-        Some(info) => {
-            let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
-            "{modified}  {pad_end(entry.name, 24)} {size(info.size)}  {version}"
-        }
+        None => "{when(entry.modified)}  {entry.name}/",
+        Some(info) => file_line(entry.modified, entry.name, info),
     }
+}
+
+fn file_line(time: Option<U64>, name: Str, info: FileInfo) -> Str {
+    let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
+    "{when(time)}  {pad_end(name, 24)} {size(info.size)}  {version}"
 }
 
 /// The date and time `time`, in seconds since 1970, or "-", as wide.
@@ -103,6 +104,19 @@ pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     }
 }
 
+pub fn deleted(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() > 0 {
+        return Err("takes nothing: it lists what was deleted from this folder")
+    }
+    Ok(place.deleted()?.iter().map(fn(file) { file_line(file.time, file.path, file.file) }).to_list())
+}
+
+pub fn restore(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let path = one(args, "takes the path of a deleted file")?
+    let file = place.restore(path)?
+    Ok(["restored {name_of(file, path)}"])
+}
+
 pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
@@ -162,6 +176,8 @@ test "commands on files say how they are used" {
     assert_eq(mv(place, ["--force", "a", "b"]), Err(mv_usage))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
+    assert_eq(deleted(place, ["a"]), Err("takes nothing: it lists what was deleted from this folder"))
+    assert_eq(restore(place, []), Err("takes the path of a deleted file"))
     assert_eq(await cat(place, ["a"]), Err("there is no storage"))
 }
 

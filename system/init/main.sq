@@ -357,24 +357,24 @@ fake Kernel {
 test "init does what the graph says, in order" {
     files.insert("keys", "a key\nanother")
     Kernel.follow([
-        "instance x {{",
-        "    component: \"a.wasm\"",
+        r"instance x {",
+        r#"    component: "a.wasm""#,
         "    restart: true",
         "    keep_compiled: true",
-        "    link console {{ from: .Kernel }}",
-        "    link device {{ from: .Device(\"uart\") }}",
-        "    run {{ arg \"1\", arg \"2\" }}",
-        "}}",
-        "instance y {{",
-        "    component: \"a.wasm\"",
-        "    plug \"b.wasm\"",
-        "    link device {{ from: .Instance(\"x\") }}",
-        "    link console {{ from: .Nothing }}",
-        "    run {{ background: true, config: \"keys\" }}",
+        r"    link console { from: .Kernel }",
+        r#"    link device { from: .Device("uart") }"#,
+        r#"    run { arg "1", arg "2" }"#,
+        r"}",
+        r"instance y {",
+        r#"    component: "a.wasm""#,
+        r#"    plug "b.wasm""#,
+        r#"    link device { from: .Instance("x") }"#,
+        r"    link console { from: .Nothing }",
+        r#"    run { background: true, config: "keys" }"#,
         // The image has no such file, so it does not run.
-        "    run {{ config: \"none\" }}",
+        r#"    run { config: "none" }"#,
         "    run",
-        "}}",
+        r"}",
     ])?
     assert_eq(asked, [
         "load a.wasm",
@@ -395,12 +395,12 @@ test "init does what the graph says, in order" {
 
 test "what the machine has nothing for is left out, which is no failure" {
     Kernel.follow([
-        "instance gone {{ component: \"a.wasm\", keep_compiled: true, run }}",
-        "instance user {{",
-        "    component: \"a.wasm\"",
-        "    link device {{ from: .Instance(\"gone\") }}",
+        r#"instance gone { component: "a.wasm", keep_compiled: true, run }"#,
+        r"instance user {",
+        r#"    component: "a.wasm""#,
+        r#"    link device { from: .Instance("gone") }"#,
         "    run",
-        "}}",
+        r"}",
     ])?
     assert_eq(asked, [
         "load a.wasm",
@@ -414,17 +414,17 @@ test "what the machine has nothing for is left out, which is no failure" {
 
 test "steps that fail are counted, and the others still run" {
     let end = Kernel.follow([
-        "instance none {{ component: \"missing\" }}",
-        "instance broken {{ component: \"broken\" }}",
-        "instance bad {{ component: \"a.wasm\", run }}",
-        "instance lost {{ component: \"a.wasm\", link clock {{ from: .Kernel }}, run }}",
-        "instance early {{ component: \"a.wasm\", link device {{ from: .Instance(\"user\") }} }}",
-        "instance user {{",
-        "    component: \"a.wasm\"",
-        "    link device {{ from: .Instance(\"bad\") }}",
-        "    run {{ arg fail }}",
+        r#"instance none { component: "missing" }"#,
+        r#"instance broken { component: "broken" }"#,
+        r#"instance bad { component: "a.wasm", run }"#,
+        r#"instance lost { component: "a.wasm", link clock { from: .Kernel }, run }"#,
+        r#"instance early { component: "a.wasm", link device { from: .Instance("user") } }"#,
+        r"instance user {",
+        r#"    component: "a.wasm""#,
+        r#"    link device { from: .Instance("bad") }"#,
+        r"    run { arg fail }",
         "    run",
-        "}}",
+        r"}",
     ])
     // None, broken, bad, lost, early, and user's first run.
     assert_eq(end, Err("6 steps failed"))
@@ -435,7 +435,7 @@ test "steps that fail are counted, and the others still run" {
 
 test "each component is made once, however many graphs use it" {
     files.insert("one", "instance x {{ component: \"a\", plug \"b\" }}\ninstance y {{ component: \"a\", plug \"b\" }}")
-    files.insert("two", "instance z {{ component: \"b\", plug \"a\" }}")
+    files.insert("two", r#"instance z { component: "b", plug "a" }"#)
     run(["init", "one", "two"])?
     let made = asked.iter().filter(fn(line) { line.starts_with("load") || line.starts_with("compose") }).to_list()
     assert_eq(made, ["load a", "load b", "compose a+b", "compose b+a"])

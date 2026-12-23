@@ -507,7 +507,7 @@ fn Key.once(self) -> Key {
 /// Where a table without rowids has each column: those of the primary key
 /// come first.
 fn Reader.places(self, key: Key) -> List<Int> {
-    var places = self.columns.iter().map(fn(_) { -1 }).to_list()
+    var places = [-1].repeat(self.columns.len())
     for (place, column) in key.columns.iter().enumerate() {
         if places[column] < 0 {
             places[column] = place
@@ -954,7 +954,7 @@ fn places_of(sql: Str) -> Result<List<(Str, Int)>, Str> {
 
 test "columns, and what is between them" {
     let table = parse_table(
-        sql: "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, \"a b\" varchar ( 10 , 2 ) NOT NULL ON CONFLICT REPLACE " +
+        sql: r#"CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, "a b" varchar ( 10 , 2 ) NOT NULL ON CONFLICT REPLACE "# +
             "DEFAULT 'x' COLLATE nocase, c CONSTRAINT q CHECK (c > (1)) REFERENCES u(x) ON DELETE SET DEFAULT DEFAULT -5, " +
             "d REAL DEFAULT 2, UNIQUE (c, d), CONSTRAINT z FOREIGN KEY (c) REFERENCES u ON UPDATE SET NULL)",
         name: "t",
@@ -1015,7 +1015,7 @@ test "values for rows from before a column" {
         ("a DEFAULT (-(-9223372036854775808))", .Real(9223372036854775808.0)),
         ("a DEFAULT true", .Integer(1)),
         ("a DEFAULT FALSE", .Integer(0)),
-        ("a DEFAULT \"true\"", .Text("true")),
+        (r#"a DEFAULT "true""#, .Text("true")),
         ("a DEFAULT word", .Text("word")),
         ("a DEFAULT (CAST('7x' AS INT))", .Integer(7)),
         ("a DEFAULT (CAST(x'ff' AS TEXT))", .Null),

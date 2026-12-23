@@ -214,6 +214,21 @@ pub fn Known.define_type(self, name: Str, info: TypeInfo) {
     self.hold_lists.clear()
 }
 
+pub fn Known.is_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    self.types.get(name) is Some(TypeInfo { body: .Enum(_), .. })
+}
+
+/// Whether the type is an enum whose cases all hold nothing, so that they are its only
+/// values.
+pub fn Known.is_plain_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    match self.types.get(name) {
+        Some(TypeInfo { body: .Enum(cases), .. }) => cases.iter().all(fn(c) { c.1 is .Nothing }),
+        _ => false,
+    }
+}
+
 test "what a type holds" {
     let point = [("x", Ty.Float), ("y", .Str)]
     let shape = Body.Enum([("Empty", .Nothing), ("Dot", .One(.Nil)), ("At", .Fields(point))])
