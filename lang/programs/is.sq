@@ -1,0 +1,66 @@
+// value is pattern: whether the value fits, as a Bool.
+enum Token { Name(Str), Num(Int), Op { sign: Char, tight: Bool }, Dots, End }
+record Point { x: Int, y: Int }
+fn show(t: Token) -> Str {
+    if t is .Name("fake") {
+        "the word fake"
+    } else if t is .Name(_) {
+        "a name"
+    } else if t is .Dots | .End {
+        "dots or the end"
+    } else if (t is .Op { sign: '+' | '-', .. }) {
+        "a sign"
+    } else {
+        "more"
+    }
+}
+print(show(.Name("fake")), show(.Name("x")), show(.Dots), show(.End))
+print(show(.Op { sign: '+', tight: true }), show(.Op { sign: '*', tight: true }), show(.Num(1)))
+let p = Point { x: 1, y: 2 }
+print(p is Point { x: 1, .. }, p is Point { x: _, y: 3.. }, !(p is Point { x: 1, .. }))
+print((p.x, p.y) is (1, 2), (p.x, "a") is (_, "b"), 'q' is 'a'..='f', [1, 2].get(5) is None)
+// It binds as a comparison does.
+let n = 4
+print(n + 1 is 5, n is 0..4 || n is 4, n > 3 && n is ..5, n & 1 is 0, n is 4 | 8 && false)
+print("{n is 4} {Some(n) is Some(5..)}")
+var left = 3
+while left is 1.. { left -= 1 }
+print(left)
+print([1, 5, 9].iter().filter(fn(n) { n is 1 | 9 }).to_list())
+print(match n { n if n is 5.. => "high", _ => "low" })
+// It is a name anywhere else.
+let is = 3
+print(is, is is 3, is is
+    4)
+record Named { name: Str }
+fn Named.is(self, name: Str) -> Bool { self.name == name }
+print(Named { name: "a" }.is("a"))
+---
+// It only looks at a variable, a field or an item, even one with a resource.
+resource File { name: Str }
+fn File.drop(self) { print("drop {self.name}") }
+fn open(name: Str) -> Result<File, Str> {
+    if name is "" { Err("no name") } else { Ok(File { name }) }
+}
+resource Holder { var file: Option<File> }
+fn use_up(own f: Option<File>) { if let Some(file) = f { print("used {file.name}") } }
+fn look(f: Option<File>) -> Bool { f is Some(_) }
+fn main() {
+    let a = Some(File { name: "a" })
+    print(a is Some(_), a is None, look(a))
+    use_up(a)
+    let holder = Holder { file: Some(File { name: "b" }) }
+    print(holder.file is Some(_))
+    use_up(take(holder.file))
+    print(holder.file is None)
+    // One made for it ends right there.
+    print(open("c") is Ok(_), "then")
+    print(open("d") is Err(_), open("") is Err("no name"))
+}
+main()
+---
+// It can wait for its value.
+fn slow(n: Int) -> Option<Int> { await yield_now(); if n > 0 { Some(n) } else { None } }
+fn has(n: Int) -> Bool { await slow(n) is Some(1..=5) }
+print(await has(3), await has(7), await has(0))
+if await slow(1) is Some(_) { print("yes") }

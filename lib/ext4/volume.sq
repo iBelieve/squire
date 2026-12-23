@@ -1,10 +1,11 @@
 use @/attributes/{Attribute, in_block, in_inode}
+use @/blocks/Blocks
 use @/directory/{Entry, entries, inode_of}
-use @/disk/{Blocks, Disk}
 use @/extents/{Run, find_run}
 use @/inode/Inode
 use @/journal/Journal
 use @/superblock/Superblock
+use disk/Disk
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
 pub let MAX_READ = 1048576
@@ -13,7 +14,7 @@ pub let MAX_READ = 1048576
 let MAX_ENTRIES = 1000000
 
 /// The root folder's inode.
-let ROOT = 2
+pub let ROOT = 2
 
 /// The file system on a disk.
 pub class Volume<D: Disk> {
@@ -144,7 +145,7 @@ fn Volume<D>.blocks_of(self, file: Inode) -> Int {
     (file.size + self.superblock.block_size - 1) / self.superblock.block_size
 }
 
-fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
+pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
     if !file.has_extents {
         return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
     }

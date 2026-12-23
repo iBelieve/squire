@@ -5697,7 +5697,7 @@ impl Checker {
                 self.moved = moved;
                 self.pos = pattern.pos;
                 self.names_of(pattern, &ty, lends)?;
-                self.may_not_fit(pattern, &ty)?;
+                self.may_not_fit(pattern, &ty, NO_ELSE)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
@@ -6722,7 +6722,10 @@ impl Checker {
             }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms, form) => {
-                let (subject_ty, lends) = self.subject(subject)?;
+                let (subject_ty, lends) = match form {
+                    Form::Is => self.looked_at(subject)?,
+                    _ => self.subject(subject)?,
+                };
                 let result = self.fresh();
                 // What the guards so far moved: they ran before a later arm.
                 let mut guards = Moved::new();
@@ -6732,6 +6735,7 @@ impl Checker {
                     let what = match form {
                         Form::Match => "this match's arm",
                         Form::IfLet | Form::IfLetElse => "this if let",
+                        Form::Is => "this is",
                     };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         if let Some(guard) = &arm.guard {
@@ -6755,7 +6759,7 @@ impl Checker {
                     if !self.unify(&ty, &result) {
                         let (first, second) = (self.display(&result), self.display(&ty));
                         return Err(match form {
-                            Form::Match => format!(
+                            Form::Match | Form::Is => format!(
                                 "the arms of this match give different types, {first} and {second}: end them all with the same type"
                             ),
                             Form::IfLet | Form::IfLetElse => format!(
@@ -6764,9 +6768,14 @@ impl Checker {
                         });
                     }
                 }
-                if *form != Form::Match {
+                let otherwise = match form {
+                    Form::Match => None,
+                    Form::IfLet | Form::IfLetElse => Some(NO_ELSE),
+                    Form::Is => Some("this is always true: leave it out"),
+                };
+                if let Some(otherwise) = otherwise {
                     self.pos = arms[0].pos;
-                    self.may_not_fit(&arms[0].pattern, &subject_ty)?;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty, otherwise)?;
                 }
                 let patterns: Vec<&Pattern> = arms
                     .iter()
@@ -7280,13 +7289,13 @@ impl Checker {
         }
     }
 
-    /// Fail if `pattern`, an `if let`'s or a `let ... else`'s, fits every
-    /// value of `ty`.
-    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+    /// Fail if `pattern`, an `if let`'s, a `let ... else`'s or an `is`'s,
+    /// fits every value of `ty`, so `otherwise`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty, otherwise: &str) -> Checked<()> {
         match self.missing(&[pattern], ty) {
             Some(_) => Ok(()),
             None => Err(format!(
-                "this pattern fits every {}, so there is no else to go to: use a plain let",
+                "this pattern fits every {}, so {otherwise}",
                 self.display(ty)
             )),
         }
@@ -7584,6 +7593,14 @@ impl Checker {
             self.consume(subject, &ty)?;
         }
         Ok((ty, lends))
+    }
+
+    /// As [`Self::subject`], of an `is`, which only looks at a variable too.
+    fn looked_at(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        match is_place(&subject.node) {
+            true => Ok((self.expr(subject)?, true)),
+            false => self.subject(subject),
+        }
     }
 
     /// Check `body` with the names of `pattern` (at `pos`), which matches
@@ -8542,6 +8559,10 @@ fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
         _ => Vec::new(),
     }
 }
+
+/// Why an `if let` or a `let ... else` may not have a pattern that always
+/// fits.
+const NO_ELSE: &str = "there is no else to go to: use a plain let";
 
 /// What is known of interfaces: that one is there, or (false) that it is
 /// missing.

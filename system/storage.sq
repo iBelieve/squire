@@ -22,6 +22,10 @@ interface Files {
     /// What is in a folder: a file or another folder.
     record Entry {
         name: Str,
+        /// When it last changed, in seconds since 1970: a file when a version
+        /// was saved, a folder when a name in it came or went. None if the
+        /// clock did not know the time then.
+        modified: Option<U64>,
         /// What the file is like; None for a folder.
         file: Option<FileInfo>,
     }
@@ -65,8 +69,11 @@ interface Files {
     /// Remove the file, or empty folder, `path`.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
-    /// Move the file `old_path` to `new_path`, both inside it.
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str>
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, which goes with its versions, and a folder
+    /// replaces an empty one.
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
 
     /// Save `data` as the newest version of the file `path` inside it, and
     /// return the version's number, as `File.write` does. If there is no such
