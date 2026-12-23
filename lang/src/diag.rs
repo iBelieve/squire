@@ -636,7 +636,8 @@ static CODES: &[Code] = &[
                   file's tests. Its functions have the types the interface gives them (it can leave some out,\n\
                   and add helpers of its own for the tests), and it defines a resource for each one it hands\n\
                   out: resource Connection { ... }, with the fields it wants. The interface's records and\n\
-                  enums are there already.",
+                  enums are there already. Its variables are set before the file's lets, which can call it:\n\
+                  they can use the file's consts, and consts of its own, but not those lets.",
         patterns: &[
             "a fake stands in for",
             "two fakes of",
