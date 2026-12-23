@@ -99,6 +99,10 @@ provide squire:storage/Files {
         rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
     }
 
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place.join(path)?, data))?))
+    }
+
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
         Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
     }
