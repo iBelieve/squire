@@ -8,11 +8,12 @@
 use @/attributes/{Attribute, SUM_AT, block_sum, check_attribute, files_of, laid_out, with_one_less}
 use @/directory/{add, check_name, first_block, next_block, remove, with_parent}
 use @/directory/{TAIL, has_tail, with_new_sum, with_tail, without_tail}
-use @/extents/{Piece, ROOT_SIZE, Tree, empty_root}
-use @/inode/{Base, INDEXED, Inode, Kind, new_inode, sealed, stamp}
+use @/extents/{Piece, Tree, empty_root}
+use @/inode/{Base, INDEXED, IN_BLOCKS, Inode, Kind, new_inode, sealed, stamp}
 use @/journal/{Journal, MAX_JOURNAL}
-use @/superblock/Superblock
+use @/superblock/{Superblock, has_errors}
 use @/volume/{ROOT, Volume, volume}
+use disk/Disk
 
 /// The most links a file has, and folders a folder: more are counted as 1,
 /// for "many".
@@ -27,7 +28,8 @@ let FILE_MODE = 0x1a4
 let FOLDER_MODE = 0x1ed
 
 /// The file system on `disk`, to read it and write to it, after finishing
-/// what a crash left in its journal. Or why it cannot be written to: `open`
+/// what a crash left in its journal, and removing the files that were only
+/// there until a program closed them. Or why it cannot be written to: `open`
 /// may still read it.
 pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
     let found = volume(disk, Superblock.read(disk, true)?, None)
@@ -49,8 +51,30 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
         }
     }
     let journal = Journal.open(found.blocks, places, sound: layout.sound)?
-    // The superblock, and all else, may be new now.
-    Ok(volume(disk, Superblock.read(disk, true)?, Some(journal)))
+    let result = replayed(disk, journal)
+    // Even if it cannot be written to, it can be read now: unless the disk
+    // failed, and the journal has changes again.
+    if !journal.broken {
+        journal.rest(found.blocks)?
+    }
+    let made = result?
+    made.finish_orphans()?
+    Ok(made)
+}
+
+/// The volume on `disk`, whose `journal` was replayed: the superblock, and all
+/// else, may be new.
+fn replayed<D: Disk>(disk: D, journal: Journal) -> Result<Volume<D>, Str> {
+    let made = volume(disk, Superblock.read(disk, true)?, Some(journal))
+    if made.superblock.has_errors {
+        return has_errors()
+    }
+    if made.superblock.recovers {
+        // Linux only counts what is free there when it is done with the disk.
+        made.recount()?
+        made.commit()?
+    }
+    Ok(made)
 }
 
 /// Give what changes from now on the time `now`, in seconds since 1970.
@@ -190,7 +214,7 @@ fn Volume<D>.base(self, number: Int) -> Result<Base, Str> {
 }
 
 /// Make `raw` the bytes of inode `number`, with their checksum.
-fn Volume<D>.put_inode(self, number: Int, own raw: Bytes) -> Result<Nil, Str> {
+pub fn Volume<D>.put_inode(self, number: Int, own raw: Bytes) -> Result<Nil, Str> {
     let (block, at) = self.place_of(number)?
     var inodes = self.blocks.block(block, .Several)?
     inodes.set_bytes(at, match self.superblock.seed {
@@ -226,7 +250,7 @@ fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, S
     let root = tree.write(self.blocks)?
     let base = self.base(number)?
     let attributes = if base.attribute_block_low != 0 || base.attribute_block_high != 0 { 1 } else { 0 }
-    let sectors = (tree.size() + attributes) * (block_size / 512)
+    let sectors = (tree.size() + attributes) * if base.flags & IN_BLOCKS != 0 { 1 } else { block_size / 512 }
     self.check_sectors(sectors)?
     self.put_base(number, Base {
         size_low: u32(size & 0xffff_ffff),
@@ -316,18 +340,39 @@ fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
     }
     let tree = Tree.read(self.blocks, file.map, file.seed)?
     if length < file.size {
-        for piece in tree.cut((length + size - 1) / size) {
-            self.give_blocks(start: piece.start, count: piece.count)?
-        }
-        // The rest of the last block must not come back if the file grows.
-        let last = tree.find(block: length / size, end: length / size + 1)
-        if length % size != 0 && last.written {
-            let kept = self.blocks.read(start: last.start, count: 1)?[0..length % size]
-            self.blocks.put(last.start, kept + bytes(size - kept.len()))
-        }
+        self.cut(tree, length)?
     }
     self.put_tree(file.number, tree, length)?
     self.inode(file.number)
+}
+
+/// Take what is past byte `length` out of `tree`, a file's extents.
+fn Volume<D>.cut(self, tree: Tree, length: Int) -> Result<Nil, Str>
+    requires length >= 0
+{
+    let size = self.superblock.block_size
+    for piece in tree.cut((length + size - 1) / size) {
+        self.give_blocks(start: piece.start, count: piece.count)?
+    }
+    // The rest of the last block must not come back if the file grows.
+    let last = tree.find(block: length / size, end: length / size + 1)
+    if length % size != 0 && last.written {
+        let kept = self.blocks.read(start: last.start, count: 1)?[0..length % size]
+        self.blocks.put(last.start, kept + bytes(size - kept.len()))
+    }
+    Ok(nil)
+}
+
+/// Take all that `file` has past its end away. It was cut before, so it keeps
+/// the time when it changed.
+pub fn Volume<D>.cut_at_end(self, file: Inode) -> Result<Nil, Str> {
+    let tree = Tree.read(self.blocks, file.map, file.seed)?
+    self.cut(tree, file.size)?
+    let now = self.now
+    self.now = file.modified
+    self.put_tree(file.number, tree, file.size)?
+    self.now = now
+    Ok(nil)
 }
 
 fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
@@ -477,7 +522,7 @@ fn Volume<D>.unlink(self, folder: Inode, name: Str) -> Result<Nil, Str> {
 }
 
 /// Free all that `inode`, which has no name any more, has.
-fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
+pub fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
     if inode.has_extents {
         let tree = Tree.read(self.blocks, inode.map, inode.seed)?
         for piece in tree.pieces {
@@ -486,7 +531,7 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
         for node in tree.nodes {
             self.give_blocks(start: node, count: 1)?
         }
-    } else if inode.kind == .File || inode.kind == .Folder || inode.size >= ROOT_SIZE {
+    } else if inode.is_old() {
         return Err("inode {inode.number} has no extents, as files of ext2 and ext3 do not: it cannot be removed")
     }
     self.free_attribute_block(inode)?
