@@ -7,7 +7,7 @@ use terminal/{pad_end, pad_start, text_lines}
 
 // The most bytes `cat` prints. The serial port is for ASCII, so any other
 // character shows as `?`.
-let MAX_CAT = 4096
+const MAX_CAT = 4096
 
 pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let entries = if args.len() == 0 {

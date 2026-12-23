@@ -41,8 +41,8 @@ pub enum Copies {
 }
 
 /// Where the superblock is, and its size, in bytes.
-pub let START = 1024
-pub let SIZE = 1024
+pub const START = 1024
+pub const SIZE = 1024
 
 /// The superblock on the disk: the fields this uses.
 record OnDisk le {
@@ -85,23 +85,23 @@ record OnDisk le {
 }
 
 /// Where its checksum is, which is of all before it.
-let SUM_AT = 0x3fc
-let CRC32C = u8(1)
+const SUM_AT = 0x3fc
+const CRC32C = u8(1)
 
-let MAGIC = u16(0xef53)
+const MAGIC = u16(0xef53)
 
 /// Features a program has to know to read the disk ("incompat"): those this
 /// one needs or can read, then the names of those it cannot. Others only
 /// matter for writing, or can be ignored.
-let FILE_TYPES = u32(0x2)
-let EXTENTS = u32(0x40)
-let WIDE = u32(0x80)
-let FLEXIBLE_GROUPS = u32(0x200)
-let CHECKSUM_SEED = u32(0x2000)
-let LARGE_FOLDERS = u32(0x4000)
-let KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
+const FILE_TYPES = u32(0x2)
+const EXTENTS = u32(0x40)
+const WIDE = u32(0x80)
+const FLEXIBLE_GROUPS = u32(0x200)
+const CHECKSUM_SEED = u32(0x2000)
+const LARGE_FOLDERS = u32(0x4000)
+const KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
 
-let REFUSED = [
+const REFUSED = [
     (u32(0x1), "compression"),
     (u32(0x4), "changes in its journal that are not replayed"),
     (u32(0x8), "only a journal, for another disk"),
@@ -114,25 +114,25 @@ let REFUSED = [
 ]
 
 /// What a journal that is not replayed sets in `incompat`.
-let RECOVER = u32(0x4)
+const RECOVER = u32(0x4)
 
 /// Features in `compat`: a journal, and copies of the superblock in only two
 /// groups.
-let JOURNAL = u32(0x4)
-let TWO_COPIES = u32(0x200)
+const JOURNAL = u32(0x4)
+const TWO_COPIES = u32(0x200)
 
 /// Features one has to know to write to the disk ("ro_compat"): copies of
 /// the superblock in some groups only, files of 2 GiB and more, files of
 /// 2 TiB and more, folders of any number of folders, larger inodes, and
 /// checksums (checksum.sq).
-let FEW_COPIES = u32(0x1)
-let LARGE_FILES = u32(0x2)
-let HUGE_FILES = u32(0x8)
-let CHECKSUMS = u32(0x400)
-let WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS
+const FEW_COPIES = u32(0x1)
+const LARGE_FILES = u32(0x2)
+const HUGE_FILES = u32(0x8)
+const CHECKSUMS = u32(0x400)
+const WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS
 
 /// The state of a file system found to have errors.
-let ERRORS = u16(0x2)
+const ERRORS = u16(0x2)
 
 /// The superblock of the file system on `disk`, or why this cannot read it,
 /// or write to it if it is to be `written`. One that is may have changes in

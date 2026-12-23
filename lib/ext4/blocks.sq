@@ -3,7 +3,7 @@ use @/superblock/START
 use disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
 
 /// How many blocks a Blocks keeps.
-let KEPT = 512
+const KEPT = 512
 
 /// A disk in blocks. It keeps the last few blocks of the file system's own
 /// structures it read: finding files reads the same ones again and again.

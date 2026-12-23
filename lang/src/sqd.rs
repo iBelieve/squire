@@ -690,7 +690,7 @@ mod tests {
         passes(
             "record SqdValue { a: Int }
             enum SqdNode { Bool, Name }
-            let MAX = 1
+            const MAX = 1
             fn read_sqd(x: Int) -> Int { x }
             fn sqd_int(x: Int) -> Int { x + MAX }
             test \"t\" {

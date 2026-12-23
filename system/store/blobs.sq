@@ -6,7 +6,7 @@ use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
-let BLOBS = "/squire/blobs"
+const BLOBS = "/squire/blobs"
 
 fn folder_of(saved: Saved) -> Str {
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"

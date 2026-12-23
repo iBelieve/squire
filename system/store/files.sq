@@ -6,7 +6,7 @@ use @/versions/{Saved, no_versions, parse}
 use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
 
 /// The extended attribute with a file's labels, one a line.
-let LABELS = "user.squire.labels"
+const LABELS = "user.squire.labels"
 
 /// What a place can be.
 pub enum Found {

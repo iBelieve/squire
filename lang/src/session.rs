@@ -39,6 +39,7 @@ impl Default for Session {
             prelude: BTreeSet::new(),
             last_error: None,
         };
+        session.checker.data_lets = true;
         let block = prelude();
         let out = session.run(&block, true);
         assert!(

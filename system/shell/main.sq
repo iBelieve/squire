@@ -22,19 +22,19 @@ use @/services/{fetch, random, todo_list}
 use terminal/{Editor, words}
 
 // The most bytes typed ahead that it keeps while a command runs.
-let MAX_AHEAD = 16384
+const MAX_AHEAD = 16384
 
-let CTRL_C = u8(0x03)
-let LF = u8(0x0a)
-let CR = u8(0x0d)
+const CTRL_C = u8(0x03)
+const LF = u8(0x0a)
+const CR = u8(0x0d)
 
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
-let STORAGE_COMMANDS = [
+const STORAGE_COMMANDS = [
     "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
 ]
 
-let HELP = [
+const HELP = [
     "commands:",
     "  help              this list",
     "  exit              leave the shell (or press Ctrl-D)",

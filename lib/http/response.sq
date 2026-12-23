@@ -21,7 +21,7 @@ fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
 }
 
 /// The most bytes of headers a response may have.
-let MAX_HEADERS = 65536
+const MAX_HEADERS = 65536
 
 /// How many bytes are left.
 type Left = Int where self >= 0
@@ -403,8 +403,8 @@ fn cut(text: Str) -> List<Str> {
     text.chars().map(fn(c) { str(c) }).to_list()
 }
 
-let SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
-let CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
+const SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
+const CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
 
 test "a body of a known length, however it is cut" {
     for chunks in [[SIZED], cut(SIZED)] {
@@ -539,8 +539,8 @@ fn left_open(method: Str, text: Str) -> Result<Bool, Str> {
     Ok(reader.leaves_open())
 }
 
-let OK = "HTTP/1.1 200 OK\r\n"
-let IN_CHUNKS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+const OK = "HTTP/1.1 200 OK\r\n"
+const IN_CHUNKS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
 
 test "a connection stays open after a response that says where it ends" {
     for (method, text) in [

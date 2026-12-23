@@ -14,18 +14,18 @@ use terminal/{cut, pad_end}
 
 // The interfaces the shell passes on to what it starts, when they import
 // them.
-let GIVES = ["squire:console/console@0.1.0", "squire:clock/clock@0.1.0", "squire:random/entropy@0.1.0"]
+const GIVES = ["squire:console/console@0.1.0", "squire:clock/clock@0.1.0", "squire:random/entropy@0.1.0"]
 
 // The longest name of an instance, but for the number after it.
-let MAX_NAME = 48
+const MAX_NAME = 48
 
 // The most characters of a component's error `run` prints, and of a line it
 // printed.
-let MAX_ERROR = 1000
-let MAX_LINE = 4000
+const MAX_ERROR = 1000
+const MAX_LINE = 4000
 
 // How long to wait for a program's next line, in nanoseconds.
-let MAX_WAIT = u64(1_000_000_000)
+const MAX_WAIT = u64(1_000_000_000)
 
 /// A program that `run` started, whose console the shell has.
 pub resource Program {
@@ -227,8 +227,8 @@ fn plain_char(c: Char) -> Char {
     if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }
 }
 
-let CONSOLE = "squire:console/console@0.1.0"
-let ZONES = "squire:storage/zones@0.1.0"
+const CONSOLE = "squire:console/console@0.1.0"
+const ZONES = "squire:storage/zones@0.1.0"
 
 fn import(name: Str, wants: Str) -> ComponentImport {
     ComponentImport { name: name, interface: wants, optional: false }

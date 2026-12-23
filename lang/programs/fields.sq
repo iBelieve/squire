@@ -32,8 +32,8 @@ enum Shape {
     Circle(Float),
     Rect { width: Float, height: Float, filled: Bool },
 }
-let width = 2.0
-let rect = Shape.Rect { width, filled: true, height: 1.5 }
+const width = 2.0
+const rect = Shape.Rect { width, filled: true, height: 1.5 }
 print(rect, Shape.Circle(1.0), Shape.Empty)
 print("{rect}", [rect].len())
 fn area(s: Shape) -> Float {
@@ -83,8 +83,8 @@ fn simplify(e: Expr) -> Expr {
         other => other,
     }
 }
-let x = Expr.Name { text: "x", line: 7 }
-let tree = Expr.Binary { op: .Add, left: .Num(0), right: .Binary { op: .Mul, left: .Num(1), right: x } }
+const x = Expr.Name { text: "x", line: 7 }
+const tree = Expr.Binary { op: .Add, left: .Num(0), right: .Binary { op: .Mul, left: .Num(1), right: x } }
 print(show(tree), "is", show(simplify(tree)))
 print(tree)
 print(simplify(.Binary { op: .Mul, left: .Num(6), right: .Num(7) }))
@@ -131,7 +131,7 @@ for n in [5, 2, 8, 1] {
 }
 print(t.size(), t)
 record Mixed { b: U8, c: Char, s: Str, f: Float, xs: List<Int>, o: Option<Int> }
-let m = Mixed { b: 255, c: 'q', s: "str", f: 1.5, xs: [1, 2], o: Some(3) }
+const m = Mixed { b: 255, c: 'q', s: "str", f: 1.5, xs: [1, 2], o: Some(3) }
 print(match m {
     Mixed { b: 255, c: 'q', s: "no", .. } => "wrong",
     Mixed { b: 255, c: 'q', s: "str", o: Some(n), xs, f } => "{n} {xs} {f}",
@@ -225,7 +225,7 @@ print(Key.At { row: 1, name: "a" }.hash(), Key.At { row: 1, name: "a" }.hash() =
 record Point { x: Int, y: Int }
 record Line { from: Point, to: Point, name: Str }
 record Pair<A, B> { first: A, second: B }
-let line = Line { to: Point { x: 3, y: 4 }, from: Point { x: 1, y: 2 }, name: "l" }
+const line = Line { to: Point { x: 3, y: 4 }, from: Point { x: 1, y: 2 }, name: "l" }
 let Line { from: start, to: Point { x, y: up }, .. } = line
 print(start, x, up)
 let (n, Pair { second, first: (_, inner) }) = (7, Pair { first: (1, "in"), second: [x] })
@@ -322,11 +322,11 @@ record Small {
     ratio: Float,
     g: U64,
 }
-let least = Small {
+const least = Small {
     flag: false, a: -128, big: -1, b: 0, name: "least", c: -32768, letter: '\0', d: 0,
     nothing: nil, e: -2147483648, f: 0, ratio: -0.5, g: 0,
 }
-let most = Small {
+const most = Small {
     flag: true, a: 127, big: 1, b: 255, name: "most", c: 32767, letter: 'é', d: 65535,
     nothing: nil, e: 2147483647, f: 4294967295, ratio: 0.5, g: 18446744073709551615,
 }
@@ -374,7 +374,7 @@ fn show(p: Part) -> Str {
         .Pair((a, b, c)) => "{a} {b} {c}",
     }
 }
-let parts = [
+const parts = [
     Part.Byte(200), .Byte(255), .Signed(-128),
     .Both { on: true, at: -300, wide: -9000000000, text: "x", last: 254 },
     .Pair((255, -1, -2147483648)),

@@ -716,6 +716,16 @@ impl Interp {
 
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
+        // The consts the build worked out have their values before any code
+        // runs.
+        let constants = self.constants.borrow().clone();
+        for stmt in program.stmts.iter().filter(|s| s.comptime) {
+            if let (StmtKind::Let(name, ..), Some(constants)) = (&stmt.kind, &constants)
+                && let Some(value) = constants.get(name)
+            {
+                self.define(name, value.clone(), &None);
+            }
+        }
         for stmt in &program.stmts {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;

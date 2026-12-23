@@ -2,12 +2,12 @@
 // One that this does not do for has a long one too, in UTF-16.
 
 /// The longest name, in units of UTF-16.
-let MAX_NAME = 255
+const MAX_NAME = 255
 
 /// The characters with the numbers 128 to 255 in short names, on the PCs
 /// they were made for (code page 437). Which ones a disk means it does not
 /// say.
-let HIGH = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+const HIGH = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
 
 /// `c` as a capital. Only the letters of Western European languages, Greek
 /// and Russian have one here.
@@ -104,8 +104,8 @@ pub fn from_units(units: List<Int>) -> Option<Str> {
 
 /// What Windows sets in an entry whose name before the dot, or after it, is
 /// all small letters, in place of a long name.
-let SMALL_NAME = u8(0x08)
-let SMALL_END = u8(0x10)
+const SMALL_NAME = u8(0x08)
+const SMALL_END = u8(0x10)
 
 /// The text of the short name in `raw`, 11 bytes, in an entry with `flags`;
 /// None if it cannot be a name.

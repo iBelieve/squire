@@ -164,11 +164,11 @@ fn overflow_and_division_fail() {
         "print(4611686018427387904 * 2)",
         "print(1 / 0)",
         "print(5 % 0)",
-        "let m = -9223372036854775807 - 1\nprint(m / -1)",
-        "let m = -9223372036854775807 - 1\nprint(-m)",
-        "let m = -9223372036854775807 - 1\nprint(-1 * m)",
-        "let m = -9223372036854775807 - 1\nprint(m * -1)",
-        "let m = -9223372036854775807 - 1\nprint(m.abs())",
+        "const m = -9223372036854775807 - 1\nprint(m / -1)",
+        "const m = -9223372036854775807 - 1\nprint(-m)",
+        "const m = -9223372036854775807 - 1\nprint(-1 * m)",
+        "const m = -9223372036854775807 - 1\nprint(m * -1)",
+        "const m = -9223372036854775807 - 1\nprint(m.abs())",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
         "print(float(\"pi\"))",
@@ -182,7 +182,7 @@ fn overflow_and_division_fail() {
 fn strings() {
     agree(
         r#"
-let s = "héllo, wörld"
+const s = "héllo, wörld"
 print(s, s.byte_len(), s.char_at(1), s.byte_slice(start: 1, end: 4), s + "!", "{s} has {s.char_len()} characters")
 print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
@@ -227,7 +227,7 @@ var total = 0
 for x in xs { total += x }
 print(total, xs.iter().sum(), xs.iter().filter(fn(x) { x > 2 }).to_list(), xs.contains(10), xs.reverse())
 print(xs.iter().reduce(0, fn(a, b) { a * 10 + b }), xs.iter().find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
-let words = ["pear", "fig", "apple"]
+const words = ["pear", "fig", "apple"]
 print(words.iter().map(fn(w) { w.byte_len() }).to_list(), words.sort(), [1, 2] == [1, 2], [1] != [1, 2])
 print((0..10).len(), (2..5)[1], list(5..2))
 "#,
@@ -334,7 +334,7 @@ fn twice<T>(f: fn(T) -> T, x: T) -> T { await f(f(x)) }
 print(twice(fn(n) { n * 3 }, 2), twice(fn(s) { s + "!" }, "hi"))
 fn List<T>.last(self) -> Option<T> { if self.len() > 0 { Some(self[self.len() - 1]) } else { None } }
 print([1, 2, 3].last(), ["a"].last(), [0.5].last().unwrap_or(1.0))
-let empty: List<Int> = []
+const empty: List<Int> = []
 print(empty.last(), empty.last().unwrap_or(-1))
 "#,
     );
@@ -346,7 +346,7 @@ fn records_and_enums() {
         r#"
 record Point { x: Int, y: Int }
 fn Point.norm(self) -> Int { self.x.abs() + self.y.abs() }
-let p = Point { x: 3, y: -4 }
+const p = Point { x: 3, y: -4 }
 let q = Point { y: 9, ..p }
 print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
 enum Shape { Circle(Float), Square(Float), Empty }
@@ -357,10 +357,10 @@ fn area(s: Shape) -> Float {
         .Empty => 0.0
     }
 }
-let shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
+const shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
 print(shapes, shapes.iter().map(area).to_list(), Shape.Circle(1.0) == .Circle(1.0), Shape.Empty == .Square(1.0))
 record Node { value: Int, next: Option<Node> }
-let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
+const chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
 fn sum(n: Option<Node>) -> Int {
     match n {
@@ -423,7 +423,7 @@ print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
 fn globals_and_printing() {
     agree(
         r#"
-let name = "Squire"
+const name = "Squire"
 var count = 0
 fn hello() -> Str { count += 1; "Hello, {name}! ({count})" }
 print(hello())
@@ -490,7 +490,7 @@ print(shadow())
 
 #[test]
 fn bit_operators_on_int() {
-    agree("let x = 0xf0\nprint(x & 0x3c, x | 1, x ^ 0xff, 1 << 62, -16 >> 2, x >> 4, 7 & 3 == 3)");
+    agree("const x = 0xf0\nprint(x & 0x3c, x | 1, x ^ 0xff, 1 << 62, -16 >> 2, x >> 4, 7 & 3 == 3)");
     for program in ["print(1 << 64)", "print(1 >> -1)"] {
         let (_, error) = agree(program);
         assert!(error.is_some(), "{program} should fail");
@@ -522,10 +522,12 @@ let rows = Rows { items: [1, 2, 3] }";
 
 #[test]
 fn globals_before_their_definition_fail() {
-    let (lines, error) = agree("print(1)\nprint(f())\nlet y = 5\nfn f() -> Int { y }");
+    let (lines, error) =
+        agree("print(1)\nprint(f())\nlet y = id(5)\nfn f() -> Int { y }\nfn id(n: Int) -> Int { n }");
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree("print(f())\nlet ys = [1]\nfn f() -> Int { ys.len() }");
+    let (_, error) =
+        agree("print(f())\nlet ys = [id(1)]\nfn f() -> Int { ys.len() }\nfn id(n: Int) -> Int { n }");
     assert!(error.is_some());
     agree("var n = 1\nfn bump() { n += 1 }\nbump()\nprint(n)");
 }
@@ -666,7 +668,7 @@ let ps = primes(2000)
 print(ps.len(), ps[ps.len() - 1], ps.slice(start: 0, end: 10))
 
 // Words.
-let text = "the quick brown fox jumps over the lazy dog the end"
+const text = "the quick brown fox jumps over the lazy dog the end"
 var counts: List<Str> = []
 for w in text.split(" ").sort() {
     if !counts.contains(w) { counts.push(w) }
@@ -3300,7 +3302,7 @@ fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
     while sum < 0 { sum += 1 }
     await f(sum)
 }
-let origin = Point { x: 0, y: 0 }
+const origin = Point { x: 0, y: 0 }
 print(norm(origin, fn(n) { \"{n}\" }))";
     let wasm = super::module(source).expect("it compiles");
     let names = names(&wasm);

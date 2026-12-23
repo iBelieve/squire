@@ -738,12 +738,12 @@ fn say(
 ) {
     print("{shown(s)}{after}")
 }
-let small = 2
-let sizes = [
+const small = 2
+const sizes = [
     1.0,
     2.0,
 ]
-let pair: (
+const pair: (
     Int,
     Str,
 ) = (1, "=")
@@ -787,11 +787,11 @@ fn say(
     after: Str = "}}",
 )
 
-let small = 2
+const small = 2
 
-let sizes: List<Float>
+const sizes: List<Float>
 
-let pair: (
+const pair: (
     Int,
     Str,
 )
@@ -1002,7 +1002,7 @@ interface Archive {
             ("lib.sq", "pub use @/m/{Url as Link, Loud, table}\n"),
             (
                 "m.sq",
-                "pub record Url { n: Int }\npub fn Url.parse(n: Int) -> Url { Url { n: n } }\npub trait Loud { fn loud(self) -> Int }\nimpl Loud for Url { fn loud(self) -> Int { self.n } }\npub let table = [\n    Url { n: 1 },\n]\n",
+                "pub record Url { n: Int }\npub fn Url.parse(n: Int) -> Url { Url { n: n } }\npub trait Loud { fn loud(self) -> Int }\nimpl Loud for Url { fn loud(self) -> Int { self.n } }\npub const table = [\n    Url { n: 1 },\n]\n",
             ),
         ] {
             std::fs::write(dir.join(name), text).unwrap();
@@ -1014,7 +1014,7 @@ interface Archive {
             "/// Here it is called `Link`.\npub record Url { n: Int }\n",
             "/// Here it is called `Link.parse`.\npub fn Url.parse(n: Int) -> Url // pure\n",
             "/// Here `Url` is called `Link`.\nimpl Loud for Url\n",
-            "\npub let table: List<Url>\n",
+            "\npub const table: List<Url>\n",
         ] {
             assert!(shown.contains(part), "{part} is not in {shown}");
         }

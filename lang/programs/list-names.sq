@@ -167,8 +167,8 @@ fn Tree.numbers(self) -> List<Int> {
         },
     }
 }
-let leaf = Tree.Leaf([1, 2])
-let tree = Tree.Node([leaf, .Leaf([3])])
+const leaf = Tree.Leaf([1, 2])
+const tree = Tree.Node([leaf, .Leaf([3])])
 var numbers = leaf.numbers()
 numbers.push(9)
 var all = tree.numbers()
@@ -595,7 +595,7 @@ fn Option<T>.or_else_take(own self, other: T) -> T {
 fn Option<T>.or_error<E>(own self, e: E) -> Result<T, E> {
     match self { Some(x) => Ok(x), None => Err(e) }
 }
-let o = Some([1])
+const o = Some([1])
 var a = o.or_else_take([])
 a.push(2)
 var b = o.unwrap_or([])
@@ -605,11 +605,11 @@ c.push(4)
 print(o, a, b, c)
 ---
 // Sorting gives the items' lists second names.
-let rows = [[2, 1], [1, 2]]
+const rows = [[2, 1], [1, 2]]
 var sorted = rows.sort_by(fn(r) { r[0] })
 sorted[0].push(9)
 print(rows, sorted)
-let pairs = [(2, "b"), (1, "a")]
+const pairs = [(2, "b"), (1, "a")]
 var again = pairs.sort()
 again.push((0, "z"))
 print(pairs, again)

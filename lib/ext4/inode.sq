@@ -68,7 +68,7 @@ pub record Base le {
 }
 
 /// The size of that part.
-pub let BASE = 128
+pub const BASE = 128
 
 /// Fields that follow it in an inode that says it has them: the times' bits
 /// that do not fit in Base, and when it was made.
@@ -82,28 +82,28 @@ pub record Times le {
 
 /// How many bytes of fields a new inode has after its base: those above and
 /// the few after them that the disk layout has.
-let EXTRA = 32
+const EXTRA = 32
 
 /// The most blocks a file can have: extents count them in 32 bits.
-let MAX_BLOCKS = 1 << 32
+const MAX_BLOCKS = 1 << 32
 
-let HAS_EXTENTS = u32(0x80000)
+const HAS_EXTENTS = u32(0x80000)
 
 /// Flags of a file nobody may change, or only add to; of a folder with an
 /// index; and of one whose sectors are counted in blocks.
-let FIXED = u32(0x10 | 0x20)
-pub let INDEXED = u32(0x1000)
-let IN_BLOCKS = u32(0x40000)
+const FIXED = u32(0x10 | 0x20)
+pub const INDEXED = u32(0x1000)
+const IN_BLOCKS = u32(0x40000)
 
 /// What `mode` starts with, for each kind.
-let FILE = 0x8000
-let FOLDER = 0x4000
+const FILE = 0x8000
+const FOLDER = 0x4000
 
 /// Where the low and the high half of an inode's checksum are, and what
 /// tells it from others that had its number.
-let SUM_LOW = 0x7c
-let SUM_HIGH = 0x82
-let GENERATION = 0x64
+const SUM_LOW = 0x7c
+const SUM_HIGH = 0x82
+const GENERATION = 0x64
 
 /// What the checksums of the inode that `raw` holds, and of its blocks, go
 /// on from.

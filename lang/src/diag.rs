@@ -418,6 +418,20 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "use-const",
+        title: "a let of data that is fixed before the program runs",
+        explain: "Data that is the same every time the program runs is a const: numbers, text, lists,\n\
+                  records, tuples and cases made of those, the operators on them and number\n\
+                  conversions. Its value goes into the program as it is built, and other consts and\n\
+                  comptime asserts can use it. A let is for what the program works out as it starts:\n\
+                  one that calls a function, reads a let or uses another component. (In the REPL, a\n\
+                  let of data is fine.) squire fix makes the let a const.\n\n\
+                  const SIZE = 4 * 1024\n\
+                  const NAMES = [\"a\", \"b\"]\n\
+                  let TABLE = tables()",
+        patterns: &["is data fixed before the program runs, so it is a const"],
+    },
+    Code {
         name: "comptime",
         title: "a const or a comptime assert that cannot be worked out as the program is built",
         explain: "A const is worked out once, as the program is built, and goes into it as data: no code\n\
@@ -1195,6 +1209,10 @@ mod tests {
                 "comptime",
             ),
             ("comptime assert failed: one is two", "comptime"),
+            (
+                "SIZE is data fixed before the program runs, so it is a const: const SIZE = ...",
+                "use-const",
+            ),
             (
                 "embed_bytes: embed_bytes reads a file as the program is built, so it goes in a const: const DATA = embed_bytes(\"data.bin\")",
                 "comptime",

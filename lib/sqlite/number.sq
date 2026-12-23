@@ -16,7 +16,7 @@ pub record Found {
 }
 
 /// 2 to the 63rd, the first Float above every Int.
-pub let TOO_BIG = 9223372036854775808.0
+pub const TOO_BIG = 9223372036854775808.0
 
 pub fn is_space(b: U8) -> Bool {
     match b {
@@ -98,10 +98,10 @@ pub fn nearest_int(x: Float) -> Int {
     }
 }
 
-pub let MOST = 9223372036854775807
+pub const MOST = 9223372036854775807
 
 /// The least Int.
-pub let LEAST = -9223372036854775807 - 1
+pub const LEAST = -9223372036854775807 - 1
 
 /// Less than 0 if `n` is less than `x`, 0 if they are equal, or else more.
 /// `x` is a number.

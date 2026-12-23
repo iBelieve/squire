@@ -7,12 +7,12 @@ use @/args/number
 use terminal/text_lines
 
 // The most bytes `random` prints, and how many a line.
-let MAX_RANDOM = u32(256)
-let RANDOM_WIDTH = 32
+const MAX_RANDOM = u32(256)
+const RANDOM_WIDTH = 32
 
 // The lines of a page `fetch` prints, and how much of each.
-let MAX_LINES = 20
-let WIDTH = 100
+const MAX_LINES = 20
+const WIDTH = 100
 
 /// `random [N]`: N bytes from the entropy device, in hex.
 pub fn random(args: List<Str>) -> Result<List<Str>, Str> {

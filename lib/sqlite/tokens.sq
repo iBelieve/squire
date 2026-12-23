@@ -29,7 +29,7 @@ let LONG_SIGNS = Set.from(["||", "<<", ">>", "<=", ">=", "==", "!=", "<>", "->"]
 let SHORT_SIGNS = Set.from("+-*/%&|~<>=(),.;".chars())
 
 /// The most tokens in a statement.
-let MAX_TOKENS = 100_000
+const MAX_TOKENS = 100_000
 
 pub fn tokens(sql: Str) -> Result<List<Token>, Str> {
     let lexer = Lexer { sql: sql, at: 0, found: [] }

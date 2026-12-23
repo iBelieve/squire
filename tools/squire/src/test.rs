@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn each_test_starts_anew() {
-        let source = "let start = 1\nvar n = start\nfn bump() { n += 1 }\nprint(\"the program\")\nbump()\ntest \"a\" { bump(); assert_eq(n, 2) }\ntest \"b\" { bump(); assert_eq(n, 2) }\ntest \"c\" { print(n); assert(false, \"no\") }\n";
+        let source = "const start = 1\nvar n = start\nfn bump() { n += 1 }\nprint(\"the program\")\nbump()\ntest \"a\" { bump(); assert_eq(n, 2) }\ntest \"b\" { bump(); assert_eq(n, 2) }\ntest \"c\" { print(n); assert(false, \"no\") }\n";
         assert_eq!(
             run(Source::from(source)),
             [
@@ -722,7 +722,7 @@ mod tests {
         );
         write(
             "p/shelf.sq",
-            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+            "use test:box/Boxes\nconst count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
         );
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
         let twice = {
@@ -850,7 +850,7 @@ mod tests {
         write("dice/package.sqd", "package: \"test:dice@0.1.0\"\n");
         write(
             "dice/lib.sq",
-            "let sides = 6\npub fn highest() -> Int { sides }\n",
+            "const sides = 6\npub fn highest() -> Int { sides }\n",
         );
         write(
             "p/package.sqd",
@@ -893,7 +893,7 @@ mod tests {
             assert!(!shown[0].contains("differ"), "{shown:?}");
             assert_eq!(shown[1], "ok    : needs none");
         }
-        let shown = file("let xs = [1]\nlet later = xs[3]");
+        let shown = file("const xs = [1]\nlet later = xs[3]");
         for shown in shown {
             assert!(shown.contains("index 3 is out of range"), "{shown}");
             assert!(!shown.contains("differ"), "{shown}");
@@ -1138,7 +1138,7 @@ mod tests {
         );
         write(
             "p/far.sq",
-            "use geometry/Point\nlet limit = 5\npub fn far(p: Point) -> Bool { p.norm() > limit }\ntest \"module\" {\n    assert_eq(limit, 5)\n    assert_eq(far(Point { x: 1, y: 2 }), true)\n}\n",
+            "use geometry/Point\nconst limit = 5\npub fn far(p: Point) -> Bool { p.norm() > limit }\ntest \"module\" {\n    assert_eq(limit, 5)\n    assert_eq(far(Point { x: 1, y: 2 }), true)\n}\n",
         );
         let shown = |package: &str| -> Vec<String> {
             run(Source::load(&dir.join(package)).unwrap())

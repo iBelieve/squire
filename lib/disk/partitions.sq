@@ -30,7 +30,7 @@ pub enum PartitionKind {
 }
 
 /// The kind of partition that holds Squire's own storage.
-pub let SQUIRE = "c4b8200c-20dc-4db0-95a6-5f16762073e8"
+pub const SQUIRE = "c4b8200c-20dc-4db0-95a6-5f16762073e8"
 
 /// One of an MBR's four partitions.
 record MbrEntry le {
@@ -41,11 +41,11 @@ record MbrEntry le {
     sectors: U32 at 12
 }
 
-let MBR_ENTRIES = 446
-let MBR_MAGIC = u16(0xaa55)
+const MBR_ENTRIES = 446
+const MBR_MAGIC = u16(0xaa55)
 
 /// The kind of the partition that stands for a GPT.
-let PROTECTIVE = 0xee
+const PROTECTIVE = 0xee
 
 /// A GPT's header, in the disk's second sector.
 record Header le {
@@ -67,7 +67,7 @@ record Header le {
     entries_checksum: U32 at 88
 }
 
-let CHECKSUM_AT = 16
+const CHECKSUM_AT = 16
 
 /// A GPT's entry for one partition.
 record GptEntry le {
@@ -81,7 +81,7 @@ record GptEntry le {
 
 /// The most bytes that a GPT's entries can take here. They take 16 KiB on
 /// nearly all disks.
-let MAX_ENTRIES = 1048576
+const MAX_ENTRIES = 1048576
 
 /// The partitions of `disk`, in the order of its table. An error if it has
 /// none, or a damaged one.
@@ -331,7 +331,7 @@ test "other first sectors are no table" {
 }
 
 /// The size of the disk that `with_gpt` makes, in sectors.
-let SIZE = 40
+const SIZE = 40
 
 /// A disk with a GPT of two partitions, whose header `change` changes
 /// before its checksum is put in.

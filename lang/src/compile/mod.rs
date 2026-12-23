@@ -678,7 +678,9 @@ impl<'a> Compiler<'a> {
     /// dropping what its globals hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         let is_test = |s: &&Stmt| matches!(s.kind, StmtKind::Test(..));
-        let stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        let mut stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        // The consts first: they have their values before any code runs.
+        stmts.sort_by_key(|s| !s.comptime);
         self.define_globals(&stmts);
         let mut parts = self.parts(&stmts, "main")?;
         // Then what the globals hold drops.

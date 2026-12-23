@@ -140,9 +140,12 @@ pub struct Failure {
 }
 
 /// The statements of `file` that set its globals.
+/// The consts come first: they have their values before any code runs.
 pub(crate) fn lets(file: &Block) -> Vec<&Stmt> {
     let is_let = |s: &&Stmt| matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..));
-    file.stmts.iter().filter(is_let).collect()
+    let mut lets: Vec<&Stmt> = file.stmts.iter().filter(is_let).collect();
+    lets.sort_by_key(|s| !s.comptime);
+    lets
 }
 
 /// If `message` is the error of reading a global in `unset`, why that is

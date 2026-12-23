@@ -82,6 +82,46 @@ impl fmt::Display for TypeError {
 
 type Checked<T> = Result<T, String>;
 
+/// The conversions a value fixed before the program runs may go through.
+const FIXED_CALLS: &[&str] = &[
+    "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "int", "float", "char", "bytes",
+];
+
+/// Whether `expr` is fixed before the program runs: literals, and lists,
+/// tuples, records and cases of them, the operators on them, number
+/// conversions, and the constants named in `consts`.
+fn is_fixed(expr: &Expr, consts: &BTreeSet<Rc<str>>) -> bool {
+    let all = |items: &[At<Expr>]| items.iter().all(|item| is_fixed(&item.node, consts));
+    match expr {
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(..)
+        | Expr::Float(_)
+        | Expr::Char(..)
+        | Expr::Str(_)
+        | Expr::Case(_) => true,
+        Expr::List(items, _) | Expr::Tuple(items) => all(items),
+        Expr::Unary(_, inner) => is_fixed(&inner.node, consts),
+        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            is_fixed(&a.node, consts) && is_fixed(&b.node, consts)
+        }
+        Expr::Var(name) => consts.contains(name),
+        Expr::Call(callee, args, _) => {
+            let callee_fixed = match &callee.node {
+                Expr::Case(_) => true,
+                Expr::Var(name) => FIXED_CALLS.contains(&&**name),
+                _ => false,
+            };
+            callee_fixed && args.names.iter().all(Option::is_none) && all(&args.given)
+        }
+        Expr::Record(_, fields, None, filled) => fields
+            .iter()
+            .chain(Filled::defaults(filled))
+            .all(|(_, value)| is_fixed(&value.node, consts)),
+        _ => false,
+    }
+}
+
 /// How a name was defined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -881,6 +921,10 @@ pub struct Checker {
     consts: BTreeSet<Rc<str>>,
     /// Their values, once [`crate::comptime::build`] worked them out.
     pub built: Rc<crate::comptime::Constants>,
+    /// Whether a top-level `let` of data may stay a `let`: in a REPL
+    /// session, where nothing is built, and in `lang/parser`, which the
+    /// seed parses, until a seed knows `const`.
+    pub data_lets: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -1340,6 +1384,7 @@ impl Checker {
                     self.keep_recorded();
                     self.contracts_are_pure(program)?;
                     self.consts_are_built(program)?;
+                    self.data_is_const(program)?;
                     self.note_keepers(program).map_err(|(pos, message)| {
                         self.pos = pos;
                         message
@@ -7117,6 +7162,76 @@ impl Checker {
                 Err(message)
             }
             None => Ok(()),
+        }
+    }
+
+    /// Fail for each top-level `let` in `program` whose value is fixed
+    /// before the program runs ([`is_fixed`]): data like that is a `const`.
+    fn data_is_const(&mut self, program: &Block) -> Checked<()> {
+        if self.data_lets || self.in_prelude {
+            return Ok(());
+        }
+        // The lets that could be consts, with the consts they read: one that
+        // reads such a let could be one too.
+        let lets: Vec<&Stmt> = program
+            .stmts
+            .iter()
+            .filter(|s| !s.comptime && matches!(&s.kind, StmtKind::Let(name, _, _, crate::ast::Mutable(false)) if &**name != "_"))
+            .collect();
+        let mut fixed = self.consts.clone();
+        let mut found: Vec<&Stmt> = Vec::new();
+        loop {
+            let before = found.len();
+            for stmt in &lets {
+                let StmtKind::Let(name, _, value, _) = &stmt.kind else {
+                    continue;
+                };
+                if fixed.contains(name) || !is_fixed(&value.node, &fixed) {
+                    continue;
+                }
+                let Some(global) = self.globals.get(name) else {
+                    continue;
+                };
+                if !global.scheme.params.is_empty()
+                    || self.not_data(&global.scheme.ty, &mut Vec::new()).is_some()
+                {
+                    continue;
+                }
+                fixed.insert(name.clone());
+                found.push(stmt);
+            }
+            if found.len() == before {
+                break;
+            }
+        }
+        found.sort_by_key(|s| s.pos);
+        let errors: Vec<(Pos, String)> = found
+            .iter()
+            .map(|stmt| {
+                let StmtKind::Let(name, ..) = &stmt.kind else {
+                    unreachable!()
+                };
+                let name = own_name(name);
+                (
+                    stmt.pos,
+                    format!(
+                        "{name} is data fixed before the program runs, so it is a const: const {name} = ..."
+                    ),
+                )
+            })
+            .collect();
+        let Some((pos, first)) = errors.first().cloned() else {
+            return Ok(());
+        };
+        match &mut self.collected {
+            Some(collected) => {
+                collected.extend(errors);
+                Err(String::new())
+            }
+            None => {
+                self.pos = pos;
+                Err(first)
+            }
         }
     }
 

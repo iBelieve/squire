@@ -13,7 +13,7 @@ use @/value/Value
 use @/write/{Rescue, Setter, Target, rowid_of}
 
 /// How many bytes what says which row it is takes in memory, about.
-let ID = 24
+const ID = 24
 
 /// An INSERT, to add its rows one by one.
 class Adder<F: File> {

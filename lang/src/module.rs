@@ -1840,6 +1840,8 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         true => Found::All(wrong.diagnostics()),
         false => Found::Message(wrong.message()),
     })?;
+    // The seed cannot read `const` yet (TODO.md).
+    checker.data_lets = matches!(&header, Header::Package(package, _) if package.name == "squire:parser");
     if header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
