@@ -109,7 +109,7 @@ impl Search<'_> {
                 Ty::Param(i) if self.bound(*i) => return None,
                 Ty::Bool => {
                     return no(
-                        "neither true nor false comes first by itself: say which with true_first(x) or false_first(x)",
+                        "neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()",
                     );
                 }
                 // By what they hold, below.

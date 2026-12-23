@@ -59,13 +59,13 @@ fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
 }
 
 // Bools as sort keys: what is true comes first, or what is false. Like
-// files.sort_by(fn(f) { (true_first(f.is_folder), f.name) }).
-fn true_first(x: Bool) -> Int {
-    if x { 0 } else { 1 }
+// files.sort_by(fn(f) { (f.is_folder.sort_true_first(), f.name) }).
+fn Bool.sort_true_first(self) -> Int {
+    if self { 0 } else { 1 }
 }
 
-fn false_first(x: Bool) -> Int {
-    if x { 1 } else { 0 }
+fn Bool.sort_false_first(self) -> Int {
+    if self { 1 } else { 0 }
 }
 
 // The first item, or None if there are none.
