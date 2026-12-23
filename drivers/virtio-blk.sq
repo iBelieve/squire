@@ -318,6 +318,7 @@ test "a flush reaches a device with a cache only" {
 }
 
 test "a read-only disk is one" {
+    assert(!BlockDevice.read_only()?, "it can be written")
     offers = HAS_READ_ONLY
     assert(open()?.read_only, "the device says so")
 }

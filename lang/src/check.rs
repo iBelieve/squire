@@ -616,7 +616,7 @@ impl Recorded {
 /// Add the conditions and the `old(...)`s of the contracts in `block`, with
 /// what to call each in an error.
 fn looks_in<'a>(block: &'a Block, looks: &mut Vec<(String, &'a At<Expr>)>) {
-    walk(block, true, &mut |node| match node {
+    walk(block, true, &mut |node, _| match node {
         Node::Stmt(StmtKind::Contract(contract)) => {
             let of = contract.title.split(' ').next().unwrap_or_default();
             looks.push((format!("that of {of}"), &contract.condition));
@@ -6611,7 +6611,7 @@ impl Checker {
     /// calls.)
     fn only_looks(&mut self, expr: &At<Expr>) -> Checked<()> {
         let mut does = None;
-        crate::ast::walk_expr(expr, false, &mut |node| {
+        crate::ast::walk_expr(expr, false, &mut |node, _| {
             let what = match node {
                 Node::Stmt(StmtKind::Return(_)) => "return",
                 Node::Expr(Expr::Try(_)) => "leave the function with ?",
