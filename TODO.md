@@ -97,7 +97,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Let a pattern name a constant, as in `OFFER => ..`. The kinds of messages in a protocol need a chain of `if`s now, or an enum and a function that makes it.
 - Take an item from the front of a list without copying the rest. A queue, such as of frames to send, is copied for each item, and one of Bytes copies those too.
 - Let a method be a function value, as in `packet.and_then(Datagram.from_packet)`. It has to be wrapped in a closure.
 - Let a `fake` use the file's constants for its variables, and have `lazy let`. Its variables are set before them, so a fake that needs more has to make it at the first call.
