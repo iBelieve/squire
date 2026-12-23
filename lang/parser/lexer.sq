@@ -67,7 +67,7 @@ pub fn lex_code(source: Str, start: U32, end: U32, at: Pos) -> Result<List<Token
         source, end: int(end), i: int(start), line: int(at.line), col: int(at.col), counted: int(start), tokens: [], open: [],
     }
     lexer.run()?
-    Ok(replace(lexer.tokens, []))
+    Ok(lexer.tokens)
 }
 
 /// How it is written, or what it is, for errors.

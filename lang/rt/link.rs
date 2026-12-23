@@ -31,35 +31,13 @@ type Result<T> = std::result::Result<T, String>;
 pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
     let fmt = compile_fmt(&rt_dir.join("fmt.rs"), out_dir)?;
     let wat = std::fs::read_to_string(rt_dir.join("rt.wat")).map_err(|e| e.to_string())?;
-    let sort = std::fs::read_to_string(rt_dir.join("rt_sort.wat")).map_err(|e| e.to_string())?;
-    let sorts: String = [
-        ("int", "i64", "(i64.lt_s (local.get $x) (local.get $y))"),
-        (
-            "float",
-            "f64",
-            "(i64.lt_s (call $total_key (local.get $x)) (call $total_key (local.get $y)))",
-        ),
-        (
-            "str",
-            "(ref null $bytes)",
-            "(i32.lt_s (call $str_cmp (local.get $x) (local.get $y)) (i32.const 0))",
-        ),
-        ("32", "i32", "(i32.lt_u (local.get $x) (local.get $y))"),
-    ]
-    .iter()
-    .map(|(name, val, less)| {
-        sort.replace("{NAME}", name)
-            .replace("{VAL}", val)
-            .replace("{LESS}", less)
-    })
-    .collect();
-    let marker = "  ;; @sorts";
+    let marker = "  ;; @numbers";
     if !wat.contains(marker) {
-        return Err("rt.wat has no @sorts marker".into());
+        return Err("rt.wat has no @numbers marker".into());
     }
     let numbers = std::fs::read_to_string(rt_dir.join("rt_numbers.wat")).map_err(|e| e.to_string())?;
     let numbers = numbers_wat(&numbers)?;
-    let wat = wat.replace(marker, &format!("{sorts}\n{numbers}\n{marker}"));
+    let wat = wat.replace(marker, &format!("{numbers}\n{marker}"));
     let rt = wat::parse_str(&wat).map_err(|e| format!("rt.wat: {e}"))?;
     let linked = link(&rt, &fmt)?;
     wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())

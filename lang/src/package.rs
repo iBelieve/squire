@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(
             one(
                 "use @/a/all\nprint(all())",
-                "var xs = [1]\npub fn all() -> List<Int> { xs }"
+                "var xs = [1]\npub fn all() -> List<Int> { var all = xs\nall.push(2)\nall }"
             ),
             "p/a.sq:2:29: xs is a global var, so what it holds stays in it: keep a copy: list(xs)"
         );

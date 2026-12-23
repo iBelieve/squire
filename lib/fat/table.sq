@@ -210,7 +210,7 @@ pub fn Table<D>.take_for(self, last: Int) -> Result<Int, Str> {
 /// disk too. All other changes have to be there.
 pub fn Table<D>.link(self, last: Int, next: Int) -> Result<Nil, Str> {
     self.set(number: last, value: next)?
-    let sectors = replace(self.changed, Set()).iter().to_list().sort()
+    let sectors = take(self.changed).iter().to_list().sort()
     self.write_sectors(sectors[0..1])?
     if sectors.len() > 1 {
         self.disk.flush()?
@@ -239,7 +239,7 @@ pub fn Table<D>.give_back(self, first: Int) -> Result<Nil, Str> {
 
 /// Write what changed.
 pub fn Table<D>.write(self) -> Result<Nil, Str> {
-    let sectors = replace(self.changed, Set()).iter().to_list().sort()
+    let sectors = take(self.changed).iter().to_list().sort()
     if sectors.len() == 0 {
         return Ok(nil)
     }

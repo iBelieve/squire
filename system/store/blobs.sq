@@ -87,7 +87,7 @@ pub class Draft {
 
 pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {
     // The disk may work again since these were discarded.
-    for name in replace(store.leftovers, []) {
+    for name in take(store.leftovers) {
         remove_draft(store, name)
     }
     store.drafts += 1

@@ -120,7 +120,7 @@ impl FnGen {
         name: &Rc<str>,
         small: &Small,
         (type_args, effs): (Vec<Ty>, Vec<bool>),
-        args: &[&Expr],
+        args: &[&At<Expr>],
     ) -> Gen {
         let def = c.fns[name].clone();
         let (_, ret) = c.signature(name, &type_args)?;

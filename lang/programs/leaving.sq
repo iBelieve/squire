@@ -165,3 +165,18 @@ print(none.expect("it is there"))
 ---
 fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
 print(half(5).expect("they are all even"))
+---
+// A list taken out of an Option or a Result changes on its own.
+let o = Some([1])
+var a = o.expect("x")
+a.push(2)
+let r: Result<List<Int>, Str> = o.ok_or("x")
+var b = r.expect("y")
+b.push(3)
+var c = r.ok().unwrap_or([])
+c.push(4)
+var e = [5]
+let none: Option<Int> = None
+let failed = none.ok_or(list(e))
+e.push(6)
+print(o, r, a, b, c, e, failed)

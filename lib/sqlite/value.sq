@@ -89,7 +89,7 @@ pub fn Value.not_null_text(self) -> Result<Str, Str> {
 /// Its bytes as SQL has them.
 pub fn Value.as_bytes(self) -> Bytes {
     match self {
-        .Blob(b) => bytes(b),
+        .Blob(b) => b,
         _ => bytes(self.text()),
     }
 }

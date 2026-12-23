@@ -34,13 +34,13 @@ pub fn Writer.new() -> Writer {
 
 /// The parts of the numbers, the texts and the floats.
 pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
-    self.parts.push(replace(self.numbers, []))
-    (replace(self.parts, []), replace(self.texts, []), replace(self.floats, []))
+    self.parts.push(take(self.numbers))
+    (self.parts, self.texts, self.floats)
 }
 
 fn Writer.put(self, n: U32) {
     if self.numbers.len() == PART {
-        self.parts.push(replace(self.numbers, []))
+        self.parts.push(take(self.numbers))
     }
     self.numbers.push(n)
 }

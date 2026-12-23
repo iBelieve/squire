@@ -236,7 +236,7 @@ fake Zones {
 
     fn File.name(self) -> Result<Str, Str> { Ok(Zones.last(self.path)) }
 
-    fn File.kept(self) -> List<Bytes> { list(saved.at(self.path)) }
+    fn File.kept(self) -> List<Bytes> { list(saved[self.path]) }
 
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Zones.stream(self.read_all()?)) }
 
