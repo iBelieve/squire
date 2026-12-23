@@ -500,8 +500,9 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
 
 /// Take the place in Bytes on the stack, and check that `size` bytes are
 /// there: if not, fail as the built-in `who`. Then push the array and the
-/// index they start at.
-fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str) {
+/// index they start at. If the access `changes` the Bytes, that is an array
+/// of their own.
+fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str, changes: bool) {
     let (b, at) = (f.scratch(reference(rt::ty::buf), 0), f.scratch(ValType::I64, 0));
     f.emit(I::LocalSet(at));
     f.emit(I::LocalSet(b));
@@ -527,6 +528,9 @@ fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str) {
     f.text(c, who);
     f.emit(I::Call(rt::func::fail_place));
     f.close();
+    if changes {
+        helpers::bytes_changeable(f, b);
+    }
     f.emit(I::LocalGet(b));
     f.emit(I::StructGet {
         struct_type_index: rt::ty::buf,
@@ -603,7 +607,7 @@ fn swap_64(f: &mut FnGen, x: u32) {
 /// built-in `who`.
 fn read(f: &mut FnGen, c: &mut Compiler, width: Width, big: bool, who: &str) -> Gen {
     let size = width.bits() / 8;
-    place(f, c, size, who);
+    place(f, c, size, who, false);
     match size {
         8 => {
             f.emit(I::I64Load(many()));
@@ -659,7 +663,7 @@ fn write(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], big: bool, who: &str) -> G
     let size = width(who, tys, &tys[2])?.bits() / 8;
     let x = f.scratch(ValType::I64, 1);
     f.emit(I::LocalSet(x));
-    place(f, c, size, who);
+    place(f, c, size, who, true);
     if size == 8 {
         if big {
             swap_64(f, x);

@@ -1447,7 +1447,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     Expr::Await(inner) => inner,
                     _ => iter,
                 };
-                debug_assert!(std::ptr::eq(loop_head(iter), &iter.node));
+                debug_assert!(std::ptr::eq(loop_head(iter), &**iter));
                 let items = self.expr(iter);
                 if let Some(Ty::Iter(item, _)) = self.ty(iter) {
                     self.pos = iter.pos;
