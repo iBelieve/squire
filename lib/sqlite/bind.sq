@@ -135,8 +135,7 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
         .Case { base, arms, other } => self.case(base, arms, other),
         .Cast { of, name } => {
             let bound = self.bind(of)?
-            // Unlike a column without a type, a CAST to none is to a number.
-            let affinity = if name == "" { Affinity.Numeric } else { Affinity.of_type(name) }
+            let affinity = Affinity.of_cast(name)
             Ok(Bound { code: .Cast { of: bound.code, affinity }, affinity: Some(affinity), ..bound })
         }
         .Collate { of, name } => Ok(Bound { explicit: Some(Collation.named(name)?), ..self.bind(of)? }),

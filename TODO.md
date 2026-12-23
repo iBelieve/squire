@@ -52,6 +52,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
 - Read a value larger than 1 MiB, the most that Bytes can hold.
+- Sort, and tell apart for `DISTINCT`, more rows than fit in 16 MiB of memory: about 50,000 small ones. More is an error, unless a `LIMIT` leaves few.
 - Allow expressions of 1000 levels, as SQLite does. It is 200 now.
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.

@@ -1,5 +1,5 @@
 // A SELECT, ready to run, and its rows.
-use @/aggregate/{MAX_DISTINCT, Tally}
+use @/aggregate/Tally
 use @/bind/{Aggregate, Binder}
 use @/btree/{Cursor, find_row}
 use @/code/{Code, Row}
@@ -7,8 +7,9 @@ use @/file/{File, Pages}
 use @/number/LEAST
 use @/parser/{Expr, Select}
 use @/record/{Record, no_record}
+use @/room/{EACH, Room}
 use @/schema/{Table, no_table}
-use @/value/{Collation, Value, key_of, same_name}
+use @/value/{Collation, Value, key_of, real, same_name}
 
 /// Something to sort by.
 record Term {
@@ -44,6 +45,13 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
     if parameters.len() != select.parameters {
         return Err("the statement has {select.parameters} parameters, and was given {parameters.len()} values")
     }
+    // What is not a number is NULL in SQL.
+    let given = parameters.iter().map(fn(value) {
+        match value {
+            .Real(x) => real(x),
+            _ => value,
+        }
+    }).to_list()
     let name = match select.table {
         Some((_, name)) => name,
         None => "",
@@ -68,8 +76,8 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
             .One { expr, name: alias, text } => {
                 exprs.push(expr)
                 names.push(alias.unwrap_or(name_of(expr, table).unwrap_or(text)))
-                if let Some(given) = alias {
-                    aliases.push((given, expr))
+                if let Some(new) = alias {
+                    aliases.push((new, expr))
                 }
             }
         }
@@ -78,7 +86,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
     let binder = Binder {
         table: table,
         name: name,
-        parameters: list(parameters),
+        parameters: list(given),
         aliases: aliases,
         with_aliases: false,
         with_aggregates: true,
@@ -114,7 +122,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
                 }
                 bounds[n - 1]
             }
-            None => binder.order_term(term.by)?,
+            None => binder.order_term(by)?,
         }
         order.push(Term {
             code: bound.code,
@@ -129,11 +137,11 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         None => None,
     }
     let limit = match select.limit {
-        Some(expr) => Some(count_of(expr, parameters)?),
+        Some(expr) => Some(count_of(expr, given)?),
         None => None,
     }
     let offset = match select.offset {
-        Some(expr) => max(0, count_of(expr, parameters)?),
+        Some(expr) => max(0, count_of(expr, given)?),
         None => 0,
     }
     Ok(Query {
@@ -259,6 +267,8 @@ pub class Rows<F: File> {
     var left: Option<Int>,
     /// The rows there were, for DISTINCT.
     var seen: Set<Str>,
+    /// The memory left for them, and for rows to be sorted.
+    room: Room,
     /// The rows left, the last one first, once they were sorted.
     var sorted: Option<Stack>,
 }
@@ -266,10 +276,24 @@ pub class Rows<F: File> {
 class Stack { var entries: List<Entry> }
 
 /// A row, and what it is sorted by.
-class Entry { var row: List<Value>, keys: List<Value> }
+class Entry { var row: List<Value>, keys: List<Value>, size: Int }
 
-/// The most rows that can be sorted.
-let MAX_SORTED = 500_000
+/// About how much memory `values` take.
+fn size_of(values: List<Value>) -> Int {
+    var size = EACH
+    for value in values {
+        size += EACH
+        match value {
+            .Text(s) => { size += s.byte_len() }
+            .Blob(b) => { size += b.len() }
+            _ => {}
+        }
+    }
+    size
+}
+
+/// A limit that is more than can be sorted.
+let NO_LIMIT = 1_000_000
 
 pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
     let table = query.table
@@ -294,6 +318,7 @@ pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
         skip: query.offset,
         left: query.limit,
         seen: Set(),
+        room: Room(),
         sorted: None,
     })
 }
@@ -383,9 +408,7 @@ fn Rows<F>.output(self, row: Row) -> Result<Option<List<Value>>, Str> {
         if self.seen.contains(key) {
             return Ok(None)
         }
-        if self.seen.len() >= MAX_DISTINCT {
-            return Err("DISTINCT has more than {MAX_DISTINCT} different rows")
-        }
+        self.room.take(key.byte_len() + EACH * 2)?
         self.seen.insert(key)
     }
     Ok(Some(values))
@@ -393,7 +416,7 @@ fn Rows<F>.output(self, row: Row) -> Result<Option<List<Value>>, Str> {
 
 /// The one row of a query with aggregates.
 fn Rows<F>.of_all(self) -> Result<List<Value>, Str> {
-    let tallies = self.query.aggregates.iter().map(fn(a) { Tally(a) }).to_list()
+    let tallies = self.query.aggregates.iter().map(fn(a) { Tally(a, self.room) }).to_list()
     // Columns outside the aggregates are of one of the rows: the one with
     // the greatest or the least, if one is asked for.
     var shown = no_record()
@@ -447,9 +470,11 @@ fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
     let order = self.query.order
     // With a limit, only so many of them are ever given.
     let needed = match self.left {
-        Some(n) if n < MAX_SORTED && self.skip < MAX_SORTED => n + self.skip,
-        _ => MAX_SORTED,
+        Some(n) if n < NO_LIMIT && self.skip < NO_LIMIT => n + self.skip,
+        _ => NO_LIMIT * 2,
     }
+    let room = self.room
+    let all = room.left
     var entries = []
     while let Some(row) = self.matching()? {
         let Some(values) = self.output(row)? else { continue }
@@ -457,13 +482,22 @@ fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
         for term in order {
             keys.push(term.code.of(row)?)
         }
-        entries.push(Entry { row: list(values), keys: keys })
-        if entries.len() >= needed * 2 + 1000 {
-            if needed == MAX_SORTED {
-                return Err("there are more than {MAX_SORTED} rows to sort: use LIMIT")
-            }
+        let size = size_of(values) + size_of(keys)
+        // Leave out those that a limit does, if there are many or they are
+        // big. Unless that makes much room, it would be too often.
+        if entries.len() > needed && (entries.len() >= needed * 2 + 1000 || size > room.left) {
             entries = sorted(entries, order)[0..needed]
+            var kept = 0
+            for entry in entries {
+                kept += entry.size
+            }
+            room.give_back(all - room.left - kept)
+            if kept > all / 2 {
+                room.take(all)?
+            }
         }
+        room.take(size)?
+        entries.push(Entry { row: list(values), keys: keys, size: size })
     }
     Ok(sorted(entries, order))
 }

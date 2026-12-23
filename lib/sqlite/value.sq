@@ -185,12 +185,16 @@ fn Value.as_numeric(self) -> Value {
         .Text(s) if find_number(s).alone => match number_in(s) {
             // Text that is the least integer is one already, so a Float
             // like it was of other digits. And only a Float has a -0.0.
-            .Real(x) if x > -TOO_BIG && !(x == 0.0 && 1.0 / x < 0.0) => without_point(x),
+            .Real(x) if x > -TOO_BIG && !is_negative_zero(x) => without_point(x),
             other => other,
         },
-        .Real(x) => without_point(x),
+        .Real(x) if !is_negative_zero(x) => without_point(x),
         _ => self,
     }
+}
+
+fn is_negative_zero(x: Float) -> Bool {
+    x == 0.0 && 1.0 / x < 0.0
 }
 
 fn without_point(x: Float) -> Value {
@@ -273,7 +277,10 @@ pub fn Value.compare(self, other: Value, collation: Collation) -> Int {
         (.Real(a), .Real(b)) => order(a, b),
         (.Integer(a), .Real(b)) => compare_mixed(a, b),
         (.Real(a), .Integer(b)) => -compare_mixed(b, a),
-        (.Text(a), .Text(b)) => order(collation.key(a), collation.key(b)),
+        (.Text(a), .Text(b)) => {
+            let by = order(collation.key(a), collation.key(b))
+            if by == 0 && collation == .NoCase { order(a.byte_len(), b.byte_len()) } else { by }
+        }
         (.Blob(a), .Blob(b)) => compare_bytes(a, b),
         _ => order(self.rank(), other.rank()),
     }
@@ -288,11 +295,16 @@ fn compare_bytes(a: Bytes, b: Bytes) -> Int symmetric(a, b) {
     order(a.len(), b.len())
 }
 
-/// What stands for `s` where text is compared byte by byte.
+/// What stands for `s` where text is compared byte by byte. If it is the same
+/// with NoCase, the longer text comes last: SQLite looks no further than a
+/// NUL there.
 fn Collation.key(self, s: Str) -> Str {
     match self {
         .Binary => s,
-        .NoCase => lower(s),
+        .NoCase => lower(match s.byte_find("\0") {
+            Some(end) => s.byte_slice(start: 0, end: end + 1),
+            None => s,
+        }),
         .RTrim => {
             var end = s.byte_len()
             while end > 0 && s.byte_at(end - 1) == ' ' {
@@ -364,6 +376,12 @@ pub fn Affinity.of_type(name: Str) -> Affinity {
     }
 }
 
+/// The affinity that CAST to the type `name` is to. Without a type it is to a
+/// number, unlike a column.
+pub fn Affinity.of_cast(name: Str) -> Affinity {
+    if name == "" { .Numeric } else { Affinity.of_type(name) }
+}
+
 pub fn Affinity.is_numeric(self) -> Bool {
     match self {
         .Integer | .Real | .Numeric => true,
@@ -383,6 +401,7 @@ pub fn key_of(values: List<Value>, collations: List<Collation>) -> Result<Str, S
                 Some(n) => "i{n}",
                 None => "r{x}",
             },
+            .Text(s) if collations[i] == .NoCase => joined("t{s.byte_len()}:", collations[i].key(s))?,
             .Text(s) => joined("t", collations[i].key(s))?,
             .Blob(b) if b.len() > MAX_SIZE / 2 - 1 => { return too_big() }
             .Blob(b) => "b{b.hex()}",

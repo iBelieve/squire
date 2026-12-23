@@ -27,6 +27,8 @@
 // What it cannot do as SQLite does gives an error, never another answer:
 // - Text, BLOBs and rows have at most 1 MiB.
 // - Text is always UTF-8. A BLOB that is not cannot become text.
+// - Rows to sort, those that DISTINCT tells apart, and the text of
+//   group_concat take at most 16 MiB of memory together.
 // - An expression has at most 200 levels. SQLite allows 1000.
 pub use @/file/File
 pub use @/database/Database

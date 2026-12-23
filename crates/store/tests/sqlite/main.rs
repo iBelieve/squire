@@ -280,6 +280,100 @@ fn files_of_every_kind() {
     judge.compare(&database, &queries, "many tables");
 }
 
+/// Columns that rows were there before, and defaults that no row needs.
+#[test]
+fn defaults_of_columns() {
+    let Some(judge) = Judge::find("defaults") else {
+        return;
+    };
+    let defaults = [
+        "DEFAULT (CAST('5' AS INT))",
+        "DEFAULT (CAST('5x' AS))",
+        "TEXT DEFAULT (CAST(x'6162' AS TEXT))",
+        "DEFAULT (-CAST('-5.0' AS TEXT))",
+        "DEFAULT (- -'7')",
+        "TEXT DEFAULT 9223372036854775808",
+        "TEXT DEFAULT -9223372036854775809",
+        "TEXT DEFAULT (- 99_99999999999999999999)",
+        "TEXT DEFAULT 1e30",
+        "DEFAULT 9223372036854775808",
+        "NUMERIC DEFAULT '-0.0'",
+        "NUMERIC DEFAULT -0.0",
+        "NUMERIC DEFAULT '-9223372036854775809'",
+        "REAL DEFAULT '12'",
+        "INT DEFAULT '1e3'",
+        "DEFAULT TRUE",
+        "DEFAULT word",
+        "DEFAULT \"two words\"",
+        "DEFAULT x'00ff'",
+        "DEFAULT NULL",
+    ];
+    let mut sql = "CREATE TABLE old(a); INSERT INTO old VALUES (1);".to_string();
+    for (i, default) in defaults.iter().enumerate() {
+        sql += &format!("ALTER TABLE old ADD COLUMN c{i} {default};");
+    }
+    sql += "
+        CREATE TABLE new(a, b TEXT DEFAULT CURRENT_TIMESTAMP, c DEFAULT CURRENT_DATE NOT NULL,
+            d DEFAULT (CURRENT_TIME), e DEFAULT (json_object('a', 1) -> '$.a') CHECK (e > 0), f DEFAULT 5);
+        INSERT INTO new VALUES (1, 'x', 2, 3, 4, 5);";
+    let database = judge.make(&sql);
+    let mut queries = strings(&["SELECT * FROM old", "SELECT * FROM new", "SELECT a, f FROM new"]);
+    for i in 0..defaults.len() {
+        queries.push(format!("SELECT c{i}, typeof(c{i}), 1 / c{i} FROM old"));
+    }
+    judge.compare(&database, &queries, "defaults");
+}
+
+/// What has to be kept in memory has a limit, below what an app has.
+#[test]
+fn queries_that_keep_much() {
+    let Some(judge) = Judge::find("memory") else {
+        return;
+    };
+    let database = judge.make(
+        "CREATE TABLE small(a, d);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+            INSERT INTO small SELECT i, i % 7 FROM n;
+        CREATE TABLE large(a, d);
+        INSERT INTO large SELECT a, zeroblob(50000) FROM small LIMIT 900;",
+    );
+    judge.compare(
+        &database,
+        &strings(&[
+            "SELECT a FROM small ORDER BY d, a DESC LIMIT 5",
+            "SELECT a FROM small ORDER BY a DESC LIMIT 5 OFFSET 20000",
+            "SELECT a, d FROM small WHERE a <= 42000 ORDER BY d, a",
+            "SELECT a FROM small WHERE a <= 80000 ORDER BY d, a DESC LIMIT 25000",
+            "SELECT a, d FROM large WHERE a <= 160 ORDER BY a DESC",
+            "SELECT count(DISTINCT a) FROM small WHERE a <= 100000",
+            "SELECT DISTINCT d FROM small",
+            "SELECT length(group_concat(a)) FROM small WHERE a <= 100000",
+            "SELECT a, length(d) FROM large ORDER BY a DESC LIMIT 3",
+            "SELECT a, d FROM large ORDER BY a DESC LIMIT 1",
+        ]),
+        "queries that keep little",
+    );
+    let queries = strings(&[
+        "SELECT a FROM small ORDER BY d, a DESC",
+        "SELECT a FROM small ORDER BY a LIMIT 99999 OFFSET 99999",
+        "SELECT a FROM small ORDER BY a LIMIT 999999 OFFSET 999999",
+        "SELECT a FROM small ORDER BY a LIMIT 1 OFFSET 9223372036854775807",
+        "SELECT count(DISTINCT a) FROM small",
+        "SELECT DISTINCT a FROM small ORDER BY d",
+        "SELECT a, d FROM large ORDER BY a",
+        "SELECT a, d FROM large ORDER BY a LIMIT 200",
+        "SELECT group_concat(d || a) FROM large",
+    ]);
+    let (lines, result) = ask(&database, false, &queries, "queries that keep much");
+    assert_eq!(result, Ok(()));
+    let got = answers(lines.iter().map(String::as_str));
+    assert_eq!(got.len(), queries.len());
+    for (query, answer) in queries.iter().zip(got) {
+        let error = answer.expect_err(query);
+        assert!(error.contains("bytes"), "{query}: {error}");
+    }
+}
+
 #[test]
 fn files_that_are_refused() {
     let Some(judge) = Judge::find("refused") else {

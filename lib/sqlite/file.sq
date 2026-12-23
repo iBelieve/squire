@@ -37,8 +37,9 @@ record Header be {
 
 let HEADER = 100
 
-/// How many pages are kept.
+/// The most pages that are kept, and the most bytes of them.
 let KEPT = 256
+let KEPT_BYTES = 4194304
 
 /// The pages of a database, numbered from 1.
 pub class Pages<F: File> {
@@ -49,6 +50,8 @@ pub class Pages<F: File> {
     usable: Int,
     /// How many there are.
     count: Int,
+    /// Whether a write-ahead log can go with it.
+    logged: Bool,
     /// What the header had for its count of changes.
     changes: U32,
     /// The size of the file.
@@ -67,7 +70,7 @@ pub fn Pages<F>.open(file: F) -> Result<Pages<F>, Str> {
     }
     let size = file.size()?
     if size == 0 {
-        return Ok(Pages { file: file, size: 512, usable: 512, count: 0, changes: 0, bytes: 0, kept: Map() })
+        return Ok(Pages { file: file, size: 512, usable: 512, count: 0, logged: false, changes: 0, bytes: 0, kept: Map() })
     }
     let Some(header) = read_header(file, size)? else { return Err("this is not an SQLite database") }
     let page_size = if header.page_size == 1 { 65536 } else { int(header.page_size) }
@@ -96,6 +99,7 @@ pub fn Pages<F>.open(file: F) -> Result<Pages<F>, Str> {
         size: page_size,
         usable: usable,
         count: count,
+        logged: header.read_version == 2,
         changes: header.changes,
         bytes: size,
         kept: Map(),
@@ -118,10 +122,11 @@ fn read_all<F: File>(file: F, at: Int, count: Int) -> Result<Bytes, Str> {
     Ok(data)
 }
 
-/// Whether the file is still what it was when this was opened.
+/// Whether the file is sure to be what it was when this was opened. With a
+/// write-ahead log it can change and count no change.
 pub fn Pages<F>.is_current(self) -> Result<Bool, Str> {
     let size = self.file.size()?
-    if size != self.bytes || self.file.has_journal()? {
+    if self.logged || size != self.bytes || self.file.has_journal()? {
         return Ok(false)
     }
     if size == 0 {
@@ -148,11 +153,41 @@ pub fn Pages<F>.page(self, number: Int) -> Result<Page, Str> {
     }
     // The header is before what the first page has.
     let page = Page.parse(self.read(number)?, start: if number == 1 { HEADER } else { 0 }, usable: self.usable)?
-    if self.kept.len() >= KEPT {
+    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) {
         if let Some(first) = self.kept.keys().find(fn(_) { true }) {
             let _ = self.kept.remove(first)
         }
     }
     self.kept.insert(number, page)
     Ok(page)
+}
+
+/// A file that is these bytes.
+record Fixed { data: Bytes }
+
+impl File for Fixed {
+    fn size(self) -> Result<Int, Str> { Ok(self.data.len()) }
+
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> { Ok(self.data[at..at + count]) }
+
+    fn has_journal(self) -> Result<Bool, Str> { Ok(false) }
+}
+
+test "a file with a write-ahead log may have changed" {
+    for (version, sure) in [(u8(1), true), (u8(2), false)] {
+        var data = bytes(512)
+        let header = Header {
+            magic: bytes("SQLite format 3\0"),
+            page_size: 512,
+            read_version: version,
+            reserved: 0,
+            changes: 1,
+            pages: 1,
+            schema_format: 4,
+            encoding: 1,
+            pages_valid_for: 1,
+        }
+        header.write_to(data, 0)
+        assert_eq(Pages.open(Fixed { data })?.is_current()?, sure)
+    }
 }

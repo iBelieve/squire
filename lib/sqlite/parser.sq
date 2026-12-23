@@ -649,6 +649,11 @@ pub fn Parser.type_name(self) -> Result<Str, Str> {
     Ok(parts.join(" "))
 }
 
+/// The statement's text from token `first` to the one before `end`.
+pub fn Parser.text_between(self, first: Int, end: Int) -> Str {
+    self.sql.byte_slice(start: self.tokens[first].start, end: self.tokens[end - 1].end)
+}
+
 /// Go past what is in the parentheses that come next.
 pub fn Parser.skip_group(self) -> Result<Nil, Str> {
     var open = 0

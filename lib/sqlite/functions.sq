@@ -115,7 +115,7 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
         }
         .Sign => match first.with_affinity(.Numeric) {
             .Integer(n) => .Integer(if n > 0 { 1 } else if n < 0 { -1 } else { 0 }),
-            .Real(x) => .Integer(if x > 0.0 { 1 } else { -1 }),
+            .Real(x) => .Integer(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
             _ => .Null,
         },
         .Instr => instr(whole: first, part: values[1])?,
@@ -289,7 +289,6 @@ fn plus(a: Int, b: Int) -> Int symmetric(a, b) {
 fn substr(values: List<Value>) -> Result<Value, Str> {
     let whole = values[0]
     let place = values[1].as_int()
-    let count = if values.len() > 2 { values[2].as_int() } else { MOST }
     let text = match whole {
         .Blob(_) => "",
         _ => seen(whole.text()),
@@ -299,8 +298,10 @@ fn substr(values: List<Value>) -> Result<Value, Str> {
         _ => text.char_len(),
     }
     let from = if place < 0 { size + 1 + place } else { place }
-    let start = max(1, min(from, plus(from, count)))
-    let end = min(size + 1, max(from, plus(from, count)))
+    // The other end, or nothing for all the rest.
+    let other = if values.len() > 2 { plus(from, values[2].as_int()) } else { MOST }
+    let start = max(1, min(from, other))
+    let end = min(size + 1, max(from, other))
     if start >= end {
         return Ok(match whole {
             .Blob(_) => .Blob(bytes(0)),

@@ -186,7 +186,7 @@ fn Reader.column(self) -> Result<Nil, Str> {
             }
             .Word("DEFAULT") => {
                 parser.advance()
-                default = self.default()?
+                default = self.default(kind)?
             }
             .Word("PRIMARY") => {
                 parser.advance()
@@ -204,12 +204,42 @@ fn Reader.column(self) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The value after DEFAULT. NULL stands for those that are worked out for
-/// each row: a table can only get a column with one while it is empty, so no
-/// row is without its value.
-fn Reader.default(self) -> Result<Value, Str> {
+/// The value after DEFAULT, for a column of the type `kind`. NULL stands for
+/// those that are worked out for each row: a table can only get a column with
+/// one while it is empty, so no row is without its value.
+fn Reader.default(self, kind: Str) -> Result<Value, Str> {
     let parser = self.parser
-    Ok(constant(parser.prefixed()?).unwrap_or(.Null))
+    if let .Word("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") = parser.peek() {
+        parser.advance()
+        return Ok(.Null)
+    }
+    let start = parser.at
+    let depth = parser.depth
+    match parser.prefixed() {
+        Ok(expr) => {
+            let value = constant(expr).unwrap_or(.Null)
+            if let (.Real(_), .Text) = (value, Affinity.of_type(kind)) {
+                // An integer that is too big stays as it is written.
+                var digits = parser.text_between(first: start, end: parser.at)
+                for other in ["_", "(", ")", "+", " "] {
+                    digits = digits.replace(from: other, to: "")
+                }
+                let number = if digits.starts_with("-") { digits.byte_slice(start: 1, end: digits.byte_len()) } else { digits }
+                if bytes(number).iter().all(fn(b) { b.is_ascii_digit() }) {
+                    return Ok(.Text(digits))
+                }
+            }
+            Ok(value)
+        }
+        // It may have what this cannot read, which does not matter here.
+        Err(_) if parser.tokens[start].tok == .Sign("(") => {
+            parser.at = start
+            parser.depth = depth
+            parser.skip_group()?
+            Ok(.Null)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 fn constant(expr: Expr) -> Option<Value> {
@@ -222,11 +252,16 @@ fn constant(expr: Expr) -> Option<Value> {
             _ => .Text(name),
         }),
         .Unary { op: .Plus, of } => constant(of),
-        .Unary { op: .Negate, of } => match constant(of)?.number() {
-            .Integer(n) if n != LEAST => Some(.Integer(-n)),
-            .Integer(n) => Some(.Real(-float(n))),
-            .Real(x) => Some(.Real(-x)),
-            other => Some(other),
+        .Cast { of, name } => match constant(of)?.cast(Affinity.of_cast(name)) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        },
+        .Unary { op: .Negate, of } => match constant(of)?.cast(.Numeric) {
+            Ok(.Integer(n)) if n != LEAST => Some(.Integer(-n)),
+            Ok(.Integer(n)) => Some(.Real(-float(n))),
+            Ok(.Real(x)) => Some(.Real(-x)),
+            Ok(other) => Some(other),
+            Err(_) => None,
         },
         _ => None,
     }
