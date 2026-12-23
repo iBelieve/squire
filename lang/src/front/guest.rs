@@ -1,7 +1,7 @@
 //! That part as the language component's import, which the
 //! build joins to it (`squire-mkimage lang`).
 
-use super::{Encoded, Problem, Refusal, Sources, World};
+use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::lexer::SyntaxError;
 use crate::squire::parser::syntax as wire;
 
@@ -66,6 +66,14 @@ impl Checker {
 
     pub fn undo(&self) {
         self.0.undo();
+    }
+
+    pub fn purity(&self, name: &str) -> Purity {
+        purity(self.0.is_pure(name))
+    }
+
+    pub fn stays_inside(&self, name: &str) -> bool {
+        self.0.stays_inside(name)
     }
 
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {

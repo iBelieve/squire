@@ -31,9 +31,6 @@ pub struct Note {
     pub target: Option<Ty>,
     /// For a `while true` with no `break`, that nothing after it runs.
     pub endless: bool,
-    /// For a contract's condition or an `old(...)`: the names that it can use besides
-    /// the globals, with their types.
-    pub looks: Option<Vec<(Rc<str>, Ty)>>,
     /// Whether it is a second name for the list it gives.
     pub share: Share,
     /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.

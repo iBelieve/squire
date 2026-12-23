@@ -114,7 +114,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
 - Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
-- Move `lang/src/purity.rs` to Squire (`lang/parser`), and with it the last checks in `lang/src/check.rs`: that contracts only look at values, and which methods can break an `invariant`. `lang/src/rules.rs`, which works out a `where` for data files, then does what `lang/parser/fixed.sq` does too.
+- Give `lang/src/rules.rs`, which works out a `where` for data files, one home with `lang/parser/fixed.sq`, which does the same for literals.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
 - Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.

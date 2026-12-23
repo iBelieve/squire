@@ -8,7 +8,7 @@
 //! write what they give (`lang/parser/wire.sq`) changes. `tools/seed.sh`
 //! makes one.
 
-use super::{Encoded, Problem, Refusal, Sources, World};
+use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
 use crate::lexer::SyntaxError;
 use crate::package::Source;
@@ -62,6 +62,7 @@ const FILES: &[(&str, &str)] = &[
     ("data_files.sq", include_str!("../../parser/data_files.sq")),
     ("define.sq", include_str!("../../parser/define.sq")),
     ("define_tests.sq", include_str!("../../parser/define_tests.sq")),
+    ("does.sq", include_str!("../../parser/does.sq")),
     ("effects.sq", include_str!("../../parser/effects.sq")),
     (
         "expressions_tests.sq",
@@ -103,6 +104,9 @@ const FILES: &[(&str, &str)] = &[
     ("patterns.sq", include_str!("../../parser/patterns.sq")),
     ("places.sq", include_str!("../../parser/places.sq")),
     ("program.sq", include_str!("../../parser/program.sq")),
+    ("promises.sq", include_str!("../../parser/promises.sq")),
+    ("purity.sq", include_str!("../../parser/purity.sq")),
+    ("purity_tests.sq", include_str!("../../parser/purity_tests.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
@@ -114,6 +118,7 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("tests.sq", include_str!("../../parser/tests.sq")),
+    ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
     ("types_tests.sq", include_str!("../../parser/types_tests.sq")),
@@ -127,7 +132,7 @@ const FILES: &[(&str, &str)] = &[
 /// How large the heap of the parser and the checker starts, in bytes. One that starts small is
 /// collected many times as it grows, which took a fifth of the time to check a package. Memory
 /// that is never used costs nothing: half of it is in use at a time, and most programs need less.
-const HEAP: u64 = 256 << 20;
+const HEAP: u64 = 384 << 20;
 /// The world every package's own is made from.
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
@@ -410,6 +415,14 @@ impl Checker {
 
     pub fn undo(&self) {
         self.run(|checker, store, this| checker.call_undo(store, this));
+    }
+
+    pub fn purity(&self, name: &str) -> Purity {
+        purity(self.run(|checker, store, this| checker.call_is_pure(store, this, name)))
+    }
+
+    pub fn stays_inside(&self, name: &str) -> bool {
+        self.run(|checker, store, this| checker.call_stays_inside(store, this, name))
     }
 
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {
