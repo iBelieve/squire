@@ -80,6 +80,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let records with a byte layout have a `where`, which `from_bytes` checks and gives an error for.
 - Know before a program runs whether a literal fits a `where` that calls a function: `let l: Even = 4` has to be `Even(4)` for now. The same for `Port(0)`, which only fails when it runs.
 - Let a pattern say which values of a `where` type it leaves out: `match port { 0 => ...` is an arm that never runs, and no error.
+- Try functions that have contracts with made-up arguments compiled too. `squire test` only does so in the interpreter.
+- Make up functions, Streams and resources as arguments. A function that takes one is not tried with made-up arguments, nor is one that calls another component or changes a global.
+- Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
