@@ -28,9 +28,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Partitions (`lib/disk`)
 
-- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
-- Use the second copy of a GPT when the first is damaged. It is an error now.
-- Make and change partition tables. They can only be read.
+- Make and change partition tables, and repair a GPT of which one copy is damaged. They can only be read, and a program is not told that a copy is damaged.
+- Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
+- Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
 - Use disks with sectors other than 512 bytes.
 
 ## The store (`system/store`)
@@ -126,12 +126,20 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
-- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
+- Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
+- Correct a real-time clock that is wrong. A machine that has one never asks a time server.
+- Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
+- Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+- Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
+- Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
+- Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
+- Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
 
 ## The shell and SSH
 
@@ -141,3 +149,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
+
+## CI
+
+- Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.
