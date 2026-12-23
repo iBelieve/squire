@@ -110,6 +110,9 @@ aaaa
 again 0
 [1]
 [[1], [2, 3], [4]] [[4]] [2, 3, 5]
+[1, 2, 3] [2, 3] bytes([0x61, 0x62, 0x63]) bytes([0x62, 0x63])
+[2, 3] [3] bytes([0x62, 0x63]) bytes([0x63])
+98 100 [3]
 200 [] 7 []
 error: pop_first: the list is empty
 ---

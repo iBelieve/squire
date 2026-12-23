@@ -7,7 +7,7 @@ use @/pages/header_of
 use @/value/Value
 
 /// The size of a page.
-let SIZE = 512
+const SIZE = 512
 
 /// The pages of a database.
 class Builder { var pages: List<Bytes> }
@@ -177,8 +177,8 @@ fn Builder.index(self, rows: List<List<Value>>) -> Int {
     self.add(node(2, children, Some(last), start: 0))
 }
 
-let M = "CREATE TABLE m(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, x, c TEXT COLLATE NOCASE, late DEFAULT 'none')"
-let BAG = "CREATE TABLE bag(k TEXT, n INT, PRIMARY KEY(n, k)) WITHOUT ROWID"
+const M = "CREATE TABLE m(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, x, c TEXT COLLATE NOCASE, late DEFAULT 'none')"
+const BAG = "CREATE TABLE bag(k TEXT, n INT, PRIMARY KEY(n, k)) WITHOUT ROWID"
 
 /// A database with the table m, of values of every kind; bag, which has no
 /// rowids; long, with a row of many pages; and some that cannot be read.

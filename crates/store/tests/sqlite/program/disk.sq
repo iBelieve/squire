@@ -3,7 +3,7 @@
 use squire:block/BlockDevice
 use sqlite/File
 
-let SECTOR = 512
+const SECTOR = 512
 
 pub record Part { of_journal: Bool, log: Bool }
 

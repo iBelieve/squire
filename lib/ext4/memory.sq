@@ -9,28 +9,28 @@ use @/superblock/{START, recovering}
 use disk/{Disk, SECTOR}
 
 /// The size of its blocks, and how many it and each of its groups has.
-pub let BLOCK = 1024
-pub let BLOCKS = 500
-let PER_GROUP = 256
+pub const BLOCK = 1024
+pub const BLOCKS = 500
+const PER_GROUP = 256
 
 /// The inodes of a group, and the size of each.
-pub let INODES = 32
-pub let INODE = 256
+pub const INODES = 32
+pub const INODE = 256
 
 /// Where things are in a group, from its first block on.
-let BLOCK_MAP = 2
-let INODE_MAP = 3
-let TABLE = 4
-let TABLE_SIZE = INODES * INODE / BLOCK
+const BLOCK_MAP = 2
+const INODE_MAP = 3
+const TABLE = 4
+const TABLE_SIZE = INODES * INODE / BLOCK
 
 /// The blocks of the root folder and of the journal, and those after them.
-pub let ROOT_AT = 1 + TABLE + TABLE_SIZE
-pub let JOURNAL_AT = ROOT_AT + 1
-pub let JOURNAL_SIZE = 80
-let USED = JOURNAL_AT + JOURNAL_SIZE
+pub const ROOT_AT = 1 + TABLE + TABLE_SIZE
+pub const JOURNAL_AT = ROOT_AT + 1
+pub const JOURNAL_SIZE = 80
+const USED = JOURNAL_AT + JOURNAL_SIZE
 
 /// The size of a descriptor on a disk that is `Wide`.
-let WIDE_SIZE = 64
+const WIDE_SIZE = 64
 
 /// The features of a disk, other than those that all of them have.
 pub enum Format {

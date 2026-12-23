@@ -36,7 +36,7 @@ use squire:init/Kernel
 use @/graph/{Graph, Run, Setup, Wire}
 
 // The graph to follow unless init's arguments name others.
-let DEFAULT_GRAPH = "system/boot.sqd"
+const DEFAULT_GRAPH = "system/boot.sqd"
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let paths = if args.len() > 1 { args.slice(start: 1, end: args.len()) } else { [DEFAULT_GRAPH] }

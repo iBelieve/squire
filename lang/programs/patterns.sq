@@ -137,7 +137,7 @@ fn quote(b: U8) -> Str {
     }
 }
 print(digit('7'), digit('x'), quote('"'), quote('\''), quote('\\'), quote(0), quote(200))
-let b: U8 = 'a'
+const b: U8 = 'a'
 print(b, b == 'a', 'b' == b, b != 'a', b - 'A', 'z' - b, b | ' ')
 fn escape(b: U8) -> U8 {
     match b {
@@ -156,8 +156,8 @@ var out = bytes([])
 out.push('h')
 out.push('i')
 out[1] = 'o'
-let none: List<U8> = []
-let more = none + [b, 'c']
+const none: List<U8> = []
+const more = none + [b, 'c']
 print(more)
 print(out.utf8().unwrap_or(""))
 record Sep { by: U8 = ',' }
@@ -166,7 +166,7 @@ var sum: U8 = 1
 sum += ' '
 print(sum)
 // Without a U8 to go by, it is a Char.
-let c = 'a'
+const c = 'a'
 print(c, [c, 'b'], if true { 'x' } else { 'y' })
 print(match ("k", b) { ("k", 'a' | 'b') => "in a tuple", _ => "no" })
 ---
@@ -218,10 +218,10 @@ print(match (Some(3), 'x') { (Some(1..=3), 'a'..='z') => "both", _ => "no" })
 ---
 // ..= in a loop.
 for i in 1..=3 { print(i) }
-let last = 5
+const last = 5
 print((1..=last).iter().sum(), 0..=2, (3..=2).iter().count())
 for i in 0..=9223372036854775807 - 1 { if i == 2 { break }; print(i) }
-let top = 9223372036854775807
+const top = 9223372036854775807
 print("then")
 for i in 0..=top { print(i) }
 ---
@@ -307,11 +307,11 @@ print(await at_once([fn() { await slow(Some(7)) }, fn() { await slow(Some(3)) }]
 // The type of a character literal comes from around it, as a number's does.
 fn after(b: U8) -> Option<U8> { match b { 'a' => Some('b'), 'z' => None, _ => Some(b + 1) } }
 print(after('a'), after('z'), after('b') == Some('c'))
-let letters: List<U8> = ['a', 'b']
+const letters: List<U8> = ['a', 'b']
 print(letters, bytes(['h', 'i']).utf8().unwrap_or(""), [u8(1), 'c'])
-let pair: (U8, Char) = ('x', 'x')
+const pair: (U8, Char) = ('x', 'x')
 print(pair)
-let c = 'q'
+const c = 'q'
 fn is_q(b: U8) -> Bool { b == c }
 print(is_q('q'), c)
 print('a' < 'b', max('a', 'b'), ['b', 'a'].sort(), 'x'.is_ascii_digit(), int('a'), u8('a'), "{'x'}")

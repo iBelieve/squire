@@ -223,7 +223,7 @@ fn nested() {
 }
 nested()
 print(xs.first(), xs.last())
-let none: List<Str> = []
+const none: List<Str> = []
 print(none.first())
 xs.insert(19, 1)
 ---
@@ -254,6 +254,18 @@ fn shared() {
     print(all, left, middle)
 }
 shared()
+// So does one that only reads a field.
+class Line { var items: List<Int>, var data: Bytes }
+fn Line.take_first(self) -> Int { self.items.pop_first() + int(self.data.pop_first()) }
+fn Line.next(self) -> Int {
+    let items = self.items
+    let data = self.data
+    let first = self.take_first()
+    print(items, self.items, data, self.data)
+    first
+}
+let line = Line { items: [1, 2, 3], data: bytes("abc") }
+print(line.next(), line.next(), line.items)
 var small: List<U8> = [200, 7]
 print(small.pop_first(), small, small.pop_first(), small)
 print(small.pop_first())

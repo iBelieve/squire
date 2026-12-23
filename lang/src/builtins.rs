@@ -653,6 +653,39 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "embed_bytes",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",
+        run: |interp, args| {
+            let bytes = interp.embedded(&args[0].display())?;
+            Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
+                std::rc::Rc::new(bytes),
+            ))))
+        },
+    },
+    Builtin {
+        name: "embed_text",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_text(path: Str) -> Str   in a const: the text of a file beside this one (UTF-8), read as the program is built",
+        run: |interp, args| {
+            let path = args[0].display();
+            let bytes = interp.embedded(&path)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Value::Str(text.into())),
+                Err(e) => Err(format!(
+                    "{path} is not UTF-8 text (at byte {}): embed_bytes reads any file",
+                    e.utf8_error().valid_up_to()
+                )),
+            }
+        },
+    },
+    Builtin {
         name: "yield_now",
         walks: false,
         method: false,
