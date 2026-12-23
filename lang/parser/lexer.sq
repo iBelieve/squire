@@ -4,65 +4,165 @@
 // parentheses and brackets, where a line can go on. Inside braces (a block)
 // they count again.
 //
-// A string with `{expr}` in it is interpolated: the lexer keeps each piece
-// of code as text, for the parser to parse.
-//
-// This is the first part of the Squire compiler written in Squire. The rest
-// (lang/src) calls it as a component: see lang/src/lexer.rs, and
-// tools/seed.sh for how it is compiled when there is no lexer yet.
-package squire:lexer@0.1.0
+// A string with `{expr}` in it is interpolated: the lexer finds each piece of
+// code, and the parser lexes it when it gets there.
 
-provide Tokens {
-    /// What a token is.
-    enum Tok {
-        /// Its type comes from where it is used (`Int` unless something says
-        /// otherwise), so it can be as big as a U64.
-        IntLit(U64),
-        FloatLit(Float),
-        CharLit(Char),
-        StrLit(Str),
-        /// A string with code in it.
-        Interp(List<Piece>),
-        Name,
-        /// A keyword or an operator. The rest of the compiler knows each by
-        /// its text, so that a lexer from before a new one (the seed) still
-        /// fits.
-        Word,
-        Newline,
-        Eof,
+/// What a token is.
+pub enum Tok {
+    /// Its type comes from where it is used (`Int` unless something says
+    /// otherwise), so it can be as big as a U64.
+    Int(U64),
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    /// A string with code in it.
+    Interp(List<Piece>),
+    Name(Str),
+    // Keywords.
+    Let, Var, Record, Class, Resource, Own, Enum, Trait, Impl, Pub, Use, Provide, Interface, Match,
+    Await, Fn, If, Else, While, For, In, Return, Yield, Break, Continue, True, False, Nil,
+    // Punctuation.
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Colon, Semi, Dot, DotDot, DotDotEq,
+    Arrow, FatArrow, Question, Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, AmpAssign,
+    PipeAssign, CaretAssign, ShlAssign, ShrAssign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash,
+    Percent, Amp, Pipe, Caret, Shl, Shr, Bang, AndAnd, OrOr,
+    Newline,
+    Eof,
+}
+
+/// A piece of a string with code in it.
+pub enum Piece {
+    Text(Str),
+    /// Code between braces: its bytes of the source, and where it starts.
+    Code { start: U32, end: U32, at: Pos },
+}
+
+/// A place in the source: a line and a column (in characters), from 1.
+pub record Pos { line: U32, col: U32 }
+
+/// A token: the source's bytes from `start` to `end`.
+pub record Token { tok: Tok, start: U32, end: U32, at: Pos }
+
+/// Why source text is not a program, and where.
+pub record SyntaxError {
+    at: Pos,
+    message: Str,
+    /// Whether the source just stopped too soon: more lines could finish it
+    /// (an open bracket, a trailing operator).
+    incomplete: Bool,
+}
+
+/// Split `source` into tokens, ending with `Eof`. Its first line is number
+/// `line`.
+pub fn lex(source: Str, line: U32) -> Result<List<Token>, SyntaxError> {
+    lex_code(source, start: 0, end: u32(source.byte_len()), Pos { line, col: 1 })
+}
+
+/// The tokens of the source's bytes from `start` to `end`, the first of which
+/// is at `at`.
+pub fn lex_code(source: Str, start: U32, end: U32, at: Pos) -> Result<List<Token>, SyntaxError> {
+    let lexer = Lexer {
+        source, end: int(end), i: int(start), line: int(at.line), col: int(at.col), counted: int(start), tokens: [], open: [],
     }
+    lexer.run()?
+    Ok(replace(lexer.tokens, []))
+}
 
-    /// A piece of a string with code in it.
-    enum Piece {
-        Text(Str),
-        /// Code between braces, and where it starts.
-        Code { text: Str, line: U32, col: U32 },
-    }
-
-    /// A token, which is the source's bytes from `pos` to `end`, and the line
-    /// and the column (in characters) where it starts, from 1.
-    ///
-    /// A name's text is there and not in the token: most tokens are names and
-    /// words, and a string for each would take as long as all the rest.
-    record Token { tok: Tok, pos: U32, end: U32, line: U32, col: U32 }
-
-    /// Why source text is not a program, and where.
-    record SyntaxError { line: U32, col: U32, message: Str }
-
-    /// Split `source` into tokens, ending with `Eof`. Its first line is number
-    /// `line`.
-    fn lex(source: Str, line: U32) -> Result<List<Token>, SyntaxError> {
-        let lexer = Lexer.new(source, int(line))
-        lexer.run()?
-        Ok(replace(lexer.tokens, []))
+/// How it is written, or what it is, for errors.
+pub fn Tok.shown(self) -> Str {
+    match self {
+        .Int(n) => "{n}",
+        .Float(x) => "{x}",
+        .Char(_) => "a character",
+        .Str(_) | .Interp(_) => "a string",
+        .Name(name) => name,
+        .Newline => "the end of the line",
+        .Eof => "the end of the input",
+        .Let => "let",
+        .Var => "var",
+        .Record => "record",
+        .Class => "class",
+        .Resource => "resource",
+        .Own => "own",
+        .Enum => "enum",
+        .Trait => "trait",
+        .Impl => "impl",
+        .Use => "use",
+        .Pub => "pub",
+        .Provide => "provide",
+        .Interface => "interface",
+        .Match => "match",
+        .Await => "await",
+        .Fn => "fn",
+        .If => "if",
+        .Else => "else",
+        .While => "while",
+        .For => "for",
+        .In => "in",
+        .Return => "return",
+        .Yield => "yield",
+        .Break => "break",
+        .Continue => "continue",
+        .True => "true",
+        .False => "false",
+        .Nil => "nil",
+        .LParen => "(",
+        .RParen => ")",
+        .LBracket => "[",
+        .RBracket => "]",
+        .LBrace => "{{",
+        .RBrace => "}}",
+        .Comma => ",",
+        .Colon => ":",
+        .Semi => ";",
+        .Dot => ".",
+        .DotDot => "..",
+        .DotDotEq => "..=",
+        .Arrow => "->",
+        .FatArrow => "=>",
+        .Question => "?",
+        .Assign => "=",
+        .PlusAssign => "+=",
+        .MinusAssign => "-=",
+        .StarAssign => "*=",
+        .SlashAssign => "/=",
+        .AmpAssign => "&=",
+        .PipeAssign => "|=",
+        .CaretAssign => "^=",
+        .ShlAssign => "<<=",
+        .ShrAssign => ">>=",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .Plus => "+",
+        .Minus => "-",
+        .Star => "*",
+        .Slash => "/",
+        .Percent => "%",
+        .Amp => "&",
+        .Pipe => "|",
+        .Caret => "^",
+        .Shl => "<<",
+        .Shr => ">>",
+        .Bang => "!",
+        .AndAnd => "&&",
+        .OrOr => "||",
     }
 }
 
-let KEYWORDS = Set.from([
-    "let", "var", "record", "class", "resource", "own", "enum", "trait", "impl", "use", "pub",
-    "provide", "interface", "match", "await", "fn", "if", "else", "while", "for", "in", "return",
-    "yield", "break", "continue", "true", "false", "nil",
-].iter())
+let KEYWORDS: List<Tok> = [
+    .Let, .Var, .Record, .Class, .Resource, .Own, .Enum, .Trait, .Impl, .Pub, .Use, .Provide, .Interface,
+    .Match, .Await, .Fn, .If, .Else, .While, .For, .In, .Return, .Yield, .Break, .Continue, .True, .False, .Nil,
+]
+
+/// Each keyword, by how it is written.
+let KEYWORD = Map.from(KEYWORDS.iter().map(fn(tok) { (tok.shown(), tok) }))
+
+/// Whether `word`, spelled like a name, is a keyword.
+pub fn is_keyword(word: Str) -> Bool { KEYWORD.contains_key(word) }
 
 let UNKNOWN_ESCAPE = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\, \\0 or \\u{{200d}})"
 let BAD_CHAR = "a character is one character between quotes: 'a', '\\n' or '\\''"
@@ -79,23 +179,22 @@ class Lexer {
     var open: List<U8>,
 }
 
-fn Lexer.new(source: Str, line: Int) -> Lexer {
-    Lexer { source, end: source.byte_len(), i: 0, line, col: 1, counted: 0, tokens: [], open: [] }
-}
-
 /// The byte `n` after the next one, or 0 past the end.
 fn Lexer.peek(self, n: Int) -> U8 {
     let at = self.i + n
     if at < self.end { self.source.byte_at(at) } else { 0 }
 }
 
+/// Where the current token starts.
+fn Lexer.place(self) -> Pos { Pos { line: u32(self.line), col: u32(self.col) } }
+
 fn Lexer.error(self, message: Str) -> SyntaxError {
-    SyntaxError { line: u32(self.line), col: u32(self.col), message }
+    SyntaxError { at: self.place(), message, incomplete: false }
 }
 
 /// The next byte is the first after the token that starts at `start`.
 fn Lexer.push(self, start: Int, tok: Tok) {
-    self.tokens.push(Token { tok, pos: u32(start), end: u32(self.i), line: u32(self.line), col: u32(self.col) })
+    self.tokens.push(Token { tok, start: u32(start), end: u32(self.i), at: self.place() })
 }
 
 /// The first byte from `i` on that is not a word's: a letter, a digit or `_`.
@@ -118,12 +217,10 @@ fn Lexer.skip_digits(self) {
 }
 
 fn Lexer.after_dot(self) -> Bool {
-    let n = self.tokens.len()
-    if n == 0 {
-        return false
+    match self.tokens.last() {
+        Some(Token { tok: .Dot, .. }) => true,
+        _ => false,
     }
-    let last = self.tokens[n - 1]
-    last.end - last.pos == 1 && self.source.byte_at(int(last.pos)) == '.'
 }
 
 /// Count the characters from `counted` to the next byte into the column.
@@ -169,7 +266,7 @@ fn Lexer.next(self) -> Result<Nil, SyntaxError> {
         '\'' => {
             self.i += 1
             let ch = self.character()?
-            self.push(start, .CharLit(ch))
+            self.push(start, .Char(ch))
         }
         _ if c.is_ascii_digit() => {
             let tok = self.number()?
@@ -182,11 +279,13 @@ fn Lexer.next(self) -> Result<Nil, SyntaxError> {
 }
 
 fn Lexer.newline(self) {
-    let n = self.tokens.len()
     let depth = self.open.len()
-    let significant = depth == 0 || self.open[depth - 1] == '{'
-    if significant && n > 0 && self.tokens[n - 1].tok != .Newline {
-        self.push(self.i, .Newline)
+    if depth == 0 || self.open[depth - 1] == '{' {
+        match self.tokens.last() {
+            // One is enough, and none before the first token.
+            None | Some(Token { tok: .Newline, .. }) => {}
+            _ => self.push(self.i, .Newline),
+        }
     }
     self.i += 1
     self.line += 1
@@ -203,7 +302,11 @@ fn Lexer.word(self) {
         n += 1
     }
     let field = self.peek(n) == ':' || self.after_dot()
-    self.push(start, if !field && KEYWORDS.contains(word) { .Word } else { .Name })
+    let keyword = if field { None } else { KEYWORD.get(word) }
+    self.push(start, match keyword {
+        Some(tok) => tok,
+        None => .Name(word),
+    })
 }
 
 /// Take the next byte if it is `b`.
@@ -215,41 +318,57 @@ fn Lexer.take(self, b: U8) -> Bool {
     is
 }
 
-/// Take the next byte if it is `b` or `=`.
-fn Lexer.take_or_equals(self, b: U8) {
-    let _ = self.take(b) || self.take('=')
+/// `equals` if the next byte is `=`, which it takes, or else `alone`.
+fn Lexer.or_equals(self, alone: Tok, equals: Tok) -> Tok {
+    if self.take('=') { equals } else { alone }
 }
 
-/// The rest of an operator that began with `c`, a `<` or a `>`: `<<`, `<=` or
-/// `<<=`.
-fn Lexer.shift(self, c: U8) {
-    let _ = self.take(c)
-    let _ = self.take('=')
+fn Lexer.opened(self, bracket: U8, tok: Tok) -> Tok {
+    self.open.push(bracket)
+    tok
 }
 
 /// A bracket too many is for the parser to explain.
-fn Lexer.close(self) {
+fn Lexer.closed(self, tok: Tok) -> Tok {
     if self.open.len() > 0 {
         let _ = self.open.pop()
     }
+    tok
 }
 
 fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
     let start = self.i
     let c = self.peek(0)
     self.i += 1
-    match c {
-        '(' | '[' | '{' => self.open.push(c),
-        ')' | ']' | '}' => self.close(),
-        ',' | ':' | ';' | '?' | '%' => {}
-        '.' => { let _ = self.take('.') && self.take('=') }
-        '+' | '*' | '/' | '^' | '!' => { let _ = self.take('=') }
-        '-' | '=' => self.take_or_equals('>'),
-        '&' | '|' => self.take_or_equals(c),
-        '<' | '>' => self.shift(c),
+    let tok: Tok = match c {
+        '(' => self.opened(c, .LParen),
+        '[' => self.opened(c, .LBracket),
+        '{' => self.opened(c, .LBrace),
+        ')' => self.closed(.RParen),
+        ']' => self.closed(.RBracket),
+        '}' => self.closed(.RBrace),
+        ',' => .Comma,
+        ':' => .Colon,
+        ';' => .Semi,
+        '?' => .Question,
+        '%' => .Percent,
+        '.' => if self.take('.') { self.or_equals(alone: .DotDot, equals: .DotDotEq) } else { .Dot },
+        '+' => self.or_equals(alone: .Plus, equals: .PlusAssign),
+        '*' => self.or_equals(alone: .Star, equals: .StarAssign),
+        '/' => self.or_equals(alone: .Slash, equals: .SlashAssign),
+        '^' => self.or_equals(alone: .Caret, equals: .CaretAssign),
+        '!' => self.or_equals(alone: .Bang, equals: .Ne),
+        '-' => if self.take('>') { .Arrow } else { self.or_equals(alone: .Minus, equals: .MinusAssign) },
+        '=' => if self.take('>') { .FatArrow } else { self.or_equals(alone: .Assign, equals: .Eq) },
+        '&' => if self.take('&') { .AndAnd } else { self.or_equals(alone: .Amp, equals: .AmpAssign) },
+        '|' => if self.take('|') { .OrOr } else { self.or_equals(alone: .Pipe, equals: .PipeAssign) },
+        '<' if self.take('<') => self.or_equals(alone: .Shl, equals: .ShlAssign),
+        '<' => self.or_equals(alone: .Lt, equals: .Le),
+        '>' if self.take('>') => self.or_equals(alone: .Shr, equals: .ShrAssign),
+        '>' => self.or_equals(alone: .Gt, equals: .Ge),
         _ => return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")),
     }
-    self.push(start, .Word)
+    self.push(start, tok)
     Ok(nil)
 }
 
@@ -313,16 +432,16 @@ fn Lexer.number(self) -> Result<Tok, SyntaxError> {
         self.i += 2
         self.i = self.word_end(self.i)
         let text = self.source.byte_slice(start, end: self.i)
-        return Ok(.IntLit(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
+        return Ok(.Int(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
     }
     self.skip_digits()
     if self.peek(0) == '.' && self.peek(1).is_ascii_digit() && !self.after_dot() {
         self.i += 1
         self.skip_digits()
-        return Ok(.FloatLit(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
+        return Ok(.Float(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
     }
     let text = self.source.byte_slice(start, end: self.i)
-    Ok(.IntLit(self.parse(text: text.replace(from: "_", to: ""), digits: text, 10)?))
+    Ok(.Int(self.parse(text: text.replace(from: "_", to: ""), digits: text, 10)?))
 }
 
 /// The character an escape stands for: `b` came after a backslash.
@@ -404,7 +523,7 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
         match c {
             '"' => {
                 if pieces.len() == 0 {
-                    return Ok(.StrLit(text.to_str()))
+                    return Ok(.Str(text.to_str()))
                 }
                 if text.byte_len() > 0 {
                     pieces.push(.Text(text.to_str()))
@@ -438,7 +557,7 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
 /// `start`.
 fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     let from = self.i
-    let Some(end) = code_end(self.source, from) else {
+    let Some(end) = code_end(self.source, start: from, end: self.end) else {
         return Err(self.error("this string's {{ has no closing }} on its line"))
     }
     let raw = self.source.byte_slice(start: from, end)
@@ -448,12 +567,17 @@ fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     }
     let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
     self.i = end + 1
-    Ok(.Code { text, line: u32(self.line), col: u32(self.col + skipped) })
+    let begins = from + raw.byte_len() - raw.trim_start().byte_len()
+    Ok(.Code {
+        start: u32(begins),
+        end: u32(begins + text.byte_len()),
+        at: Pos { line: u32(self.line), col: u32(self.col + skipped) },
+    })
 }
 
-/// Where the code that starts at `start` ends: its closing brace.
-fn code_end(source: Str, start: Int) -> Option<Int> {
-    let end = source.byte_len()
+/// Where the code that starts at `start`, and ends before `end`, ends: its
+/// closing brace.
+fn code_end(source: Str, start: Int, end: Int) -> Option<Int> {
     var depth = 0
     var i = start
     while i < end {
@@ -495,28 +619,28 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
 /// The tokens of `source`, for the tests: a word as its text, and of the
 /// others what they hold too.
 fn toks(source: Str) -> Result<List<Str>, Str> {
-    match Tokens.lex(source, 1) {
-        Ok(tokens) => Ok(tokens.iter().map(fn(t) { shown(t, source.byte_slice(start: int(t.pos), end: int(t.end))) }).to_list()),
+    match lex(source, 1) {
+        Ok(tokens) => Ok(tokens.iter().map(fn(t) { described_token(t.tok, source) }).to_list()),
         Err(e) => Err(e.message),
     }
 }
 
-fn shown(token: Token, source: Str) -> Str {
-    match token.tok {
-        .IntLit(n) => "int {n}",
-        .FloatLit(x) => "float {x}",
-        .CharLit(c) => "char {c}",
-        .StrLit(s) => "str {s}",
+fn described_token(tok: Tok, source: Str) -> Str {
+    match tok {
+        .Int(n) => "int {n}",
+        .Float(x) => "float {x}",
+        .Char(c) => "char {c}",
+        .Str(s) => "str {s}",
         .Interp(pieces) => pieces.iter().map(fn(p) {
             match p {
                 .Text(s) => "[{s}]",
-                .Code { text, line, col } => "{line}:{col}[{text}]",
+                .Code { start, end, at } => "{at.line}:{at.col}[{source.byte_slice(start: int(start), end: int(end))}]",
             }
         }).to_list().join(" "),
-        .Name => "name {source}",
-        .Word => source,
+        .Name(name) => "name {name}",
         .Newline => "newline",
         .Eof => "eof",
+        word => word.shown(),
     }
 }
 
@@ -596,9 +720,9 @@ test "a field can have any name" {
 }
 
 test "tokens know where they start" {
-    match Tokens.lex("'é' = x\n  b", 7) {
+    match lex("'é' = x\n  b", 7) {
         Ok(tokens) => {
-            assert_eq(tokens.iter().map(fn(t) { (int(t.pos), int(t.end), int(t.line), int(t.col)) }).to_list(), [
+            assert_eq(tokens.iter().map(fn(t) { (int(t.start), int(t.end), int(t.at.line), int(t.at.col)) }).to_list(), [
                 (0, 4, 7, 1), (5, 6, 7, 5), (7, 8, 7, 7), (8, 8, 7, 8), (11, 12, 8, 3), (12, 12, 8, 4),
             ])
         }

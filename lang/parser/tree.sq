@@ -1,0 +1,269 @@
+// The syntax tree the parser makes. The rest of the compiler, in Rust, has
+// its own (lang/src/ast.rs), made from this one: see wire.sq.
+use @/lexer/Pos
+
+/// Statements in braces are a list of these.
+pub record Stmt {
+    at: Pos,
+    /// The line it ends on.
+    end: U32,
+    public: Bool,
+    kind: StmtKind,
+}
+
+pub enum StmtKind {
+    /// `let name = value`, or a `var` (`mutable`).
+    Let { name: Str, ty: Option<Type>, value: Expr, mutable: Bool },
+    /// `let (a, b) = value`: names and `_` only.
+    Unpack { pattern: Pattern, value: Expr },
+    /// `let Some(n) = value else { ... }`; `at` is where the pattern is.
+    LetElse { at: Pos, pattern: Pattern, value: Expr, otherwise: List<Stmt> },
+    Type(TypeDef),
+    Trait(TraitDef),
+    Impl(ImplDef),
+    Fn(Function),
+    /// `target = value`, or `target op= value`. The target is a variable, an
+    /// element or a field.
+    Assign { target: Expr, op: Option<Op>, value: Expr },
+    Return(Option<Expr>),
+    Yield(Expr),
+    Break,
+    Continue,
+    Expr(Expr),
+    /// `test "name" { ... }`; `at` is where its block is.
+    Test { name: Str, at: Pos, body: List<Stmt> },
+}
+
+/// `fake Egress { ... }`: apart from the rest of the file.
+pub record Fake { name: Str, at: Pos, end: U32, stmts: List<Stmt> }
+
+/// `T: Show + Eq`: a type parameter, and the traits it must have.
+pub record Generic { name: Str, traits: List<Str> }
+
+pub record TypeDef {
+    name: Str,
+    generics: List<Generic>,
+    body: TypeBody,
+    /// The values of the fields that can be left out.
+    defaults: List<FieldValue>,
+    at: Pos,
+    /// Its bytes of the source.
+    start: U32,
+    end: U32,
+}
+
+pub enum TypeBody {
+    Record(List<FieldDef>),
+    /// A record with a byte layout: where each field is.
+    Layout { fields: List<FieldDef>, places: List<Place>, big_endian: Bool },
+    Class(List<FieldDef>),
+    Resource(List<FieldDef>),
+    Enum(List<CaseDef>),
+}
+
+pub record FieldDef { name: Str, ty: Type, mutable: Bool }
+
+/// A field's bytes in a byte layout.
+pub record Place { start: U64, end: U64 }
+
+pub record CaseDef { name: Str, holds: Holds }
+
+pub enum Holds {
+    Nothing,
+    One(Type),
+    Fields(List<FieldDef>),
+}
+
+pub record TraitDef { name: Str, methods: List<Method>, at: Pos, start: U32, end: U32 }
+
+/// A trait's or an impl's method, and whether it has a body.
+pub record Method { def: Function, has_body: Bool }
+
+pub record ImplDef {
+    trait_name: Str,
+    generics: List<Generic>,
+    target: Str,
+    /// The type's arguments, each one of the type parameters.
+    args: List<Str>,
+    methods: List<Function>,
+    at: Pos,
+    start: U32,
+    end: U32,
+}
+
+pub record Function {
+    /// None for a value, `fn(x) { ... }`. A method's is `Type.name`.
+    name: Option<Str>,
+    receiver: Option<Type>,
+    generics: List<Generic>,
+    params: List<Param>,
+    ret: Option<Type>,
+    symmetric: List<Str>,
+    /// The interfaces that have to be there to call it.
+    requires: List<Named>,
+    body: List<Stmt>,
+    at: Pos,
+    start: U32,
+    end: U32,
+}
+
+pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr> }
+
+pub enum Type {
+    Named { name: Str, args: List<Type> },
+    Fn { params: List<Type>, ret: Option<Type> },
+    Tuple(List<Type>),
+}
+
+/// An expression and where it is: for an operator where that is, for `x.f`
+/// where `f` is, for others where they start.
+pub record Expr { at: Pos, kind: ExprKind }
+
+pub enum ExprKind {
+    Nil,
+    Bool(Bool),
+    Int(Integer),
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    List(List<Expr>),
+    Var(Str),
+    /// One that holds a value is what a Call calls.
+    Case(CaseName),
+    /// A name that is a call's argument or a list's item, and is not a
+    /// parameter's or a loop variable's: if it is a built-in function's, it
+    /// stands for a function that calls it. The rest of the compiler knows
+    /// which those are.
+    Argument(Str),
+    Not(Expr),
+    Negative(Expr),
+    Await(Expr),
+    /// `available Clock`: whether the interface is there.
+    Available(Named),
+    Binary { op: Op, left: Expr, right: Expr },
+    Call { callee: Expr, args: List<Arg> },
+    Method { base: Expr, name: Str, args: List<Arg> },
+    /// With a range as the index, a part of it: `xs[a..b]`.
+    Index { base: Expr, index: Expr },
+    Field { base: Expr, name: Str },
+    Block(List<Stmt>),
+    If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
+    While { cond: Expr, body: List<Stmt> },
+    /// `at` is where the pattern is.
+    WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },
+    For { name: Str, items: Expr, body: List<Stmt> },
+    Fn(Function),
+    Interp(List<Part>),
+    /// `Name { field: value, ..base }`: a record, or a case with named fields.
+    Record { maker: Maker, fields: List<FieldValue>, base: Option<Expr> },
+    Match { subject: Expr, arms: List<Arm>, form: Form },
+    Try(Expr),
+    Tuple(List<Expr>),
+}
+
+/// How a match is written.
+pub enum Form {
+    Match,
+    /// `if let`: an arm for the pattern, and a `_` arm that does nothing.
+    IfLet,
+    /// `if let` with an `else`, which is the `_` arm.
+    IfLetElse,
+}
+
+/// An enum's case, as code names it.
+pub record CaseName {
+    name: Str,
+    /// The enum, if the code says: `Kind.Folder`.
+    owner: Option<Str>,
+    /// Whether it is written as only its name, `None`, as only the prelude's
+    /// enums' can be.
+    bare: Bool,
+}
+
+/// What the `Name` of `Name { ... }` is.
+pub enum Maker {
+    Record(Str),
+    Case(CaseName),
+}
+
+/// An operator between two values.
+pub enum Op {
+    Add, Sub, Mul, Div, Rem,
+    Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual,
+    BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight,
+    And, Or,
+    /// `a..b`.
+    To,
+    /// `a..=b`.
+    Through,
+}
+
+/// A number from -(2^64 - 1) to 2^64 - 1. Zero is not negative.
+pub record Integer { negative: Bool, size: U64 }
+
+/// A call's argument, and the parameter it names, if it does.
+pub record Arg { name: Option<Named>, value: Expr }
+
+/// A name in the code, and where it is.
+pub record Named { at: Pos, name: Str }
+
+pub record FieldValue { name: Str, value: Expr }
+
+/// A piece of a string with code in it.
+pub enum Part {
+    Text(Str),
+    Code(Expr),
+}
+
+pub record Arm { at: Pos, pattern: Pattern, guard: Option<Expr>, body: Expr }
+
+pub enum Pattern {
+    Any,
+    Bind(Str),
+    Int(Integer),
+    Char(Char),
+    Str(Str),
+    Bool(Bool),
+    /// A range of integers, or of characters, by their numbers (`chars`).
+    Range { chars: Bool, start: Option<Integer>, end: Option<Integer>, included: Bool },
+    Case { case: CaseName, inner: Option<Pattern> },
+    /// `Point { x, y: 0, .. }`, and whether it ends in `..`.
+    Fields { maker: Maker, fields: List<FieldPattern>, rest: Bool },
+    Tuple(List<Pattern>),
+    Or(List<Pattern>),
+}
+
+pub record FieldPattern { name: Str, pattern: Pattern }
+
+/// The names it binds, in order (of an Or, as its first pattern has
+/// them).
+pub fn Pattern.names(self) -> List<Str> {
+    match self {
+        .Bind(name) => [name],
+        .Case { inner: Some(inner), .. } => inner.names(),
+        .Tuple(parts) => all_names(parts),
+        .Fields { fields, .. } => all_names(fields.iter().map(fn(f) { f.pattern }).to_list()),
+        .Or(either) => either[0].names(),
+        _ => [],
+    }
+}
+
+fn all_names(patterns: List<Pattern>) -> List<Str> {
+    var names: List<Str> = []
+    for pattern in patterns {
+        for name in pattern.names() {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Whether it is only names and `_`, of a tuple's or a record's parts.
+pub fn Pattern.only_unpacks(self) -> Bool {
+    match self {
+        .Any | .Bind(_) => true,
+        .Tuple(parts) => parts.iter().all(fn(p) { p.only_unpacks() }),
+        .Fields { fields, .. } => fields.iter().all(fn(f) { f.pattern.only_unpacks() }),
+        _ => false,
+    }
+}

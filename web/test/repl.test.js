@@ -27,6 +27,7 @@ test("evaluates and keeps definitions", async () => {
   const r = new Repl(new DirectEngine());
   assert.deepEqual(await r.enter("fn sq(x: Int) -> Int { x * x }"), ["sq : fn(Int) -> Int"]);
   assert.deepEqual(await r.enter("sq(12)"), ["144 : Int"]);
+  assert.deepEqual(await r.enter("1.5 + 2.25"), ["3.75 : Float"]);
   assert.deepEqual(await r.enter('let x: Int = "a"'), ["type error: x should be Int, not Str"]);
 });
 
