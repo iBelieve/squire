@@ -1,7 +1,7 @@
 // The ping app, written in Squire: the caller in cross-component calls. A
 // console app that also uses the pong service (components/pong.sq) and a
 // clock, as its `use` lines say. Init links the two as its graph says
-// (system/demos.graph): a kernel link to a shared pong instance, or a fused
+// (system/demos.sqd): a kernel link to a shared pong instance, or a fused
 // link inside a composed component.
 //
 // `run` shows the calls working, then times many calls of each kind and

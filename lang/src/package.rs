@@ -233,6 +233,27 @@ impl Default for Source {
     }
 }
 
+/// The code of a file of the compiler's own that is added to programs, which
+/// starts at the line `first`. What it defines has names as if it were in a
+/// module `module`: `module/name`.
+pub(crate) fn added(module: &str, text: &str, first: u32) -> Block {
+    let given = crate::front::parse(text, first, false).expect("the compiler's own code parses");
+    let mut given = given.reader(text);
+    let heads = [given.head()];
+    let (block, _) = given.code().expect("the compiler's own code parses");
+    let mut source = Source::from(text);
+    source.files[0].module = module.into();
+    let world = HashSet::new();
+    let mut modules = Modules::new(&source, &heads, &[0], &world);
+    let mut blocks = [block];
+    modules.collect(&blocks);
+    modules.imports();
+    modules.file(0, &mut blocks[0]);
+    assert_eq!(modules.errors, [], "{module}");
+    let [block] = blocks;
+    block
+}
+
 impl From<&str> for Source {
     /// A file on its own.
     fn from(text: &str) -> Source {
@@ -704,10 +725,16 @@ impl Source {
                 _ => 2,
             });
         }
+        let mut block = blocks.remove(0);
+        let package = self.packages.first().map(|p| p.manifest.package.name.as_str());
+        crate::sqd::add(&mut block, package).map_err(|errors| {
+            let placed = |(pos, message)| Diagnostic::new(crate::diag::Kind::Type, pos, message);
+            Wrong::Modules(errors.into_iter().map(placed).collect())
+        })?;
         let exports = matches!(header, Header::Package(..)).then(|| heads.remove(0).exports);
         Ok(Read {
             header,
-            block: blocks.remove(0),
+            block,
             text,
             exports,
             private,
@@ -796,10 +823,13 @@ impl Source {
         block
     }
 
-    /// Whether a line is in the program's own package, not a library's.
+    /// Whether a line is in the program's own package, not a library's, nor
+    /// in what [`crate::sqd`] adds.
     pub fn is_own(&self, line: u32) -> bool {
-        self.line(line)
-            .is_some_and(|(file, _)| self.files[file].package == 0)
+        line < crate::sqd::LINE
+            && self
+                .line(line)
+                .is_some_and(|(file, _)| self.files[file].package == 0)
     }
 
     /// Where a line is, as the person knows it: a file and a line of it.
