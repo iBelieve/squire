@@ -1986,6 +1986,7 @@ impl FnGen {
                     },
                     UnOp::Not => match ty {
                         Ty::Bool => self.emit(I::I32Eqz),
+                        Ty::Mask16 => self.emit(I::V128Not),
                         ty => match ty.width() {
                             Some(width) => ints::not(self, width),
                             None => return Err(format!("! takes a Bool or an integer, not a {ty}")),
@@ -2043,6 +2044,10 @@ impl FnGen {
             Expr::Method(receiver, name, args, chosen) => {
                 coverage::args(args);
                 note(|| coverage::callee(chosen).into());
+                if let Some(n) = super::case_number(c.checker, &e.node) {
+                    self.emit(I::I64Const(n));
+                    return Ok(());
+                }
                 match chosen {
                     Callee::Method(method) if self.filled(c, method, receiver, &args.all())? => {}
                     Callee::Method(method) => self.call_global(c, e, method, Some(receiver), &args.all())?,
@@ -2054,6 +2059,23 @@ impl FnGen {
                         let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
                         let method: Rc<str> = format!("{key}.{name}").into();
                         self.call_global(c, e, &method, Some(receiver), &args.all())?;
+                    }
+                    Callee::Cases(_) => {
+                        let ty = self.ty(e);
+                        self.cases(c, &ty)?;
+                    }
+                    Callee::CaseIndex => {
+                        let ty = self.ty(receiver);
+                        let Lowered::Enum { base, .. } = c.lower(&ty) else {
+                            return Err(format!("{ty} is not an enum"));
+                        };
+                        self.expr(c, receiver)?;
+                        // A case's tag is its index.
+                        self.emit(I::StructGet {
+                            struct_type_index: base,
+                            field_index: 0,
+                        });
+                        self.emit(I::I64ExtendI32U);
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&At<Expr>> = vec![receiver];
@@ -2612,6 +2634,30 @@ impl FnGen {
         Ok(())
     }
 
+    /// A new list, of the type `ty`, of all the cases of the enum it holds,
+    /// none of which holds a value.
+    fn cases(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        let (Ty::List(item), Lowered::List { list, array }) = (ty, c.lower(ty)) else {
+            return Err(format!("{ty} is not a list"));
+        };
+        let Lowered::Enum { cases, .. } = c.lower(item) else {
+            return Err(format!("{item} is not an enum"));
+        };
+        self.emit(I::I32Const(cases.len() as i32));
+        for (name, _) in cases.iter() {
+            self.case(c, name, item, None)?;
+            self.stored(item);
+        }
+        self.emit(I::ArrayNewFixed {
+            array_type_index: array,
+            array_size: cases.len() as u32,
+        });
+        // No loop is walking it yet.
+        self.emit(I::I32Const(0));
+        self.emit(I::StructNew(list));
+        Ok(())
+    }
+
     /// The integer that `e` always is, if the compiler knows it: as the i64
     /// it is held as (a U64's bits).
     fn known_int(&self, c: &Compiler, e: &Expr) -> Option<i64> {
@@ -2622,7 +2668,7 @@ impl FnGen {
                 Some(_) => None,
                 None => c.consts.get(name).copied(),
             },
-            _ => None,
+            _ => super::case_number(c.checker, e),
         }
     }
 
@@ -3656,6 +3702,11 @@ impl FnGen {
                     self.emit(test);
                 }
             },
+            BitAnd | BitOr | BitXor if *ty == Ty::Mask16 => self.emit(match op {
+                BitAnd => I::V128And,
+                BitOr => I::V128Or,
+                _ => I::V128Xor,
+            }),
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
         Ok(())
@@ -3731,6 +3782,10 @@ impl FnGen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
+            Ty::U8x16 | Ty::Mask16 => {
+                self.emit(I::I8x16Eq);
+                self.emit(I::I8x16AllTrue);
+            }
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
@@ -3913,6 +3968,7 @@ pub fn emit_zero(f: &mut FnGen, val: ValType) {
         ValType::I32 => I::I32Const(0),
         ValType::I64 => I::I64Const(0),
         ValType::F64 => I::F64Const(0.0.into()),
+        ValType::V128 => I::V128Const(0),
         ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     });

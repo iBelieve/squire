@@ -13,6 +13,10 @@ pub enum Callee {
     /// A method of a trait, by its own name, of a value whose type is a type
     /// parameter.
     Trait(Str),
+    /// `Side.cases()`: a list of the cases of the enum with this name.
+    Cases(Str),
+    /// `side.index()`: which of its enum's cases it is, from 0.
+    CaseIndex,
 }
 
 /// What a call, or a record, leaves out.

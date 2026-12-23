@@ -1372,9 +1372,9 @@
       (then (return (ref.null $bytes))))
     (local.get $s))
 
-  ;; Fail as `who`, which was to read or write the `size` bytes at `at` in
-  ;; `b`: "u16_be: 2 bytes at 7 are not within the 8 there are".
-  (func $fail_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes))
+  ;; Fail as `who`, which was to read or write the `size` bytes at `at` of the
+  ;; `len` there are: "u16_be: 2 bytes at 7 are not within the 8 there are".
+  (func $fail_place (param $len i32) (param $at i64) (param $size i32) (param $who (ref null $bytes))
     (throw $fail
       (call $concat
         (call $concat
@@ -1387,7 +1387,7 @@
                 (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
               (call $int_to_str (local.get $at)))
             (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
-          (call $int_to_str (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
+          (call $int_to_str (i64.extend_i32_u (local.get $len))))
         (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10)))))
 
   ;; `b.set_bytes(at, from)`. `from` can be `b`.
@@ -1399,7 +1399,7 @@
     (if (i32.or
           (i64.lt_s (local.get $at) (i64.const 0))
           (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
-      (then (call $fail_place (local.get $b) (local.get $at) (local.get $size) (local.get $who))))
+      (then (call $fail_place (struct.get $buf $len (local.get $b)) (local.get $at) (local.get $size) (local.get $who))))
     (array.copy $bytes $bytes
       (struct.get $buf $items (local.get $b))
       (i32.wrap_i64 (local.get $at))
