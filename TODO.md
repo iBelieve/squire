@@ -4,7 +4,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## ext4 in Squire (`lib/ext4`)
 
-- Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
+- Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
+- Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
+- Remove files that Linux left without a name after a crash (its orphans), and finish its fast commits. Such a disk needs `e2fsck` before Squire can write to it.
+- Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
@@ -32,7 +35,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The store (`system/store`)
 
-- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - List deleted files, and bring one back. They stay on the disk for 30 days, but nothing shows them.
@@ -46,7 +49,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
+- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give Bytes `insert`. Only lists have it.
+- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
+- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
@@ -77,7 +83,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
-- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Show when files changed over `sftp`, which the store knows.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.

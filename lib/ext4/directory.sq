@@ -2,6 +2,7 @@
 // crosses from one block to the next. Large folders also have an index by
 // the names' hashes, in blocks that look like empty ones, so that a program
 // that goes through all entries, like this one, need not know of it.
+use @/checksum/{crc32c, sum_without}
 use @/inode/Kind
 
 /// What a folder has: a name, and the inode it is for.
@@ -100,6 +101,106 @@ pub fn check_name(name: Str) -> Result<Nil, Str> {
         return Err("a name has at most {MAX_NAME} bytes")
     }
     Ok(nil)
+}
+
+// With checksums, a block of entries ends with one that looks unused, to
+// programs that do not know of them, and has the block's checksum in place of
+// a name. The rest of this file, but for these few functions, gets blocks
+// without it.
+
+/// The size of that entry, and what stands for its kind.
+pub let TAIL = 12
+let TAIL_KIND = u8(0xde)
+
+/// Whether `block` ends so. A block of an index does not: it has a checksum
+/// elsewhere.
+pub fn has_tail(block: Bytes) -> Bool {
+    let at = block.len() - TAIL
+    block.u32_le(at) == 0 && block.u16_le(at + 4) == u16(TAIL) && block[at + 6] == 0 && block[at + 7] == TAIL_KIND
+}
+
+/// `block`, a whole one, without it.
+pub fn without_tail(block: Bytes) -> Result<Bytes, Str> {
+    let end = block.len() - TAIL
+    var entries = block[0..end]
+    if !has_tail(block) {
+        // The index is in the room of the last entry, which goes on to the
+        // block's end: it gets shorter, as if there was a checksum.
+        let at = index_at(block)
+        let head = Head.from_bytes(block, at)?
+        if at + int(head.size) != block.len() {
+            return damaged()
+        }
+        Head { size: u16(end - at), ..head }.write_to(entries, at)
+    }
+    Ok(entries)
+}
+
+/// `entries`, a block without it, as a whole block. The checksum goes on from
+/// `seed`.
+pub fn with_tail(entries: Bytes, seed: U32) -> Bytes {
+    var tail = bytes(TAIL)
+    Head { inode: 0, size: u16(TAIL), name_length: 0, kind: TAIL_KIND }.write_to(tail, 0)
+    tail.set_le(Head.size(), crc32c(seed, entries))
+    entries + tail
+}
+
+/// Where in `block`, one of an index, the entry starts that has the index in
+/// its room: the first one, or `..` in a folder's first block.
+fn index_at(block: Bytes) -> Int {
+    if block.u32_le(0) == 0 { 0 } else { entry_size(1) }
+}
+
+/// What an index has in a block: how many pairs of numbers there is room for
+/// in it, and how many it has. The first pair is these two themselves.
+record IndexCount le {
+    room: U16 at 0
+    count: U16 at 2
+}
+
+/// The size of a pair, and of the end of an index, which is after its room
+/// and has the checksum in its second half.
+let PAIR = 8
+
+/// Whether `block`, a folder's, has the checksum it should, which goes on
+/// from `seed`.
+pub fn is_sound_folder(block: Bytes, seed: U32) -> Bool {
+    match own_sum(block, seed) {
+        Some((at, sum)) => block.u32_le(at) == sum,
+        None => false,
+    }
+}
+
+/// `block`, a folder's that had one, with its new checksum.
+pub fn with_new_sum(own block: Bytes, seed: U32) -> Bytes {
+    if let Some((at, sum)) = own_sum(block, seed) {
+        block.set_le(at, sum)
+    }
+    block
+}
+
+/// Where in `block`, a folder's, its checksum goes, and what it is; None if
+/// the block makes no sense.
+fn own_sum(block: Bytes, seed: U32) -> Option<(Int, U32)> {
+    let end = block.len() - TAIL
+    if has_tail(block) {
+        return Some((end + Head.size(), crc32c(seed, block[0..end])))
+    }
+    // The index comes after the entry's head, and in the first block after
+    // its name and 8 bytes about the index.
+    let start = index_at(block) + if index_at(block) == 0 { Head.size() } else { entry_size(2) + 8 }
+    match IndexCount.from_bytes(block, start) {
+        Ok(index) => {
+            let used = start + int(index.count) * PAIR
+            let last = start + int(index.room) * PAIR
+            if used > last || last + PAIR > block.len() {
+                return None
+            }
+            let sum = sum_without(crc32c(seed, block[0..used]), block[last..last + PAIR], at: 4, size: 4)
+            Some((last + 4, sum))
+        }
+        Err(_) => None,
+    }
 }
 
 /// How many bytes an entry takes with a name of `length`: entries start at
@@ -223,6 +324,20 @@ test "a block's entries, without itself, its parent and what was deleted" {
     assert_eq(inode_of(block, name: bytes("doc"))?, None)
 }
 
+test "a block's checksum looks like an unused entry" {
+    let entries_only = first_block(inode: 12, parent: 2, size: 64 - TAIL)
+    let whole = with_tail(entries_only, 7)
+    assert_eq(whole.len(), 64)
+    assert_eq(entries(whole)?, [])
+    assert(is_sound_folder(whole, 7) && !is_sound_folder(whole, 8), "its checksum depends on the seed")
+    assert_eq(without_tail(whole)?, entries_only)
+    for at in 0..64 {
+        var wrong = bytes(whole)
+        wrong[at] ^= 1
+        assert(!is_sound_folder(wrong, 7), "a change of byte {at}")
+    }
+}
+
 test "damaged entries are an error, not an endless loop" {
     let damaged = Err("the file system is damaged: a folder's entries make no sense")
     var block = entry(12, "abc", length: 12, code: 1)
@@ -254,7 +369,7 @@ test "entries go where there is room, and leave it to the one before them" {
     let less = remove(block: bytes(two), name: bytes("abcde"))?.unwrap_or(bytes(0))
     assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: .Folder }])
     assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
-    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? != None, "the room is free again")
+    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? is Some(_), "the room is free again")
     // The first entry has none before it.
     var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))?.unwrap_or(bytes(0))
     assert_eq(entries(alone)?, [])

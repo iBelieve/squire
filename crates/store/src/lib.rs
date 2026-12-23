@@ -42,9 +42,9 @@ pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
 use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
-/// writes, 4 KiB blocks, a journal of 16 MiB, and a fixed UUID so that images
-/// are reproducible. Arguments before the image's path (and `-d DIR`, to
-/// fill it).
+/// writes, checksums of its metadata (whole ones take `64bit`), 4 KiB blocks,
+/// a journal of 16 MiB, and a fixed UUID so that images are reproducible.
+/// Arguments before the image's path (and `-d DIR`, to fill it).
 pub const MKE2FS_ARGS: [&str; 14] = [
     "-q",
     "-F",
@@ -55,7 +55,7 @@ pub const MKE2FS_ARGS: [&str; 14] = [
     "-I",
     "256",
     "-O",
-    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize",
+    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,64bit,metadata_csum",
     "-J",
     "size=16",
     "-U",
@@ -318,12 +318,14 @@ impl Store {
         data: &[u8],
         end: Result<(), String>,
     ) -> Result<u32, String> {
-        self.with_file(zone, path, true, |s, file| {
-            let files = s.instance.squire_storage_files().file();
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
             let store = &mut s.store;
             let stream = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
             let end = FutureReader::new(&mut *store, async { wasmtime::error::Ok(end) }).map_err(trapped)?;
-            let call = store.run_concurrent(async |store| files.call_write(store, file, (stream, end)).await);
+            let path = path.to_string();
+            let call =
+                store.run_concurrent(async |store| folders.call_save(store, root, path, (stream, end)).await);
             flat(block_on(call).flatten())
         })
     }

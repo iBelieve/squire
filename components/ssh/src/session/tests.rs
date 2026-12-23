@@ -25,6 +25,8 @@ struct Peer {
     session: Option<ChanHandle>,
     seen: Vec<u8>,
     status: Option<u32>,
+    /// What waits until the server can take it.
+    unsent: Vec<u8>,
 }
 
 fn key(seed: u8) -> SignKey {
@@ -74,6 +76,7 @@ fn peer(keys: Vec<SignKey>, ask: Ask) -> Peer {
         session: None,
         seen: Vec::new(),
         status: None,
+        unsent: Vec::new(),
     }
 }
 
@@ -144,7 +147,7 @@ impl Peer {
 /// Pass what each has to send to the other, until neither has any.
 fn talk(client: &mut Peer, server: &mut Session) -> Result<(), String> {
     // What is on its way: each sends even while the other cannot take more.
-    let (mut to_server, mut to_client) = (Vec::new(), Vec::new());
+    let (mut to_server, mut to_client) = (std::mem::take(&mut client.unsent), Vec::new());
     loop {
         client.step().map_err(|e| format!("client: {e}"))?;
         server.step()?;
@@ -166,6 +169,7 @@ fn talk(client: &mut Peer, server: &mut Session) -> Result<(), String> {
             has_moved = true;
         }
         if !has_moved {
+            client.unsent = to_server;
             return Ok(());
         }
     }
@@ -299,24 +303,50 @@ fn the_only_subsystem_is_sftp() {
     assert_eq!(server.take_requests(), []);
 }
 
-#[test]
-fn files_can_come_faster_than_they_are_saved() {
-    for (ask, max) in [(Ask::Subsystem("sftp"), MAX_FILES_INPUT), (Ask::Shell, MAX_INPUT)] {
-        let (mut client, mut server) = logged_in(ask);
-        let mut sent = 0;
-        let error = loop {
-            let session = client.session.as_ref().unwrap();
-            match client.runner.write_channel(session, ChanData::Normal, &[0; 8192]) {
-                Ok(count) => sent += count,
-                Err(e) => assert!(is_busy(&e)),
-            }
-            if let Err(e) = talk(&mut client, &mut server) {
-                break e;
+/// Send `count` bytes, or until the client has no more room to: how many.
+fn send(client: &mut Peer, server: &mut Session, count: usize) -> Result<usize, String> {
+    let mut sent = 0;
+    while sent < count {
+        let session = client.session.as_ref().unwrap();
+        let part = [7; 8192];
+        let part = &part[..part.len().min(count - sent)];
+        let wrote = match client.runner.write_channel(session, ChanData::Normal, part) {
+            Ok(count) => count,
+            Err(e) => {
+                assert!(is_busy(&e));
+                0
             }
         };
-        assert_eq!(error, "its input is too long");
-        assert!(sent > max && sent <= max + 8192, "{sent} bytes");
+        sent += wrote;
+        talk(client, server)?;
+        if wrote == 0 {
+            break;
+        }
     }
+    Ok(sent)
+}
+
+#[test]
+fn files_can_come_faster_than_they_are_saved() {
+    let (mut client, mut server) = logged_in(Ask::Subsystem("sftp"));
+    let total = 5 * MAX_INPUT;
+    let (mut sent, mut taken) = (0, 0);
+    while taken < total {
+        sent += send(&mut client, &mut server, total - sent).unwrap();
+        let input = server.take_input(0);
+        // The rest waits at the client.
+        assert!(!input.is_empty() && input.len() < MAX_INPUT + 100_000);
+        taken += input.len();
+        talk(&mut client, &mut server).unwrap();
+    }
+    assert_eq!((sent, taken), (total, total));
+}
+
+#[test]
+fn a_script_can_only_be_so_long() {
+    let (mut client, mut server) = logged_in(Ask::Shell);
+    let error = send(&mut client, &mut server, 2 * MAX_INPUT).unwrap_err();
+    assert_eq!(error, "its input is too long");
 }
 
 #[test]

@@ -80,6 +80,11 @@ interface Files {
     /// replaces an empty one.
     fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
 
+    /// Save `data` as the newest version of the file `path` inside it, and
+    /// return the version's number, as `File.write` does. If there is no such
+    /// file, it is made, once all of `data` has come.
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str>
+
     /// Save the newest version of the file `path` as the newest of the file
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more

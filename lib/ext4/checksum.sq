@@ -1,0 +1,109 @@
+// The checksums of the file system's own structures, on disks with the
+// feature for them: CRC-32C, which says nearly always whether a structure
+// is as it was written, and where it belongs. Each goes on from the
+// checksum of what tells the structure from others: the file system's UUID,
+// then, for one, its file's number.
+use @/attributes/{SUM_AT, block_sum}
+use @/directory/is_sound_folder
+use @/extents/is_sound_node
+
+/// The checksum of nothing. (Unlike elsewhere, a finished one is not
+/// inverted, so another can go on from it.)
+pub let NOTHING = u32(0xffff_ffff)
+
+/// What each of 8 bytes adds to the checksum of the bytes after them: 256
+/// numbers for the last of the 8, then as many for the one before it, ...
+let TABLES: List<U32> = tables()
+
+fn tables() -> List<U32> {
+    var all = []
+    for byte in 0..256 {
+        var sum = u32(byte)
+        for _ in 0..8 {
+            sum = sum >> 1 ^ if sum & 1 != 0 { 0x82f6_3b78 } else { 0 }
+        }
+        all.push(sum)
+    }
+    for i in 256..8 * 256 {
+        let before = all[i - 256]
+        all.push(before >> 8 ^ all[int(before & 0xff)])
+    }
+    all
+}
+
+/// The checksum of the bytes `start` is the checksum of, and `data`.
+pub fn crc32c(start: U32, data: Bytes) -> U32 {
+    let tables = TABLES
+    let end = data.len()
+    var sum = start
+    var at = 0
+    while at + 8 <= end {
+        let a = data.u32_le(at) ^ sum
+        let b = data.u32_le(at + 4)
+        sum = tables[int(a & 0xff | 0x700)] ^ tables[int(a >> 8 & 0xff | 0x600)] ^
+            tables[int(a >> 16 & 0xff | 0x500)] ^ tables[int(a >> 24 | 0x400)] ^
+            tables[int(b & 0xff | 0x300)] ^ tables[int(b >> 8 & 0xff | 0x200)] ^
+            tables[int(b >> 16 & 0xff | 0x100)] ^ tables[int(b >> 24)]
+        at += 8
+    }
+    while at < end {
+        sum = sum >> 8 ^ tables[int((sum ^ u32(data[at])) & 0xff)]
+        at += 1
+    }
+    sum
+}
+
+/// What is in a block of the file system's own, to check it or give it its
+/// checksum.
+pub enum Holds {
+    /// Descriptors, or inodes: each has a checksum of its own, which who
+    /// reads it checks.
+    Several,
+    /// A map of what is in use: its checksum is in its group's descriptor.
+    /// `size` is how many of its bytes count.
+    InUse { sum: U32, size: Int, mask: U32 },
+    /// A node of the extents, or entries, of the file whose blocks' checksums
+    /// go on from `seed`.
+    Extents { seed: U32 },
+    Entries { seed: U32 },
+    /// Attributes.
+    Attributes,
+}
+
+/// Whether block `number`, which has `data`, is as it was written, on a file
+/// system whose checksums go on from `start`.
+pub fn Holds.is_sound(self, start: U32, number: Int, data: Bytes) -> Bool {
+    match self {
+        .Several => true,
+        .InUse { sum, size, mask } => crc32c(start, data[0..size]) & mask == sum,
+        .Extents { seed } => is_sound_node(data, seed),
+        .Entries { seed } => is_sound_folder(data, seed),
+        .Attributes => data.u32_le(SUM_AT) == block_sum(start, number, data),
+    }
+}
+
+/// The checksum of `data` with zeros in place of its own checksum, `size`
+/// bytes from byte `at` on.
+pub fn sum_without(start: U32, data: Bytes, at: Int, size: Int) -> U32 {
+    crc32c(crc32c(crc32c(start, data[0..at]), bytes(size)), data[at + size..data.len()])
+}
+
+/// The checksum that those of the blocks and of the inode of file `number`
+/// go on from. Its `generation` tells it from others that had the number.
+pub fn file_seed(start: U32, number: Int, generation: U32) -> U32 {
+    var file = bytes(8)
+    file.set_le(0, u32(number))
+    file.set_le(4, generation)
+    crc32c(start, file)
+}
+
+test "the checksum is CRC-32C" {
+    // The check value that every description of it has, which is inverted.
+    assert_eq(!crc32c(NOTHING, bytes("123456789")), 0xe306_9283)
+    assert_eq(crc32c(NOTHING, bytes(0)), NOTHING)
+    let text = bytes("a text that is longer than two times eight bytes")
+    for i in 0..text.len() {
+        assert_eq(crc32c(crc32c(NOTHING, text[0..i]), text[i..text.len()]), crc32c(NOTHING, text))
+    }
+    assert_eq(sum_without(NOTHING, bytes("ab12cd"), at: 2, size: 2), crc32c(NOTHING, bytes("ab\0\0cd")))
+}

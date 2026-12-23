@@ -25,7 +25,10 @@
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
-use @/files/{Found, copy, create_file, create_folder, entries, labels, look, read, read_all, remove, rename, revert, versions, write, write_all}
+use @/files/{
+    Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
+    remove, rename, revert, versions, write, write_all,
+}
 use @/place/{Place, Zone}
 use @/store/Store
 
@@ -101,6 +104,10 @@ provide squire:storage/Files {
         rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
     }
 
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place.join(path)?, data))?))
+    }
+
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
         Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
     }
@@ -169,7 +176,7 @@ provide squire:storage/Zones {
 
 fn zone(zone: Zone) -> Result<Folder, Str> {
     let place = Place.of(zone)?
-    if look(store()?, place)? == None {
+    if look(store()?, place)? is None {
         create_folder(store()?, place)?
     }
     Ok(Folder { place })

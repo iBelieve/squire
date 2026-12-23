@@ -166,7 +166,7 @@ fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
 pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
     let draft = Draft.new(store)
     let result = await write_draft(store, place, data, draft)
-    if result.is_err() {
+    if result is Err(_) {
         draft.discard(store)
     }
     result
@@ -224,7 +224,7 @@ pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<
 }
 
 fn file_or_new<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
-    if store.find(place.path())? == None { make(store, place) } else { file(store, place) }
+    if store.find(place.path())? is None { make(store, place) } else { file(store, place) }
 }
 
 /// Make version `number` of the file `place` its newest again. Gives the new
