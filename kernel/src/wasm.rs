@@ -244,7 +244,11 @@ impl Platform for Kernel {
     }
 
     fn unix_time(&self) -> u64 {
-        crate::rtc::unix_time()
+        crate::rtc::unix_time(self.now_ns())
+    }
+
+    fn set_unix_time(&self, ns: u64) {
+        crate::rtc::set(ns, self.now_ns());
     }
 
     fn change_power(&self, asker: &str, change: PowerChange) -> Result<(), &'static str> {
