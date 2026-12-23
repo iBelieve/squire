@@ -1,0 +1,21 @@
+package squire:input@0.1.0
+
+/// A keyboard's keys.
+///
+/// A driver serves it, for all keyboards that it has. Every function
+/// returns a result, so that a caller gets an error, not a trap, if the
+/// driver traps.
+interface Keyboard {
+    /// A key pressed, let go of, or held down long enough to repeat.
+    record KeyEvent {
+        /// Which key: its Linux key code (`KEY_A` is 30), which is how
+        /// virtio input devices name keys too.
+        code: U16,
+        /// 1 pressed, 0 let go of, 2 repeated.
+        value: U8,
+    }
+
+    /// The keys that came since the last call, or if none has, those that
+    /// come within `timeout_ns` nanoseconds: none if nothing came by then.
+    async fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
+}

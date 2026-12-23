@@ -14,14 +14,14 @@ let MAX_LINE = 256
 // Erase one character before the cursor: back, over it with a space, back.
 let RUB_OUT = "{char(8)} {char(8)}"
 
-let CTRL_C = 0x03
+pub let CTRL_C = 0x03
 let CTRL_D = 0x04
 let BACKSPACE = 0x08
 let LF = 0x0a
 let CR = 0x0d
-let CTRL_U = 0x15
-let ESC = 0x1b
-let DEL = 0x7f
+pub let CTRL_U = 0x15
+pub let ESC = 0x1b
+pub let DEL = 0x7f
 
 /// What a byte did.
 pub enum Edit {

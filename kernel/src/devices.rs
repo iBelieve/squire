@@ -12,8 +12,12 @@
 //! then `virtio-rng-2` and so on. Their drivers get no registers: the kernel
 //! drives the transport and owns their queues (`squire-virtio`), with DMA
 //! memory from the frame allocator ([`FrameDma`]).
+//!
+//! And a Raspberry Pi 4's USB controller, `usb` (`pcie.rs` finds it), which
+//! the kernel drives too (`squire-usb`).
 
-use crate::{frame, gic, output};
+use crate::uncached::UncachedDma;
+use crate::{frame, gic, output, pcie};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -123,7 +127,7 @@ fn uart_device(uart: &Uart, signal: &'static Signal) -> &'static Device {
     )))
 }
 
-/// Every device, for init: the UART, then the virtio devices.
+/// Every device, for init: the UART, the virtio devices, the USB controller.
 static DEVICES: Once<Vec<&'static Device>> = Once::new();
 
 /// The devices' interrupts, and the signal each raises.
@@ -205,9 +209,9 @@ unsafe impl Dma for FrameDma {
     }
 }
 
-/// Find the devices init can hand out: the UART, and the virtio devices in
-/// the device tree that a driver component may have (see
-/// [`squire_virtio::driver_may_have`]). Call once, with the heap up.
+/// Find the devices init can hand out: the UART, the virtio devices in the
+/// device tree that a driver component may have (see
+/// [`squire_virtio::driver_may_have`]), and the USB controller. Call once, with the heap up.
 pub fn init(machine: &Machine) {
     let mut devices: Vec<&'static Device> = Vec::new();
     let mut irqs: Vec<(u32, &'static Signal)> = Vec::new();
@@ -265,6 +269,26 @@ pub fn init(machine: &Machine) {
         println!("virtio: {} at {:#x}, interrupt {}", device.name, base, slot.intid);
         devices.push(device);
         irqs.push((slot.intid, signal));
+    }
+    if let Some(pcie) = &machine.pcie {
+        match pcie::init(machine, pcie) {
+            Ok(registers) => {
+                println!("usb: a controller, interrupt {}", pcie.intid);
+                let signal = Box::leak(Box::new(Signal::new()));
+                devices.push(Box::leak(Box::new(Device::new(
+                    "usb",
+                    &["usb:xhci"],
+                    Kind::Usb {
+                        registers: Box::leak(Box::new(registers)),
+                        dma: &UncachedDma,
+                    },
+                    Box::leak(Box::new(GicLine(pcie.intid))),
+                    signal,
+                ))));
+                irqs.push((pcie.intid, signal));
+            }
+            Err(e) => println!("usb: {e}"),
+        }
     }
     IRQS.call_once(|| irqs);
     DEVICES.call_once(|| devices);

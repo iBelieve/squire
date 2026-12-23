@@ -1,7 +1,7 @@
 // The shell: the commands behind a prompt.
 //
 // It serves shells (system/shells.sq) to whoever has a terminal: the serial
-// port's (system/terminal.sq), or the SSH server. Each of those gets an
+// port's (system/terminal), or the SSH server. Each of those gets an
 // instance of its own. What its `use` lines, and those of its other files,
 // name is what its commands reach, which the build links it to
 // (system/boot.sqd). It echoes what is typed, edits the line

@@ -58,8 +58,8 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES,
-    WALL_CLOCK,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, TIMER, USB_HOST, VIRTIO_DEVICE,
+    VIRTIO_TYPES, WALL_CLOCK,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -464,6 +464,7 @@ fn is_version_of(interface: &str, unversioned: &str) -> bool {
 fn device_name(id: &str) -> Option<String> {
     match id {
         "dt:arm,pl011" => Some("uart".into()),
+        "usb:xhci" => Some("usb".into()),
         _ => id.strip_prefix("virtio:").map(|kind| format!("virtio-{kind}")),
     }
 }
@@ -819,7 +820,11 @@ impl<'a> Linker<'a> {
         let interface = import.interface.as_str();
         let short = squire_name(interface);
 
-        for (device, types) in [(DEVICE, DEVICE_TYPES), (VIRTIO_DEVICE, VIRTIO_TYPES)] {
+        for (device, types) in [
+            (DEVICE, &DEVICE_TYPES[..]),
+            (VIRTIO_DEVICE, &VIRTIO_TYPES),
+            (USB_HOST, &[]),
+        ] {
             // The types of a device's resources come with the device.
             if types.contains(&interface) && component.imports.iter().any(|i| i.interface == device) {
                 return Ok(None);
@@ -1713,7 +1718,7 @@ instance ssh {
         let mut known = [
             &KERNEL[..],
             &KERNEL_RESTRICTED,
-            &[DEVICE, VIRTIO_DEVICE],
+            &[DEVICE, VIRTIO_DEVICE, USB_HOST],
             &DEVICE_TYPES,
             &VIRTIO_TYPES,
         ]

@@ -34,13 +34,18 @@ impl Frames {
 
 static FRAMES: Mutex<Option<Frames>> = Mutex::new(None);
 
+/// Where the kernel itself is.
+pub fn kernel_image() -> Range<usize> {
+    (&raw const __kernel_start as usize)..(&raw const __kernel_end as usize)
+}
+
 pub fn init(machine: &Machine) {
     let ram = machine.ram.as_slice();
     let (base, end) = (ram[0].start, ram[ram.len() - 1].end);
     let frames = (end - base) / FRAME_SIZE;
 
     let mut taken = machine.reserved.clone();
-    taken.insert((&raw const __kernel_start as usize)..(&raw const __kernel_end as usize));
+    taken.insert(kernel_image());
     let word_count = FrameBitmap::words_needed(frames);
     let storage = machine
         .ram

@@ -22,6 +22,7 @@ spin = { version = "0.12", default-features = false, features = ["spin_mutex", "
 squire-engine.workspace = true
 squire-runtime.workspace = true
 squire-sched.workspace = true
+squire-usb.workspace = true
 squire-virtio.workspace = true
 # custom-native-signals: Winch's code raises traps by faulting, and the
 # kernel hands the faults to Wasmtime (`wasmtime_init_traps`).

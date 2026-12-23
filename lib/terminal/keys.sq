@@ -1,0 +1,147 @@
+// What a terminal sends for each key: a US keyboard's layout.
+use @/editor/{CTRL_C, CTRL_U, DEL, ESC}
+
+// Keys, by their Linux codes.
+let KEY_ESC = 1
+let KEY_BACKSPACE = 14
+let KEY_TAB = 15
+let KEY_ENTER = 28
+let KEY_LEFTCTRL = 29
+let KEY_LEFTSHIFT = 42
+let KEY_RIGHTSHIFT = 54
+let KEY_LEFTALT = 56
+let KEY_CAPSLOCK = 58
+let KEY_KPENTER = 96
+let KEY_RIGHTCTRL = 97
+let KEY_RIGHTALT = 100
+
+let MODIFIERS = [KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT]
+
+// A row of keys, by its first code: alone, and with Shift.
+record KeyRow { first: Int, plain: Str, shifted: Str }
+
+let ROWS = [
+    KeyRow { first: 2, plain: "1234567890-=", shifted: "!@#$%^&*()_+" },
+    KeyRow { first: 16, plain: "qwertyuiop[]", shifted: "QWERTYUIOP{{}}" },
+    KeyRow { first: 30, plain: "asdfghjkl;'`", shifted: "ASDFGHJKL:\"~" },
+    KeyRow { first: 43, plain: "\\zxcvbnm,./", shifted: "|ZXCVBNM<>?" },
+    KeyRow { first: 57, plain: " ", shifted: " " },
+    // The keypad, without Num Lock's other half.
+    KeyRow { first: 55, plain: "*", shifted: "*" },
+    KeyRow { first: 71, plain: "789-456+1230.", shifted: "789-456+1230." },
+    KeyRow { first: 98, plain: "/", shifted: "/" },
+]
+
+// Keys that send an escape sequence: ESC [ and this. The arrows, Home, End
+// and Delete.
+let SEQUENCES = [(103, "A"), (108, "B"), (106, "C"), (105, "D"), (102, "H"), (107, "F"), (111, "3~")]
+
+/// A keyboard, as far as a terminal cares: which modifiers are down.
+pub class Keys {
+    var held: Set<Int>,
+    var caps_lock: Bool,
+}
+
+pub fn Keys.new() -> Keys {
+    Keys { held: Set.new(), caps_lock: false }
+}
+
+/// The key with the Linux code `code` was pressed (`value` 1), repeats (2)
+/// or was let go of (0): what a terminal sends then.
+pub fn Keys.key(self, code: Int, value: Int) -> Str {
+    let is_down = value != 0
+    if MODIFIERS.contains(code) {
+        if is_down {
+            self.held.insert(code)
+        } else {
+            let _ = self.held.remove(code)
+        }
+    } else if code == KEY_CAPSLOCK && value == 1 {
+        self.caps_lock = !self.caps_lock
+    }
+    let typed = if is_down { self.typed(code) } else { "" }
+    // For a key with Alt, a terminal sends ESC first.
+    if typed != "" && self.has(KEY_LEFTALT, KEY_RIGHTALT) { "{char(ESC)}{typed}" } else { typed }
+}
+
+// Whether one of these two modifiers is down, the left or the right.
+fn Keys.has(self, left: Int, right: Int) -> Bool symmetric(left, right) {
+    self.held.contains(left) || self.held.contains(right)
+}
+
+// What the key sends with the modifiers that are down, but for Alt.
+fn Keys.typed(self, code: Int) -> Str {
+    if code == KEY_ENTER || code == KEY_KPENTER {
+        return "\r"
+    }
+    if code == KEY_BACKSPACE {
+        return "{char(DEL)}"
+    }
+    if code == KEY_TAB {
+        return "\t"
+    }
+    if code == KEY_ESC {
+        return "{char(ESC)}"
+    }
+    for (key, sequence) in SEQUENCES {
+        if key == code {
+            return "{char(ESC)}[{sequence}"
+        }
+    }
+    for row in ROWS {
+        let at = code - row.first
+        if at >= 0 && at < row.plain.byte_len() {
+            let plain = int(bytes(row.plain)[at])
+            let is_letter = char(plain).is_ascii_lowercase()
+            let is_shifted = self.has(KEY_LEFTSHIFT, KEY_RIGHTSHIFT) != (is_letter && self.caps_lock)
+            let sent = if is_shifted { int(bytes(row.shifted)[at]) } else { plain }
+            // Ctrl keeps the lowest 5 bits: Ctrl-C is 3.
+            let is_control = self.has(KEY_LEFTCTRL, KEY_RIGHTCTRL) && (is_letter || sent >= 0x40 && sent < 0x60)
+            return "{char(if is_control { sent & 0x1f } else { sent })}"
+        }
+    }
+    ""
+}
+
+// What the terminal gets when these keys are pressed, one after the other,
+// and let go of in the end.
+fn press(keys: Keys, codes: List<Int>) -> Str {
+    let typed = codes.iter().map(fn(code) { keys.key(code, value: 1) }).to_list().join("")
+    for code in codes {
+        assert_eq(keys.key(code, value: 0), "")
+    }
+    typed
+}
+
+test "keys send their characters, and with Shift the others" {
+    let keys = Keys()
+    assert_eq(press(keys, [30, 57, 2, 53, 86]), "a 1/")
+    assert_eq(press(keys, [KEY_LEFTSHIFT, 30, 2, 26, 41]), "A!{{~")
+    assert_eq(press(keys, [30]), "a")
+    // One Shift is still down when the other goes.
+    assert_eq(keys.key(code: KEY_LEFTSHIFT, value: 1), "")
+    assert_eq(press(keys, [KEY_RIGHTSHIFT, 30]), "A")
+    assert_eq(keys.key(code: 31, value: 1), "S")
+}
+
+test "Caps Lock is for letters only, and Shift undoes it" {
+    let keys = Keys()
+    assert_eq(press(keys, [KEY_CAPSLOCK, 30, 2]), "A1")
+    assert_eq(press(keys, [KEY_LEFTSHIFT, 30, 2]), "a!")
+    assert_eq(press(keys, [KEY_CAPSLOCK, 30]), "a")
+}
+
+test "a key that is held sends again" {
+    let keys = Keys()
+    assert_eq(keys.key(code: 30, value: 1), "a")
+    assert_eq(keys.key(code: 30, value: 2), "a")
+    assert_eq(keys.key(code: 30, value: 0), "")
+}
+
+test "keys send what the line editor knows" {
+    let esc = char(ESC)
+    assert_eq(press(Keys(), [30, KEY_BACKSPACE, KEY_ENTER, KEY_KPENTER]), "a{char(DEL)}\r\r")
+    assert_eq(press(Keys(), [KEY_LEFTCTRL, 46, 22]), "{char(CTRL_C)}{char(CTRL_U)}")
+    assert_eq(press(Keys(), [103, 111]), "{esc}[A{esc}[3~")
+    assert_eq(press(Keys(), [KEY_LEFTALT, 45]), "{esc}x")
+}

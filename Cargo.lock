@@ -2058,6 +2058,7 @@ dependencies = [
  "squire-engine",
  "squire-runtime",
  "squire-sched",
+ "squire-usb",
  "squire-virtio",
  "wasmtime",
 ]
@@ -2109,6 +2110,7 @@ dependencies = [
  "squire-link",
  "squire-optional",
  "squire-sched",
+ "squire-usb",
  "squire-virtio",
  "wasmparser 0.264.0",
  "wasmtime",
@@ -2130,6 +2132,13 @@ dependencies = [
  "rustix",
  "squire-engine",
  "wasmtime",
+]
+
+[[package]]
+name = "squire-usb"
+version = "0.1.0"
+dependencies = [
+ "squire-virtio",
 ]
 
 [[package]]

@@ -25,11 +25,13 @@ interface mmio {
 /// A device's interrupt line.
 interface irq {
   resource line {
-    /// Wait for the interrupt. The kernel unmasks the line while the driver
+    /// Wait for the interrupt, for `timeout-ns` nanoseconds at most, and
+    /// return whether it came. The kernel unmasks the line while the driver
     /// waits, and masks it again when it fires, so the driver handles what
     /// caused it (for a level-triggered line, makes the device lower it)
-    /// before it waits again. Other tasks run meanwhile.
-    wait: func();
+    /// before it waits again. The driver runs meanwhile, but only one wait
+    /// for a device can be under way: another traps.
+    wait-up-to: async func(timeout-ns: u64) -> bool;
   }
 }
 

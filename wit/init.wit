@@ -43,7 +43,8 @@ interface kernel {
     built-in,
     /// The kernel, with the device of this name, such as `uart`: for a
     /// driver's `squire:hw/device` import, or its `squire:virtio/device`
-    /// import for a virtio device such as `virtio-rng`. The import has to say
+    /// import for a virtio device such as `virtio-rng`, or its
+    /// `squire:usb/host` import for a USB controller. The import has to say
     /// it is for that device, by one of its IDs (see `squire:virtio/device`).
     /// A device has one driver at a time: an instance holds it from its start
     /// until it is gone. If the machine has no such device, the instance is
@@ -160,6 +161,7 @@ world capabilities {
   import squire:clock/wall-clock@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
+  import squire:usb/host@0.1.0;
   import squire:launch/launcher@0.1.0;
   import squire:power/power@0.1.0;
 }

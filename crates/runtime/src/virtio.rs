@@ -23,14 +23,10 @@
 use crate::Guest;
 use crate::capabilities::named_imports::squire::virtio::device;
 use crate::capabilities::squire::virtio::{dma, virtqueue};
-use crate::devices::{Device, Kind, Slot};
+use crate::devices::{Device, Kind, Slot, Waiting};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::Poll;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
@@ -64,7 +60,7 @@ impl Guest {
         let device = self.device(slot)?;
         match device.kind {
             Kind::Virtio { io, dma, .. } => Ok((device, io, dma)),
-            Kind::Registers { .. } => bail!("{} is not a virtio device", device.name),
+            _ => bail!("{} is not a virtio device", device.name),
         }
     }
 
@@ -164,7 +160,7 @@ impl dma::Host for Guest {
         // go to any of the driver's.
         let dma = self.devices.iter().find_map(|claim| match claim.device.kind {
             Kind::Virtio { dma, .. } => Some(dma),
-            Kind::Registers { .. } => None,
+            _ => None,
         });
         let Some(dma) = dma else {
             bail!("{} has no virtio device", self.name);
@@ -308,42 +304,7 @@ impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
             if used.is_some() || scheduler.now_ns() >= deadline {
                 return Ok(used);
             }
-            let mut wait = core::pin::pin!(scheduler.wait(device.irq));
-            let mut sleep = core::pin::pin!(scheduler.sleep_until(deadline));
-            device.interrupt.unmask();
-            core::future::poll_fn(|cx| {
-                if wait.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
+            device.interrupted_by(&scheduler, deadline).await;
         }
-    }
-}
-
-/// A `wait` or `wait-up-to` under way. When it ends, or the driver goes, the line is
-/// masked: nobody listens to it.
-struct Waiting {
-    device: &'static Device,
-    waiting: Arc<AtomicBool>,
-}
-
-impl Waiting {
-    /// Fails if there is one for the device: two would mask the line for
-    /// each other.
-    fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
-        if waiting.swap(true, Ordering::AcqRel) {
-            bail!("a wait for {} is under way already", device.name);
-        }
-        Ok(Waiting { device, waiting })
-    }
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        self.device.interrupt.mask();
-        self.waiting.store(false, Ordering::Release);
     }
 }

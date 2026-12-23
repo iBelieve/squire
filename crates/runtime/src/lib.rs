@@ -59,6 +59,7 @@ mod output;
 pub mod precompiled;
 pub mod shared;
 mod table;
+pub mod usb;
 pub mod virtio;
 
 pub use compiler::Engines;
@@ -94,6 +95,7 @@ mod capabilities {
             "../../wit/clock.wit",
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
+            "../../wit/usb.wit",
             "../../wit/launch.wit",
             "../../wit/power.wit",
             "../../wit/init.wit",
@@ -104,12 +106,14 @@ mod capabilities {
         named_imports: {
             "squire:hw/device": crate::devices::Slot,
             "squire:virtio/device": crate::devices::Slot,
+            "squire:usb/host": crate::devices::Slot,
         },
         imports: {
             "squire:clock/timer.wait-for": trappable,
-            "squire:hw/irq.[method]line.wait": async | trappable,
+            "squire:hw/irq.[method]line.wait-up-to": trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
+            "squire:usb/host": async | trappable,
             "squire:launch/launcher.[method]instance.output": trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
@@ -237,6 +241,10 @@ pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 pub const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
 const DMA: &str = "squire:virtio/dma@0.1.0";
 const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
+
+/// The USB host interface, which the kernel provides with a USB controller.
+/// It hands out no resources.
+pub const USB_HOST: &str = "squire:usb/host@0.1.0";
 
 /// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
 /// that it stays stopped: a component that traps whenever it starts would
@@ -533,7 +541,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
-        DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
+        DEVICE | VIRTIO_DEVICE | USB_HOST => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
         }
@@ -578,18 +586,20 @@ fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
 }
 
 /// Link the import `name`, of `interface`, to the device in `slot` of the
-/// guest's, in `linker`: `squire:hw/device` or `squire:virtio/device`.
+/// guest's, in `linker`: `squire:hw/device`, `squire:virtio/device` or
+/// `squire:usb/host`.
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
     interface: &str,
     slot: devices::Slot,
 ) -> Result<()> {
-    use capabilities::named_imports::squire::{hw, virtio};
+    use capabilities::named_imports::squire::{hw, usb, virtio};
     let linker = &mut linker.instance(name)?;
     match interface {
         DEVICE => hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
         VIRTIO_DEVICE => virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        USB_HOST => usb::host::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
         _ => bail!("no device provides {interface}"),
     }
 }

@@ -124,6 +124,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 
+## USB
+
+- Attach a USB device again after its endpoint failed. It has to be plugged in again now.
+- Keyboard layouts other than the US one, and Num Lock: the keypad always types digits.
+- Turn on a keyboard's lights, such as the one for Caps Lock.
+- Bulk transfers, which USB disks and network cards need. The kernel's USB core has only control requests and interrupt endpoints that send.
+
 ## System
 
 - Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.

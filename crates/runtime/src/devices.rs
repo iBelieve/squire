@@ -2,15 +2,16 @@
 //! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component the
 //! composition graph links to the device, or a virtio device, as
 //! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
-//! in charge of its queues and memory (see [`crate::virtio`]).
+//! in charge of its queues and memory (see [`crate::virtio`]). Or a USB
+//! host controller, as `squire:usb/host` (see [`crate::usb`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
 //! [`Interrupt`]). This module checks what a driver asks for against the
 //! device's [`Register`] list first: a driver can touch only those
 //! registers, and write only the bits of them that the list allows. A
-//! driver that tries more traps, and the kernel is none the worse. A virtio
-//! driver gets no registers at all.
+//! driver that tries more traps, and the kernel is none the worse. Drivers
+//! of the other kinds get no registers at all.
 //!
 //! [`Platform::devices`]: crate::Platform::devices
 
@@ -20,10 +21,13 @@ use crate::{Guest, Platform};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
-use squire_sched::Signal;
+use core::task::Poll;
+use squire_sched::{Handle, Signal};
+use squire_usb::Controller;
 use squire_virtio::{Dma, Mmio, Session};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// Access to a device's registers, which only the platform can do.
@@ -77,6 +81,14 @@ pub enum Kind {
         /// Where its queues and its driver's buffers come from.
         dma: &'static dyn Dma,
     },
+    /// A USB host controller, through `squire:usb/host`: the kernel drives
+    /// it, and the driver gets the devices plugged into it.
+    Usb {
+        /// Its registers, which only the kernel touches.
+        registers: &'static dyn squire_usb::Registers,
+        /// Where its rings and the data of its transfers go.
+        dma: &'static dyn Dma,
+    },
 }
 
 /// A device that a driver can be given.
@@ -119,6 +131,7 @@ impl Device {
         match self.kind {
             Kind::Registers { .. } => crate::DEVICE,
             Kind::Virtio { .. } => crate::VIRTIO_DEVICE,
+            Kind::Usb { .. } => crate::USB_HOST,
         }
     }
 
@@ -154,12 +167,63 @@ impl Device {
     fn io(&self) -> Result<&'static dyn DeviceIo> {
         match self.kind {
             Kind::Registers { io, .. } => Ok(io),
-            Kind::Virtio { .. } => bail!(
-                "{} is a virtio device, with no registers for its driver",
-                self.name
-            ),
+            Kind::Virtio { .. } | Kind::Usb { .. } => {
+                bail!("{} has no registers for its driver", self.name)
+            }
         }
     }
+
+    /// Wait for its interrupt, until `deadline` at the latest. Returns
+    /// whether it came. The line is unmasked only meanwhile.
+    pub(crate) async fn interrupted_by(&self, scheduler: &Handle, deadline: u64) -> bool {
+        let mut wait = core::pin::pin!(scheduler.wait(self.irq));
+        let mut sleep = core::pin::pin!(scheduler.sleep_until(deadline));
+        self.interrupt.unmask();
+        let interrupted = core::future::poll_fn(|cx| {
+            if wait.as_mut().poll(cx).is_ready() {
+                Poll::Ready(true)
+            } else if sleep.as_mut().poll(cx).is_ready() {
+                Poll::Ready(false)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if !interrupted {
+            self.interrupt.mask();
+        }
+        interrupted
+    }
+}
+
+/// A wait for a device's interrupt under way. When it ends, or the driver
+/// goes, the line is masked: nobody listens to it.
+pub(crate) struct Waiting {
+    device: &'static Device,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Waiting {
+    /// Fails if there is one for the device: two would mask the line for
+    /// each other.
+    pub(crate) fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
+        if waiting.swap(true, Ordering::AcqRel) {
+            bail!("a wait for {} is under way already", device.name);
+        }
+        Ok(Waiting { device, waiting })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.device.interrupt.mask();
+        self.waiting.store(false, Ordering::Release);
+    }
+}
+
+/// Whether `interface` is one that a device provides ([`Device::interface`]).
+pub(crate) fn is_a_device(interface: &str) -> bool {
+    [crate::DEVICE, crate::VIRTIO_DEVICE, crate::USB_HOST].contains(&interface)
 }
 
 /// The interfaces of the resources that `interface`, a device's (see
@@ -183,7 +247,9 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
-    /// Whether a `wait-up-to` for it is under way.
+    /// The USB controller, likewise.
+    pub(crate) controller: Option<Controller>,
+    /// Whether a wait for its interrupt is under way.
     pub(crate) waiting: Arc<AtomicBool>,
 }
 
@@ -204,6 +270,7 @@ impl Claim {
             device,
             platform,
             session: None,
+            controller: None,
             waiting: Arc::default(),
         })
     }
@@ -221,6 +288,14 @@ impl Drop for Claim {
             crate::log!(
                 self.platform,
                 "wasm: reset {} as its driver went (requests in flight: {in_flight})",
+                self.device.name
+            );
+        }
+        if let Some(controller) = self.controller.take() {
+            drop(controller);
+            crate::log!(
+                self.platform,
+                "wasm: reset {} as its driver went",
                 self.device.name
             );
         }
@@ -337,19 +412,26 @@ impl mmio::HostRegisters for Guest {
 impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
-    /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal. If the driver is gone meanwhile, the claim masks
-    /// the line again.
-    async fn wait(&mut self, line: Resource<Line>) -> Result<()> {
-        let device = self.device(Slot(line.rep()))?;
-        let wait = self.scheduler.wait(device.irq);
-        device.interrupt.unmask();
-        wait.await;
-        Ok(())
-    }
-
     fn drop(&mut self, _: Resource<Line>) -> Result<()> {
         Ok(())
+    }
+}
+
+impl<T> irq::HostLineWithStore<T> for HasSelf<Guest> {
+    /// Unmask the line and wait for the platform's interrupt handler to
+    /// raise its signal, or for the time to pass. The driver runs meanwhile,
+    /// so it holds none of the driver's state while it waits.
+    async fn wait_up_to(accessor: &Accessor<T, Self>, line: Resource<Line>, timeout_ns: u64) -> Result<bool> {
+        let slot = Slot(line.rep());
+        let (device, scheduler, waiting) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let device = guest.device(slot)?;
+            let waiting = guest.devices[slot.0 as usize].waiting.clone();
+            Ok((device, guest.scheduler.clone(), waiting))
+        })?;
+        let _waiting = Waiting::start(device, waiting)?;
+        let deadline = scheduler.now_ns().saturating_add(timeout_ns);
+        Ok(device.interrupted_by(&scheduler, deadline).await)
     }
 }
 

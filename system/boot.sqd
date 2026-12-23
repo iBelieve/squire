@@ -24,6 +24,14 @@ instance store {
     link "wall-clock" { from: .Kernel }
 }
 
+instance "usb-keyboard" {
+    component: "services/terminal/drivers/usb-keyboard.wasm"
+    restart: true
+    link clock { from: .Kernel }
+    link console { from: .Kernel }
+    link host { from: .Device("usb") }
+}
+
 instance pl011 {
     component: "services/terminal/drivers/pl011.wasm"
     restart: true
@@ -108,6 +116,7 @@ instance "terminal-shell" {
 instance terminal {
     component: "services/terminal/terminal.wasm"
     link console { from: .Kernel }
+    link keyboard { from: .Instance("usb-keyboard") }
     link port { from: .Instance("pl011") }
     link shells { from: .Instance("terminal-shell") }
     run { background: true }

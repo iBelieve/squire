@@ -46,8 +46,10 @@ mod frame;
 mod framebuffer;
 mod gic;
 mod heap;
+mod mailbox;
 mod mmu;
 mod panic;
+mod pcie;
 mod power;
 mod power_button;
 mod psci;
@@ -55,6 +57,7 @@ mod restart;
 mod rtc;
 mod timer;
 mod uart;
+mod uncached;
 mod wasm;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -82,7 +85,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     if let Some(uart) = machine::uart(&tree) {
         output::init_uart(&uart);
     }
-    let machine = Machine::new(tree, dtb_ptr);
+    let mut machine = Machine::new(tree, dtb_ptr);
+    machine.set_uncached_apart(frame::kernel_image(), uncached::SIZE);
+    let machine = machine;
     // Nothing else can print, or take a lock, before the MMU is on (`output.rs`).
     let framebuffer = framebuffer::init(&machine);
     mmu::init(&machine, framebuffer.as_ref().map(|f| f.memory()));
@@ -120,6 +125,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     }
 
     frame::init(&machine);
+    if let Some(memory) = &machine.uncached {
+        uncached::init(memory);
+    }
     frame::self_test();
     heap::init();
     {

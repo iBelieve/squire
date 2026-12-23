@@ -8,6 +8,7 @@ members = [
     "crates/optional",
     "crates/runtime",
     "crates/sched",
+    "crates/usb",
     "crates/virtio",
     "crates/store",
     "components/compiler",
@@ -50,6 +51,7 @@ squire-link = { path = "crates/link" }
 squire-optional = { path = "crates/optional" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
+squire-usb = { path = "crates/usb" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
 

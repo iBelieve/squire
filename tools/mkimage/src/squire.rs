@@ -319,6 +319,7 @@ mod tests {
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
             "drivers/virtio-blk.sq",
+            "drivers/usb-keyboard.sq",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =

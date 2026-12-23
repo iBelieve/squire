@@ -1,0 +1,122 @@
+package squire:usb@0.1.0;
+
+/// A USB host controller, as the kernel hands it to its driver: init's graph
+/// links this import to the kernel with the controller's name (`host <-
+/// kernel usb`). The controller has one driver at a time, for everything
+/// that is plugged into it.
+///
+/// The import says that it is for a USB host controller:
+/// `@external-id("usb:xhci")` in WIT, `use squire:usb/Host for "usb:xhci"`
+/// in Squire. The next line has the Squire compiler refuse an import
+/// without an ID:
+///
+/// needs-id: usb:xhci
+///
+/// The kernel drives the controller itself, and owns all memory that the
+/// controller reads and writes. The driver never learns an address: it
+/// names a device by the number that `attach` gives it, and data goes back
+/// and forth as copies. The rest of USB is the driver's: finding what is
+/// plugged in, hubs, descriptors, and what a device's reports mean. When the
+/// driver is gone, the kernel resets the controller before it frees the
+/// memory.
+///
+/// Every function that returns a result gives a message as the error, such
+/// as when a device is pulled out while it is asked something. All of them
+/// but `start` fail before `start`.
+interface host {
+  /// How fast a device talks: 12 Mbit/s, 1.5 Mbit/s, 480 Mbit/s, or 5
+  /// Gbit/s and more.
+  enum speed {
+    full,
+    low,
+    high,
+    super,
+  }
+
+  /// A control request, as in its setup packet (USB 2.0, 9.3), but for the
+  /// direction and the length, which follow from what is asked.
+  record control {
+    /// `bmRequestType`, without the direction.
+    kind: u8,
+    /// `bRequest`.
+    request: u8,
+    value: u16,
+    index: u16,
+  }
+
+  /// An interrupt endpoint, which a device sends reports on.
+  record endpoint {
+    /// Its number, 1 to 15, without the direction.
+    number: u8,
+    /// `wMaxPacketSize` and `bInterval`, as in its descriptor.
+    max-packet: u16,
+    interval: u8,
+  }
+
+  /// What the controller has to know about a device that is a hub.
+  record hub {
+    ports: u8,
+    /// Its transaction translator's think time, 0 to 3, as in its
+    /// descriptor.
+    think-time: u8,
+  }
+
+  /// What a device's endpoint sent.
+  record report {
+    device: u8,
+    endpoint: u8,
+    data: list<u8>,
+  }
+
+  /// Why a device's endpoint sends no more, until the device is attached
+  /// again.
+  record failure {
+    device: u8,
+    endpoint: u8,
+    error: string,
+  }
+
+  variant event {
+    /// Something was plugged into this port of the controller, or pulled
+    /// out.
+    port-changed(u8),
+    reported(report),
+    failed(failure),
+  }
+
+  /// Reset the controller and start it, and return how many ports it has,
+  /// which are numbered from 1. The first events are for those with
+  /// something plugged in. Once per driver.
+  start: func() -> result<u8, string>;
+
+  /// Whether something is plugged into a port of the controller.
+  connected: func(port: u8) -> result<bool, string>;
+
+  /// Reset what is plugged into a port of the controller, so that it can be
+  /// attached, and find how fast it talks.
+  reset-port: func(port: u8) -> result<speed, string>;
+
+  /// Give the device that was just reset an address, and return its number.
+  /// It is on this port of `hub`, a device, or if none, of the controller.
+  attach: func(hub: option<u8>, port: u8, speed: speed) -> result<u8, string>;
+
+  /// Forget a device that was pulled out. Those behind it, if it is a hub,
+  /// have to be detached first.
+  detach: func(device: u8) -> result<_, string>;
+
+  /// Send a request for `len` bytes, at most 4096, and return what comes,
+  /// which can be less.
+  request-in: func(device: u8, control: control, len: u16) -> result<list<u8>, string>;
+
+  /// Send a request with `data`, at most 4096 bytes, or none.
+  request-out: func(device: u8, control: control, data: list<u8>) -> result<_, string>;
+
+  /// Choose the device's configuration `value` (from its descriptor), and
+  /// start reading `endpoints`, whose reports come as events. Once per
+  /// device.
+  configure: func(device: u8, value: u8, endpoints: list<endpoint>, hub: option<hub>) -> result<_, string>;
+
+  /// Wait for the next event, for `timeout-ns` nanoseconds at most: none if
+  /// nothing happened by then.
+  next-event: func(timeout-ns: u64) -> result<option<event>, string>;
+}

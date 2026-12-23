@@ -129,8 +129,9 @@ squire_files=(
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
     services/storage/store.wasm=system/store
     services/terminal/drivers/pl011.wasm=drivers/pl011.sq
+    services/terminal/drivers/usb-keyboard.wasm=drivers/usb-keyboard.sq
     services/shell/shell.wasm=system/shell
-    services/terminal/terminal.wasm=system/terminal.sq
+    services/terminal/terminal.wasm=system/terminal
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

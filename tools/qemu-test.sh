@@ -620,7 +620,7 @@ expected_boot=(
     "wasm: shell ("
     "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: terminal ("
-    "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
+    "[init] started terminal: console <- kernel, keyboard <- usb-keyboard, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
@@ -1214,6 +1214,7 @@ bare_machine() {
         "[init] left out virtio-blk: the machine has no virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
+        "[init] left out usb-keyboard: the machine has no usb" \
         "[init] terminal-shell-egress finished" \
         "[init] spawned terminal" \
         "[init] spawned ssh" \

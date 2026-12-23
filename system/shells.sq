@@ -3,7 +3,7 @@ package squire:shells@0.1.0
 /// Shells, as system/shell serves them: the commands behind a prompt,
 /// without the terminal they are typed at. Who has the terminal passes on
 /// what is typed and shows what comes back: the serial port
-/// (system/terminal.sq), or a login over SSH (components/ssh).
+/// (system/terminal), or a login over SSH (components/ssh).
 ///
 /// Its functions are async so that whoever serves several terminals does not
 /// wait on all of them while the shell is busy with one, such as compiling

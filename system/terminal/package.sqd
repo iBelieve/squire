@@ -1,0 +1,4 @@
+// The terminal on the serial port, the screen and a USB keyboard (main.sq).
+package: "squire:terminal-service@0.1.0"
+
+library terminal { path: "../../lib/terminal" }

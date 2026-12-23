@@ -18,7 +18,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 - **Scheduling:** everything runs as tasks on one core ([`squire-sched`](../crates/sched)). A component that waits lets others run. One that does not wait is preempted at the next timer tick.
 - **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access, because there are no guard pages around component memory yet.
 - **Traps:** a component that traps is stopped, or restarted if the graph says so. Winch's code traps by faulting, and the exception handler passes those faults to Wasmtime.
-- **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)).
+- **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)). The Raspberry Pi 4's USB controller works the same way: its driver asks USB devices by number ([`squire-usb`](../crates/usb)).
 - **Power:** pressing the power button turns the machine off once the code it has compiled is on disk. The shell's `shutdown` and `reboot` ask for the same through `squire:power`. A Raspberry Pi cannot cut its own power, so there `shutdown` leaves it halted until it is plugged in again.
 
 ## Layout
@@ -32,8 +32,11 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/wasm.rs` | Wasmtime: platform hooks, the engines, executable code memory, and the console and clock for `squire-runtime` |
 | `src/output.rs` | `print!` and `println!`, to the serial console and the display |
 | `src/uart.rs` | PL011 serial console |
-| `src/framebuffer.rs` | The display, through the mailbox of the Raspberry Pi's firmware |
-| `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt, and the virtio devices in the device tree, with DMA memory from the frame allocator |
+| `src/framebuffer.rs` | The display of a Raspberry Pi |
+| `src/mailbox.rs` | Requests to the Raspberry Pi's firmware |
+| `src/pcie.rs` | The Raspberry Pi 4's PCI Express bridge, and the USB controller behind it |
+| `src/uncached.rs` | Memory without caching, for that controller: it does not see the CPU's caches |
+| `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt, the virtio devices in the device tree, with DMA memory from the frame allocator, and the USB controller |
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
@@ -57,13 +60,13 @@ SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/
 
 ### On a Raspberry Pi 4
 
-`../tools/make-pi-card.sh` makes an image of an SD card, `target/pi/squire-pi4.img` (it needs mtools). Write it to a card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom"), connect a display to the HDMI port next to the USB-C one, and power the board. The kernel's log shows on the display.
+`../tools/make-pi-card.sh` makes an image of an SD card, `target/pi/squire-pi4.img` (it needs mtools). Write it to a card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom"), connect a display to the HDMI port next to the USB-C one, plug a keyboard into any USB port, and power the board. The kernel's log shows on the display, and then the shell, which takes what is typed on the keyboard. There is no driver for the SD card or the network yet, so nothing is saved, and commands for files or web pages fail.
 
 ## Testing
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
 - **End-to-end test:** `../tools/qemu-test.sh` boots the kernel and the boot image in QEMU, types at the serial console, crashes a driver on purpose, checks the disk afterwards, and boots again from the same disk. The comment at the top of the script lists what it checks.
-- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, and checks that init gets through `system/boot.sqd` with the serial driver and the shell running, though it has no disk or network card, and that the display shows what the serial console does. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
+- **Raspberry Pi 4:** `../tools/pi-test.sh` makes an SD card image, boots what is on it (the same kernel and boot image) on QEMU's Raspberry Pi 4, with the real board's device tree, types commands into the shell on a USB keyboard behind a hub, and checks that the display shows what the serial console does. It needs mtools. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

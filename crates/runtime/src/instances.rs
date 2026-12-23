@@ -6,8 +6,8 @@
 //! the launcher can list them all.
 
 use crate::compiler::{Compiled, Compiler, Optimizer};
-use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
+use crate::devices::{is_a_device, resource_interfaces};
 use crate::launch::Grant;
 use crate::output::Output;
 use crate::{
@@ -533,7 +533,7 @@ fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> 
                 }
                 device.is_for(link, import.external_id.as_deref())?;
             }
-            Provided::NoDevice(device) if resource_interfaces(&import.interface).is_empty() => {
+            Provided::NoDevice(device) if !is_a_device(&import.interface) => {
                 return Err(format!("the device {device} cannot provide {}", import.interface));
             }
             Provided::Nothing if !import.optional => {
@@ -1039,13 +1039,19 @@ mod tests {
         );
         assert_eq!(missing(&imports, &links[..1]), None);
 
-        // Only an import for a device can be left without one.
-        let imports = [Import {
-            name: "squire:block/block-device@0.1.0".into(),
-            interface: "squire:block/block-device@0.1.0".into(),
+        // So has a USB driver, though it gets no resources.
+        let import = |name: &str| Import {
+            name: name.into(),
+            interface: name.into(),
             external_id: None,
             optional: false,
-        }];
+        };
+        let links = [("squire:usb/host@0.1.0".into(), Provided::NoDevice("usb".into()))];
+        let usb = [import("squire:usb/host@0.1.0")];
+        assert_eq!(check_links("usb", &usb, &links), Ok(()));
+
+        // Only an import for a device can be left without one.
+        let imports = [import("squire:block/block-device@0.1.0")];
         let links = [(imports[0].name.clone(), Provided::NoDevice("uart".into()))];
         assert_eq!(
             check_links("store", &imports, &links).unwrap_err(),
