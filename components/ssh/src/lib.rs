@@ -29,6 +29,7 @@ wit_bindgen::generate!({
           include squire:console/app@0.1.0;
           import squire:clock/clock@0.1.0;
           import squire:clock/timer@0.1.0;
+          import squire:clock/wall-clock@0.1.0;
           import squire:random/entropy@0.1.0;
           import squire:net/listen@0.1.0;
           import squire:shells/shells@0.1.0;

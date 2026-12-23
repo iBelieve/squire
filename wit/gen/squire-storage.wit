@@ -26,7 +26,8 @@ interface files {
     name: string,
     /// When it last changed, in seconds since 1970: a file when a version
     /// was saved, a folder when a name in it came or went. None if the
-    /// clock did not know the time then.
+    /// clock did not know the time then. That of an unversioned file can
+    /// be up to a minute before its last change.
     modified: option<u64>,
     /// What the file is like; None for a folder.
     file: option<file-info>,
@@ -37,6 +38,9 @@ interface files {
     size: u64,
     /// How many versions it has.
     versions: u32,
+    /// Whether it has no versions, and changes in place:
+    /// `open_unversioned` opens it to change it.
+    unversioned: bool,
   }
 
   /// One version of a file.
@@ -60,8 +64,11 @@ interface files {
     /// return it.
     create-folder: func(path: string) -> result<folder, string>;
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`.
+    /// `create`. An unversioned one can only be read as a File.
     open-file: func(path: string, create: bool) -> result<file, string>;
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    open-unversioned: func(path: string, create: bool) -> result<unversioned-file, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
@@ -82,7 +89,12 @@ interface files {
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
-    copy: func(path: string, copy-path: string) -> result<u32, string>;
+    ///
+    /// The copy of an unversioned file is one too. It takes the place
+    /// of `copy_path` in one step, which can't be a file with versions, and
+    /// the number returned is 0. The file is copied a part at a time: what is
+    /// written to it meanwhile can be in the copy or not.
+    copy: async func(path: string, copy-path: string) -> result<u32, string>;
   }
 
   /// A version of a file while its contents come. Dropping it leaves the
@@ -101,7 +113,9 @@ interface files {
     name: func() -> result<string, string>;
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong.
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
     read: async func() -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
     /// Its newest version's contents, which can be at most 1 MiB.
     read-all: func() -> result<list<u8>, string>;
@@ -121,6 +135,27 @@ interface files {
     revert: func(number: u32) -> result<u32, string>;
     /// Its labels, such as "private" for the user's content.
     labels: func() -> result<list<string>, string>;
+  }
+
+  /// A file without versions, which changes in place, for a database: one
+  /// that reads and writes small parts of a large file, and that has its
+  /// own way to keep it whole. Nothing checks what is read. As a
+  /// File it can be read and copied, and not saved over.
+  resource unversioned-file {
+    /// Its size in bytes.
+    size: func() -> result<u64, string>;
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    read: func(offset: u64, count: u32) -> result<list<u8>, string>;
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    write: func(offset: u64, data: list<u8>) -> result<_, string>;
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    set-size: func(size: u64) -> result<_, string>;
+    /// Return once all that was written will survive a loss of power.
+    flush: func() -> result<_, string>;
   }
 }
 

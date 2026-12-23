@@ -1,7 +1,7 @@
 package squire:block@0.1.0
 
-/// A disk, as a block driver serves it: sectors of 512 bytes, and nothing
-/// about what is in them.
+/// A disk: sectors of 512 bytes, and nothing about what is in them. A block
+/// driver serves a whole one, and the disks component one partition of it.
 ///
 /// Every function returns a result with a message as the error. If the
 /// driver traps, the kernel returns an error to the caller, and calls after

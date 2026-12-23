@@ -15,11 +15,17 @@ instance "virtio-blk" {
     link device { from: .Device("virtio-blk") }
 }
 
+instance disks {
+    component: "services/storage/disks.wasm"
+    restart: true
+    link "block-device" { from: .Instance("virtio-blk") }
+}
+
 instance store {
     component: "services/storage/store.wasm"
     restart: true
     keep_compiled: true
-    link "block-device" { from: .Instance("virtio-blk") }
+    link "block-device" { from: .Instance("disks") }
     link console { from: .Kernel }
     link "wall-clock" { from: .Kernel }
 }

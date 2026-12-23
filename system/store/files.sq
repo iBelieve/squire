@@ -1,5 +1,6 @@
 // Folders and files in the zones.
-use @/blobs/{Draft, keep, load, load_all}
+use @/blobs/{Draft, keep, load, load_all, too_many}
+use @/unversioned/{is_unversioned, mark, parts}
 use @/place/Place
 use @/store/{PART, Store, TMP}
 use @/versions/{Saved, no_versions, parse}
@@ -13,6 +14,8 @@ pub enum Found {
     Folder,
     /// How many bytes its newest version has, and how many versions it has.
     File { size: Int, versions: Int },
+    /// An unversioned file (unversioned.sq), with this many bytes.
+    Unversioned(Int),
 }
 
 /// What a folder has.
@@ -34,6 +37,9 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
 fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(.Folder)
+    }
+    if is_unversioned(store, inode)? {
+        return Ok(.Unversioned(inode.size))
     }
     let versions = listed(store, inode)?
     let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
@@ -69,6 +75,12 @@ fn folder<D: Disk>(store: Store<D>, path: Str) -> Result<Inode, Str> {
 
 /// The file at `place`.
 fn file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let there = any_file(store, place)?
+    if is_unversioned(store, there)? { Err("that file is unversioned") } else { Ok(there) }
+}
+
+/// The file at `place`, of either kind.
+pub fn any_file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     match store.find(place.path())? {
         Some(inode) => if inode.is_folder() { Err("that is a folder") } else { Ok(inode) },
         None => Err("there is no such file"),
@@ -92,14 +104,24 @@ pub fn create_file<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
 }
 
 fn make<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    store.volume.write(make_empty(store, place)?, 0, bytes(no_versions()))
+}
+
+/// Make the file `place`, with nothing in it but its zone's labels.
+pub fn make_empty<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     let made = store.volume.create(folder(store, place.folder)?, place.entry)?
-    store.volume.set_attribute(made, LABELS, bytes(place.zone.labels().join("\n")))?
-    store.volume.write(made, 0, bytes(no_versions()))
+    set_labels(store, made, place)?
+    Ok(made)
+}
+
+/// Give `file`, the one at `place`, the labels of its zone.
+fn set_labels<D: Disk>(store: Store<D>, file: Inode, place: Place) -> Result<Nil, Str> {
+    store.volume.set_attribute(file, LABELS, bytes(place.zone.labels().join("\n")))
 }
 
 /// The labels of the file `place`.
 pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
-    for attribute in store.volume.attributes(file(store, place)?)? {
+    for attribute in store.volume.attributes(any_file(store, place)?)? {
         if attribute.name == LABELS {
             return match attribute.value.utf8() {
                 Some(text) => Ok(text.split("\n")),
@@ -115,8 +137,13 @@ pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, S
     listed(store, file(store, place)?)
 }
 
-/// The contents of the file `place`: version `number`, or the newest.
+/// The contents of the file `place`: version `number`, or the newest. An
+/// unversioned one has no number.
 pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Stream<Bytes, Str>, Str> {
+    let there = any_file(store, place)?
+    if number is None && is_unversioned(store, there)? {
+        return Ok(parts(store, place, there))
+    }
     let versions = versions(store, place)?
     match number {
         Some(n) => load(store, version(versions, n)?),
@@ -130,9 +157,13 @@ fn nothing() -> Stream<Bytes, Str> {
     }
 }
 
-/// The contents of the newest version of the file `place`, which can be at
-/// most `MAX_READ`.
+/// The contents of the newest version of the file `place`, or of an
+/// unversioned one, which can be at most `MAX_READ`.
 pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
+    let there = any_file(store, place)?
+    if is_unversioned(store, there)? {
+        return if there.size > MAX_READ { too_many(there.size) } else { store.contents(there) }
+    }
     let versions = versions(store, place)?
     if versions.len() == 0 { Ok(bytes(0)) } else { load_all(store, versions[versions.len() - 1]) }
 }
@@ -180,7 +211,12 @@ pub class Saving {
 pub fn Saving.new<D: Disk>(store: Store<D>, place: Place, size: Int) -> Result<Saving, Str>
     requires size > 0
 {
-    Ok(Saving { place: place, before: store.find(place.path())?, draft: Draft.new(store), size: size, part: bytes(0) })
+    let before = store.find(place.path())?
+    if before is Some(_) {
+        // It fails before its contents came if it can't be saved.
+        let _ = file(store, place)?
+    }
+    Ok(Saving { place: place, before: before, draft: Draft.new(store), size: size, part: bytes(0) })
 }
 
 /// Add `data` to its end.
@@ -240,7 +276,7 @@ pub fn Saving.discard<D: Disk>(self, store: Store<D>) -> Nil {
 }
 
 /// Whether `file` is still the one at `place`.
-fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
+pub fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
     match store.find(place.path())? {
         Some(there) => Ok(there.number == file.number),
         None => Ok(false),
@@ -276,12 +312,54 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
 
 /// Save the newest version of the file `from` as the newest of the file
 /// `to`, which is made if it is not there. Gives the version's number.
+///
+/// The copy of an unversioned file is one too, and has no number: 0.
 pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
+    if is_unversioned(store, any_file(store, from)?)? {
+        let draft = Draft.new(store)
+        let result = await copy_unversioned(store, from, to, draft)
+        if result is Err(_) {
+            draft.discard(store)
+        }
+        result?
+        return Ok(0)
+    }
     let versions = versions(store, from)?
     if versions.len() == 0 {
         return Err("that file was never saved")
     }
     store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
+}
+
+/// Copy the unversioned file `from` to `to`, through `draft`.
+fn copy_unversioned<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Draft) -> Result<Nil, Str> {
+    if from.path() == to.path() {
+        return Err("a file cannot be copied to itself")
+    }
+    check_target(store, to)?
+    for await part? in parts(store, from, any_file(store, from)?) {
+        draft.add(store, part)?
+    }
+    store.change(fn() {
+        // Something else can be there by now.
+        check_target(store, to)?
+        let made = draft.place(store, folder(store, to.folder)?, to.entry)?
+        set_labels(store, made, to)?
+        mark(store, made)
+    })
+}
+
+/// Fail if an unversioned file can't take the place of `to`.
+fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
+    match look(store, to)? {
+        None => {
+            let _ = folder(store, to.folder)?
+            Ok(nil)
+        }
+        Some(.Unversioned(_)) => Ok(nil),
+        Some(.Folder) => Err("that is a folder"),
+        Some(.File { .. }) => Err("a file with versions is there, which would be lost: remove it first, or pick another name"),
+    }
 }
 
 fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {

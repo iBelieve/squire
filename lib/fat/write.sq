@@ -350,19 +350,31 @@ fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot, leaving: Option<I
     var raw = if whole { bytes(0) } else { long_slots(name, short) }
     raw.push_bytes(Slot { name: short, small: 0, ..slot }.to_bytes())
     let count = raw.len() / SLOT
-    if let Some(at) = gap(slots, end: contents.end, count) {
-        return self.put_slots(slots, at, raw)
+    let end = contents.end
+    if let Some(at) = gap(slots, end, count) {
+        return self.put_new(slots, at, raw, end)
     }
 
-    // At the end. What follows has to say that nothing does.
-    let at = contents.end
+    var at = end
+    if self.cannot_grow(folder) && end + count > slots.count() {
+        let Some(found) = wide_gap(slots, end, count) else {
+            return Err("the root folder is full: it cannot grow on a disk like this")
+        }
+        at = found
+    }
     while at + count > slots.count() {
         slots = self.extend(folder, slots)?
     }
-    if at + count < slots.count() {
+    // What follows the new end has to say that it is one.
+    if at + count > end && at + count < slots.count() {
         raw.push_bytes(bytes(SLOT))
     }
-    self.put_slots(slots, at, raw)
+    self.put_new(slots, at, raw, end)
+}
+
+/// Whether `folder` is a root folder without clusters, whose size is fixed.
+fn Volume<D>.cannot_grow(self, folder: Entry) -> Bool {
+    folder.cluster == 0 && self.layout.root_cluster == 0
 }
 
 /// The first of `count` free slots before slot `end`, all in one sector, so
@@ -384,12 +396,24 @@ fn gap(slots: Slots, end: Int, count: Int) -> Option<Int>
     None
 }
 
+/// The first of `count` free slots anywhere, also in several sectors, and
+/// from before slot `end`, the end of those in use, to after it.
+fn wide_gap(slots: Slots, end: Int, count: Int) -> Option<Int>
+    requires count > 0 && end <= slots.count()
+{
+    var free = 0
+    for i in 0..slots.count() {
+        free = if i >= end || slots.is_free(i) { free + 1 } else { 0 }
+        if free == count {
+            return Some(i + 1 - count)
+        }
+    }
+    None
+}
+
 /// Make `folder`, which has `slots`, one cluster longer: gives those it has
 /// then.
 fn Volume<D>.extend(self, folder: Entry, slots: Slots) -> Result<Slots, Str> {
-    if folder.cluster == 0 && self.layout.root_cluster == 0 {
-        return Err("the root folder is full: it cannot grow on a disk like this")
-    }
     let size = self.layout.cluster_size()
     if (slots.pieces.len() + 1) * size > MAX_SLOTS * SLOT {
         return Err("the folder is full")
@@ -416,22 +440,59 @@ fn Volume<D>.leave(self, folder: Entry, entry: Entry) -> Result<Nil, Str> {
     self.put_slots(slots, entry.first, raw)
 }
 
-/// Write `raw`, some slots, from slot `at` on of those of a folder. They are
-/// in up to three sectors, of which the last goes first: a new file's own
-/// slot is there, but follows the end of the folder until the first sector
-/// is written; and without its own slot a file is gone.
+/// Write `raw`, the slots of a new file or folder, from slot `at` on, in a
+/// folder whose slots were in use up to slot `end`. They are in up to three
+/// sectors, of which one makes the file appear, whole, and goes last:
+///
+/// - If the old end is among them, the sector that has it. What is in the
+///   sectors after that one follows the end until then.
+/// - Or else the last one, which has the file's own slot. Before that there
+///   are only parts of its long name, which free slots follow.
+///
+/// So the sectors before the one that goes last have parts of a long name at
+/// most, which a crash can leave. They belong to no file: they lack the
+/// lowest parts, and what comes to be after them starts with its own name.
+fn Volume<D>.put_new(self, slots: Slots, at: Int, raw: Bytes, end: Int) -> Result<Nil, Str> {
+    let per_sector = SECTOR / SLOT
+    let last = at + raw.len() / SLOT - 1
+    let first_sector = at / per_sector
+    let decisive = min(end, last) / per_sector
+    for sector in first_sector..last / per_sector + 1 {
+        if sector != decisive {
+            self.put_sector(slots, at, raw, sector)?
+        }
+    }
+    if last / per_sector > first_sector {
+        self.disk.flush()?
+    }
+    self.put_sector(slots, at, raw, decisive)?
+    self.disk.flush()
+}
+
+/// Write `raw`, some slots, over those from slot `at` on of a folder. The
+/// last sector goes first: it has a file's own slot, without which the file
+/// is gone.
 fn Volume<D>.put_slots(self, slots: Slots, at: Int, raw: Bytes) -> Result<Nil, Str> {
     let per_sector = SECTOR / SLOT
-    var end = at + raw.len() / SLOT
-    while end > at {
-        let start = max(at, (end - 1) / per_sector * per_sector)
-        let (piece, offset) = slots.place(start)
-        let sector = offset / SECTOR
-        var data = slots.pieces[piece][sector * SECTOR..(sector + 1) * SECTOR]
-        data.set_bytes(offset % SECTOR, raw[(start - at) * SLOT..(end - at) * SLOT])
-        self.disk.write(slots.places[piece] + sector, data)?
+    let first = at / per_sector
+    var sector = (at + raw.len() / SLOT - 1) / per_sector
+    while sector >= first {
+        self.put_sector(slots, at, raw, sector)?
         self.disk.flush()?
-        end = start
+        sector -= 1
     }
     Ok(nil)
+}
+
+/// Write those of `raw`, slots from slot `at` on of a folder, that are in
+/// its sector `sector`, which has some.
+fn Volume<D>.put_sector(self, slots: Slots, at: Int, raw: Bytes, sector: Int) -> Result<Nil, Str> {
+    let per_sector = SECTOR / SLOT
+    let start = max(at, sector * per_sector)
+    let end = min(at + raw.len() / SLOT, (sector + 1) * per_sector)
+    let (piece, offset) = slots.place(start)
+    let from = offset / SECTOR * SECTOR
+    var data = slots.pieces[piece][from..from + SECTOR]
+    data.set_bytes(offset - from, raw[(start - at) * SLOT..(end - at) * SLOT])
+    self.disk.write(slots.places[piece] + from / SECTOR, data)
 }

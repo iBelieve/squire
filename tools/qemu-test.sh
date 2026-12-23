@@ -559,6 +559,9 @@ boot() {
     [[ "$typed" == yes ]] || fail "the typing did not get through before the kernel powered off"
 }
 
+# Where Squire's partition starts on a disk that tools/build-image.sh made.
+partition_at=$((1 << 20))
+
 # The disk is whole after QEMU powers off: e2fsck finds nothing to fix.
 check_disk() {
     local e2fsck copy
@@ -570,13 +573,13 @@ check_disk() {
     # checks the disk as recovered.
     copy="$log.disk"
     cp --sparse=always "$disk" "$copy"
-    "$e2fsck" -y -E journal_only "$copy" >"$log.e2fsck" 2>&1 || {
+    "$e2fsck" -y -E journal_only "$copy?offset=$partition_at" >"$log.e2fsck" 2>&1 || {
         (($? <= 1)) || {
             sed 's/^/  ! /' "$log.e2fsck"
             fail "e2fsck could not recover the disk's journal"
         }
     }
-    "$e2fsck" -fn "$copy" >"$log.e2fsck" 2>&1 || {
+    "$e2fsck" -fn "$copy?offset=$partition_at" >"$log.e2fsck" 2>&1 || {
         sed 's/^/  ! /' "$log.e2fsck"
         fail "e2fsck found the disk damaged"
     }
@@ -604,10 +607,13 @@ expected_boot=(
     "wasm: virtio-blk ("
     # The block driver, written in Squire, sets its device up as it starts,
     # as the entropy driver below does.
-    "[virtio-blk] virtio-blk driver ready: 256 MiB"
+    "[virtio-blk] virtio-blk driver ready: 258 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
+    # What finds Squire's partition on the disk, for the store.
+    "wasm: disks ("
+    "[init] started disks (restarts if it traps): block-device <- virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel"
+    "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -1084,7 +1090,7 @@ shell_machine() {
         mnt=$(mktemp -d -t squire-mnt.XXXXXX)
         copy="$log.mount.img"
         cp --sparse=always "$disk" "$copy"
-        sudo mount -o loop "$copy" "$mnt"
+        sudo mount -o "loop,offset=$partition_at" "$copy" "$mnt"
         newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
         blob="$mnt/squire/blobs/${newest:0:2}/$newest"
         [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
@@ -1111,6 +1117,7 @@ shell_machine() {
     check_disk
     expect_in_order \
         "wasm: virtio-blk (" \
+        "wasm: disks (" \
         "wasm: store (" \
         "wasm: keeping compiled components on disk, through store" \
         "wasm: pl011 (" \
@@ -1279,7 +1286,8 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
+        "[init] left out disks: it needs squire:block/block-device@0.1.0: virtio-blk is not there: the machine has no virtio-blk" \
+        "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] terminal-shell-egress finished" \
         "[init] spawned terminal" \

@@ -16,14 +16,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## FAT in Squire (`lib/fat`)
 
-- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.
-- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Use the room of long names' parts that belong to no file, which a crash can leave. In a root folder of fixed size (FAT12 and FAT16) they take up slots until another system has checked the disk.
 - Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
 - Read exFAT, which SD cards and USB sticks larger than 32 GB have.
-- Say how much room is free.
 - Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
 
 ## Partitions (`lib/disk`)
@@ -32,6 +31,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
 - Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
 - Use disks with sectors other than 512 bytes.
+
+## Disks (`system/disks`)
+
+- Use more than one disk. The machine can have only one driver for them now.
+- Choose between two partitions for Squire's files. With two, neither is used.
+- Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
 
 ## The store (`system/store`)
 
@@ -45,8 +50,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let programs use it: a service that gives each app its own databases, in unversioned files of the store (`Folder.open_unversioned`).
 - Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- Keep the journal's place on the disk between transactions, as `PRAGMA journal_mode = PERSIST` does. Its first write gives it one each time, which costs four flushes of the disk more.
+- Make an unversioned file from an ordinary one, such as a database that came over SFTP or a snapshot. `cp` keeps the kind of file, and SFTP only makes ordinary ones.
+- Copy an unversioned file as it was at one moment. `cp` and SFTP read it a part at a time, as on Linux, so what is written meanwhile can be in the copy or not. The store could first save what a write is about to change.
 - `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
 - Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
 - Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
