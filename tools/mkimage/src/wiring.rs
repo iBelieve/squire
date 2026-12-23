@@ -1257,9 +1257,6 @@ instance shell {
         );
     }
 
-    /// Each service using a per-app one gets an instance of it, with its
-    /// own hosts; they share everything else. One allowed no hosts gets an
-    /// egress that was never configured, which refuses every host.
     /// `use every`: the providers in the same service, or else in all others,
     /// and the interfaces that come with their types.
     #[test]
@@ -1330,6 +1327,9 @@ instance shell {
         );
     }
 
+    /// Each service using a per-app one gets an instance of it, with its
+    /// own hosts; they share everything else. One allowed no hosts gets an
+    /// egress that was never configured, which refuses every host.
     #[test]
     fn per_app_services_have_an_instance_for_each_user() {
         let services = [network(), app("mail", &[NET]), app("chat", &[NET])];
