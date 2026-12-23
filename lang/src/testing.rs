@@ -349,6 +349,7 @@ impl Suite {
         interp.end_program().map_err(|message| {
             Box::new(interp::Error {
                 message,
+                contract: false,
                 line: body.pos.line,
                 frames: Vec::new(),
             })

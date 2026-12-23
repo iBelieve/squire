@@ -102,6 +102,8 @@ impl Scope {
 #[derive(Debug)]
 pub struct Error {
     pub message: String,
+    /// Whether a contract or a rule of a type is false.
+    pub contract: bool,
     /// The line it stopped on, in the source of the function it was in.
     pub line: u32,
     /// Where it was: the functions it was in, innermost first.
@@ -920,6 +922,7 @@ impl Interp {
     fn error(&self, message: String) -> Box<Error> {
         Box::new(Error {
             message,
+            contract: false,
             line: self.line.get(),
             frames: Vec::new(),
         })
@@ -2284,7 +2287,9 @@ impl Interp {
             }
         }
         message.push_str(after);
-        self.fail(message)
+        let mut error = self.error(message);
+        error.contract = true;
+        Err(Flow::Error(error))
     }
 
     /// Call the method `name`, which the syntax being run stands for.

@@ -80,9 +80,17 @@ const NO_FAULT: [&str; 6] = [
     "does not fit in ",
     " has no value yet",
     "a test cannot call ",
-    "todo",
+    "todo: ",
     "can hold at most ",
 ];
+
+/// Whether `error` is no fault of the function's that was tried. One that the
+/// program words itself, or a text in one, says nothing of that.
+fn no_fault(error: &Error) -> bool {
+    let own = error.message.split('"').next().unwrap_or_default();
+    let known = NO_FAULT.iter().any(|text| own.contains(text)) || is_limit(own);
+    known && !error.contract && !own.starts_with("assert: ")
+}
 
 /// A function to try.
 pub struct Property {
@@ -1048,9 +1056,8 @@ impl<'a> Trier<'a> {
             Err(error) => {
                 // What it requires itself is broken by the call, not by it.
                 let requires = format!("{} requires ", own_name(&property.name));
-                let ours = error.frames.len() == 1 && error.message.starts_with(&requires);
-                let no_fault = NO_FAULT.iter().any(|text| error.message.contains(text));
-                match ours || no_fault || is_limit(&error.message) {
+                let ours = error.contract && error.frames.len() == 1 && error.message.starts_with(&requires);
+                match ours || no_fault(&error) {
                     true => Did::Nothing,
                     false => Did::Broke(error),
                 }
@@ -1198,6 +1205,17 @@ mod tests {
                 "fn short(s: Str, c: Char) -> Str ensures result.char_len() < 4 { \"{s}{c}\" }",
                 "short(\"aaa\", 'a')",
                 "short ensures result.char_len() < 4, but result is \"aaaa\"",
+            ),
+            // Whatever the words in it.
+            (
+                "fn todo_overflow(n: Int) -> Int ensures result > n { n }",
+                "todo_overflow(0)",
+                "todo_overflow ensures result > n, but result is 0 and n is 0",
+            ),
+            (
+                "fn at_most(n: Int) -> Int requires n >= 0 { assert(n < 9, \"overflow\"); n }",
+                "at_most(9)",
+                "assert: overflow",
             ),
             (
                 "enum Shape { Dot, Box { wide: Int, high: Int }, Round(Float) }\nfn area(shape: Shape) -> Int ensures result > 0 || shape == Shape.Dot { match shape { .Dot => 0, .Box { wide, high } => max(wide, 1) * max(high, 0), .Round(_) => 1 } }",
