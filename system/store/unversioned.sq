@@ -64,6 +64,11 @@ pub fn parts<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Stream<Byte
     }
 }
 
+/// How many seconds the date of a file can be behind what was written in it.
+/// Each new date is a change that goes through the journal, which would make
+/// all writes slow.
+let DATE_LAG = 60
+
 /// Write `new` in the file `place` from byte `offset` on.
 pub fn write_at<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes) -> Result<Nil, Str> {
     let there = unversioned(store, place)?
@@ -73,6 +78,10 @@ pub fn write_at<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes)
     }
     if offset < 0 || offset > there.size - new.len() {
         return Err("the file has {there.size} bytes, and not {new.len()} from byte {offset}")
+    }
+    if new.len() > 0 && store.now() - there.modified >= DATE_LAG {
+        // It keeps its size, and gets a new date.
+        resize(store, place, there.size)?
     }
     var done = 0
     while done < new.len() {

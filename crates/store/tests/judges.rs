@@ -629,9 +629,22 @@ fn files_have_dates() {
     // Reading and moving a file do not change it.
     store.read(User, "a", None).unwrap();
     store.rename(User, "b", "d", false).unwrap();
+    // Writing over what an unversioned file has gives it a date once a minute.
+    store.create_unversioned(User, "e").unwrap();
+    store.resize(User, "e", 9000).unwrap();
+    store.write_at(User, "e", 0, &[1; 9000]).unwrap();
+    for (now, date) in [(259, 200), (260, 260), (261, 260), (400, 400)] {
+        NOW.set(5_000_000_000 + now);
+        store.write_at(User, "e", 10, b"new").unwrap();
+        assert!(
+            dates(&mut store).contains(&is("e", Some(5_000_000_000 + date))),
+            "at {now}"
+        );
+    }
     let expected = [
         is("a", Some(5_000_000_100)),
         is("d", Some(5_000_000_000)),
+        is("e", Some(5_000_000_400)),
         is("folder", Some(5_000_000_100)),
     ];
     assert_eq!(dates(&mut store), expected);
