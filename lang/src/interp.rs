@@ -10,16 +10,15 @@ use crate::ast::{
     At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
     Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
-use crate::auto_traits::EQ;
 use crate::builtins;
-use crate::check::is_self;
+use crate::check::{EQ, is_self};
 use crate::risk::{self, Taken};
 use crate::rules::KEEPER;
 use crate::types::Width;
 use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1641,12 +1640,12 @@ impl Interp {
         Ok(match &expr.node {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
-            Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
+            Expr::Int(n, width) => match Value::of_int(*width, *n) {
                 Some(value) => value,
-                None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
+                None => return self.fail(format!("{n} does not fit in {}", width.name())),
             },
             Expr::Float(x) => Value::Float(*x),
-            Expr::Char(c, byte) => match byte.get() {
+            Expr::Char(c, byte) => match byte {
                 true => Value::Sized(Width::U8, u64::from(u32::from(*c))),
                 false => Value::Char(*c),
             },
@@ -1747,7 +1746,7 @@ impl Interp {
                         Err(flow) => return Err(self.abandon(flow, values)),
                     }
                 }
-                Value::list_of(values, owns.get().given(resources_in(env)))
+                Value::list_of(values, owns.given(resources_in(env)))
             }
             Expr::Tuple(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
@@ -2011,7 +2010,7 @@ impl Interp {
                 }
                 Value::Nil
             }
-            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+            Expr::For(_, iter, _, Some(stream)) => {
                 let scope = Scope::new(env.clone());
                 let value = self.take(crate::ast::loop_head(iter), env).await?;
                 scope.define(&crate::ast::LOOP_STREAM.into(), value);
@@ -2092,9 +2091,8 @@ impl Interp {
             Expr::Call(callee, args, new) => {
                 let resources = args.resources(resources_in(env));
                 let args: Vec<&At<Expr>> = args.all();
-                let new = new.borrow().clone();
                 if let Some(f) = new {
-                    return self.call_global(&f, &args, resources, env).await;
+                    return self.call_global(f, &args, resources, env).await;
                 }
                 match &callee.node {
                     Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
@@ -2118,7 +2116,6 @@ impl Interp {
             Expr::Method(receiver, name, args, chosen) => {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
-                let chosen = chosen.borrow().clone();
                 let resources = args.resources(resources_in(env));
                 let args = args.all();
                 let mut all: Vec<&At<Expr>> = Vec::with_capacity(args.len() + 1);
@@ -2128,7 +2125,7 @@ impl Interp {
                 all.extend(args);
                 match chosen {
                     Callee::Method(f) | Callee::Static(f) => {
-                        self.call_global(&f, &all, resources, env).await?
+                        self.call_global(f, &all, resources, env).await?
                     }
                     Callee::Builtin => {
                         let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
@@ -2399,7 +2396,7 @@ impl Interp {
         name: &Maker,
         fields: &[(Rc<str>, At<Expr>)],
         base: &Option<Box<At<Expr>>>,
-        filled: &OnceCell<Box<Filled>>,
+        filled: &Option<Box<Filled>>,
         env: &Option<Env>,
     ) -> Eval {
         let types = self.types.borrow().clone();
@@ -2452,7 +2449,7 @@ impl Interp {
                 fields: RefCell::new(out.into()),
                 resource: types.resources.contains(name),
                 resources: filled
-                    .get()
+                    .as_ref()
                     .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
             })),
             Maker::Record(name) => Value::record(name.clone(), out.into()),
