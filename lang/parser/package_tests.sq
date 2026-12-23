@@ -130,7 +130,7 @@ test "an interface that two files use is one import" {
 }
 
 test "what a program is" {
-    let kind_of = fn(one: Result<Parsed, Problem>) { match one { Ok(program) => match program.kind() { Ok((kind, _)) => Some(kind), Err(_) => None }, Err(_) => None } }
+    let kind_of = fn(one: Result<Parsed, Problem>) { one.and_then(fn(program) { program.kind() }).ok().map(fn(found) { found.0 }) }
     let serves = "provide A {{ fn f() {{}} }}"
     assert_eq(kind_of(alone("let x = 1")), Some(Kind.Program))
     assert_eq(kind_of(alone("world s:c/w")), Some(Kind.World("s:c/w")))
