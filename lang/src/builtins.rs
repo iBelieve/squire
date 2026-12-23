@@ -4,12 +4,10 @@
 //! `lang/programs` must call each with every kind of argument its type
 //! rule takes, and run the same both ways (`compile::tests`).
 
-use crate::auto_traits::Auto;
-use crate::check::{Checker, Slot, Slots};
 use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
-use crate::types::{Ty, Width};
+use crate::types::Width;
 use crate::value::{Floats, Held, Value, compare, copied, float_plain, hash, quote};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -34,8 +32,6 @@ pub struct Builtin {
     pub effect: Does,
     /// Its signature and what it does, for `:help`.
     pub doc: &'static str,
-    /// Its type rule: the argument types to the result type.
-    pub check: fn(&mut Checker, &[Ty]) -> Result<Ty, String>,
     pub run: fn(&Interp, Vec<Value>) -> Result<Value, String>,
     /// How the compiler compiles a call of it (`compile::builtins`): every
     /// built-in has all three, so the interpreter and the compiler cannot
@@ -95,32 +91,11 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
-/// The arguments of the built-in `name` that a call has to name, like any
-/// function's that are side by side and of one type: `xs.slice(start: 1,
-/// end: 3)`. The other built-ins' have no names.
-pub fn slots(name: &str) -> Slots {
-    if !matches!(name, "slice" | "byte_slice" | "substring") {
-        return None;
-    }
-    let slot = |name: &str, twin: &str| Slot {
-        name: name.into(),
-        twin: Some(twin.into()),
-        default: None,
-    };
-    Some([slot("start", "end"), slot("end", "start")].into())
-}
-
-/// How many arguments the built-in function `name` takes where it is
-/// passed as a value (`xs.iter().map(u32)`), if it can be: not a method,
-/// nor one that is only for the call written with it.
-pub fn arity_as_value(name: &str) -> Option<usize> {
-    let builtin = find(name).filter(|b| !b.method)?;
-    match builtin.name {
-        "min" | "max" => Some(2),
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
-        name if is_internal(name) => None,
-        _ => Some(1),
-    }
+/// Whether nothing else can be called `name`: it is a built-in's, and not a
+/// method that only a `U8x16` or a `Mask16` has (`only_on` in
+/// `lang/parser/builtins.sq`).
+pub fn is_taken(name: &str) -> bool {
+    find(name).is_some() && !["equals", "less_than", "any_set", "before_first"].contains(&name)
 }
 
 /// Whether the built-in `name` is one only the prelude calls.
@@ -149,7 +124,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Prints,
         compile: compiled::print,
         doc: "print(a, b, ...)    print values, separated by spaces",
-        check: |_, _| Ok(Ty::Nil),
         run: |interp, args| {
             let text: Vec<String> = args.iter().map(Value::display).collect();
             let text = text.join(" ");
@@ -165,10 +139,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::drop,
         doc: "drop(x)             end the resource x now (its drop method runs)",
-        check: |_, args| {
-            arity(args, 1)?;
-            Ok(Ty::Nil)
-        },
         // The interpreter drops it before it gets here; anything else has
         // nothing to end.
         run: |_, _| Ok(Value::Nil),
@@ -180,10 +150,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::str,
         doc: "str(x) -> Str       x as text",
-        check: |_, args| {
-            arity(args, 1)?;
-            Ok(Ty::Str)
-        },
         run: |interp, args| {
             let text = args[0].display();
             interp.charge_builtin(text.len())?;
@@ -197,14 +163,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::len,
         doc: "xs.len() -> Int     the length of a list, Bytes or range (a string has byte_len and char_len)",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.resolve(&args[0]) {
-                Ty::List(_) | Ty::Bytes | Ty::Range => Ok(Ty::Int),
-                Ty::Str => Err(STR_UNITS.into()),
-                ty => Err(format!("takes a list, Bytes or range, not {}", c.display(&ty))),
-            }
-        },
         run: |_, args| {
             let len = match &args[0] {
                 Value::List(items) => items.borrow().len() as i64,
@@ -222,11 +180,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::byte_len,
         doc: "s.byte_len() -> Int  how many bytes the string s's UTF-8 takes",
-        check: |c, args| {
-            arity(args, 1)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            Ok(Ty::Int)
-        },
         run: |_, args| match &args[0] {
             Value::Str(s) => Ok(Value::Int(s.len() as i64)),
             _ => Err("bad argument".into()),
@@ -239,11 +192,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::char_len,
         doc: "s.char_len() -> Int  how many characters the string s holds (walks it)",
-        check: |c, args| {
-            arity(args, 1)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            Ok(Ty::Int)
-        },
         run: |_, args| match &args[0] {
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
             _ => Err("bad argument".into()),
@@ -256,12 +204,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::byte_at,
         doc: "s.byte_at(i) -> U8  byte i of the string s's UTF-8",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            c.want(&args[1], &Ty::Int, "the index")?;
-            Ok(Ty::Sized(Width::U8))
-        },
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -277,12 +219,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::char_at,
         doc: "s.char_at(i) -> Char   character i of the string s (walks it)",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            c.want(&args[1], &Ty::Int, "the index")?;
-            Ok(Ty::Char)
-        },
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -298,12 +234,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::char_at_byte,
         doc: "s.char_at_byte(i) -> Char   the character starting at byte i of the string s",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            c.want(&args[1], &Ty::Int, "the index")?;
-            Ok(Ty::Char)
-        },
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -321,7 +251,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::byte_slice,
         doc: "s.byte_slice(start: a, end: b) -> Str   bytes a to b (not included) of the string s",
-        check: str_slice,
         run: |interp, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
                 return Err("bad arguments".into());
@@ -340,7 +269,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::substring,
         doc: "s.substring(start: a, end: b) -> Str   characters a to b (not included) of the string s",
-        check: str_slice,
         run: |_, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
                 return Err("bad arguments".into());
@@ -358,15 +286,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::push,
         doc: "xs.push(x)          add x to the end of the list (or Bytes) xs",
-        check: |c, args| {
-            arity(args, 2)?;
-            if c.resolve(&args[0]) == Ty::Bytes {
-                c.want(&args[1], &Ty::Sized(Width::U8), "the byte")?;
-                return Ok(Ty::Nil);
-            }
-            c.want(&args[0], &Ty::list(args[1].clone()), "the list")?;
-            Ok(Ty::Nil)
-        },
         run: |_, mut args| {
             let item = args.pop().expect("two arguments");
             if let Value::Bytes(bytes) = &args[0] {
@@ -397,12 +316,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::insert,
         doc: "xs.insert(i, x)     put x in the list xs before item i (or at the end, if i is its length)",
-        check: |c, args| {
-            arity(args, 3)?;
-            c.want(&args[0], &Ty::list(args[2].clone()), "the list")?;
-            c.want(&args[1], &Ty::Int, "the index")?;
-            Ok(Ty::Nil)
-        },
         run: |interp, mut args| {
             let item = args.pop().expect("three arguments");
             let (Value::List(items), Value::Int(i)) = (&args[0], &args[1]) else {
@@ -429,12 +342,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::push_str,
         doc: "b.push_str(s)       add the UTF-8 bytes of the string s to the end of the Bytes b",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
-            c.want(&args[1], &Ty::Str, "the string")?;
-            Ok(Ty::Nil)
-        },
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Str(s)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -455,12 +362,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::push_bytes,
         doc: "b.push_bytes(more)  add a copy of the Bytes more to the end of the Bytes b",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
-            c.want(&args[1], &Ty::Bytes, "the Bytes to add")?;
-            Ok(Ty::Nil)
-        },
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Bytes(more)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -482,15 +383,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::pop,
         doc: "xs.pop() -> T       take the last item off the list (or Bytes) xs",
-        check: |c, args| {
-            arity(args, 1)?;
-            if c.resolve(&args[0]) == Ty::Bytes {
-                return Ok(Ty::Sized(Width::U8));
-            }
-            let item = c.fresh();
-            c.want(&args[0], &Ty::list(item.clone()), "the list")?;
-            Ok(item)
-        },
         run: |_, args| match &args[0] {
             Value::List(items) => {
                 items.changeable()?;
@@ -510,16 +402,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::list,
         doc: "list(x) -> List     a new list of a range's Ints, a string's characters, a list's items or Bytes' U8s",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.resolve(&args[0]) {
-                Ty::Range => Ok(Ty::list(Ty::Int)),
-                Ty::Bytes => Ok(Ty::list(Ty::Sized(Width::U8))),
-                Ty::Str => Ok(Ty::list(Ty::Char)),
-                ty @ Ty::List(_) => Ok(ty),
-                ty => Err(format!("takes a range, string or list, not {}", c.display(&ty))),
-            }
-        },
         run: |interp, args| {
             Ok(Value::list(match &args[0] {
                 Value::Range(start, end) => {
@@ -546,18 +428,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::int,
         doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point or a Str as an Int",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.resolve(&args[0]) {
-                _ if c.is_integer(&args[0]) => Ok(Ty::Int),
-                _ if c.is_char(&args[0]) => Ok(Ty::Int),
-                Ty::Float | Ty::Str => Ok(Ty::Int),
-                ty => Err(format!(
-                    "takes an integer, Float, Char or Str, not {}",
-                    c.display(&ty)
-                )),
-            }
-        },
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
@@ -577,14 +447,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::float,
         doc: "float(x) -> Float   an integer or a Str as a Float",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.resolve(&args[0]) {
-                _ if c.is_integer(&args[0]) => Ok(Ty::Float),
-                Ty::Float | Ty::Str => Ok(Ty::Float),
-                ty => Err(format!("takes an integer or Str, not {}", c.display(&ty))),
-            }
-        },
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Float(*n as f64)),
             Value::Sized(width, bits) => Ok(Value::Float(width.value(*bits) as f64)),
@@ -602,12 +464,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::join,
         doc: "xs.join(sep) -> Str   the strings in xs with sep between",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::list(Ty::Str), "the list")?;
-            c.want(&args[1], &Ty::Str, "the separator")?;
-            Ok(Ty::Str)
-        },
         run: |_, args| {
             let (Value::List(items), Value::Str(sep)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -630,12 +486,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::split,
         doc: "s.split(sep) -> List<Str>   s cut at each sep",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            c.want(&args[1], &Ty::Str, "the separator")?;
-            Ok(Ty::list(Ty::Str))
-        },
         run: |_, args| {
             let (Value::Str(s), Value::Str(sep)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
@@ -653,10 +503,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::abs,
         doc: "x.abs()             the size of an integer or Float",
-        check: |c, args| {
-            arity(args, 1)?;
-            number(c, &args[0])
-        },
         run: |_, args| match &args[0] {
             value @ (Value::Int(_) | Value::Sized(..)) => {
                 let (width, n) = value.int().expect("an integer");
@@ -673,7 +519,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::min,
         doc: "min(a, b)           the smaller of two ordered values, like integers, Strs or tuples of them",
-        check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
     Builtin {
@@ -683,7 +528,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::max,
         doc: "max(a, b)           the larger of two ordered values, like integers, Strs or tuples of them",
-        check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
     Builtin {
@@ -693,11 +537,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::sqrt,
         doc: "x.sqrt() -> Float   the square root of a Float",
-        check: |c, args| {
-            arity(args, 1)?;
-            c.want(&args[0], &Ty::Float, "the argument")?;
-            Ok(Ty::Float)
-        },
         run: |_, args| match &args[0] {
             Value::Float(x) => Ok(Value::Float(x.sqrt())),
             _ => Err("bad argument".into()),
@@ -710,13 +549,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::sort,
         doc: "xs.sort() -> List   a sorted copy of a list of ordered values, like integers, Strs or tuples of them",
-        check: |c, args| {
-            arity(args, 1)?;
-            let item = c.fresh();
-            c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
-            c.require_order(&item, "what the list holds")?;
-            Ok(args[0].clone())
-        },
         run: |interp, args| {
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
@@ -736,16 +568,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::slice,
         doc: "xs.slice(start: a, end: b)   items a to b (not included) of a list or Bytes, also written xs[a..b]",
-        check: |c, args| {
-            arity(args, 3)?;
-            c.want(&args[1], &Ty::Int, "the start")?;
-            c.want(&args[2], &Ty::Int, "the end")?;
-            match c.resolve(&args[0]) {
-                ty @ (Ty::List(_) | Ty::Bytes) => Ok(ty),
-                Ty::Str => Err(STR_UNITS.into()),
-                ty => Err(format!("takes a list or Bytes, not {}", c.display(&ty))),
-            }
-        },
         run: |interp, args| {
             let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
                 return Err("bad arguments".into());
@@ -777,12 +599,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::assert,
         doc: "assert(ok: Bool, why: Str)   stop with an error unless ok",
-        check: |c, args| {
-            arity(args, 2)?;
-            c.want(&args[0], &Ty::Bool, "the condition")?;
-            c.want(&args[1], &Ty::Str, "the message")?;
-            Ok(Ty::Nil)
-        },
         run: |_, args| match (&args[0], &args[1]) {
             (Value::Bool(true), _) => Ok(Value::Nil),
             (_, why) => Err(why.display()),
@@ -795,15 +611,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::todo,
         doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
-        check: |c, args| {
-            if args.len() > 1 {
-                return Err(format!("takes a note or nothing, not {} arguments", args.len()));
-            }
-            if let Some(note) = args.first() {
-                c.want(note, &Ty::Str, "the note")?;
-            }
-            Ok(c.note_todo())
-        },
         run: |_, args| match args.first() {
             Some(note) => Err(note.display()),
             None => Err("not written yet".into()),
@@ -816,11 +623,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Waits,
         compile: compiled::yield_now,
         doc: "yield_now()         let the other tasks waiting to run run first (it suspends: await yield_now())",
-        check: |c, args| {
-            arity(args, 0)?;
-            c.suspends_here("yield_now")?;
-            Ok(Ty::Nil)
-        },
         // The interpreter's scheduler runs it (`interp::Interp::yield_now`).
         run: |_, _| Err("runs only in a task".into()),
     },
@@ -831,20 +633,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Runs,
         compile: compiled::at_once,
         doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest (await it if any can suspend)",
-        check: |c, args| {
-            arity(args, 1)?;
-            let result = c.fresh();
-            let task = c.fresh_fn(vec![], result.clone());
-            c.want(&args[0], &Ty::list(task.clone()), "the functions")?;
-            if c.affine(&result) {
-                return Err(format!(
-                    "the functions give back {}, a resource: at_once cannot hold them (not yet)",
-                    c.display(&result)
-                ));
-            }
-            c.calls(&task, "at_once")?;
-            Ok(Ty::list(result))
-        },
         // The interpreter's scheduler runs it (`interp::Interp::at_once`).
         run: |_, _| Err("runs only in a task".into()),
     },
@@ -855,11 +643,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Waits,
         compile: stream::written,
         doc: "__written(w) -> Bool  run the Stream's writer w until it yields (true) or ends",
-        check: |c, args| {
-            of_writer(c, args)?;
-            c.suspends_here("a Stream")?;
-            Ok(Ty::Bool)
-        },
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
     },
@@ -870,10 +653,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: stream::given,
         doc: "__item(w) -> T      what the writer w yielded",
-        check: |c, args| {
-            of_writer(c, args)?;
-            Ok(c.fresh())
-        },
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
     },
@@ -884,10 +663,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: stream::given,
         doc: "__outcome(w) -> Result<Nil, E>  how the writer w, which ended, did",
-        check: |c, args| {
-            of_writer(c, args)?;
-            Ok(Ty::result(Ty::Nil, c.fresh()))
-        },
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
     },
@@ -898,10 +673,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Waits,
         compile: stream::stop,
         doc: "__stop(w)           end the writer w at the yield where it waits",
-        check: |c, args| {
-            of_writer(c, args)?;
-            Ok(Ty::Nil)
-        },
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
     },
@@ -912,7 +683,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u8,
         doc: "u8(x) -> U8         an integer as a U8 (0 to 255); an error if it does not fit",
-        check: |c, args| to_width(c, args, Width::U8),
         run: |_, args| convert(&args[0], Width::U8),
     },
     Builtin {
@@ -922,7 +692,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u16,
         doc: "u16(x) -> U16       an integer as a U16; also u32, u64, s8, s16, s32 and int",
-        check: |c, args| to_width(c, args, Width::U16),
         run: |_, args| convert(&args[0], Width::U16),
     },
     Builtin {
@@ -932,7 +701,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u32,
         doc: "u32(x) -> U32       an integer as a U32",
-        check: |c, args| to_width(c, args, Width::U32),
         run: |_, args| convert(&args[0], Width::U32),
     },
     Builtin {
@@ -942,7 +710,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u64,
         doc: "u64(x) -> U64       an integer as a U64",
-        check: |c, args| to_width(c, args, Width::U64),
         run: |_, args| convert(&args[0], Width::U64),
     },
     Builtin {
@@ -952,7 +719,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::s8,
         doc: "s8(x) -> S8         an integer as an S8 (-128 to 127)",
-        check: |c, args| to_width(c, args, Width::S8),
         run: |_, args| convert(&args[0], Width::S8),
     },
     Builtin {
@@ -962,7 +728,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::s16,
         doc: "s16(x) -> S16       an integer as an S16",
-        check: |c, args| to_width(c, args, Width::S16),
         run: |_, args| convert(&args[0], Width::S16),
     },
     Builtin {
@@ -972,7 +737,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::s32,
         doc: "s32(x) -> S32       an integer as an S32",
-        check: |c, args| to_width(c, args, Width::S32),
         run: |_, args| convert(&args[0], Width::S32),
     },
     Builtin {
@@ -982,11 +746,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::char,
         doc: "char(n) -> Char     the character with code point n; an error if there is none",
-        check: |c, args| {
-            arity(args, 1)?;
-            integer(c, &args[0], "the code point")?;
-            Ok(Ty::Char)
-        },
         run: |_, args| {
             let Value::Int(n) = convert(&args[0], Width::S64)? else {
                 return Err("bad argument".into());
@@ -1005,13 +764,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::reinterpret,
         doc: "x.signed()          the same bits as a signed integer: S8 for a U8, Int for a U64",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.concrete(&args[0]).width() {
-                Some(w) if !w.signed() => Ok(w.flip().ty()),
-                _ => Err(format!("takes an unsigned integer, not {}", c.display(&args[0]))),
-            }
-        },
         run: |_, args| match args[0].bits() {
             Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
             None => Err("bad argument".into()),
@@ -1024,13 +776,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::reinterpret,
         doc: "x.unsigned()        the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.concrete(&args[0]).width() {
-                Some(w) if w.signed() => Ok(w.flip().ty()),
-                _ => Err(format!("takes a signed integer, not {}", c.display(&args[0]))),
-            }
-        },
         run: |_, args| match args[0].bits() {
             Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
             None => Err("bad argument".into()),
@@ -1043,7 +788,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::wrapping_add,
         doc: "a.wrapping_add(b)   a + b, wrapping around instead of overflowing",
-        check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_add),
     },
     Builtin {
@@ -1053,7 +797,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::wrapping_sub,
         doc: "a.wrapping_sub(b)   a - b, wrapping around instead of overflowing",
-        check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_sub),
     },
     Builtin {
@@ -1063,7 +806,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::wrapping_mul,
         doc: "a.wrapping_mul(b)   a * b, wrapping around instead of overflowing",
-        check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_mul),
     },
     Builtin {
@@ -1073,14 +815,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::hex,
         doc: "x.hex() -> Str      an integer's bits or Bytes in hex; a sized integer has all its digits",
-        check: |c, args| {
-            arity(args, 1)?;
-            if c.resolve(&args[0]) == Ty::Bytes {
-                return Ok(Ty::Str);
-            }
-            integer(c, &args[0], "the argument")?;
-            Ok(Ty::Str)
-        },
         run: |interp, args| match &args[0] {
             Value::Int(n) => Ok(Value::str(&format!("{n:x}"))),
             Value::Sized(width, bits) => Ok(Value::str(&format!(
@@ -1107,14 +841,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::hash,
         doc: "x.hash() -> Int     a number that is the same for equal values: what a Map finds its keys by",
-        check: |c, args| {
-            arity(args, 1)?;
-            if let Ty::Var(_) = c.resolve(&args[0]) {
-                return Err("cannot tell the type of this: add a type".into());
-            }
-            c.require(&args[0], Auto::Hash)?;
-            Ok(Ty::Int)
-        },
         run: |interp, args| {
             let mut work = 0;
             let hash = hash(&args[0], &mut work)?;
@@ -1129,24 +855,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::bytes,
         doc: "bytes(x) -> Bytes   new Bytes: x zeros (an Int), a List<U8>'s, a Str's UTF-8, or a copy",
-        check: |c, args| {
-            arity(args, 1)?;
-            match c.resolve(&args[0]) {
-                Ty::Str | Ty::Bytes => {}
-                Ty::List(_) => c.want(&args[0], &Ty::list(Ty::Sized(Width::U8)), "the list")?,
-                _ if c.is_integer(&args[0]) => c.want(&args[0], &Ty::Int, "the length")?,
-                Ty::Var(_) if !c.is_char(&args[0]) => {
-                    return Err("cannot tell what to make Bytes of: add a type".into());
-                }
-                ty => {
-                    return Err(format!(
-                        "takes an Int, a List<U8>, a Str or Bytes, not {}",
-                        c.display(&ty)
-                    ));
-                }
-            }
-            Ok(Ty::Bytes)
-        },
         run: |interp, args| {
             Ok(Value::bytes(match &args[0] {
                 Value::Int(n) => {
@@ -1176,11 +884,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::utf8,
         doc: "b.utf8() -> Option<Str>   Bytes as text, or None if they are not UTF-8",
-        check: |c, args| {
-            arity(args, 1)?;
-            c.want(&args[0], &Ty::Bytes, "the argument")?;
-            Ok(Ty::option(Ty::Str))
-        },
         run: |_, args| {
             let Value::Bytes(bytes) = &args[0] else {
                 return Err("bad argument".into());
@@ -1198,7 +901,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u16_be,
         doc: "b.u16_be(at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
-        check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, true),
     },
     Builtin {
@@ -1208,7 +910,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u16_le,
         doc: "b.u16_le(at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
-        check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, false),
     },
     Builtin {
@@ -1218,7 +919,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u32_be,
         doc: "b.u32_be(at) -> U32",
-        check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, true),
     },
     Builtin {
@@ -1228,7 +928,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u32_le,
         doc: "b.u32_le(at) -> U32",
-        check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, false),
     },
     Builtin {
@@ -1238,7 +937,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u64_be,
         doc: "b.u64_be(at) -> U64",
-        check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, true),
     },
     Builtin {
@@ -1248,7 +946,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::u64_le,
         doc: "b.u64_le(at) -> U64",
-        check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, false),
     },
     Builtin {
@@ -1258,7 +955,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::set_be,
         doc: "b.set_be(at, x)     write the integer x into b at byte at, big-endian, in as many bytes as its type has",
-        check: write_check,
         run: |_, args| write(&args, true),
     },
     Builtin {
@@ -1268,7 +964,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::set_le,
         doc: "b.set_le(at, x)     write x little-endian, like set_be",
-        check: write_check,
         run: |_, args| write(&args, false),
     },
     Builtin {
@@ -1279,13 +974,6 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::set_bytes,
         doc: "b.set_bytes(at, from)   write the Bytes from over those of b from byte at on",
-        check: |c, args| {
-            arity(args, 3)?;
-            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
-            c.want(&args[1], &Ty::Int, "where to write")?;
-            c.want(&args[2], &Ty::Bytes, "the Bytes to write")?;
-            Ok(Ty::Nil)
-        },
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Bytes(from)) = (&args[0], &args[2]) else {
                 return Err("bad arguments".into());
@@ -1300,12 +988,70 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::Nil)
         },
     },
+    Builtin {
+        name: "u8x16_at",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::u8x16_at,
+        doc: "s.u8x16_at(i) -> U8x16   the 16 bytes from byte i on of s, a string or Bytes",
+        run: |_, args| {
+            let sixteen = |bytes: &[u8]| {
+                let at = place(bytes, &args[1], 16)?;
+                Ok(Value::U8x16(Rc::new(bytes[at].try_into().expect("16 bytes"))))
+            };
+            match &args[0] {
+                Value::Str(s) => sixteen(s.as_bytes()),
+                Value::Bytes(bytes) => sixteen(&bytes.borrow()),
+                _ => Err("bad argument".into()),
+            }
+        },
+    },
+    Builtin {
+        name: "equals",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::equals,
+        doc: "v.equals(b) -> Mask16   which of the 16 bytes v are the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte == than),
+    },
+    Builtin {
+        name: "less_than",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::less_than,
+        doc: "v.less_than(b) -> Mask16   which of the 16 bytes v are less than the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte < than),
+    },
+    Builtin {
+        name: "any_set",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::any_set,
+        doc: "m.any_set() -> Bool   whether the Mask16 m holds for any byte",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Bool(*bits != 0)),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "before_first",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::before_first,
+        doc: "m.before_first() -> Int   how many bytes come before the first that the Mask16 m holds for: 16 if there is none",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Int(bits.trailing_zeros().into())),
+            _ => Err("bad argument".into()),
+        },
+    },
 ];
-/// Why `s.len()` and `s.slice(...)` take no string: it has two units.
 /// The first Float above every Int.
 const TWO_TO_63: f64 = 9223372036854775808.0;
-
-const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
 
 /// `i` as an index into something `len` long, if it is one.
 fn in_range(i: i64, len: usize) -> Result<usize, String> {
@@ -1332,58 +1078,6 @@ fn at_char(s: &str, i: usize) -> Result<(), String> {
     }
 }
 
-/// The type rule of `byte_slice` and `substring`.
-fn str_slice(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
-    arity(args, 3)?;
-    c.want(&args[0], &Ty::Str, "the string")?;
-    c.want(&args[1], &Ty::Int, "the start")?;
-    c.want(&args[2], &Ty::Int, "the end")?;
-    Ok(Ty::Str)
-}
-
-fn arity(args: &[Ty], n: usize) -> Result<(), String> {
-    if args.len() == n {
-        return Ok(());
-    }
-    Err(format!(
-        "takes {n} argument{}, not {}",
-        if n == 1 { "" } else { "s" },
-        args.len()
-    ))
-}
-
-fn number(c: &mut Checker, ty: &Ty) -> Result<Ty, String> {
-    match c.resolve(ty) {
-        _ if c.is_integer(ty) => Ok(ty.clone()),
-        ty @ Ty::Float => Ok(ty),
-        ty => Err(format!("takes an integer or Float, not {}", c.display(&ty))),
-    }
-}
-
-/// An integer type, or an unknown that must be one.
-fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
-    if c.is_integer(ty) {
-        return Ok(c.resolve(ty));
-    }
-    let int = c.fresh_int();
-    if c.unify(ty, &int) {
-        return Ok(int);
-    }
-    Err(format!("{what} should be an integer, not {}", c.display(ty)))
-}
-
-/// The type rule of a conversion to `width`: from any integer, or a
-/// Char (its code point).
-fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
-    arity(args, 1)?;
-    if c.is_char(&args[0]) {
-        return Ok(width.ty());
-    }
-    // (A literal argument was checked as a `width` already.)
-    integer(c, &args[0], "the argument or a Char")?;
-    Ok(width.ty())
-}
-
 /// The integer `value` (or a Char's code point) as a `width`, if it fits.
 fn convert(value: &Value, width: Width) -> Result<Value, String> {
     let n = match value {
@@ -1403,13 +1097,6 @@ fn convert(value: &Value, width: Width) -> Result<Value, String> {
     })
 }
 
-/// The type rule of `wrapping_add` and the like: two of one integer type.
-fn wrapping(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
-    arity(args, 2)?;
-    c.want(&args[1], &args[0], "the second argument")?;
-    integer(c, &args[0], "the first argument")
-}
-
 /// `a op b` in `a`'s type, wrapping around (two's complement) instead of
 /// overflowing.
 fn wrap(args: &[Value], op: fn(i128, i128) -> i128) -> Result<Value, String> {
@@ -1418,14 +1105,6 @@ fn wrap(args: &[Value], op: fn(i128, i128) -> i128) -> Result<Value, String> {
     };
     // Wrapping in 128 bits keeps the low 64 right.
     Ok(Value::of_bits(width, width.bits_of(op(a, b))))
-}
-
-/// The type rule of a read of a `width` out of Bytes, at an Int.
-fn read_check(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
-    arity(args, 2)?;
-    c.want(&args[0], &Ty::Bytes, "the Bytes")?;
-    c.want(&args[1], &Ty::Int, "where to read")?;
-    Ok(width.ty())
 }
 
 /// Where in `bytes` a `size`-byte number at `at` is, if it is all there.
@@ -1440,6 +1119,15 @@ fn place(bytes: &[u8], at: &Value, size: usize) -> Result<std::ops::Range<usize>
             bytes.len()
         )),
     }
+}
+
+/// For which of 16 bytes `holds` says so, given each and the byte to compare it with.
+fn mask(args: &[Value], holds: fn(u8, u8) -> bool) -> Result<Value, String> {
+    let (Value::U8x16(bytes), Value::Sized(Width::U8, than)) = (&args[0], &args[1]) else {
+        return Err("bad arguments".into());
+    };
+    let set = |(i, byte): (usize, &u8)| u16::from(holds(*byte, *than as u8)) << i;
+    Ok(Value::Mask16(bytes.iter().enumerate().map(set).sum()))
 }
 
 /// Read a `width` out of Bytes: big-endian or little-endian.
@@ -1460,19 +1148,6 @@ fn read(args: &[Value], width: Width, big: bool) -> Result<Value, String> {
     }
 }
 
-/// The type rule of `set_be` and `set_le`: the value's type says how many
-/// bytes it takes, so it must be known.
-fn write_check(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
-    arity(args, 3)?;
-    c.want(&args[0], &Ty::Bytes, "the Bytes")?;
-    c.want(&args[1], &Ty::Int, "where to write")?;
-    if c.is_int_var(&args[2]) {
-        return Err("cannot tell how many bytes to write: give the value a type, like u16(x)".into());
-    }
-    integer(c, &args[2], "the value")?;
-    Ok(Ty::Nil)
-}
-
 /// Write an integer into Bytes, in as many bytes as its type has.
 fn write(args: &[Value], big: bool) -> Result<Value, String> {
     let (Value::Bytes(bytes), Some((width, bits))) = (&args[0], args[2].bits()) else {
@@ -1490,29 +1165,12 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
     Ok(Value::Nil)
 }
 
-fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
-    arity(args, 2)?;
-    c.want(&args[1], &args[0], "the second argument")?;
-    c.require_order(&args[0], "the type of the arguments")?;
-    Ok(args[0].clone())
-}
-
 /// The smaller (or larger) of two values of one ordered type.
 fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
     let b = args.pop().expect("two arguments");
     let a = args.pop().expect("two arguments");
     let less = compare(&a, &b, Floats::Numbers, &mut 0).is_some_and(Ordering::is_le);
     if less == smaller { a } else { b }
-}
-
-/// The type rule of the built-ins the prelude's Stream is made of: they
-/// take its writer, and only the prelude calls them.
-fn of_writer(c: &mut Checker, args: &[Ty]) -> Result<(), String> {
-    if !c.in_prelude() {
-        return Err("only the prelude's Stream uses this".into());
-    }
-    arity(args, 1)?;
-    c.want(&args[0], &Ty::Writer, "the writer")
 }
 
 #[cfg(test)]

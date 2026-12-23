@@ -10,16 +10,15 @@ use crate::ast::{
     At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
     Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
-use crate::auto_traits::EQ;
 use crate::builtins;
-use crate::check::is_self;
+use crate::check::{EQ, is_self};
 use crate::risk::{self, Taken};
 use crate::rules::KEEPER;
 use crate::types::Width;
 use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -239,6 +238,8 @@ pub struct Types {
     /// The named fields of the cases that have them, by the whole names of
     /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
+    /// The whole names of each enum's cases, in the order it defines them.
+    cases: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -739,6 +740,12 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
+                    let names = cases
+                        .iter()
+                        .map(|(case, _)| format!("{}.{case}", def.name).into());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .cases
+                        .insert(def.name.clone(), names.collect());
                     for (case, holds) in cases {
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -854,6 +861,8 @@ impl Interp {
             Value::Char(_) => "Char".into(),
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
+            Value::U8x16(_) => "U8x16".into(),
+            Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
@@ -1641,12 +1650,12 @@ impl Interp {
         Ok(match &expr.node {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
-            Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
+            Expr::Int(n, width) => match Value::of_int(*width, *n) {
                 Some(value) => value,
-                None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
+                None => return self.fail(format!("{n} does not fit in {}", width.name())),
             },
             Expr::Float(x) => Value::Float(*x),
-            Expr::Char(c, byte) => match byte.get() {
+            Expr::Char(c, byte) => match byte {
                 true => Value::Sized(Width::U8, u64::from(u32::from(*c))),
                 false => Value::Char(*c),
             },
@@ -1747,7 +1756,7 @@ impl Interp {
                         Err(flow) => return Err(self.abandon(flow, values)),
                     }
                 }
-                Value::list_of(values, owns.get().given(resources_in(env)))
+                Value::list_of(values, owns.given(resources_in(env)))
             }
             Expr::Tuple(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
@@ -1774,6 +1783,7 @@ impl Interp {
                 }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2011,7 +2021,7 @@ impl Interp {
                 }
                 Value::Nil
             }
-            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+            Expr::For(_, iter, _, Some(stream)) => {
                 let scope = Scope::new(env.clone());
                 let value = self.take(crate::ast::loop_head(iter), env).await?;
                 scope.define(&crate::ast::LOOP_STREAM.into(), value);
@@ -2092,9 +2102,8 @@ impl Interp {
             Expr::Call(callee, args, new) => {
                 let resources = args.resources(resources_in(env));
                 let args: Vec<&At<Expr>> = args.all();
-                let new = new.borrow().clone();
                 if let Some(f) = new {
-                    return self.call_global(&f, &args, resources, env).await;
+                    return self.call_global(f, &args, resources, env).await;
                 }
                 match &callee.node {
                     Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
@@ -2112,13 +2121,30 @@ impl Interp {
         })
     }
 
+    /// The whole names of the cases of the enum `name`, in order.
+    fn cases_of(&self, name: &str) -> Rc<[Rc<str>]> {
+        self.types.borrow().cases.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Which of its enum's cases `value` is, from 0.
+    fn case_index(&self, value: &Value) -> Option<i64> {
+        let Value::Case(case, _) = value else {
+            return None;
+        };
+        let cases = self.cases_of(case.rsplit_once('.')?.0);
+        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+    }
+
     /// Evaluate a method call.
     async fn eval_method(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
+            Expr::Method(_, _, _, Callee::Cases(of)) => {
+                let cases = self.cases_of(of);
+                Value::list(cases.iter().map(|case| Value::Case(case.clone(), None)).collect())
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
-                let chosen = chosen.borrow().clone();
                 let resources = args.resources(resources_in(env));
                 let args = args.all();
                 let mut all: Vec<&At<Expr>> = Vec::with_capacity(args.len() + 1);
@@ -2127,8 +2153,18 @@ impl Interp {
                 }
                 all.extend(args);
                 match chosen {
+                    Callee::Cases(_) => unreachable!("has no receiver"),
+                    Callee::CaseIndex => {
+                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
+                        let index = self.case_index(&values[0]);
+                        self.drop_all(temps)?;
+                        match index {
+                            Some(index) => Value::Int(index),
+                            None => return self.fail("not a case".into()),
+                        }
+                    }
                     Callee::Method(f) | Callee::Static(f) => {
-                        self.call_global(&f, &all, resources, env).await?
+                        self.call_global(f, &all, resources, env).await?
                     }
                     Callee::Builtin => {
                         let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
@@ -2399,7 +2435,7 @@ impl Interp {
         name: &Maker,
         fields: &[(Rc<str>, At<Expr>)],
         base: &Option<Box<At<Expr>>>,
-        filled: &OnceCell<Box<Filled>>,
+        filled: &Option<Box<Filled>>,
         env: &Option<Env>,
     ) -> Eval {
         let types = self.types.borrow().clone();
@@ -2452,7 +2488,7 @@ impl Interp {
                 fields: RefCell::new(out.into()),
                 resource: types.resources.contains(name),
                 resources: filled
-                    .get()
+                    .as_ref()
                     .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
             })),
             Maker::Record(name) => Value::record(name.clone(), out.into()),
@@ -2736,6 +2772,9 @@ impl Interp {
             (BinOp::Same | BinOp::NotSame, Value::Object(a), Value::Object(b)) => {
                 Value::Bool(Rc::ptr_eq(&a, &b) == (op == BinOp::Same))
             }
+            (BinOp::BitAnd, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a & b),
+            (BinOp::BitOr, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a | b),
+            (BinOp::BitXor, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a ^ b),
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
             (BinOp::Mul, Float(a), Float(b)) => Float(a * b),

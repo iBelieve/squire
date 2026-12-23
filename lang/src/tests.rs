@@ -1567,7 +1567,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -2330,7 +2330,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2556,7 +2556,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(

@@ -1,0 +1,236 @@
+// What a program defines, as the checker knows it: its globals, its types, its
+// traits, and which types have them. It lasts from one input of a REPL session
+// to the next.
+use @/tree/{Claim, Expr, FieldValue}
+use @/types/{Scheme, Ty}
+
+/// How a name was defined.
+pub enum Kind {
+    /// By `let` (or a parameter, a loop's variable, a pattern): a name for a
+    /// value, which cannot be assigned.
+    Let,
+    /// By `var`: a variable, which can be assigned.
+    Var,
+    /// By `fn`: redefined only by another `fn`.
+    Fn,
+}
+
+/// A parameter, as a call sees it.
+pub record Slot {
+    name: Str,
+    /// The one beside it that it could be swapped with: then a call has to name
+    /// it.
+    twin: Option<Str>,
+    /// What it is if a call leaves it out, if one can: a constant.
+    default: Option<Expr>,
+}
+
+/// Whether a call has to name it.
+pub fn Slot.named(self) -> Bool { self.twin != None || self.default is Some(_) }
+
+/// A type parameter of a function: which function, and which of its.
+pub record TypeParam { function: Str, param: Int }
+
+/// Code gives a function a resource for a type parameter, so that has to be able to
+/// stand for one.
+pub record Ask {
+    given: TypeParam,
+    /// Why the code cannot take a resource if that cannot.
+    why: Str,
+}
+
+/// A global: its type, and what its definition uses.
+pub class Global {
+    var scheme: Scheme,
+    kind: Kind,
+    /// The globals and types its code uses.
+    var uses: Set<Str>,
+    /// Whether it is a static function, `fn Counter.new(...)`, called on the
+    /// type rather than on a value.
+    var is_static: Bool,
+    /// For a function, which parameters are `own`: it takes those resources for
+    /// good.
+    var owns: List<Bool>,
+    /// For a function, its parameters but `self`.
+    var slots: Option<List<Slot>>,
+    /// For a function, the parameter whose Bytes it changes, if any.
+    var changes: Option<Int>,
+    /// Whether its type's definition gives it: a byte layout or a `where`.
+    var given: Bool,
+    /// For a function, the interfaces that have to be there to call it:
+    /// `requires available Clock`.
+    var requires: List<Str>,
+    /// For a function, whether it `requires` something of its arguments.
+    var checks_caller: Bool,
+    /// For a generic function, what each of its type parameters needs to stand for
+    /// a resource, or why it cannot (generic.sq).
+    var moves: List<Result<List<Ask>, Str>>,
+}
+
+/// One that is no function, unless something says more of it.
+pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
+    Global {
+        scheme,
+        kind,
+        uses: Set(),
+        is_static: false,
+        owns: [],
+        slots: None,
+        changes: None,
+        given: false,
+        requires: [],
+        checks_caller: false,
+        moves: [],
+    }
+}
+
+/// What a type holds.
+pub enum Body {
+    /// A record's fields, or a class's.
+    Record(List<(Str, Ty)>),
+    Enum(List<(Str, Held)>),
+    /// `type Port = U16 where self != 0`: the type it is some of the values of. Code
+    /// runs with that one.
+    Refined(Ty),
+}
+
+/// What a case holds.
+pub enum Held {
+    Nothing,
+    One(Ty),
+    Fields(List<(Str, Ty)>),
+}
+
+fn field_types(fields: List<(Str, Ty)>) -> List<Ty> { fields.iter().map(fn(f) { f.1 }).to_list() }
+
+pub fn Held.types(self) -> List<Ty> {
+    match self {
+        .Nothing => [],
+        .One(ty) => [ty],
+        .Fields(fields) => field_types(fields),
+    }
+}
+
+/// The types its fields or cases hold, in order.
+pub fn Body.types(self) -> List<Ty> {
+    match self {
+        .Record(fields) => field_types(fields),
+        .Refined(base) => [base],
+        .Enum(cases) => {
+            var all: List<Ty> = []
+            for (_, held) in cases {
+                for ty in held.types() {
+                    all.push(ty)
+                }
+            }
+            all
+        }
+    }
+}
+
+/// What the case `name` holds, if this is an enum that has it.
+pub fn Body.case(self, name: Str) -> Option<Held> {
+    match self {
+        .Enum(cases) => match cases.iter().find(fn(c) { c.0 == name }) { Some((_, held)) => Some(held), None => None },
+        .Record(_) | .Refined(_) => None,
+    }
+}
+
+/// A record, a class or an enum.
+pub record TypeInfo {
+    /// The names of its type parameters, as its definition gives them (`T`, `E`
+    /// for built-in types).
+    generics: List<Str>,
+    /// The traits each type argument must have.
+    bounds: List<List<Str>>,
+    body: Body,
+    /// Whether it is a class (or a resource): an object that can change, not a
+    /// value.
+    is_class: Bool,
+    /// Whether it is a resource: one owner, and dropped when that owner is done
+    /// with it.
+    is_resource: Bool,
+    /// A class's `var` fields, which can be assigned.
+    vars: List<Str>,
+    /// Its fields that can be left out, and what they are then.
+    defaults: List<FieldValue>,
+    /// What is true of every value of it, if something is said to be (rules.sq).
+    rules: List<Claim>,
+}
+
+/// A trait's method. Its scheme's first type parameter is `Self`, the type that
+/// has the trait.
+pub record TraitMethod {
+    name: Str,
+    scheme: Scheme,
+    /// Its parameters, as a call of any type's method sees them.
+    slots: Option<List<Slot>>,
+    /// Whether it has a body.
+    has_default: Bool,
+}
+
+pub class TraitInfo {
+    var methods: List<TraitMethod>,
+    /// The globals and types its default methods use.
+    var uses: Set<Str>,
+}
+
+/// `impl Trait for Type`.
+pub record ImplInfo {
+    /// The traits each of the type's arguments must have, by position: `[Show]`
+    /// for `impl<T: Show> Show for List<T>`.
+    arg_bounds: List<List<Str>>,
+    /// `Show for List<T>`.
+    title: Str,
+}
+
+/// Everything a program defines, by name.
+pub class Known {
+    var globals: Map<Str, Global>,
+    var types: Map<Str, TypeInfo>,
+    /// What was found out of some of them, whatever types they take: whether values of
+    /// it hold a resource of its own, and for one that takes none, whether they hold a
+    /// list that another value can have too. A type defined again can change that.
+    var hold_resources: Map<Str, Bool>,
+    var hold_lists: Map<Str, Bool>,
+    var traits: Map<Str, TraitInfo>,
+    /// Each impl, by its trait and its type's name.
+    var impls: Map<(Str, Str), ImplInfo>,
+    /// The trait each impl's method comes from, by the method's name:
+    /// `Point.show` is `Show`'s.
+    var owners: Map<Str, Str>,
+}
+
+pub fn Known.new() -> Known { Known { globals: Map(), types: Map(), hold_resources: Map(), hold_lists: Map(), traits: Map(), impls: Map(), owners: Map() } }
+
+/// The type `name` is `info` now.
+pub fn Known.define_type(self, name: Str, info: TypeInfo) {
+    self.types.insert(name, info)
+    self.hold_resources.clear()
+    self.hold_lists.clear()
+}
+
+pub fn Known.is_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    self.types.get(name) is Some(TypeInfo { body: .Enum(_), .. })
+}
+
+/// Whether the type is an enum whose cases all hold nothing, so that they are its only
+/// values.
+pub fn Known.is_plain_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    match self.types.get(name) {
+        Some(TypeInfo { body: .Enum(cases), .. }) => cases.iter().all(fn(c) { c.1 is .Nothing }),
+        _ => false,
+    }
+}
+
+test "what a type holds" {
+    let point = [("x", Ty.Float), ("y", .Str)]
+    let shape = Body.Enum([("Empty", .Nothing), ("Dot", .One(.Nil)), ("At", .Fields(point))])
+    assert_eq(shape.types(), [.Nil, .Float, .Str])
+    assert_eq(Body.Record(point).types(), [.Float, .Str])
+    assert_eq((shape.case("Dot"), shape.case("Line"), Body.Record(point).case("x")), (Some(.One(.Nil)), None, None))
+    assert_eq((Slot { name: "a", twin: Some("b"), default: None }.named(), Slot { name: "a", twin: None, default: None }.named()), (true, false))
+    assert_eq(Known.new().types.len(), 0)
+}

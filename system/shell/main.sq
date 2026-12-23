@@ -14,7 +14,7 @@
 use squire:clock/Clock
 use @/args/one
 use @/components/{Program, build, ps, run as run_component, spawn, stop}
-use @/files/{cat, cp, ls, mkdir, mv, revert, rm, versions, write as write_file}
+use @/files/{cat, cp, deleted, ls, mkdir, mv, restore, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
 use @/repl/Conversation
@@ -31,7 +31,8 @@ let CR = u8(0x0d)
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
 let STORAGE_COMMANDS = [
-    "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
+    "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "deleted", "restore", "versions", "revert", "run", "spawn",
+    "zone", "squire",
 ]
 
 let HELP = [
@@ -57,6 +58,8 @@ let HELP = [
     "  mkdir PATH        make a folder",
     "  rm PATH           remove a file or empty folder",
     "  mv PATH NEWPATH   move a file or folder; mv --replace replaces a file there",
+    "  deleted           files deleted from this folder in the last 30 days (UTC)",
+    "  restore PATH      bring back the file deleted from PATH last",
     "  versions FILE     a file's versions and labels",
     "  revert FILE N     make version N the newest again",
     "components:",
@@ -66,7 +69,7 @@ let HELP = [
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
     "Over SSH, Ctrl-C stops what you run.",
-    "Ctrl-\\ makes the serial driver trap, to see it restarted.",
+    r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 
 provide squire:shells/Shells {
@@ -403,10 +406,12 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "zone" => nothing(self.place.go_to_zone(args)),
         "cat" => await cat(self.place, args),
         "write" => write_file(self.place, args),
-        "cp" => cp(self.place, args),
+        "cp" => await cp(self.place, args),
         "mkdir" => mkdir(self.place, args),
         "rm" => rm(self.place, args),
         "mv" => mv(self.place, args),
+        "deleted" => deleted(self.place, args),
+        "restore" => restore(self.place, args),
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
         "run" => {
@@ -491,8 +496,8 @@ test "Ctrl-C forgets what was typed ahead" {
 test "too much typed ahead loses whole lines" {
     let shell = new_shell(true)
     let out = StrBuilder()
-    let line = "echo {(0..94).iter().map(fn(_) { "x" }).to_list().join("")}\r"
-    let lines = (0..MAX_AHEAD / 100).iter().map(fn(_) { line }).to_list().join("")
+    let line = "echo {["x"].repeat(94).join("")}\r"
+    let lines = [line].repeat(MAX_AHEAD / 100).join("")
     shell.take(bytes("uptime\r"), out)
     shell.take(bytes("{lines}{line.byte_slice(start: 0, end: 90)}"), out)
     assert_eq(shell.ahead.len(), lines.byte_len())
@@ -621,7 +626,7 @@ test "each command does its own work" {
         ("write x hi", ["saved x version 1"]),
         ("mv x y", []),
         ("cat y", ["hi"]),
-        ("versions y", ["labels: private, yours", "v1            2 bytes  0123456789abcdef"]),
+        ("versions y", ["labels: private, yours", "v1    -                        2 bytes  0123456789abcdef"]),
         ("revert y 1", ["y version 2 is version 1 again"]),
         ("rm y", []),
         ("ls", []),

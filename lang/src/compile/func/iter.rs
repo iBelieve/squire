@@ -116,20 +116,20 @@ impl FnGen {
 
     /// The Iter that `e` (of an Iter type) is, evaluating the arguments of
     /// the call that makes it.
-    pub(super) fn iter_of(&mut self, c: &mut Compiler, e: &Expr) -> Result<Rc<IterCall>, String> {
-        match e {
+    pub(super) fn iter_of(&mut self, c: &mut Compiler, e: &At<Expr>) -> Result<Rc<IterCall>, String> {
+        match &e.node {
             Expr::Await(inner) => self.iter_of(c, inner),
             Expr::Var(name) => match self.lookup(name) {
                 Some(Binding::Iter(call)) => Ok(call),
                 _ => Err(format!("{name} is not an Iter here")),
             },
-            Expr::Call(callee, args, new) => match (&callee.node, &*new.borrow()) {
+            Expr::Call(callee, args, new) => match (&callee.node, new) {
                 (Expr::Var(name), None) => self.iter_call(c, e, name, None, &args.all()),
                 _ => Err("this call cannot make an Iter".into()),
             },
-            Expr::Method(receiver, _, args, chosen) => match chosen.borrow().clone() {
-                Callee::Method(method) => self.iter_call(c, e, &method, Some(receiver), &args.all()),
-                Callee::Static(f) => self.iter_call(c, e, &f, None, &args.all()),
+            Expr::Method(receiver, _, args, chosen) => match chosen {
+                Callee::Method(method) => self.iter_call(c, e, method, Some(receiver), &args.all()),
+                Callee::Static(f) => self.iter_call(c, e, f, None, &args.all()),
                 _ => Err("a trait's method cannot make an Iter (not yet)".into()),
             },
             _ => Err("only a call makes an Iter".into()),
@@ -141,7 +141,7 @@ impl FnGen {
     fn iter_call(
         &mut self,
         c: &mut Compiler,
-        e: &Expr,
+        e: &At<Expr>,
         name: &Rc<str>,
         receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
@@ -166,11 +166,9 @@ impl FnGen {
 
     /// The function `name` that the call `e` calls, its type arguments
     /// there, and its parameters' types.
-    fn callee(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>) -> Result<CalleeDef, String> {
+    fn callee(&mut self, c: &mut Compiler, e: &At<Expr>, name: &Rc<str>) -> Result<CalleeDef, String> {
         let callee_ty = self.concrete(
-            c.rec
-                .callees
-                .get(&(e as *const Expr))
+            e.callee_ty()
                 .ok_or_else(|| format!("a call of {name} without a type"))?,
         );
         let def = c
@@ -228,8 +226,8 @@ impl FnGen {
     }
 
     /// The function literal `e` (`def`), passed to code compiled here.
-    fn closure_arg(&mut self, c: &mut Compiler, e: &Expr, def: &Rc<FnDef>) -> Result<Binding, String> {
-        let ty = self.ty(c, e);
+    fn closure_arg(&mut self, c: &mut Compiler, e: &At<Expr>, def: &Rc<FnDef>) -> Result<Binding, String> {
+        let ty = self.ty(e);
         self.closure(c, def, &ty)?;
         let value = self.local(c.val(&ty));
         self.emit(I::LocalSet(value));
@@ -252,7 +250,7 @@ impl FnGen {
     pub(super) fn inline_closure(
         &mut self,
         c: &mut Compiler,
-        e: &Expr,
+        e: &At<Expr>,
         f: &ClosureArg,
         args: &[&At<Expr>],
     ) -> Gen {
@@ -326,13 +324,13 @@ impl FnGen {
     pub(super) fn for_iter(
         &mut self,
         c: &mut Compiler,
-        e: &Expr,
+        e: &At<Expr>,
         name: &Rc<str>,
-        iter: &Expr,
+        iter: &At<Expr>,
         body: &Rc<Block>,
     ) -> Gen {
         let call = self.iter_of(c, iter)?;
-        let Ty::Iter(item, _) = self.ty(c, iter) else {
+        let Ty::Iter(item, _) = self.ty(iter) else {
             return Err("not an Iter".into());
         };
         self.frames.push(Vec::new());
@@ -435,7 +433,7 @@ impl FnGen {
             return Err("yield outside an Iter's code".into());
         };
         let consumer = expansion.consumer.clone();
-        let value_ty = self.ty(c, value);
+        let value_ty = self.ty(value);
         self.take(c, value)?;
         let mut item = self.local(c.val(&value_ty));
         self.emit(I::LocalSet(item));
@@ -490,7 +488,7 @@ impl FnGen {
             Ok(())
         })?;
         self.block(c, &consumer.body)?;
-        let ty = self.block_ty(c, &consumer.body);
+        let ty = self.block_ty(&consumer.body);
         self.discard(c, &ty)?;
         self.close_frame(c)
     }
@@ -500,14 +498,14 @@ impl FnGen {
     pub(super) fn inline_call(
         &mut self,
         c: &mut Compiler,
-        e: &Expr,
+        e: &At<Expr>,
         name: &Rc<str>,
         receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
         // only its arguments.
-        if matches!(self.ty(c, e), Ty::Iter(..)) {
+        if matches!(self.ty(e), Ty::Iter(..)) {
             self.iter_of(c, e)?;
             self.emit(I::I32Const(0));
             return Ok(());
@@ -526,7 +524,7 @@ impl FnGen {
             return Ok(());
         }
         self.inlining(name)?;
-        let ret = self.ty(c, e);
+        let ret = self.ty(e);
         let result = self.local(c.val(&ret));
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
@@ -703,7 +701,7 @@ struct Source {
 
 /// Whether `name` is the prelude's own function: a program may define its
 /// own.
-fn in_prelude(c: &Compiler, name: &str) -> bool {
+pub(super) fn in_prelude(c: &Compiler, name: &str) -> bool {
     c.fns
         .get(name)
         .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))

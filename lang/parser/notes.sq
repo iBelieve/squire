@@ -1,0 +1,96 @@
+// What the checker finds out about the code, for the code generator. Each
+// expression and function has a note, which starts empty.
+use @/tree/Expr
+use @/types/Ty
+
+/// What a call runs.
+pub enum Callee {
+    Builtin,
+    /// `x.f()`: the method, `Point.show`.
+    Method(Str),
+    /// `Type.f()` or `Type()`.
+    Static(Str),
+    /// A method of a trait, by its own name, of a value whose type is a type
+    /// parameter.
+    Trait(Str),
+    /// `Side.cases()`: a list of the cases of the enum with this name.
+    Cases(Str),
+    /// `side.index()`: which of its enum's cases it is, from 0.
+    CaseIndex,
+}
+
+/// What a call, or a record, leaves out.
+pub record Filled {
+    /// The defaults, each with its place among all the arguments, or among the
+    /// fields as the record defines them.
+    defaults: List<(Int, Expr)>,
+    /// What the type parameters are, if it calls a generic function by name, or
+    /// makes a generic resource.
+    type_args: List<Ty>,
+}
+
+/// How much of a second name for a list an expression is. Two names share the
+/// items until code changes one of them: that one gets items of its own first.
+pub enum Share {
+    /// None: whatever held the list is done with it.
+    No,
+    /// One if the list comes out of a value that something else may hold too, like
+    /// `Some(xs)`: the list knows, when the code is compiled.
+    IfHeld,
+    /// One: the list goes on where it is.
+    Yes,
+}
+
+/// About an expression. The types in it can hold unknowns, which are solved once
+/// all of the input is checked.
+pub class Note {
+    var ty: Option<Ty>,
+    /// The code that it is short for, if it is.
+    var means: Option<Expr>,
+    /// What it calls, and the type of that here.
+    var callee: Option<Callee>,
+    var callee_type: Option<Ty>,
+    var filled: Option<Filled>,
+    /// Whether it is a `while true` with no `break`: nothing after it runs.
+    var is_endless: Bool,
+    /// If it is a contract's condition or an `old(...)`, the names that it can use
+    /// besides the globals, and their types.
+    var looks: Option<List<(Str, Ty)>>,
+    /// How it shares the list that it gives.
+    var share: Share,
+    /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
+    var item_changes: Bool,
+    /// For `x?`, whether the lists in what it gives may be in a value that holds
+    /// others of its type: they do not know that something else has them.
+    var nests: Bool,
+    /// If it is a list in a field of an object that is in no place, like
+    /// `find(id).lines`: whether the field is a var.
+    var object_field: Option<Bool>,
+}
+
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, nests: false, object_field: None } }
+
+/// Say that the expression shares its list as `share` says, or more.
+pub fn Note.shares(self, share: Share) {
+    if self.share == .No || share == .Yes {
+        self.share = share
+    }
+}
+
+/// About a function.
+pub class FunctionNote { var ty: Option<Ty> }
+
+pub fn FunctionNote.new() -> FunctionNote { FunctionNote { ty: None } }
+
+test "a note starts empty" {
+    assert_eq((Note.new().ty, FunctionNote.new().ty), (None, None))
+}
+
+test "an expression shares its list as much as any use says" {
+    let note = Note.new()
+    let after = fn(share: Share) {
+        note.shares(share)
+        note.share
+    }
+    assert_eq([after(.No), after(.IfHeld), after(.No), after(.Yes), after(.IfHeld)], [.No, .IfHeld, .IfHeld, .Yes, .Yes])
+}

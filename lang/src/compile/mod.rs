@@ -66,9 +66,8 @@ mod suspend;
 mod wit;
 mod wit_stream;
 
-use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
-use crate::check::{Body, Checker, Recorded, replace_params};
-use crate::parser::{parse, prelude};
+use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
+use crate::check::{Body, Checker, replace_params};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -122,20 +121,15 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
             ));
         }
     }
-    let prelude = prelude();
-    let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
-    let mut checker = Checker::default();
-    checker
-        .check_program(&prelude)
-        .map_err(|e| format!("the prelude: {e}"))?;
-    checker
-        .check_program(&program)
-        .map_err(|e| format!("type error: {e}"))?;
+    let (mut checker, prelude) = Checker::new();
+    let program = checker
+        .code(source, 1, None)
+        .map_err(|refusal| refusal.message())?
+        .block;
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let rec = checker.recorded();
-    let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program]);
     c.program(&program)?;
     c.m.finish()
 }
@@ -151,16 +145,15 @@ pub fn world_module(
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
     }
-    let mut checker = Checker::default();
-    let checked = crate::module::check_world(desc, &mut checker)?;
+    let checked = crate::module::check_world(desc)?;
+    let checker = &checked.checker;
     if crate::diag::in_ci()
-        && let Some(error) = crate::diag::todo_error(&checker)
+        && let Some(error) = crate::diag::todo_error(checker)
     {
         return Err(error);
     }
-    let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let mut c = Compiler::new(&checker, rec, &blocks);
+    let mut c = Compiler::new(checker, &blocks);
     // The imports first: the file's top-level code may call them.
     let mut stubs = Vec::new();
     // Each exported resource's intrinsics, imported after the world's
@@ -327,9 +320,8 @@ pub(crate) fn test_module(
     tests: &[&Stmt],
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
-    let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, rec, &all);
+    let mut c = Compiler::new(checker, &all);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -494,7 +486,6 @@ type Inst = (Rc<str>, Vec<Ty>, Vec<bool>);
 
 pub struct Compiler<'a> {
     pub checker: &'a Checker,
-    pub rec: &'a Recorded,
     pub m: ModuleBuilder,
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
@@ -562,7 +553,7 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(checker: &'a Checker, rec: &'a Recorded, blocks: &[&'a Block]) -> Compiler<'a> {
+    fn new(checker: &'a Checker, blocks: &[&'a Block]) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -585,9 +576,10 @@ impl<'a> Compiler<'a> {
                 for method in &def.methods {
                     fns.insert(method.name.clone().expect("named"), method.clone());
                 }
-                let (Some(t), Ok(target)) = (traits.get(&def.trait_name), checker.impl_target(def)) else {
+                let Some(t) = traits.get(&def.trait_name) else {
                     continue;
                 };
+                let target = checker.impl_target(def);
                 for m in &t.methods {
                     let name: Rc<str> = format!("{}.{}", def.target, m.def.method_name()).into();
                     if m.default && !fns.contains_key(&name) {
@@ -623,7 +615,6 @@ impl<'a> Compiler<'a> {
             .collect();
         Compiler {
             checker,
-            rec,
             m: ModuleBuilder::default(),
             fns,
             prelude,
@@ -705,7 +696,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.consts = constants(stmts);
+        self.consts = constants(self.checker, stmts);
         self.consts
             .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
     }
@@ -1218,6 +1209,7 @@ impl<'a> Compiler<'a> {
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
+            Ty::U8x16 | Ty::Mask16 => ValType::V128,
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
@@ -1538,6 +1530,7 @@ pub fn zero(val: ValType) -> ConstExpr {
         ValType::I32 => ConstExpr::i32_const(0),
         ValType::I64 => ConstExpr::i64_const(0),
         ValType::F64 => ConstExpr::f64_const(0.0.into()),
+        ValType::V128 => ConstExpr::v128_const(0),
         ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
         _ => unreachable!(),
     }
@@ -1664,10 +1657,32 @@ mod stream_tests;
 #[cfg(test)]
 mod tests;
 
+/// What `Side.cases().len()` or `Side.Word.index()` gives, if `e` is one: the
+/// definition of the enum says it.
+fn case_number(checker: &Checker, e: &Expr) -> Option<i64> {
+    let cases = |of: &str| match &checker.type_info(of)?.body {
+        Body::Enum(cases) => Some(cases),
+        _ => None,
+    };
+    let Expr::Method(on, name, _, callee) = e else {
+        return None;
+    };
+    let number = match (&on.node, callee) {
+        (Expr::Method(_, _, _, Callee::Cases(of)), Callee::Builtin) if &**name == "len" => cases(of)?.len(),
+        (Expr::Case(case), Callee::CaseIndex) => {
+            let full = case.full();
+            let (of, name) = full.rsplit_once('.')?;
+            cases(of)?.iter().position(|(case, _)| **case == *name)?
+        }
+        _ => return None,
+    };
+    i64::try_from(number).ok()
+}
+
 /// The top-level `let`s of a program (`stmts`) that are integer constants: an
-/// integer literal, defined once, with only definitions before it, so no
+/// integer literal or what [`case_number`] knows, defined once, with only definitions before it, so no
 /// code can read it before it has its value.
-fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
+fn constants(checker: &Checker, stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
     let mut defined: HashMap<&str, usize> = HashMap::new();
     for stmt in stmts {
         let names = match &stmt.kind {
@@ -1690,7 +1705,10 @@ fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
                         Expr::Int(n, _) => -*n,
                         _ => break,
                     },
-                    _ => break,
+                    value => match case_number(checker, value) {
+                        Some(n) => n.into(),
+                        None => break,
+                    },
                 };
                 consts.insert(name.clone(), ints::repr(n));
             }

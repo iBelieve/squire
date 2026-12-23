@@ -47,11 +47,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     let sector = args[3].parse_int()?
     let count = args[4].parse_int()?
     if args[1] == "write" {
-        var data = bytes(0)
-        for _ in 0..count * SECTOR {
-            data.push(u8('!'))
-        }
-        part.write(sector, data)?
+        part.write(sector, bytes([u8('!')].repeat(count * SECTOR)))?
         return part.flush()
     }
     let data = part.read(sector, count)?

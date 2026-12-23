@@ -56,6 +56,8 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Char => "Char".into(),
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
+        Ty::U8x16 => "U8x16".into(),
+        Ty::Mask16 => "Mask16".into(),
         Ty::Range => "Range".into(),
         Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
@@ -69,7 +71,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             Some(info) => match info.body {
                 Body::Record(_) => "record".into(),
                 Body::Enum(_) => "enum".into(),
-                Body::Refined(base) => unreachable!("code runs with {base:?}"),
+                Body::Refined(ref base) => unreachable!("code runs with {base:?}"),
             },
             None => format!("unknown type {name}"),
         },
@@ -182,6 +184,8 @@ pub const FORMS: &[&str] = &[
     "callee method",
     "callee static",
     "callee trait",
+    "callee cases",
+    "callee index of a case",
     "piece text",
     "piece code",
 ];
@@ -192,7 +196,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Bool(_) => "expr Bool",
         Expr::Int(..) => "expr integer",
         Expr::Float(_) => "expr Float",
-        Expr::Char(_, byte) if byte.get() => "expr Char for a U8",
+        Expr::Char(_, true) => "expr Char for a U8",
         Expr::Char(..) => "expr Char",
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
@@ -204,7 +208,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::And(..) => "expr and",
         Expr::Or(..) => "expr or",
         Expr::Range(..) => "expr range",
-        Expr::Call(_, _, new) if new.borrow().is_some() => "expr constructor call",
+        Expr::Call(_, _, Some(_)) => "expr constructor call",
         Expr::Call(..) => "expr call",
         Expr::Method(..) => "expr method call",
         Expr::Index(..) => "expr index",
@@ -288,6 +292,8 @@ pub fn callee(callee: &Callee) -> &'static str {
         Callee::Method(_) => "callee method",
         Callee::Static(_) => "callee static",
         Callee::Trait(_) => "callee trait",
+        Callee::Cases(_) => "callee cases",
+        Callee::CaseIndex => "callee index of a case",
     }
 }
 

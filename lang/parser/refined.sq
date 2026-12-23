@@ -1,0 +1,139 @@
+// Types with rules (rules.sq), as the checker sees them: one made from another with a
+// `where`, whose values are some of that one's, and records and classes that say what is
+// true of their values.
+use @/checker/Checker
+use @/known/{Known, TypeInfo}
+use @/rules/KEEPER
+use @/scope/own_name
+use @/tree/Expr
+use @/types/Ty
+
+/// Why nothing reads or assigns `_`.
+pub let UNNAMED = "_ is no name: it drops a value on purpose, so give the value a name to use it"
+
+/// The type that `ty`, which is resolved, is some of the values of.
+pub fn Known.refined(self, ty: Ty) -> Option<Ty> {
+    let .Named { name, .. } = ty else { return None }
+    match self.types.get(name) { Some(TypeInfo { body: .Refined(base), .. }) => Some(base), _ => None }
+}
+
+/// `ty` as code runs with it: a Port, anywhere in it, is a U16.
+pub fn Known.plain(self, ty: Ty) -> Ty {
+    if ty.is_simple() {
+        return self.refined(ty).unwrap_or(ty)
+    }
+    if !ty.any(fn(part) { self.refined(part) is Some(_) }) {
+        return ty
+    }
+    self.refined(ty).unwrap_or(ty.with(fn(part) { self.plain(part) }, effect: fn(eff) { eff }))
+}
+
+/// `ty`, or the type it is some of the values of: what can be done with a Port is what
+/// can be with a U16.
+pub fn Checker.base(self, ty: Ty) -> Ty {
+    let known = self.resolve(ty)
+    self.known.refined(known).unwrap_or(known)
+}
+
+/// Whether a value of type `found` can go where an `expected` is wanted: it is one, or it
+/// is a Port and a U16 is wanted.
+pub fn Checker.fits(self, found: Ty, expected: Ty) -> Bool {
+    if self.unify(found, expected) {
+        return true
+    }
+    if let Some(base) = self.known.refined(self.resolve(found)) {
+        if self.unify(base, expected) {
+            return true
+        }
+    }
+    // What makes a Port has checked that this is one.
+    let wanted = self.resolve(expected)
+    let Some(base) = self.known.refined(wanted) else { return false }
+    self.making != None && self.making == wanted.key() && self.unify(found, base)
+}
+
+/// The types of what the branches of an `if` or `match` give, which are to be one type: a
+/// Port in one and a U16 in another are both a U16.
+pub fn Checker.alike(self, types: List<Ty>) -> List<Ty> {
+    var first: Option<Ty> = None
+    for ty in types {
+        let known = self.resolve(ty)
+        // An unknown may be of a branch that gives nothing: it leaves.
+        if known is .Var(_) && self.unknowns.can_be(known) != Some(.Integer) {
+            continue
+        }
+        if first == None {
+            first = Some(known)
+        } else if first != Some(known) {
+            return types.iter().map(fn(one) { self.base(one) }).to_list()
+        }
+    }
+    types
+}
+
+/// The type of the literal `expr` where a `wanted` goes: if that is a Port, and it is one,
+/// a Port.
+pub fn Checker.refined_literal(self, expr: Expr, wanted: Ty) -> Result<Option<Ty>, Str> {
+    let Some(value) = expr.kind.literal() else { return Ok(None) }
+    let known = self.resolve(wanted)
+    let (Some(base), .Named { name, .. }) = (self.known.refined(known), known) else { return Ok(None) }
+    let ty = self.kind_type(expr, None)?
+    if !self.unify(ty, base) {
+        return Ok(Some(ty))
+    }
+    self.use_type(name)
+    let (of, shown) = (own_name(name), expr.constant_text())
+    for rule in self.known.types[name].rules {
+        match rule.condition.holds_for(value) {
+            Some(true) => {}
+            Some(false) => return Err("{shown} is not a value of {of}: {rule.title}"),
+            None => return Err("whether {shown} is a value of {of} is known only when the program runs: write {of}({shown}), which fails if it is not"),
+        }
+    }
+    Ok(Some(known))
+}
+
+/// Code here checks the rules of the type `name`, of the `ty` it makes or changes.
+pub fn Checker.keeps_rules(self, name: Str, ty: Ty) {
+    let keeper = "{name}.{KEEPER}"
+    if let Some(scheme) = self.scheme_of(keeper) {
+        if let .Fn { params, .. } = self.instantiate(scheme, keeper) {
+            let _ = self.unify(params[0], ty)
+        }
+    }
+}
+
+/// The class of `ty`, if it has `invariant`s.
+pub fn Checker.ruled(self, ty: Ty) -> Option<Str> {
+    let .Named { name, .. } = self.resolve(ty) else { return None }
+    let info = self.known.types.get(name)?
+    if info.is_class && info.rules.len() > 0 { Some(name) } else { None }
+}
+
+/// Whether what is done to the object that the variable `name` holds is checked when the
+/// method it is in returns: it is the method's own, which still has it then.
+pub fn Checker.checked_at_end(self, name: Option<Str>) -> Bool {
+    if name != Some("self") {
+        return false
+    }
+    // A function in the method can run after it.
+    match self.local("self") {
+        Some((depth, local)) => depth >= self.function_base() && !(local.is_owned && self.is_affine(local.ty)),
+        None => false,
+    }
+}
+
+/// Why the field `field` of the object `base`, of the class `of` that has an invariant,
+/// cannot change here, where nothing would check it.
+pub fn Checker.unchecked_change(self, of: Str, base: Expr, field: Str) -> Str {
+    if base.variable() != Some("self") {
+        return "{of} has an invariant, so only its own methods change its {field} like this: assign to it, or add a method that does this"
+    }
+    let is_own = match self.local("self") { Some((depth, _)) => depth >= self.function_base(), None => false }
+    let why = if is_own {
+        "this one takes its object for good: take self without own"
+    } else {
+        "the function in this one can run after that: change it in the method itself, in a for loop, say"
+    }
+    "{of} has an invariant, which its methods check as they return, but {why}"
+}

@@ -8,12 +8,13 @@
 //! write what they give (`lang/parser/wire.sq`) changes. `tools/seed.sh`
 //! makes one.
 
-use super::{Encoded, Problem, Sources};
+use super::{Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::SyntaxError;
 use crate::package::Source;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::OnceLock;
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, Linker, ResourceAny};
 use wasmtime::{Config, Engine, Store};
 
 wasmtime::component::bindgen!({
@@ -37,21 +38,89 @@ const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name.
 const FILES: &[(&str, &str)] = &[
+    ("args.sq", include_str!("../../parser/args.sq")),
+    ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
+    ("builtins.sq", include_str!("../../parser/builtins.sq")),
+    ("calls.sq", include_str!("../../parser/calls.sq")),
+    ("calls_tests.sq", include_str!("../../parser/calls_tests.sq")),
+    ("changes.sq", include_str!("../../parser/changes.sq")),
+    ("checker.sq", include_str!("../../parser/checker.sq")),
+    ("checking.sq", include_str!("../../parser/checking.sq")),
+    (
+        "checking_tests.sq",
+        include_str!("../../parser/checking_tests.sq"),
+    ),
+    ("checks.sq", include_str!("../../parser/checks.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("covers.sq", include_str!("../../parser/covers.sq")),
+    ("data_files.sq", include_str!("../../parser/data_files.sq")),
+    ("define.sq", include_str!("../../parser/define.sq")),
+    ("define_tests.sq", include_str!("../../parser/define_tests.sq")),
+    ("effects.sq", include_str!("../../parser/effects.sq")),
+    (
+        "expressions_tests.sq",
+        include_str!("../../parser/expressions_tests.sq"),
+    ),
+    ("exprs.sq", include_str!("../../parser/exprs.sq")),
+    ("fakes.sq", include_str!("../../parser/fakes.sq")),
+    ("fixed.sq", include_str!("../../parser/fixed.sq")),
+    ("flow.sq", include_str!("../../parser/flow.sq")),
+    ("flow_tests.sq", include_str!("../../parser/flow_tests.sq")),
+    ("functions.sq", include_str!("../../parser/functions.sq")),
+    (
+        "functions_tests.sq",
+        include_str!("../../parser/functions_tests.sq"),
+    ),
+    ("generic.sq", include_str!("../../parser/generic.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
+    ("impls.sq", include_str!("../../parser/impls.sq")),
+    ("inputs_tests.sq", include_str!("../../parser/inputs_tests.sq")),
+    ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
+    ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
+    ("literals.sq", include_str!("../../parser/literals.sq")),
+    ("lookup.sq", include_str!("../../parser/lookup.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
+    ("notes.sq", include_str!("../../parser/notes.sq")),
+    ("numbers.sq", include_str!("../../parser/numbers.sq")),
+    ("own.sq", include_str!("../../parser/own.sq")),
+    (
+        "ownership_tests.sq",
+        include_str!("../../parser/ownership_tests.sq"),
+    ),
     ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
     ("package_tests.sq", include_str!("../../parser/package_tests.sq")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
+    ("patterns.sq", include_str!("../../parser/patterns.sq")),
+    ("places.sq", include_str!("../../parser/places.sq")),
+    ("program.sq", include_str!("../../parser/program.sq")),
+    ("records.sq", include_str!("../../parser/records.sq")),
+    ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
+    ("rules_tests.sq", include_str!("../../parser/rules_tests.sq")),
+    ("scope.sq", include_str!("../../parser/scope.sq")),
+    (
+        "statements_tests.sq",
+        include_str!("../../parser/statements_tests.sq"),
+    ),
+    ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("tests.sq", include_str!("../../parser/tests.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
+    ("types.sq", include_str!("../../parser/types.sq")),
+    ("types_tests.sq", include_str!("../../parser/types_tests.sq")),
+    ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
+    ("walk.sq", include_str!("../../parser/walk.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
+    ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
+    ("written.sq", include_str!("../../parser/written.sq")),
 ];
+/// How large the heap of the parser and the checker starts, in bytes. One that starts small is
+/// collected many times as it grows, which took a fifth of the time to check a package. Memory
+/// that is never used costs nothing: half of it is in use at a time, and most programs need less.
+const HEAP: u64 = 256 << 20;
 /// The world every package's own is made from.
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
@@ -60,9 +129,12 @@ struct Running {
     front: Front,
 }
 
+/// One that a checker in it keeps too.
+type Shared = Rc<RefCell<Running>>;
+
 thread_local! {
     /// This thread's lexer and parser.
-    static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
+    static RUNNING: RefCell<Option<Shared>> = const { RefCell::new(None) };
     /// Whether this thread is compiling them, and so uses the seed.
     static SEEDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -75,6 +147,7 @@ fn engine() -> &'static Engine {
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
         config.wasm_multibyte_array_access(true);
+        config.gc_heap_initial_size(HEAP);
         Engine::new(&config).expect("Wasmtime runs what Squire compiles to")
     })
 }
@@ -206,7 +279,7 @@ fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, Stri
     let compile = move || {
         SEEDING.set(true);
         if let Some(parser) = parser {
-            RUNNING.set(Some(start(&parser)));
+            RUNNING.set(Some(Rc::new(RefCell::new(start(&parser)))));
         }
         let mut wit = wit_parser::Resolve::default();
         wit.push_str("console.wit", CONSOLE)
@@ -245,16 +318,103 @@ fn start(parser: &Component) -> Running {
     Running { store, front }
 }
 
+/// This thread's lexer and parser.
+fn running() -> Shared {
+    RUNNING.with_borrow_mut(|slot| {
+        let start = || start(if SEEDING.get() { seed() } else { current() });
+        slot.get_or_insert_with(|| Rc::new(RefCell::new(start()))).clone()
+    })
+}
+
 /// What `call` gives, called with this thread's lexer and parser.
 fn run<T>(call: impl FnOnce(&wire::Guest, &mut Store<()>) -> wasmtime::Result<T>) -> T {
-    RUNNING.with_borrow_mut(|slot| {
-        let running = slot.get_or_insert_with(|| start(if SEEDING.get() { seed() } else { current() }));
-        call(running.front.squire_parser_syntax(), &mut running.store).unwrap_or_else(|e| {
-            // It cannot run again after that: the next call starts anew.
-            *slot = None;
-            panic!("the parser failed: {e:?}")
-        })
+    run_in(&running(), call)
+}
+
+fn run_in<T>(shared: &Shared, call: impl FnOnce(&wire::Guest, &mut Store<()>) -> wasmtime::Result<T>) -> T {
+    let running = &mut *shared.borrow_mut();
+    call(running.front.squire_parser_syntax(), &mut running.store).unwrap_or_else(|e| {
+        // It cannot run again after that: the next call starts anew.
+        RUNNING.set(None);
+        panic!("the parser failed: {e:?}")
     })
+}
+
+/// A checker, and what it runs in.
+pub struct Checker {
+    shared: Shared,
+    handle: ResourceAny,
+}
+
+impl Checker {
+    pub fn new() -> Checker {
+        let shared = running();
+        let handle = run_in(&shared, |syntax, store| syntax.checker().call_constructor(store));
+        Checker { shared, handle }
+    }
+
+    fn run<T>(
+        &self,
+        call: impl FnOnce(&wire::GuestChecker, &mut Store<()>, ResourceAny) -> wasmtime::Result<T>,
+    ) -> T {
+        run_in(&self.shared, |syntax, store| {
+            call(&syntax.checker(), store, self.handle)
+        })
+    }
+
+    pub fn code(&self, source: &str, line: u32, waits: Option<&[bool]>) -> Result<Encoded, Refusal> {
+        self.run(|checker, store, this| checker.call_code(store, this, source, line, waits))
+            .map(encoded)
+            .map_err(refusal)
+    }
+
+    pub fn read(
+        &self,
+        sources: &Sources,
+        world: &[&str],
+        tests: bool,
+        reader: &str,
+    ) -> Result<Encoded, Vec<Problem>> {
+        let sources = to_wire(sources);
+        let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
+        self.run(|checker, store, this| checker.call_read(store, this, &sources, &world, tests, reader))
+            .map(encoded)
+            .map_err(|all| all.into_iter().map(problem).collect())
+    }
+
+    pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
+        let world = world.map(world_to_wire);
+        self.run(|checker, store, this| checker.call_files(store, this, world.as_ref(), all))
+            .map(encoded)
+            .map_err(refusal)
+    }
+
+    pub fn fork(&self) -> Checker {
+        let handle = self.run(|checker, store, this| checker.call_fork(store, this));
+        let shared = self.shared.clone();
+        Checker { shared, handle }
+    }
+
+    /// Whether it still runs: one that failed cannot run again.
+    pub fn works(&self) -> bool {
+        Rc::ptr_eq(&self.shared, &running())
+    }
+
+    pub fn undo(&self) {
+        self.run(|checker, store, this| checker.call_undo(store, this));
+    }
+
+    pub fn type_of(&self, source: &str) -> Result<String, Problem> {
+        self.run(|checker, store, this| checker.call_type_of(store, this, source))
+            .map_err(problem)
+    }
+}
+
+impl Drop for Checker {
+    fn drop(&mut self) {
+        // One that failed cannot run again, not even for this.
+        let _ = self.handle.resource_drop(&mut self.shared.borrow_mut().store);
+    }
 }
 
 pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {

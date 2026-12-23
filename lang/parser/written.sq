@@ -1,0 +1,480 @@
+// The types that code writes: `List<T>`, and those of a function's signature.
+use @/auto_traits/Generics
+use @/checker/{Checker, NO_GENERICS}
+use @/effects/Provisional
+use @/known/Slot
+use @/parser/same_type
+use @/scope/BUILT_IN_TYPES
+use @/tree/{Expr, Function, Generic, Name, Param, Type}
+use @/types/{Eff, NEVER, Ty, width_named}
+use @/tree/FieldValue
+use @/literals/quoted_char
+use @/literals/quoted
+
+/// What the effects in a function's type are.
+pub enum Sort {
+    /// A top-level function, by name: the function types of its parameters are its
+    /// effect parameters.
+    Top(Str),
+    /// A closure or a local function: all unknown.
+    Local,
+    /// A trait's method: it suspends if a function it is passed does (each one an
+    /// effect parameter), and not otherwise, as no impl's method can suspend (not
+    /// yet). A function type in its result can hold any function.
+    Trait,
+}
+
+/// The effect of a function type or an Iter written here.
+fn Checker.written_effect(self) -> Eff {
+    match self.written {
+        .Unknown => .Node(self.unknowns.effects.fresh()),
+        .Suspends => .Suspends,
+        .Never => NEVER,
+        .Of(function) => {
+            let node = self.unknowns.effects.labelled(function, self.effect_params.len())
+            self.effect_params.push(node)
+            .Node(node)
+        }
+        .Counted => {
+            let number = self.effect_params.len()
+            self.effect_params.push(number)
+            .Params([number])
+        }
+    }
+}
+
+pub fn Checker.written_type(self, ty: Type) -> Result<Ty, Str> {
+    match ty {
+        .Tuple(parts) => Ok(.Tuple(self.written_types(parts)?)),
+        .Fn { params, ret } => {
+            let eff = self.written_effect()
+            let takes = self.written_types(params)?
+            Ok(.Fn { params: takes, ret: match ret { Some(given) => self.written_type(given)?, None => .Nil }, eff })
+        }
+        .Named { name, args } => self.named_type(name.means, args),
+    }
+}
+
+fn Checker.written_types(self, types: List<Type>) -> Result<List<Ty>, Str> {
+    var all: List<Ty> = []
+    for ty in types {
+        all.push(self.written_type(ty)?)
+    }
+    Ok(all)
+}
+
+/// Fail unless the type `name` takes the arguments `args`.
+pub fn takes_arguments(name: Str, args: Int, wanted: Int) -> Result<Nil, Str> {
+    if args == wanted {
+        return Ok(nil)
+    }
+    Err("{name} takes {wanted} type argument{if wanted == 1 { "" } else { "s" }}")
+}
+
+/// The type that is built in, takes no arguments and is named `name`.
+pub fn simple_type(name: Str) -> Option<Ty> {
+    match name {
+        "Nil" => Some(.Nil),
+        "Bool" => Some(.Bool),
+        "Float" => Some(.Float),
+        "Char" => Some(.Char),
+        "Str" => Some(.Str),
+        "Bytes" => Some(.Bytes),
+        "U8x16" => Some(.U8x16),
+        "Mask16" => Some(.Mask16),
+        "Range" => Some(.Range),
+        _ => {
+            let width = width_named(name)?
+            Some(.Integer(width))
+        }
+    }
+}
+
+fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
+    let param = (0..self.generics.names.len()).iter().find(fn(i) { self.generics.names[i] == name })
+    let plain = match param {
+        Some(i) => Some(Ty.Param(i)),
+        None if name == "Self" => {
+            let Some(own_type) = self.self_type else {
+                takes_arguments(name, args: args.len(), wanted: 0)?
+                return Err("Self is the type a trait or impl is for: use it only in one")
+            }
+            Some(own_type)
+        }
+        None if self.is_trait(name) =>
+            return Err("{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"),
+        None if name == "Writer" && self.in_prelude => Some(Ty.Writer),
+        None => simple_type(name),
+    }
+    if let Some(ty) = plain {
+        takes_arguments(name, args: args.len(), wanted: 0)?
+        return Ok(ty)
+    }
+    if name == "List" {
+        takes_arguments(name, args: args.len(), wanted: 1)?
+        return Ok(.List(self.written_type(args[0])?))
+    }
+    if name == "Iter" {
+        takes_arguments(name, args: args.len(), wanted: 1)?
+        let eff = self.written_effect()
+        return Ok(.Iter { item: self.written_type(args[0])?, eff })
+    }
+    let Some(info) = self.known.types.get(name) else {
+        return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
+    }
+    takes_arguments(name, args: args.len(), wanted: info.generics.len())?
+    let given = self.written_types(args)?
+    self.use_type(name)
+    self.well_formed(name, given)
+    Ok(.Named { name, args: given })
+}
+
+/// Note that code uses the type `name`: a function runs again later, when it
+/// still has to be the same.
+pub fn Checker.use_type(self, name: Str) {
+    if self.functions.len() > 0 {
+        self.uses.insert(name)
+    }
+}
+
+/// Note that the type arguments `args` of the type `name` must have the traits
+/// that it asks of them.
+pub fn Checker.well_formed(self, name: Str, args: List<Ty>) {
+    let Some(info) = self.known.types.get(name) else { return }
+    self.need_all(args, info.bounds)
+}
+
+// Type parameters.
+
+/// Whether the type parameter `name` of a method on `List<Int>` is a type that is
+/// known, as `Int` is.
+fn Checker.names_a_type(self, def: Function, name: Str) -> Bool {
+    let Some(.Named { args, .. }) = def.receiver else { return false }
+    let is_there = args.iter().any(fn(arg) { match arg { .Named { name: one, .. } => one.means == name, _ => false } })
+    is_there && (BUILT_IN_TYPES.contains(name) || self.known.types.contains_key(name))
+}
+
+fn names_of(traits: List<Name>) -> List<Str> { traits.iter().map(fn(name) { name.means }).to_list() }
+
+/// The names of type parameters, and the traits each must have.
+pub fn generics_of(params: List<Generic>) -> Generics {
+    Generics {
+        names: params.iter().map(fn(g) { g.name }).to_list(),
+        bounds: params.iter().map(fn(g) { names_of(g.traits) }).to_list(),
+    }
+}
+
+/// A function's type parameters: a method's receiver can name some (`List<T>`) or
+/// be one instance of its type (`List<Int>`).
+pub fn Checker.function_generics(self, def: Function) -> Generics {
+    let own_params = generics_of(def.generics.iter().filter(fn(g) { !self.names_a_type(def, g.name) }).to_list())
+    var written: List<Type> = []
+    var types = [def.receiver]
+    for param in def.params {
+        types.push(param.ty)
+    }
+    types.push(def.ret)
+    for ty in types {
+        if let Some(one) = ty {
+            written.push(one)
+        }
+    }
+    // Each has, without saying so, the traits that the types it is given to ask:
+    // `fn Map<K, V>.get(self, key: K)` has `K: Hash`, if the record is `Map<K: Hash,
+    // V>`.
+    let bounds = own_params.names.iter().enumerate().map(fn(param) {
+        var traits = list(own_params.bounds[param.0])
+        for ty in written {
+            for trait_name in self.asked_of(param.1, ty) {
+                if !traits.contains(trait_name) {
+                    traits.push(trait_name)
+                }
+            }
+        }
+        traits
+    })
+    Generics { names: own_params.names, bounds: bounds.to_list() }
+}
+
+/// The traits that the types in `ty` ask of the type parameter `param`.
+fn Checker.asked_of(self, param: Str, ty: Type) -> List<Str> {
+    var asked: List<Str> = []
+    var inside: List<Type> = []
+    match ty {
+        .Tuple(parts) => { inside = list(parts) }
+        .Fn { params, ret } => {
+            inside = list(params)
+            if let Some(given) = ret {
+                inside.push(given)
+            }
+        }
+        .Named { name, args } => {
+            inside = list(args)
+            if let Some(info) = self.known.types.get(name.means) {
+                for (arg, traits) in args.iter().zip(info.bounds) {
+                    if is_name(arg, param) {
+                        asked = asked + traits
+                    }
+                }
+            }
+        }
+    }
+    for part in inside {
+        asked = asked + self.asked_of(param, part)
+    }
+    asked
+}
+
+/// Whether the type is only the name `wanted`.
+fn is_name(ty: Type, wanted: Str) -> Bool { match ty { .Named { name, args } => name.means == wanted && args.len() == 0, _ => false } }
+
+/// Fail unless what the type parameter `param` must have is a trait.
+pub fn Checker.is_a_trait(self, name: Str, param: Str) -> Result<Nil, Str> {
+    if self.is_trait(name) {
+        return Ok(nil)
+    }
+    if self.known.types.contains_key(name) {
+        return Err("{name} is a type, not a trait: {param} must be a trait's, like {param}: Show")
+    }
+    Err("unknown trait {name}")
+}
+
+/// Make the type parameters of `def` the ones in force.
+pub fn Checker.set_generics(self, def: Function) -> Result<Nil, Str> {
+    let generics = self.function_generics(def)
+    for (param, traits) in generics.names.iter().zip(generics.bounds) {
+        for name in traits {
+            self.is_a_trait(name, param)?
+        }
+    }
+    self.generics = generics
+    Ok(nil)
+}
+
+pub fn Checker.clear_generics(self) { self.generics = NO_GENERICS }
+
+// Signatures.
+
+/// Whether the type names `Iter`.
+pub fn names_iter(ty: Type) -> Bool {
+    match ty {
+        .Named { name, args } => name.means == "Iter" || args.iter().any(names_iter),
+        .Tuple(parts) => parts.iter().any(names_iter),
+        .Fn { params, ret } => params.iter().any(names_iter) || names_iter_too(ret),
+    }
+}
+
+fn names_iter_too(ty: Option<Type>) -> Bool { match ty { Some(one) => names_iter(one), None => false } }
+
+/// Whether the function's signature names `Iter`.
+pub fn Function.mentions_iter(self) -> Bool {
+    names_iter_too(self.receiver) || names_iter_too(self.ret) || self.params.iter().any(fn(p) { names_iter_too(p.ty) })
+}
+
+/// What errors call a function.
+pub fn Function.title(self) -> Str { match self.name { Some(name) => name.means, None => "fn" } }
+
+/// Fail if the function is one that only the top level can have.
+fn only_top_level(def: Function, sort: Sort) -> Result<Nil, Str> {
+    if def.mentions_iter() {
+        match (sort, def.name) {
+            (.Local, Some(name)) =>
+                return Err("{name.means} is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"),
+            (.Trait, _) => return Err("a trait's method cannot take or make an Iter (not yet)"),
+            _ => {}
+        }
+    }
+    if def.writes_stream() == None {
+        return Ok(nil)
+    }
+    match sort {
+        .Top(_) => Ok(nil),
+        .Trait => Err("a trait's default method cannot yield to a Stream (not yet): call a function that does"),
+        .Local => Err("only a function defined at the top level can yield to a Stream (not yet): call one here"),
+    }
+}
+
+/// The type of `def`, with unknowns where it leaves types out.
+pub fn Checker.signature(self, def: Function, sort: Sort) -> Result<Ty, Str> {
+    only_top_level(def, sort)?
+    let before = self.written
+    self.effect_params = []
+    self.written = match sort { .Top(name) => .Of(name), .Local => .Unknown, .Trait => .Counted }
+    let taken = self.signature_params(def)
+    let numbers = replace(self.effect_params, [])
+    self.written = if sort == .Trait { .Suspends } else { .Unknown }
+    let given = match taken { Ok(params) => match self.signature_ret(def) { Ok(ret) => Ok((params, ret)), Err(e) => Err(e) }, Err(e) => Err(e) }
+    self.written = before
+    let (params, ret) = given?
+    let eff = match sort {
+        // It may call any function it is passed: which impl's method runs is known
+        // only when it runs.
+        .Trait => Eff.Params(numbers),
+        .Local => Eff.Node(self.unknowns.effects.fresh()),
+        .Top(name) => {
+            let own_node = self.unknowns.effects.fresh()
+            self.unknowns.effects.define(name, Provisional { params: numbers, own_node })
+            Eff.Node(own_node)
+        }
+    }
+    // The Iter it makes runs its code as the Iter is used: it suspends if that code
+    // does.
+    let gives = match ret { .Iter { item, .. } => Ty.Iter { item, eff }, _ => ret }
+    Ok(.Fn { params, ret: gives, eff })
+}
+
+fn Checker.signature_params(self, def: Function) -> Result<List<Ty>, Str> {
+    var params: List<Ty> = []
+    for (i, param) in def.params.iter().enumerate() {
+        params.push(match (param.ty, def.receiver) {
+            (Some(ty), _) => self.written_type(ty)?,
+            (None, Some(receiver)) if i == 0 && param.name == "self" => self.written_type(receiver)?,
+            (None, _) => self.untyped(def, param.name, is_first: i == 0)?,
+        })
+    }
+    // A static function's type is checked here, as a method's is as the type of
+    // self.
+    if let (true, Some(receiver)) = (def.is_static(), def.receiver) {
+        let _ = self.written_type(receiver)?
+    }
+    Ok(params)
+}
+
+/// The type of a parameter that says none, if it can leave it out.
+fn Checker.untyped(self, def: Function, param: Str, is_first: Bool) -> Result<Ty, Str> {
+    let title = def.title()
+    if def.receiver != None && is_first {
+        return Err("{title}: give the parameter {param} a type, or name it self to make {title} a method")
+    }
+    if def.name is Some(_) {
+        return Err("{title}: give the parameter {param} a type, like {param}: Int")
+    }
+    Ok(self.unknowns.fresh())
+}
+
+fn Checker.signature_ret(self, def: Function) -> Result<Ty, Str> {
+    if let Some(ty) = def.ret {
+        return self.written_type(ty)
+    }
+    if def.name is Some(_) && self.function_generics(def).names.len() > 0 {
+        return Err("generic functions need a result type: fn f<T>(x: T) -> T")
+    }
+    Ok(self.unknowns.fresh())
+}
+
+/// Whether it is a static function, `fn Counter.new(name: Str)`: one named after a
+/// type that takes no self.
+pub fn Function.is_static(self) -> Bool {
+    self.receiver is Some(_) && !(self.params.len() > 0 && self.params[0].name == "self")
+}
+
+/// A method's own name: `show` in `Point.show`.
+pub fn Function.method_name(self) -> Str {
+    let name = self.title()
+    match name.byte_find(".") { Some(dot) => name.byte_slice(start: dot + 1, end: name.byte_len()), None => name }
+}
+
+/// Whether it `requires` something of its arguments: whether some calls of it are
+/// wrong.
+pub fn Function.checks_caller(self) -> Bool {
+    for stmt in self.body {
+        let .Contract(claim) = stmt.kind else { return false }
+        if !claim.ensures {
+            return true
+        }
+    }
+    false
+}
+
+// Parameters, as calls see them.
+
+/// What calls name the parameter `name`: `_x` is an `x` that the function does not
+/// use, which is not theirs to know.
+pub fn called(name: Str) -> Str {
+    if name.starts_with("_") && name.byte_len() > 1 { name.byte_slice(start: 1, end: name.byte_len()) } else { name }
+}
+
+fn is_required(param: Param) -> Bool { param.default is None && param.name != "self" }
+
+/// The parameter beside parameter `i` that it could be swapped with.
+fn Function.twin(self, i: Int) -> Option<Str> {
+    let param = self.params[i]
+    if !is_required(param) {
+        return None
+    }
+    for beside in [i + 1, i - 1] {
+        let Some(other) = self.params.get(beside) else { continue }
+        let is_free = self.symmetric.contains(other.name) && self.symmetric.contains(param.name)
+        if is_required(other) && other.ty is Some(_) && same_type(other.ty, param.ty) && !is_free {
+            return Some(called(other.name))
+        }
+    }
+    None
+}
+
+/// The parameters of `def`, a function that takes `types`, as its calls see them.
+/// Their defaults have to be constants of their types.
+pub fn Checker.slots(self, def: Function, types: List<Ty>) -> Result<List<Slot>, Str> {
+    var slots: List<Slot> = []
+    for (i, param) in def.params.iter().enumerate() {
+        if param.name == "self" {
+            continue
+        }
+        if let Some(value) = param.default {
+            self.constant(value, types[i], param.name)?
+        }
+        slots.push(Slot { name: called(param.name), twin: def.twin(i), default: param.default })
+    }
+    Ok(slots)
+}
+
+/// Fail unless `value`, the default of `name`, is a constant that is a `ty`.
+pub fn Checker.constant(self, value: Expr, ty: Ty, name: Str) -> Result<Nil, Str> {
+    let before = self.at
+    self.at = value.at
+    if !value.is_constant() {
+        return Err("the default of {name} is not a constant: a literal, an enum's case, or a list, tuple or record of them")
+    }
+    self.expect(value, ty, "the default of {name}")?
+    self.at = before
+    Ok(nil)
+}
+
+/// Whether it is a value that needs no code to run: a literal, an enum's case, or
+/// a list, a tuple or a record of them.
+pub fn Expr.is_constant(self) -> Bool {
+    let all = fn(items: List<Expr>) { items.iter().all(fn(e) { e.is_constant() }) }
+    match self.kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) | .Negative(Expr { kind: .Float(_), .. }) => true,
+        .List(items) | .Tuple(items) => all(items),
+        .Call { callee: Expr { kind: .Case(_), .. }, args } => args.iter().all(fn(a) { a.name == None && a.value.is_constant() }),
+        .Record { fields, base: None, .. } => fields.iter().all(fn(f) { f.value.is_constant() }),
+        _ => false,
+    }
+}
+
+/// A constant as text, which two that are the same share.
+pub fn Expr.constant_text(self) -> Str {
+    let all = fn(items: List<Expr>) { items.iter().map(fn(e) { e.constant_text() }).to_list().join(", ") }
+    match self.kind {
+        .Nil => "nil",
+        .Bool(b) => str(b),
+        .Int(n) => n.shown(is_char: false),
+        .Float(x) => str(x),
+        .Char(c) => quoted_char(c),
+        .Str(s) => quoted(s),
+        .Case(case) => "{case.owner.means}.{case.name}",
+        .Negative(of) => "-{of.constant_text()}",
+        .List(items) => "[{all(items)}]",
+        .Tuple(items) => "({all(items)})",
+        .Call { callee, args } => "{callee.constant_text()}({all(args.iter().map(fn(a) { a.value }).to_list())})",
+        .Record { maker, fields, .. } => {
+            let of = match maker { .Record(name) => name.means, .Case(case) => "{case.owner.means}.{case.name}" }
+            "{of} {{ {constants_text(fields)} }}"
+        }
+        _ => "..",
+    }
+}
+
+/// `constant_text` for a record's fields.
+pub fn constants_text(fields: List<FieldValue>) -> Str { fields.iter().map(fn(f) { "{f.name}: {f.value.constant_text()}" }).to_list().join(", ") }

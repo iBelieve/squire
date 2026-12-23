@@ -1,0 +1,252 @@
+// `Eq`, `Hash` and `Ord`: the traits a type has by what it is made of.
+//
+// Nothing implements them, but for a class's `Eq`: a record, enum or tuple has `Eq` or
+// `Hash` if everything it holds does, so `==` and `hash` always agree, and no type can
+// get them wrong. An object of a class can change and has an identity (`a === b`), so only
+// the class can say when two are equal:
+// `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`. It has no `Hash`. What can change (a list, Bytes, a Map, a Set) has no `Hash`: a Map
+// could not find a key that changed. A record or tuple has `Ord` in the same way, and
+// its first field or part that differs decides. `==` needs `Eq`, `<` and `sort` need
+// `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`. A type parameter
+// has one if its bounds say so: `fn f<T: Hash>(x: T)`.
+use @/checker/{Checker, impl_tag}
+use @/known/{Body, ImplInfo, TypeInfo}
+use @/scope/own_name
+use @/types/{INT, Ty, function}
+
+pub enum Auto {
+    /// `a == b` compares two of them.
+    Eq,
+    /// `x.hash()` gives a number that is the same for equal ones. It has `Eq`
+    /// too.
+    Hash,
+    /// `a < b` orders two of them. It has `Eq` too.
+    Ord,
+}
+
+pub fn Auto.name(self) -> Str {
+    match self {
+        .Eq => "Eq",
+        .Hash => "Hash",
+        .Ord => "Ord",
+    }
+}
+
+pub fn auto_named(name: Str) -> Option<Auto> { [Auto.Eq, Auto.Hash, Auto.Ord].iter().find(fn(one) { one.name() == name }) }
+
+/// The type parameters in force, and the traits each must have.
+pub record Generics { names: List<Str>, bounds: List<List<Str>> }
+
+/// Whether the type parameter `param` must have the trait `name`.
+pub fn Generics.asks(self, param: Int, name: Str) -> Bool {
+    match self.bounds.get(param) { Some(traits) => traits.contains(name), None => false }
+}
+
+/// Whether the type parameter `param` has the trait.
+fn Generics.has(self, param: Int, which: Auto) -> Bool {
+    match self.bounds.get(param) {
+        Some(traits) => traits.iter().any(fn(t) { t == which.name() || (which == .Eq && auto_named(t) != None) }),
+        None => false,
+    }
+}
+
+/// Looks for what keeps a type from having `which`.
+class Search {
+    which: Auto,
+    checker: Checker,
+    generics: Generics,
+    looked: Looked,
+}
+
+/// What a search for a type's traits looked at.
+pub class Looked {
+    /// The names of the types it looked into, and the impls it relies on: a change to one
+    /// may take the trait away.
+    var uses: Set<Str>,
+    /// The types it looked into for each trait: one that holds itself has the trait if the
+    /// rest of it does.
+    var seen: List<(Auto, Ty)>,
+}
+
+pub fn Looked.new() -> Looked { Looked { uses: Set(), seen: [] } }
+
+/// Fail unless `ty`, which is solved, has the trait, saying why it does not. What it relies
+/// on goes in `looked`. An unknown in it is not held against it.
+pub fn Auto.check(self, ty: Ty, checker: Checker, generics: Generics, looked: Looked) -> Result<Nil, Str> {
+    let search = Search { which: self, checker, generics, looked }
+    let Some((part, why)) = search.lacking(ty) else { return Ok(nil) }
+    let (name, shown) = (self.name(), part.shown(names: generics.names))
+    if part is .Param(_) {
+        return Err(if shown == "Self" {
+            "Self does not implement {name}, as a trait cannot ask for it (not yet): leave this method without a body, and write it in each impl"
+        } else {
+            "{shown} does not implement {name}: require it, like <{shown}: {name}>"
+        })
+    }
+    let holds = if part == ty { "" } else { "it holds a {shown}, and " }
+    Err("{ty.shown(names: generics.names)} does not implement {name}: {holds}{why}")
+}
+
+/// The part of `ty` (or all of it) that lacks the trait, and why.
+fn Search.lacking(self, ty: Ty) -> Option<(Ty, Str)> {
+    if let .Param(i) = ty {
+        return if self.generics.has(i, self.which) { None } else { Some((ty, "")) }
+    }
+    let why = match self.which {
+        .Ord => self.unordered(ty),
+        .Hash => unhashed(ty),
+        .Eq => uncompared(ty),
+    }
+    match (why, ty) {
+        (Some(reason), _) => Some((ty, reason)),
+        (None, .Named { name, args }) => self.lacking_named(ty, name, args),
+        (None, .List(item)) => self.lacking(item),
+        (None, .Tuple(parts)) => self.first_lacking(parts),
+        _ => None,
+    }
+}
+
+fn Search.first_lacking(self, types: List<Ty>) -> Option<(Ty, Str)> {
+    for ty in types {
+        if let Some(found) = self.lacking(ty) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+/// `lacking` for a type that a file defines, or the prelude.
+fn Search.lacking_named(self, ty: Ty, name: Str, args: List<Ty>) -> Option<(Ty, Str)> {
+    if self.looked.seen.contains((self.which, ty)) {
+        return None
+    }
+    self.looked.uses.insert(name)
+    let info = self.checker.known.types.get(name)?
+    let is_hash = self.which == .Hash
+    if name == "Map" || name == "Set" {
+        return if is_hash { Some((ty, "a Map or a Set can change, so it cannot be a key")) } else { self.first_lacking(args) }
+    }
+    if info.is_resource {
+        return Some((ty, "resources cannot be compared"))
+    }
+    if info.is_class {
+        return if is_hash {
+            Some((ty, "an object of a class can change, so it cannot be a key: use a field that names it, like an id"))
+        } else {
+            self.class_lacks_eq(ty, name, args, params: info.generics)
+        }
+    }
+    self.looked.seen.push((self.which, ty))
+    self.first_lacking(info.body.types().iter().map(fn(held) { held.with_params(args) }).to_list())
+}
+
+/// The part of an object of the class `name`, with the type parameters `params`, that lacks
+/// `Eq`, and why: all of it, without an `impl Eq`, or what that asks of `args`.
+fn Search.class_lacks_eq(self, ty: Ty, name: Str, args: List<Ty>, params: List<Str>) -> Option<(Ty, Str)> {
+    let eq = Auto.Eq.name()
+    let Some(info) = self.checker.known.impls.get((eq, name)) else { return Some((ty, says_when_equal(own_name(name), params))) }
+    self.looked.uses.insert(impl_tag(trait_name: eq, key: name))
+    for (arg, traits) in args.iter().zip(info.arg_bounds) {
+        for needed in traits {
+            if needed == eq {
+                if let Some(found) = self.lacking(arg) {
+                    return Some(found)
+                }
+                continue
+            }
+            if let Err(why) = self.checker.satisfies(arg, needed, self.generics, self.looked) {
+                return Some((ty, "{why} (impl {info.title} needs it)"))
+            }
+        }
+    }
+    None
+}
+
+/// How the class `name` gets `Eq`.
+fn says_when_equal(name: Str, params: List<Str>) -> Str {
+    let (outer, of) = if params.len() == 0 {
+        ("", name)
+    } else {
+        ("<{params.iter().map(fn(p) { "{p}: Eq" }).to_list().join(", ")}>", "{name}<{params.join(", ")}>")
+    }
+    "a class says when two are equal, with impl{outer} Eq for {of} {{ fn eq(self, other: {of}) -> Bool {{ ... }} }}, and === asks whether they are the same object"
+}
+
+/// Why values of `ty` have no order, if they have none.
+fn Search.unordered(self, ty: Ty) -> Option<Str> {
+    match ty {
+        // A tuple by what it holds.
+        .Integer(_) | .Float | .Char | .Str | .Var(_) | .Tuple(_) => None,
+        .Named { name, .. } if self.is_record(name) => None,
+        .Bool => Some("neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
+        _ => Some("only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+    }
+}
+
+fn Search.is_record(self, name: Str) -> Bool {
+    // Another kind of type may become a record, and the other way round.
+    self.looked.uses.insert(name)
+    match self.checker.known.types.get(name) { Some(info) => !info.is_class && info.body is .Record(_), None => false }
+}
+
+/// Why `ty` itself cannot be a key, whatever it holds, if it cannot.
+fn unhashed(ty: Ty) -> Option<Str> {
+    match ty {
+        .Float => Some("Floats cannot be keys: NaN is not even equal to itself"),
+        .List(_) | .Bytes => Some("a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"),
+        .U8x16 | .Mask16 => Some("a key is not made of bytes that code works on at once: use a tuple, or a Str"),
+        _ => uncompared(ty),
+    }
+}
+
+/// Why values of `ty` cannot be compared, whatever they hold, if they cannot.
+fn uncompared(ty: Ty) -> Option<Str> {
+    match ty {
+        .Fn { .. } => Some("functions cannot be compared"),
+        .Writer => Some("Streams cannot be compared"),
+        .Iter { .. } => Some("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"),
+        _ => None,
+    }
+}
+
+test "what a type is made of says which traits it has" {
+    let info = fn(body: Body) { TypeInfo { generics: [], bounds: [], body, is_class: false, is_resource: false, vars: [], defaults: [], rules: [] } }
+    let checker = Checker.new()
+    let known = checker.known
+    known.types = Map.from([
+        ("Map", info(.Record([]))),
+        ("Point", info(.Record([("x", INT), ("y", .Float)]))),
+        ("Box", info(.Enum([("Empty", .Nothing), ("Full", .One(.Param(0))), ("More", .Fields([("rest", .Named { name: "Box", args: [.Param(0)] })]))]))),
+        ("File", TypeInfo { is_class: true, is_resource: true, ..info(.Record([])) }),
+        ("Counter", TypeInfo { is_class: true, ..info(.Record([("f", function([], ret: .Nil))])) }),
+    ].iter())
+    let generics = Generics { names: ["Self", "T", "K"], bounds: [[], [], ["Hash"]] }
+    let named = fn(name: Str, args: List<Ty>) { Ty.Named { name, args: list(args) } }
+    let check = fn(which: Auto, ty: Ty) {
+        let looked = Looked.new()
+        match which.check(ty, checker, generics, looked) { Ok(_) => looked.uses.iter().to_list().join(" "), Err(why) => why }
+    }
+    let point = named("Point", [])
+    assert_eq(check(.Eq, .Tuple([.List(point), .Param(2), named("Box", [.Str])])), "Point Box")
+    assert_eq(check(.Eq, .List(named("Counter", []))), "List<Counter> does not implement Eq: it holds a Counter, and a class says when two are equal, with impl Eq for Counter {{ fn eq(self, other: Counter) -> Bool {{ ... }} }}, and === asks whether they are the same object")
+    known.impls.insert(("Eq", "Counter"), ImplInfo { arg_bounds: [], title: "Eq for Counter" })
+    assert_eq(check(.Eq, named("Counter", [])), "Counter impl Eq for Counter")
+    assert_eq(check(.Ord, .Var(1)), "")
+    assert_eq(check(.Eq, .Param(0)), "Self does not implement Eq, as a trait cannot ask for it (not yet): leave this method without a body, and write it in each impl")
+    for (which, ty, why) in [
+        (Auto.Hash, point, "Point does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself"),
+        (.Hash, .List(INT), "List<Int> does not implement Hash: a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"),
+        (.Hash, named("Map", [.Str, INT]), "Map<Str, Int> does not implement Hash: a Map or a Set can change, so it cannot be a key"),
+        (.Hash, named("Counter", []), "Counter does not implement Hash: an object of a class can change, so it cannot be a key: use a field that names it, like an id"),
+        (.Eq, named("Map", [.Str, .Param(1)]), "T does not implement Eq: require it, like <T: Eq>"),
+        (.Eq, named("Box", [function([], ret: .Nil)]), "Box<fn()> does not implement Eq: it holds a fn(), and functions cannot be compared"),
+        (.Eq, named("File", []), "File does not implement Eq: resources cannot be compared"),
+        (.Eq, .Writer, "Writer does not implement Eq: Streams cannot be compared"),
+        (.Ord, .Tuple([INT, point]), "Point"),
+        (.Ord, .List(INT), "List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+        (.Ord, .Tuple([INT, .Bool]), "(Int, Bool) does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
+        (.Ord, .Param(1), "T does not implement Ord: require it, like <T: Ord>"),
+    ] {
+        assert_eq(check(which, ty), why)
+    }
+}

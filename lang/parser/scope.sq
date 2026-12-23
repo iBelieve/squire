@@ -1,0 +1,409 @@
+// Names inside functions: what each is, whether code uses it, and what was moved
+// out of it.
+use @/builtins/builtin
+use @/checker/Checker
+use @/known/{Global, Kind, Slot}
+use @/lexer/Pos
+use @/own/collection
+use @/types/{Scheme, Ty, mono}
+
+/// Who lent a local its list. It cannot change here, but it may change later
+/// through another name, so it cannot be kept.
+pub enum Lender {
+    /// The function's caller, through a plain parameter.
+    Caller,
+    /// The list a loop walks: the local is one of its items.
+    Loop,
+}
+
+/// What a variable has of the lists in it.
+pub enum Has {
+    /// All: nothing else has them.
+    All,
+    /// They came out of a value like `Some(xs)`, which something else may hold too:
+    /// the list knows, when the code runs.
+    Out,
+    /// They are in another place too: a parameter's are the caller's.
+    Some,
+}
+
+pub class Local {
+    ty: Ty,
+    kind: Kind,
+    /// Where it is defined, for the errors about it.
+    at: Pos,
+    /// Whether it is a parameter that borrows a resource for the call: it can be
+    /// used and lent on, but not kept, given back or given away.
+    var is_lent: Bool,
+    /// Whether code reads it: a local nothing reads is an error.
+    var is_used: Bool,
+    /// Whether code changes it (assigns it, or changes the list or Bytes in it):
+    /// a `var` that never changes is an error.
+    var is_changed: Bool,
+    /// Whether it is an `own` parameter: the function owns what it holds, so a
+    /// list in it can change.
+    var is_owned: Bool,
+    /// Whether it is a parameter whose Bytes the function changes for its caller.
+    var changes: Bool,
+    var lender: Option<Lender>,
+    /// The line of a function in it that uses it: a list in a `var` that a
+    /// function uses cannot move, as the function could still change it.
+    var captured: Option<U32>,
+    /// For a function that uses a list lent to the function around it, the name
+    /// of that list: the function cannot be kept.
+    var uses_lent: Option<Str>,
+    /// What it has of the lists in it.
+    var has: Has,
+    /// How often code names it, and how often only to change the list in it.
+    var named: Int,
+    var only_changed: Int,
+    /// The parameters of a function defined by `fn`.
+    var slots: Option<List<Slot>>,
+}
+
+pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
+    Local {
+        ty,
+        kind,
+        at,
+        is_lent: false,
+        is_used: false,
+        is_changed: false,
+        is_owned: false,
+        changes: false,
+        lender: None,
+        captured: None,
+        uses_lent: None,
+        has: .All,
+        named: 0,
+        only_changed: 0,
+        slots: None,
+    }
+}
+
+/// A move of a variable, or of a field of it, or something like one.
+pub record Move {
+    at: Pos,
+    /// The variable is done with until it is assigned again.
+    is_gone: Bool,
+    /// What moved, if its type was not all known yet (like `None`'s): it is a
+    /// move only if that turns out to be a resource.
+    unsure: Option<Ty>,
+    /// The list in the variable was handed on to something that only reads it (a
+    /// record's field, a result): the variable can go on being read, but that would
+    /// not follow its changes.
+    is_kept: Bool,
+    /// Not a move: why the variable is out of date (see `Snapshot`).
+    stale: Option<Str>,
+}
+
+/// Nothing moved, yet.
+pub fn Move.none(at: Pos) -> Move { Move { at, is_gone: false, unsure: None, is_kept: false, stale: None } }
+
+/// A sure move.
+pub fn Move.sure(at: Pos) -> Move { Move { is_gone: true, ..Move.none(at) } }
+
+/// What was moved: each variable, by its scope's depth and its name.
+pub class Moves { var all: Map<(Int, Str), Move> }
+
+pub fn Moves.new() -> Moves { Moves { all: Map() } }
+
+pub fn Moves.copy(self) -> Moves { Moves { all: self.all.copy() } }
+
+/// Note one more: a sure move stays one.
+pub fn Moves.add(self, depth: Int, name: Str, moved: Move) {
+    self.all.insert((depth, name), match self.all.get((depth, name)) {
+        None => moved,
+        Some(old) => Move {
+            at: if moved.is_gone { moved.at } else { old.at },
+            is_gone: old.is_gone || moved.is_gone,
+            unsure: if old.unsure is None { moved.unsure } else { old.unsure },
+            is_kept: old.is_kept || moved.is_kept,
+            stale: if old.stale is None { moved.stale } else { old.stale },
+        },
+    })
+}
+
+/// Forget those of the scopes from `depth` on, which are closed.
+pub fn Moves.close(self, depth: Int) {
+    let gone = self.all.keys().filter(fn(key) { key.0 >= depth }).to_list()
+    for key in gone {
+        let _ = self.all.remove(key)
+    }
+}
+
+/// The function being checked.
+pub class FnContext {
+    /// What errors call it.
+    name: Str,
+    /// What it gives, or, if it writes a Stream, what its code ends with: a
+    /// Result, whose Err ends the Stream.
+    ret: Ty,
+    /// The node of its effect: what it calls that suspends reaches it.
+    own_node: Int,
+    /// How many loops the code being checked is in.
+    var loops: Int,
+    /// How many scopes were open around it: variables in those are captured, not
+    /// its own.
+    base: Int,
+    /// If it yields, the type of what it yields.
+    yields: Option<Ty>,
+    /// Whether that goes in the Stream it makes.
+    writes: Bool,
+    /// A list lent to a function around it that it uses: it cannot be kept.
+    var uses_lent: Option<Str>,
+    /// Whether a `return` in it gives a value.
+    var returns: Bool,
+    /// What was moved where a `return` or `?` leaves it: its `ensures` come after
+    /// those too.
+    left: Moves,
+}
+
+/// Whether `name` says on purpose that it is not used: `_` or `_x`.
+pub fn is_ignored(name: Str) -> Bool { name.starts_with("_") }
+
+/// The local `name`, innermost first, and the depth of its scope.
+pub fn Checker.local(self, name: Str) -> Option<(Int, Local)> {
+    for depth in (0..self.scopes.len()).rev() {
+        if let Some(found) = self.scopes[depth].get(name) {
+            return Some((depth, found))
+        }
+    }
+    None
+}
+
+/// The local `name` of the innermost scope.
+pub fn Checker.newest(self, name: Str) -> Option<Local> { self.scopes.last()?.get(name) }
+
+pub fn Checker.open_scope(self) { self.scopes.push(Map()) }
+
+/// Close the innermost scope: what moved in it is gone with it. If it was checked
+/// to its end, its locals that nothing used, or `var`s never changed, are errors;
+/// after an error they may only look unused because the check stopped early.
+pub fn Checker.close_scope(self, is_checked: Bool) {
+    let depth = self.scopes.len() - 1
+    if is_checked {
+        for (name, local) in self.scopes[depth].iter() {
+            if let Some(problem) = self.unused(name, local) {
+                self.strict.push((local.at, problem))
+            }
+        }
+    }
+    let _ = self.scopes.pop()
+    self.moved.close(depth)
+    self.forget_names(depth)
+}
+
+fn Checker.unused(self, name: Str, local: Local) -> Option<Str> {
+    if is_ignored(name) || name == "self" {
+        return None
+    }
+    // Holding a resource is using it: its drop runs as the scope ends.
+    if !local.is_used && !self.is_affine(local.ty) {
+        return Some(if local.kind == .Fn {
+            "{name} is never called: call it, or delete it"
+        } else {
+            "{name} is never used: use it, delete it, or name it _{name}"
+        })
+    }
+    if local.only_changed > 0 && local.only_changed == local.named && !local.changes {
+        let kind = match collection(self.resolve(local.ty)) { Some(known) => known.noun(), None => "list" }
+        return Some("{name} is changed but never used, so its changes are lost: use {name} after them, or change the {kind} where it is kept")
+    }
+    if local.kind == .Var && !local.is_changed {
+        return Some("{name} never changes: define it with let {name} = ...")
+    }
+    None
+}
+
+/// The code being checked reads the local `name`, if it is one.
+pub fn Checker.note_read(self, name: Str) {
+    if let Some((_, local)) = self.local(name) {
+        local.is_used = true
+    }
+}
+
+/// It changes the local `name`, if it is one.
+pub fn Checker.note_change(self, name: Str) {
+    if let Some((depth, local)) = self.local(name) {
+        local.is_changed = true
+        for around in self.loops {
+            around.changed.insert((depth, name))
+        }
+    }
+}
+
+/// A local named `name` would hide one of the scopes around it: two names for
+/// different things in one function, which is an error. A parameter or a loop's
+/// variable goes in a scope that is not open yet (`is_fresh`), so that every scope
+/// there is now is around it.
+pub fn Checker.not_shadowing(self, name: Str, is_fresh: Bool) -> Result<Nil, Str> {
+    // A name no program can write is the parser's, as for the item of a loop that
+    // takes it apart.
+    if is_ignored(name) || name.starts_with("(") {
+        return Ok(nil)
+    }
+    let Some((depth, local)) = self.local(name) else { return Ok(nil) }
+    // One in the same scope is `define`'s to find.
+    if !is_fresh && depth == self.scopes.len() - 1 {
+        return Ok(nil)
+    }
+    Err("{name} is already defined on line {local.at.line}: pick another name for this one")
+}
+
+pub fn Checker.define(self, name: Str, ty: Ty, kind: Kind) -> Result<Nil, Str> {
+    if let Some(found) = builtin(own_name(name)) {
+        if found.only_on() is None {
+            return Err("{name} is built in: pick another name")
+        }
+    }
+    if let Some((key, method)) = method_parts(name) {
+        hides_built_in(key, method)?
+    }
+    let depth = self.scopes.len()
+    if depth == 0 {
+        let scheme = Scheme { params: self.generics.names, bounds: self.generics.bounds, ty, effects: 0 }
+        self.known.globals.insert(name, Global.new(scheme, kind))
+        return Ok(nil)
+    }
+    // A name twice in one scope is an error whatever is around it.
+    self.not_shadowing(name, is_fresh: false)?
+    if self.scopes[depth - 1].contains_key(name) && name != "_" {
+        return Err("{name} is already defined here: assign it with {name} = ..., or pick another name")
+    }
+    self.scopes[depth - 1].insert(name, Local.new(ty, kind, self.at))
+    Ok(nil)
+}
+
+pub fn Checker.kind_of(self, name: Str) -> Option<Kind> {
+    match self.local(name) {
+        Some((_, local)) => Some(local.kind),
+        None => {
+            let global = self.known.globals.get(name)?
+            Some(global.kind)
+        }
+    }
+}
+
+/// The type of `name`, a local or a global, and that code uses it.
+pub fn Checker.scheme_of(self, name: Str) -> Option<Scheme> {
+    if let Some((_, local)) = self.local(name) {
+        return Some(mono(local.ty))
+    }
+    let global = self.known.globals.get(name)?
+    // Code outside functions runs once, now: only functions read the global again
+    // later.
+    if self.functions.len() == 0 {
+        self.reads.insert(name)
+    } else {
+        self.uses.insert(name)
+    }
+    Some(global.scheme)
+}
+
+/// The parameters of the function `name`, a local or a global, if calls can name
+/// them.
+pub fn Checker.slots_of(self, name: Str) -> Option<List<Slot>> {
+    match self.local(name) {
+        Some((_, local)) => local.slots,
+        None => {
+            let global = self.known.globals.get(name)?
+            global.slots
+        }
+    }
+}
+
+/// A name without its module: `Url` for `url/Url`.
+pub fn own_name(name: Str) -> Str {
+    var start = 0
+    while let Some(at) = name.byte_find_from("/", start) {
+        start = at + 1
+    }
+    name.byte_slice(start, end: name.byte_len())
+}
+
+/// The type and the method that a method's name is made of: `Point.show`.
+pub fn method_parts(name: Str) -> Option<(Str, Str)> {
+    let dot = name.byte_find(".")?
+    Some((name.byte_slice(start: 0, end: dot), name.byte_slice(start: dot + 1, end: name.byte_len())))
+}
+
+/// Names of built-in types, which cannot be defined again.
+pub let BUILT_IN_TYPES = [
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes", "Range", "List",
+    "U8x16", "Mask16", "Iter", "Option", "Result",
+]
+
+/// Fail if the method `key.method` would hide a built-in method: `xs.len()`
+/// always means the built-in, whatever is defined later.
+pub fn hides_built_in(key: Str, method: Str) -> Result<Nil, Str> {
+    match builtin(method) {
+        Some(found) if found.is_method && BUILT_IN_TYPES.contains(key) && found.only_on().unwrap_or(key) == key =>
+            Err("{method} is a built-in method ({found.usage}): {key} cannot have one of its own, so pick another name"),
+        _ => Ok(nil),
+    }
+}
+
+let HERE = Pos { line: 3, col: 1 }
+
+/// What is wrong with `result`, if anything.
+fn wrong(result: Result<Nil, Str>) -> Str { match result { Ok(_) => "", Err(e) => e } }
+
+test "locals are used, and changed if they can be" {
+    let checker = Checker.new()
+    checker.at = HERE
+    checker.open_scope()
+    for (name, kind) in [("used", Kind.Let), ("unused", .Let), ("_unused", .Let), ("f", .Fn), ("n", .Var), ("m", .Var)] {
+        checker.define(name, .Nil, kind)?
+    }
+    for name in ["used", "n", "m", "nothing"] {
+        checker.note_read(name)
+    }
+    checker.note_change("m")
+    checker.moved.add(depth: 0, "used", Move.sure(HERE))
+    checker.close_scope(is_checked: true)
+    assert_eq(checker.strict.iter().map(fn(e) { e.1 }).to_list(), [
+        "unused is never used: use it, delete it, or name it _unused",
+        "f is never called: call it, or delete it",
+        "n never changes: define it with let n = ...",
+    ])
+    assert_eq((checker.moved.all.len(), checker.scopes.len()), (0, 0))
+}
+
+test "a name is one thing at a time" {
+    let checker = Checker.new()
+    checker.define("top", .Str, .Var)?
+    assert_eq((checker.kind_of("top"), checker.kind_of("other")), (Some(.Var), None))
+    checker.open_scope()
+    checker.define("x", .Nil, .Let)?
+    checker.define("_", .Nil, .Let)?
+    checker.define("_", .Nil, .Let)?
+    assert_eq(wrong(checker.define("x", .Nil, .Let)), "x is already defined here: assign it with x = ..., or pick another name")
+    checker.open_scope()
+    assert_eq(wrong(checker.define("x", .Nil, .Let)), "x is already defined on line 1: pick another name for this one")
+    assert_eq(wrong(checker.not_shadowing("x", is_fresh: true)), wrong(checker.define("x", .Nil, .Let)))
+    assert_eq(wrong(checker.define("len", .Nil, .Let)), "len is built in: pick another name")
+    assert_eq(wrong(checker.define("Str.byte_len", .Nil, .Fn)), "byte_len is a built-in method (s.byte_len()): Str cannot have one of its own, so pick another name")
+    assert_eq(checker.kind_of("x"), Some(.Let))
+    assert(["x", "top", "y"].iter().all(fn(name) { checker.slots_of(name) is None }), "none is a function")
+    assert_eq((checker.scheme_of("x"), checker.scheme_of("top"), checker.scheme_of("y")), (Some(mono(.Nil)), Some(mono(.Str)), None))
+    assert_eq((checker.reads.contains("top"), checker.uses.len()), (true, 0))
+}
+
+test "a sure move stays one" {
+    let moves = Moves.new()
+    let (sure, unsure) = (Move.sure(HERE), Move { unsure: Some(.Var(0)), ..Move.none(HERE) })
+    moves.add(depth: 1, "a", unsure)
+    moves.add(depth: 1, "a", sure)
+    let before = moves.copy()
+    moves.add(depth: 1, "a", unsure)
+    moves.add(depth: 2, "b", unsure)
+    assert_eq((moves.all.get((1, "a")), moves.all.len(), before.all.len()), (Some(Move { is_gone: true, ..unsure }), 2, 1))
+    moves.close(2)
+    assert_eq(moves.all.len(), 1)
+}
+
+test "the parts of names" {
+    assert_eq((own_name("a/b/Url"), own_name("Url")), ("Url", "Url"))
+    assert_eq((method_parts("url/Url.get"), method_parts("get")), (Some(("url/Url", "get")), None))
+}

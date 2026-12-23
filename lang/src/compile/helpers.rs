@@ -6,14 +6,13 @@
 use super::func::FnGen;
 use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
 use crate::ast::Holds;
-use crate::auto_traits::EQ;
-use crate::check::{Collection, collection, map_types};
+use crate::check::{Collection, EQ, collection, map_types};
 use crate::types::Ty;
 use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 /// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
-const MAX_LEN: i32 = 1 << 20;
+pub const MAX_LEN: i32 = 1 << 20;
 
 /// The helper `kind` for `ty`, if made already; or else reserve its index
 /// and have `make` generate it with `params` and result `ret`.
@@ -41,7 +40,7 @@ pub(super) fn helper(
     Ok(index)
 }
 
-fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
+pub fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
     let Ty::List(item) = list_ty else {
         unreachable!("not a list type")
     };
@@ -415,7 +414,7 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
 
 /// The first `n` items of the array `new` were copied there from another,
 /// which still has them.
-fn items_copied(
+pub fn items_copied(
     c: &mut Compiler,
     f: &mut FnGen,
     n: u32,
@@ -1359,6 +1358,30 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.close();
                 f.close();
                 put(c, f, "])");
+            }
+            Ty::U8x16 | Ty::Mask16 => {
+                // u8x16([0x01, ...]), or mask16(01...), the first byte's first.
+                let mask = *ty == Ty::Mask16;
+                put(c, f, if mask { "mask16(" } else { "u8x16([" });
+                for lane in 0..16 {
+                    if lane > 0 && !mask {
+                        put(c, f, ", ");
+                    }
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::I8x16ExtractLaneU(lane));
+                    if mask {
+                        let bytes = reference(rt::ty::bytes);
+                        f.open(I::If(BlockType::Result(bytes)));
+                        f.text(c, "1");
+                        f.emit(I::Else);
+                        f.text(c, "0");
+                        f.close();
+                    } else {
+                        f.emit(I::Call(rt::func::byte_text));
+                    }
+                    f.emit(I::Call(out));
+                }
+                put(c, f, if mask { ")" } else { "])" });
             }
             Ty::Bool => {
                 let bytes = reference(rt::ty::bytes);

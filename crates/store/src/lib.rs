@@ -38,7 +38,7 @@ mod bindings {
     });
 }
 
-pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
+pub use bindings::exports::squire::storage::files::{Deleted, Entry, FileInfo, Version};
 use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
@@ -286,7 +286,27 @@ impl Store {
     pub fn copy(&mut self, zone: Zone, from: &str, to: &str) -> Result<u32, String> {
         self.in_zone(zone, |s, root| {
             let folders = s.instance.squire_storage_files().folder();
-            flat(folders.call_copy(&mut s.store, root, from, to))
+            let call = s
+                .store
+                .run_concurrent(async |store| folders.call_copy(store, root, from.into(), to.into()).await);
+            flat(block_on(call).flatten())
+        })
+    }
+
+    /// The files deleted from `zone`, the last one first.
+    pub fn deleted(&mut self, zone: Zone) -> Result<Vec<Deleted>, String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            flat(folders.call_deleted(&mut s.store, root))
+        })
+    }
+
+    /// Bring back the file that was deleted from `path` last.
+    pub fn restore(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            let file = flat(folders.call_restore(&mut s.store, root, path))?;
+            s.drop(file)
         })
     }
 
@@ -405,6 +425,70 @@ impl Store {
         self.with_file(zone, path, false, |s, file| {
             let files = s.instance.squire_storage_files().file();
             flat(files.call_revert(&mut s.store, file, version))
+        })
+    }
+
+    /// Run `f` with the unversioned file `path` of `zone`, which is made if
+    /// it is not there and `create`.
+    fn with_unversioned<T>(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        create: bool,
+        f: impl FnOnce(&mut Store, ResourceAny) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.in_zone(zone, |s, folder| {
+            let folders = s.instance.squire_storage_files().folder();
+            let data = flat(folders.call_open_unversioned(&mut s.store, folder, path, create))?;
+            let result = f(s, data);
+            s.drop(data)?;
+            result
+        })
+    }
+
+    /// Make the unversioned file `path`, if it is not there.
+    pub fn create_unversioned(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.with_unversioned(zone, path, true, |_, _| Ok(()))
+    }
+
+    /// The size of the unversioned file `path`.
+    pub fn unversioned_size(&mut self, zone: Zone, path: &str) -> Result<u64, String> {
+        self.with_unversioned(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().unversioned_file();
+            flat(all.call_size(&mut s.store, data))
+        })
+    }
+
+    /// The `count` bytes from byte `offset` of the unversioned file `path`,
+    /// or fewer where it ends.
+    pub fn read_at(&mut self, zone: Zone, path: &str, offset: u64, count: u32) -> Result<Vec<u8>, String> {
+        self.with_unversioned(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().unversioned_file();
+            flat(all.call_read(&mut s.store, data, offset, count))
+        })
+    }
+
+    /// Write `new` in the unversioned file `path`, from byte `offset` on.
+    pub fn write_at(&mut self, zone: Zone, path: &str, offset: u64, new: &[u8]) -> Result<(), String> {
+        self.with_unversioned(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().unversioned_file();
+            flat(all.call_write(&mut s.store, data, offset, new))
+        })
+    }
+
+    /// Make the unversioned file `path` `size` bytes long.
+    pub fn resize(&mut self, zone: Zone, path: &str, size: u64) -> Result<(), String> {
+        self.with_unversioned(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().unversioned_file();
+            flat(all.call_set_size(&mut s.store, data, size))
+        })
+    }
+
+    /// Make what was written to the file `path` durable.
+    pub fn flush(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.with_unversioned(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().unversioned_file();
+            flat(all.call_flush(&mut s.store, data))
         })
     }
 
