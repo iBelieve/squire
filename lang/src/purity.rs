@@ -165,11 +165,14 @@ pub enum Purity {
 
 /// As the REPL shows it after a function's type.
 impl Purity {
+    /// What most functions are.
+    pub const NOT: &str = "not pure";
+
     pub fn brief(&self) -> &'static str {
         match self {
             Purity::Pure => "pure",
             Purity::IfPassed => "pure if its arguments are",
-            Purity::Not(_) => "not pure",
+            Purity::Not(_) => Purity::NOT,
         }
     }
 }

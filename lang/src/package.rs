@@ -286,6 +286,9 @@ pub struct Read {
     pub fakes: Vec<Faked>,
     /// Whether the files have fakes, whatever it was read for.
     pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on, in their order: the name of
+    /// each there, and its name in `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// A fake whose code is in a [`Read`]'s block.
@@ -376,6 +379,17 @@ impl Source {
     /// Whether it is a package that is a library.
     pub fn is_library(&self) -> bool {
         self.library
+    }
+
+    /// The package's manifest, if it is one.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        Some(&self.packages.first()?.manifest)
+    }
+
+    /// The path of each of the program's own files, the root's first.
+    pub fn own_files(&self) -> impl Iterator<Item = &str> {
+        let own = self.files.iter().filter(|file| file.package == 0);
+        own.map(|file| file.path.as_str())
     }
 
     /// The root file's path, if it was read from disk.
@@ -645,6 +659,7 @@ impl Source {
             text.push_str(&file.text);
         }
         let has_fakes = !fakes.is_empty();
+        let mut passed_on = Vec::new();
         let (fakes, faked_lines) = self.place_fakes(&header, fakes, &mut blocks, world)?;
         let mut private = Private::new();
         if !self.packages.is_empty() {
@@ -666,6 +681,12 @@ impl Source {
                 found.sort_by_key(|d| (d.line, d.col));
                 found.dedup();
                 return Err(Wrong::Modules(found));
+            }
+            let passing = heads[0].modules.iter().filter(|m| m.public);
+            for (item, alias) in passing.flat_map(|m| &m.items) {
+                let name: Rc<str> = alias.as_ref().unwrap_or(item).as_str().into();
+                let global = modules.scopes[0][&name].global.clone();
+                passed_on.push((name, global));
             }
             private = modules.private;
             let order = modules.order;
@@ -706,6 +727,7 @@ impl Source {
             private,
             fakes,
             has_fakes,
+            passed_on,
         })
     }
 
