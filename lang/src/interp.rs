@@ -103,6 +103,8 @@ impl Scope {
 #[derive(Debug)]
 pub struct Error {
     pub message: String,
+    /// Whether a contract or a rule of a type is false.
+    pub contract: bool,
     /// The line it stopped on, in the source of the function it was in.
     pub line: u32,
     /// Where it was: the functions it was in, innermost first.
@@ -678,7 +680,7 @@ impl Interp {
     }
 
     /// A global's value.
-    fn global(&self, name: &str) -> Option<Value> {
+    pub fn global(&self, name: &str) -> Option<Value> {
         self.globals.borrow().get(name).cloned()
     }
 
@@ -872,6 +874,17 @@ impl Interp {
             .map(|_| ())
     }
 
+    /// Call the global function `name` by itself, with steps of its own.
+    pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value, Box<Error>> {
+        self.start();
+        self.settle_top(self.drive(self.call_method(name, args)))
+    }
+
+    /// How many steps the code run last took.
+    pub fn steps_taken(&self) -> u64 {
+        self.steps.get()
+    }
+
     /// End a top-level statement that gave `result`.
     fn settle_top(&self, mut result: Eval) -> Result<Value, Box<Error>> {
         let replaced = self.deferred.take();
@@ -913,6 +926,7 @@ impl Interp {
     fn error(&self, message: String) -> Box<Error> {
         Box::new(Error {
             message,
+            contract: false,
             line: self.line.get(),
             frames: Vec::new(),
         })
@@ -2462,7 +2476,9 @@ impl Interp {
             }
         }
         message.push_str(after);
-        self.fail(message)
+        let mut error = self.error(message);
+        error.contract = true;
+        Err(Flow::Error(error))
     }
 
     /// Call the method `name`, which the syntax being run stands for.
