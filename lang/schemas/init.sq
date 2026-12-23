@@ -12,4 +12,7 @@ record Start {
     give: List<Str> = []
     /// The hosts its egress lets it reach.
     allow: List<Str> = []
+    /// A file in the boot image, by path, whose text it gets as its argument.
+    /// If the image has no such file, the service does not run.
+    config: Str = ""
 }

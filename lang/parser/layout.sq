@@ -1,0 +1,104 @@
+// Records with a byte layout: `record Extent le { block: U32 at 0, ... }`.
+//
+// `le` or `be` after the record's name is the order of its numbers' bytes,
+// and each field says where it is: a number at a byte (`at 4`), Bytes in a
+// range of them (`at 8..24`). Bytes that no field has are left alone.
+//
+// The parser gives such a record these functions, which are plain Squire
+// code, so everything after it knows nothing of layouts:
+//
+// - `Extent.size() -> Int`: up to the end of its last field.
+// - `Extent.from_bytes(raw, at) -> Result<Extent, Str>`: the one that starts
+//   at byte `at` of `raw`, or an Err if it does not fit there.
+// - `extent.write_to(raw, at)`: write its fields into `raw`, from byte `at`
+//   on. It changes `raw`, as `raw.set_le` does.
+// - `extent.to_bytes() -> Bytes`: its bytes, with zeros in between fields.
+use @/tree/Type
+
+/// What a field holds.
+pub enum Held {
+    Number { bits: Int, is_signed: Bool },
+    Bytes,
+}
+
+/// A field's bytes.
+pub record Place { name: Str, holds: Held, start: U64, end: U64 }
+
+/// What a field of the type `ty` holds, if it can be in a byte layout.
+pub fn Held.of(ty: Type) -> Option<Held> {
+    let .Named { name, args } = ty else {
+        return None
+    }
+    if args.len() > 0 {
+        return None
+    }
+    Some(match name.text {
+        "Bytes" => .Bytes,
+        "U8" => .Number { bits: 8, is_signed: false },
+        "S8" => .Number { bits: 8, is_signed: true },
+        "U16" => .Number { bits: 16, is_signed: false },
+        "S16" => .Number { bits: 16, is_signed: true },
+        "U32" => .Number { bits: 32, is_signed: false },
+        "S32" => .Number { bits: 32, is_signed: true },
+        "U64" => .Number { bits: 64, is_signed: false },
+        "Int" => .Number { bits: 64, is_signed: true },
+        _ => return None,
+    })
+}
+
+/// The most source text to make: well within what a string holds.
+let MOST = 1 << 18
+
+/// The functions of the record `name`, as source on one line. None if that is
+/// too much of it.
+pub fn functions(name: Str, places: List<Place>, big_endian: Bool) -> Option<Str> {
+    let size = places.iter().map(fn(p) { p.end }).reduce(u64(0), fn(most, end) { max(most, end) })
+    let order = if big_endian { "be" } else { "le" }
+    let reads = StrBuilder()
+    let writes = StrBuilder()
+    for place in places {
+        reads.push("{place.name}: {place.read(order)}, ")
+        writes.push("{place.write(order, of: name)}; ")
+        if reads.byte_len() + writes.byte_len() > MOST {
+            return None
+        }
+    }
+    let wrong = "\"{name} takes {size} bytes, which do not fit at byte {{at}} of {{raw.len()}}\""
+    Some([
+        "fn {name}.size() -> Int {{ {size} }}",
+        "fn {name}.from_bytes(raw: Bytes, at: Int) -> Result<{name}, Str> {{ if at < 0 || at > raw.len() - {size} {{ return Err({wrong}) }}; Ok({name} {{ {reads.to_str()} }}) }}",
+        "fn {name}.write_to(self, raw: Bytes, at: Int) -> Nil {{ assert(at >= 0 && at <= raw.len() - {size}, {wrong}); {writes.to_str()} }}",
+        "fn {name}.to_bytes(self) -> Bytes {{ var raw = bytes({size}); self.write_to(raw, 0); raw }}",
+    ].join("; "))
+}
+
+/// The code that reads the field from `raw`.
+fn Place.read(self, order: Str) -> Str {
+    match self.holds {
+        .Bytes => "raw[at + {self.start}..at + {self.end}]",
+        .Number { bits, is_signed } => {
+            let bytes_read = if bits == 8 { "raw[at + {self.start}]" } else { "raw.u{bits}_{order}(at + {self.start})" }
+            if is_signed { "{bytes_read}.signed()" } else { bytes_read }
+        }
+    }
+}
+
+/// The code that writes the field of a record `of` into `raw`.
+fn Place.write(self, order: Str, of: Str) -> Str {
+    let Place { name, start, end, .. } = self
+    match self.holds {
+        .Number { .. } => "raw.set_{order}(at + {start}, self.{name})",
+        .Bytes => {
+            let size = end - start
+            "assert(self.{name}.len() == {size}, \"{of}.{name} takes {size} bytes, not {{self.{name}.len()}}\"); raw.set_bytes(at + {start}, self.{name})"
+        }
+    }
+}
+
+test "a layout's functions read and write each field at its place" {
+    let place = Place { name: "x", holds: .Number { bits: 16, is_signed: true }, start: 2, end: 4 }
+    let code = functions("P", [place], big_endian: true).ok_or("no functions")?
+    for part in ["fn P.size() -> Int {{ 4 }}", "fn P.from_bytes(", "fn P.write_to(", "fn P.to_bytes("] {
+        assert(code.contains(part), "{part} is not in {code}")
+    }
+}

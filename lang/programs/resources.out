@@ -213,6 +213,16 @@ closing a
 end
 closing b
 ---
+first
+a
+b
+c
+closing c
+closing first
+closing a
+closing b
+error: insert: index 2 is out of range (the length is 1)
+---
 closing other
 File { name: "b" } a
 ending
@@ -234,3 +244,30 @@ closing b
 [1] [1]
 0 [1]
 closing a
+---
+closing a
+Some("a") None
+b true
+closing d
+closing d
+Ok("d") Some(0)
+d
+true
+closing error
+true
+closing e
+closing d
+closing c
+closing b
+Err("no f")
+---
+between
+end
+closing a
+unlocking 1
+closing b
+unlocking 2
+closing last
+closing z
+---
+alone

@@ -1,0 +1,114 @@
+// The driver of the Raspberry Pi 4's SD card, written in Squire. It serves
+// `squire:block/block-device` (system/block.sq), as drivers/virtio-blk.sq
+// does, and the store keeps its files there.
+//
+// A card can hold anything: what the board boots from, or somebody's photos.
+// So the disk that the driver serves is not the card but one partition of
+// it, whose kind says that it is for Squire's storage (storage.sq).
+// tools/make-pi-card.sh makes cards that have one. The driver does not write
+// to any other part of a card, and does not make a partition on a card that
+// has none: it fails to start.
+//
+// It is an ordinary untrusted component: it gets the registers of the SD host
+// controller (`device <- kernel sd-card`, `squire:hw/device` in wit/hw.wit),
+// but not those with which the controller could reach memory by itself
+// (kernel/src/devices.rs). host.sq drives the controller, and card.sq the
+// card through it.
+//
+// It looks for a card as it starts. If there is none that it can use, it
+// fails to start, and is not restarted.
+use @/card/Card
+use @/storage/storage
+use disk/{Disk, MAX_SECTORS, SECTOR}
+
+let card = Card.start()?
+let disk = storage(WholeCard {})?
+print("SD card driver ready: {disk.sectors()? / 2048} MiB for Squire, on a card of {card.sectors / 2048} MiB{if card.read_only { ", read-only" } else { "" }}")
+
+/// The card, all of it.
+record WholeCard {}
+
+impl Disk for WholeCard {
+    fn sectors(self) -> Result<Int, Str> { Ok(card.sectors) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> { card.read(sector, count) }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> { card.write(sector, data) }
+
+    // What is written is on the card already.
+    fn flush(self) -> Result<Nil, Str> { Ok(nil) }
+}
+
+provide squire:block/BlockDevice {
+    fn sectors() -> Result<U64, Str> {
+        Ok(u64(disk.sectors()?))
+    }
+
+    fn read_only() -> Result<Bool, Str> {
+        Ok(card.read_only)
+    }
+
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> {
+        check(int(count))?
+        disk.read(sector: number(sector), count: int(count))
+    }
+
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> {
+        if data.len() % SECTOR != 0 {
+            return Err("writes are whole sectors")
+        }
+        check(data.len() / SECTOR)?
+        if card.read_only {
+            return Err("the SD card is read-only")
+        }
+        disk.write(number(sector), data)
+    }
+
+    fn flush() -> Result<Nil, Str> {
+        disk.flush()
+    }
+}
+
+// Fail unless one request can take `count` sectors.
+fn check(count: Int) -> Result<Nil, Str> {
+    if count < 1 || count > MAX_SECTORS {
+        return Err("1 to {MAX_SECTORS} sectors at a time, not {count}")
+    }
+    Ok(nil)
+}
+
+// A sector's number, or one that no card has if it is too large.
+fn number(sector: U64) -> Int {
+    int(min(sector, u64(1 << 60)))
+}
+
+// The card that host.sq has for tests has Squire's partition in its sectors
+// 200 to 299 (storage.sq).
+
+test "the disk is Squire's partition, and nothing else of the card" {
+    assert_eq(BlockDevice.sectors()?, 100)
+    assert(!BlockDevice.read_only()?, "nothing protects it")
+    var data = bytes(2 * SECTOR)
+    for i in 0..data.len() { data[i] = u8(i % 251) }
+    BlockDevice.write(u64(98), data)?
+    assert_eq(BlockDevice.read(u64(98), u32(2))?, data)
+    assert_eq(card.read(sector: 298, count: 2)?, data)
+    for (sector, count) in [(100, 1), (99, 2), (1 << 62, 1), (0, 101)] {
+        match BlockDevice.write(u64(sector), bytes(count * SECTOR)) {
+            Ok(_) => assert(false, "{count} at {sector}"),
+            Err(why) => assert(why.contains("the partition does not have"), why),
+        }
+        assert(BlockDevice.read(u64(sector), u32(count)) != Ok(bytes(count * SECTOR)), "{count} at {sector}")
+    }
+    // The sectors on both sides of it are as they were.
+    assert_eq(card.read(sector: 199, count: 1)?, bytes(SECTOR))
+    assert_eq(card.read(sector: 300, count: 1)?, bytes(SECTOR))
+    BlockDevice.flush()?
+}
+
+test "requests of a bad size fail" {
+    for count in [0, 129] {
+        assert_eq(BlockDevice.read(u64(0), u32(count)), Err("1 to 128 sectors at a time, not {count}"))
+    }
+    assert_eq(BlockDevice.write(u64(0), bytes(SECTOR + 1)), Err("writes are whole sectors"))
+}

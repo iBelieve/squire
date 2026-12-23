@@ -1,5 +1,5 @@
 // An alarm clock: the test of a service whose calls overlap
-// (system/tests/squire.graph). Each call of `ring_in` waits on the kernel's
+// (system/tests/squire.sqd). Each call of `ring_in` waits on the kernel's
 // timer, and the service takes others meanwhile, here through a kernel link:
 // `alarm-client.sq` makes them.
 package squire:alarm@0.1.0
@@ -25,9 +25,28 @@ provide Alarm {
         Ok(waiting)
     }
 
-    /// Fail, and so end every call that is waiting.
+    /// Fail if any call is waiting, and so end them all.
     fn smash() -> Result<U32, Str> {
-        assert(false, "smashed")
+        assert(waiting == 0, "smashed")
         Ok(waiting)
     }
+}
+
+fake Timer {
+    var waited: U64 = 0
+
+    fn wait_for(how_long: U64) {
+        waited += how_long
+        await yield_now()
+    }
+}
+
+test "it rings after as long as it was asked to wait" {
+    let left = await at_once([fn() { await Alarm.ring_in("a", 2) }, fn() { Alarm.asleep() }, fn() { await Alarm.ring_in("b", 3) }])
+    assert_eq(left, [Ok(u32(1)), Ok(u32(1)), Ok(u32(0))])
+    assert_eq(waited, 5_000_000)
+}
+
+test "nothing is smashed if none is waiting" {
+    assert_eq(Alarm.smash()?, 0)
 }

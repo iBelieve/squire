@@ -36,11 +36,7 @@ let PAUSE_NS = u64(1_000_000)
 let registers = Device.mmio()
 let interrupt = Device.interrupt()
 
-// The firmware can have turned it on already.
-if registers.read32(CONTROL) & ON == 0 {
-    registers.write32(offset: BITS_THROWN_AWAY, value: WARM_UP)
-    registers.write32(offset: CONTROL, value: CLOCK_DIVIDER | ON)
-}
+turn_on()
 print("random number generator ready")
 
 provide squire:random/Entropy {
@@ -61,6 +57,14 @@ provide squire:random/Entropy {
     }
 }
 
+fn turn_on() {
+    // The firmware can have done it already.
+    if registers.read32(CONTROL) & ON == 0 {
+        registers.write32(offset: BITS_THROWN_AWAY, value: WARM_UP)
+        registers.write32(offset: CONTROL, value: CLOCK_DIVIDER | ON)
+    }
+}
+
 // The next random word, once there is one.
 fn next_word() -> Result<U32, Str> {
     for _ in 0..MAX_LOOKS {
@@ -71,4 +75,73 @@ fn next_word() -> Result<U32, Str> {
         let _ = interrupt.wait_up_to(PAUSE_NS)
     }
     Err("the random number generator makes no numbers")
+}
+
+// A generator that has made these words, and more bits than it throws away
+// once the driver has waited `cold` times.
+fake Device {
+    var words = [u32(0x0403_0201), u32(0x0807_0605)]
+    var cold = 0
+    var control = u32(0)
+    var thrown_away = u32(0)
+
+    resource Registers {}
+    resource Line {}
+
+    fn mmio() -> Registers { Registers {} }
+
+    fn interrupt() -> Line { Line {} }
+
+    fn Registers.read32(self, offset: U32) -> U32 {
+        if offset == CONTROL {
+            control
+        } else if offset == BITS_SO_FAR {
+            if cold == 0 { WARM + 1 } else { WARM }
+        } else if offset == WORDS {
+            u32(words.len())
+        } else {
+            assert_eq(offset, WORD)
+            let word = words[0]
+            words = words[1..words.len()]
+            word
+        }
+    }
+
+    fn Registers.write32(self, offset: U32, value: U32) {
+        if offset == CONTROL {
+            assert(thrown_away == WARM_UP, "it is on too soon")
+            control = value
+        } else {
+            assert_eq(offset, BITS_THROWN_AWAY)
+            thrown_away = value
+        }
+    }
+
+    fn Line.wait_up_to(self, _timeout_ns: U64) -> Bool {
+        cold = max(cold - 1, 0)
+        false
+    }
+}
+
+test "it is turned on, and gives the bytes of its words" {
+    turn_on()
+    assert_eq(control, CLOCK_DIVIDER | ON)
+    // Once is enough.
+    thrown_away = u32(0)
+    turn_on()
+    assert_eq(Entropy.read(6)?.hex(), "010203040506")
+}
+
+test "a read waits until the generator is warm" {
+    cold = 3
+    assert_eq(Entropy.read(1)?.hex(), "01")
+    assert_eq(cold, 0)
+}
+
+test "a generator that makes nothing is an error, as is a read of a bad size" {
+    words = []
+    assert_eq(Entropy.read(4), Err("the random number generator makes no numbers"))
+    for len in [0, 4097] {
+        assert_eq(Entropy.read(u32(len)), Err("entropy comes 1 to 4096 bytes at a time, not {len}"))
+    }
 }

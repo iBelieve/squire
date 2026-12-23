@@ -1,6 +1,6 @@
 // A console app written in Squire that uses the to-do service, also
 // written in Squire: tools/qemu-test.sh runs it from
-// system/tests/squire.graph and checks what it prints. It covers both
+// system/tests/squire.sqd and checks what it prints. It covers both
 // ways across a component boundary: its `run` export takes a list and
 // returns a result, and its imports pass records, results and lists.
 //
@@ -40,4 +40,32 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 test "a done item has a cross" {
     assert_eq(show(Item { id: 3, text: "rest", done: true }), "[x] 3 rest")
     assert_eq(show(Item { id: 4, text: "work", done: false }), "[ ] 4 work")
+}
+
+fake Todos {
+    var items: List<Item> = []
+
+    fn add(text: Str) -> Result<Item, Str> {
+        if text == "" { return Err("say what") }
+        items.push(Item { id: u32(items.len() + 1), text: text, done: false })
+        Ok(items[items.len() - 1])
+    }
+
+    fn finish(id: U32) -> Result<Item, Str> {
+        if int(id) > items.len() { return Err("no item {id}") }
+        let item = Item { done: true, ..items[int(id) - 1] }
+        items[int(id) - 1] = item
+        Ok(item)
+    }
+
+    fn all() -> Result<List<Item>, Str> { Ok(list(items)) }
+}
+
+fake Entropy {
+    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+}
+
+test "it adds each argument, and finishes the first" {
+    run(["todo-client", "rest", "work"])?
+    assert_eq(items.iter().map(show).to_list(), ["[x] 1 rest", "[ ] 2 work"])
 }

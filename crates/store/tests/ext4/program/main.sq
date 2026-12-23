@@ -8,7 +8,7 @@
 use squire:block/BlockDevice
 use @/changes/change
 use @/data/{SUM, sum}
-use ext4/{Disk, Inode, Kind, MAX_READ, Volume}
+use ext4/{Disk, Inode, MAX_READ, Volume}
 
 record Device {}
 
@@ -68,7 +68,7 @@ fn walk(volume: Volume<Device>, folder: Inode, path: Str, most: Int, depth: Int)
             Ok(inode) => {
                 if inode.kind != entry.kind {
                     print("{name} error: its folder says it is a {entry.kind}")
-                } else if inode.kind == Folder && depth < MAX_DEPTH {
+                } else if inode.kind == .Folder && depth < MAX_DEPTH {
                     match walk(volume, inode, name, most, depth: depth + 1) {
                         Ok(_) => {}
                         Err(e) => print("{name} error: {e}"),
@@ -85,8 +85,8 @@ fn show(volume: Volume<Device>, number: Int, name: Str, most: Int) -> Result<Ino
     let inode = volume.inode(number)?
     let attributes = volume.attributes(inode)?.iter().map(fn(a) { " {a.name}={a.value.hex()}" }).to_list().sort().join("")
     let about = match inode.kind {
-        File => "{inode.size} {sum_of(volume, inode, most)?}",
-        Link => "-> {volume.link_target(inode)?}",
+        .File => "{inode.size} {sum_of(volume, inode, most)?}",
+        .Link => "-> {volume.link_target(inode)?}",
         _ => "",
     }
     let who = "{inode.owner}:{inode.group}"

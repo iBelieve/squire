@@ -55,3 +55,53 @@ fn link_text() -> Str {
         None => "no link yet",
     }
 }
+
+// A card with these frames, which takes a frame if it has `room`.
+fake Card {
+    var incoming: List<Bytes> = []
+    var sent: List<Bytes> = []
+    var room = true
+    var speed: Option<Str> = None
+    var waits: List<U64> = []
+
+    fn mac() -> Bytes { bytes([0xdc, 0xa6, 0x32, 1, 2, 3].iter().map(u8).to_list()) }
+
+    fn link() -> Option<Str> { speed }
+
+    fn send(frame: Bytes) -> Result<Bool, Str> {
+        if room { sent.push(bytes(frame)) }
+        Ok(room)
+    }
+
+    fn receive() -> List<Bytes> { take(incoming) }
+
+    fn arrival(timeout_ns: U64) {
+        waits.push(timeout_ns)
+        await yield_now()
+    }
+}
+
+test "it says what the card is and how fast the link is" {
+    assert_eq(Link.mac()?.hex(), "dca632010203")
+    assert_eq(mac_text(), "dc:a6:32:01:02:03")
+    assert_eq(link_text(), "no link yet")
+    speed = Some("1000 Mbit/s, full duplex")
+    assert_eq(link_text(), "1000 Mbit/s, full duplex")
+}
+
+test "frames go to the card and come from it" {
+    assert(Link.send(bytes(60))?, "there was no room")
+    room = false
+    assert(!Link.send(bytes(61))?, "there was room")
+    assert_eq(sent, [bytes(60)])
+    incoming = [bytes(14), bytes(1514)]
+    assert_eq(Link.receive()?, [bytes(14), bytes(1514)])
+    assert_eq(Link.receive()?, [])
+}
+
+test "one arrival waits at a time, and not for long" {
+    let _ = await at_once([fn() { await Link.arrival(1_000_000_000) }, fn() { await Link.arrival(6) }])
+    assert_eq(waits, [MAX_WAIT_NS])
+    await Link.arrival(6)?
+    assert_eq(waits, [MAX_WAIT_NS, u64(6)])
+}

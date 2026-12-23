@@ -19,6 +19,15 @@ interface mmio {
     /// one go: to feed a device's FIFO (Linux's `writesl`). The same checks
     /// as `write32`, for each value; at most 4096 values.
     write32-each: func(offset: u32, values: list<u32>);
+
+    /// Read `len` bytes from the register at `offset`, 4 at a time and the
+    /// lowest first, in one go: to empty a device's FIFO. The same checks as
+    /// `read32`; at most 16 KiB, in whole registers.
+    read-bytes: func(offset: u32, len: u32) -> list<u8>;
+
+    /// Write `data` to the register at `offset`, as `read-bytes` reads it.
+    /// The same checks as `write32`, and the same limits as `read-bytes`.
+    write-bytes: func(offset: u32, data: list<u8>);
   }
 }
 

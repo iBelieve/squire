@@ -1,0 +1,576 @@
+// The SD host controller: it sends commands to the card and moves sectors.
+//
+// It is one of the kind that the SD Association's "SD Host Controller
+// Simplified Specification" 3.00 describes ("SDHCI"), as in most computers.
+// This one is the Raspberry Pi 4's: its registers can only be written 32 bits
+// at a time, so what the document has as two registers of 16 bits is one
+// here.
+//
+// It could move sectors to and from memory by itself, but the kernel does
+// not let the driver tell it an address (kernel/src/devices.rs), so every
+// byte goes through the driver.
+use squire:clock/Clock
+use squire:hw/Device for "dt:brcm,bcm2711-emmc2"
+use @/card/Card
+use @/storage/example
+
+pub let SECTOR = 512
+
+let BLOCKS = u32(0x04)
+let ARGUMENT = u32(0x08)
+let COMMAND = u32(0x0c)
+let ANSWER = u32(0x10)
+let DATA = u32(0x20)
+let STATE = u32(0x24)
+let CONTROL = u32(0x28)
+let CLOCK = u32(0x2c)
+let HAPPENED = u32(0x30)
+let NOTICED = u32(0x34)
+let INTERRUPTS = u32(0x38)
+let ABILITIES = u32(0x40)
+
+// In the state: a command, or data, is under way.
+let BUSY = u32(0b11)
+
+// In the control register: 4 data lines instead of 1, and 3.3 volts, on.
+let FOUR_LINES = u32(1) << 1
+let POWER = u32(0xf00)
+
+// In the clock register: the controller's own clock is on, and steady; the
+// card's is on; the longest time to wait for data; and what to reset.
+let CLOCK_ON = u32(1) << 0
+let CLOCK_STEADY = u32(1) << 1
+let CARD_CLOCK_ON = u32(1) << 2
+let LONGEST_WAIT = u32(0xe) << 16
+let RESET_ALL = u32(1) << 24
+let RESET_LINES = u32(0b11) << 25
+
+// What happens: a command is answered, a transfer is over, there is room for
+// a sector to write, or a sector to read.
+let ANSWERED = u32(1) << 0
+let OVER = u32(1) << 1
+let CAN_WRITE = u32(1) << 4
+let CAN_READ = u32(1) << 5
+let ERRORS = u32(0x1ff) << 16
+let NO_ANSWER_CAME = u32(1) << 16
+let ALL = ANSWERED | OVER | CAN_WRITE | CAN_READ | ERRORS
+
+// With a command that moves data: count the sectors, tell the card to stop
+// after them (command 12), read rather than write, and more than one.
+let COUNTED = 1 << 1
+let THEN_STOP = 1 << 2
+let READS = 1 << 4
+let SEVERAL = 1 << 5
+let HAS_DATA = 1 << 21
+
+// The command that ends a transfer, and what tells the controller that.
+let STOP = 12
+let ABORTS = 0b11 << 22
+
+/// What the card answers a command with: nothing, 32 bits, 32 bits without a
+/// checksum, 128 bits, or 32 bits and then it can be busy for a while.
+pub let NOTHING = 0
+pub let SHORT = 0x1a
+pub let UNCHECKED = 0x02
+pub let LONG = 0x09
+pub let THEN_BUSY = 0x1b
+
+/// The errors in the status a card answers with (SD Physical Layer
+/// Simplified Specification, 4.10.1), but for the two that are about the
+/// command before.
+pub let CARD_ERRORS = u32(0xfd39_8008)
+
+/// The error when nothing answers a command.
+pub let NO_ANSWER = "the SD card does not answer"
+
+let US = 1_000
+pub let MS = 1_000_000
+
+// How long the card may take for anything. The slowest is a write, for which
+// cards may take half a second.
+let PATIENCE = 2_000 * MS
+
+pub resource Host {
+    registers: Registers,
+    interrupt: Line,
+    // The clock's speed at the controller, in Hz.
+    base: Int,
+    // What the clock register has.
+    var clock: U32,
+}
+
+/// Start the controller, with the card's clock at the slow speed that cards
+/// start with.
+pub fn Host.start() -> Result<Host, Str> {
+    let registers = Device.mmio()
+    let base = int(registers.read32(ABILITIES) >> 8 & 0xff) * 1_000_000
+    if base == 0 {
+        return Err("the SD host controller does not say how fast its clock is")
+    }
+    let host = Host { registers: registers, interrupt: Device.interrupt(), base: base, clock: RESET_ALL }
+    host.reset(RESET_ALL)?
+    host.registers.write32(offset: CONTROL, value: POWER)
+    host.registers.write32(offset: NOTICED, value: ALL)
+    host.registers.write32(offset: INTERRUPTS, value: u32(0))
+    host.set_speed(400_000)?
+    // The card needs a millisecond of power, and 74 ticks of the clock.
+    host.pause(2 * MS)
+    Ok(host)
+}
+
+/// Run the card's clock at `hz`, or as little slower as the controller can.
+pub fn Host.set_speed(self, hz: Int) -> Result<Nil, Str> {
+    // It divides its own clock by twice this, of 10 bits.
+    let divider = u32(min((self.base + 2 * hz - 1) / (2 * hz), 0x3ff))
+    self.set_clock(LONGEST_WAIT)
+    self.set_clock(LONGEST_WAIT | (divider & 0xff) << 8 | (divider >> 8) << 6 | CLOCK_ON)
+    self.until(register: CLOCK, bits: CLOCK_STEADY, set: true, otherwise: "the clock of the SD host controller does not start")?
+    self.set_clock(self.clock | CARD_CLOCK_ON)
+    Ok(nil)
+}
+
+/// Move data on 4 lines. The card has to know already.
+pub fn Host.use_four_lines(self) {
+    self.registers.write32(offset: CONTROL, value: POWER | FOUR_LINES)
+}
+
+/// Send command `index`, which moves no data, and return what the card
+/// answers: 4 numbers, the lowest bits first, of which only a LONG answer has
+/// more than one.
+pub fn Host.command(self, index: Int, argument: U32, answer: Int) -> Result<List<U32>, Str> {
+    let result = self.try_command(index, argument, answer)
+    if let Err(_) = result {
+        self.reset(RESET_LINES)?
+    }
+    result
+}
+
+fn Host.try_command(self, index: Int, argument: U32, answer: Int) -> Result<List<U32>, Str> {
+    let aborts = if index == STOP { ABORTS } else { 0 }
+    self.send(index, argument, answer << 16 | aborts)?
+    if answer == THEN_BUSY {
+        self.wait_for(OVER)?
+    }
+    var words: List<U32> = []
+    for i in 0..4 {
+        words.push(self.registers.read32(ANSWER + u32(4 * i)))
+    }
+    Ok(words)
+}
+
+/// Read `count` sectors with command 17 or 18. `argument` says where from.
+pub fn Host.read(self, argument: U32, count: Int) -> Result<Bytes, Str> {
+    self.stop_if_failed(self.try_read(argument, count))
+}
+
+fn Host.try_read(self, argument: U32, count: Int) -> Result<Bytes, Str> {
+    self.start_transfer(if count > 1 { 18 } else { 17 }, argument, count, mode: READS)?
+    var data = bytes(0)
+    for _ in 0..count {
+        self.wait_for(CAN_READ)?
+        data.push_bytes(self.registers.read_bytes(offset: DATA, len: u32(SECTOR)))
+    }
+    self.wait_for(OVER)?
+    Ok(data)
+}
+
+/// Write `data`, whole sectors, with command 24 or 25. `argument` says where
+/// to. The card can still be busy with it afterwards.
+pub fn Host.write(self, argument: U32, data: Bytes) -> Result<Nil, Str> {
+    self.stop_if_failed(self.try_write(argument, data))
+}
+
+fn Host.try_write(self, argument: U32, data: Bytes) -> Result<Nil, Str> {
+    let count = data.len() / SECTOR
+    self.start_transfer(if count > 1 { 25 } else { 24 }, argument, count, mode: 0)?
+    for i in 0..count {
+        self.wait_for(CAN_WRITE)?
+        self.registers.write_bytes(DATA, data[i * SECTOR..(i + 1) * SECTOR])
+    }
+    self.wait_for(OVER)
+}
+
+// Send command `index`, which moves `count` sectors, in the direction `mode`
+// says.
+fn Host.start_transfer(self, index: Int, argument: U32, count: Int, mode: Int) -> Result<Nil, Str> {
+    let several = if count > 1 { COUNTED | THEN_STOP | SEVERAL } else { 0 }
+    self.registers.write32(offset: BLOCKS, value: u32(count << 16 | SECTOR))
+    self.send(index, argument, SHORT << 16 | HAS_DATA | several | mode)?
+    let status = self.registers.read32(ANSWER)
+    if status & CARD_ERRORS != 0 {
+        return Err("the SD card refused (status {status})")
+    }
+    Ok(nil)
+}
+
+// After a transfer that failed, make the card ready for the next command.
+fn Host.stop_if_failed<T>(self, own result: Result<T, Str>) -> Result<T, Str> {
+    if let Err(_) = result {
+        self.reset(RESET_LINES)?
+        // It fails if the card stopped by itself, which is as good.
+        let _ = self.command(STOP, argument: u32(0), answer: THEN_BUSY)
+    }
+    result
+}
+
+// Send command `index`, and wait for the answer. `how` is the rest of what
+// the command register has.
+fn Host.send(self, index: Int, argument: U32, how: Int) -> Result<Nil, Str> {
+    self.until(register: STATE, bits: BUSY, set: false, otherwise: "the SD card stays busy")?
+    self.registers.write32(offset: HAPPENED, value: ALL)
+    self.registers.write32(offset: ARGUMENT, value: argument)
+    self.registers.write32(offset: COMMAND, value: u32(index << 24 | how))
+    self.wait_for(ANSWERED)
+}
+
+// Wait until `event` happened, and forget it: it can happen again.
+fn Host.wait_for(self, event: U32) -> Result<Nil, Str> {
+    let deadline = now() + PATIENCE
+    while !self.happened(event)? {
+        let left = deadline - now()
+        if left <= 0 {
+            return Err("the SD card takes too long")
+        }
+        // An interrupt can be another's: the board's Wi-Fi has the same line.
+        self.registers.write32(offset: INTERRUPTS, value: event | ERRORS)
+        let _ = self.interrupt.wait_up_to(u64(left))
+        self.registers.write32(offset: INTERRUPTS, value: u32(0))
+    }
+    Ok(nil)
+}
+
+fn Host.happened(self, event: U32) -> Result<Bool, Str> {
+    let status = self.registers.read32(HAPPENED)
+    if status & NO_ANSWER_CAME != 0 {
+        return Err(NO_ANSWER)
+    }
+    if status & ERRORS != 0 {
+        return Err("the SD card failed (error {(status & ERRORS) >> 16})")
+    }
+    if status & event == 0 {
+        return Ok(false)
+    }
+    self.registers.write32(offset: HAPPENED, value: event)
+    Ok(true)
+}
+
+// Reset `what` of the controller, which stops what is under way there.
+fn Host.reset(self, what: U32) -> Result<Nil, Str> {
+    self.registers.write32(offset: CLOCK, value: self.clock | what)
+    self.until(register: CLOCK, bits: what, set: false, otherwise: "the SD host controller does not reset")?
+    self.registers.write32(offset: HAPPENED, value: ALL)
+    Ok(nil)
+}
+
+// Set the clock register. The controller can miss a write soon after another
+// to the same register, while the card's clock is slow.
+fn Host.set_clock(self, value: U32) {
+    self.clock = value
+    self.registers.write32(offset: CLOCK, value: value)
+    self.pause(20 * US)
+}
+
+// Wait until any of `bits` are set in `register`, or none of them, or fail
+// with `otherwise`.
+fn Host.until(self, register: U32, bits: U32, set: Bool, otherwise: Str) -> Result<Nil, Str> {
+    let deadline = now() + PATIENCE
+    while (self.registers.read32(register) & bits != 0) != set {
+        if now() >= deadline {
+            return Err(otherwise)
+        }
+        self.pause(MS)
+    }
+    Ok(nil)
+}
+
+/// Wait for `ns`, in which other tasks run.
+pub fn Host.pause(self, ns: Int) {
+    let end = now() + ns
+    var left = ns
+    // No interrupt of the controller's is on, but one can be left from the
+    // time before, or be another's.
+    while left > 0 {
+        let _ = self.interrupt.wait_up_to(u64(left))
+        left = end - now()
+    }
+}
+
+fn now() -> Int {
+    int(Clock.now())
+}
+
+fake Clock {
+    var time = 0
+
+    fn now() -> U64 { u64(time) }
+}
+
+/// A controller with a card in it, which does each command as it is sent.
+fake Device {
+    /// The card's sectors that were written, by their number. The others are
+    /// zeros, but for the first three, which say what partitions it has.
+    var stored: Map<Int, Bytes> = Map()
+    /// Whether there is a card.
+    var present = true
+    /// Whether it is an old card: one that counts in bytes, of 1 GiB. The
+    /// other has 8 GiB.
+    var old = false
+    var protected = false
+    /// Whether it works with 3.3 volts.
+    var fits = true
+    /// The next sector that moves fails with these bits.
+    var fails = u32(0)
+    /// The next command that moves data never gets anywhere.
+    var stuck = false
+    /// The next command gets these errors.
+    var garbled = u32(0)
+    /// The controller says that a command is under way, for good.
+    var busy = false
+    /// Whether another device keeps the interrupt line raised.
+    var noisy = false
+    /// What the card says of its state after a write.
+    var status = u32(0x900)
+    /// The commands it got.
+    var commands: List<Int> = []
+
+    var clock = u32(0)
+    var control = u32(0)
+    var blocks = 0
+    var argument = u32(0)
+    var happened = u32(0)
+    var answer = [u32(0), u32(0), u32(0), u32(0)]
+    // How often it was asked to start.
+    var starts = 0
+    // The sector that moves next, and how many are left.
+    var at = 0
+    var left = 0
+
+    resource Registers {}
+    resource Line {}
+
+    fn mmio() -> Registers { Registers {} }
+
+    fn interrupt() -> Line { Line {} }
+
+    fn Line.wait_up_to(self, timeout_ns: U64) -> Bool {
+        time += if noisy { 1_000_000 } else { int(timeout_ns) }
+        noisy
+    }
+
+    fn Registers.read32(self, offset: U32) -> U32 {
+        if offset == ABILITIES {
+            u32(100 << 8)
+        } else if offset == CLOCK {
+            if clock & CLOCK_ON != 0 { clock | CLOCK_STEADY } else { clock }
+        } else if offset == STATE {
+            if busy { BUSY } else { u32(0) }
+        } else if offset == HAPPENED {
+            happened
+        } else {
+            assert(offset >= ANSWER && offset < DATA, "read {offset}")
+            answer[int(offset - ANSWER) / 4]
+        }
+    }
+
+    fn Registers.write32(self, offset: U32, value: U32) {
+        if offset == BLOCKS {
+            assert_eq(value & 0xffff, u32(SECTOR))
+            blocks = int(value >> 16)
+        } else if offset == ARGUMENT {
+            argument = value
+        } else if offset == COMMAND {
+            Device.command(index: int(value >> 24), how: int(value & 0xff_ffff))
+        } else if offset == CONTROL {
+            control = value
+        } else if offset == CLOCK {
+            // A reset is over at once.
+            clock = value & 0xff_ffff
+        } else if offset == HAPPENED {
+            happened = happened & (value ^ 0xffff_ffff)
+        } else {
+            assert(offset == NOTICED || offset == INTERRUPTS, "write {offset}")
+        }
+    }
+
+    fn Registers.read_bytes(self, offset: U32, len: U32) -> Bytes {
+        assert(offset == DATA && int(len) == SECTOR && left > 0, "nothing to read")
+        let data = match stored.get(at) {
+            Some(written) => bytes(written),
+            None => if at < 3 { example(1)[at * SECTOR..(at + 1) * SECTOR] } else { bytes(SECTOR) },
+        }
+        Device.moved(CAN_READ)
+        data
+    }
+
+    fn Registers.write_bytes(self, offset: U32, data: Bytes) {
+        assert(offset == DATA && data.len() == SECTOR && left > 0, "nothing to write")
+        stored.insert(at, bytes(data))
+        Device.moved(CAN_WRITE)
+    }
+
+    fn Registers.write32_each(self, _offset: U32, _values: List<U32>) { assert(false, "not used") }
+
+    // A sector moved: on to the next, for which `event` says so.
+    fn moved(event: U32) {
+        at += 1
+        left -= 1
+        happened = happened | (if left > 0 { event } else { OVER })
+    }
+
+    fn command(index: Int, how: Int) {
+        assert(clock & CARD_CLOCK_ON != 0 && control & POWER == POWER, "the card is off")
+        assert(starts > 2 || clock >> 8 & 0xff == 125, "cards start at 400 kHz")
+        commands.push(index)
+        if garbled != 0 {
+            happened = happened | replace(garbled, u32(0))
+            return nil
+        }
+        if !present || (old && index == 8) {
+            happened = happened | (if how >> 16 & 0b11 == 0 { ANSWERED } else { NO_ANSWER_CAME })
+            return nil
+        }
+        happened = happened | ANSWERED | (if index == 7 || index == 12 { OVER } else { u32(0) })
+        answer[0] = match index {
+            8 => if fits { argument } else { u32(0) },
+            41 => {
+                starts += 1
+                let large = if old { u32(0) } else { argument & (u32(1) << 30) }
+                large | (if starts > 2 { u32(1) << 31 } else { u32(0) })
+            }
+            3 => u32(0x1234_0500),
+            13 => status,
+            _ => u32(0x900),
+        }
+        if index == 9 {
+            Device.describe()
+        }
+        if how & HAS_DATA != 0 {
+            Device.start(index: index, how: how)
+        }
+    }
+
+    // What the card says about itself: 8 GiB is 16,384 times 512 KiB, and
+    // 1 GiB is 4,096 times 256 sectors of 1 KiB.
+    fn describe() {
+        assert_eq(argument, u32(0x1234_0000))
+        let guard = if protected { u32(1) << 4 } else { u32(0) }
+        answer = if old {
+            [guard, u32(0x3ff << 22 | 6 << 7), u32(3 | 10 << 8), u32(0)]
+        } else {
+            [guard, u32(16_383) << 8, u32(9 << 8), u32(1) << 22]
+        }
+    }
+
+    fn start(index: Int, how: Int) {
+        assert(control & FOUR_LINES != 0, "the card moves data on 4 lines")
+        let several = index == 18 || index == 25
+        assert_eq(blocks > 1, several)
+        assert_eq(how & (COUNTED | THEN_STOP | SEVERAL) != 0, several)
+        assert_eq(how & READS != 0, index < 20)
+        at = if old { int(argument) / SECTOR } else { int(argument) }
+        left = blocks
+        let event = if index < 20 { CAN_READ } else { CAN_WRITE }
+        happened = happened | (if stuck { u32(0) } else if fails != 0 { fails } else { event })
+        fails = u32(0)
+    }
+}
+
+/// `count` sectors of data, no two of which are the same.
+fn pattern(count: Int) -> Bytes {
+    var data = bytes(count * SECTOR)
+    for i in 0..data.len() { data[i] = u8(i % 251) }
+    data
+}
+
+test "what is written is read back, and nothing around it changes" {
+    let card = Card.start()?
+    assert_eq(card.sectors, 16 * 1024 * 1024)
+    assert(!card.read_only, "nothing protects it")
+    for (sector, count) in [(7, 1), (100, 128), (card.sectors - 2, 2)] {
+        card.write(sector, pattern(count))?
+        assert_eq(card.read(sector: sector, count: count)?, pattern(count))
+    }
+    assert_eq(stored.len(), 131)
+    assert_eq(card.read(sector: 6, count: 1)?, bytes(SECTOR))
+}
+
+test "an old card counts in bytes" {
+    old = true
+    let card = Card.start()?
+    assert_eq(card.sectors, 2 * 1024 * 1024)
+    card.write(card.sectors - 2, pattern(2))?
+    assert_eq(card.read(sector: card.sectors - 2, count: 2)?, pattern(2))
+    assert_eq(stored.keys().to_list(), [card.sectors - 2, card.sectors - 1])
+}
+
+test "a card can be protected" {
+    protected = true
+    assert(Card.start()?.read_only, "the card says so")
+}
+
+test "without a card, it does not start" {
+    present = false
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "there is no SD card that works: the SD card does not answer"),
+    }
+}
+
+test "an answer that got lost does not make a card an old one" {
+    garbled = u32(1) << 17
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the SD card failed (error 2)"),
+    }
+}
+
+test "a card for another voltage is not started" {
+    fits = false
+    commands = []
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the SD card does not work with 3.3 volts"),
+    }
+    assert(!commands.contains(41), "it was told to start")
+}
+
+test "after a transfer that failed, the card is told to stop, and the next one works" {
+    let card = Card.start()?
+    for (bits, why) in [(1 << 21, "the SD card failed (error 32)"), (1 << 16, "the SD card does not answer")] {
+        fails = u32(bits)
+        assert_eq(card.read(sector: 7, count: 2), Err(why))
+        assert_eq(commands[commands.len() - 1], 12)
+        fails = u32(bits)
+        assert_eq(card.write(7, pattern(2)), Err(why))
+        assert_eq(stored.len(), 0)
+    }
+    card.write(7, pattern(2))?
+    assert_eq(card.read(sector: 7, count: 2)?, pattern(2))
+}
+
+test "a card that never says it is through does not hang the driver" {
+    let card = Card.start()?
+    // Nor does an interrupt that is another device's.
+    for is_noisy in [false, true] {
+        stuck = true
+        noisy = is_noisy
+        let start = now()
+        assert_eq(card.read(sector: 7, count: 1), Err("the SD card takes too long"))
+        assert_eq((now() - start) / PATIENCE, 1)
+    }
+    busy = true
+    assert_eq(card.host.command(13, argument: u32(0), answer: SHORT), Err("the SD card stays busy"))
+}
+
+test "a write is over only once the card says it went well" {
+    let card = Card.start()?
+    // It could not write.
+    status = u32(1) << 19 | 0x900
+    match card.write(7, pattern(1)) {
+        Ok(_) => assert(false, "it was written"),
+        Err(why) => assert(why.contains("could not write"), why),
+    }
+    // It is still at it.
+    status = u32(0xe00)
+    assert_eq(card.write(7, pattern(1)), Err("the SD card does not finish writing"))
+}

@@ -3,13 +3,11 @@
 //! documentation of the bridge: the registers are those that Linux's
 //! `pcie-brcmstb` driver names.
 
-use crate::mailbox::{Mailbox, Message};
+use crate::mailbox;
 use crate::timer;
-use crate::uncached::UncachedDma;
 use crate::window::Window;
 use core::ptr::{read_volatile, write_volatile};
 use squire_kernel::machine::{Machine, Pcie};
-use squire_virtio::Dma;
 
 // The bridge's registers. The first 4 KiB are its configuration space as a
 // PCI device.
@@ -184,13 +182,7 @@ fn load_firmware(machine: &Machine) {
 }
 
 fn ask_for_firmware(machine: &Machine) -> Result<(), &'static str> {
-    let registers = machine.firmware_mailbox.as_ref();
-    let registers = registers.ok_or("there is no mailbox to ask for it")?;
-    let memory = UncachedDma.alloc(1).ok_or("no memory for a message")?;
-    // SAFETY: the device tree says where the mailbox is. Nothing else uses
-    // it now, or this memory, which is not cached, ever.
-    let mut mailbox = unsafe { Mailbox::new(registers, memory.virt.cast::<Message>().as_ptr()) };
-    mailbox
+    mailbox::open(machine)?
         .ask([(LOAD_USB_FIRMWARE, [USB_PLACE])])
         .map(|_| ())
         .ok_or("not loaded")

@@ -1,0 +1,4 @@
+// The driver of the Raspberry Pi 4's SD card (main.sq).
+package: "squire:pi-sd-card@0.1.0"
+
+library disk { path: "../../lib/disk" }

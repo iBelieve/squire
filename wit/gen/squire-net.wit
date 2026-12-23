@@ -74,6 +74,40 @@ interface sockets {
   udp-bind: func() -> result<udp-socket, string>;
 }
 
+/// TCP connections from outside, as the network stack serves them. Its calls
+/// wait as those of `Sockets` do. Whoever has it can take connections, but
+/// not make any.
+interface listen {
+  /// A port that takes connections. Dropping it resets those not accepted
+  /// yet.
+  resource listener {
+    /// A connection that came in, after waiting for one.
+    accept: async func() -> result<option<accepted>, string>;
+  }
+
+  /// A TCP connection from outside. Dropping it closes it. It ends when
+  /// the peer has not been heard from for 30 seconds; one that is only
+  /// quiet is asked every 10 whether it is there.
+  resource accepted {
+    /// Who it is from: `192.0.2.1:50000`.
+    peer: func() -> result<string, string>;
+    /// Queue `bytes` to send, without waiting, and return how many fit.
+    send: func(bytes: list<u8>) -> result<u32, string>;
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    has-room: async func() -> result<bool, string>;
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    receive: async func(max: u32) -> result<option<list<u8>>, string>;
+    /// Close the sending side, once everything queued is sent.
+    close: func() -> result<_, string>;
+  }
+
+  /// Take connections on `port`, which nothing else listens on.
+  tcp-listen: func(port: u16) -> result<listener, string>;
+}
+
 /// The one way out: TLS connections to the hosts a component was granted,
 /// by name.
 ///
@@ -159,15 +193,15 @@ interface http {
     headers: list<tuple<string, string>>,
   }
 
-  /// A response whose body still comes. Dropping it before its end closes
-  /// the connection. An app can have 8 requests under way at most, of any
-  /// kind: each has a connection.
-  resource incoming {
-    head: func() -> head;
-    /// The next bytes of the body, as soon as some come, and none at its
-    /// end. An error if none come for half a minute, or the body stops too
-    /// soon. Do not leave it unread for long: the server may give up.
-    read: async func() -> result<option<list<u8>>, string>;
+  /// A response whose body still comes. An app can have 8 requests under
+  /// way at most, of any kind: each has a connection.
+  record incoming {
+    head: head,
+    /// The body, in parts as they come. It ends with an error if nothing
+    /// comes for half a minute, or it stops too soon. Leaving it before
+    /// its end closes the connection. Do not leave it unread for long:
+    /// the server may give up.
+    body: tuple<stream<u8>, future<result<_, string>>>,
   }
 
   /// Send `request`, as `send` does, but return once the response's head
@@ -183,7 +217,7 @@ interface http {
 
   /// `send` with one method, for most requests: `Http.get(url)`, or with
   /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
-  /// library `http` has some ready, such as `Header.content_type(Json)`.
+  /// library `http` has some ready, such as `Header.content_type(.Json)`.
   ///
   /// @default headers = []
   get: async func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;

@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Make an image of an SD card that boots Squire on a Raspberry Pi 4: the
-# firmware, the release kernel and the boot image, on a FAT32 partition.
+# firmware, the release kernel and the boot image, on a FAT32 partition, and
+# Squire's storage, for the files it keeps, on another.
 # Write it to a card with Raspberry Pi Imager ("Use custom"), or with dd.
 # Everything on the card is lost. Connect the display before the power, to
 # the HDMI port next to the USB-C one.
 #
-#   tools/make-pi-card.sh [out.img]
+#   tools/make-pi-card.sh [--storage-only] [out.img]
+#
+# With --storage-only, the card has just the storage. A board that boots over
+# the network can keep it in: there is nothing on it to boot, so the board's
+# firmware goes on to the network.
 #
 # SQUIRE_CMDLINE has options for the kernel (kernel/src/main.rs lists them);
 # they are in cmdline.txt on the card. With "log-to-network
@@ -13,13 +18,29 @@
 # another computer on the same network, and can restart the board: only for a
 # network where everyone may do that.
 #
-# The default image is target/pi/squire-pi4.img. Prints the image's path on
+# The default image is target/pi/squire-pi4.img, or target/pi/squire-storage.img
+# with --storage-only. Prints the image's path on
 # the last line. Needs mtools (in Ubuntu and Homebrew), and what
 # tools/build-image.sh needs.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-out="${1:-$root/target/pi/squire-pi4.img}"
+name=squire-pi4
+if [[ "${1:-}" == --storage-only ]]; then
+    name=squire-storage
+    shift
+fi
+out="${1:-$root/target/pi/$name.img}"
+# With SSH the card has the server's secret key (tools/build-image.sh).
+[[ -z "${SQUIRE_SSH_KEYS:-}" ]] || umask 077
+
+if [[ "$name" == squire-storage ]]; then
+    boot_image=$("$root/tools/build-image.sh" | tail -n 1)
+    mkdir -p "$(dirname "$out")"
+    "$root/tools/partition-card.py" "$out" "${boot_image%.img}-fresh-disk.img"
+    echo "$out"
+    exit 0
+fi
 command -v mformat >/dev/null || {
     echo "make-pi-card.sh: needs mtools" >&2
     exit 1
@@ -31,6 +52,7 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 host="$(rustc -vV | sed -n 's/^host: //p')"
 boot_image=$("$root/tools/build-image.sh" | tail -n 1)
+storage="${boot_image%.img}-fresh-disk.img"
 
 work="$(mktemp -d -t squire-card.XXXXXX)"
 trap 'rm -rf "$work"' EXIT
@@ -54,23 +76,8 @@ EOF
 
 echo "${SQUIRE_CMDLINE:-}" >"$work/cmdline.txt"
 
-# One partition, 1 MiB into the card.
 rm -f "$out"
-python3 - "$out" <<'PY'
-import struct
-import sys
-
-SECTOR, START, SECTORS = 512, 2048, (512 << 20) // 512
-# Not the boot partition of a PC (0), type 0x0c (FAT32), and no addresses as
-# cylinders, heads and sectors.
-partition = struct.pack("<B3sB3sII", 0, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", START, SECTORS)
-with open(sys.argv[1], "wb") as card:
-    card.seek(446)
-    card.write(partition)
-    card.seek(510)
-    card.write(b"\x55\xaa")
-    card.truncate((START + SECTORS) * SECTOR)
-PY
+"$root/tools/partition-card.py" "$out" "$storage" 512
 partition="$out@@1M"
 mformat -i "$partition" -F -c 8 -H 2048 -T $(((512 << 20) / 512)) -h 255 -s 63 -v SQUIRE ::
 mcopy -i "$partition" -s "$root/target/pi/firmware"/* "$work"/{kernel8.img,config.txt,cmdline.txt} ::/

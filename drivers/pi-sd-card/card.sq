@@ -1,0 +1,153 @@
+// The SD card: how it is started, how large it is, and its sectors.
+//
+// The commands are those of the SD Association's "Physical Layer Simplified
+// Specification". It has a diagram of how a card is started (4.2.3).
+use @/host/{CARD_ERRORS, Host, LONG, MS, NOTHING, NO_ANSWER, SECTOR, SHORT, THEN_BUSY, UNCHECKED}
+
+// Commands. APP_COMMAND says that the next one is of a second set, of which
+// START and SET_LINES are.
+let GO_IDLE = 0
+let SEND_ID = 2
+let SEND_ADDRESS = 3
+let SELECT = 7
+let SEND_VOLTAGE = 8
+let SEND_SIZE = 9
+let SEND_STATUS = 13
+let SET_SECTOR = 16
+let APP_COMMAND = 55
+let START = 41
+let SET_LINES = 6
+
+// With SEND_VOLTAGE: 3.3 volts, and a pattern that the card repeats.
+let VOLTAGE = u32(0x1aa)
+
+// With START: 2.7 to 3.6 volts, and that the driver knows cards of more than
+// 2 GB. The card answers whether it is ready, and whether it is one.
+let VOLTAGES = u32(0xff_8000)
+let LARGE = u32(1) << 30
+let READY = u32(1) << 31
+
+// In a card's status: it can take a command, and is waiting for one.
+let IDLE_MASK = u32(0x1f00)
+let IDLE = u32(0x900)
+
+// How long a card may take to start, and to write what it was given.
+let LOOKS = 200
+let LOOK_EVERY = 10 * MS
+
+// The fastest clock that every card can do.
+let FULL_SPEED = 25_000_000
+
+pub resource Card {
+    host: Host,
+    // What the card calls itself, as the commands take it.
+    address: U32,
+    // Whether commands count in sectors. Older cards count in bytes.
+    in_sectors: Bool,
+    sectors: Int,
+    read_only: Bool,
+}
+
+/// Start the card in the slot.
+pub fn Card.start() -> Result<Card, Str> {
+    let host = Host.start()?
+    let _ = host.command(GO_IDLE, argument: u32(0), answer: NOTHING)?
+    let in_sectors = started(host, is_newer(host)?)?
+
+    let _ = host.command(SEND_ID, argument: u32(0), answer: LONG)?
+    let address = host.command(SEND_ADDRESS, argument: u32(0), answer: SHORT)?[0] & 0xffff_0000
+    let about = host.command(SEND_SIZE, argument: address, answer: LONG)?
+    let sectors = size(about)?
+    let _ = host.command(SELECT, argument: address, answer: THEN_BUSY)?
+    // A card that counts in bytes could have another size of sector.
+    let _ = host.command(SET_SECTOR, argument: u32(SECTOR), answer: SHORT)?
+    let _ = app_command(host, SET_LINES, address, argument: u32(2), answer: SHORT)?
+    host.use_four_lines()
+    host.set_speed(FULL_SPEED)?
+    // Protected for good, or for now.
+    let read_only = field(about, start: 12, count: 2) != 0
+    Ok(Card { host, address, in_sectors, sectors, read_only })
+}
+
+// Whether the card is of version 2.00 or later: older ones do not know
+// SEND_VOLTAGE. An error if it cannot work with 3.3 volts.
+fn is_newer(host: Host) -> Result<Bool, Str> {
+    match host.command(SEND_VOLTAGE, argument: VOLTAGE, answer: SHORT) {
+        Ok(answer) => if answer[0] & 0xfff == VOLTAGE { Ok(true) } else { Err("the SD card does not work with 3.3 volts") },
+        Err(why) => if why == NO_ANSWER { Ok(false) } else { Err(why) },
+    }
+}
+
+// Tell the card to start, and wait until it has. Returns whether it counts in
+// sectors.
+fn started(host: Host, newer: Bool) -> Result<Bool, Str> {
+    let argument = if newer { VOLTAGES | LARGE } else { VOLTAGES }
+    for _ in 0..LOOKS {
+        match app_command(host, START, address: u32(0), argument, answer: UNCHECKED) {
+            Ok(answer) => {
+                if answer[0] & READY != 0 {
+                    return Ok(answer[0] & LARGE != 0)
+                }
+            }
+            Err(why) => { return Err("there is no SD card that works: {why}") }
+        }
+        host.pause(LOOK_EVERY)
+    }
+    Err("the SD card does not start")
+}
+
+fn app_command(host: Host, index: Int, address: U32, argument: U32, answer: Int) -> Result<List<U32>, Str> {
+    let _ = host.command(APP_COMMAND, argument: address, answer: SHORT)?
+    host.command(index, argument, answer)
+}
+
+// How many sectors the card has, by what it says about itself (its CSD, 5.3).
+fn size(about: List<U32>) -> Result<Int, Str> {
+    match field(about, start: 126, count: 2) {
+        0 => {
+            let units = field(about, start: 62, count: 12) + 1
+            let unit = 1 << (field(about, start: 47, count: 3) + 2 + field(about, start: 80, count: 4))
+            Ok(units * unit / SECTOR)
+        }
+        1 => Ok((field(about, start: 48, count: 22) + 1) * 1024),
+        _ => Err("the SD card is of a kind that is too new"),
+    }
+}
+
+// The `count` bits from bit `start` of a long answer, whose lowest 8 bits the
+// controller leaves out.
+fn field(answer: List<U32>, start: Int, count: Int) -> Int {
+    var value = 0
+    for i in 0..count {
+        let bit = start - 8 + i
+        value |= int(answer[bit / 32] >> (bit % 32) & 1) << i
+    }
+    value
+}
+
+/// Read `count` sectors, which the card has, from sector `sector`.
+pub fn Card.read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+    self.host.read(self.place(sector), count)
+}
+
+/// Write `data`, whole sectors that the card has, from sector `sector` on. It
+/// is on the card for good once this returns.
+pub fn Card.write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+    self.host.write(self.place(sector), data)?
+    for _ in 0..LOOKS {
+        let status = self.host.command(SEND_STATUS, argument: self.address, answer: SHORT)?[0]
+        if status & CARD_ERRORS != 0 {
+            return Err("the SD card could not write (status {status})")
+        }
+        if status & IDLE_MASK == IDLE {
+            return Ok(nil)
+        }
+        self.host.pause(LOOK_EVERY)
+    }
+    Err("the SD card does not finish writing")
+}
+
+// A sector as the commands take it.
+fn Card.place(self, sector: Int) -> U32 {
+    u32(if self.in_sectors { sector } else { sector * SECTOR })
+}

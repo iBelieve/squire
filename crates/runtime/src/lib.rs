@@ -18,7 +18,7 @@
 //!   not compile them at every boot ([`precompiled`]).
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
-//!   (`system/boot.graph`) and the components it names, such as
+//!   (`system/boot.sqd`) and the components it names, such as
 //!   `apps/hello.wasm`.
 //!
 //! The runtime compiles init and starts it with two imports: the console,
@@ -56,6 +56,7 @@ mod init;
 mod instances;
 mod launch;
 pub mod nic;
+mod output;
 pub mod precompiled;
 pub mod shared;
 mod table;
@@ -116,6 +117,7 @@ mod capabilities {
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
             "squire:usb/host": async | trappable,
+            "squire:launch/launcher.[method]instance.output": trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
         },
@@ -423,6 +425,8 @@ struct Guest {
     optional: Vec<(String, Option<Missing>)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
+    /// Where the lines it prints go, if not to the console.
+    output: Option<Arc<output::Output>>,
 }
 
 /// The most `wait-for` calls one instance can have in progress at once.
@@ -444,6 +448,7 @@ impl Guest {
             stop: Arc::default(),
             optional: Vec::new(),
             launcher: None,
+            output: None,
         }
     }
 
@@ -466,7 +471,10 @@ impl Guest {
 
 impl console::squire::console::console::Host for Guest {
     fn print(&mut self, line: String) {
-        self.platform.guest_line(&self.name, &line);
+        match &self.output {
+            Some(output) => output.print(line),
+            None => self.platform.guest_line(&self.name, &line),
+        }
     }
 }
 

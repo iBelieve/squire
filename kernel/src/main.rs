@@ -39,7 +39,7 @@
 //! is, can ask for the same, or for a restart.
 //!
 //! Words after a lone `--` are arguments for init: the composition graphs to
-//! follow, if not the default `system/boot.graph`.
+//! follow, if not the default `system/boot.sqd`.
 
 #![no_std]
 #![no_main]
@@ -66,6 +66,7 @@ mod power_button;
 mod psci;
 mod restart;
 mod rtc;
+mod sd_card;
 mod timer;
 mod uart;
 mod uncached;

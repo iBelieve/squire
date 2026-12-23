@@ -43,3 +43,10 @@ error: Int overflow in -
 ---
 -9223372036854775808
 error: Int overflow in +
+---
+fine 1 1 2 2! 2?
+Ok(80) Err("no port for ftp in 2")
+Err("1: a1 of 2") changed
+Err("2: a2 of 2") changed
+1
+error: assert: the port of none is 0

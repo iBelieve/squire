@@ -1,0 +1,276 @@
+// SQL text to tokens.
+use @/digits/real_in
+use @/number/{is_space, whole_number}
+use @/value/{Value, upper}
+
+pub enum Tok {
+    /// A keyword or a name, in upper case. Which it is depends on where it
+    /// is.
+    Word(Str),
+    /// A name in quotes.
+    Quoted(Str),
+    /// Text, a number or a BLOB.
+    Constant(Value),
+    /// `?`, or `?` and a number.
+    Parameter(Option<Int>),
+    /// An operator, a parenthesis, a comma, a point or a semicolon.
+    Sign(Str),
+    End,
+}
+
+/// A token, which is the text's bytes from `start` to `end`.
+pub record Token {
+    tok: Tok,
+    start: Int,
+    end: Int,
+}
+
+let LONG_SIGNS = Set.from(["||", "<<", ">>", "<=", ">=", "==", "!=", "<>", "->"].iter())
+let SHORT_SIGNS = Set.from("+-*/%&|~<>=(),.;".chars())
+
+/// The most tokens in a statement.
+let MAX_TOKENS = 100_000
+
+pub fn tokens(sql: Str) -> Result<List<Token>, Str> {
+    let lexer = Lexer { sql: sql, at: 0, found: [] }
+    while lexer.next()? {
+        if lexer.found.len() > MAX_TOKENS {
+            return Err("the statement is too long")
+        }
+    }
+    Ok(lexer.found)
+}
+
+class Lexer {
+    sql: Str,
+    var at: Int,
+    var found: List<Token>,
+}
+
+/// The byte `n` after the next one, or 0 past the end.
+fn Lexer.peek(self, n: Int) -> U8 {
+    let at = self.at + n
+    if at < self.sql.byte_len() { self.sql.byte_at(at) } else { 0 }
+}
+
+fn in_name(b: U8) -> Bool {
+    b.is_ascii_alphanumeric() || b == '_' || b == '$' || b >= 0x80
+}
+
+/// Go to the first byte from here on that is not in a name or a number.
+fn Lexer.skip_name(self) {
+    while in_name(self.peek(0)) {
+        self.at += 1
+    }
+}
+
+fn Lexer.skip_digits(self) {
+    while self.peek(0).is_ascii_digit() || self.at_joint(10) {
+        self.at += 1
+    }
+}
+
+/// Whether a `_` between two digits is next, of numbers in base `base`.
+fn Lexer.at_joint(self, base: Int) -> Bool {
+    let is_digit = fn(b: U8) { digit(b) >= 0 && digit(b) < base }
+    self.peek(0) == '_' && self.at > 0 && is_digit(self.sql.byte_at(self.at - 1)) && is_digit(self.peek(1))
+}
+
+fn Lexer.text_from(self, start: Int) -> Str {
+    self.sql.byte_slice(start: start, end: self.at)
+}
+
+/// Read a token. Gives false after the last.
+fn Lexer.next(self) -> Result<Bool, Str> {
+    self.skip_spaces()
+    let start = self.at
+    let b = self.peek(0)
+    let tok: Tok = if start == self.sql.byte_len() {
+        .End
+    } else if b == '\'' {
+        .Constant(.Text(self.quoted('\'')?))
+    } else if b == '"' || b == '`' {
+        .Quoted(self.quoted(b)?)
+    } else if b == '[' {
+        .Quoted(self.quoted(']')?)
+    } else if b | 0x20 == 'x' && self.peek(1) == '\'' {
+        self.blob()?
+    } else if b.is_ascii_digit() || b == '.' && self.peek(1).is_ascii_digit() {
+        self.number()?
+    } else if in_name(b) && b != '$' {
+        self.skip_name()
+        .Word(upper(self.text_from(start)))
+    } else if b == '?' {
+        self.at += 1
+        while self.peek(0).is_ascii_digit() {
+            self.at += 1
+        }
+        let number = self.text_from(start + 1)
+        .Parameter(if number == "" { None } else { Some(whole_number(number).unwrap_or(-1)) })
+    } else {
+        self.sign()?
+    }
+    let more = tok != .End
+    self.found.push(Token { tok: tok, start: start, end: self.at })
+    Ok(more)
+}
+
+/// Skip spaces and comments.
+fn Lexer.skip_spaces(self) {
+    let end = self.sql.byte_len()
+    while self.at < end {
+        // A vertical tab is only one after another space.
+        if is_space(self.peek(0)) && self.peek(0) != 11 {
+            while is_space(self.peek(0)) {
+                self.at += 1
+            }
+        } else if self.peek(0) == 0xef && self.peek(1) == 0xbb && self.peek(2) == 0xbf {
+            self.at += 3
+        } else if self.peek(0) == '-' && self.peek(1) == '-' {
+            while self.at < end && self.peek(0) != '\n' {
+                self.at += 1
+            }
+        } else if self.peek(0) == '/' && self.peek(1) == '*' && self.at + 2 < end {
+            self.at += 2
+            while self.at < end && !(self.peek(0) == '*' && self.peek(1) == '/') {
+                self.at += 1
+            }
+            // A comment may end with the statement.
+            self.at = min(self.at + 2, end)
+        } else {
+            return
+        }
+    }
+}
+
+/// What is in quotes, from the first quote on. Two that end it stand for
+/// one in it, other than of `]`.
+fn Lexer.quoted(self, close: U8) -> Result<Str, Str> {
+    let text = StrBuilder()
+    let first = self.at
+    self.at += 1
+    var start = self.at
+    while self.at < self.sql.byte_len() {
+        if self.peek(0) != close {
+            self.at += 1
+            continue
+        }
+        text.push(self.text_from(start))
+        self.at += 1
+        if close == ']' || self.peek(0) != close {
+            return Ok(text.to_str())
+        }
+        start = self.at
+        self.at += 1
+    }
+    Err("a quote does not end: {self.sql.byte_slice(start: first, end: self.at)}")
+}
+
+fn Lexer.blob(self) -> Result<Tok, Str> {
+    self.at += 1
+    let digits = bytes(self.quoted('\'')?)
+    if digits.len() % 2 != 0 || digits.iter().any(fn(b) { digit(b) < 0 }) {
+        return Err("a BLOB is written as pairs of hexadecimal digits: x'53ff'")
+    }
+    var data = bytes(digits.len() / 2)
+    for i in 0..data.len() {
+        data[i] = u8(digit(digits[i * 2]) * 16 + digit(digits[i * 2 + 1]))
+    }
+    Ok(.Constant(.Blob(data)))
+}
+
+/// What the hexadecimal digit `b` is, or -1 if it is none.
+fn digit(b: U8) -> Int {
+    match b {
+        '0'..='9' => int(b - '0'),
+        'a'..='f' => int(b - 'a') + 10,
+        'A'..='F' => int(b - 'A') + 10,
+        _ => -1,
+    }
+}
+
+fn Lexer.number(self) -> Result<Tok, Str> {
+    let start = self.at
+    if self.peek(0) == '0' && self.peek(1) | 0x20 == 'x' {
+        self.at += 2
+        var number = 0
+        var digits = 0
+        while digit(self.peek(0)) >= 0 || self.at_joint(16) {
+            if self.peek(0) == '_' {
+                self.at += 1
+                continue
+            }
+            number = number << 4 | digit(self.peek(0))
+            // Zeros in front do not count.
+            digits += if number == 0 { 0 } else { 1 }
+            self.at += 1
+        }
+        if digits > 16 || self.at == start + 2 || in_name(self.peek(0)) {
+            self.skip_name()
+            return Err("not a hexadecimal number of 64 bits: {self.text_from(start)}")
+        }
+        return Ok(.Constant(.Integer(number)))
+    }
+    self.skip_digits()
+    var real = false
+    if self.peek(0) == '.' {
+        real = true
+        self.at += 1
+        self.skip_digits()
+    }
+    if self.peek(0) | 0x20 == 'e' {
+        real = true
+        self.at += if self.peek(1) == '+' || self.peek(1) == '-' { 2 } else { 1 }
+        if !self.peek(0).is_ascii_digit() {
+            return Err("a number's exponent has no digits: {self.text_from(start)}")
+        }
+        self.skip_digits()
+    }
+    if in_name(self.peek(0)) {
+        self.skip_name()
+        return Err("not a number, nor a name: {self.text_from(start)}")
+    }
+    let text = self.text_from(start).replace(from: "_", to: "")
+    match whole_number(text) {
+        Some(n) if !real => Ok(.Constant(.Integer(n))),
+        _ => Ok(.Constant(.Real(real_in(text)))),
+    }
+}
+
+fn Lexer.sign(self) -> Result<Tok, Str> {
+    let start = self.at
+    let long = min(start + 2, self.sql.byte_len())
+    // The second byte may be in the middle of a character.
+    if self.peek(1) < 0x80 && LONG_SIGNS.contains(self.sql.byte_slice(start: start, end: long)) {
+        self.at = long
+        return Ok(.Sign(self.text_from(start)))
+    }
+    let c = self.sql.char_at_byte(start)
+    if !SHORT_SIGNS.contains(c) {
+        return Err("SQL has no {str(c)} here")
+    }
+    self.at += 1
+    Ok(.Sign(str(c)))
+}
+
+fn toks(sql: Str) -> Result<List<Tok>, Str> {
+    Ok(tokens(sql)?.iter().map(fn(t) { t.tok }).to_list())
+}
+
+test "tokens" {
+    assert_eq(toks("select \"a \"\"b\" , [c d]`e`")?, [
+        .Word("SELECT"), .Quoted("a \"b"), .Sign(","), .Quoted("c d"), .Quoted("e"), .End,
+    ])
+    assert_eq(toks("'it''s' x'0aFF' 12 0x1F .5 1.e2 9223372036854775808")?, [
+        .Constant(.Text("it's")), .Constant(.Blob(bytes([u8(10), 255]))), .Constant(.Integer(12)),
+        .Constant(.Integer(31)), .Constant(.Real(0.5)), .Constant(.Real(100.0)),
+        .Constant(.Real(9223372036854775808.0)), .End,
+    ])
+    assert_eq(toks("a<=b--c\n||/* d */?? 12 ?3 /* e")?, [
+        .Word("A"), .Sign("<="), .Word("B"), .Sign("||"), .Parameter(None), .Parameter(None),
+        .Constant(.Integer(12)), .Parameter(Some(3)), .End,
+    ])
+    for wrong in ["'a", "x'0'", "x'0g'", "1a", "1e", "0x", "0x12345678123456789", "a # b", "!"] {
+        assert(tokens(wrong) is Err(_), wrong)
+    }
+}

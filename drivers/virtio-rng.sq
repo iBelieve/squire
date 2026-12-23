@@ -71,3 +71,50 @@ fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
     }
     Ok(out)
 }
+
+// A device that fills at most 100 bytes of a buffer at a time, with ones.
+fake Device {
+    resource Queue { var chain: List<Part> }
+
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+        assert_eq(queue_sizes, [QUEUE_SIZE])
+        Ok([Queue { chain: [] }])
+    }
+
+    fn Queue.size(self) -> U32 { u32(QUEUE_SIZE) }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chain = chain
+        u32(1)
+    }
+
+    fn Queue.wait(self) -> Used {
+        var chain = take(self.chain)
+        let part = chain.pop()
+        assert(part.device_writes, "the device fills the buffer")
+        let written = min(part.len, u32(100))
+        for i in 0..int(written) { part.buffer.bytes[i] = 1 }
+        Used { token: u32(1), written: written, buffers: [part.buffer] }
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+}
+
+test "a read is as long as asked, however little the device gives at a time" {
+    for n in [1, 100, 101, 250, MAX_READ] {
+        let got = Entropy.read(u32(n))?
+        assert_eq(got.len(), n)
+        assert(got.iter().all(fn(b) { b == 1 }), "not all of it came from the device")
+    }
+}
+
+test "a read of nothing, or of too much, is an error" {
+    assert_eq(Entropy.read(0), Err("entropy comes 1 to 4096 bytes at a time, not 0"))
+    assert_eq(Entropy.read(4097), Err("entropy comes 1 to 4096 bytes at a time, not 4097"))
+}

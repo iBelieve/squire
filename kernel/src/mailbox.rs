@@ -3,8 +3,11 @@
 //! <https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface>.
 
 use crate::timer;
+use crate::uncached::UncachedDma;
 use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
+use squire_kernel::machine::Machine;
+use squire_virtio::Dma;
 
 // The mailbox's registers: the first mailbox carries messages to the
 // kernel, the second to the firmware, each with its status.
@@ -38,6 +41,17 @@ pub struct Mailbox {
     registers: usize,
     /// Memory for the messages, which both sides see as it is.
     memory: *mut Message,
+}
+
+/// The mailbox, once the MMU is on. Call only from the start of the kernel,
+/// where nothing else runs that could use it.
+pub fn open(machine: &Machine) -> Result<Mailbox, &'static str> {
+    let registers = machine.firmware_mailbox.as_ref();
+    let registers = registers.ok_or("there is no firmware to ask")?;
+    let memory = UncachedDma.alloc(1).ok_or("no memory for a message")?;
+    // SAFETY: the device tree says where the mailbox is. Nothing else uses
+    // it now, or this memory, which is not cached, ever.
+    Ok(unsafe { Mailbox::new(registers, memory.virt.cast::<Message>().as_ptr()) })
 }
 
 impl Mailbox {

@@ -1,0 +1,2 @@
+// It provides nothing: only the terminal gets what is typed.
+description: "The terminal on the serial port, the screen and a USB keyboard, with a shell"

@@ -8,11 +8,16 @@ publish.workspace = true
 
 [dependencies]
 squire-engine = { workspace = true, features = ["compiler"] }
+futures = { version = "0.3", default-features = false, features = ["std", "executor", "async-await"] }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 
-# The tests compile the store, and a program that uses lib/ext4.
+# The tests compile the store, and programs that use lib/ext4 and lib/sqlite.
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false }
+
+# Those of lib/ext4 use disks with Linux's own driver, too.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"

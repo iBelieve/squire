@@ -197,10 +197,10 @@ fn catch_up() {
 
 fn happened(event: Event) {
     match event {
-        PortChanged(port) => root_port_changed(port),
-        Reported(report) => reported(report),
+        .PortChanged(port) => root_port_changed(port),
+        .Reported(report) => reported(report),
         // It was pulled out, most likely, which its port says too.
-        Failed(failure) => print("device {failure.device} sends no more: {failure.error}"),
+        .Failed(failure) => print("device {failure.device} sends no more: {failure.error}"),
     }
 }
 
@@ -284,7 +284,7 @@ fn set_up(device: U8, place: Place, speed: Speed) -> Result<Bool, Str> {
     let setup = setup_of(configuration(device)?)?
     if let Some(reports) = setup.hub {
         // A hub for USB 3 is two: keyboards are behind the other.
-        if speed == Super {
+        if speed == .Super {
             return Ok(false)
         }
         set_up_hub(device, place, setup.value, reports.endpoint)?
@@ -425,24 +425,32 @@ fn hub_port_changed(hub: U8, place: Place) -> Result<Nil, Str> {
     if port_status(hub, place.port)? & IS_CONNECTED == 0 {
         return Ok(nil)
     }
-    ask(hub, kind: CLASS_PORT, request: SET_FEATURE, value: PORT_RESET, index: place.port)?
+    match reset_hub_port(hub, place.port)? {
+        Some(speed) => plug(place, speed),
+        None => Ok(nil),
+    }
+}
+
+// Reset what is plugged into a hub's port, and find how fast it talks. None
+// if it was pulled out meanwhile.
+fn reset_hub_port(hub: U8, port: Int) -> Result<Option<Speed>, Str> {
+    ask(hub, kind: CLASS_PORT, request: SET_FEATURE, value: PORT_RESET, index: port)?
     for _ in 0..RESET_STEPS {
         pause(RESET_STEP_NS)
-        let status = port_status(hub, place.port)?
+        let status = port_status(hub, port)?
         if status & IS_CONNECTED == 0 {
-            return Ok(nil)
+            return Ok(None)
         }
         if status & IS_RESETTING == 0 && status & IS_ENABLED != 0 {
             // What the device gets to recover.
             pause(RESET_STEP_NS)
-            let speed = if status & IS_LOW_SPEED != 0 {
-                Low
+            return Ok(Some(if status & IS_LOW_SPEED != 0 {
+                .Low
             } else if status & IS_HIGH_SPEED != 0 {
-                High
+                .High
             } else {
-                Full
-            }
-            return plug(place, speed)
+                .Full
+            }))
         }
     }
     Err("it does not answer a reset")
@@ -522,7 +530,7 @@ fn repeat_key() {
 // What is plugged in: a hub (device 1), and a keyboard in its port 3 (device
 // 2) that is also a mouse.
 fake Host {
-    var queue = [PortChanged(u8(1))]
+    var queue = [Event.PortChanged(u8(1))]
     var hub_status = 0
     var speeds: List<Speed> = []
     var attached = 0
@@ -536,7 +544,7 @@ fake Host {
 
     fn connected(port: U8) -> Result<Bool, Str> { Ok(port == 1) }
 
-    fn reset_port(_port: U8) -> Result<Speed, Str> { Ok(High) }
+    fn reset_port(_port: U8) -> Result<Speed, Str> { Ok(.High) }
 
     fn attach(_hub: Option<U8>, _port: U8, speed: Speed) -> Result<U8, Str> {
         attached += 1
@@ -607,7 +615,7 @@ let PULLED_OUT = 1 << 16
 
 /// The hub reports that its port 3 changed.
 fn port_3_changed() -> Event {
-    Reported(Report { device: u8(1), endpoint: u8(1), data: bytes([u8(1 << 3)]) })
+    .Reported(Report { device: u8(1), endpoint: u8(1), data: bytes([u8(1 << 3)]) })
 }
 
 /// The keyboard's report: the modifiers, and the keys' numbers.
@@ -615,7 +623,7 @@ fn with_keys(modifiers: Int, down: List<Int>) -> Event {
     var data = bytes(REPORT)
     data[0] = u8(modifiers)
     for i in 0..down.len() { data[2 + i] = u8(down[i]) }
-    Reported(Report { device: u8(2), endpoint: u8(2), data: data })
+    .Reported(Report { device: u8(2), endpoint: u8(2), data: data })
 }
 
 /// What the driver says within `ms` milliseconds, each key as its code and
@@ -634,7 +642,7 @@ test "a keyboard behind a hub is found, and its keys come" {
     hub_status = PLUGGED_IN
     queue.push(port_3_changed())
     assert_eq(read_keys(0), [])
-    assert_eq(speeds, [High, Low])
+    assert_eq(speeds, [.High, .Low])
     // The hub's endpoint, and the keyboard's, not the mouse's.
     assert_eq(read_from, [1, 2])
     let reset = (CLASS_PORT, SET_FEATURE, PORT_RESET, 3)
@@ -684,7 +692,7 @@ test "a keyboard that is pulled out lets go of its keys" {
     hub_status = PLUGGED_IN
     queue.push(port_3_changed())
     assert_eq(read_keys(0), [])
-    queue.push(PortChanged(u8(1)))
+    queue.push(.PortChanged(u8(1)))
     assert_eq(read_keys(0), [])
     assert_eq(detached, [u8(2), u8(3), u8(1)])
 }
@@ -697,4 +705,12 @@ test "descriptors that make no sense are errors" {
             Err(e) => assert_eq(e, "its configuration has a bad descriptor"),
         }
     }
+}
+
+test "a hub's port that changed without anything plugged in is left alone" {
+    hub_status = 1 << 20
+    queue.push(port_3_changed())
+    assert_eq(read_keys(0), [])
+    assert_eq(asked, [(CLASS_PORT, CLEAR_FEATURE, 20, 3)])
+    assert_eq(attached, 1)
 }

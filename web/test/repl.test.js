@@ -25,8 +25,9 @@ class DirectEngine {
 
 test("evaluates and keeps definitions", async () => {
   const r = new Repl(new DirectEngine());
-  assert.deepEqual(await r.enter("fn sq(x: Int) -> Int { x * x }"), ["sq : fn(Int) -> Int"]);
+  assert.deepEqual(await r.enter("fn sq(x: Int) -> Int { x * x }"), ["sq : fn(Int) -> Int, pure"]);
   assert.deepEqual(await r.enter("sq(12)"), ["144 : Int"]);
+  assert.deepEqual(await r.enter("1.5 + 2.25"), ["3.75 : Float"]);
   assert.deepEqual(await r.enter('let x: Int = "a"'), ["type error: x should be Int, not Str"]);
 });
 
@@ -36,7 +37,7 @@ test("gathers unfinished code until it is finished", async () => {
   assert.deepEqual(await r.enter("fn add(a: Int, b: Int) -> Int {"), []);
   assert.equal(r.prompt, MORE);
   assert.deepEqual(await r.enter("  a + b"), []);
-  assert.deepEqual(await r.enter("}"), ["add : fn(Int, Int) -> Int"]);
+  assert.deepEqual(await r.enter("}"), ["add : fn(Int, Int) -> Int, pure"]);
   assert.equal(r.prompt, PROMPT);
   assert.deepEqual(r.inputs, ["fn add(a: Int, b: Int) -> Int {\n  a + b\n}"]);
 });
@@ -102,7 +103,7 @@ test("every example runs without errors", async () => {
 test("classify", () => {
   assert.deepEqual(classify("3 : Int"), { kind: "value", text: "3", type: "Int" });
   assert.deepEqual(classify('"a : b" : Str'), { kind: "value", text: '"a : b"', type: "Str" });
-  assert.deepEqual(classify("f : fn(Int) -> Int"), { kind: "value", text: "f", type: "fn(Int) -> Int" });
+  assert.deepEqual(classify("f : fn(Int) -> Int, pure"), { kind: "value", text: "f", type: "fn(Int) -> Int, pure" });
   assert.equal(classify("type error: x should be Int, not Str").kind, "error");
   assert.equal(classify("syntax error: line 1: expected }").kind, "error");
   assert.equal(classify("error: division by zero").kind, "error");
