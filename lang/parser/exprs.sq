@@ -264,12 +264,12 @@ fn Checker.calls_built_in(self, expr: Expr, name: Name) -> Option<Function> {
     if let Some(Expr { kind: .Fn(def), .. }) = expr.note.means {
         return Some(def)
     }
-    let takes = builtin(name.text)?.arity_as_value()?
+    let takes = builtin(name.means)?.arity_as_value()?
     let at = expr.at
     // Names that no program can write, so they hide none of its own.
-    let names = (0..takes).iter().map(fn(i) { "{name.text} {i}" }).to_list()
+    let names = (0..takes).iter().map(fn(i) { "{name.means} {i}" }).to_list()
     let args = names.iter().map(fn(one) { Arg { name: None, value: Expr.of(at, .Var(Name.of(one))) } }).to_list()
-    let call = Expr.of(at, .Call { callee: Expr.of(at, .Var(Name.of(name.text))), args })
+    let call = Expr.of(at, .Call { callee: Expr.of(at, .Var(Name.of(name.means))), args })
     let def = Function {
         name: None,
         receiver: None,
@@ -280,7 +280,7 @@ fn Checker.calls_built_in(self, expr: Expr, name: Name) -> Option<Function> {
         requires: [],
         body: [Stmt { at, end: at.line, public: false, kind: .Expr(call) }],
         of_layout: false,
-        builtin: Some(name.text),
+        builtin: Some(name.means),
         note: FunctionNote.new(),
         at,
         start: 0,

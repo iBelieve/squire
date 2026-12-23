@@ -3,8 +3,11 @@ use @/checks/{all_answer, all_follow}
 
 test "matches, conditions and loops" {
     all_answer([
+        ("type Even = Int where self & 1 == 0 && self & -4 != 4\nlet a: Even = -2\nlet b: Even = -3\nlet c: Even = 6", "3:15: -3 is not a value of Even: Even needs self & 1 == 0 && self & -4 != 4; 4:15: 6 is not a value of Even: Even needs self & 1 == 0 && self & -4 != 4"),
+        ("type High = Int where self & -8 == -16\nlet a: High = -9\nlet b: High = -8", "3:15: -8 is not a value of High: High needs self & -8 == -16"),
         ("type A = Int where self is 1 | 3 | 5..9\nlet a: List<A> = [1, 2, 3, 4, 5, 8, 9]", "2:22: 2 is not a value of A: A needs self is 1 | 3 | 5..9"),
         ("match (1, Some(5)) {{ (_, Some(0..9)) => 1, (2, Some(10..)) => 2, _ => 3 }}", "1:22: 0..9 leaves out 9, and no arm has it, though one starts at 10: write 0..=9, or give 9 an arm"),
+        ("fn pick<T>(given: T, other: fn() -> T) -> T {{ let _ = other; given }}\nfn f() -> Int {{ let n = pick(0, fn() {{ while true {{ print(1) }} }}); n }}", "pick: fn<T>(T, fn() -> T) -> T; f: fn() -> Int"),
         ("fn f() -> Int {{ while true {{ while true {{ break }} }} }}", "f: fn() -> Int"),
         ("{{ let f = fn(n) {{ match n {{ ..0 => 1, 0.. => 2 }} }}; f(u64(0xffff_ffff_ffff_ffff)) }}", "Int"),
         ("while let true | false = true {{ }}", "1:11: this pattern fits every Bool, so the while let would never end: use while true, with a let in it"),

@@ -4241,6 +4241,24 @@ interface store {
     );
 }
 
+/// A method that the world exports can be a trait's own, which the class
+/// does not define.
+#[test]
+fn a_trait_s_default_method_is_exported() {
+    use RArg::*;
+    let source = res_source();
+    let added = source.replace(
+        "fn Counter.add(self, n: U64) -> U64 {\n    self.total += n\n    self.total\n}",
+        "trait Add { fn add(self, n: U64) -> U64 { n + n } }\nimpl Add for Counter {}",
+    );
+    assert_ne!(source, added);
+    let steps: Vec<RStep> = vec![
+        ("[constructor]counter", vec![U64(5)]),
+        ("[method]counter.add", vec![Res(0), U64(2)]),
+    ];
+    assert_eq!(res_agree(&added, &steps), ["[method]counter.add gave 4"]);
+}
+
 #[test]
 fn a_resource_s_failing_drop_prints_and_traps() {
     use RArg::*;

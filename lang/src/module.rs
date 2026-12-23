@@ -1673,7 +1673,8 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
         let found = defined.map_or(String::new(), |g| format!(", not {}", g.scheme));
         return Some(Misfit::Type { want, found });
     };
-    let code = checker.defs.function(name).expect("a function has code");
+    let owner = checker.owner(name);
+    let code = checker.defs.get(name, owner).expect("a function has code");
     // What the world moves in, the function takes (`own`); what it lends, it
     // borrows. What gives a Stream may keep plain values to write it from:
     // the world passes copies.

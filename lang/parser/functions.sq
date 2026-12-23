@@ -186,8 +186,9 @@ fn Checker.hands_on(self, found: Ty, ret: Ty, at: Pos) -> Bool {
 /// Fail unless `found`, what the code `body` of the function `name` gives at its end, is the `ret` that the
 /// function should. If it never gives one (`is_endless`), and nothing says what that would be, it is Nil.
 fn Checker.gives(self, name: Str, body: List<Stmt>, found: Ty, ret: Ty, is_endless: Bool) -> Result<Nil, Str> {
-    if is_endless {
-        self.unknowns.settle_as(ty: ret, chosen: .Nil)
+    if is_endless && self.resolve(ret) is .Var(_) {
+        // Not a number's: that is an Int.
+        let _ = self.unify(ret, .Nil)
     }
     if self.fits(found, expected: ret) {
         return Ok(nil)

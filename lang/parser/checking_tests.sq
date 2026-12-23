@@ -209,3 +209,14 @@ test "one input after another" {
         Err(e) => assert_eq(e.problems.len(), 0),
     }
 }
+
+test "a name is what it stands for, in whatever module it is" {
+    // The rules of a module's types hold, also under another name.
+    let ruled = "pub type Even = Int where self & 1 == 0"
+    assert_eq(wrong_with([("", "use @/m/Even\nlet _x: Even = 3"), ("m", ruled)]), "2:16: 3 is not a value of Even: Even needs self & 1 == 0")
+    assert_eq(wrong_with([("", "use @/m/Even as Pair\nlet _x: Pair = 3"), ("m", ruled)]), "2:16: 3 is not a value of Even: Even needs self & 1 == 0")
+    assert_eq(wrong_with([("", "use @/m/Even\nlet _x: Even = 4"), ("m", ruled)]), "nothing")
+    // An imported function is no built-in, whatever it is called here.
+    let least = "pub fn shortest(a: Str, b: Str) -> Str {{ if a.byte_len() < b.byte_len() {{ a }} else {{ b }} }}"
+    assert_eq(wrong_with([("", "use @/m/shortest as min\nlet _x: Str = min(a: \"a\", b: \"bc\")\nlet _f: fn(Str, Str) -> Str = min"), ("m", least)]), "nothing")
+}

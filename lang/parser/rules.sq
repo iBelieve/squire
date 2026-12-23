@@ -43,7 +43,7 @@ pub fn crossing(ty: Str) -> Str {
 
 /// The type whose rules `def` checks, if that is what it is for.
 pub fn kept_by(def: Function) -> Option<Str> {
-    let parts = def.name?.text.split(".")
+    let parts = def.name?.means.split(".")
     if parts.len() == 2 && parts[1] == KEEPER { Some(parts[0]) } else { None }
 }
 
