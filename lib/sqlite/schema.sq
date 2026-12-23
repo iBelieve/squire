@@ -399,7 +399,7 @@ test "values for rows from before a column" {
         ("a TEXT DEFAULT (-99999999999999999999)", .Text("-99999999999999999999")),
         ("a TEXT DEFAULT 1.50", .Text("1.5")),
     ] {
-        assert_eq((column, parse_table("CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
+        assert_eq((column, parse_table(sql: "CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
     }
-    assert(parse_table("CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
+    assert(parse_table(sql: "CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
 }
