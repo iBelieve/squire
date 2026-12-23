@@ -8,7 +8,7 @@
 // type Port = U16 where self != 0
 // ```
 //
-// come with (each `Contract` a condition that fails if it is false)
+// come with (each `Claim` a condition that fails if it is false)
 //
 // ```text
 // fn Span.(rules)(self) { self.lo <= self.hi }
@@ -23,9 +23,9 @@
 // The names that they give things are ones no program can write. Making a
 // Span calls the first, as does each method of a class that changes it, at
 // its end. Only these functions make a Port of a U16.
-use @/contracts/shown_in
+use @/claims/shown_in
 use @/lexer/Pos
-use @/tree/{Arg, CaseName, Contract, Expr, ExprKind, FieldValue, Function, Generic, Param, Stmt, StmtKind}
+use @/tree/{Arg, CaseName, Claim, Expr, ExprKind, FieldValue, Function, Generic, Param, Stmt, StmtKind}
 use @/tree/Type
 
 /// The method that fails if an object of the type breaks its rules.
@@ -55,7 +55,7 @@ fn Rule.stmt(self) -> Stmt {
     let shown = shown_in(self.condition, []).iter().map(fn(v) {
         FieldValue { name: if v.name.starts_with("self.") { v.name.byte_slice(start: 5, end: v.name.byte_len()) } else { v.name }, value: v.value }
     }).to_list()
-    let kind = StmtKind.Contract(Contract { ensures: false, title: self.title, condition: self.condition, shown })
+    let kind = StmtKind.Contract(Claim { ensures: false, title: self.title, condition: self.condition, shown })
     self.around(kind)
 }
 

@@ -12,12 +12,21 @@ fn eval(inputs: &[&str]) -> Vec<String> {
                 for line in &lines {
                     has_a_code(line);
                 }
-                last = lines
+                last = lines.iter().map(|line| without_purity(line).into()).collect();
             }
             Outcome::Incomplete => panic!("{input:?} is incomplete"),
         }
     }
     last
+}
+
+/// `line`, without the end that says whether a function is pure: that has
+/// tests of its own, in `crate::purity`.
+fn without_purity(line: &str) -> &str {
+    [", not pure", ", pure", ", pure if its arguments are"]
+        .iter()
+        .find_map(|end| line.strip_suffix(end))
+        .unwrap_or(line)
 }
 
 /// Every type error has a code of its own (see `crate::diag`).
@@ -636,7 +645,7 @@ fn unfinished_input_asks_for_more() {
     );
     assert_eq!(
         session.eval("fn f(x: Int) -> Int {\n  x * 2\n}"),
-        Outcome::Done(vec!["f : fn(Int) -> Int".into()])
+        Outcome::Done(vec!["f : fn(Int) -> Int, pure".into()])
     );
     // An empty last line runs it anyway, for its error.
     let Outcome::Done(lines) = session.eval("[1, 2\n") else {
@@ -661,7 +670,7 @@ fn commands() {
     lines(&mut session, "fn sq(x: Int) -> Int {\n  x * x\n}\nlet n = 3");
     assert_eq!(
         lines(&mut session, ":defs")[..2],
-        ["n : Int", "sq : fn(Int) -> Int"]
+        ["n : Int", "sq : fn(Int) -> Int, pure"]
     );
     assert_eq!(
         lines(&mut session, ":show sq"),
@@ -4550,7 +4559,7 @@ fn cases_can_have_named_fields() {
     }
     assert_eq!(
         one("enum B { C { x: Int, x: Str } }"),
-        "syntax error: C has two fields named x"
+        "syntax error: B.C has two fields named x"
     );
     assert_eq!(
         one("enum B { C { } }"),

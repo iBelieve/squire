@@ -45,8 +45,8 @@
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
 //!
-//! The checker also works out which functions are pure, when something asks:
-//! `:pure f` in the REPL does ([`purity`]).
+//! The checker also works out which functions are pure, when something asks,
+//! as the REPL does to show it with a function's type ([`purity`]).
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It

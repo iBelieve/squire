@@ -1,7 +1,7 @@
 //! A REPL session: definitions that last from one input to the next.
 
-use crate::ast::{Block, StmtKind};
-use crate::builtins::{BUILTINS, Does, is_internal};
+use crate::ast::{Block, Expr, StmtKind};
+use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::{parse, prelude};
@@ -133,8 +133,7 @@ const COMMANDS: &[&str] = &[
     "  :help        this help",
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
-    "  :type EXPR   the type of an expression, without running it",
-    "  :pure NAME   whether a function is pure: it only works out its result (and why not)",
+    "  :type EXPR   the type of an expression, without running it (of a function: why it is not pure, too)",
     "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
@@ -181,11 +180,15 @@ impl Session {
             self.interp.globals.borrow().clone(),
             self.interp.types.borrow().clone(),
         );
-        let shown = match self.checker.check_program(program) {
+        let mut shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
             Err(e) => return vec![format!("type error: {}", e.message)],
         };
+        // Nobody sees the prelude defined.
+        if !self.prelude.is_empty() {
+            self.add_purity(program, &mut shown);
+        }
         self.interp.start();
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
@@ -276,12 +279,16 @@ impl Session {
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
+                let mut pass = Pass::new(&self.checker);
                 let mut lines: Vec<String> = self
                     .checker
                     .globals()
                     .iter()
                     .filter(|(name, _)| !self.prelude.contains(*name))
-                    .map(|(name, global)| format!("{name} : {}", global.scheme))
+                    .map(|(name, global)| match global.kind {
+                        Kind::Fn => format!("{name} : {}, {}", global.scheme, pass.function(name).brief()),
+                        _ => format!("{name} : {}", global.scheme),
+                    })
                     .collect();
                 let types = self.checker.types().iter();
                 lines.extend(
@@ -332,6 +339,15 @@ impl Session {
                     (None, _) => vec![format!("{arg} is not defined")],
                 }
             }
+            "type" if self.is_fn(arg) => {
+                let purity = Pass::new(&self.checker).function(&arg.into());
+                let why = match &purity {
+                    Purity::Not(why) => format!(": it {why}"),
+                    _ => String::new(),
+                };
+                let scheme = &self.checker.globals()[arg].scheme;
+                vec![format!("{scheme}, {}{why}", purity.brief())]
+            }
             "type" if !arg.is_empty() => match parse(arg) {
                 Ok(block) => match &block.stmts[..] {
                     [stmt] => match &stmt.kind {
@@ -345,7 +361,6 @@ impl Session {
                 },
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
-            "pure" if !arg.is_empty() => vec![self.pure(arg)],
             "explain" => {
                 use crate::diag;
                 let code = match (arg, &self.last_error) {
@@ -383,27 +398,31 @@ impl Session {
         }
     }
 
-    /// Whether the function `name` is pure, and why not.
-    fn pure(&self, name: &str) -> String {
-        if let Some(builtin) = BUILTINS.iter().find(|b| b.name == name) {
-            return match builtin.effect {
-                Does::Nothing => format!("{name} is pure"),
-                Does::Changes => format!("{name} is not pure: it changes what it is called on"),
-                Does::Runs => format!("{name} is pure if the functions it is passed are"),
-                Does::Prints => format!("{name} is not pure: it prints"),
-                Does::Waits => format!("{name} is not pure: it lets other tasks run"),
+    /// The type of each function `program` defines or names, with whether it
+    /// is pure: `fn(Int) -> Int, pure`.
+    fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
+        let mut pass = Pass::new(&self.checker);
+        for (stmt, shown) in program.stmts.iter().zip(shown) {
+            let (name, ty) = match (&stmt.kind, shown) {
+                (StmtKind::Fn(_), Shown::Defined(name, ty)) => (&*name, ty),
+                (StmtKind::Expr(expr), Shown::Value(ty)) => match &expr.node {
+                    Expr::Var(name) if self.is_fn(name) => (name, ty),
+                    _ => continue,
+                },
+                _ => continue,
             };
+            let purity = pass.function(name);
+            ty.push_str(", ");
+            ty.push_str(purity.brief());
         }
-        match self.checker.globals().get(name) {
-            Some(global) if global.kind == Kind::Fn => {}
-            Some(_) => return format!("{name} is not a function defined with fn"),
-            None => return format!("{name} is not defined"),
-        }
-        match Pass::new(&self.checker).function(&name.into()) {
-            Purity::Pure => format!("{name} is pure"),
-            Purity::IfPassed => format!("{name} is pure if the functions it is passed are"),
-            Purity::Not(why) => format!("{name} is not pure: it {why}"),
-        }
+    }
+
+    /// Whether the global `name` is a function defined with `fn`.
+    fn is_fn(&self, name: &str) -> bool {
+        self.checker
+            .globals()
+            .get(name)
+            .is_some_and(|global| global.kind == Kind::Fn)
     }
 }
 

@@ -5,8 +5,8 @@
 //! does. It may read anything (a class's `var` field, a global `var`), may
 //! fail, and may change what it made itself: a function that builds a string
 //! with a `StrBuilder`, or fills a `Map`, is pure. Nobody writes any of this
-//! down; what needs a pure expression asks ([`Pass::must_be_pure`]), and `:pure f`
-//! tells about a function.
+//! down; what needs a pure expression asks ([`Pass::must_be_pure`]), and the REPL
+//! shows it after a function's type ([`Pass::function`]).
 //!
 //! One bit for each function would not do. `StrBuilder.push` changes the
 //! builder it is given, so whether its caller is pure depends on where that
@@ -14,6 +14,10 @@
 //! outside, which of its arguments it changes, keeps or calls, and what its
 //! result shares with them. A call applies the callee's summary to what the
 //! arguments are.
+//!
+//! An Iter runs its code as it is read. What the code does counts where the
+//! Iter is made, and a function that reads one it was passed is pure if that
+//! code is.
 //!
 //! To know what the arguments are, the pass follows values through a
 //! function's code (`Walk`). Everything that can change is a `Thing`:
@@ -70,19 +74,22 @@ impl Defs {
 
     /// Add what `program` defines.
     pub fn add(&mut self, program: &Block) {
+        // Traits first: an impl can come before its trait.
+        for stmt in &program.stmts {
+            if let StmtKind::Trait(def) = &stmt.kind {
+                let of_trait = format!("{}.", def.name);
+                self.defaults.retain(|name, _| !name.starts_with(&of_trait));
+                for method in def.methods.iter().filter(|m| m.default) {
+                    let name = method.def.name.clone().expect("a method has a name");
+                    self.defaults.insert(name, method.def.clone());
+                }
+            }
+        }
         for stmt in &program.stmts {
             match &stmt.kind {
                 StmtKind::Fn(def) => {
                     if let Some(name) = &def.name {
                         self.fns.insert(name.clone(), def.clone());
-                    }
-                }
-                StmtKind::Trait(def) => {
-                    let of_trait = format!("{}.", def.name);
-                    self.defaults.retain(|name, _| !name.starts_with(&of_trait));
-                    for method in def.methods.iter().filter(|m| m.default) {
-                        let name = method.def.name.clone().expect("a method has a name");
-                        self.defaults.insert(name, method.def.clone());
                     }
                 }
                 StmtKind::Impl(def) => self.add_impl(def),
@@ -165,9 +172,21 @@ impl std::fmt::Display for Why {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Purity {
     Pure,
-    /// It is if the functions it is passed are.
+    /// It is if the functions and Iters it is passed are, and the `drop` of
+    /// what it is given for good.
     IfPassed,
     Not(Why),
+}
+
+/// As the REPL shows it after a function's type.
+impl Purity {
+    pub fn brief(&self) -> &'static str {
+        match self {
+            Purity::Pure => "pure",
+            Purity::IfPassed => "pure if its arguments are",
+            Purity::Not(_) => "not pure",
+        }
+    }
 }
 
 /// Something of a function that its callers can see.
@@ -196,6 +215,12 @@ struct Summary {
     changes: BTreeMap<Seen, Why>,
     /// The functions it was passed that it calls.
     calls: BTreeMap<Seen, Why>,
+    /// The Iters it was passed that it asks for items, which runs their code.
+    pulls: BTreeMap<Seen, Why>,
+    /// Whether it ends something of a type parameter's type, which can have
+    /// a `drop`. Not its callers' concern: what made or took that counted
+    /// its `drop`.
+    ends_any: bool,
     /// What its result may be.
     result: BTreeSet<Seen>,
     /// What the things it makes may hold, and may have as a part.
@@ -212,6 +237,8 @@ impl Summary {
         self.does.is_some() == other.does.is_some()
             && self.changes.keys().eq(other.changes.keys())
             && self.calls.keys().eq(other.calls.keys())
+            && self.pulls.keys().eq(other.pulls.keys())
+            && self.ends_any == other.ends_any
             && self.result == other.result
             && self.new_holds == other.new_holds
             && self.new_parts == other.new_parts
@@ -227,6 +254,10 @@ impl Summary {
         for (seen, why) in other.calls {
             self.calls.entry(seen).or_insert(why);
         }
+        for (seen, why) in other.pulls {
+            self.pulls.entry(seen).or_insert(why);
+        }
+        self.ends_any |= other.ends_any;
         self.result.extend(other.result);
         self.new_holds.extend(other.new_holds);
         self.new_parts.extend(other.new_parts);
@@ -237,7 +268,7 @@ impl Summary {
         if let Some(why) = self.does.as_ref().or(self.changes.values().next()) {
             return Purity::Not(why.clone());
         }
-        match self.calls.is_empty() {
+        match self.calls.is_empty() && self.pulls.is_empty() && !self.ends_any {
             true => Purity::Pure,
             false => Purity::IfPassed,
         }
@@ -251,6 +282,8 @@ struct Holds {
     fixed: bool,
     /// It can hold a function, and that anything.
     functions: bool,
+    /// It can hold a type parameter's type.
+    any: bool,
     types: HashSet<Ty>,
     /// The resources in it.
     resources: BTreeSet<Rc<str>>,
@@ -281,7 +314,8 @@ impl Types<'_> {
             }
             match &ty {
                 Ty::Nil | Ty::Bool | Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Range => {}
-                Ty::Bytes | Ty::Param(_) => holds.fixed = false,
+                Ty::Bytes => holds.fixed = false,
+                Ty::Param(_) => (holds.fixed, holds.functions, holds.any) = (false, true, true),
                 Ty::List(item) => {
                     holds.fixed = false;
                     next.push((**item).clone());
@@ -426,7 +460,7 @@ impl<'a> Pass<'a> {
             }
         }
         let doing = walk.doing.remove(&NO_FN).unwrap_or_default();
-        let done = doing.changes.into_iter().chain(doing.calls);
+        let done = doing.changes.into_iter().chain(doing.calls).chain(doing.pulls);
         let mut of_given =
             done.filter(|(thing, _)| matches!(walk.things[*thing].what, What::Param(_) | What::Within(_)));
         doing.does.or_else(|| of_given.next().map(|(_, why)| why))
@@ -530,6 +564,7 @@ struct Doing {
     does: Option<Why>,
     changes: BTreeMap<Thing, Why>,
     calls: BTreeMap<Thing, Why>,
+    pulls: BTreeMap<Thing, Why>,
     result: Things,
 }
 
@@ -775,6 +810,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 // One of the things a call made can be a function it was
                 // given, or one it made.
                 What::Made(..) => {
+                    result.extend(self.all_in(&Things::from([function])));
                     let info = &self.things[function];
                     next.extend(info.holds.iter().chain(&info.parts).filter(|&&t| seen.insert(t)));
                 }
@@ -782,7 +818,8 @@ impl<'p, 'a> Walk<'p, 'a> {
                 What::Function(name) => {
                     let (summary, pos) = (self.ask(&name), self.pos);
                     let first = summary.does.iter().chain(summary.changes.values());
-                    if let Some(first) = first.chain(summary.calls.values()).next() {
+                    let passed = summary.calls.values().chain(summary.pulls.values());
+                    if let Some(first) = first.chain(passed).next() {
                         self.does(first.through(pos, &name));
                     }
                     result.extend(self.all_in(&Things::from([function])));
@@ -802,10 +839,11 @@ impl<'p, 'a> Walk<'p, 'a> {
             return Things::new();
         };
         let result = closure.result.clone();
-        let (does, changes, calls) = (
+        let (does, changes, calls, pulls) = (
             closure.does.clone(),
             closure.changes.clone(),
             closure.calls.clone(),
+            closure.pulls.clone(),
         );
         if let Some(why) = does {
             self.does(why);
@@ -817,7 +855,28 @@ impl<'p, 'a> Walk<'p, 'a> {
             let new = note(&mut self.doing().calls, thing, &why);
             self.grew |= new;
         }
+        for (thing, why) in pulls {
+            self.pull(&Things::from([thing]), &why);
+        }
         result
+    }
+
+    /// The code asks the Iters `iters` for items. What one made here (or in
+    /// a function called here) does counted when it was made, so only those
+    /// from elsewhere matter.
+    fn pull(&mut self, iters: &Things, why: &Why) {
+        for &iter in iters {
+            match self.things[iter].what {
+                What::Param(i) | What::Within(i) => {
+                    if self.pass.types.holds(&self.params[i].clone()).functions {
+                        let new = note(&mut self.doing().pulls, iter, why);
+                        self.grew |= new;
+                    }
+                }
+                What::Outside => self.does(why.clone()),
+                _ => {}
+            }
+        }
     }
 
     fn ask(&mut self, name: &Rc<str>) -> Summary {
@@ -841,6 +900,10 @@ impl<'p, 'a> Walk<'p, 'a> {
         for (seen, why) in &summary.calls {
             let functions = self.at_call(node, seen, args);
             result.extend(self.run(node, &functions, &all, &why.through(pos, name)));
+        }
+        for (seen, why) in &summary.pulls {
+            let iters = self.at_call(node, seen, args);
+            self.pull(&iters, &why.through(pos, name));
         }
         for (into, part, value) in &summary.puts {
             let (into, value) = (self.at_call(node, into, args), self.at_call(node, value, args));
@@ -988,10 +1051,17 @@ impl<'p, 'a> Walk<'p, 'a> {
         };
         let mut changes = of_params(doing.changes);
         changes.retain(|seen, _| !matches!(seen, Seen::Param(i) if mine(*i)));
+        let ends_any = def
+            .params
+            .iter()
+            .zip(&self.params)
+            .any(|(param, ty)| param.own && self.pass.types.holds(ty).any);
         Summary {
             does: doing.does,
             changes,
             calls: of_params(doing.calls),
+            pulls: of_params(doing.pulls),
+            ends_any,
             result: self.seen(&doing.result),
             new_holds: self.seen(&holds),
             new_parts: self.seen(&parts),
@@ -1397,6 +1467,16 @@ impl<'p, 'a> Walk<'p, 'a> {
                 };
                 debug_assert!(std::ptr::eq(loop_head(iter), &iter.node));
                 let items = self.expr(iter);
+                if let Some(Ty::Iter(item, _)) = self.ty(iter) {
+                    self.pos = iter.pos;
+                    self.pull(
+                        &items,
+                        &Why::new(iter.pos, "asks an Iter for items, which could do anything"),
+                    );
+                    // The loop owns each item.
+                    let each = self.held(&items);
+                    self.owns(node, &each, &item);
+                }
                 self.scopes.push(HashMap::new());
                 match stream.get() {
                     Some(stream) => {
@@ -1693,12 +1773,13 @@ mod tests {
         session
     }
 
-    /// What `:pure` says of `name`.
+    /// What `:type` says of `name`, without its type.
     fn pure(session: &mut Session, name: &str) -> String {
-        match session.eval(&format!(":pure {name}")) {
-            Outcome::Done(lines) => lines.join("\n"),
-            Outcome::Incomplete => panic!("a command is complete"),
-        }
+        let Outcome::Done(lines) = session.eval(&format!(":type {name}")) else {
+            panic!("a command is complete");
+        };
+        let at = lines[0].find(", pure").or_else(|| lines[0].find(", not pure"));
+        format!("{name} is {}", &lines[0][at.expect("its purity") + 2..])
     }
 
     /// Check what is said of `f` in each `(source, ...)`: what comes after
@@ -1885,11 +1966,131 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
     }
 
     #[test]
+    fn what_a_returned_closure_gives_back_counts() {
+        let counter = |rest: &str| -> &'static str { format!("{COUNTER}{rest}").leak() };
+        says(&[
+            (
+                counter(
+                    "fn mk(a: Counter) -> fn() -> Counter { fn() { a } }\nfn f(a: Counter) -> Nil { mk(a)().n = 1 }",
+                ),
+                "not pure: it changes something it did not make",
+            ),
+            (
+                counter(
+                    "fn mk(own xs: List<Counter>) -> fn() -> Counter { fn() { xs[0] } }\nfn f(a: Counter) -> Nil { mk([a])().n = 1 }",
+                ),
+                "not pure: it changes something it did not make",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_type_parameter_can_be_anything() {
+        let counter = |rest: &str| -> &'static str { format!("{COUNTER}{rest}").leak() };
+        const RUNNER: &str = "trait Runner { fn go(self) -> Nil }
+record B { press: fn() -> Nil }
+impl Runner for B { fn go(self) -> Nil { let g = self.press; g() } }
+";
+        let runner = |rest: &str| -> &'static str { format!("{RUNNER}{rest}").leak() };
+        const HAS: &str = "trait Has { fn k(self) -> Counter }
+record H { c: Counter }
+impl Has for H { fn k(self) -> Counter { self.c } }
+fn t<T: Has>(x: T) -> Nil { x.k().n = 7 }
+";
+        let has = |rest: &str| counter(&format!("{HAS}{rest}"));
+        says(&[
+            (
+                runner("fn f<T: Runner>(x: T) -> Nil { x.go() }"),
+                "pure if its arguments are",
+            ),
+            (
+                runner(
+                    "fn g<T: Runner>(x: T) -> Nil { x.go() }\nfn f() -> Nil { g(B { press: fn() { print(1) } }) }",
+                ),
+                "not pure: it prints",
+            ),
+            (
+                has("fn f(h: H) -> Nil { t(h) }"),
+                "not pure: it calls t, which changes something it did not make",
+            ),
+            (
+                has("fn f<T: Has>(x: T) -> Nil { x.k().n = 7 }"),
+                "not pure: it changes something it did not make",
+            ),
+            (
+                counter(
+                    "fn g<T>(x: T, g: fn(T) -> Counter) -> Nil { (await g(x)).n = 1 }\nfn id(c: Counter) -> Counter { c }\nfn f(c: Counter) -> Nil { g(c, id) }",
+                ),
+                "not pure: it calls g, which changes something it did not make",
+            ),
+            // It ends what it is given for good, which can have a drop.
+            (
+                "fn f<T>(own x: T) -> Nil { drop(x) }",
+                "pure if its arguments are",
+            ),
+            // Its caller has nothing to do with that, but for what it made.
+            (
+                "fn eat<T>(own x: T) -> Nil { drop(x) }\nfn f(n: Int) -> Nil { eat(n) }",
+                "pure",
+            ),
+            (
+                "resource R { n: Int }\nfn R.drop(self) { print(self.n) }\nfn eat<T>(own x: T) -> Nil { drop(x) }\nfn f() -> Nil { eat(R { n: 1 }) }",
+                "not pure: it calls R.drop, which prints",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_iter_it_is_passed_runs_as_it_is_read() {
+        says(&[
+            (
+                "fn f(xs: Iter<Int>) -> Int { var n = 0; for await x in xs { n += x }; n }",
+                "pure if its arguments are",
+            ),
+            (
+                "fn f(xs: Iter<Int>) -> Int { await xs.sum() }",
+                "pure if its arguments are",
+            ),
+            // It reads one through another.
+            (
+                "fn g(xs: Iter<Int>) -> Int { await xs.sum() }\nfn f(xs: Iter<Int>) -> Int { await g(xs.map(fn(x) { x + 1 })) }",
+                "pure if its arguments are",
+            ),
+            // Making the Iter counts what it does.
+            (
+                "fn pr() -> Iter<Int> { print(1); yield 1 }\nfn f() -> Int { pr().sum() }",
+                "not pure: it calls pr, which prints",
+            ),
+            // Nothing runs to read a list's.
+            ("fn f<T>(xs: List<T>) -> Int { xs.iter().count() }", "pure"),
+            ("fn f(gs: List<fn() -> Int>) -> Int { gs.iter().count() }", "pure"),
+            // The loop ends each resource.
+            (
+                "resource R { n: Int }\nfn R.drop(self) { print(self.n) }\nfn f(rs: Iter<R>) -> Int { var n = 0; for await r in rs { n += r.n }; n }",
+                "not pure: it calls R.drop, which prints",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_impl_can_come_before_its_trait() {
+        let mut session = session(
+            "record P { x: Int }\ntrait T { fn a(self) -> Int }\nimpl T for P { fn a(self) -> Int { 2 } }\nfn f(p: P) -> Int { p.a() }",
+        );
+        assert_eq!(pure(&mut session, "f"), "f is pure");
+        session.eval("impl T for P { }\ntrait T { fn a(self) -> Int { print(1); 1 } }");
+        assert_eq!(
+            pure(&mut session, "f"),
+            "f is not pure: it calls P.a, which prints"
+        );
+    }
+
+    #[test]
     fn functions_it_is_passed_decide() {
         says(&[
             (
                 "fn f(g: fn(Int) -> Int) -> Int { await g(1) }",
-                "pure if the functions it is passed are",
+                "pure if its arguments are",
             ),
             (
                 "fn a(g: fn(Int) -> Int) -> Int { await g(1) }\nfn f() -> Int { a(fn(x) { x + 1 }) }",
@@ -1906,6 +2107,10 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
             (
                 "fn a(g: fn(Int) -> Int) -> Int { await g(1) }\nfn b(x: Int) -> Int { print(x); x }\nfn f() -> Int { a(b) }",
                 "not pure: it calls b, which prints",
+            ),
+            (
+                "fn mk(g: fn() -> Nil) -> fn() -> Nil { fn() { await g() } }\nfn f(g: fn() -> Nil) -> Nil { await mk(g)() }",
+                "pure if its arguments are",
             ),
             // One made by a function that is itself passed on.
             (
@@ -1928,7 +2133,7 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
             ),
             (
                 "fn wrap(g: fn() -> Int) -> fn() -> Int { fn() { await g() } }\nfn f(h: fn() -> Int) -> Int { await wrap(h)() }",
-                "pure if the functions it is passed are",
+                "pure if its arguments are",
             ),
         ]);
     }
@@ -1975,12 +2180,38 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
         // An input that fails defines nothing.
         session.eval("fn a() -> Int { 1 }\n1 / 0");
         assert_eq!(pure(&mut session, "f"), "f is not pure: it calls a, which prints");
-        assert_eq!(pure(&mut session, "print"), "print is not pure: it prints");
-        assert_eq!(pure(&mut session, "g"), "g is not defined");
     }
 
     /// Which functions of the prelude are not pure: a change to it, or to
     /// this pass, shows here.
+    #[test]
+    fn the_repl_shows_it_after_the_type() {
+        let mut session = session("var n = 0");
+        let mut says = |input: &str| match session.eval(input) {
+            Outcome::Done(lines) => lines[0].clone(),
+            Outcome::Incomplete => panic!("incomplete: {input}"),
+        };
+        assert_eq!(
+            says("fn twice(x: Int) -> Int { x * 2 }"),
+            "twice : fn(Int) -> Int, pure"
+        );
+        assert_eq!(says("fn count() -> Nil { n += 1 }"), "count : fn(), not pure");
+        assert_eq!(
+            says("fn run(g: fn(Int) -> Int) -> Int { await g(n) }"),
+            "run : fn(fn(Int) -> Int) -> Int, pure if its arguments are"
+        );
+        assert_eq!(
+            says("fn wait() -> Nil { await yield_now() }"),
+            "wait : fn(), suspends, not pure"
+        );
+        assert_eq!(says("twice"), "fn twice(x) : fn(Int) -> Int, pure");
+        assert_eq!(says(":type twice"), "fn(Int) -> Int, pure");
+        assert_eq!(says(":type count"), "fn(), not pure: it changes n");
+        assert_eq!(says(":defs"), "count : fn(), not pure");
+        // Only a function defined with `fn` has it.
+        assert_eq!(says("let f = fn(x: Int) { x }"), "f : fn(Int) -> Int");
+    }
+
     #[test]
     fn the_prelude() {
         let mut session = session("1");
@@ -1995,23 +2226,33 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
             }
         }
         let want = "\
-Iter.map is pure if the functions it is passed are
-Iter.filter is pure if the functions it is passed are
-Iter.reduce is pure if the functions it is passed are
-Iter.find is pure if the functions it is passed are
-Iter.any is pure if the functions it is passed are
-Iter.all is pure if the functions it is passed are
+Iter.map is pure if its arguments are
+Iter.filter is pure if its arguments are
+Iter.take is pure if its arguments are
+Iter.skip is pure if its arguments are
+Iter.chunks is pure if its arguments are
+Iter.enumerate is pure if its arguments are
+Iter.zip is pure if its arguments are
+Iter.reduce is pure if its arguments are
+Iter.sum is pure if its arguments are
+Iter.count is pure if its arguments are
+Iter.find is pure if its arguments are
+Iter.any is pure if its arguments are
+Iter.all is pure if its arguments are
+Iter.to_list is pure if its arguments are
+Map.from is pure if its arguments are
 Map.insert is not pure: it changes self
 Map.remove is not pure: it changes self
 Map.clear is not pure: it changes self
 Map.place is not pure: it changes self
 Map.rebuild is not pure: it changes self
+Set.from is pure if its arguments are
 Set.insert is not pure: it calls Map.insert, which changes self
 Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
-Result.map_err is pure if the functions it is passed are
+Result.map_err is pure if its arguments are
 StrBuilder.push is not pure: it changes self
 StrBuilder.push_char is not pure: it changes self";
         assert_eq!(found.join("\n"), want);

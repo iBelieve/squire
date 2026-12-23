@@ -35,6 +35,7 @@ component http = services/network/http.wasm
 instance test-http = http restart
     clock <- kernel
     egress <- test-egress
+    timer <- kernel
 component fetch = apps/fetch.wasm
 instance fetch = fetch
     console <- kernel
