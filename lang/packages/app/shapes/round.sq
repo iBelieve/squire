@@ -11,5 +11,9 @@ impl Named for Circle {
     fn name(self) -> Str { "circle {self.r}" }
 }
 
+impl Eq for Circle {
+    fn eq(self, other: Circle) -> Bool { self.r == other.r }
+}
+
 /// Of the square around it.
 pub fn area(c: Circle) -> Int { 4 * c.r * c.r }

@@ -130,6 +130,7 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
             let func = shift(c, op, width, by)?;
             f.emit(I::Call(func));
         }
+        Same | NotSame => return Err(format!("{op} is for objects, not integers")),
     }
     Ok(())
 }
