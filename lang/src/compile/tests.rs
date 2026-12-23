@@ -3347,6 +3347,19 @@ fn lists_of_equal_items_are_filled_at_once() {
         assert!(!has(&source, "List.repeat"), "{code}");
         assert!(!has(&source, "filled"), "{code}");
     }
+    // It knows how many cases an enum has, too, and never makes the list of them.
+    for code in [
+        "print([0].repeat(Side.cases().len()))",
+        "let N = Side.cases().len()\nprint([0].repeat(N))",
+        "print([0].repeat(Side.Right.index()))",
+    ] {
+        let source = format!("enum Side {{ Left, Right }}\n{code}\n");
+        for name in ["List.repeat", "filled"] {
+            assert!(!has(&source, name), "{code}");
+        }
+        let names = names(&super::module(&source).unwrap());
+        assert!(!names.iter().any(|n| n.contains(" case.")), "{code}: {names:?}");
+    }
     assert!(has("for n in 0..3 { print([0].repeat(n).len()) }", "filled"));
     // A program's own is a function like any other.
     let own = "fn List<T>.repeat(self, n: Int) -> List<T> { var out = []\nfor _ in 0..n { out.push(self[0]) }\nout }\n\
@@ -4769,6 +4782,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "0 3",
             "1 3",
             "Square(2)",
+            "[First, Middle, Last] 3 2",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
             r#"bytes([0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04]) Stored { x: 3, y: 4 } Err("Stored takes 8 bytes, which do not fit at byte 1 of 8") 8"#,
         ]
