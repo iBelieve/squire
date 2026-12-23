@@ -103,7 +103,7 @@ fn world_of(
             Ok((resolve, world, desc, names))
         }
         Header::Package(..) => {
-            let file = package_file_in(source, "the file", resolve, true)?;
+            let file = package_file_in(source, "the file", resolve, true)?.sound()?;
             Ok((file.resolve, file.world, file.desc, file.names))
         }
         Header::Program if source.is_library() => {
@@ -160,12 +160,8 @@ fn descriptor(source: &Source, wit_dir: &Path) -> Result<Result<Descriptor, Stri
         // at its first error: if it has one, check it for every error
         // with no export taken to suspend.
         Ok(Header::Package(..)) => match package_file_in(source, "the file", resolve.clone(), true) {
-            Ok(file) => Ok(file.desc),
-            Err(e) => match package_file_in(source, "the file", resolve, false) {
-                // Its code has none: it is about the contracts.
-                Ok(file) if crate::module::checked_file(&file.desc).is_ok() => Err(e),
-                file => file.map(|s| s.desc),
-            },
+            Ok(file) => file.sound().map(|file| file.desc),
+            Err(_) => package_file_in(source, "the file", resolve, false).map(|s| s.desc),
         },
         _ => world_of(source, resolve, &packages).map(|(_, _, desc, _)| desc),
     };
@@ -542,6 +538,61 @@ pub struct PackageFile {
     /// `squire-mkimage wit` writes it, with `path` (the file's) in its
     /// header; none if it has none of those.
     pub wit: Option<String>,
+    /// What is wrong with the code its contracts give their users, which
+    /// is checked on its own ([`carried`]).
+    wrong: Option<String>,
+}
+
+impl PackageFile {
+    /// Itself, unless its contracts' code is wrong.
+    fn sound(mut self) -> Result<PackageFile, String> {
+        match self.wrong.take() {
+            Some(wrong) => Err(wrong),
+            None => Ok(self),
+        }
+    }
+}
+
+/// Check the functions of the records and enums in the contracts `exports`
+/// has, of the package `package`, as a file that uses them gets them: from
+/// the WIT in `resolve`.
+fn carried(
+    package: &crate::module::Package,
+    exports: &crate::export::Exports,
+    mut resolve: Resolve,
+) -> Result<(), String> {
+    use crate::export::wit_name;
+    let blocks = exports.interfaces.iter().filter(|b| !b.code.is_empty());
+    let mut imports = String::new();
+    for block in blocks.clone() {
+        let name = wit_name(&block.name)?;
+        imports += &format!("  import {}/{name}@{};\n", package.name, package.version);
+    }
+    if imports.is_empty() {
+        return Ok(());
+    }
+    let text = format!("package squire-build:contracts;\nworld contracts {{\n{imports}}}\n");
+    let id = resolve
+        .push_str("the contracts' world", &text)
+        .map_err(|e| format!("{e:#}\n{text}"))?;
+    let world = resolve.packages[id].worlds["contracts"];
+    let (desc, _) = describe(&resolve, world, Source::from(String::new()))?;
+    for (ty, _) in &desc.code {
+        crate::module::check_carried(&desc, &[*ty]).map_err(|wrong| {
+            let name = desc.types[*ty as usize].name();
+            let code = blocks.clone().flat_map(|b| &b.code);
+            let line = code
+                .filter(|c| format!("{}.{}", c.ty, c.name) == wrong.function)
+                .map(|c| c.line + wrong.line)
+                .next();
+            let line = line.map_or(String::new(), |line| format!("line {line}: "));
+            format!(
+                "{line}a function of {name} runs in whoever calls it, with only the types {name} is made of, as WIT has them, and the prelude: {}",
+                wrong.message
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// The world of a package file `source` (at `path`, for the generated
@@ -549,7 +600,9 @@ pub struct PackageFile {
 /// package it defines (see [`load_wits_for`]).
 pub fn package_file(source: impl Into<Source>, path: &str, resolve: Resolve) -> Result<PackageFile, String> {
     let source = source.into();
-    package_file_in(&source, path, resolve, true).map_err(|e| source.locate(e))
+    package_file_in(&source, path, resolve, true)
+        .and_then(PackageFile::sound)
+        .map_err(|e| source.locate(e))
 }
 
 /// [`package_file`]; without `check`, the file's code is not checked to see
@@ -692,6 +745,7 @@ fn package_file_in(
             desc,
             names,
             wit,
+            wrong: None,
         })
     };
     let first = make(&|_| false)?;
@@ -706,17 +760,14 @@ fn package_file_in(
         true => crate::module::suspends(&first.desc, &globals)?,
         false => vec![false; globals.len()],
     };
-    let file = match suspending.iter().any(|s| *s) {
+    let mut file = match suspending.iter().any(|s| *s) {
         false => first,
         true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
     };
-    if check {
-        crate::export::stands_alone(&exports, &program, &|| {
-            let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
-            Ok(read.block)
-        })?;
-    }
     unused(source, &file.resolve, &file.desc)?;
+    if check {
+        file.wrong = carried(package, &exports, file.resolve.clone()).err();
+    }
     Ok(file)
 }
 

@@ -1408,38 +1408,15 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             || matches!(func.kind, FuncKind::Drop(t) if faked_type(fakes, self.types[t as usize].name()))
     }
 
-    /// The Squire code that defines the world's types and imports: each
-    /// imported interface is a type (a record with no fields), and each of
-    /// its functions a static function of that type. The interface is not
-    /// a value a program could hold or pass on. An imported resource is a
-    /// Squire resource holding its handle, its functions its methods and
-    /// static functions, and its drop the handle's. An exported resource
-    /// is the file's to define.
-    ///
-    /// What `fakes` define is left out: it is in the file.
-    pub fn preamble(&self, fakes: &[Faked]) -> Result<String, String> {
-        self.check_resources()?;
-        self.check_streams()?;
-        let mut out = String::new();
-        let mut names = BTreeSet::new();
-        let mut taken = |name: &str| -> Result<(), String> {
-            match names.insert(name.to_string()) {
-                true => Ok(()),
-                false => Err(format!("the world uses the name {name} for two things")),
-            }
-        };
+    /// Define the world's types that `has` says, by their indexes, in Squire.
+    fn define_types(&self, out: &mut String, has: &dyn Fn(usize) -> bool) {
         for (i, def) in self.types.iter().enumerate() {
             // Some case's named fields, and nothing else: no type of its
             // own.
             if self.only_fields(i as u32) {
                 continue;
             }
-            taken(def.name())?;
-            if faked_type(fakes, def.name()) {
-                continue;
-            }
-            // A package file defines its exports' types itself.
-            if self.defined.iter().any(|d| d == def.name()) {
+            if !has(i) {
                 continue;
             }
             match def {
@@ -1476,6 +1453,70 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 TypeDef::Resource { imported: false, .. } => {}
             }
         }
+    }
+
+    /// The types that those with the indexes `from` are made of, and they
+    /// themselves.
+    fn reaches(&self, from: &[u32]) -> BTreeSet<u32> {
+        let mut all = BTreeSet::new();
+        let mut next = from.to_vec();
+        fn named(ty: &AbiType, out: &mut Vec<u32>) {
+            match ty {
+                AbiType::List(t) | AbiType::Option(t) => named(t, out),
+                AbiType::Result(a, b) => [a, b].into_iter().flatten().for_each(|t| named(t, out)),
+                AbiType::Tuple(parts) => parts.iter().for_each(|t| named(t, out)),
+                AbiType::Named(i) | AbiType::Own(i) | AbiType::Borrow(i) => out.push(*i),
+                _ => {}
+            }
+        }
+        while let Some(i) = next.pop() {
+            if !all.insert(i) {
+                continue;
+            }
+            match &self.types[i as usize] {
+                TypeDef::Record { fields, .. } => fields.iter().for_each(|(_, t)| named(t, &mut next)),
+                TypeDef::Enum { cases, .. } => {
+                    cases
+                        .iter()
+                        .filter_map(|(_, t)| t.as_ref())
+                        .for_each(|t| named(t, &mut next));
+                }
+                TypeDef::Resource { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// The Squire code that defines the world's types and imports: each
+    /// imported interface is a type (a record with no fields), and each of
+    /// its functions a static function of that type. The interface is not
+    /// a value a program could hold or pass on. An imported resource is a
+    /// Squire resource holding its handle, its functions its methods and
+    /// static functions, and its drop the handle's. An exported resource
+    /// is the file's to define.
+    ///
+    /// What `fakes` define is left out: it is in the file.
+    pub fn preamble(&self, fakes: &[Faked]) -> Result<String, String> {
+        self.check_resources()?;
+        self.check_streams()?;
+        let mut out = String::new();
+        let mut names = BTreeSet::new();
+        let mut taken = |name: &str| -> Result<(), String> {
+            match names.insert(name.to_string()) {
+                true => Ok(()),
+                false => Err(format!("the world uses the name {name} for two things")),
+            }
+        };
+        for (i, def) in self.types.iter().enumerate() {
+            if !self.only_fields(i as u32) {
+                taken(def.name())?;
+            }
+        }
+        self.define_types(&mut out, &|i| {
+            let name = self.types[i].name();
+            // A package file defines its exports' types itself.
+            !faked_type(fakes, name) && !self.defined.iter().any(|d| d == name)
+        });
         for (ty, code) in &self.code {
             let ty = self.types[*ty as usize].name();
             if !faked_type(fakes, ty) && !self.defined.iter().any(|d| d == ty) {
@@ -2031,37 +2072,126 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
 }
 
+/// What is wrong with a contract's code: in which function (`Page.shown`),
+/// how many lines into it, and why.
+pub struct WrongCode {
+    pub function: String,
+    pub line: u32,
+    pub message: String,
+}
+
+/// Check the code of the types with the indexes `types` ([`Descriptor::code`])
+/// on its own: with the prelude and the types those are made of. It comes from
+/// whoever made the WIT, so it can call nothing of the world of the file that
+/// uses it, and all it holds is functions of its type.
+pub fn check_carried(desc: &Descriptor, types: &[u32]) -> Result<(), WrongCode> {
+    let there = desc.reaches(types);
+    let mut alone = desc.clone();
+    for ty in &mut alone.types {
+        // Another component's or the file's own: only a handle.
+        if let TypeDef::Resource { imported, .. } = ty {
+            *imported = true;
+        }
+    }
+    let mut text = String::new();
+    alone.define_types(&mut text, &|i| there.contains(&(i as u32)));
+    for (ty, code) in alone.code.iter().filter(|(ty, _)| there.contains(ty)) {
+        let ty = desc.types[*ty as usize].name();
+        let wrong = |message: String| WrongCode {
+            function: ty.to_string(),
+            line: 0,
+            message,
+        };
+        let block = parse(code).map_err(|e| wrong(format!("syntax error: {e}")))?;
+        for stmt in &block.stmts {
+            let is_its = matches!(&stmt.kind, StmtKind::Fn(def)
+                if def.name.as_deref().is_some_and(|n| n.split_once('.').is_some_and(|(of, _)| of == ty)));
+            if !is_its {
+                return Err(wrong(format!("only functions of {ty} go with it")));
+            }
+        }
+        let tokens = crate::export::code_tokens(code).unwrap_or_default();
+        if tokens
+            .iter()
+            .any(|t| matches!(&t.tok, crate::lexer::Tok::Ident(name) if &**name == "print"))
+        {
+            return Err(wrong("it cannot print: not every component has a console".into()));
+        }
+        _ = writeln!(text, "{code}");
+    }
+    // The function that the error on this line of the text is in.
+    let wrong = |line: u32, message: String| {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = (line as usize).min(lines.len());
+        let start = (0..at).rev().find(|&i| lines[i].starts_with("fn ")).unwrap_or(0);
+        let name = lines
+            .get(start)
+            .and_then(|l| l.strip_prefix("fn "))
+            .unwrap_or_default();
+        WrongCode {
+            function: name.split(['(', '<']).next().unwrap_or_default().to_string(),
+            line: (at.max(start + 1) - start - 1) as u32,
+            message,
+        }
+    };
+    let block = parse(&text).map_err(|e| wrong(1, format!("syntax error: {e}")))?;
+    let mut checker = Checker::default();
+    checker
+        .check_program(&crate::parser::prelude())
+        .and_then(|_| checker.check_program(&block))
+        .map_err(|e| wrong(e.line, e.message.clone()))?;
+    Ok(())
+}
+
 /// The functions of `file` that a type of a contract has already
-/// ([`Descriptor::code`]), as errors.
+/// ([`Descriptor::code`]), or that its code calls and would get instead of
+/// the prelude's, as errors.
 fn defined_again(desc: &Descriptor, file: &Block) -> Result<Vec<(Pos, String)>, String> {
-    let mut theirs = HashSet::new();
+    let names = |block: &Block| -> HashSet<Rc<str>> {
+        let fns = block.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => def.name.clone(),
+            _ => None,
+        });
+        fns.collect()
+    };
+    let (mut theirs, mut called) = (HashSet::new(), HashSet::new());
     for (ty, code) in &desc.code {
         let ty = desc.types[*ty as usize].name();
         if desc.defined.iter().any(|d| d == ty) {
             continue;
         }
         let block = parse(code).map_err(|e| format!("syntax error in the functions of {ty}: {e}\n{code}"))?;
-        theirs.extend(block.stmts.iter().filter_map(|stmt| match &stmt.kind {
-            StmtKind::Fn(def) => def.name.clone(),
-            _ => None,
-        }));
+        theirs.extend(names(&block));
+        for token in crate::export::code_tokens(code).unwrap_or_default() {
+            if let crate::lexer::Tok::Ident(name) = token.tok {
+                called.insert(name);
+            }
+        }
     }
-    let ours = file.stmts.iter().filter_map(|stmt| match &stmt.kind {
-        StmtKind::Fn(def) => def
-            .name
-            .as_ref()
-            .filter(|name| theirs.contains(*name))
-            .map(|name| (stmt.pos, name)),
-        _ => None,
-    });
-    Ok(ours
-        .map(|(pos, name)| {
-            (
-                pos,
+    if theirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prelude = names(&crate::parser::prelude());
+    let mut found = Vec::new();
+    for stmt in &file.stmts {
+        let StmtKind::Fn(def) = &stmt.kind else { continue };
+        let Some(name) = &def.name else { continue };
+        let last = name.rsplit('.').next().unwrap_or(name);
+        if theirs.contains(name) {
+            found.push((
+                stmt.pos,
                 format!("{name} comes with the contract of its type: name this one otherwise"),
-            )
-        })
-        .collect())
+            ));
+        } else if called.contains(last) && (prelude.contains(name) || crate::builtins::find(name).is_some()) {
+            found.push((
+                stmt.pos,
+                format!(
+                    "the code of a contract the file uses calls the prelude's {name}: name this one otherwise"
+                ),
+            ));
+        }
+    }
+    Ok(found)
 }
 
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before
@@ -2302,6 +2432,20 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     };
     errors(wrong_fakes(desc, &fakes))?;
     errors(defined_again(desc, &file).map_err(Found::Message)?)?;
+    let code: Vec<u32> = desc
+        .code
+        .iter()
+        .map(|(ty, _)| *ty)
+        .filter(|ty| !desc.defined.iter().any(|d| d == desc.types[*ty as usize].name()))
+        .collect();
+    if !code.is_empty() {
+        check_carried(desc, &code).map_err(|wrong| {
+            Found::Message(format!(
+                "the WIT has code for {}, which is wrong: {}",
+                wrong.function, wrong.message
+            ))
+        })?;
+    }
     let mut preamble = desc.preamble(&fakes).map_err(Found::Message)?;
     let mut blocks = Vec::new();
     let generated = |text: &str, what: &'static str| match parse(text) {

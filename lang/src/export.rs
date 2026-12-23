@@ -66,8 +66,9 @@
 //! WIT gives records and enums no functions, so those of a contract's are
 //! no part of what crosses: the generated WIT has their Squire code, in the
 //! type's documentation ([`FUNCTIONS`]), and a Squire file that uses the
-//! contract gets it with the type. So they can use what is in the contract's
-//! types and the prelude, and nothing else of the file ([`stands_alone`]).
+//! contract gets it with the type. So they can use the types that theirs is
+//! made of, as WIT gives them back, and the prelude, and nothing else of the
+//! file ([`crate::module::check_carried`]).
 //! Line numbers stay the same.
 
 use crate::ast::{
@@ -180,6 +181,7 @@ pub struct Carried {
     /// The type and the function's name: `Page`, `lines`.
     pub ty: String,
     pub name: String,
+    pub line: u32,
     /// Its source, with its indentation taken off.
     pub source: String,
 }
@@ -626,6 +628,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         block.code.push(Carried {
                             ty: ty.to_string(),
                             name: f.to_string(),
+                            line: token.line,
                             source: unindented(&body[token.pos..=tokens[end].pos], token.col as usize - 1),
                         });
                         j = end + 1;
@@ -1596,53 +1599,6 @@ impl<'a> Contract<'a> {
         _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())
     }
-}
-
-/// Fail unless the functions of the contracts' records and enums can do with
-/// what every component that calls them has: the prelude, and the types that
-/// theirs is made of, with their functions. `program` is the file, parsed
-/// after [`rewrite`], and `read` parses it again.
-pub fn stands_alone(
-    exports: &Exports,
-    program: &Block,
-    read: &dyn Fn() -> Result<Block, String>,
-) -> Result<(), String> {
-    let contract = Contract::new(exports, program);
-    let code = || exports.interfaces.iter().flat_map(|b| &b.code);
-    let types: BTreeSet<&str> = code().map(|c| c.ty.as_str()).collect();
-    for ty in types {
-        let there = contract.reaches(&TypeExpr::Named(ty.into(), Vec::new()));
-        let is_theirs = |name: &str| {
-            code().any(|c| {
-                there.contains(&c.ty)
-                    && name.strip_prefix(&c.ty).and_then(|rest| rest.strip_prefix('.')) == Some(&*c.name)
-            })
-        };
-        let mut alone = read()?;
-        alone.stmts.retain_mut(|stmt| match &mut stmt.kind {
-            StmtKind::Type(def) => {
-                if let TypeBody::Class(_) | TypeBody::Resource(_) = def.body {
-                    // Another component's: only a handle.
-                    let def = Rc::get_mut(def).expect("just parsed");
-                    def.body = TypeBody::Resource(Vec::new());
-                }
-                there.contains(&*def.name)
-            }
-            StmtKind::Fn(def) => def.name.as_deref().is_some_and(is_theirs),
-            _ => false,
-        });
-        let mut checker = crate::check::Checker::default();
-        checker
-            .check_program(&crate::parser::prelude())
-            .map_err(|e| format!("type error in the prelude: {e}"))?;
-        checker.check_program(&alone).map_err(|e| {
-            format!(
-                "line {}: a function of {ty} runs in whoever calls it, with only the contract's types and the prelude: {}",
-                e.line, e.message
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// The WIT package of a package file's `interface` and `provide Name`

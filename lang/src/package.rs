@@ -2847,4 +2847,18 @@ mod tests {
         let err = crate::wit::component(&source, &dir.0).unwrap_err();
         assert!(err.contains("is a library"), "{err}");
     }
+
+    /// `squire check` says what is wrong with a contract's code, also if a
+    /// function of the file waits.
+    #[test]
+    fn a_contract_s_code_is_checked_on_its_own() {
+        let main = "fn twice(x: Int) -> Int { x * 2 }\nprovide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { twice(self.x) }\n    fn g() -> R {\n        await yield_now()\n        R { x: 1 }\n    }\n}\n";
+        let found = errors(&[("p/main.sq", main)]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].starts_with("p/main.sq:4:"), "{found:#?}");
+        assert!(
+            found[0].contains("a function of R runs in whoever calls it"),
+            "{found:#?}"
+        );
+    }
 }

@@ -2761,7 +2761,24 @@ fn a_package_file_is_checked() {
         ),
         (
             "fn twice(x: Int) -> Int { x * 2 }\nprovide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { twice(self.x) }\n    fn g(r: R) -> Int { r.f() }\n}\n",
-            "line 5: a function of R runs in whoever calls it, with only the contract's types and the prelude",
+            "line 5: a function of R runs in whoever calls it, with only the types R is made of, as WIT has them, and the prelude: no function named twice",
+        ),
+        (
+            "fn twice(x: Int) -> Int { x * 2 }\nprovide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { twice(self.x) }\n    fn g() -> R {\n        await yield_now()\n        R { x: 1 }\n    }\n}\n",
+            "line 5: a function of R runs in whoever calls it, with only the types R is made of, as WIT has them, and the prelude: ",
+        ),
+        (
+            // WIT has no defaults for fields, and names of its own.
+            "interface P {\n    record R { x: Int, y: Int = 1 }\n    fn R.of(x: Int) -> R {\n        R { x: x }\n    }\n    fn g() -> R\n}\n",
+            "line 5: a function of R runs in whoever calls it, with only the types R is made of, as WIT has them, and the prelude: ",
+        ),
+        (
+            "interface P {\n    record R { maxDepth: Int }\n    fn R.f(self) -> Int {\n        self.maxDepth\n    }\n    fn g() -> R\n}\n",
+            "line 5: a function of R runs in whoever calls it, with only the types R is made of, as WIT has them, and the prelude: ",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    fn R.f(self) { print(self.x) }\n    fn g() -> R\n}\n",
+            "it cannot print: not every component has a console",
         ),
         (
             "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
@@ -4662,7 +4679,7 @@ interface Pages {
 
     /// Its title,
     /// with its stars.
-    fn Page.shown(self) -> Str { "{self.title}{self.kind.stars()}" }
+    fn Page.shown(self) -> Str { "{self.title.trim()}{self.kind.stars()}" }
     fn Page.named(title: Str) -> Page { Page { title: title, kind: .Plain } }
 
     fn Kind.stars(self) -> Str {
@@ -4677,7 +4694,7 @@ interface Pages {
 "#;
     let made = crate::wit::package_file(source, "pages.sq", world_wit().0).unwrap();
     let wit = made.wit.unwrap();
-    let page = "  /// A page.\n  ///\n  /// @functions\n  /// // Its title,\n  /// // with its stars.\n  /// fn Page.shown(self) -> Str { \"{self.title}{self.kind.stars()}\" }\n  ///\n  /// fn Page.named(title: Str) -> Page { Page { title: title, kind: .Plain } }\n  record page {";
+    let page = "  /// A page.\n  ///\n  /// @functions\n  /// // Its title,\n  /// // with its stars.\n  /// fn Page.shown(self) -> Str { \"{self.title.trim()}{self.kind.stars()}\" }\n  ///\n  /// fn Page.named(title: Str) -> Page { Page { title: title, kind: .Plain } }\n  record page {";
     assert!(wit.contains(page), "{wit}");
     let build = |body: &str| {
         let source = format!(
@@ -4689,14 +4706,41 @@ interface Pages {
     };
     let shown = "    print(Pages.get().shown() + Page.named(\"x\").kind.stars())";
     build(shown).unwrap();
-    let own = build(&format!(
-        "{shown}\n    Ok(nil)\n}}\nfn Page.shown(self) -> Str {{ \"mine\" }}\nfn other() -> Result<Nil, Str> {{"
-    ))
-    .unwrap_err();
+    let and = |def: &str| {
+        let body = format!("{shown}\n    Ok(nil)\n}}\n{def}\nfn other() -> Result<Nil, Str> {{");
+        build(&body).unwrap_err()
+    };
+    let own = and("fn Page.shown(self) -> Str { \"mine\" }");
     assert!(
         own.contains("line 6: Page.shown comes with the contract of its type"),
         "{own}"
     );
-    let twice = build(&format!("{shown}\n    print(Pages.get().stars())")).unwrap_err();
-    assert!(twice.contains("line 4"), "{twice}");
+    // Nor can the file change what the code calls.
+    let own = and("fn Str.trim(self) -> Str { \"mine\" }");
+    assert!(
+        own.contains("line 6: the code of a contract the file uses calls the prelude's Str.trim"),
+        "{own}"
+    );
+    // The WIT's code is not trusted: it is only functions of its type, and
+    // calls nothing of the file's world.
+    let doc = "fn Page.shown(self) -> Str { \"{self.title.trim()}{self.kind.stars()}\" }";
+    for (code, why) in [
+        ("print(1)", "only functions of Page go with it"),
+        (
+            "fn Mark.x(self) -> Int { 1 }",
+            "only functions of Page go with it",
+        ),
+        (
+            "fn Page.shown(self) -> Str { __host(0, 0) }",
+            "the WIT has code for Page.shown, which is wrong: ",
+        ),
+        ("fn Page.shown(self) -> Str { Pages.get().title }", "Pages"),
+    ] {
+        let (mut resolve, packages) = world_wit();
+        assert!(wit.contains(doc));
+        resolve.push_str("pages.wit", &wit.replace(doc, code)).unwrap();
+        let source = "use test:pages/Pages\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(Pages.get().title)\n    Ok(nil)\n}\n";
+        let e = crate::wit::component_in(source, resolve, &packages).unwrap_err();
+        assert!(e.contains(why), "{code}: {e}");
+    }
 }
