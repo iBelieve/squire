@@ -1,0 +1,4 @@
+// What the tests in ../main.rs use lib/sqlite with.
+package: "squire:sqlite-program@0.1.0"
+
+library sqlite { path: "../../../../../lib/sqlite" }

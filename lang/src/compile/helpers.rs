@@ -75,45 +75,6 @@ fn items(f: &mut FnGen, list: u32, local: u32) {
     });
 }
 
-/// Fail unless `0 <= i < len` (local 0 the list, local 1 the index).
-fn check_index(f: &mut FnGen, list: u32) {
-    f.emit(I::LocalGet(1));
-    f.emit(I::I64Const(0));
-    f.emit(I::I64LtS);
-    f.emit(I::LocalGet(1));
-    len(f, list, 0);
-    f.emit(I::I64ExtendI32U);
-    f.emit(I::I64GeS);
-    f.emit(I::I32Or);
-    f.open(I::If(BlockType::Empty));
-    f.emit(I::LocalGet(1));
-    len(f, list, 0);
-    f.emit(I::I64ExtendI32U);
-    f.emit(I::Call(rt::func::fail_index));
-    f.close();
-}
-
-/// `xs[i]`.
-pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
-    let (list, array, item) = list_parts(c, ty);
-    helper(
-        c,
-        "get",
-        ty,
-        vec![reference(list), ValType::I64],
-        Some(item),
-        |_, f| {
-            check_index(f, list);
-            items(f, list, 0);
-            f.emit(I::LocalGet(1));
-            f.emit(I::I32WrapI64);
-            f.array_get(array, item_of(ty));
-            Ok(())
-        },
-    )
-    .expect("list helpers do not fail")
-}
-
 /// Before the list in local `at`, of type `ty`, changes: fail (as
 /// `fail_walked(what)`) if a loop is walking it, and give it items of its
 /// own if it shares them.
@@ -132,6 +93,20 @@ pub fn changeable(c: &mut Compiler, f: &mut FnGen, ty: &Ty, at: u32, what: i32) 
     f.close();
     f.emit(I::LocalGet(at));
     f.emit(I::Call(own));
+    f.close();
+}
+
+/// Before the Bytes in local `at` change: give them an array of their own
+/// if they share it.
+pub fn bytes_changeable(f: &mut FnGen, at: u32) {
+    f.emit(I::LocalGet(at));
+    f.emit(I::StructGet {
+        struct_type_index: rt::ty::buf,
+        field_index: 2,
+    });
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::LocalGet(at));
+    f.emit(I::Call(rt::func::buf_own));
     f.close();
 }
 
@@ -474,28 +449,6 @@ fn items_copied(
 /// A list's field counting the loops walking it (and [`SHARED`]).
 pub const WALKERS: u32 = 2;
 
-/// `xs[i] = x`.
-pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
-    let (list, array, item) = list_parts(c, ty);
-    helper(
-        c,
-        "set",
-        ty,
-        vec![reference(list), ValType::I64, item],
-        None,
-        |_, f| {
-            check_index(f, list);
-            items(f, list, 0);
-            f.emit(I::LocalGet(1));
-            f.emit(I::I32WrapI64);
-            f.emit(I::LocalGet(2));
-            f.array_set(array, item_of(ty));
-            Ok(())
-        },
-    )
-    .expect("list helpers do not fail")
-}
-
 /// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
@@ -551,6 +504,72 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
             struct_type_index: list,
             field_index: 0,
         });
+        Ok(())
+    })
+    .expect("list helpers do not fail")
+}
+
+/// `xs.insert(i, x)`: in place, moving the items from `i` on along.
+pub fn list_insert(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, item) = list_parts(c, ty);
+    let push = list_push(c, ty);
+    let params = vec![reference(list), ValType::I64, item];
+    helper(c, "insert", ty, params, None, |c, f| {
+        let n = f.local(ValType::I32);
+        let at = f.local(ValType::I32);
+        // (The push below gives it items of its own.)
+        walkers(f, list, 0);
+        f.emit(I::I32Const(!SHARED));
+        f.emit(I::I32And);
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_walked_in));
+        f.close();
+        len(f, list, 0);
+        f.emit(I::LocalSet(n));
+        // As unsigned, a negative index is past every length.
+        f.emit(I::LocalGet(1));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I64ExtendI32U);
+        f.emit(I::I64GtU);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(1));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I64ExtendI32U);
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_index_in));
+        f.close();
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32Const(MAX_LEN));
+        f.emit(I::I32GeU);
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_too_long_in));
+        f.close();
+        f.emit(I::LocalGet(1));
+        f.emit(I::I32WrapI64);
+        f.emit(I::LocalSet(at));
+        // One longer, then everything from `at` on moves up by one.
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(2));
+        f.emit(I::Call(push));
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::LocalGet(n));
+        f.emit(I::LocalGet(at));
+        f.emit(I::I32Sub);
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::LocalGet(2));
+        f.array_set(array, item_of(ty));
         Ok(())
     })
     .expect("list helpers do not fail")

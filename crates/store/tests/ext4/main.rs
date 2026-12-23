@@ -9,6 +9,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod journal;
 #[path = "../common/machine.rs"]
 mod machine;
 mod read;

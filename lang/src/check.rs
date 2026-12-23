@@ -8238,12 +8238,13 @@ impl Checker {
                 Ty::List(item) => Some(item),
                 _ => None,
             };
-            for arg in args {
-                tys.push(self.expr_for(arg, item.as_deref())?);
+            for (i, arg) in args.iter().enumerate() {
+                let index = &**name == "insert" && i == 0;
+                tys.push(self.expr_for(arg, if index { Some(&Ty::Int) } else { item.as_deref() })?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
-            self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
+            self.list_changes(name, receiver, &args.iter().collect::<Vec<_>>(), &tys)?;
             return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
@@ -8271,6 +8272,8 @@ impl Checker {
                 {
                     let source = if key == "Str" { "s.chars()" } else { "xs.iter()" };
                     format!(": {name} is a method of Iter, so write {source}.{name}(...){then}")
+                } else if let Some(pattern) = tested_with_is(key, name) {
+                    format!(": write x is {pattern}")
                 } else if self.kind_of(name) == Some(Kind::Fn) {
                     format!(": {name}(x) calls the function {name}")
                 } else {
@@ -8548,9 +8551,6 @@ impl Checker {
             if &**name == "drop" {
                 self.consume(args[0], &tys[0])?;
             }
-            if let Some(list) = args.first() {
-                self.list_changes(name, list, &tys[0], args.get(1).copied(), tys.get(1))?;
-            }
             return Ok(ty);
         }
         let first = self.instances.len();
@@ -8568,8 +8568,8 @@ impl Checker {
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
-    /// it: only print, str and drop take one, and len, push and pop a list
-    /// of them.
+    /// it: only print, str and drop take one, and len, push, insert and pop a
+    /// list of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
         if tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(..))) {
             return Err(format!(
@@ -8579,7 +8579,7 @@ impl Checker {
         if matches!(name, "print" | "str" | "drop") {
             return Ok(());
         }
-        if matches!(name, "len" | "push" | "pop")
+        if matches!(name, "len" | "push" | "insert" | "pop")
             && tys
                 .first()
                 .is_some_and(|ty| matches!(self.resolve(ty), Ty::List(_) | Ty::Var(_)))
@@ -8592,38 +8592,31 @@ impl Checker {
         }
     }
 
-    /// `push` and `pop` change the list of resources at `list`, which so
-    /// cannot be lent to a match arm; `push` moves its item in.
-    fn list_changes(
-        &mut self,
-        name: &str,
-        list: &At<Expr>,
-        list_ty: &Ty,
-        item: Option<&At<Expr>>,
-        item_ty: Option<&Ty>,
-    ) -> Checked<()> {
+    /// `push`, `insert` and `pop` change the list of resources at `list`,
+    /// which so cannot be lent to a match arm; the first two move their
+    /// item in. `args` are all the arguments but the list, and `tys` the
+    /// types of all, the list's first.
+    fn list_changes(&mut self, name: &str, list: &At<Expr>, args: &[&At<Expr>], tys: &[Ty]) -> Checked<()> {
         if matches!(
             name,
-            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+            "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
         ) {
             self.list_may_change(list)?;
             // pop's item is a use of its own.
             if name != "pop" {
-                self.not_lost(list, list_ty)?;
+                self.not_lost(list, &tys[0])?;
             }
         }
-        if !matches!(name, "push" | "pop") {
+        if !matches!(name, "push" | "insert" | "pop") {
             return Ok(());
         }
-        if self.affine(list_ty) {
+        if self.affine(&tys[0]) {
             self.not_global_list(list)?;
         }
         self.not_lent_place(place_path(list), "changed")?;
         self.not_walked(list)?;
-        if name == "push"
-            && let (Some(item), Some(ty)) = (item, item_ty)
-        {
-            self.consume_to(Dest::Change, item, ty)?;
+        if let Some(i) = builtins::item_of(name) {
+            self.consume_to(Dest::Change, args[i - 1], &tys[i])?;
             self.not_into_itself(list)?;
         }
         Ok(())
@@ -8855,6 +8848,18 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
             args.iter().map(|a| replace_params(a, with)).collect(),
         ),
         ty => ty.clone(),
+    }
+}
+
+/// The pattern to test for with `is`, for a method that Rust's `Option` or
+/// `Result` has for that.
+fn tested_with_is(key: &str, method: &str) -> Option<&'static str> {
+    match (key, method) {
+        ("Option", "is_some") => Some("Some(_)"),
+        ("Option", "is_none") => Some("None"),
+        ("Result", "is_ok") => Some("Ok(_)"),
+        ("Result", "is_err") => Some("Err(_)"),
+        _ => None,
     }
 }
 

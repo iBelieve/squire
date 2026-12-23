@@ -28,7 +28,7 @@ pub fn put_part<D: Disk>(store: Store<D>, key: Str, offset: Int, part: Bytes) ->
     store.change(fn() {
         let begun = store.find(path)?
         if offset == 0 {
-            if begun != None {
+            if begun is Some(_) {
                 store.volume.remove(store.inode(TMP)?, key)?
             }
             let _ = store.make_file(path, part)?
@@ -59,18 +59,14 @@ pub fn put_done<D: Disk>(store: Store<D>, key: Str, size: Int) -> Result<Nil, St
         if there != size {
             return Err("that entry is not all there")
         }
-        if store.find("{CACHE}/{key}")? != None {
-            store.volume.remove(store.inode(CACHE)?, key)?
-        }
-        store.volume.rename(store.inode(TMP)?, key, store.inode(CACHE)?, key)
+        store.volume.rename(store.inode(TMP)?, key, store.inode(CACHE)?, key, replace: true)
     })?
     prune(store, key)
 }
 
 /// Remove entries other than `keep` while they take more than a quarter of
-/// the disk. Their names are hashes, so which ones go is as good as random:
-/// the disk has no times to go by. Those of another boot image, which nothing
-/// will use again, go this way too.
+/// the disk. Their names are hashes, so which ones go is as good as random.
+/// Those of another boot image, which nothing will use again, go this way too.
 fn prune<D: Disk>(store: Store<D>, keep: Str) -> Result<Nil, Str> {
     let most = store.disk.sectors()? * 512 / 4
     var others: List<(Str, Int)> = []

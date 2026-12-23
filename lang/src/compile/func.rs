@@ -65,14 +65,17 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 13] = [
+const NEVER_RETURN: [u32; 16] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
     rt::func::fail_overflow,
     rt::func::fail_div0,
     rt::func::fail_index,
+    rt::func::fail_index_in,
+    rt::func::fail_place,
     rt::func::fail_walked,
+    rt::func::fail_walked_in,
     rt::func::fail_pop,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
@@ -278,6 +281,19 @@ impl FnGen {
                 Some(i64::from(n as u32))
             }
             _ => None,
+        }
+    }
+
+    /// Cut the i64 on the stack to an i32. One that was just made of an
+    /// i32 is that again: the parts of a calculation on 32-bit integers are
+    /// i64s only where something else looks at them.
+    pub(super) fn wrap(&mut self) {
+        if let Some(n) = self.take_constant() {
+            self.emit(I::I32Const(n as i32));
+        } else if let Some(I::I64ExtendI32U | I::I64ExtendI32S) = self.code.last() {
+            self.code.pop();
+        } else {
+            self.emit(I::I32WrapI64);
         }
     }
 
@@ -1493,22 +1509,23 @@ impl FnGen {
                 self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
-                let (get, set) = match list_ty {
-                    _ if map.is_some() => (
-                        helpers::map_method(c, "Map.at", &list_ty)?,
-                        helpers::map_method(c, "Map.insert", &list_ty)?,
-                    ),
-                    Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
-                    _ => {
-                        helpers::changeable(c, self, &list_ty, l, 2);
-                        (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty))
+                match &list_ty {
+                    _ if map.is_some() => {}
+                    Ty::Bytes => {
+                        helpers::bytes_changeable(self, l);
+                        self.check_index(rt::ty::buf, l, i);
                     }
-                };
+                    _ => {
+                        let Lowered::List { list, .. } = c.lower(&list_ty) else {
+                            return Err("not a list".into());
+                        };
+                        helpers::changeable(c, self, &list_ty, l, 2);
+                        self.check_index(list, l, i);
+                    }
+                }
                 let v = match op {
                     Some(op) => {
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::Call(get));
+                        self.item(c, &list_ty, l, i)?;
                         self.emit(I::LocalGet(v));
                         self.binary_op(c, *op, &item_ty, &value_ty)?;
                         let result = self.local(item_val);
@@ -1522,18 +1539,21 @@ impl FnGen {
                 if c.checker.affine(&item_ty) {
                     let drop = helpers::drop_any(c, &item_ty)?;
                     let owe = helpers::owe(c, Owed::Deferred);
-                    self.emit(I::LocalGet(l));
-                    self.emit(I::LocalGet(i));
-                    self.emit(I::Call(get));
+                    self.item(c, &list_ty, l, i)?;
                     self.emit(I::RefFunc(drop));
                     self.emit(I::Call(owe));
                 }
-                self.emit(I::LocalGet(l));
-                self.emit(I::LocalGet(i));
-                self.emit(I::LocalGet(v));
-                self.emit(I::Call(set));
-                // Map.insert, a function like any other, gives a Nil itself.
-                if map.is_none() {
+                if map.is_some() {
+                    self.emit(I::LocalGet(l));
+                    self.emit(I::LocalGet(i));
+                    self.emit(I::LocalGet(v));
+                    // A function like any other: it gives a Nil itself.
+                    let insert = helpers::map_method(c, "Map.insert", &list_ty)?;
+                    self.emit(I::Call(insert));
+                } else {
+                    let array = self.items_at(c, &list_ty, l, i);
+                    self.emit(I::LocalGet(v));
+                    self.array_set(array, &item_ty);
                     self.emit(I::I32Const(0));
                 }
             }
@@ -1699,6 +1719,16 @@ impl FnGen {
             Expr::Binary(op, left, right) => {
                 let (lty, rty) = (self.ty(c, left), self.ty(c, right));
                 self.expr(c, left)?;
+                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.width(), op)
+                    && width.bits() == 32
+                {
+                    self.wrap();
+                    self.expr(c, right)?;
+                    self.wrap();
+                    self.note_binary(c, *op, &lty, &rty);
+                    ints::bits_32(self, *op, width);
+                    return Ok(());
+                }
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = match &right.node {
@@ -1776,42 +1806,24 @@ impl FnGen {
                 }
                 match ty {
                     Ty::List(_) => {
-                        // Within the list, the item; otherwise the helper,
-                        // which fails saying why.
-                        let get = helpers::list_get(c, &ty);
-                        let Lowered::List { list, array } = c.lower(&ty) else {
+                        let Lowered::List { list, .. } = c.lower(&ty) else {
                             return Err("not a list".into());
                         };
-                        let Ty::List(item_ty) = &ty else { unreachable!() };
-                        let item = c.val(item_ty);
                         // Base and index are on the stack already.
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::StructGet {
-                            struct_type_index: list,
-                            field_index: 0,
-                        });
-                        self.emit(I::I64ExtendI32U);
-                        self.emit(I::I64LtU);
-                        self.open(I::If(BlockType::Result(item)));
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::StructGet {
-                            struct_type_index: list,
-                            field_index: 1,
-                        });
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::I32WrapI64);
-                        self.array_get(array, item_ty);
-                        self.emit(I::Else);
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::Call(get));
-                        self.close();
+                        self.check_index(list, l, i);
+                        self.item(c, &ty, l, i)?;
                     }
-                    Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
+                    Ty::Bytes => {
+                        let buf = rt::ty::buf;
+                        let (b, i) = (self.scratch(reference(buf), 0), self.scratch(ValType::I64, 0));
+                        self.emit(I::LocalSet(i));
+                        self.emit(I::LocalSet(b));
+                        self.check_index(buf, b, i);
+                        self.item(c, &ty, b, i)?;
+                    }
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
                     ty => return Err(format!("cannot index a {ty}")),
                 }
@@ -2993,6 +3005,64 @@ impl FnGen {
         }
     }
 
+    /// Fail unless the i64 in local `i` is an index of the list or Bytes in
+    /// local `l`, of struct type `list`.
+    fn check_index(&mut self, list: u32, l: u32, i: u32) {
+        let len = |f: &mut FnGen| {
+            f.emit(I::LocalGet(l));
+            f.emit(I::StructGet {
+                struct_type_index: list,
+                field_index: 0,
+            });
+            f.emit(I::I64ExtendI32U);
+        };
+        // A negative index is a huge one, unsigned.
+        self.emit(I::LocalGet(i));
+        len(self);
+        self.emit(I::I64GeU);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(i));
+        len(self);
+        self.emit(I::Call(rt::func::fail_index));
+        self.close();
+    }
+
+    /// Push the array and index of item `i` of the list or Bytes `l` (as in
+    /// [`Self::check_index`], which comes first): gives the array's type.
+    fn items_at(&mut self, c: &mut Compiler, ty: &Ty, l: u32, i: u32) -> u32 {
+        let (list, array) = match ty {
+            Ty::Bytes => (rt::ty::buf, rt::ty::bytes),
+            ty => match c.lower(ty) {
+                Lowered::List { list, array } => (list, array),
+                _ => unreachable!("only lists and Bytes have items"),
+            },
+        };
+        self.emit(I::LocalGet(l));
+        self.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        self.emit(I::LocalGet(i));
+        self.emit(I::I32WrapI64);
+        array
+    }
+
+    /// Push item `i` of the list, Bytes or Map `l`. For a list or Bytes,
+    /// [`Self::check_index`] has checked `i`.
+    fn item(&mut self, c: &mut Compiler, ty: &Ty, l: u32, i: u32) -> Gen {
+        if map_types(ty).is_some() {
+            self.emit(I::LocalGet(l));
+            self.emit(I::LocalGet(i));
+            let at = helpers::map_method(c, "Map.at", ty)?;
+            self.emit(I::Call(at));
+            return Ok(());
+        }
+        let array = self.items_at(c, ty, l, i);
+        let byte = Ty::Sized(Width::U8);
+        self.array_get(array, if let Ty::List(item) = ty { item } else { &byte });
+        Ok(())
+    }
+
     /// Set the item at the array and index on the stack to the value after
     /// them.
     pub(super) fn array_set(&mut self, array: u32, item: &Ty) {
@@ -3005,7 +3075,7 @@ impl FnGen {
         if let Ty::Sized(width) = item
             && width.bits() < 64
         {
-            self.emit(I::I32WrapI64);
+            self.wrap();
         }
     }
 
@@ -3040,6 +3110,15 @@ impl FnGen {
         // As it resumes, the loop is under way: what it walks is known.
         let sites = self.can_suspend() && self.has_sites(c, iter);
         self.resumable(c, sites, None, |f, c| {
+            // `a..b` written here needs no Range.
+            if let Expr::Range(from, to) = &iter.node {
+                note(|| coverage::expr(iter).into());
+                f.expr(c, from)?;
+                f.emit(I::LocalSet(i));
+                f.expr(c, to)?;
+                f.emit(I::LocalSet(end));
+                return Ok(());
+            }
             f.expr(c, iter)?;
             if ty == Ty::Str {
                 f.emit(I::Call(rt::func::chars));
@@ -3194,11 +3273,15 @@ impl FnGen {
         self.binary_known(c, op, ty, right, None)
     }
 
+    fn note_binary(&self, c: &Compiler, op: BinOp, ty: &Ty, right: &Ty) {
+        note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
+    }
+
     /// [`Self::binary_op`], where the right operand is `known` to be that
     /// number if it is `Some`.
     fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
         use BinOp::*;
-        note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
+        self.note_binary(c, op, ty, right);
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
                 return Ok(());
@@ -3325,7 +3408,7 @@ impl FnGen {
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
-        // Built-ins are lent what they are given, but for push's item.
+        // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
         let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;

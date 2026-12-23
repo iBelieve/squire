@@ -37,3 +37,6 @@ bytes([0x00, 0x00, 0x00]) bytes([0x01, 0x01, 0x01]) bytes([0x02, 0x03, 0x01, 0x0
 bytes([0x02, 0x03, 0x01, 0x04]) bytes([])
 ---
 Ok(nil) [[0, 9, 7, 7, 7, 7, 7], [0, 1, 9], [0, 1, 2, 9], [0, 1, 2, 9], [0, 1, 2, 9]]
+---
+[1, 2] [1, 7, 2] Some("abcd") Some("aXYd")
+error: insert: index 4 is out of range (the length is 3)

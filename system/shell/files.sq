@@ -1,6 +1,7 @@
 // The commands that browse and edit storage, in the shell's folder. Each
 // returns the lines to print.
 use @/args/{number, one}
+use @/date/date_and_time
 use @/place/Place
 use terminal/{pad_end, pad_start, text_lines}
 
@@ -18,9 +19,14 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn entry_line(entry: Entry) -> Str {
+    // As wide as any date and time.
+    let modified = pad_end(match entry.modified {
+        Some(seconds) => date_and_time(int(seconds)),
+        None => "-",
+    }, 16)
     match entry.file {
-        None => "{entry.name}/",
-        Some(info) => "{pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
+        None => "{modified}  {entry.name}/",
+        Some(info) => "{modified}  {pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
     }
 }
 
@@ -73,11 +79,19 @@ pub fn rm(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    if args.len() != 2 {
-        return Err("takes a file and its new path")
+    let replace = args.len() == 3 && args[0] == "--replace"
+    if args.len() != 2 && !replace {
+        return Err("takes a path and its new one, and --replace before them to replace a file")
     }
-    place.rename(from: args[0], to: args[1])?
-    Ok([])
+    let from = args[args.len() - 2]
+    let to = args[args.len() - 1]
+    match place.rename(from, to, replace) {
+        Ok(_) => Ok([]),
+        Err(why) => {
+            let files = place.open_file(from, false) is Ok(_) && place.open_file(to, false) is Ok(_)
+            Err(if files && !replace { "{why}: mv --replace {from} {to} replaces it" } else { why })
+        }
+    }
 }
 
 pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -118,9 +132,10 @@ pub fn last_name(path: Str) -> Str {
 }
 
 test "a folder's entries line up" {
-    assert_eq(entry_line(Entry { name: "apps", file: None }), "apps/")
-    let file = Entry { name: "readme.txt", file: Some(FileInfo { size: u64(562), versions: u32(3) }) }
-    assert_eq(entry_line(file), "readme.txt                     562 bytes  v3")
+    let folder = Entry { name: "apps", modified: None, file: None }
+    assert_eq(entry_line(folder), "-                 apps/")
+    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), versions: u32(3) }) }
+    assert_eq(entry_line(file), "2027-01-15 08:00  readme.txt                     562 bytes  v3")
 }
 
 test "the last name in a path" {
@@ -133,7 +148,9 @@ test "commands on files say how they are used" {
     assert_eq(await cat(place, []), Err("takes a file"))
     assert_eq(cp(place, ["a"]), Err("takes a file and the path of the copy"))
     assert_eq(write(place, []), Err("takes a file and its text"))
-    assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
+    let mv_usage = "takes a path and its new one, and --replace before them to replace a file"
+    assert_eq(mv(place, ["a"]), Err(mv_usage))
+    assert_eq(mv(place, ["--force", "a", "b"]), Err(mv_usage))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
     assert_eq(await cat(place, ["a"]), Err("there is no storage"))

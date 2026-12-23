@@ -1,0 +1,373 @@
+// The functions that SQL calls with values, and get a value.
+use @/matching/fits
+use @/number/{LEAST, MOST}
+use @/digits/round_to
+use @/value/{Collation, MAX_SIZE, Value, joined, lower, too_big, truth, upper}
+
+pub enum Function {
+    Abs, Char, Concat, ConcatWs, Glob, Hex, Instr, Length, Like, Lower, LTrim, Max, Min, NullIf, OctetLength,
+    Quote, Replace, Round, RTrim, Sign, Substr, Trim, TypeOf, Unicode, Upper,
+}
+
+/// The most arguments there can be, where any number will do.
+let ANY = 1000
+
+/// The function `name`, in lower case, and the fewest and the most arguments
+/// it takes.
+fn known(name: Str) -> Option<(Function, Int, Int)> {
+    let found: (Function, Int, Int) = match name {
+        "abs" => (.Abs, 1, 1),
+        "char" => (.Char, 0, ANY),
+        "concat" => (.Concat, 1, ANY),
+        "concat_ws" => (.ConcatWs, 2, ANY),
+        "glob" => (.Glob, 2, 2),
+        "hex" => (.Hex, 1, 1),
+        "instr" => (.Instr, 2, 2),
+        "length" => (.Length, 1, 1),
+        "like" => (.Like, 2, 3),
+        "lower" => (.Lower, 1, 1),
+        "ltrim" => (.LTrim, 1, 2),
+        "max" => (.Max, 2, ANY),
+        "min" => (.Min, 2, ANY),
+        "nullif" => (.NullIf, 2, 2),
+        "octet_length" => (.OctetLength, 1, 1),
+        "quote" => (.Quote, 1, 1),
+        "replace" => (.Replace, 3, 3),
+        "round" => (.Round, 1, 2),
+        "rtrim" => (.RTrim, 1, 2),
+        "sign" => (.Sign, 1, 1),
+        "substr" | "substring" => (.Substr, 2, 3),
+        "trim" => (.Trim, 1, 2),
+        "typeof" => (.TypeOf, 1, 1),
+        "unicode" => (.Unicode, 1, 1),
+        "upper" => (.Upper, 1, 1),
+        _ => { return None }
+    }
+    Some(found)
+}
+
+/// The function that SQL calls `name`, for `count` arguments.
+pub fn Function.named(name: Str, count: Int) -> Result<Function, Str> {
+    let Some((function, least, most)) = known(name) else { return Err("no such function: {name}") }
+    if count < least || count > most {
+        return Err("wrong number of arguments to function {name}()")
+    }
+    Ok(function)
+}
+
+/// What the function gives for `values`. `collation` is how it compares
+/// them, if it does.
+pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<Value, Str> {
+    // These have something to say about NULL.
+    match self {
+        .Like | .Glob => {
+            let size = values[0].as_bytes().len()
+            if size > MAX_PATTERN {
+                return Err("LIKE or GLOB pattern too complex")
+            }
+            if values.len() > 2 {
+                let _ = escape_in(values[2])?
+            }
+        }
+        .Char => { return characters(values) }
+        .Concat => { return concat(values, "") }
+        .Quote => { return quote(values[0]) }
+        .TypeOf => { return Ok(.Text(type_name(values[0]))) }
+        .ConcatWs => {
+            let Some(separator) = values[0].as_text()? else { return Ok(.Null) }
+            return concat(values[1..values.len()], separator)
+        }
+        .Hex => { return in_hex(values[0].as_bytes()) }
+        .NullIf => {
+            let same = !values[0].is_null() && values[0].compare(values[1], collation) == 0
+            return Ok(if same { .Null } else { values[0] })
+        }
+        // With nothing to replace, it does not matter if there is nothing to
+        // put there.
+        .Replace if seen(values[1].as_text()?.unwrap_or("NULL")) == "" => {
+            return Ok(match values[0].as_text()? {
+                Some(s) => .Text(s),
+                None => .Null,
+            })
+        }
+        _ => {}
+    }
+    if values.iter().any(fn(v) { v.is_null() }) {
+        return Ok(.Null)
+    }
+    let first = values[0]
+    Ok(match self {
+        .Abs => match first {
+            .Integer(n) if n == LEAST => { return Err("integer overflow") }
+            .Integer(n) => .Integer(n.abs()),
+            _ => .Real(first.as_float().abs()),
+        },
+        .Max => extreme(values, 1, collation),
+        .Min => extreme(values, -1, collation),
+        .OctetLength => .Integer(first.as_bytes().len()),
+        .Length => match first {
+            .Blob(b) => .Integer(b.len()),
+            _ => .Integer(seen(first.text()).char_len()),
+        },
+        .Round => {
+            let places = if values.len() > 1 { values[1].as_int() } else { 0 }
+            .Real(round_to(first.as_float(), max(0, min(places, 30))))
+        }
+        .Sign => match first.with_affinity(.Numeric) {
+            .Integer(n) => .Integer(if n > 0 { 1 } else if n < 0 { -1 } else { 0 }),
+            .Real(x) => .Integer(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
+            _ => .Null,
+        },
+        .Instr => instr(whole: first, part: values[1])?,
+        .Substr => substr(values)?,
+        _ => {
+            var texts = []
+            for value in values {
+                texts.push(value.as_text()?.unwrap_or(""))
+            }
+            self.of_text(texts)?
+        }
+    })
+}
+
+/// What it gives for text.
+fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
+    let first = texts[0]
+    let removed = texts.get(1).unwrap_or(" ")
+    Ok(match self {
+        .Lower => .Text(lower(first)),
+        .Upper => .Text(upper(first)),
+        .Trim => .Text(trim(s: first, removed, start: true, end: true)),
+        .LTrim => .Text(trim(s: first, removed, start: true, end: false)),
+        .RTrim => .Text(trim(s: first, removed, start: false, end: true)),
+        .Replace => replaced(s: first, from: texts[1], to: texts[2])?,
+        .Unicode => if seen(first) == "" { .Null } else { .Integer(int(first.char_at_byte(0))) },
+        // The pattern is first.
+        .Glob => truth(fits(text: seen(texts[1]), pattern: seen(first), .Glob)),
+        _ => {
+            let escape = match texts.get(2) {
+                Some(s) => escape_in(.Text(s))?,
+                None => None,
+            }
+            truth(fits(text: seen(texts[1]), pattern: seen(first), .Like { escape }))
+        }
+    })
+}
+
+/// The most bytes of a pattern.
+let MAX_PATTERN = 50_000
+
+/// The character that is all of `value`; None for NULL.
+fn escape_in(value: Value) -> Result<Option<Char>, Str> {
+    let Some(text) = value.as_text()? else { return Ok(None) }
+    let escape = seen(text)
+    if escape == "" || escape.char_at_byte(0).len_utf8() != escape.byte_len() {
+        return Err("ESCAPE expression must be a single character")
+    }
+    Ok(Some(escape.char_at_byte(0)))
+}
+
+fn type_name(value: Value) -> Str {
+    match value {
+        .Null => "null",
+        .Integer(_) => "integer",
+        .Real(_) => "real",
+        .Text(_) => "text",
+        .Blob(_) => "blob",
+    }
+}
+
+/// The text of the characters with the code points `values`.
+fn characters(values: List<Value>) -> Result<Value, Str> {
+    let text = StrBuilder()
+    for value in values {
+        let code = value.as_int()
+        if code >= 0xd800 && code <= 0xdfff {
+            return Err("{code} is half of a character, which text here cannot have")
+        }
+        text.push_char(char(if code >= 0 && code <= 0x10ffff { code } else { 0xfffd }))
+    }
+    Ok(.Text(text.to_str()))
+}
+
+/// The text of `values` with `separator` between them, without NULLs.
+fn concat(values: List<Value>, separator: Str) -> Result<Value, Str> {
+    var all: Option<Str> = None
+    for value in values {
+        if let Some(text) = value.as_text()? {
+            all = Some(match all {
+                Some(before) => joined(joined(before, separator)?, text)?,
+                None => text,
+            })
+        }
+    }
+    Ok(.Text(all.unwrap_or("")))
+}
+
+fn in_hex(b: Bytes) -> Result<Value, Str> {
+    if b.len() > MAX_SIZE / 2 {
+        return too_big()
+    }
+    Ok(.Text(upper(b.hex())))
+}
+
+/// The value as SQL has it in a statement.
+fn quote(value: Value) -> Result<Value, Str> {
+    match value {
+        .Null => Ok(.Text("NULL")),
+        .Text(s) => {
+            let .Text(quoted) = replaced(s: seen(s), from: "'", to: "''")? else { return Ok(.Null) }
+            Ok(.Text(joined(joined("'", quoted)?, "'")?))
+        }
+        .Blob(b) => {
+            if b.len() > MAX_SIZE / 2 - 2 {
+                return too_big()
+            }
+            Ok(.Text("X'{upper(b.hex())}'"))
+        }
+        // No number that is written gives the text `Inf`.
+        .Real(x) if x.abs() == 1.0 / 0.0 => Ok(.Text(if x > 0.0 { "9.0e+999" } else { "-9.0e+999" })),
+        _ => Ok(.Text(value.text())),
+    }
+}
+
+/// The greatest of `values` if `sign` is 1, or the least if it is -1. Of
+/// equal ones it is the first of the greatest but, as in SQLite, the last of
+/// the least.
+fn extreme(values: List<Value>, sign: Int, collation: Collation) -> Value {
+    var best = values[0]
+    for value in values {
+        let by = value.compare(best, collation) * sign
+        if by > 0 || (by == 0 && sign < 0) {
+            best = value
+        }
+    }
+    best
+}
+
+/// `s` up to the first NUL. Some functions only see that much of it, and
+/// others all of it.
+fn seen(s: Str) -> Str {
+    match s.byte_find("\0") {
+        Some(end) => s.byte_slice(start: 0, end: end),
+        None => s,
+    }
+}
+
+/// Where in `whole` `part` is, counted from 1 in characters, or in bytes if
+/// both are BLOBs; 0 if it is not there.
+fn instr(whole: Value, part: Value) -> Result<Value, Str> {
+    if let (.Blob(a), .Blob(b)) = (whole, part) {
+        for at in 0..max(a.len() - b.len() + 1, 0) {
+            if a[at..at + b.len()] == b {
+                return Ok(.Integer(at + 1))
+            }
+        }
+        return Ok(.Integer(0))
+    }
+    let text = whole.as_text()?.unwrap_or("")
+    Ok(.Integer(match text.find(part.as_text()?.unwrap_or("")) {
+        Some(at) => at + 1,
+        None => 0,
+    }))
+}
+
+/// a + b, or the Int nearest to it.
+fn plus(a: Int, b: Int) -> Int symmetric(a, b) {
+    if b > 0 && a > MOST - b {
+        MOST
+    } else if b < 0 && a < LEAST - b {
+        LEAST
+    } else {
+        a + b
+    }
+}
+
+/// The part of a value from a place on, counted from 1, or from the end if
+/// it is less than 0: so many characters, or so many before it if that is
+/// less than 0. A place before the start counts too, with nothing there.
+fn substr(values: List<Value>) -> Result<Value, Str> {
+    let whole = values[0]
+    let place = values[1].as_int()
+    let text = match whole {
+        .Blob(_) => "",
+        _ => seen(whole.text()),
+    }
+    let size = match whole {
+        .Blob(b) => b.len(),
+        _ => text.char_len(),
+    }
+    let from = if place < 0 { size + 1 + place } else { place }
+    // The other end, or nothing for all the rest.
+    let other = if values.len() > 2 { plus(from, values[2].as_int()) } else { MOST }
+    let start = max(1, min(from, other))
+    let end = min(size + 1, max(from, other))
+    if start >= end {
+        return Ok(match whole {
+            .Blob(_) => .Blob(bytes(0)),
+            _ => .Text(""),
+        })
+    }
+    Ok(match whole {
+        .Blob(b) => .Blob(b[start - 1..end - 1]),
+        _ => .Text(text.substring(start: start - 1, end: end - 1)),
+    })
+}
+
+/// `s` without the characters of `removed` at its start, its end or both.
+fn trim(s: Str, removed: Str, start: Bool, end: Bool) -> Str {
+    let gone = Set.from(seen(removed).chars())
+    let chars = list(s)
+    var from = 0
+    var to = chars.len()
+    while start && from < to && gone.contains(chars[from]) {
+        from += 1
+    }
+    while end && to > from && gone.contains(chars[to - 1]) {
+        to -= 1
+    }
+    s.substring(start: from, end: to)
+}
+
+/// `s` with `to` in place of each `from`.
+fn replaced(s: Str, from: Str, to: Str) -> Result<Value, Str> {
+    if from == "" {
+        return Ok(.Text(s))
+    }
+    let parts = s.split(from)
+    let size = s.byte_len() + (parts.len() - 1) * (to.byte_len() - from.byte_len())
+    if size > MAX_SIZE {
+        return too_big()
+    }
+    Ok(.Text(parts.join(to)))
+}
+
+fn call(name: Str, values: List<Value>) -> Result<Value, Str> {
+    Function.named(name, values.len())?.call(values, .Binary)
+}
+
+test "parts of text" {
+    for (place, count, part) in [(2, 3, "ell"), (0, 3, "he"), (2, -1, "h"), (-10, 7, "he"), (2, -5, "h"), (-3, 99, "llo"), (9, 1, "")] {
+        assert_eq(call("substr", [.Text("hello"), .Integer(place), .Integer(count)]), Ok(.Text(part)))
+    }
+    assert_eq(call("substr", [.Text("æbc"), .Integer(-2)]), Ok(.Text("bc")))
+    assert_eq(call("substr", [.Blob(bytes("abc")), .Integer(2)]), Ok(.Blob(bytes("bc"))))
+    assert_eq(call("substr", [.Text("abc"), .Integer(LEAST), .Integer(MOST)]), Ok(.Text("ab")))
+    assert_eq(call("trim", [.Text("xaxbx"), .Text("xy")]), Ok(.Text("axb")))
+    assert_eq(call("instr", [.Text("æb"), .Text("b")]), Ok(.Integer(2)))
+    assert_eq(call("instr", [.Blob(bytes("æ")), .Blob(bytes([u8(0xa6)]))]), Ok(.Integer(2)))
+}
+
+test "text that would be too big is an error" {
+    let big = Value.Text(bytes(1_000_000).utf8().unwrap_or(""))
+    assert(call("concat", [big, big]) is Err(_), "concat")
+    assert(call("hex", [big]) is Err(_), "hex")
+    var letters = bytes(1000)
+    for i in 0..letters.len() {
+        letters[i] = 'a'
+    }
+    let many = Value.Text(letters.utf8().unwrap_or(""))
+    assert(call("replace", [many, .Text("a"), many]) is Ok(_), "it fits")
+    assert(call("replace", [many, .Text("a"), .Text("{many.text()}{many.text()}")]) is Err(_), "replace")
+    assert(call("quote", [big]) is Ok(_), "it fits")
+}

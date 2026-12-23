@@ -229,7 +229,7 @@ test "names go to UTF-16 and back" {
 
 test "what cannot be a name" {
     for bad in ["", ".", "..", "a.", "a ", " a", "a:b", "a/b", "tab\t", bytes(256).hex().substring(start: 0, end: 256)] {
-        assert_eq(check_name(bad).is_err(), true)
+        assert(check_name(bad) is Err(_), "{bad} is no name")
     }
     assert_eq(check_name(bytes(256).hex().substring(start: 0, end: 255)), Ok(nil))
     assert_eq(check_name(".a b.c+[d]"), Ok(nil))

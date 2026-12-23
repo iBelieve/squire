@@ -287,3 +287,19 @@ fn read(kept: Kept) -> Result<Nil, Str> {
 }
 let kept = Kept { items: [] }
 print(await read(kept), kept.items)
+---
+// insert, set_bytes and x[i] op= leave another name's list as it was.
+class Both {
+    var xs: List<Int>
+    var raw: Bytes
+}
+let both = Both { xs: [1, 2], raw: bytes("abcd") }
+let (xs, raw) = (both.xs, both.raw)
+both.xs.insert(1, 7)
+both.raw.set_bytes(1, bytes("XY"))
+print(xs, both.xs, raw.utf8(), both.raw.utf8())
+let (more, rest) = (both.xs, both.raw)
+both.xs[0] += 5
+both.raw[0] += 1
+both.xs.insert(4, 9)
+print(more, both.xs, rest.utf8(), both.raw.utf8())

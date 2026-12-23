@@ -157,7 +157,7 @@ fn NewFile<D>.send(self) -> Result<Nil, Str> {
     var clusters = []
     while clusters.len() * size < data.len() {
         let cluster = volume.table.take(self.last)?
-        if self.first == None {
+        if self.first is None {
             self.first = Some(cluster)
         }
         self.last = Some(cluster)
@@ -207,7 +207,7 @@ pub fn NewFile<D>.save(self, path: Str) -> Result<Nil, Str> {
 fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
     let volume = self.volume
     let place = volume.place(path)?
-    if place.found == None {
+    if place.found is None {
         check_name(place.name)?
     } else if place.entry()?.kind == .Folder {
         return Err("'{path}' is a folder")
@@ -230,13 +230,13 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
 /// Make the empty folder `path`, in one that is there.
 pub fn Volume<D>.create_folder(self, path: Str) -> Result<Nil, Str> {
     let place = self.place(path)?
-    if place.found != None {
+    if place.found is Some(_) {
         return Err("there is something named '{place.name}' already")
     }
     check_name(place.name)?
     let cluster = self.table.take(None)?
     let made = self.fill_folder(cluster, place)
-    if made.is_err() {
+    if made is Err(_) {
         self.free_unsaved(cluster)?
     }
     made
@@ -245,7 +245,7 @@ pub fn Volume<D>.create_folder(self, path: Str) -> Result<Nil, Str> {
 /// Free the clusters from `first` on, of what is in no folder after an
 /// error. If it was the disk that failed, nothing more can be done.
 fn Volume<D>.free_unsaved(self, first: Int) -> Result<Nil, Str> {
-    if self.disk.check().is_err() { Ok(nil) } else { self.free(first) }
+    if self.disk.check() is Err(_) { Ok(nil) } else { self.free(first) }
 }
 
 fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str> {
