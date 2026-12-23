@@ -1,5 +1,6 @@
-//! Streams between components written in Squire, over kernel links: one
-//! writes them, one changes them on the way, and one reads them.
+//! Kernel links between components written in Squire: streams that one
+//! writes, one changes on the way, and one reads; and several components that
+//! provide one interface to another.
 
 use squire_link::{Callee, Cleanups, Links};
 use squire_sched::{Clock, Handle, Scheduler};
@@ -136,6 +137,105 @@ fn tens(parts: U32, at: U32) -> Stream<Bytes, Str> {
 }
 "#;
 
+const FILES: &str = r#"package test:files@0.1.0
+
+interface Folders {
+    record Entry { name: Str, size: U32 }
+
+    resource Folder
+    fn Folder.entries(self) -> List<Entry>
+    fn Folder.read(self, name: Str) -> Stream<Bytes, Str>
+    /// Move everything in `other` here.
+    fn Folder.take(self, own other: Folder) -> Result<U32, Str>
+}
+
+interface Volumes {
+    enum VolumeState { Ready, Locked { why: Str } }
+
+    fn open(path: Str) -> Result<Folder, Str>
+    fn state(all: Bool = false) -> VolumeState
+    fn largest() -> Option<Entry>
+    async fn wait(turns: U32) -> U32
+}
+"#;
+
+/// A file system whose files hold its name.
+fn file_system(name: &str) -> String {
+    let size = name.len();
+    format!(
+        r#"package test:{name}@0.1.0
+
+fn contents(there: Bool, name: Str) -> Stream<Bytes, Str> {{
+    if !there {{ Err("no {{name}}")? }}
+    yield bytes("{name}")
+}}
+
+provide test:files/Folders {{
+    resource Folder {{ var files: List<Str> }}
+    fn Folder.entries(self) -> List<Entry> {{
+        self.files.iter().map(fn(name) {{ Entry {{ name, size: u32({size}) }} }}).to_list()
+    }}
+    fn Folder.read(self, name: Str) -> Stream<Bytes, Str> {{ contents(self.files.contains(name), name) }}
+    fn Folder.take(self, own other: Folder) -> Result<U32, Str> {{
+        self.files = self.files + other.files
+        Ok(u32(self.files.len()))
+    }}
+}}
+
+provide test:files/Volumes {{
+    fn open(path: Str) -> Result<Folder, Str> {{
+        if path == "none" {{ return Err("no none") }}
+        Ok(Folder {{ files: [path] }})
+    }}
+    fn state(all: Bool) -> VolumeState {{ if all {{ .Locked {{ why: "{name}" }} }} else {{ .Ready }} }}
+    fn largest() -> Option<Entry> {{ Some(Entry {{ name: "big", size: u32({size}) }}) }}
+    fn wait(turns: U32) -> U32 {{
+        for _ in 0..int(turns) {{ await yield_now() }}
+        turns
+    }}
+}}
+"#
+    )
+}
+
+const USER: &str = r#"package test:reader@0.1.0
+
+use every test:files/Volumes as Volume
+
+provide Reader {
+    fn names() -> Str {
+        var names = []
+        for volume in Volume.providers() { names.push(volume.provider_name()) }
+        names.join(" ")
+    }
+
+    /// A line for each provider, of what it says.
+    fn look(path: Str) -> Result<Str, Str> {
+        var lines = []
+        for volume in Volume.providers() {
+            let folder = volume.open(path)?
+            var text = ""
+            for await part? in await folder.read(path) {
+                text += part.utf8().ok_or("not text")?
+            }
+            let sizes = folder.entries().iter().map(fn(e) { "{e.name} {e.size}" }).to_list().join(",")
+            let state = match volume.state(all: true) { .Ready => "ready", .Locked { why } => "locked {why}" }
+            let ready = volume.state() == .Ready
+            let largest = match volume.largest() { Some(e) => "{e.name} {e.size}", None => "none" }
+            lines.push("{text}: {sizes}; {state}; {ready}; {largest}; {await volume.wait(u32(3))}")
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Give a folder of number `from` to one of number `to`.
+    fn give(from: U32, to: U32) -> Result<U32, Str> {
+        let volumes = Volume.providers()
+        let given = volumes[int(from)].open("a")?
+        volumes[int(to)].open("b")?.take(given)
+    }
+}
+"#;
+
 struct HostClock(Instant);
 
 impl Clock for HostClock {
@@ -163,6 +263,13 @@ struct Build {
 }
 
 impl Build {
+    fn new() -> Build {
+        Build {
+            engine: Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap(),
+            wit: Vec::new(),
+        }
+    }
+
     fn component(&mut self, name: &str, source: &str) -> Component {
         let squire = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
         let wit: Vec<&Path> = std::iter::once(&squire).chain(&self.wit).map(|p| &**p).collect();
@@ -172,8 +279,10 @@ impl Build {
         let wasm =
             lang::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("{name}: {e}"));
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{name}.wit", std::process::id()));
-        std::fs::write(&path, file.wit.expect("it defines a contract")).unwrap();
-        self.wit.push(path);
+        if let Some(wit) = file.wit {
+            std::fs::write(&path, wit).unwrap();
+            self.wit.push(path);
+        }
         Component::new(&self.engine, wasm).unwrap()
     }
 }
@@ -253,11 +362,8 @@ impl Reader {
 
 #[test]
 fn squire_components_stream_over_links() {
-    let engine = Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
-    let mut build = Build {
-        engine: engine.clone(),
-        wit: Vec::new(),
-    };
+    let mut build = Build::new();
+    let engine = build.engine.clone();
     let source = build.component("source", SOURCE);
     let middle = build.component("middle", MIDDLE);
     let reader = build.component("reader", READER);
@@ -293,6 +399,68 @@ fn squire_components_stream_over_links() {
             assert_eq!(got, given);
             let got: String = reader.call("pass", (parts, at)).await?;
             assert_eq!(got, passed);
+        }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn a_squire_component_uses_every_provider() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    build.component("files", FILES);
+    let systems = ["fat", "store"].map(|name| (name, build.component(name, &file_system(name))));
+    let user = build.component("user", USER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        const FOLDERS: &str = "test:files/folders@0.1.0";
+        let import = user.component_type();
+        let import = import.get_import(&engine, "volume").expect("the import");
+        assert_eq!(import.external_id, Some("every test:files/volumes@0.1.0"));
+        for count in 0..=2 {
+            let mut linker = Linker::new(&engine);
+            let cleanups = Cleanups::default();
+            let mut links = Links::new(scheduler.clone(), cleanups.clone());
+            let mut providers = Vec::new();
+            for (name, component) in &systems[..count] {
+                let callee = callee(&scheduler, &engine, name, component, &[]).await?;
+                providers.push((name.to_string(), links.add(callee)));
+            }
+            let ids: Vec<_> = providers.iter().map(|&(_, id)| id).collect();
+            let get: squire_link::GetLinks<Data> = |data| &mut data.links;
+            links.link_shared(&mut linker, &user, FOLDERS, &ids, get)?;
+            let volumes = "test:files/volumes@0.1.0";
+            links.link_shared(&mut linker, &user, volumes, &ids, get)?;
+            links.link_every(&mut linker, &user, "volume", volumes, &providers, get)?;
+            let mut store = Store::new(
+                &engine,
+                Data {
+                    links,
+                    _cleanups: cleanups,
+                },
+            );
+            store.set_epoch_deadline(u64::MAX);
+            let instance = linker.instantiate_async(&mut store, &user).await?;
+            let mut user = Reader { store, instance };
+            type Text = std::result::Result<String, String>;
+            type Number = std::result::Result<u32, String>;
+            let names: String = user.call("names", ()).await?;
+            assert_eq!(names, ["", "fat", "fat store"][count]);
+            let lines = [
+                "fat: x 3; locked fat; true; big 3; 3",
+                "store: x 5; locked store; true; big 5; 3",
+            ];
+            let look: Text = user.call("look", ("x",)).await?;
+            assert_eq!(look, Ok(lines[..count].join("\n")));
+            if count < 2 {
+                continue;
+            }
+            let look: Text = user.call("look", ("none",)).await?;
+            assert_eq!(look, Err("no none".into()));
+            let given: Number = user.call("give", (1u32, 1u32)).await?;
+            assert_eq!(given, Ok(2));
+            let given: Number = user.call("give", (0u32, 1u32)).await?;
+            assert_eq!(given, Err("it was given a resource of another provider".into()));
         }
         Ok(())
     };
