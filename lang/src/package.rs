@@ -314,6 +314,9 @@ pub struct Read {
     pub fakes: Vec<Faked>,
     /// Whether the files have fakes, whatever it was read for.
     pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on, in their order: the name of
+    /// each there, and its name in `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// A fake whose code is in a [`Read`]'s block.
@@ -386,6 +389,17 @@ impl Source {
     /// Whether it is a package that is a library.
     pub fn is_library(&self) -> bool {
         self.library
+    }
+
+    /// The package's manifest, if it is one.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        Some(&self.packages.first()?.manifest)
+    }
+
+    /// The path of each of the program's own files, the root's first.
+    pub fn own_files(&self) -> impl Iterator<Item = &str> {
+        let own = self.files.iter().filter(|file| file.package == 0);
+        own.map(|file| file.path.as_str())
     }
 
     /// The root file's path, if it was read from disk.
@@ -539,6 +553,7 @@ impl Source {
                 .collect(),
             fakes: program.fakes,
             has_fakes: program.has_fakes,
+            passed_on: program.passed_on,
         })
     }
 

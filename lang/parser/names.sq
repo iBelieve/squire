@@ -30,6 +30,10 @@ record Meaning {
 /// is in, which is all that can call it.
 pub record Private { name: Str, file: Int }
 
+/// What a library's root passes on with `pub use`: its name there, and in the
+/// whole program.
+pub record Passed { name: Str, global: Str }
+
 /// The names of all the files.
 pub class Modules {
     sources: Sources,
@@ -145,6 +149,21 @@ fn own_name(name: Str) -> Str {
 pub fn Modules.order(self) -> List<Int> { list(self.order) }
 
 pub fn Modules.private_methods(self) -> List<Private> { list(self.private) }
+
+/// What the root's `pub use` lines pass on, in their order. Only of names with
+/// no problems.
+pub fn Modules.passed_on(self) -> List<Passed> {
+    var passed: List<Passed> = []
+    for one in self.files[0].header.items {
+        if one.public {
+            for used in one.names {
+                let name = used.alias.unwrap_or(used.name)
+                passed.push(Passed { name, global: self.scopes[0][name].global })
+            }
+        }
+    }
+    passed
+}
 
 /// Everything wrong with the names, once each, in order.
 pub fn Modules.problems(self) -> List<Problem> {

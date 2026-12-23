@@ -155,6 +155,15 @@ test "a program has its fakes only for its tests" {
     assert_eq((without.fakes.len(), without.has_fakes, defined(without).join(" ")), (0, true, "y a go"))
 }
 
+test "a library's root passes on what its pub use lines name" {
+    let files = [
+        (0, "", "pub use @/m/{{f, R as S}}\nuse @/m/g\npub fn h() {{ g() }}\n"),
+        (0, "m", "pub fn f() {{}}\npub fn g() {{}}\npub record R {{}}\n"),
+    ]
+    let passed = program_of(files, library: true)?.passed_on
+    assert_eq(passed.iter().map(fn(p) { (p.name, p.global) }).to_list(), [("f", "m/f"), ("S", "m/R")])
+}
+
 test "what names in types and definitions mean" {
     for (code, expected) in [
         ("pub record S {{ r: R, s: List<S> }}", "m/S r m/R s List"),
