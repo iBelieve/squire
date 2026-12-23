@@ -65,7 +65,24 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## Regular expressions (`lib/regex`)
+
+- Use it: nothing in the system does yet. The shell could search files with it.
+- Find groups faster. Finding a match takes about 11 ns for each byte of text, but its groups about 500 ns for each byte of the match.
+- Look for a pattern's fixed text first, many bytes at a time. Rust's crate does, and is up to 200 times as fast where it can.
+- Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
+- Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
+- Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.
+- Allow more than 50 groups in each other, once the interpreter allows deeper calls.
+
 ## Language
+
+- Add strings without escapes, such as `r"\d{4}"`. Patterns for `lib/regex` have to double each `\`, `{` and `}` now.
+- Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
+- Let a `var` take a list without a copy if the code only gives it other lists, and never changes the one it has.
+- Make a list of `n` equal items, as `bytes(n)` does for Bytes. Now it is `(0..n).iter().map(fn(_) { 0 }).to_list()`.
+- Give the number of an enum's case, so that a list can have an item for each.
+- Let `.Edge` get its enum from the other arms of an `if` or `match`, as in `if at_end { .Edge } else { side_of(b) }`. The variable needs a type now.
 
 - Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.

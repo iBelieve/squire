@@ -1,0 +1,39 @@
+// Regular expressions:
+//
+//     let date = Regex.parse("(?<year>\\d{{4}})-(\\d\\d)")?
+//     if let Some(found) = date.groups("on 2026-12-23") {
+//         print("month {found.text_of(2)} of {found.text_of(1)}")
+//     }
+//     for found in date.find_all(text) {
+//         print("{found.text} at byte {found.start}")
+//     }
+//     date.replace(text, fn(found) { "{found.text_of(2)}/{found.text_of(1)}" })
+//
+// No pattern is slow: finding it once takes at most its length times that of
+// the text, also if someone else wrote them. Usually, each byte of the text
+// takes one look into a table.
+//
+// Patterns are written, and find what they do, as in Rust's regex crate:
+//
+//     .              any character but a newline
+//     [a-z_] [^a]    one of some characters, or one of all others
+//     \d \s \w       a digit, a space, or a letter, digit or _
+//     \D \S \W       any other character
+//     [[:alpha:]]    the ASCII classes, in a class
+//     \n \. \u{e9}   a character by its name, its number or itself
+//     ab a|b         one after another, or the first of these that fits
+//     a* a+ a?       as often as it fits. With a ? after it, as few as it does
+//     a{2} a{2,} a{2,5}
+//     (a) (?<x>a)    a group, which can have a name
+//     (?:a)          one that is not kept
+//     ^ $ \A \z      the start and the end of the text
+//     \b \B          the edge of a word, or any other place
+//     (?i) (?i:a)    up to the end of the group: letters in any case. With m,
+//                    ^ and $ are at the ends of lines, and with s, . is a
+//                    newline too. (?-i) ends it.
+//
+// Letters, digits, spaces and words are ASCII ones only, where the crate has
+// all of Unicode's, and `(?i)` changes no others. What is not there is an
+// error that says so: looking ahead and behind, \1, \p{..}, and classes in
+// classes. The first two would make some patterns slow.
+pub use @/regex/{Groups, Match, Regex, escape}

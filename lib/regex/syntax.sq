@@ -1,0 +1,490 @@
+// Patterns: what they mean, and how to read one.
+use @/spans/{Span, all_but, any_case, from_to, one, tidy}
+
+pub enum Node {
+    /// One character of these.
+    Set(List<Span>),
+    /// No text, at a place like this.
+    Place(Place),
+    /// What a group with a number found.
+    Group { number: GroupNumber, of: Node },
+    /// `greedy` ones try more first.
+    Repeat { of: Node, least: Int, most: Option<Int>, greedy: Bool },
+    /// One after another; none is the empty text.
+    Sequence(List<Node>),
+    /// The first of these that fits.
+    Either(List<Node>),
+}
+
+/// Groups count from 1, by their `(`. All of the pattern is group 0.
+pub type GroupNumber = Int where self >= 0
+
+/// A place in the text, between two characters or at an end of it.
+pub enum Place { Start, End, LineStart, LineEnd, WordEdge, NotWordEdge }
+
+pub record Pattern {
+    node: Node,
+    /// The names of the groups, by number.
+    names: List<Option<Str>>,
+}
+
+/// How many levels of groups a pattern can have. Each takes some of the
+/// stack.
+let MAX_DEPTH = 50
+
+/// What `(?ims)` changes, up to the end of its group.
+record Flags {
+    any_case: Bool,
+    /// `^` and `$` are at the ends of lines.
+    lines: Bool,
+    /// `.` is a newline too.
+    dot_all: Bool,
+}
+
+class Parser {
+    text: List<Char>,
+    var at: Int,
+    var flags: Flags,
+    var names: List<Option<Str>>,
+    var depth: Int,
+}
+
+/// Read a pattern. An error says what is wrong with it, and where.
+pub fn parse(text: Str) -> Result<Pattern, Str> {
+    let parser = Parser {
+        text: text.chars().to_list(),
+        at: 0,
+        flags: Flags { any_case: false, lines: false, dot_all: false },
+        names: [None],
+        depth: 0,
+    }
+    let read = parser.either()
+    // The first `)` that closes no group ends it.
+    let whole = read.and_then(fn(node) { if parser.peek() == None { Ok(node) } else { Err("this ) closes no group") } })
+    let node = whole.map_err(fn(why) { "character {parser.at + 1} of the pattern: {why}" })?
+    Ok(Pattern { node, names: list(parser.names) })
+}
+
+fn Parser.peek(self) -> Option<Char> { self.text.get(self.at) }
+
+/// Go past the next characters if they are `wanted`.
+fn Parser.skip(self, wanted: Str) -> Bool {
+    let length = wanted.char_len()
+    let fits = wanted.chars().enumerate().all(fn(c) { self.text.get(self.at + c.0) == Some(c.1) })
+    if fits {
+        self.at += length
+    }
+    fits
+}
+
+/// The next character, which `what` has to have.
+fn Parser.next(self, what: Str) -> Result<Char, Str> {
+    let c = self.peek().ok_or("the pattern ends in {what}")?
+    self.at += 1
+    Ok(c)
+}
+
+/// `a|b`, up to the end of the group.
+fn Parser.either(self) -> Result<Node, Str> {
+    var ways = [self.sequence()?]
+    while self.skip("|") {
+        ways.push(self.sequence()?)
+    }
+    Ok(if ways.len() == 1 { ways[0] } else { .Either(ways) })
+}
+
+fn Parser.sequence(self) -> Result<Node, Str> {
+    var parts = []
+    while let Some(c) = self.peek() {
+        if c == '|' || c == ')' {
+            break
+        }
+        // Flags alone, such as `(?i)`, are no part.
+        if let Some(part) = self.part()? {
+            parts.push(self.repeated(part)?)
+        }
+    }
+    Ok(if parts.len() == 1 { parts[0] } else { .Sequence(parts) })
+}
+
+/// What can be repeated.
+fn Parser.part(self) -> Result<Option<Node>, Str> {
+    let flags = self.flags
+    let node: Node = match self.next("a part")? {
+        '(' => return self.group(),
+        '[' => self.set(self.class()?),
+        '.' => .Set(if flags.dot_all { all_but([]) } else { all_but([one('\n')]) }),
+        '^' => .Place(if flags.lines { .LineStart } else { .Start }),
+        '$' => .Place(if flags.lines { .LineEnd } else { .End }),
+        '\\' => self.escape()?,
+        '*' | '+' | '?' | '{' => {
+            self.at -= 1
+            return Err("there is nothing to repeat here. For the character itself, put a \\ before it")
+        }
+        c => self.set([one(c)]),
+    }
+    Ok(Some(node))
+}
+
+fn Parser.set(self, spans: List<Span>) -> Node {
+    .Set(if self.flags.any_case { any_case(spans) } else { tidy(spans) })
+}
+
+/// `part` with what says how often it is there, if anything does.
+fn Parser.repeated(self, part: Node) -> Result<Node, Str> {
+    let Some((least, most)) = self.times()? else { return Ok(part) }
+    let greedy = !self.skip("?")
+    let start = self.at
+    if self.times()? is Some(_) {
+        self.at = start
+        return Err("this repeats what already repeats. If that is right, put the part before it in (?: )")
+    }
+    Ok(.Repeat { of: part, least, most, greedy })
+}
+
+/// `*`, `+`, `?`, `{2}`, `{2,}` or `{2,3}`: how often, at least and at most.
+fn Parser.times(self) -> Result<Option<(Int, Option<Int>)>, Str> {
+    let given = if self.skip("*") {
+        (0, None)
+    } else if self.skip("+") {
+        (1, None)
+    } else if self.skip("?") {
+        (0, Some(1))
+    } else if self.skip("{{") {
+        let least = self.number()?
+        let most = if !self.skip(",") {
+            Some(least)
+        } else if self.peek() == Some('}') {
+            None
+        } else {
+            Some(self.number()?)
+        }
+        if !self.skip("}}") {
+            return Err("a }} is missing here")
+        }
+        if most.unwrap_or(least) < least {
+            return Err("the most times is less than the least")
+        }
+        (least, most)
+    } else {
+        return Ok(None)
+    }
+    Ok(Some(given))
+}
+
+fn Parser.number(self) -> Result<Int, Str> {
+    let start = self.at
+    var number = 0
+    while let Some(c) = self.peek() {
+        if !c.is_ascii_digit() {
+            break
+        }
+        number = number * 10 + int(c) - int('0')
+        // Repeating anything this often is too large in any case.
+        if number > 100_000 {
+            return Err("the number is too large")
+        }
+        self.at += 1
+    }
+    if self.at == start { Err("a number is missing here. For the character {{ itself, write \\{{") } else { Ok(number) }
+}
+
+/// What comes after a `(`. Only flags are no node.
+fn Parser.group(self) -> Result<Option<Node>, Str> {
+    let outer = self.flags
+    var number: Option<GroupNumber> = None
+    if !self.skip("?") {
+        number = Some(GroupNumber(self.names.len()))
+        self.names.push(None)
+    } else if self.skip("P<") || self.peek() == Some('<') && self.skip("<") {
+        number = Some(GroupNumber(self.names.len()))
+        let name = self.name()?
+        self.names.push(Some(name))
+    } else if !self.flags_only()? {
+        return Ok(None)
+    }
+    if self.depth == MAX_DEPTH {
+        return Err("more than {MAX_DEPTH} groups in each other")
+    }
+    self.depth += 1
+    let node = self.either()?
+    self.depth -= 1
+    if !self.skip(")") {
+        return Err("a ) is missing here")
+    }
+    self.flags = outer
+    Ok(Some(match number {
+        Some(n) => .Group { number: n, of: node },
+        None => node,
+    }))
+}
+
+/// The name of a group, and the `>` after it.
+fn Parser.name(self) -> Result<Str, Str> {
+    let name = StrBuilder()
+    while !self.skip(">") {
+        let c = self.next("a group's name")?
+        if c == '=' || c == '!' {
+            return Err("looking behind is not supported")
+        }
+        if !(c.is_ascii_alphabetic() || c == '_' || c.is_ascii_digit() && name.byte_len() > 0) {
+            return Err("a group's name has only letters, digits and _, and starts with no digit")
+        }
+        name.push_char(c)
+    }
+    let found = name.to_str()
+    if found == "" {
+        return Err("the group's name is missing")
+    }
+    if self.names.contains(Some(found)) {
+        return Err("two groups have the name {found}")
+    }
+    Ok(found)
+}
+
+/// Read the flags of `(?i)` or `(?i:`, up to its end. Whether a group
+/// comes after them.
+fn Parser.flags_only(self) -> Result<Bool, Str> {
+    let start = self.at
+    var on = true
+    while true {
+        let c = self.next("a group's flags")?
+        if self.text[start..self.at - 1].contains(c) {
+            return Err("{c} is here twice")
+        }
+        if (c == ':' || c == ')') && self.text[self.at - 2] == '-' || c == ')' && self.at == start + 1 {
+            return Err("a flag is missing: those are i, m and s")
+        }
+        match c {
+            'i' => { self.flags = Flags { any_case: on, ..self.flags } }
+            'm' => { self.flags = Flags { lines: on, ..self.flags } }
+            's' => { self.flags = Flags { dot_all: on, ..self.flags } }
+            '-' => { on = false }
+            ':' => return Ok(true),
+            ')' => return Ok(false),
+            '=' | '!' => return Err("looking ahead is not supported"),
+            _ => return Err("{c} is no flag: those are i, m and s"),
+        }
+    }
+}
+
+/// What comes after a `\` outside of a class.
+fn Parser.escape(self) -> Result<Node, Str> {
+    let place: Place = match self.peek() {
+        Some('A') => .Start,
+        Some('z') => .End,
+        Some('b') => .WordEdge,
+        Some('B') => .NotWordEdge,
+        _ => return Ok(self.set(self.escaped()?)),
+    }
+    self.at += 1
+    if self.peek() == Some('{') {
+        return Err("this place in a word is not supported. For the character {{ itself, write \\{{")
+    }
+    Ok(.Place(place))
+}
+
+/// The characters that what comes after a `\` means, in a class or not.
+fn Parser.escaped(self) -> Result<List<Span>, Str> {
+    let c = self.next("a \\")?
+    if let Some(spans) = kind(c.to_ascii_lowercase()) {
+        return Ok(if c.is_ascii_uppercase() { all_but(spans) } else { spans })
+    }
+    let meant = match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'a' => char(7),
+        'v' => char(11),
+        'f' => char(12),
+        'x' => self.code(2)?,
+        'u' => self.code(4)?,
+        '1'..='9' => return Err("\\{c}, what a group found before, is not supported"),
+        'p' | 'P' => return Err("\\{c}, the kinds of Unicode characters, is not supported"),
+        '<' | '>' => return Err("\\{c} is not supported. For the character {c}, leave out the \\"),
+        _ if c > ' ' && c <= '~' && !c.is_ascii_alphanumeric() => c,
+        _ => return Err("\\{c} means nothing"),
+    }
+    Ok([one(meant)])
+}
+
+/// The characters of `\d`, `\s` and `\w`.
+fn kind(c: Char) -> Option<List<Span>> {
+    let digits = from_to(low: '0', high: '9')
+    match c {
+        'd' => Some([digits]),
+        's' => Some([Span { low: 9, high: 13 }, one(' ')]),
+        'w' => Some([digits, from_to(low: 'A', high: 'Z'), one('_'), from_to(low: 'a', high: 'z')]),
+        _ => None,
+    }
+}
+
+/// The character with a number of `digits` hexadecimal digits, or of any
+/// in braces.
+fn Parser.code(self, digits: Int) -> Result<Char, Str> {
+    let braces = self.skip("{{")
+    var number = 0
+    var count = 0
+    while if braces { !self.skip("}}") } else { count < digits } {
+        let c = self.next("a character's number")?
+        if !c.is_ascii_hexdigit() {
+            return Err("{c} is no hexadecimal digit")
+        }
+        number = number * 16 + if c.is_ascii_digit() { int(c) - int('0') } else { int(c.to_ascii_lowercase()) - int('a') + 10 }
+        count += 1
+        if number > 0x10_ffff {
+            return Err("no character has a number this large")
+        }
+    }
+    if count == 0 {
+        return Err("the character's number is missing")
+    }
+    if number >= 0xd800 && number < 0xe000 {
+        return Err("no character has this number")
+    }
+    Ok(char(number))
+}
+
+/// `[a-z_]`, after its `[`.
+fn Parser.class(self) -> Result<List<Span>, Str> {
+    let inverted = self.skip("^")
+    var spans = []
+    // A `]` right at the start is itself, and so are all `-` there.
+    if self.skip("]") {
+        spans.push(one(']'))
+    }
+    while !self.skip("]") {
+        let low = self.member()?
+        if self.peek() == Some('-') && self.text.get(self.at + 1) != Some(']') {
+            self.at += 1
+            spans.push(span_of(low: low, high: self.member()?)?)
+        } else {
+            spans = spans + low
+        }
+    }
+    // In any case first: `(?i)[^a]` is no A either.
+    let all = if self.flags.any_case { any_case(spans) } else { spans }
+    Ok(if inverted { all_but(all) } else { all })
+}
+
+/// The characters from `low` to `high`, each of which has to be one.
+fn span_of(low: List<Span>, high: List<Span>) -> Result<Span, Str> {
+    let ends = low + high
+    if ends.len() != 2 || ends.iter().any(fn(s) { s.low != s.high }) {
+        return Err("a range goes from one character to another. For the character - itself, write \\-")
+    }
+    if ends[0].low > ends[1].low {
+        return Err("the range ends before it starts")
+    }
+    Ok(Span { low: ends[0].low, high: ends[1].low })
+}
+
+/// The next character or kind of characters in a class.
+fn Parser.member(self) -> Result<List<Span>, Str> {
+    if self.skip("[:") {
+        return self.named_class()
+    }
+    match self.next("a class: a ] is missing")? {
+        '\\' => self.escaped(),
+        '[' => Err("a class in a class is not supported. For the character [ itself, write \\["),
+        c => {
+            // Some languages subtract classes and such with these.
+            if (c == '&' || c == '~' || c == '-') && self.peek() == Some(c) {
+                return Err("{c}{c} is not supported. For the character {c} itself, write \\{c}")
+            }
+            Ok([one(c)])
+        }
+    }
+}
+
+/// `[:alpha:]` or `[:^alpha:]`, after its `[:`.
+fn Parser.named_class(self) -> Result<List<Span>, Str> {
+    let inverted = self.skip("^")
+    for (name, ranges) in [
+        ("alnum", "09AZaz"), ("alpha", "AZaz"), ("ascii", "\u{0}\u{7f}"), ("blank", "\t\t  "),
+        ("cntrl", "\u{0}\u{1f}\u{7f}\u{7f}"), ("digit", "09"), ("graph", "!~"), ("lower", "az"),
+        ("print", " ~"), ("punct", "!/:@[`{{~"), ("space", "\t\r  "), ("upper", "AZ"),
+        ("word", "09AZ__az"), ("xdigit", "09AFaf"),
+    ] {
+        if self.skip("{name}:]") {
+            let spans = ranges.chars().chunks(2).map(fn(ends) { from_to(low: ends[0], high: ends[1]) }).to_list()
+            return Ok(if inverted { all_but(spans) } else { spans })
+        }
+    }
+    Err("no class has this name. For the character [ itself, write \\[")
+}
+
+test "patterns that are wrong say why" {
+    for (pattern, at, why) in [
+        ("a)", 2, "this ) closes no group"),
+        ("(a", 3, "a ) is missing here"),
+        ("a|*", 3, "nothing to repeat"),
+        ("a**", 3, "repeats what already repeats"),
+        ("a{{", 3, "a number is missing"),
+        ("a{{2", 4, "a }} is missing"),
+        ("a{{3,2}}", 7, "less than the least"),
+        ("a{{999999}}", 8, "too large"),
+        ("(?<a>)(?<a>)", 12, "two groups have the name a"),
+        ("(?<>)", 5, "name is missing"),
+        ("(?<1>)", 5, "starts with no digit"),
+        ("(?<", 4, "the pattern ends in a group's name"),
+        ("(?=a)", 4, "looking ahead"),
+        ("(?<!a)", 5, "looking behind"),
+        ("(?x)", 4, "x is no flag"),
+        ("(?i--m)", 6, "- is here twice"),
+        ("(?)", 4, "a flag is missing"),
+        ("(?i-:a)", 6, "a flag is missing"),
+        ("[a", 3, "a ] is missing"),
+        ("[b-a]", 5, "ends before it starts"),
+        ("[a-\\d]", 6, "from one character to another"),
+        ("[a[b]]", 4, "a class in a class"),
+        ("[a&&b]", 4, "&& is not supported"),
+        ("[[:nope:]]", 4, "no class has this name"),
+        ("\\", 2, "the pattern ends in a \\"),
+        ("\\1", 3, "a group found before"),
+        ("\\pL", 3, "Unicode"),
+        ("\\<", 3, "leave out"),
+        ("\\y", 3, "\\y means nothing"),
+        ("\\b{{start}}", 3, "place in a word"),
+        ("\\xg0", 4, "g is no hexadecimal digit"),
+        ("\\x{{}}", 5, "number is missing"),
+        ("\\x{{110000}}", 10, "this large"),
+        ("\\ud800", 7, "no character has this number"),
+    ] {
+        match parse(pattern) {
+            Ok(_) => assert(false, "{pattern} is no pattern"),
+            Err(error) => assert(error.starts_with("character {at} of the pattern: ") && error.contains(why), "{pattern}: {error}"),
+        }
+    }
+    let deep = (0..51).iter().map(fn(_) { "(" }).to_list().join("")
+    assert(parse(deep) is Err(_), "51 groups in each other")
+}
+
+/// The characters of a pattern that is one set.
+fn set_of(pattern: Str) -> Result<List<Span>, Str> {
+    match parse(pattern)?.node {
+        .Set(spans) => Ok(spans),
+        _ => Err("{pattern} is no set"),
+    }
+}
+
+test "sets" {
+    let lower = from_to(low: 'a', high: 'z')
+    let digits = from_to(low: '0', high: '9')
+    for (pattern, spans) in [
+        ("[]a-]", [one('-'), one(']'), one('a')]),
+        ("[^]\\x01-\\u{{10FFFF}}]", [Span { low: 0, high: 0 }]),
+        ("[[:lower:]\\d]", [digits, lower]),
+        ("[^[:^digit:]]", [digits]),
+        ("(?i)k", [one('K'), one('k')]),
+        ("(?i:[^\\x00-JL-\\x{{10ffff}}])", []),
+        ("(?s).", all_but([])),
+        ("\\u0041", [one('A')]),
+        ("\\.", [one('.')]),
+    ] {
+        assert(set_of(pattern)? == spans, "{pattern}: {set_of(pattern)?}")
+    }
+    assert_eq(set_of("\\W")?, all_but(set_of("[\\w]")?))
+    assert_eq(set_of("[\\n\\r\\t\\v\\f ]")?, set_of("\\s")?)
+    assert_eq(set_of("\\a")?, [Span { low: 7, high: 7 }])
+}

@@ -1,0 +1,167 @@
+// Sets of characters, and the bytes they are in UTF-8.
+
+/// The characters from `low` to `high`, by their numbers.
+pub record Span { low: Int, high: Int } where 0 <= low && low <= high && high <= LAST
+
+/// The last character there is.
+pub let LAST = 0x10_ffff
+
+/// The numbers from here up to 0xdfff are of no character.
+let SURROGATES = 0xd800
+
+pub fn one(c: Char) -> Span { Span { low: int(c), high: int(c) } }
+
+pub fn from_to(low: Char, high: Char) -> Span
+    requires low <= high
+{
+    Span { low: int(low), high: int(high) }
+}
+
+/// The same characters, in order, with as few spans as it takes.
+pub fn tidy(spans: List<Span>) -> List<Span>
+    ensures result.len() <= spans.len()
+{
+    var out: List<Span> = []
+    for span in spans.sort_by(fn(s) { s.low }) {
+        match out.last() {
+            Some(before) if span.low <= before.high + 1 => {
+                out[out.len() - 1] = Span { low: before.low, high: max(before.high, span.high) }
+            }
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// All other characters.
+pub fn all_but(spans: List<Span>) -> List<Span> {
+    var out = []
+    var next = 0
+    for span in tidy(spans) {
+        if next < span.low {
+            out.push(Span { low: next, high: span.low - 1 })
+        }
+        next = span.high + 1
+    }
+    if next <= LAST {
+        out.push(Span { low: next, high: LAST })
+    }
+    out
+}
+
+/// These characters, and the ASCII letters among them in the other case.
+pub fn any_case(spans: List<Span>) -> List<Span> {
+    var out = list(spans)
+    for (letters, moved) in [(from_to(low: 'a', high: 'z'), -32), (from_to(low: 'A', high: 'Z'), 32)] {
+        for span in spans {
+            let low = max(span.low, letters.low)
+            let high = min(span.high, letters.high)
+            if low <= high {
+                out.push(Span { low: low + moved, high: high + moved })
+            }
+        }
+    }
+    tidy(out)
+}
+
+/// The bytes from `low` to `high`.
+pub record ByteSpan { low: U8, high: U8 }
+
+/// Whether `byte` is in the span. The end of the text, -1, is in none.
+pub fn ByteSpan.has(self, byte: Int) -> Bool { int(self.low) <= byte && byte <= int(self.high) }
+
+/// `span` in UTF-8: a character is in it if its bytes are each in the span
+/// at their place in one of these lists.
+pub fn in_utf8(span: Span) -> List<List<ByteSpan>> {
+    var out = []
+    var rest = [span]
+    while rest.len() > 0 {
+        let part = rest.pop()
+        match cut(part) {
+            // The numbers that are not characters are between the two.
+            Some(at) if at == SURROGATES => {
+                if part.low < at {
+                    rest.push(Span { low: part.low, high: at - 1 })
+                }
+                if part.high > 0xdfff {
+                    rest.push(Span { low: 0xe000, high: part.high })
+                }
+            }
+            Some(at) => {
+                rest.push(Span { low: at, high: part.high })
+                rest.push(Span { low: part.low, high: at - 1 })
+            }
+            None => {
+                let last = encoded(part.high)
+                out.push(encoded(part.low).iter().enumerate().map(fn(b) { ByteSpan { low: b.1, high: last[b.0] } }).to_list())
+            }
+        }
+    }
+    out
+}
+
+/// Where to cut `span` in two, unless the bytes at each place of its
+/// characters are a span, whatever the others are.
+fn cut(span: Span) -> Option<Int> {
+    if span.low < 0xe000 && span.high >= SURROGATES {
+        return Some(SURROGATES)
+    }
+    // The first characters of 2, 3 and 4 bytes.
+    for first in [0x80, 0x800, 0x1_0000] {
+        if span.low < first && first <= span.high {
+            return Some(first)
+        }
+    }
+    if span.high < 0x80 {
+        return None
+    }
+    // Each byte after the first has 6 bits. Where those before them differ,
+    // the bits have to go from all 0 to all 1.
+    for bits in [6, 12, 18] {
+        let size = 1 << bits
+        if span.low / size != span.high / size {
+            if span.low % size != 0 {
+                return Some((span.low / size + 1) * size)
+            }
+            if span.high % size != size - 1 {
+                return Some(span.high / size * size)
+            }
+        }
+    }
+    None
+}
+
+fn encoded(number: Int) -> Bytes { bytes(str(char(number))) }
+
+test "sets are tidy" {
+    let abc = from_to(low: 'a', high: 'c')
+    let de = from_to(low: 'd', high: 'e')
+    assert_eq(tidy([one('x'), de, abc, one('b')]), [from_to(low: 'a', high: 'e'), one('x')])
+    assert_eq(all_but(all_but([abc, one('x')])), [abc, one('x')])
+    assert_eq(all_but([]), [Span { low: 0, high: LAST }])
+    assert_eq(all_but(all_but([])), [])
+    assert_eq(any_case([abc]), [from_to(low: 'A', high: 'C'), abc])
+    assert_eq(any_case([from_to(low: 'Y', high: 'b')]), [from_to(low: 'A', high: 'B'), from_to(low: 'Y', high: 'b'), from_to(low: 'y', high: 'z')])
+}
+
+/// Whether `data` is in one of `sequences`.
+fn holds(sequences: List<List<ByteSpan>>, data: Bytes) -> Bool {
+    sequences.iter().any(fn(spans) {
+        spans.len() == data.len() && data.iter().enumerate().all(fn(b) { spans[b.0].low <= b.1 && b.1 <= spans[b.0].high })
+    })
+}
+
+test "spans in UTF-8 have exactly their characters" {
+    let edges = [0, 0x41, 0x7f, 0x80, 0x7ff, 0x800, 0xfff, 0x1000, 0x20ac, 0xd7ff, 0xe000, 0xffff, 0x1_0000, 0x1_f600, 0x4_0000, LAST]
+    for low in edges {
+        for high in edges {
+            if low <= high {
+                let sequences = in_utf8(Span { low, high })
+                for n in edges {
+                    assert(holds(sequences, encoded(n)) == (low <= n && n <= high), "{n} in {low} to {high}")
+                }
+            }
+        }
+    }
+    assert_eq(in_utf8(Span { low: 0xd800, high: 0xdfff }), [])
+}
