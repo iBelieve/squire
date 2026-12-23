@@ -16,7 +16,7 @@
 // It takes other calls while one waits, each with a connection of its own.
 // So what they share, the connections kept and the places, can change at any
 // `await`, and a call takes what it uses out first.
-use squire:clock/Clock
+use squire:clock/{Clock, Timer}
 use squire:net/Egress
 use http/{Header, Request as Sent, ResponseReader, Url}
 
@@ -163,6 +163,15 @@ fn Places.take(self) -> Result<Place, Str> {
     Ok(Place {})
 }
 
+/// Wait a moment for a place, if all are taken. A body that the app has just
+/// left gives up its place as this component runs next, not at once.
+fn Places.wait(self) {
+    for _ in 0..10 {
+        if self.taken < MAX_OPEN { return nil }
+        await Timer.wait_for(u64(10_000_000))
+    }
+}
+
 fn Place.drop(self) {
     places.taken -= 1
 }
@@ -195,6 +204,7 @@ fn begin(request: Sent, end: U64) -> Result<Exchange, Str> {
     // First, so that a bad request goes nowhere.
     let head = request.head()?
     let url = request.url
+    await places.wait()
     if let Some(connection) = pool.take(url) {
         let exchange = Exchange(request.method, url, Line { connection: connection, place: places.take()? })
         match await exchange.start(head, body: request.body, end) {
@@ -270,23 +280,27 @@ fn Exchange.next(self, end: U64) -> Result<Option<Bytes>, Str> {
 /// Read what comes next from the connection. If that was the end of the
 /// response, or an error, give the connection up.
 fn Exchange.receive(self) -> Result<Nil, Str> {
-    var held = replace(self.line, [])
-    if held.len() == 0 {
+    if self.line.len() == 0 {
         return Err("the response from {self.url.host} broke off before")
     }
-    let line = held.pop()
-    match await line.connection.read() {
-        Ok(more) => self.reader.add(more)?,
+    // The line stays in its field: one put back after each read would make
+    // the old field wait for every open stream to end.
+    let read = match await self.line[0].connection.read() {
+        Ok(more) => self.reader.add(more),
         Err(e) => {
-            self.is_slow = line.connection.is_quiet()
-            return Err(e)
+            self.is_slow = self.line[0].connection.is_quiet()
+            Err(e)
         }
     }
-    if !self.reader.is_done() {
-        self.line = [line]
-    } else if self.is_sent && self.reader.leaves_open() {
+    if read == Ok(nil) && !self.reader.is_done() {
+        return Ok(nil)
+    }
+    var held = replace(self.line, [])
+    read?
+    if self.is_sent && self.reader.leaves_open() {
         // Had not all of the request gone out, the server would read what
         // comes next as the rest of it.
+        let line = held.pop()
         keep(line.connection, self.url, self.reader)
     }
     Ok(nil)
@@ -453,6 +467,28 @@ fake Clock {
         time += tick
         time
     }
+}
+
+fake Timer {
+    // How many bodies the app left give up their places as it waits.
+    var leaving = 0
+    fn wait_for(_ns: U64) {
+        places.taken -= leaving
+        leaving = 0
+    }
+}
+
+test "a request waits a moment for the place of a body just left" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]
+    places.taken = MAX_OPEN
+    match await Http.get("https://example.com/") {
+        Ok(_) => assert(false, "there is no place left"),
+        Err(why) => assert(why.starts_with("{MAX_OPEN} requests"), why),
+    }
+    leaving = 1
+    assert_eq((await Http.get("https://example.com/")?).body, bytes("ok"))
+    assert_eq(places.taken, MAX_OPEN - 1)
+    places.taken = 0
 }
 
 test "get asks for the page and gives the response" {
