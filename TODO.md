@@ -4,7 +4,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## ext4 in Squire (`lib/ext4`)
 
-- Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
+- Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
+- Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
+- Remove files that Linux left without a name after a crash (its orphans), and finish its fast commits. Such a disk needs `e2fsck` before Squire can write to it.
+- Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
