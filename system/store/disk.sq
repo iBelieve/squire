@@ -1,5 +1,5 @@
-// The disk, through the block driver, which is missing on a machine without
-// a disk.
+// The disk: Squire's partition of it, which the disks component serves. It is
+// missing on a machine without a disk.
 use optional squire:block/BlockDevice
 use ext4/{Disk, formatted}
 

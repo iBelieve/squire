@@ -16,22 +16,27 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## FAT in Squire (`lib/fat`)
 
-- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.
-- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Use the room of long names' parts that belong to no file, which a crash can leave. In a root folder of fixed size (FAT12 and FAT16) they take up slots until another system has checked the disk.
 - Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
 - Read exFAT, which SD cards and USB sticks larger than 32 GB have.
-- Say how much room is free.
 - Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
 
 ## Partitions (`lib/disk`)
 
-- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
-- Use the second copy of a GPT when the first is damaged. It is an error now.
-- Make and change partition tables. They can only be read.
+- Make and change partition tables, and repair a GPT of which one copy is damaged. They can only be read, and a program is not told that a copy is damaged.
+- Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
+- Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
 - Use disks with sectors other than 512 bytes.
+
+## Disks (`system/disks`)
+
+- Use more than one disk. The machine can have only one driver for them now.
+- Choose between two partitions for Squire's files. With two, neither is used.
+- Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
 
 ## The store (`system/store`)
 
@@ -45,8 +50,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let programs use it: a service that gives each app its own databases, in unversioned files of the store (`Folder.open_unversioned`).
 - Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- Keep the journal's place on the disk between transactions, as `PRAGMA journal_mode = PERSIST` does. Its first write gives it one each time, which costs four flushes of the disk more.
+- Make an unversioned file from an ordinary one, such as a database that came over SFTP or a snapshot. `cp` keeps the kind of file, and SFTP only makes ordinary ones.
+- Copy an unversioned file as it was at one moment. `cp` and SFTP read it a part at a time, as on Linux, so what is written meanwhile can be in the copy or not. The store could first save what a write is about to change.
 - `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
 - Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
 - Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
@@ -130,19 +138,30 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
-- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
+- Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
+- Correct a real-time clock that is wrong. A machine that has one never asks a time server.
+- Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
+- Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+- Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
+- Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
+- Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
+- Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
 
 ## The shell and SSH
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
-- Show when files changed over `sftp`, which the store knows.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
+
+## CI
+
+- Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

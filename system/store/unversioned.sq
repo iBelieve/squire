@@ -1,0 +1,114 @@
+// Unversioned files, for databases. One changes in place: what is in it is
+// what it holds, without versions or a hash, so a program can change a part
+// of it.
+//
+// Where the file has a place on the disk already, a write goes straight
+// there. Where it has none, the write is a change like all others, which goes
+// through the file system's journal: so a crash never shows what the disk had
+// there before.
+use @/files/{any_file, is_at, make_empty}
+use @/place/Place
+use @/store/{PART, Store}
+use ext4/{Disk, Inode, MAX_READ}
+
+/// The extended attribute that says that a file is unversioned.
+let UNVERSIONED = "user.squire.unversioned"
+
+/// Whether `file` is unversioned.
+pub fn is_unversioned<D: Disk>(store: Store<D>, file: Inode) -> Result<Bool, Str> {
+    Ok(store.volume.attributes(file)?.iter().any(fn(a) { a.name == UNVERSIONED }))
+}
+
+/// Make the unversioned file `place`, empty.
+pub fn create_unversioned<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() { mark(store, make_empty(store, place)?) })
+}
+
+/// Make `file`, which has no versions, unversioned: a change.
+pub fn mark<D: Disk>(store: Store<D>, file: Inode) -> Result<Nil, Str> {
+    store.volume.set_attribute(file, UNVERSIONED, bytes(0))
+}
+
+/// The unversioned file at `place`.
+fn unversioned<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let there = any_file(store, place)?
+    if is_unversioned(store, there)? { Ok(there) } else { Err("that file has versions") }
+}
+
+pub fn unversioned_size<D: Disk>(store: Store<D>, place: Place) -> Result<Int, Str> {
+    Ok(unversioned(store, place)?.size)
+}
+
+/// The `count` bytes from byte `offset` of the file `place`, or fewer where
+/// it ends.
+pub fn read_at<D: Disk>(store: Store<D>, place: Place, offset: Int, count: Int) -> Result<Bytes, Str> {
+    store.volume.read(unversioned(store, place)?, start: offset, count: count)
+}
+
+/// All that `file`, the one at `place`, has, a part at a time. Others can
+/// change it between two parts: it ends where the file did at first, or
+/// where it ends by then.
+pub fn parts<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Stream<Bytes, Str> {
+    var at = 0
+    while at < file.size {
+        if !is_at(store, place, file)? {
+            Err("the file was removed or moved while it was read")?
+        }
+        let part = read_at(store, place, offset: at, count: min(PART, file.size - at))?
+        if part.len() == 0 {
+            break
+        }
+        at += part.len()
+        yield part
+        await yield_now()
+    }
+}
+
+/// How many seconds the date of a file can be behind what was written in it.
+/// Each new date is a change that goes through the journal, which would make
+/// all writes slow.
+let DATE_LAG = 60
+
+/// Write `new` in the file `place` from byte `offset` on.
+pub fn write_at<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes) -> Result<Nil, Str> {
+    let there = unversioned(store, place)?
+    // Callers can send more than Bytes can hold here.
+    if new.len() > MAX_READ {
+        return Err("{new.len()} bytes are too many to write at once: at most 1 MiB")
+    }
+    if offset < 0 || offset > there.size - new.len() {
+        return Err("the file has {there.size} bytes, and not {new.len()} from byte {offset}")
+    }
+    if new.len() > 0 && store.now() - there.modified >= DATE_LAG {
+        // It keeps its size, and gets a new date.
+        resize(store, place, there.size)?
+    }
+    var done = 0
+    while done < new.len() {
+        done += store.volume.overwrite(there, offset + done, new[done..new.len()])?
+        if done < new.len() {
+            let part = new[done..min(done + PART, new.len())]
+            store.change(fn() {
+                let _ = store.volume.write(there, offset + done, part)?
+                Ok(nil)
+            })?
+            done += part.len()
+        }
+    }
+    Ok(nil)
+}
+
+/// Make the file `place` `size` bytes long.
+pub fn resize<D: Disk>(store: Store<D>, place: Place, size: Int) -> Result<Nil, Str> {
+    let there = unversioned(store, place)?
+    store.change(fn() {
+        let _ = store.volume.truncate(there, size)?
+        Ok(nil)
+    })
+}
+
+/// Make all that was written to the file `place` durable.
+pub fn flush<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    let _ = unversioned(store, place)?
+    store.volume.flush()
+}

@@ -1,4 +1,5 @@
 // The shell: the commands behind a prompt (main.sq).
 package: "squire:shell@0.1.0"
 
+library dates { path: "../../lib/dates" }
 library terminal { path: "../../lib/terminal" }

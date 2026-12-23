@@ -24,7 +24,8 @@ interface Files {
         name: Str,
         /// When it last changed, in seconds since 1970: a file when a version
         /// was saved, a folder when a name in it came or went. None if the
-        /// clock did not know the time then.
+        /// clock did not know the time then. That of an unversioned file can
+        /// be up to a minute before its last change.
         modified: Option<U64>,
         /// What the file is like; None for a folder.
         file: Option<FileInfo>,
@@ -35,6 +36,9 @@ interface Files {
         size: U64,
         /// How many versions it has.
         versions: U32,
+        /// Whether it has no versions, and changes in place:
+        /// `open_unversioned` opens it to change it.
+        unversioned: Bool,
     }
 
     /// One version of a file.
@@ -63,8 +67,12 @@ interface Files {
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str>
 
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`.
+    /// `create`. An unversioned one can only be read as a File.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
+
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str>
 
     /// Remove the file, or empty folder, `path`.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
@@ -84,7 +92,12 @@ interface Files {
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
-    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+    ///
+    /// The copy of an unversioned file is one too. It takes the place
+    /// of `copy_path` in one step, which can't be a file with versions, and
+    /// the number returned is 0. The file is copied a part at a time: what is
+    /// written to it meanwhile can be in the copy or not.
+    async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
 
     resource File
 
@@ -93,7 +106,9 @@ interface Files {
 
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong.
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
 
     /// Its newest version's contents, which can be at most 1 MiB.
@@ -120,6 +135,31 @@ interface Files {
 
     /// Its labels, such as "private" for the user's content.
     fn File.labels(self) -> Result<List<Str>, Str>
+
+    /// A file without versions, which changes in place, for a database: one
+    /// that reads and writes small parts of a large file, and that has its
+    /// own way to keep it whole. Nothing checks what is read. As a
+    /// File it can be read and copied, and not saved over.
+    resource UnversionedFile
+
+    /// Its size in bytes.
+    fn UnversionedFile.size(self) -> Result<U64, Str>
+
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str>
+
+    /// Return once all that was written will survive a loss of power.
+    fn UnversionedFile.flush(self) -> Result<Nil, Str>
 }
 
 /// The zones: the system's storage, the user's content, and one private
