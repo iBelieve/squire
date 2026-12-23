@@ -45,6 +45,7 @@ pub class Hasher {
     var rest: Bytes,
     /// How many bytes came in all.
     var length: Int,
+    invariant rest.len() < BLOCK
 }
 
 record State be {
@@ -75,9 +76,7 @@ pub fn Hasher.new() -> Hasher {
 }
 
 /// Hash `data` too, after what came before.
-pub fn Hasher.add(self, data: Bytes) -> Nil
-    ensures self.rest.len() < BLOCK
-{
+pub fn Hasher.add(self, data: Bytes) {
     self.length += data.len()
     var at = 0
     if self.rest.len() > 0 {
@@ -86,8 +85,7 @@ pub fn Hasher.add(self, data: Bytes) -> Nil
         if self.rest.len() < BLOCK {
             return
         }
-        self.block(self.rest, 0)
-        self.rest = bytes(0)
+        self.block(replace(self.rest, bytes(0)), 0)
     }
     while at + BLOCK <= data.len() {
         self.block(data, at)

@@ -17,7 +17,7 @@ use crate::lexer::{Pos, SyntaxError};
 use crate::module::{Package, Use, interface_name};
 use crate::package::{Faked, FakedType};
 use crate::session::PRELUDE;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -130,6 +130,9 @@ pub struct Program {
     pub private: Vec<(Rc<str>, usize)>,
     pub fakes: Vec<Faked>,
     pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on: its name there, and in
+    /// `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
@@ -203,6 +206,12 @@ impl<'a> Reader<'a> {
                 }
             }),
             has_fakes: self.flag(),
+            // The seed does not write these, and it reads only the parser,
+            // which passes nothing on.
+            passed_on: match self.at_end() {
+                true => Vec::new(),
+                false => self.list(|p| (p.text(), p.text())),
+            },
         }
     }
 
@@ -367,6 +376,7 @@ impl<'a> Reader<'a> {
                 };
                 (name, holds)
             })),
+            4 => TypeBody::Refined(self.ty()),
             kind => unknown("type", kind),
         };
         TypeDef {
@@ -447,6 +457,7 @@ impl<'a> Reader<'a> {
             pos,
             builtin: None,
             layout,
+            keeps: Cell::default(),
         }
     }
 
@@ -707,6 +718,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         pos,
         builtin: Some(name),
         layout: false,
+        keeps: Cell::default(),
     };
     At::new(pos, Expr::Fn(Rc::new(def)))
 }

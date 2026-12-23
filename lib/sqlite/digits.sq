@@ -171,7 +171,7 @@ fn float_of(digits: U64, power: Int) -> Float {
         return 1.0 / 0.0
     }
     let size: U64 = if whole >> 52 == 1 { u64(1074 - exponent) << 52 } else { 0 }
-    from_bits(whole + size).unwrap_or(0.0)
+    from_bits(whole + size).expect("it is a number")
 }
 
 /// `n` without its last `count` digits, to the nearest.

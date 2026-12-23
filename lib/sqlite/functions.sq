@@ -92,7 +92,7 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
         _ => {
             var texts = []
             for value in values {
-                texts.push(value.as_text()?.unwrap_or(""))
+                texts.push(value.not_null_text()?)
             }
             self.of_text(texts)?
         }
@@ -205,7 +205,7 @@ fn concat(values: List<Value>, separator: Str) -> Result<Value, Str> {
     for value in values {
         if let Some(text) = value.as_text()? {
             all = Some(match all {
-                Some(before) => joined(joined(before, separator)?, text)?,
+                Some(before) => joined(s: joined(s: before, more: separator)?, more: text)?,
                 None => text,
             })
         }
@@ -226,7 +226,7 @@ fn quote(value: Value) -> Result<Value, Str> {
         .Null => Ok(.Text("NULL")),
         .Text(s) => {
             let .Text(quoted) = replaced(s: seen(s), from: "'", to: "''")? else { return Ok(.Null) }
-            Ok(.Text(joined(joined("'", quoted)?, "'")?))
+            Ok(.Text(joined(s: joined(s: "'", more: quoted)?, more: "'")?))
         }
         .Blob(b) => {
             if b.len() > MAX_SIZE / 2 - 2 {
@@ -274,11 +274,8 @@ fn instr(whole: Value, part: Value) -> Result<Value, Str> {
         }
         return Ok(.Integer(0))
     }
-    let text = whole.as_text()?.unwrap_or("")
-    Ok(.Integer(match text.find(part.as_text()?.unwrap_or("")) {
-        Some(at) => at + 1,
-        None => 0,
-    }))
+    let text = whole.not_null_text()?
+    Ok(.Integer(text.find(part.not_null_text()?).map(fn(at) { at + 1 }).unwrap_or(0)))
 }
 
 /// a + b, or the Int nearest to it.

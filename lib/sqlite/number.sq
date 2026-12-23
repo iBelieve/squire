@@ -79,10 +79,7 @@ pub fn find_number(text: Str) -> Found {
 
 /// The integer that is all of `text`, unless it is too big.
 pub fn whole_number(text: Str) -> Option<Int> {
-    match text.parse_int() {
-        Ok(n) => Some(n),
-        Err(_) => None,
-    }
+    text.parse_int().ok()
 }
 
 /// `x` as an Int if it is one exactly.
@@ -159,6 +156,40 @@ pub fn from_bits(bits: U64) -> Option<Float> {
     Some(if bits >> 63 == 1 { -size } else { size })
 }
 
+/// The bits of `x`, which is a number.
+pub fn bits_of(x: Float) -> U64 {
+    let sign = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 { u64(1) << 63 } else { 0 }
+    var size = if x < 0.0 { -x } else { x }
+    if size == 0.0 {
+        return sign
+    }
+    if size == 1.0 / 0.0 {
+        return sign | u64(0x7ff) << 52
+    }
+    if size < power_of_two(-1022) {
+        // By 2 to the power of 1074, which is no Float itself.
+        return sign | u64(int(size * power_of_two(537) * power_of_two(537)))
+    }
+    var exponent = 0
+    var step = 512
+    while step > 0 {
+        if size >= power_of_two(step) {
+            size = size * power_of_two(-step)
+            exponent += step
+        } else if size < power_of_two(1 - step) {
+            size = size * power_of_two(step)
+            exponent -= step
+        }
+        step /= 2
+    }
+    if size < 1.0 {
+        size = size * 2.0
+        exponent -= 1
+    }
+    let fraction = u64(int(size * power_of_two(52))) & 0xf_ffff_ffff_ffff
+    sign | u64(exponent + 1023) << 52 | fraction
+}
+
 test "the numbers that text starts with" {
     for (text, number, real, alone) in [
         ("12", "12", false, true),
@@ -191,6 +222,7 @@ test "Floats from their bits" {
         (0, "0"),
     ] {
         assert_eq(from_bits(bits), Some(float(x)))
+        assert_eq(bits_of(float(x)), u64(bits))
     }
     assert_eq(from_bits(0x7ff8_0000_0000_0000), None)
 }

@@ -215,6 +215,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
         source: read.text,
         program: source.own_code(program),
         todos: found,
+        checker,
     })
 }
 
@@ -226,6 +227,8 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
+    /// What checked it, which knows its types.
+    pub checker: Checker,
 }
 
 impl Checked {
@@ -412,6 +415,30 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "where",
+        title: "a type's where or invariant that is not kept, or cannot be checked",
+        explain: "A type can say what is true of every value of it, which is checked when one is made:\n\n\
+                  type Port = U16 where self != 0\n\
+                  record Span { lo: Int, hi: Int } where lo <= hi\n\
+                  class Account { var balance: Int, invariant balance >= 0 }\n\n\
+                  A Port goes wherever a U16 does. A literal is checked before the program runs, and any\n\
+                  other U16 with Port(x), which fails if it is not one, or Port.from(x), which gives an\n\
+                  Option<Port>. A sum of Ports is a U16. A class's invariants are checked again whenever\n\
+                  one of its methods that changes the object returns, and when other code sets a field: so\n\
+                  only its methods change a list in it. None can be about an object the value holds, such as a\n\
+                  Map: that can change by itself.",
+        patterns: &[
+            " is not a value of ",
+            "is known only when the program runs",
+            "has an invariant, so only its own methods",
+            "has an invariant, which its methods check",
+            "that can change with nothing to check this",
+            "a type with a where is made of",
+            "has the traits that",
+            "and the invariant could not be checked after them",
+        ],
+    },
+    Code {
         name: "argument-names",
         title: "an argument that has to have a name, or has a wrong one",
         explain: "Two required parameters side by side of one type could be swapped and nothing would tell, so\n\
@@ -506,6 +533,24 @@ static CODES: &[Code] = &[
             "a package uses one",
             "only a library's lib.sq passes on",
             "and only what its lib.sq offers",
+        ],
+    },
+    Code {
+        name: "contract-types",
+        title: "a type that a provide or interface block does not have",
+        explain: "What others can call says all of its types, so each one is in a provide or interface block.\n\
+                  In a package, a block can take a record or an enum from a module or a library, with a use\n\
+                  line at its top; the rest of the file then knows the type too. What the type holds is in a\n\
+                  block as well. A class or a resource is defined in its block.\n\n\
+                  provide Syntax {\n\
+                  \u{20}   use @/package/{Problem, Sources}\n\
+                  \u{20}   fn check(sources: Sources) -> List<Problem> { ... }\n\
+                  }",
+        patterns: &[
+            "a contract's types",
+            "a type a contract uses",
+            "a block takes only records and enums",
+            "types come with its contract",
         ],
     },
     Code {
@@ -760,7 +805,7 @@ static CODES: &[Code] = &[
             "would change the names or defaults",
             "would change, but",
             "would go, its trait no longer having it",
-            "would go, its type no longer having a byte layout",
+            "would go, its type no longer giving it",
             "would change the Bytes it is given",
         ],
     },
@@ -1002,6 +1047,7 @@ static CODES: &[Code] = &[
             "there is no record named",
             "has no part",
             "is not defined",
+            "_ is no name",
             "nothing here says which enum",
             "no function named",
             "unknown type",
@@ -1105,6 +1151,7 @@ mod tests {
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
+            (crate::check::UNNAMED, "undefined"),
             (
                 "List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)",
                 "undefined",

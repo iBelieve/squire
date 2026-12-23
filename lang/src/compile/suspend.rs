@@ -497,7 +497,7 @@ impl FnGen {
         effs: &[bool],
     ) -> Result<(), String> {
         let scheme = &c.checker.globals()[name].scheme;
-        let own = super::concrete_in(&scheme.ty, args, effs);
+        let own = super::concrete_in(&c.checker.plain(&scheme.ty), args, effs);
         if suspends(&own) && !self.call_site(c, e) {
             return Err(format!(
                 "internal error: {name} can suspend, but this call of it was typed as one that cannot"

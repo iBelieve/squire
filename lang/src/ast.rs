@@ -876,6 +876,9 @@ pub enum TypeBody {
     Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and what each holds.
     Enum(Vec<(Rc<str>, Holds<TypeExpr>)>),
+    /// `type Port = U16 where self != 0`: the type it is some of the values
+    /// of. Its `where` is in the functions that make one (`crate::rules`).
+    Refined(TypeExpr),
 }
 
 /// What an enum's case holds, by type.
@@ -1067,6 +1070,9 @@ pub struct FnDef {
     /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
     /// when the type is defined again.
     pub layout: bool,
+    /// Whether it is a method that can change its object, whose class has
+    /// `invariant`s: they are checked when it returns. The checker says so.
+    pub keeps: Cell<bool>,
 }
 
 impl FnDef {
@@ -1120,6 +1126,21 @@ impl FnDef {
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");
         name.rsplit_once('.').map_or(name, |(_, m)| m)
+    }
+
+    /// Whether it is what the type `ty` comes with to check its rules
+    /// (`crate::rules`).
+    pub fn checks(&self, ty: &str) -> bool {
+        self.name
+            .as_deref()
+            .and_then(|name| name.split_once('.'))
+            .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
+    }
+
+    /// Whether it comes with a type, to check its rules: no one wrote it.
+    pub fn is_check(&self) -> bool {
+        let unwritten = |p: &Param| p.name.contains(' ');
+        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
     }
 
     /// Whether it is a static function, `fn Counter.new(name: Str)`: one

@@ -188,6 +188,11 @@ impl<'a> Reader<'a> {
         *self.numbers.next().expect("all that was written is there")
     }
 
+    /// Whether all that was written has been read.
+    pub fn at_end(&self) -> bool {
+        self.numbers.clone().next().is_none()
+    }
+
     pub fn flag(&mut self) -> bool {
         self.number() != 0
     }

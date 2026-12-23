@@ -10,7 +10,7 @@ use @/wire/Writer
 fn names_in(source: Str, shared: Bool) -> Result<Str, Str> {
     let file = parse(source, 1, shared).map_err(shown)?
     let writer = Writer.new()
-    writer.blocks(file)
+    writer.blocks(file, file.docs)
     writer.mentions(file.mentions)
     writer.stmts(file.stmts)
     var names = Set.from(first_names(file.header).iter()).union(texts_of(writer))
@@ -295,10 +295,37 @@ test "what is wrong with a let" {
         ("pub var x = 5", "1:5: a var is its module's to change: give others a pub function that reads or changes it"),
         ("pub let (a, b) = c", "1:5: pub goes with one name: pub let x = ..."),
         ("pub impl A for B {{}}", "1:5: an impl's methods can be called wherever the type is: it takes no pub"),
-        ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum or trait, found 5"),
+        ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum, trait or type, found 5"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
         ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
     ])
+}
+
+test "types with rules" {
+    check([
+        ("record Span {{ lo: Int, hi: Int }}\n where lo <= hi && self.hi > 0", "Span lo Int hi Span.(rules) self Nil Span needs lo <= hi && self.hi > 0"),
+        ("record Pair<T> {{ a: T, b: T }} where a.len() == b.len()", "Pair T a b Pair.(rules) self Nil Pair needs a.len() == b.len() len a.len() b.len()"),
+        ("type Port = U16 where self != 0 && \"{{self}}\" != \"7\"", "Port U16 Port.new the value self Port needs self != 0 && \"{{self}}\" != \"7\" 7 Port.from Option the checked value Some None"),
+        ("class Count {{\n var n: Int = 1\n invariant n > 0,\n invariant n < 9 }}", "Count n Int Count.(rules) self Nil Count needs n > 0 Count needs n < 9"),
+        ("resource File {{ invariant: Int, invariant invariant > 0 }}", "File invariant Int File.(rules) self Nil File needs invariant > 0"),
+        ("provide T {{ class C {{ var n: Int, invariant n > 0 }}\n fn f() -> Int {{ 1 }} }}", "T f C n Int C.(rules) self Nil C needs n > 0 T.f"),
+        ("let type = 1\ntype + where", "type where"),
+    ], shared: false)
+}
+
+test "what is wrong with a type's rules" {
+    let crosses = "and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+    check_wrong([
+        ("type port = U16 where self > 0", "1:1: type names start with a capital letter: port does not"),
+        ("type Port<T> = U16 where self > 0", "1:10: a type with a where takes no type parameters"),
+        ("type Port = U16", "1:16: expected where, and what is true of every Port, like where self != 0, found the end of the input..."),
+        ("record P le {{ x: U8 at 0 }} where x > 0", "1:34: a record with a byte layout takes no where: check what P.decode gives"),
+        ("record P {{ x: Int }} where available Clock", "1:27: what is true of every P cannot depend on whether Clock is there"),
+        ("class C {{ invariant n > 0, n: Int }}", "1:28: an invariant goes after all the fields of C"),
+        ("class C {{ n: Int, invariant n > 0", "1:34: expected , or }}, found the end of the input..."),
+        ("provide T {{ record P {{ x: Int }} where x > 0 }}", "1:13: P has a where, {crosses}"),
+        ("interface T {{ type P = Int where self > 0 }}", "1:15: P has a where, {crosses}"),
+    ], shared: false)
 }
 
 test "what is wrong with a type" {
@@ -585,6 +612,7 @@ test "what a program serves and needs" {
             "provide squire:hw/Rng@0.1 {{ fn read(n: Int) -> Bytes {{ Bytes.new() }} }}",
             "Rng squire:hw 0.1 read Bytes new Rng.read n Int",
         ),
+        ("provide A {{ use @/b/{{C, D}}\n fn f(c: C) {{}} }}", "b C D A f A.f c"),
         ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw n Int"),
         ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Queue n Int"),
         ("interface Rng {{ fn read(n: Int) -> Bytes; async fn wait() }}", "Rng read wait Rng.wait Rng.read n Int Bytes Nil"),
@@ -618,6 +646,10 @@ test "what is wrong with what a program serves" {
         ("provide todos {{}}", "1:1: provide and interface blocks are named as types, so Capitalized, like provide Todos {{"),
         ("provide A {{ fn f() {{}} }}\nprovide A {{ fn f() {{}} }}", "2:1: the file has two blocks named A"),
         ("provide A {{}}", "1:1: provide A has no functions to serve"),
+        ("provide A {{ fn f() {{}}; use @/b/C }}", "1:24: a use line goes at the top of the block, before what it defines"),
+        ("provide a:b/C {{ use @/b/D }}", "1:17: C's types come with its contract, so this block has no use lines: one for this file's own code goes at the top of the file"),
+        ("provide A {{ use a:b/C }}", "1:13: a use line in a block names types of the package's own, like `use @/url/Url`: one for an interface goes at the top of the file"),
+        ("provide A {{ use @/b/C as D }}", "1:13: a contract's types go by their own names: leave out `as`"),
         ("provide a:b/C {{}}", "1:1: provide a:b/C has no functions to serve"),
         ("provide A", "1:10: expected {{, found the end of the input..."),
         ("provide A {{ fn f() {{}} fn g() {{}} }}", "1:23: expected the end of the line or ;, found fn"),
