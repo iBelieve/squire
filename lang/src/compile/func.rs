@@ -1808,7 +1808,8 @@ impl FnGen {
                 };
                 let l = self.local(list_val);
                 self.emit(I::LocalSet(l));
-                self.expr(c, index)?;
+                // A Map keeps its key.
+                self.take(c, index)?;
                 let i = self.local(c.val(&index_ty));
                 self.emit(I::LocalSet(i));
                 self.take(c, value)?;
@@ -3759,6 +3760,7 @@ impl FnGen {
                 self.emit(I::Call(rt::func::hash_mix));
             }
             Ty::Str => self.emit(I::Call(rt::func::hash_str)),
+            Ty::Bytes => self.emit(I::Call(rt::func::hash_buf)),
             ty => {
                 let hash = helpers::hash(c, ty)?;
                 self.emit(I::Call(hash));
@@ -3777,6 +3779,10 @@ impl FnGen {
         let (val, less, more) = match ty {
             Ty::Str => {
                 self.emit(I::Call(rt::func::str_cmp));
+                return Ok(());
+            }
+            Ty::Bytes => {
+                self.emit(I::Call(rt::func::buf_cmp));
                 return Ok(());
             }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
