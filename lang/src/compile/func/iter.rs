@@ -143,7 +143,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
-        receiver: Option<&Expr>,
+        receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Result<Rc<IterCall>, String> {
         let CalleeDef {
@@ -152,8 +152,8 @@ impl FnGen {
             effs,
             params,
         } = self.callee(c, e, name)?;
-        let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args.iter().map(|a| &a.node));
+        let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
+        all.extend(args);
         let args = self.bind_args(c, &all, &params)?;
         Ok(Rc::new(IterCall {
             name: name.clone(),
@@ -194,14 +194,19 @@ impl FnGen {
 
     /// Evaluate `args`, for parameters of types `params`, in order: how
     /// the code they are passed to reaches each.
-    fn bind_args(&mut self, c: &mut Compiler, args: &[&Expr], params: &[Ty]) -> Result<Vec<Binding>, String> {
+    fn bind_args(
+        &mut self,
+        c: &mut Compiler,
+        args: &[&At<Expr>],
+        params: &[Ty],
+    ) -> Result<Vec<Binding>, String> {
         let mut out = Vec::new();
         for (arg, ty) in args.iter().zip(params) {
             if matches!(ty, Ty::Iter(..)) {
                 out.push(Binding::Iter(self.iter_of(c, arg)?));
                 continue;
             }
-            match arg {
+            match &arg.node {
                 Expr::Fn(def) => {
                     out.push(self.closure_arg(c, arg, def)?);
                     continue;
@@ -258,7 +263,7 @@ impl FnGen {
         let ret = (**ret).clone();
         // A function literal is lent what it is given: what was made just
         // for that drops once it returns.
-        let nodes: Vec<&Expr> = args.iter().map(|arg| &arg.node).collect();
+        let nodes: Vec<&At<Expr>> = args.to_vec();
         let temps = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
         for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
@@ -425,7 +430,7 @@ impl FnGen {
 
     /// `yield value`: the loop's body, with its variable the value, in the
     /// loop's own code (its names, its `break` and `continue`).
-    pub(super) fn yield_item(&mut self, c: &mut Compiler, value: &Expr) -> Gen {
+    pub(super) fn yield_item(&mut self, c: &mut Compiler, value: &At<Expr>) -> Gen {
         let Some(expansion) = self.expansions.pop() else {
             return Err("yield outside an Iter's code".into());
         };
@@ -497,7 +502,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
-        receiver: Option<&Expr>,
+        receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
@@ -513,8 +518,8 @@ impl FnGen {
             effs,
             params,
         } = self.callee(c, e, name)?;
-        let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args.iter().map(|a| &a.node));
+        let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
+        all.extend(args);
         let bound = self.bind_args(c, &all, &params)?;
         if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             return Ok(());

@@ -8,7 +8,7 @@ var points: List<Point> = []
 
 pub fn keep(p: Point) { points.push(p) }
 
-pub fn kept() -> List<Point> { list(points) }
+pub fn kept() -> List<Point> { points }
 
 pub fn counted(p: Point) -> Str {
     let one = Counted { what: p, n: points.len() }

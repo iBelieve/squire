@@ -493,19 +493,25 @@ fn bit_operators_on_int() {
 
 #[test]
 fn loops_walk_lists_in_place() {
-    // Changing the list through another name fails as it runs.
-    let (lines, error) =
-        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
+    // Changing the list out of the loop's sight fails as it runs.
+    let rows = "class Rows { var items: List<Int> }
+fn Rows.set(self, at: Int, x: Int) { self.items[at] = x }
+fn Rows.add(self, x: Int) { self.items.push(x) }
+fn Rows.drop_last(self) { let _ = self.items.pop() }
+let rows = Rows { items: [1, 2, 3] }";
+    let (lines, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ print(x)\nrows.set(at: 2, x: 99) }}"
+    ));
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
-    );
+    let (_, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ rows.drop_last() }} }}"
+    ));
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
-    );
+    agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ break }} }}\nrows.add(4)\nprint(rows.items)"
+    ));
 }
 
 #[test]

@@ -38,7 +38,7 @@ pub fn tokens(sql: Str) -> Result<List<Token>, Str> {
             return Err("the statement is too long")
         }
     }
-    Ok(replace(lexer.found, []))
+    Ok(lexer.found)
 }
 
 class Lexer {
