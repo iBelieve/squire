@@ -251,6 +251,7 @@ impl Size {
             | StmtKind::Yield(_)
             | StmtKind::Break
             | StmtKind::Continue
+            | StmtKind::Contract(_)
             | StmtKind::Test(..) => None,
         })
     }
@@ -339,7 +340,12 @@ impl Size {
                     self.expr(&arm.body)
                 })
             }
-            Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) | Expr::Fn(_) | Expr::Interp(_) => None,
+            Expr::Body(_)
+            | Expr::While(..)
+            | Expr::WhileLet(..)
+            | Expr::For(..)
+            | Expr::Fn(_)
+            | Expr::Interp(_) => None,
         }
     }
 

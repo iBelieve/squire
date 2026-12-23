@@ -174,7 +174,10 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> =
 
 /// The bytes of a new, empty file or folder, `size` of them, made at `now`,
 /// with the extents `map`.
-pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str> {
+pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
+    requires size >= BASE && map.len() == 60
+    ensures Ok(raw) => raw.len() == size
+{
     var raw = bytes(size)
     Base {
         mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
@@ -197,7 +200,10 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
 
 /// `raw`, an inode, changed at `now`: its contents too, or only what else is
 /// known of it.
-pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str> {
+pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str>
+    requires raw.len() >= BASE
+    ensures Ok(new) => new.len() == old(raw.len())
+{
     if raw.len() >= BASE + EXTRA && raw.u16_le(BASE) == 0 {
         raw.set_bytes(BASE, bytes(EXTRA))
         raw.set_le(BASE, u16(EXTRA))
