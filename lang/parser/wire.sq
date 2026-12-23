@@ -46,6 +46,12 @@ fn Writer.put(self, n: U32) {
 
 fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
 
+/// Whether an optional thing is there; it comes next if it is.
+fn Writer.there<T>(self, x: Option<T>) -> Option<T> {
+    self.flag(x is Some(_))
+    x
+}
+
 fn Writer.count(self, n: Int) { self.put(u32(n)) }
 
 fn Writer.u64(self, n: U64) {
@@ -287,12 +293,8 @@ fn Writer.stmt(self, kind: StmtKind) {
         .Assign { target, op, value } => {
             self.put(8)
             self.expr(target)
-            match op {
-                None => self.put(0),
-                Some(joined) => {
-                    self.put(1)
-                    self.put(number_of(joined))
-                }
+            if let Some(joined) = self.there(op) {
+                self.put(number_of(joined))
             }
             self.expr(value)
         }
@@ -440,22 +442,14 @@ fn Writer.function(self, def: Function) {
 }
 
 fn Writer.optional_text(self, text: Option<Str>) {
-    match text {
-        None => self.put(0),
-        Some(given) => {
-            self.put(1)
-            self.text(given)
-        }
+    if let Some(given) = self.there(text) {
+        self.text(given)
     }
 }
 
 fn Writer.optional_type(self, ty: Option<Type>) {
-    match ty {
-        None => self.put(0),
-        Some(given) => {
-            self.put(1)
-            self.ty(given)
-        }
+    if let Some(given) = self.there(ty) {
+        self.ty(given)
     }
 }
 
@@ -486,12 +480,8 @@ fn Writer.types(self, types: List<Type>) {
 }
 
 fn Writer.optional_expr(self, expr: Option<Expr>) {
-    match expr {
-        None => self.put(0),
-        Some(given) => {
-            self.put(1)
-            self.expr(given)
-        }
+    if let Some(given) = self.there(expr) {
+        self.expr(given)
     }
 }
 
@@ -519,12 +509,8 @@ fn Writer.args(self, args: List<Arg>) {
 }
 
 fn Writer.optional_name(self, name: Option<Named>) {
-    match name {
-        None => self.put(0),
-        Some(given) => {
-            self.put(1)
-            self.named(given)
-        }
+    if let Some(given) = self.there(name) {
+        self.named(given)
     }
 }
 
@@ -745,12 +731,8 @@ fn number_of(op: Op) -> U32 {
 }
 
 fn Writer.optional_integer(self, n: Option<Integer>) {
-    match n {
-        None => self.put(0),
-        Some(given) => {
-            self.put(1)
-            self.integer(given)
-        }
+    if let Some(given) = self.there(n) {
+        self.integer(given)
     }
 }
 
@@ -794,12 +776,8 @@ fn Writer.pattern(self, pattern: Pattern) {
         .Case { case, inner } => {
             self.put(7)
             self.case(case)
-            match inner {
-                None => self.put(0),
-                Some(within) => {
-                    self.put(1)
-                    self.pattern(within)
-                }
+            if let Some(within) = self.there(inner) {
+                self.pattern(within)
             }
         }
         .Fields { maker, fields, rest } => {

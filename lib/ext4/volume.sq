@@ -107,12 +107,11 @@ pub fn Volume<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
 /// What `folder` calls `name`.
 pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>, Str> {
     let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
+    for found in self.folder_blocks(folder) {
+        let (_, block) = found?
         if let Some(number) = inode_of(block, name: wanted)? {
             return Ok(Some(self.inode(number)?))
         }
-        next = i + 1
     }
     Ok(None)
 }
@@ -121,12 +120,11 @@ pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>,
 /// most a million names. An error if one is not UTF-8.
 pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
     var all = []
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
+    for found in self.folder_blocks(folder) {
+        let (_, block) = found?
         for entry in entries(block)? {
             all.push(entry)
         }
-        next = i + 1
         if all.len() > MAX_ENTRIES {
             return Err("a folder has more than {MAX_ENTRIES} names, which is too many to list")
         }
@@ -134,9 +132,28 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
     Ok(all)
 }
 
+/// The blocks of `folder` that are not holes, each with its number in the
+/// folder. An error ends them.
+pub fn Volume<D>.folder_blocks(self, folder: Inode) -> Iter<Result<(Int, Bytes), Str>> {
+    var next = 0
+    while true {
+        match self.folder_block(folder, next) {
+            Ok(Some((i, block))) => {
+                yield Ok((i, block))
+                next = i + 1
+            }
+            Ok(None) => { return }
+            Err(e) => {
+                yield Err(e)
+                return
+            }
+        }
+    }
+}
+
 /// The first block of `folder` from its block `from` on that is not a hole,
 /// without its checksum, and its number in the folder.
-pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
+fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
     if folder.kind != .Folder {
         return Err("inode {folder.number} is not a folder")
     }

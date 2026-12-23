@@ -81,6 +81,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Show the function to extract, as code, in the error for duplicate code. It only says what differs, because the types that its parameters need are gone by then.
+- Find copies in which the same name differs in several statements, such as `width` in one and `height` in the other. Only one statement can differ now.
+- Look for duplicate code in `test` blocks too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
