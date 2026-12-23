@@ -42,7 +42,7 @@ fn config() -> Config {
 
 fn compiled(source: &str) -> Run {
     // A todo() runs (and fails) both ways: only a build in CI refuses it.
-    let wasm = match super::build(source, false) {
+    let wasm = match super::build(source, false, false) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -97,17 +97,20 @@ fn run(engine: &Engine, wasm: &[u8]) -> Run {
     (lines, error)
 }
 
+/// [`interpret`], with a large stack: the interpreter recurses deeply in debug
+/// builds.
+pub(crate) fn interpret_deep(source: &str) -> Run {
+    let owned = source.to_string();
+    let run = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || interpret(&owned));
+    run.unwrap().join().unwrap()
+}
+
 /// Run `source` both ways: they must agree.
 #[track_caller]
-fn agree(source: &str) -> Run {
-    // The interpreter recurses deeply in debug builds.
-    let owned = source.to_string();
-    let expected = std::thread::Builder::new()
-        .stack_size(256 << 20)
-        .spawn(move || interpret(&owned))
-        .unwrap()
-        .join()
-        .unwrap();
+pub(crate) fn agree(source: &str) -> Run {
+    let expected = interpret_deep(source);
     let got = compiled(source);
     assert_eq!(
         got, expected,
@@ -445,7 +448,7 @@ fn K.at(self, i: Int) -> Int {{
     print(n, k.xs[2_999])
 }}"
         );
-        let wasm = super::build(&source, false).unwrap();
+        let wasm = super::build(&source, false, false).unwrap();
         let engine = engine();
         let start = std::time::Instant::now();
         let ran = run(&engine, &wasm);
@@ -927,7 +930,7 @@ fn plain_programs_run_the_same() {
         .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))
     {
         for case in cases {
-            let wasm = super::build(case, false).expect("it compiles");
+            let wasm = super::build(case, false, false).expect("it compiles");
             let plain = super::plain::plain(&wasm).expect("it has a plain version");
             let ((lines, error), (expected, stops)) = (run(&engine, &plain), compiled(case));
             assert_eq!(lines, expected, "{path:?}\n{case}");
@@ -1050,7 +1053,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, false) {
+            if let Err(e) = super::build(case, false, false) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }
@@ -4209,7 +4212,7 @@ provide test:named/Terminal {
 }
 ";
     let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
-    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names, super::Profile::Release).unwrap();
     crate::wit::componentize(core, &file.resolve, file.world).unwrap();
 }
 
@@ -4926,7 +4929,7 @@ fn a_package_can_be_a_service() {
 fn tests_are_left_out_of_builds() {
     let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
     let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
-    let built = |source: &str| super::build(source, false).unwrap();
+    let built = |source: &str| super::build(source, false, false).unwrap();
     assert_eq!(built(program), built(&format!("{program}{tests}")));
     let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
     // Printing in one asks for no console, either.

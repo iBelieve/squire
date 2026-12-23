@@ -194,7 +194,7 @@ struct Choice {
 /// The choices in `block`, and in the functions inside it.
 fn choices_in(block: &Block, out: &mut Vec<Choice>) {
     let mut in_contracts = HashSet::new();
-    walk(block, true, &mut |node, pos| {
+    walk(block, true, &mut |node, at| {
         let mut add = |node: usize, line: u32, branches: bool, ways: &[(usize, &'static str)]| {
             out.push(Choice {
                 node,
@@ -215,7 +215,7 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
             }
             Node::Stmt(StmtKind::LetElse(_, _, otherwise)) => {
                 let ways = [(IN, "a value that fits"), (PAST, "the else")];
-                return add(address(otherwise), pos.line, true, &ways);
+                return add(address(otherwise), at.pos.line, true, &ways);
             }
             Node::Stmt(_) => return,
         };
@@ -231,7 +231,7 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
                     (arm(0), "a value that fits"),
                     (arm(1), "a value that does not fit"),
                 ];
-                return add(address(expr), pos.line, true, &ways);
+                return add(address(expr), at.pos.line, true, &ways);
             }
             Expr::Match(_, arms, Form::Match) => {
                 for (i, a) in arms.iter().enumerate() {
@@ -246,6 +246,6 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
             // `is` is no choice, as `==` is none: what asks it is one.
             _ => return,
         };
-        add(address(expr), pos.line, true, &[(IN, into), (PAST, past)]);
+        add(address(expr), at.pos.line, true, &[(IN, into), (PAST, past)]);
     });
 }

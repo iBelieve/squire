@@ -7,7 +7,10 @@
 # code, and pack everything into a tar
 # archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
+#   tools/build-image.sh [--debug] [--wire] [out.img [PATH=FILE...]]
+#
+# With --debug, the components written in Squire check every contract as they
+# run. Without it, the compiler leaves out those that it can prove.
 #
 # The image's services are wired here: tools/mkimage works out each link of
 # system/boot.sqd, which init follows at boot, from system/init.sqd,
@@ -47,6 +50,11 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     echo "could not find cargo's target directory" >&2
     exit 1
 }
+squire_profile=()
+if [[ "${1:-}" == --debug ]]; then
+    squire_profile=(--debug)
+    shift
+fi
 wire=(wire --check)
 if [[ "${1:-}" == --wire ]]; then
     wire=(wire)
@@ -204,7 +212,7 @@ done < <(sed -n 's/^    component: "\(.*\)"$/\1/p' system/boot.sqd | sort -u)
 for path in "${shared[@]}"; do
     precompile+=(--share "$path")
 done
-"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
+"$target_dir/release/squire-mkimage" build ${squire_profile[@]+"${squire_profile[@]}"} "${precompile[@]}" --squire "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
 for file in "${disk_files[@]}"; do
@@ -215,5 +223,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk ${squire_profile[@]+"${squire_profile[@]}"} "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

@@ -1,0 +1,39 @@
+// A loop that changes an object leaves what its invariant says of what no
+// code can set.
+class In {
+  top: Int,
+  var n: Int,
+}
+fn In.up(self) -> Nil { self.n += 1 }
+class V {
+  inner: In,
+  most: Int,
+  var spot: (Int, Int),
+  invariant inner.top == most && spot.1 >= 0
+}
+fn need(x: Int, top: Int) -> Int requires x <= top { x }
+fn V.move(self, index: Int) -> Int {
+  let (_, at) = self.spot
+  var i = if at <= index { at } else { 0 }
+  while i < index {
+    self.inner.up()
+    i += 1
+  }
+  self.spot = (i, i)
+  i
+}
+class N {
+  v: V,
+  var last: Option<Int>,
+  invariant v.most >= last.unwrap_or(v.most)
+}
+fn N.go(self) -> Int {
+  let v = self.v
+  let a = need(x: self.last.unwrap_or(v.most), top: v.inner.top)
+  a
+}
+fn outer(v: V) -> Int {
+  need(x: v.most, top: v.inner.top)
+}
+let v = V { inner: In { top: 5, n: 0 }, most: 5, spot: (1, 1) }
+print(v.move(4), N { v: v, last: None }.go(), outer(v))

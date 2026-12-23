@@ -3472,8 +3472,12 @@ fn types_say_what_is_true_of_their_values() {
             "type error: Outer needs inner.n > 0 cannot be kept: inner holds an object (Inner) that can change with nothing to check this",
         ),
         (
+            "class Inner { var n: Int }; class C { inners: Map<Str, Inner>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.inners.len() }",
+            "type error: C needs self.count() > 0 cannot be kept: inners holds an object (Inner) that can change with nothing to check this",
+        ),
+        (
             "class C { names: Map<Str, Int>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.names.len() }",
-            "type error: C needs self.count() > 0 cannot be kept: names holds an object (Map) that can change with nothing to check this",
+            "",
         ),
         (
             "class Fixed { n: Int }; class C { fixed: Fixed, names: Map<Str, Int>, var n: Int, invariant n > fixed.n }",
