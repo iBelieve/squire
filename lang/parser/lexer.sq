@@ -24,7 +24,7 @@ pub enum Tok {
     // Punctuation.
     LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Colon, Semi, Dot, DotDot, DotDotEq,
     Arrow, FatArrow, Question, Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, AmpAssign,
-    PipeAssign, CaretAssign, ShlAssign, ShrAssign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash,
+    PipeAssign, CaretAssign, ShlAssign, ShrAssign, Eq, Ne, Same, NotSame, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash,
     Percent, Amp, Pipe, Caret, Shl, Shr, Bang, AndAnd, OrOr,
     /// Only in a file's first lines: `squire:clock/Timer@0.1`, `@/url/Url`.
     At,
@@ -135,6 +135,8 @@ pub fn Tok.shown(self) -> Str {
         .ShrAssign => ">>=",
         .Eq => "==",
         .Ne => "!=",
+        .Same => "===",
+        .NotSame => "!==",
         .Lt => "<",
         .Le => "<=",
         .Gt => ">",
@@ -358,9 +360,11 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         '*' => self.or_equals(alone: .Star, equals: .StarAssign),
         '/' => self.or_equals(alone: .Slash, equals: .SlashAssign),
         '^' => self.or_equals(alone: .Caret, equals: .CaretAssign),
-        '!' => self.or_equals(alone: .Bang, equals: .Ne),
+        '!' if self.take('=') => self.or_equals(alone: .Ne, equals: .NotSame),
+        '!' => .Bang,
         '-' => if self.take('>') { .Arrow } else { self.or_equals(alone: .Minus, equals: .MinusAssign) },
-        '=' => if self.take('>') { .FatArrow } else { self.or_equals(alone: .Assign, equals: .Eq) },
+        '=' if self.take('=') => self.or_equals(alone: .Eq, equals: .Same),
+        '=' => if self.take('>') { .FatArrow } else { .Assign },
         '&' => if self.take('&') { .AndAnd } else { self.or_equals(alone: .Amp, equals: .AmpAssign) },
         '|' => if self.take('|') { .OrOr } else { self.or_equals(alone: .Pipe, equals: .PipeAssign) },
         '<' if self.take('<') => self.or_equals(alone: .Shl, equals: .ShlAssign),
@@ -733,6 +737,13 @@ test "keywords, operators and comments" {
     assert_eq(toks("let x += -> // a comment\n!= <= >= == => && || -= .. .")?, [
         "let", "name x", "+=", "->", "newline", "!=", "<=", ">=", "==", "=>", "&&", "||", "-=", "..", ".", "eof",
     ])
+}
+
+test "the longest operator is taken" {
+    assert_eq(toks("a == b != c === d !== e = !f ! =")?, [
+        "name a", "==", "name b", "!=", "name c", "===", "name d", "!==", "name e", "=", "!", "name f", "!", "=", "eof",
+    ])
+    assert_eq(toks("====")?, ["===", "=", "eof"])
 }
 
 test "a character that does not belong is shown, or its number if it is invisible" {

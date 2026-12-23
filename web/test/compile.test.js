@@ -111,6 +111,8 @@ test("highlighting keeps every character, and finds the parts", () => {
   assert.deepEqual(of("interpolation"), ["{", "}"]);
   assert.deepEqual(of("number"), ["1"]);
   assert.deepEqual(of("comment"), ["// done"]);
+  const operators = squire("a === b !== c == d != e").filter((t) => t.type === "operator");
+  assert.deepEqual(operators.map((t) => t.text), ["===", "!==", "==", "!="]);
   const words = squire('test "a" { let test = 1 }').filter((t) => t.type === "keyword");
   assert.deepEqual(words.map((t) => t.text), ["test", "let"]);
   const faked = squire('fake Clock { let fake = 1 }').filter((t) => t.type === "keyword");

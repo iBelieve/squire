@@ -118,57 +118,33 @@ pub fn run(machine: &mut Machine, args: &[&str], what: &str) -> Result<(), Strin
         .unwrap();
     let mut device = linker.instance("squire:block/block-device@0.1.0").unwrap();
     let sectors = (shared.lock().unwrap().data.len() / SECTOR_SIZE) as u64;
-    let done = |result: Result<Option<Val>, String>| {
-        Val::Result(match result {
-            Ok(value) => Ok(value.map(Box::new)),
-            Err(e) => Err(Some(Box::new(Val::String(e)))),
-        })
-    };
     device
-        .func_new("sectors", move |_, _, _, results| {
-            results[0] = done(Ok(Some(Val::U64(sectors))));
-            Ok(())
-        })
+        .func_wrap("sectors", move |_, (): ()| Ok((Ok::<u64, String>(sectors),)))
         .unwrap();
     let host = shared.clone();
     device
-        .func_new("read", move |_, _, params, results| {
-            let (Val::U64(sector), Val::U32(count)) = (&params[0], &params[1]) else {
-                panic!("a sector and a count")
-            };
+        .func_wrap("read", move |_, (sector, count): (u64, u32)| {
             // The library has to check what it asks for, even when the
             // disk's structures say otherwise.
-            assert!((1..=128).contains(count), "a read of {count} sectors");
-            let end = sector + u64::from(*count);
+            assert!((1..=128).contains(&count), "a read of {count} sectors");
+            let end = sector + u64::from(count);
             assert!(end <= sectors, "a read past the disk's end");
             let mut host = host.lock().unwrap();
-            host.reads.extend(*sector..end);
-            let part = &host.data[*sector as usize * SECTOR_SIZE..end as usize * SECTOR_SIZE];
-            let part = Val::List(part.iter().map(|&b| Val::U8(b)).collect());
-            results[0] = done(Ok(Some(part)));
-            Ok(())
+            host.reads.extend(sector..end);
+            let part = &host.data[sector as usize * SECTOR_SIZE..end as usize * SECTOR_SIZE];
+            Ok((Ok::<_, String>(part.to_vec()),))
         })
         .unwrap();
     let host = shared.clone();
     device
-        .func_new("write", move |_, _, params, results| {
-            let (Val::U64(sector), Val::PackedList(data)) = (&params[0], &params[1]) else {
-                panic!("a sector and bytes")
-            };
-            let byte = |b| match b {
-                Val::U8(b) => b,
-                other => panic!("a byte, not {other:?}"),
-            };
-            let op = Op::Write(*sector, data.iter().map(byte).collect());
-            results[0] = done(host.lock().unwrap().change(op).map(|()| None));
-            Ok(())
+        .func_wrap("write", move |_, (sector, data): (u64, Vec<u8>)| {
+            Ok((host.lock().unwrap().change(Op::Write(sector, data)),))
         })
         .unwrap();
     let host = shared.clone();
     device
-        .func_new("flush", move |_, _, _, results| {
-            results[0] = done(host.lock().unwrap().change(Op::Flush).map(|()| None));
-            Ok(())
+        .func_wrap("flush", move |_, (): ()| {
+            Ok((host.lock().unwrap().change(Op::Flush),))
         })
         .unwrap();
     linker.define_unknown_imports_as_traps(component).unwrap();
