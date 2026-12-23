@@ -37,6 +37,7 @@ const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name.
 const FILES: &[(&str, &str)] = &[
+    ("claims.sq", include_str!("../../parser/claims.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),

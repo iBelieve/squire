@@ -7,9 +7,9 @@
 //! for something else: `a..=b`, and `xs[a..b]`.
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, FieldsPattern, FnDef, Form, Holds, ImplDef,
-    Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Contract, Expr, FieldsPattern, FnDef, Form, Holds,
+    ImplDef, Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef,
+    TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::export::{Exports, Interface, Kind};
 use crate::front::{self, Reader};
@@ -109,14 +109,14 @@ pub struct Defined {
     pub is_type: bool,
 }
 
-/// `Clock.now`, `available Clock` or `requires Clock` in a file's code:
+/// `Clock.now` or `available Clock` in a file's code:
 /// `Clock` is an interface, or a type, which looks the same.
 #[derive(Debug, Clone)]
 pub struct Mention {
     pub line: u32,
     /// `Clock`.
     pub of: Rc<str>,
-    /// `now`, `available` or `requires`.
+    /// `now` or `available`.
     pub name: Rc<str>,
     /// Whether it is in a test or a fake, which are not in what the file
     /// builds to.
@@ -320,6 +320,12 @@ impl<'a> Reader<'a> {
                 let (name, pos) = (self.text(), self.pos());
                 StmtKind::Test(name, At::new(pos, Expr::Block(self.block())))
             }
+            14 => StmtKind::Contract(Box::new(Contract {
+                ensures: self.flag(),
+                title: self.text(),
+                condition: self.expr(),
+                shown: self.values(),
+            })),
             kind => unknown("statement", kind),
         }
     }
@@ -522,6 +528,7 @@ impl<'a> Reader<'a> {
                     Default::default(),
                 )
             }
+            30 => Expr::Body(self.block()),
             kind => unknown("expression", kind),
         };
         At::new(pos, node)
@@ -556,6 +563,7 @@ impl<'a> Reader<'a> {
             1 => Form::IfLet,
             2 => Form::IfLetElse,
             3 => Form::Is,
+            4 => Form::Ensures,
             form => unknown("match", form),
         };
         let subject = self.boxed();

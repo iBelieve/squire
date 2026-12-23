@@ -1263,7 +1263,7 @@ mod tests {
         // with that name.
         for uses in [
             "pub fn go() { if available Clock { print(1) } }",
-            "pub fn go() requires Clock { print(1) }",
+            "pub fn go() requires available Clock { print(1) }",
         ] {
             let found = one(
                 "use @/a/go\ngo()",

@@ -161,6 +161,11 @@ test "what names in code mean" {
     }
 }
 
+test "what names in contracts mean" {
+    assert_eq(meanings("fn g(n: Int) -> Int requires n > v ensures result > old(f()) {{ n }}"), Ok("m/g n Int g requires n > v m/v v old(f()) m/f result g ensures result > old(f())"))
+    assert_eq(meanings("fn g() -> R ensures R {{ a: v }} => v > f() {{ v }}"), Ok("m/g m/R result m/v g ensures R {{ a: v }} => v > f() a v m/f"))
+}
+
 test "what a file cannot use" {
     assert_eq(wrong_with([(0, "", "use @/a/{{hidden, missing}}\nuse @/b/x\nprint(hidden())"), (0, "a", "fn hidden() {{}}\npub fn shown() {{ hidden() }}")]), "1:10: hidden is private to a.sq: mark it pub there to use it here\n1:18: a.sq has no item missing; it offers shown\n2:1: there is no module @/b (a use line gives the whole path from the package's folder, then an item); there is @/a")
     assert_eq(wrong_with([(0, "", "use @/a/x"), (0, "a", "fn y() {{}}")]), "1:1: a.sq has no item x: nothing in it is pub")

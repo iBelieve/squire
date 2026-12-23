@@ -96,7 +96,7 @@ pub enum ContractKind {
 /// (`Shape.Rect.width`).
 pub record Doc { of: Str, text: Str }
 
-/// `Clock.now`, `available Clock` or `requires Clock` in the code, `Clock`
+/// `Clock.now` or `available Clock` in the code, `Clock`
 /// being an interface or a type, and whether it is a test's or a fake's.
 pub record Mention { at: Pos, of: Str, name: Str, tested: Bool }
 
@@ -128,8 +128,20 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(Expr),
+    /// A `requires` or `ensures`, among the statements of its function.
+    Contract(Claim),
     /// `test "name" { ... }`; `at` is where its block is.
     Test { name: Str, at: Pos, body: List<Stmt> },
+}
+
+/// What is true whenever a function starts, or ends (`ensures`).
+pub record Claim {
+    ensures: Bool,
+    /// The function, and what it says: `take requires n > 0`.
+    title: Str,
+    condition: Expr,
+    /// What to show the values of if it is false, by how each is written.
+    shown: List<FieldValue>,
 }
 
 /// `fake Egress { ... }`: apart from the rest of the file.
@@ -192,7 +204,8 @@ pub record Function {
     params: List<Param>,
     ret: Option<Type>,
     symmetric: List<Str>,
-    /// The interfaces that have to be there to call it.
+    /// The interfaces that have to be there to call it. The conditions it
+    /// `requires` and `ensures` are in its body.
     requires: List<Needed>,
     body: List<Stmt>,
     /// Whether its type's byte layout gives it (layout.sq).
@@ -242,6 +255,9 @@ pub enum ExprKind {
     Index { base: Expr, index: Expr },
     Field { base: Expr, name: Str },
     Block(List<Stmt>),
+    /// The code of a function with an `ensures`: a `return` in it gives this
+    /// its value.
+    Body(List<Stmt>),
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.
@@ -263,6 +279,8 @@ pub enum Form {
     IfLet,
     /// `if let` with an `else`, which is the `_` arm.
     IfLetElse,
+    /// `ensures pattern => condition`: the `_` arm is `true`.
+    Ensures,
     /// `value is pattern`: an arm for the pattern that gives true, and a `_`
     /// arm that gives false.
     Is,

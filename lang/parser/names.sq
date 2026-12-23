@@ -776,6 +776,10 @@ fn Names.stmt(self, kind: StmtKind) {
             self.expr(value)
         }
         .Return(Some(value)) | .Yield(value) | .Expr(value) => self.expr(value),
+        .Contract(claim) => {
+            self.expr(claim.condition)
+            self.values(claim.shown)
+        }
         .Return(None) | .Break | .Continue => {}
         // Errors inside a block, which the checker reports.
         .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
@@ -826,7 +830,7 @@ fn Names.expr(self, expr: Expr) {
             self.expr(base)
             self.args(args)
         }
-        .Block(stmts) => self.block(stmts),
+        .Block(stmts) | .Body(stmts) => self.block(stmts),
         .If { cond, then, otherwise } => {
             self.expr(cond)
             self.block(then)
