@@ -142,8 +142,6 @@ pub struct Program<'a> {
     /// The types whose rules read a global variable: they can stop being
     /// true with nothing to check them.
     pub unsteady: BTreeSet<Rc<str>>,
-    /// Whether it is run by tests, which go on if a top-level `let` failed.
-    pub testing: bool,
     /// The first statement at the top level that each function can run in,
     /// for those that run in any.
     runs: HashMap<Rc<str>, usize>,
@@ -158,7 +156,6 @@ impl<'a> Program<'a> {
         fns: &'a std::collections::HashMap<Rc<str>, Rc<FnDef>>,
         prelude: &'a std::collections::HashSet<*const FnDef>,
         blocks: &[&'a Block],
-        testing: bool,
     ) -> Program<'a> {
         let mut program = Program {
             checker,
@@ -179,7 +176,6 @@ impl<'a> Program<'a> {
                 })
                 .collect(),
             unsteady: BTreeSet::new(),
-            testing,
             defined: HashMap::default(),
             runs: HashMap::default(),
             anything: Changes {

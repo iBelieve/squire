@@ -69,7 +69,7 @@ mod wit_stream;
 use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::{parse, prelude};
-use crate::prove::{Proofs, prove};
+use crate::prove::Proofs;
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -80,6 +80,17 @@ use wasm_encoder::{
     ArrayType, CompositeInnerType, ConstExpr, FieldType, GlobalType, HeapType, RefType, StorageType,
     StructType, ValType,
 };
+
+/// What compiled code does with the contracts in it (`requires`, `ensures`,
+/// `where` and `invariant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Check each as the program runs. The compiler is quick.
+    Debug,
+    /// Leave out those that the prover ([`crate::prove`]) shows to be true,
+    /// and refuse one that is never true somewhere. That takes longer.
+    Release,
+}
 
 /// Compile `source` to a component in the `squire:console/app` world: its
 /// `run` runs the program, printing through the console.
@@ -137,7 +148,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> R
         return Err(error);
     }
     let rec = checker.recorded();
-    let mut c = Compiler::new(&checker, rec, &[&prelude, &program], &[], &[]);
+    let mut c = Compiler::new(&checker, rec, &[&prelude, &program], Some(&[]));
     if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -152,6 +163,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> R
 pub fn world_module(
     desc: &crate::module::Descriptor,
     names: &crate::module::CoreNames,
+    profile: Profile,
 ) -> Result<Vec<u8>, String> {
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
@@ -165,7 +177,9 @@ pub fn world_module(
     }
     let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let mut c = Compiler::new(&checker, rec, &blocks, &[], &desc.called_by_glue());
+    let roots = desc.called_by_glue();
+    let prove = (profile == Profile::Release).then_some(&roots[..]);
+    let mut c = Compiler::new(&checker, rec, &blocks, prove);
     if let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -325,7 +339,7 @@ pub fn world_module(
 /// the functions that other code calls.
 pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
     let all: Vec<&Block> = blocks.iter().collect();
-    Compiler::new(checker, checker.recorded(), &all, &[], roots).proofs
+    Compiler::new(checker, checker.recorded(), &all, Some(roots)).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -345,7 +359,7 @@ pub(crate) fn test_module(
 ) -> Result<Vec<u8>, String> {
     let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, rec, &all, tests, &[]);
+    let mut c = Compiler::new(checker, rec, &all, None);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -580,12 +594,13 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
+    /// With `prove`, the functions that other code calls, compiled code does
+    /// not check the contracts that are proved.
     fn new(
         checker: &'a Checker,
         rec: &'a Recorded,
         blocks: &[&'a Block],
-        tests: &[&Stmt],
-        roots: &[Rc<str>],
+        prove: Option<&[Rc<str>]>,
     ) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
@@ -645,7 +660,9 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
-        let proofs = prove(checker, rec, &fns, &prelude, blocks, tests, roots);
+        let proofs = prove.map_or_else(Proofs::default, |roots| {
+            crate::prove::prove(checker, rec, &fns, &prelude, blocks, roots)
+        });
         Compiler {
             checker,
             rec,

@@ -30,8 +30,8 @@
 //! stays if `a + b` may overflow, so the program does the same with the
 //! prover and without.
 //!
-//! Only the compiler asks. The interpreter checks every contract always: it
-//! is what runs tests, and so tests the prover too (`tests`).
+//! Only release builds ask. A debug build checks every contract, as do the
+//! interpreter and `squire test`: the interpreter tests the prover (`tests`).
 //!
 //! It reads the checked tree and changes nothing in it.
 
@@ -41,9 +41,7 @@ mod linear;
 mod tests;
 mod walk;
 
-use crate::ast::{
-    Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit, walk_expr, walk_stmt,
-};
+use crate::ast::{Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit, walk_stmt};
 use crate::check::{Checker, Recorded};
 use crate::package::own_name;
 use crate::types::Ty;
@@ -188,16 +186,14 @@ impl Found {
 
 /// Find the checks in a program that are not needed: `fns` are its functions
 /// (`prelude` those of the prelude) and `blocks` its code, checked by
-/// `checker`, and `tests` those of its tests that run too. `roots` are the
-/// functions that something else calls: those that nothing uses are left
-/// out, such as what only its tests call.
+/// `checker`. `roots` are the functions that something else calls: those that
+/// nothing uses are left out, such as what only its tests call.
 pub fn prove(
     checker: &Checker,
     rec: &Recorded,
     fns: &HashMap<Rc<str>, Rc<FnDef>>,
     prelude: &HashSet<*const FnDef>,
     blocks: &[&Block],
-    tests: &[&Stmt],
     roots: &[Rc<str>],
 ) -> Proofs {
     let mut proofs = Proofs::default();
@@ -206,9 +202,9 @@ pub fn prove(
         return proofs;
     }
     let every = fns;
-    let fns = &used(fns, prelude, blocks, tests, roots);
+    let fns = &used(fns, prelude, blocks, roots);
     proofs.seen = Some(fns.values().map(Rc::as_ptr).collect());
-    let program = Program::new(checker, rec, fns, prelude, blocks, !tests.is_empty());
+    let program = Program::new(checker, rec, fns, prelude, blocks);
     // In order, so that a program compiles the same each time.
     let mut defs: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
     defs.sort_by_key(|(name, _)| *name);
@@ -223,9 +219,6 @@ pub fn prove(
                 found.add(walk::top(&program, &broken, at, stmt));
             }
         }
-        for test in tests {
-            found.add(walk::top(&program, &broken, usize::MAX, test));
-        }
         if found.seen_broken.is_subset(&broken) {
             break found;
         }
@@ -237,7 +230,7 @@ pub fn prove(
     let mut unknown: HashSet<*const FnDef> = HashSet::new();
     let mut note =
         |nodes: &[Node<'_>], inside: bool| calls_in(&program, nodes, inside, &mut calls, &mut unknown);
-    // Where the mistakes are. One in a test is what it tests.
+    // Where the mistakes are.
     let mut wrong: HashMap<*const Expr, Pos> = HashMap::new();
     let mut see = |node: &Node<'_>, at: Pos| {
         if let Node::Expr(e) = node
@@ -270,13 +263,6 @@ pub fn prove(
         }
     }
     proofs.never = mistakes(&found.never, &wrong);
-    for test in tests {
-        if let StmtKind::Test(_, body) = &test.kind {
-            let mut nodes = Vec::new();
-            walk_expr(body, true, &mut |node, _| nodes.push(node));
-            note(&nodes, false);
-        }
-    }
     // Nothing calls what is left out.
     for def in every.values() {
         for contract in asked(def).filter(|_| !fns.values().any(|kept| Rc::ptr_eq(kept, def))) {
@@ -358,14 +344,13 @@ fn mistakes(found: &[(Spot, Rc<str>)], exprs: &HashMap<*const Expr, Pos>) -> Vec
         .collect()
 }
 
-/// Those of `fns` that `blocks`, `tests` or `roots` may use, by the names in
+/// Those of `fns` that `blocks` or `roots` may use, by the names in
 /// their code. A trait's methods can be called by none, and a method by any
 /// type's name, so one goes only if no code has its name.
 fn used(
     fns: &HashMap<Rc<str>, Rc<FnDef>>,
     prelude: &HashSet<*const FnDef>,
     blocks: &[&Block],
-    tests: &[&Stmt],
     roots: &[Rc<str>],
 ) -> HashMap<Rc<str>, Rc<FnDef>> {
     let stmts = || blocks.iter().flat_map(|block| &block.stmts);
@@ -378,14 +363,9 @@ fn used(
     let mut names: HashSet<Rc<str>> = roots.iter().cloned().collect();
     // What the language itself calls.
     names.extend(["drop", "new", crate::rules::KEEPER].map(Rc::from));
-    for stmt in stmts().chain(tests.iter().copied()) {
+    for stmt in stmts() {
         if !matches!(stmt.kind, StmtKind::Fn(_) | StmtKind::Test(..)) {
             walk_stmt(stmt, true, &mut |node, _| note_used(&node, &mut names));
-        }
-    }
-    for test in tests {
-        if let StmtKind::Test(_, body) = &test.kind {
-            walk_expr(body, true, &mut |node, _| note_used(&node, &mut names));
         }
     }
     let mut left: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();

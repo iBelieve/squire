@@ -152,6 +152,30 @@ fn a_contract_that_is_never_true() {
 }
 
 #[test]
+fn a_debug_build_checks_every_contract() {
+    use crate::compile::Profile;
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let build = |call: &str, profile| {
+        let source = format!(
+            "use squire:clock/Clock\nfn half(n: Int) -> Int requires n > 1 {{ n / 2 }}\n\
+             fn run(args: List<Str>) -> Result<Nil, Str> {{\nprint(args.len(), Clock.now(), {call})\nOk(nil) }}\n"
+        );
+        crate::wit::component_as(source.as_str(), &wit, profile)
+    };
+    let checks = |wasm: Result<Vec<u8>, String>| {
+        let wasm = wasm.unwrap_or_else(|e| panic!("{e}"));
+        let title = b"half requires n > 1";
+        wasm.windows(title.len()).any(|part| part == title)
+    };
+    assert!(checks(build("half(2)", Profile::Debug)));
+    assert!(!checks(build("half(2)", Profile::Release)));
+    // Nor does it look for one that is never true.
+    assert!(checks(build("half(0)", Profile::Debug)));
+    let error = build("half(0)", Profile::Release).unwrap_err();
+    assert!(error.contains("which is never true here"), "{error}");
+}
+
+#[test]
 fn what_the_caller_knows() {
     let half = "fn half(n: Int) -> Int requires n > 0 { n / 2 }\n";
     let main = |code: &str| format!("{half}{code}");

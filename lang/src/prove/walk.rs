@@ -2143,13 +2143,8 @@ impl Walk<'_, '_> {
             false => global.scheme.ty.clone(),
         };
         // It may have no value yet.
-        if global.kind != Kind::Fn && self.fails.is_some() {
-            let fixed = || self.program.lets.get(name).copied();
-            if !self.program.has_value(name, self.during)
-                || self.program.testing && fixed().is_none_or(|e| self.constant(e, 0).is_none())
-            {
-                self.may_fail();
-            }
+        if global.kind != Kind::Fn && !self.program.has_value(name, self.during) {
+            self.may_fail();
         }
         let val = match global.kind {
             Kind::Fn => return Ok(self.thing(ty)),

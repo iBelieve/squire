@@ -12,6 +12,7 @@
 //! built here too, by Cargo, and joined with it (`squire-compose`): the
 //! package's imports that a crate serves are calls inside the one component.
 
+use lang::compile::Profile;
 use lang::package::Source;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,11 +26,12 @@ pub fn load(path: &Path) -> Result<Source> {
 }
 
 /// The component for the Squire file or package `file`, compiled, with the
-/// WIT files in `wit_dir`, joined with its Rust crates.
-pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
+/// WIT files in `wit_dir`, joined with its Rust crates: the build that
+/// `profile` says.
+pub fn compile(file: &Path, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>> {
     let source = load(file)?;
     let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
-    let mut component = lang::wit::component(&source, wit_dir).map_err(at)?;
+    let mut component = lang::wit::component_as(&source, wit_dir, profile).map_err(at)?;
     for folder in source.crates() {
         let built = crate::componentize(&build_crate(&folder)?)?;
         // Its calls cannot reach past the package it is in, which the
@@ -325,7 +327,8 @@ mod tests {
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
-            compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            compile(&repo().join(file), &repo().join("wit"), Profile::Release)
+                .unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
     }
 
@@ -339,7 +342,7 @@ mod tests {
         fs::create_dir_all(&wit).unwrap();
         fs::copy(repo().join("wit/console.wit"), wit.join("console.wit")).unwrap();
         fs::copy(package.join("wit/upper.wit"), wit.join("upper.wit")).unwrap();
-        let joined = compile(&package, &wit);
+        let joined = compile(&package, &wit, Profile::Debug);
         fs::remove_dir_all(&wit).unwrap();
         let joined = joined.unwrap();
         assert_eq!(interfaces(&joined).unwrap().0, Vec::<String>::new());
@@ -424,7 +427,9 @@ mod tests {
             "provide P {\n    fn one() -> U32 { u32(1) }\n}\n",
         )
         .unwrap();
-        let err = compile(&dir, &repo().join("wit")).unwrap_err().to_string();
+        let err = compile(&dir, &repo().join("wit"), Profile::Debug)
+            .unwrap_err()
+            .to_string();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.contains("rogue-driver imports squire:"), "{err}");
     }

@@ -33,6 +33,10 @@
 //! (`duplicate-code`): a run of statements, 5 code lines or more, that
 //! repeats another.
 //!
+//! `check` runs the prover, as a release build does: a contract that is never
+//! true somewhere is an error (`never-true`), which a debug build would only
+//! find as it runs.
+//!
 //! Some errors have a fix, the edits that do what the message asks: an unused
 //! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
 //! it is the error's `fix`, and `fix` makes them in the files. It
@@ -62,7 +66,7 @@
 //! FILE can also be any folder, for every program in it.
 //!
 //! `prove` lists the contracts of each file or package, and which of them
-//! compiled code does not check, as they cannot fail: see [`prove`].
+//! a release build does not check, as they cannot fail: see [`prove`].
 
 use lang::api::{self, Api};
 use lang::data::{self, Schema};

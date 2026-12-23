@@ -3998,7 +3998,7 @@ provide test:named/Terminal {
 }
 ";
     let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
-    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names, super::Profile::Release).unwrap();
     crate::wit::componentize(core, &file.resolve, file.world).unwrap();
 }
 

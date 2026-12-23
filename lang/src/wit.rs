@@ -5,6 +5,7 @@
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
+use crate::compile::Profile;
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
     field_name, param_name, type_name, value_name,
@@ -789,22 +790,37 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), St
 }
 
 /// Compile the Squire file `source` to a component of the world it names
-/// (from the WIT files in `wit_dir`).
+/// (from the WIT files in `wit_dir`), as a release build.
 pub fn component(source: impl Into<Source>, wit_dir: &Path) -> Result<Vec<u8>, String> {
+    component_as(source, wit_dir, Profile::Release)
+}
+
+/// [`component`], as the build that `profile` says.
+pub fn component_as(source: impl Into<Source>, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>, String> {
     let source = source.into();
     let (resolve, packages) = load_wits_for(&[wit_dir], own_package(&source)?.as_deref())?;
-    component_in(source, resolve, &packages)
+    compiled_in(source, resolve, &packages, profile)
 }
 
 /// Compile the Squire file `source` to a component of its world, from
-/// the WIT `resolve` holds (see [`world_in`]).
+/// the WIT `resolve` holds (see [`world_in`]), as a release build.
+#[cfg(test)]
 pub fn component_in(
     source: impl Into<Source>,
     resolve: Resolve,
     packages: &[PackageId],
 ) -> Result<Vec<u8>, String> {
+    compiled_in(source, resolve, packages, Profile::Release)
+}
+
+fn compiled_in(
+    source: impl Into<Source>,
+    resolve: Resolve,
+    packages: &[PackageId],
+    profile: Profile,
+) -> Result<Vec<u8>, String> {
     let (resolve, world, desc, names) = world_in(source, resolve, packages)?;
-    let core = crate::compile::world_module(&desc, &names).map_err(|e| desc.source.locate(e))?;
+    let core = crate::compile::world_module(&desc, &names, profile).map_err(|e| desc.source.locate(e))?;
     componentize(core, &resolve, world)
 }
 
