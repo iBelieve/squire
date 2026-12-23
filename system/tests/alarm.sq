@@ -1,5 +1,5 @@
 // An alarm clock: the test of a service whose calls overlap
-// (system/tests/squire.graph). Each call of `ring_in` waits on the kernel's
+// (system/tests/squire.sqd). Each call of `ring_in` waits on the kernel's
 // timer, and the service takes others meanwhile, here through a kernel link:
 // `alarm-client.sq` makes them.
 package squire:alarm@0.1.0
