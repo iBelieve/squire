@@ -1,0 +1,242 @@
+// Names. Every file has a short one, of 8 letters and 3 more, in capitals.
+// One that this does not do for has a long one too, in UTF-16.
+
+/// The longest name, in units of UTF-16.
+let MAX_NAME = 255
+
+/// The characters with the numbers 128 to 255 in short names, on the PCs
+/// they were made for (code page 437). Which ones a disk means it does not
+/// say.
+let HIGH = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+/// `c` as a capital. Only the letters of Western European languages, Greek
+/// and Russian have one here.
+fn capital(c: Char) -> Char {
+    let n = int(c)
+    if n < 0x80 {
+        return c.to_ascii_uppercase()
+    }
+    let less = if n >= 0xe0 && n <= 0xfe && n != 0xf7 || n >= 0x3b1 && n <= 0x3c9 && n != 0x3c2 || n >= 0x430 && n <= 0x44f {
+        0x20
+    } else if n >= 0x450 && n <= 0x45f {
+        0x50
+    } else {
+        0
+    }
+    char(n - less)
+}
+
+/// `name` in capitals: two names are the same if these are.
+pub fn folded(name: Str) -> Str {
+    let out = StrBuilder()
+    for c in name.chars() {
+        out.push_char(capital(c))
+    }
+    out.to_str()
+}
+
+/// Fail unless `name` can be a file's or a folder's.
+pub fn check_name(name: Str) -> Result<Nil, Str> {
+    if name == "" {
+        return Err("a name cannot be empty")
+    }
+    if name.ends_with(".") || name.ends_with(" ") || name.starts_with(" ") {
+        return Err("'{name}' cannot be a name: FAT ignores dots and spaces at the end, and spaces at the start")
+    }
+    if let Some(bad) = name.chars().find(fn(c) { !can_be_long(c) }) {
+        return Err("'{name}' cannot be a name: FAT has none with '{bad}'")
+    }
+    if units(name).len() > MAX_NAME {
+        return Err("a name has at most {MAX_NAME} characters")
+    }
+    Ok(nil)
+}
+
+fn can_be_long(c: Char) -> Bool {
+    int(c) >= 32 && !"\"*/:<>?\\|".contains(str(c))
+}
+
+fn can_be_short(c: Char) -> Bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit() || c == '{' || c == '}' ||
+        "$%'-_@~`!()^#&".contains(str(c))
+}
+
+/// `name` in UTF-16.
+pub fn units(name: Str) -> List<Int> {
+    var out = []
+    for c in name.chars() {
+        let n = int(c)
+        if n < 0x10000 {
+            out.push(n)
+        } else {
+            out.push(0xd800 + (n - 0x10000 >> 10))
+            out.push(0xdc00 + (n - 0x10000 & 0x3ff))
+        }
+    }
+    out
+}
+
+/// The text that `units` are in UTF-16; None if they are none, or cannot be
+/// a name.
+pub fn from_units(units: List<Int>) -> Option<Str> {
+    let out = StrBuilder()
+    var i = 0
+    while i < units.len() {
+        let unit = units[i]
+        i += 1
+        if unit < 0xd800 || unit >= 0xe000 {
+            out.push_char(char(unit))
+            continue
+        }
+        let next = units.get(i).unwrap_or(0)
+        if unit >= 0xdc00 || next < 0xdc00 || next >= 0xe000 {
+            return None
+        }
+        out.push_char(char(0x10000 + (unit - 0xd800 << 10) + next - 0xdc00))
+        i += 1
+    }
+    let name = out.to_str()
+    if name == "" || name == "." || name == ".." || name.chars().any(fn(c) { !can_be_long(c) }) {
+        return None
+    }
+    Some(name)
+}
+
+/// What Windows sets in an entry whose name before the dot, or after it, is
+/// all small letters, in place of a long name.
+let SMALL_NAME = u8(0x08)
+let SMALL_END = u8(0x10)
+
+/// The text of the short name in `raw`, 11 bytes, in an entry with `flags`;
+/// None if it cannot be a name.
+pub fn from_short(raw: Bytes, flags: U8) -> Option<Str> {
+    let name = short_text(raw[0..8], small: flags & SMALL_NAME != 0)
+    let end = short_text(raw[8..11], small: flags & SMALL_END != 0)
+    let whole = if end == "" { name } else { "{name}.{end}" }
+    if name == "" || whole.chars().any(fn(c) { !can_be_long(c) }) { None } else { Some(whole) }
+}
+
+/// The text in `raw`, a part of a short name, or a volume's name.
+pub fn short_text(raw: Bytes, small: Bool) -> Str {
+    let out = StrBuilder()
+    for b in raw {
+        let c = if b < 128 { char(b) } else { HIGH.char_at(int(b) - 128) }
+        out.push_char(if small { c.to_ascii_lowercase() } else { c })
+    }
+    out.to_str().trim_end()
+}
+
+/// A short name for a file named `name`, 11 bytes, and whether it says all
+/// that `name` does. It is none of `taken`, which are in hex: Bytes cannot be
+/// in a Set.
+pub fn to_short(name: Str, taken: Set<Str>) -> Result<(Bytes, Bool), Str> {
+    // Without what a short name cannot have.
+    let parts = name.split(".")
+    let has_end = parts.len() > 1 && !name.starts_with(".") || parts.len() > 2
+    let end = if has_end { short_part(parts[parts.len() - 1]) } else { "" }
+    let before = if has_end { parts.iter().take(parts.len() - 1).to_list() } else { parts }
+    let shortened = short_part(before.join(""))
+    let start = if shortened == "" { "_" } else { shortened }
+
+    // Whether it still is the name, but for small letters.
+    let whole = if end == "" { start } else { "{start}.{end}" }
+    let same = whole == folded(name) && start.byte_len() <= 8 && end.byte_len() <= 3
+    if same {
+        let raw = padded(start, end)
+        if !taken.contains(raw.hex()) {
+            return Ok((raw, whole == name))
+        }
+    }
+    for n in 1..1000000 {
+        let tail = "~{n}"
+        let kept = min(start.byte_len(), 8 - tail.byte_len())
+        let raw = padded(start: start.byte_slice(start: 0, end: kept) + tail, end)
+        if !taken.contains(raw.hex()) {
+            return Ok((raw, false))
+        }
+    }
+    Err("the folder has too many names like '{name}'")
+}
+
+/// `part` of a name, in the characters that a short one can have.
+fn short_part(part: Str) -> Str {
+    let out = StrBuilder()
+    for c in part.chars() {
+        let large = c.to_ascii_uppercase()
+        if large != ' ' {
+            out.push_char(if can_be_short(large) { large } else { '_' })
+        }
+    }
+    out.to_str()
+}
+
+fn padded(start: Str, end: Str) -> Bytes {
+    var raw = bytes("           ")
+    raw.set_bytes(0, bytes(start))
+    raw.set_bytes(8, bytes(end.byte_slice(start: 0, end: min(end.byte_len(), 3))))
+    raw
+}
+
+/// The sum of a short name, 11 bytes, that the parts of its long one have.
+pub fn checksum(short: Bytes) -> U8 {
+    var sum = 0
+    for b in short {
+        sum = (sum >> 1 | (sum & 1) << 7) + int(b) & 0xff
+    }
+    u8(sum)
+}
+
+test "short names say what they can" {
+    fn short(name: Str, others: List<Str>) -> (Str, Bool) {
+        let taken = Set.from(others.iter().map(fn(one) { bytes(one).hex() }))
+        let Ok((raw, whole)) = to_short(name, taken) else { return ("none", false) }
+        (raw.utf8().unwrap_or("?"), whole)
+    }
+    assert_eq(short("CONFIG.TXT", []), ("CONFIG  TXT", true))
+    assert_eq(short("README", []), ("README     ", true))
+    assert_eq(short("kernel8.img", []), ("KERNEL8 IMG", false))
+    assert_eq(short("bcm2711-rpi-4-b.dtb", []), ("BCM271~1DTB", false))
+    assert_eq(short("The quick brown.fox", ["THEQUI~1FOX"]), ("THEQUI~2FOX", false))
+    assert_eq(short("a.b.c.jpeg", []), ("ABC~1   JPE", false))
+    assert_eq(short(".gitignore", []), ("GITIGN~1   ", false))
+    assert_eq(short("☃", []), ("_~1        ", false))
+    assert_eq(short("a+b", []), ("A_B~1      ", false))
+    let many = (1..10).iter().map(fn(n) { "LONGNA~{n}   " }).to_list()
+    assert_eq(short("long name", many), ("LONGN~10   ", false))
+}
+
+test "what a short name says" {
+    assert_eq(from_short(bytes("KERNEL8 IMG"), 0), Some("KERNEL8.IMG"))
+    assert_eq(from_short(bytes("KERNEL8 IMG"), 0x18), Some("kernel8.img"))
+    assert_eq(from_short(bytes("README     "), 0x10), Some("README"))
+    assert_eq(from_short(bytes("A/B        "), 0), None)
+    assert_eq(from_short(bytes("        IMG"), 0), None)
+    var raw = bytes("CAF        ")
+    raw[3] = u8(0x90)
+    assert_eq(from_short(raw, 0), Some("CAFÉ"))
+    assert_eq(HIGH.char_len(), 128)
+}
+
+test "names go to UTF-16 and back" {
+    for name in ["a", "naïve ☃.txt", "clef 𝄞"] {
+        assert_eq(from_units(units(name)), Some(name))
+    }
+    assert_eq(units("𝄞"), [0xd834, 0xdd1e])
+    assert_eq(from_units([0xd834]), None)
+    assert_eq(from_units([0xdd1e, 0x61]), None)
+    assert_eq(from_units([0x61, 0x2f]), None)
+}
+
+test "what cannot be a name" {
+    for bad in ["", ".", "..", "a.", "a ", " a", "a:b", "a/b", "tab\t", bytes(256).hex().substring(start: 0, end: 256)] {
+        assert(check_name(bad) is Err(_), "{bad} is no name")
+    }
+    assert_eq(check_name(bytes(256).hex().substring(start: 0, end: 255)), Ok(nil))
+    assert_eq(check_name(".a b.c+[d]"), Ok(nil))
+    assert_eq(folded("Grüße Ωω дЯё"), "GRÜßE ΩΩ ДЯЁ")
+}
+
+test "the sum of a short name" {
+    assert_eq(checksum(bytes("KERNEL8 IMG")), checksum(bytes("KERNEL8 IMG")))
+    assert_eq(checksum(bytes([u8(1), 0])), 0x80)
+}

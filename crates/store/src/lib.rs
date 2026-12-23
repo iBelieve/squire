@@ -3,9 +3,13 @@
 //!
 //! The store runs in Wasmtime as it does on the device, on any [`Disk`].
 
+use futures::channel::oneshot;
+use futures::executor::block_on;
 use squire_engine::Tier;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceAny};
+use wasmtime::component::{Component, FutureReader, HasSelf, Linker, ResourceAny, StreamReader};
 use wasmtime::{Engine, Error, Result};
+
+mod streams;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -14,6 +18,7 @@ mod bindings {
             world exports {
                 import squire:console/console@0.1.0;
                 import squire:block/block-device@0.1.0;
+                import squire:clock/wall-clock@0.1.0;
                 import squire:link/optional@0.1.0;
                 export squire:storage/files@0.1.0;
                 export squire:storage/zones@0.1.0;
@@ -21,22 +26,25 @@ mod bindings {
             }
         ",
         path: [
+            "../../wit/clock.wit",
             "../../wit/console.wit",
             "../../wit/link.wit",
             "../../wit/gen/squire-block.wit",
             "../../wit/gen/squire-storage.wit",
         ],
         world: "squire:store-host/exports",
+        // To call it while a save is under way.
+        exports: { "squire:storage/files@0.1.0.[method]folder.remove": async | store },
     });
 }
 
 pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
-use bindings::squire::{block::block_device, console::console, link::optional};
+use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
-/// writes, 4 KiB blocks, a journal of 16 MiB, and a fixed UUID so that images
-/// are reproducible. Arguments before the image's path (and `-d DIR`, to
-/// fill it).
+/// writes, checksums of its metadata (whole ones take `64bit`), 4 KiB blocks,
+/// a journal of 16 MiB, and a fixed UUID so that images are reproducible.
+/// Arguments before the image's path (and `-d DIR`, to fill it).
 pub const MKE2FS_ARGS: [&str; 14] = [
     "-q",
     "-F",
@@ -47,7 +55,7 @@ pub const MKE2FS_ARGS: [&str; 14] = [
     "-I",
     "256",
     "-O",
-    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize",
+    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,64bit,metadata_csum",
     "-J",
     "size=16",
     "-U",
@@ -62,7 +70,7 @@ pub const CACHE_PART: usize = 256 * 1024;
 pub const SECTOR_SIZE: usize = 512;
 
 /// A disk: what the block driver serves on the device.
-pub trait Disk {
+pub trait Disk: Send {
     /// The disk's size, in [`SECTOR_SIZE`] sectors.
     fn sectors(&self) -> u64;
     /// Read `buf.len()` bytes (whole sectors) from sector `sector`.
@@ -74,8 +82,12 @@ pub trait Disk {
     fn flush(&mut self) -> Result<(), String>;
 }
 
+/// Tells the time, in seconds since 1970.
+pub type Clock = Box<dyn Fn() -> u64 + Send>;
+
 struct Host {
     disk: Box<dyn Disk>,
+    clock: Clock,
     /// What the store printed.
     printed: Vec<String>,
 }
@@ -83,6 +95,12 @@ struct Host {
 impl console::Host for Host {
     fn print(&mut self, line: String) {
         self.printed.push(line);
+    }
+}
+
+impl wall_clock::Host for Host {
+    fn now(&mut self) -> u64 {
+        (self.clock)()
     }
 }
 
@@ -169,12 +187,14 @@ pub enum Zone<'a> {
 }
 
 impl Store {
-    /// The store on `disk`. It opens the disk when it is first used.
-    pub fn on(program: &Program, disk: Box<dyn Disk>) -> Result<Store> {
+    /// The store on `disk`, which gives what it changes the times that `clock`
+    /// tells. It opens the disk when it is first used.
+    pub fn on(program: &Program, disk: Box<dyn Disk>, clock: Clock) -> Result<Store> {
         let mut linker = Linker::new(&program.engine);
         bindings::Exports::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)?;
         let host = Host {
             disk,
+            clock,
             printed: Vec::new(),
         };
         let mut store = wasmtime::Store::new(&program.engine, host);
@@ -254,15 +274,28 @@ impl Store {
     pub fn remove(&mut self, zone: Zone, path: &str) -> Result<(), String> {
         self.in_zone(zone, |s, root| {
             let folders = s.instance.squire_storage_files().folder();
-            flat(folders.call_remove(&mut s.store, root, path))
+            let call = s
+                .store
+                .run_concurrent(async |store| folders.call_remove(store, root, path.to_string()).await);
+            flat(block_on(call).flatten())
         })
     }
 
-    /// Move the file `from` to `to`.
-    pub fn rename(&mut self, zone: Zone, from: &str, to: &str) -> Result<(), String> {
+    /// Save the newest version of the file `from` as the newest of `to`.
+    /// Returns the version's number.
+    pub fn copy(&mut self, zone: Zone, from: &str, to: &str) -> Result<u32, String> {
         self.in_zone(zone, |s, root| {
             let folders = s.instance.squire_storage_files().folder();
-            flat(folders.call_rename(&mut s.store, root, from, to))
+            flat(folders.call_copy(&mut s.store, root, from, to))
+        })
+    }
+
+    /// Move the file or folder `from` to `to`, in place of what is there if
+    /// `replace`.
+    pub fn rename(&mut self, zone: Zone, from: &str, to: &str, replace: bool) -> Result<(), String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            flat(folders.call_rename(&mut s.store, root, from, to, replace))
         })
     }
 
@@ -274,9 +307,61 @@ impl Store {
     /// Save `data` as the newest version of the file `path`, which is made
     /// first if it is not there. Returns the version's number.
     pub fn write(&mut self, zone: Zone, path: &str, data: &[u8]) -> Result<u32, String> {
+        self.write_stream(zone, path, data, Ok(()))
+    }
+
+    /// `write`, of a stream that ends as `end` says after `data`.
+    pub fn write_stream(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        data: &[u8],
+        end: Result<(), String>,
+    ) -> Result<u32, String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            let store = &mut s.store;
+            let stream = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
+            let end = FutureReader::new(&mut *store, async { wasmtime::error::Ok(end) }).map_err(trapped)?;
+            let path = path.to_string();
+            let call =
+                store.run_concurrent(async |store| folders.call_save(store, root, path, (stream, end)).await);
+            flat(block_on(call).flatten())
+        })
+    }
+
+    /// `write`, but the file is removed before all of `data` has come.
+    pub fn write_while_removed(&mut self, zone: Zone, path: &str, data: &[u8]) -> Result<u32, String> {
+        self.with_file(zone, path, true, |s, file| {
+            s.in_zone(zone, |s, root| {
+                let storage = s.instance.squire_storage_files();
+                let (files, folders) = (storage.file(), storage.folder());
+                let store = &mut s.store;
+                let (removed, wait) = oneshot::channel();
+                let stream = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
+                // The stream has not ended until this says so.
+                let end = FutureReader::new(&mut *store, async { wait.await.map(Ok) }).map_err(trapped)?;
+                let call = store.run_concurrent(async |store| {
+                    let save = files.call_write(store, file, (stream, end));
+                    let remove = async {
+                        let result = folders.call_remove(store, root, path.to_string()).await;
+                        _ = removed.send(());
+                        result
+                    };
+                    let (saved, removed) = futures::join!(save, remove);
+                    removed?.expect("the file is there to remove");
+                    saved
+                });
+                flat(block_on(call).flatten())
+            })
+        })
+    }
+
+    /// Save `data` as `write` does, with one call.
+    pub fn write_all(&mut self, zone: Zone, path: &str, data: &[u8]) -> Result<u32, String> {
         self.with_file(zone, path, true, |s, file| {
             let files = s.instance.squire_storage_files().file();
-            flat(files.call_write(&mut s.store, file, data))
+            flat(files.call_write_all(&mut s.store, file, data))
         })
     }
 
@@ -284,10 +369,25 @@ impl Store {
     pub fn read(&mut self, zone: Zone, path: &str, version: Option<u32>) -> Result<Vec<u8>, String> {
         self.with_file(zone, path, false, |s, file| {
             let files = s.instance.squire_storage_files().file();
-            flat(match version {
-                Some(n) => files.call_read_version(&mut s.store, file, n),
-                None => files.call_read(&mut s.store, file),
-            })
+            let call = s.store.run_concurrent(async |store| {
+                let stream = match version {
+                    Some(n) => files.call_read_version(store, file, n).await?,
+                    None => files.call_read(store, file).await?,
+                };
+                match stream {
+                    Ok(stream) => streams::read(store, stream).await,
+                    Err(why) => Ok(Err(why)),
+                }
+            });
+            flat(block_on(call).flatten())
+        })
+    }
+
+    /// The contents of the file `path` as `read` gives them, with one call.
+    pub fn read_all(&mut self, zone: Zone, path: &str) -> Result<Vec<u8>, String> {
+        self.with_file(zone, path, false, |s, file| {
+            let files = s.instance.squire_storage_files().file();
+            flat(files.call_read_all(&mut s.store, file))
         })
     }
 

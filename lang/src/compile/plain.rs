@@ -22,10 +22,31 @@ use wasmparser::{
 /// What an access does.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Op {
+    Load16,
+    Load32,
     Load64,
     Load128,
+    Store16,
+    Store32,
     Store64,
     Store128,
+}
+
+impl Op {
+    /// The type of the value it loads or stores, how many bytes of it, and
+    /// whether it stores.
+    fn value(self) -> (ValType, u32, bool) {
+        match self {
+            Op::Load16 => (ValType::I32, 2, false),
+            Op::Load32 => (ValType::I32, 4, false),
+            Op::Load64 => (ValType::I64, 8, false),
+            Op::Load128 => (ValType::V128, 16, false),
+            Op::Store16 => (ValType::I32, 2, true),
+            Op::Store32 => (ValType::I32, 4, true),
+            Op::Store64 => (ValType::I64, 8, true),
+            Op::Store128 => (ValType::V128, 16, true),
+        }
+    }
 }
 
 /// One kind of access: what it does, the array's type, and the offset it
@@ -35,11 +56,15 @@ type Access = (Op, u32, u32);
 /// The access `op` is, if it is one of an array.
 fn access(op: &Operator) -> Result<Option<Access>, String> {
     let (kind, at) = match op {
+        Operator::I32Load16U { memarg } => (Op::Load16, memarg),
+        Operator::I32Load { memarg } => (Op::Load32, memarg),
+        Operator::I32Store16 { memarg } => (Op::Store16, memarg),
+        Operator::I32Store { memarg } => (Op::Store32, memarg),
         Operator::I64Load { memarg } => (Op::Load64, memarg),
         Operator::V128Load { memarg } => (Op::Load128, memarg),
         Operator::I64Store { memarg } => (Op::Store64, memarg),
         Operator::V128Store { memarg } => (Op::Store128, memarg),
-        // The runtime uses no others: a new one has to be added here.
+        // The compiler and the runtime use no others: a new one has to be added here.
         op => {
             return match array_of(op) {
                 Some(_) => Err(format!("no plain version of {op:?}")),
@@ -59,10 +84,8 @@ fn access(op: &Operator) -> Result<Option<Access>, String> {
 /// The array type an access of any other kind is of.
 fn array_of(op: &Operator) -> Option<u32> {
     let at: &MemArg = match op {
-        Operator::I32Load { memarg }
-        | Operator::I32Load8U { memarg }
+        Operator::I32Load8U { memarg }
         | Operator::I32Load8S { memarg }
-        | Operator::I32Load16U { memarg }
         | Operator::I32Load16S { memarg }
         | Operator::I64Load8U { memarg }
         | Operator::I64Load8S { memarg }
@@ -72,9 +95,7 @@ fn array_of(op: &Operator) -> Option<u32> {
         | Operator::I64Load32S { memarg }
         | Operator::F32Load { memarg }
         | Operator::F64Load { memarg }
-        | Operator::I32Store { memarg }
         | Operator::I32Store8 { memarg }
-        | Operator::I32Store16 { memarg }
         | Operator::I64Store8 { memarg }
         | Operator::I64Store16 { memarg }
         | Operator::I64Store32 { memarg }
@@ -88,13 +109,21 @@ fn array_of(op: &Operator) -> Option<u32> {
     }
 }
 
+/// What an array holds.
+#[derive(Clone, Copy)]
+struct Item {
+    bytes: u32,
+    /// Whether it is an `f64`, not an integer.
+    float: bool,
+}
+
 /// What the module has, and the functions to add to it, in their order.
 #[derive(Default)]
 struct Plain {
     types: u32,
     funcs: u32,
-    /// The bytes in an item, for each type that is an array of integers.
-    items: HashMap<u32, u32>,
+    /// An item, for each type that is an array of numbers.
+    items: HashMap<u32, Item>,
     added: BTreeMap<Access, u32>,
 }
 
@@ -135,14 +164,17 @@ impl Plain {
                     for ty in section.into_iter() {
                         for ty in ty?.into_types() {
                             if let wasmparser::CompositeInnerType::Array(array) = &ty.composite_type.inner {
-                                let bytes = match array.0.element_type {
-                                    StorageType::I8 => 1,
-                                    StorageType::I16 => 2,
-                                    StorageType::Val(wasmparser::ValType::I32) => 4,
-                                    StorageType::Val(wasmparser::ValType::I64) => 8,
-                                    _ => 0,
+                                let (bytes, float) = match array.0.element_type {
+                                    StorageType::I8 => (1, false),
+                                    StorageType::I16 => (2, false),
+                                    StorageType::Val(wasmparser::ValType::I32) => (4, false),
+                                    StorageType::Val(wasmparser::ValType::I64) => (8, false),
+                                    StorageType::Val(wasmparser::ValType::F64) => (8, true),
+                                    _ => (0, false),
                                 };
-                                self.items.insert(self.types, bytes);
+                                if bytes > 0 {
+                                    self.items.insert(self.types, Item { bytes, float });
+                                }
                             }
                             self.types += 1;
                         }
@@ -192,12 +224,7 @@ impl Reencode for Plain {
     ) -> Result<(), Error<String>> {
         utils::parse_type_section(self, types, section)?;
         for (op, ty, _) in self.added.keys() {
-            let (value, stores) = match op {
-                Op::Load64 => (ValType::I64, false),
-                Op::Load128 => (ValType::V128, false),
-                Op::Store64 => (ValType::I64, true),
-                Op::Store128 => (ValType::V128, true),
-            };
+            let (value, _, stores) = op.value();
             let mut params = vec![array(*ty), ValType::I32];
             params.extend(stores.then_some(value));
             types.ty().function(params, (!stores).then_some(value));
@@ -224,11 +251,15 @@ impl Reencode for Plain {
     ) -> Result<(), Error<String>> {
         utils::parse_code_section(self, code, section)?;
         for (op, ty, offset) in self.added.keys() {
-            let bytes = match self.items.get(ty) {
-                Some(bytes @ 1..) => *bytes,
-                _ => return Err(Error::UserError(format!("type {ty} is no array of integers"))),
+            let item = match self.items.get(ty) {
+                Some(item) if item.bytes <= op.value().1 => item,
+                _ => {
+                    return Err(Error::UserError(format!(
+                        "type {ty} is no array of small enough numbers"
+                    )));
+                }
             };
-            code.function(&one_by_one(*op, *ty, *offset, bytes));
+            code.function(&one_by_one(*op, *ty, *offset, *item));
         }
         Ok(())
     }
@@ -245,55 +276,77 @@ impl Reencode for Plain {
     }
 }
 
-/// The function for an access of an array of type `ty`, whose items have
-/// `bytes` bytes: its parameters are the array, the index in bytes (of an
+/// The function for an access of an array of type `ty`, which holds
+/// `item`s: its parameters are the array, the index in bytes (of an
 /// item's first), and for a store the value.
-fn one_by_one(op: Op, ty: u32, offset: u32, bytes: u32) -> Function {
+fn one_by_one(op: Op, ty: u32, offset: u32, item: Item) -> Function {
+    let Item { bytes, float } = item;
     let (array, index, value) = (0, 1, 2);
     let mut f = Function::new([]);
     let mut code = f.instructions();
-    // The half (of 8 bytes) that starts at byte `from`.
+    let (val, size, _) = op.value();
+    // An i32's bytes, or a half's (of 8 bytes) that starts at byte `from`.
+    let narrow = val == ValType::I32;
     let load = |code: &mut InstructionSink, from: u32| {
-        for item in 0..8 / bytes {
+        for item in 0..size.min(8) / bytes {
             place(code, array, index, (offset + from) / bytes + item, bytes);
             match bytes {
-                1 | 2 => code.array_get_u(ty).i64_extend_i32_u(),
-                4 => code.array_get(ty).i64_extend_i32_u(),
+                1 | 2 => code.array_get_u(ty),
+                _ if float => code.array_get(ty).i64_reinterpret_f64(),
                 _ => code.array_get(ty),
             };
-            if item > 0 {
-                code.i64_const(i64::from(item * bytes * 8)).i64_shl().i64_or();
+            if bytes < 8 && !narrow {
+                code.i64_extend_i32_u();
+            }
+            let shift = item * bytes * 8;
+            match (item, narrow) {
+                (0, _) => {}
+                (_, true) => {
+                    code.i32_const(shift as i32).i32_shl().i32_or();
+                }
+                (_, false) => {
+                    code.i64_const(i64::from(shift)).i64_shl().i64_or();
+                }
             }
         }
     };
-    let store = |code: &mut InstructionSink, from: u32, wide: bool| {
-        for item in 0..8 / bytes {
+    let store = |code: &mut InstructionSink, from: u32| {
+        for item in 0..size.min(8) / bytes {
             place(code, array, index, (offset + from) / bytes + item, bytes);
             code.local_get(value);
-            if wide {
+            if val == ValType::V128 {
                 code.i64x2_extract_lane((from / 8) as u8);
             }
-            if item > 0 {
-                code.i64_const(i64::from(item * bytes * 8)).i64_shr_u();
+            let shift = item * bytes * 8;
+            match (item, narrow) {
+                (0, _) => {}
+                (_, true) => {
+                    code.i32_const(shift as i32).i32_shr_u();
+                }
+                (_, false) => {
+                    code.i64_const(i64::from(shift)).i64_shr_u();
+                }
             }
-            if bytes < 8 {
+            if bytes < 8 && !narrow {
                 code.i32_wrap_i64();
+            } else if float {
+                code.f64_reinterpret_i64();
             }
             code.array_set(ty);
         }
     };
     match op {
-        Op::Load64 => load(&mut code, 0),
+        Op::Load16 | Op::Load32 | Op::Load64 => load(&mut code, 0),
         Op::Load128 => {
             load(&mut code, 0);
             code.i64x2_splat();
             load(&mut code, 8);
             code.i64x2_replace_lane(1);
         }
-        Op::Store64 => store(&mut code, 0, false),
+        Op::Store16 | Op::Store32 | Op::Store64 => store(&mut code, 0),
         Op::Store128 => {
-            store(&mut code, 0, true);
-            store(&mut code, 8, true);
+            store(&mut code, 0);
+            store(&mut code, 8);
         }
     }
     code.end();

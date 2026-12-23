@@ -15,12 +15,9 @@ use sunset::{ChanData, ChanHandle, Error, Runner, ServEvent, Server};
 /// How many keys a client may offer. Agents offer all they have.
 const MAX_REFUSED: u32 = 10;
 
-/// The most input of a script that waits for the commands before it.
+/// The most input of a channel that waits. A script with more than that fails;
+/// a client that copies files has to wait until it is saved.
 const MAX_INPUT: usize = 1024 * 1024;
-
-/// The most input of a client that copies files. Clients do not wait for
-/// each answer: OpenSSH's has 64 parts of 32 KiB on their way.
-const MAX_FILES_INPUT: usize = 4 * 1024 * 1024;
 
 /// What a client asks a channel to run.
 #[derive(Debug, PartialEq)]
@@ -42,8 +39,8 @@ struct Channel {
     /// Whether it asked for one of the [`Request`]s: it can only once.
     is_started: bool,
     keeps_input: bool,
-    /// The most of it that waits.
-    max_input: usize,
+    /// Whether the client waits when much of it does.
+    holds_back: bool,
     input: Vec<u8>,
     output: Vec<u8>,
     /// How its shell ended.
@@ -232,7 +229,7 @@ impl Session {
                         has_terminal: false,
                         is_started: false,
                         keeps_input: true,
-                        max_input: MAX_INPUT,
+                        holds_back: false,
                         input: Vec::new(),
                         output: Vec::new(),
                         status: None,
@@ -290,7 +287,7 @@ impl Session {
                 match self.channels.iter_mut().find(|c| c.handle.num() == number) {
                     Some(channel) if is_known && !channel.is_started => {
                         channel.is_started = true;
-                        channel.max_input = MAX_FILES_INPUT;
+                        channel.holds_back = true;
                         self.requests.push((number.0, Request::Files));
                         ask.succeed()?;
                     }
@@ -313,11 +310,15 @@ impl Session {
         let mut has_moved = false;
         let runner = &mut self.runner;
         // What was typed is always taken: the client's next message waits
-        // behind it, and could be the one that makes room for output.
+        // behind it, and could be the one that makes room for output. A
+        // client that copies files has room for the answers to all it sent.
         while let Some((number, kind, len)) = runner.read_channel_ready() {
             let Some(channel) = self.channels.iter_mut().find(|c| c.handle.num() == number) else {
                 break;
             };
+            if channel.holds_back && channel.input.len() >= MAX_INPUT {
+                break;
+            }
             let mut bytes = vec![0; len];
             let count = runner
                 .read_channel(&channel.handle, kind, &mut bytes)
@@ -328,7 +329,7 @@ impl Session {
             has_moved = true;
             if channel.keeps_input {
                 channel.input.extend(&bytes[..count]);
-                if channel.input.len() > channel.max_input {
+                if !channel.holds_back && channel.input.len() > MAX_INPUT {
                     return Err("its input is too long".into());
                 }
             }

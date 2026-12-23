@@ -790,11 +790,11 @@ static CODES: &[Code] = &[
     },
     Code {
         name: "pattern-always-fits",
-        title: "an if let or a let ... else whose pattern always fits",
-        explain: "if let and let ... else are for a pattern that some values do not fit. A name, or a tuple\n\
-                  or a record of names, fits them all: use a plain let.\n\n\
+        title: "an if let, a let ... else or an is whose pattern always fits",
+        explain: "if let, let ... else and is are for a pattern that some values do not fit. A name, or a\n\
+                  tuple or a record of names, fits them all: use a plain let, or leave the is out.\n\n\
                   let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
-        patterns: &["so there is no else to go to"],
+        patterns: &["so there is no else to go to", "so this is always true"],
     },
     Code {
         name: "control-flow",

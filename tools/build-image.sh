@@ -16,7 +16,9 @@
 # fails if it is out of date, and with --wire writes it again.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
-# adds a test graph that way). The default image is target/squire/boot.img.
+# adds a test graph that way), and those that start with `disk:`, such as
+# disk:user/note.txt=FILE, on the fresh disk (below). The default image is
+# target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
 #
 # SQUIRE_SSH_KEYS names a file of the public keys that may log in over SSH:
@@ -104,7 +106,7 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# The language, whose lexer is written in Squire.
+# The language, whose lexer and parser are written in Squire.
 lang="$target_dir/squire/lang.wasm"
 "$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
 files+=("services/language/lang.wasm=$lang")
@@ -182,6 +184,14 @@ fi
 # else the device compiles, and keeps on disk for the next boot. Native
 # code takes room: these come to about 17 MiB of the image.
 precompile=(--precompile system/init.wasm)
+disk=()
+for file in "$@"; do
+    if [[ "$file" == disk:* ]]; then
+        disk+=("${file#disk:}")
+    else
+        files+=("$file")
+    fi
+done
 while read -r path; do
     precompile+=(--precompile "$path")
 done < <(sed -n 's/^component .* = //p' system/boot.graph)
@@ -189,9 +199,8 @@ for path in "${shared[@]}"; do
     precompile+=(--share "$path")
 done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
-    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
-disk=()
 for file in "${disk_files[@]}"; do
     source="${file%%=*}"
     if [[ "$source" == */* ]]; then

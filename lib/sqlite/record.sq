@@ -1,0 +1,120 @@
+// A row as a table or an index has it: what each value is, then all the
+// values.
+use @/btree/{Cell, varint}
+use @/file/damaged
+use @/number/from_bits
+use @/value/{Value, text_of}
+
+/// The values of a row. They are read when they are asked for.
+pub class Record {
+    cell: Cell,
+    /// What each value is, as a number that says its size too, and where it
+    /// starts.
+    kinds: List<Int>,
+    places: List<Int>,
+}
+
+/// The size of a value of the kind `kind`.
+fn size_of(kind: Int) -> Result<Int, Str> {
+    match kind {
+        0..=4 => Ok(kind),
+        5 => Ok(6),
+        6 | 7 => Ok(8),
+        8 | 9 => Ok(0),
+        12.. => Ok((kind - 12) / 2),
+        _ => damaged("a value is of the kind {kind}"),
+    }
+}
+
+/// The first `most` values of the row in `cell`, or all if it has fewer.
+pub fn Record.parse(cell: Cell, most: Int) -> Result<Record, Str> {
+    let payload = cell.payload
+    var kinds = []
+    var places = []
+    let (values, first) = varint(payload, 0)?
+    if values < first || values > payload.len() {
+        return damaged("a row's values are not where it says")
+    }
+    var at = first
+    var place = values
+    while at < values && kinds.len() < most {
+        let (kind, next) = varint(payload, at)?
+        let size = size_of(kind)?
+        if next > values || size > payload.len() - place {
+            return damaged("a row's values do not fit in it")
+        }
+        kinds.push(kind)
+        places.push(place)
+        place += size
+        at = next
+    }
+    Ok(Record { cell, kinds, places })
+}
+
+/// The values of no row.
+pub fn no_record() -> Record {
+    Record { cell: Cell { rowid: 0, payload: bytes(0) }, kinds: [], places: [] }
+}
+
+pub fn Record.rowid(self) -> Int { self.cell.rowid }
+
+/// How many values it has, up to the most it was asked for.
+pub fn Record.len(self) -> Int {
+    self.kinds.len()
+}
+
+/// Value `i`, which it has.
+pub fn Record.value(self, i: Int) -> Result<Value, Str> {
+    let at = self.places[i]
+    let raw = self.cell.payload
+    Ok(match self.kinds[i] {
+        0 => .Null,
+        1 => .Integer(int(raw[at].signed())),
+        2 => .Integer(int(raw.u16_be(at).signed())),
+        3 => .Integer(int(raw[at].signed()) << 16 | int(raw.u16_be(at + 1))),
+        4 => .Integer(int(raw.u32_be(at).signed())),
+        5 => .Integer(int(raw.u16_be(at).signed()) << 32 | int(raw.u32_be(at + 2))),
+        6 => .Integer(raw.u64_be(at).signed()),
+        7 => match from_bits(raw.u64_be(at)) {
+            Some(x) => .Real(x),
+            None => .Null,
+        },
+        8 => .Integer(0),
+        9 => .Integer(1),
+        kind => {
+            let data = raw[at..at + (kind - 12) / 2]
+            if kind % 2 == 0 { .Blob(data) } else { .Text(text_of(data)?) }
+        }
+    })
+}
+
+test "values of every kind" {
+    // A header of 13 bytes, and the kinds in it.
+    let row = Record.parse(Cell { rowid: 1, payload: bytes([
+        u8(13), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15,
+        0xff,
+        0xff, 0xfe,
+        0xff, 0xff, 0xfd,
+        0, 0, 1, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xfb,
+        0x80, 0, 0, 0, 0, 0, 0, 0,
+        0xc0, 0x04, 0, 0, 0, 0, 0, 0,
+        7,
+        'a',
+    ]) }, most: 100)?
+    let values: List<Value> = [
+        .Null, .Integer(-1), .Integer(-2), .Integer(-3), .Integer(256), .Integer(-5),
+        .Integer(-9223372036854775807 - 1), .Real(-2.5), .Integer(0), .Integer(1),
+        .Blob(bytes([u8(7)])), .Text("a"),
+    ]
+    assert_eq(row.len(), values.len())
+    for i in 0..values.len() {
+        assert_eq(row.value(i)?, values[i])
+    }
+}
+
+test "damaged rows are an error" {
+    for raw in [[], [u8(5), 1], [0, 1], [2, 10, 0], [2, 1], [2, 0x81], [3, 0xff, 0xff, 1]] {
+        assert(Record.parse(Cell { rowid: 1, payload: bytes(raw) }, most: 9) is Err(_), "{raw}")
+    }
+}

@@ -15,6 +15,7 @@ component store = services/storage/store.wasm
 instance store = store restart
     block-device <- virtio-blk
     console <- kernel
+    wall-clock <- kernel
 keep-compiled store
 
 component pl011 = services/terminal/drivers/pl011.wasm
