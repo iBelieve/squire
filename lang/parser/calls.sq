@@ -169,6 +169,10 @@ fn Checker.call_import(self, args: List<Expr>) -> Result<Ty, Str> {
 /// `take(x.file)` and `replace(x.file, new)`: change a place, giving back what it held, which may be a resource.
 fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
     let ty = self.changeable_place(name, args[0])?
+    // What takes the list out of a var may change it.
+    if let Some((_, local)) = self.whole_var(args[0]) {
+        self.var_changes(local)?
+    }
     if name == "take" {
         if collection(self.resolve(ty)) is None && !self.unify(ty, option(self.unknowns.fresh())) {
             return Err("take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a {self.shown(ty)}: replace(x, new) works on anything")
@@ -179,7 +183,7 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
     self.expect(args[1], ty, "the new value")?
     let place = args[0].place()
     if let Some(of) = place {
-        self.not_shared(of.shown(), args[1], ty, changes: true)?
+        self.not_shared(of.shown(), args[1], ty)?
     }
     self.consume_to(.Change, args[1], ty)?
     // The new value is worked out after the place's object, and must not move it: replace(x, eat(x)).

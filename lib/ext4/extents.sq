@@ -63,7 +63,7 @@ pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, 
     requires block >= 0 && block < end
     ensures Ok(run) => block + run.count <= end
 {
-    var node = bytes(root)
+    var node = root
     var depth = check_node(node)?
     // The first block after those the node is about.
     var node_end = end

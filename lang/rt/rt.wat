@@ -1094,11 +1094,34 @@
 
   ;; Something else has `b` too, in a value with two names.
   (func $buf_hold (param $b (ref null $buf))
-    (struct.set $buf $shared (local.get $b) (i32.const 1)))
+    (struct.set $buf $shared (local.get $b)
+      (i32.or (struct.get $buf $shared (local.get $b)) (i32.const 1))))
+
+  ;; Another name for `b` that only reads it: the count of those, in the
+  ;; bits from 1 on, goes up. (With as many as fit, it is as any name.)
+  (func $buf_lend (param $b (ref null $buf)) (result (ref null $buf))
+    (if (i32.ge_u (struct.get $buf $shared (local.get $b)) (i32.const 0x7ffffffe))
+      (then (return (call $buf_share (local.get $b)))))
+    (struct.set $buf $shared (local.get $b)
+      (i32.add (struct.get $buf $shared (local.get $b)) (i32.const 2)))
+    (struct.new $buf (struct.get $buf $len (local.get $b)) (struct.get $buf $items (local.get $b)) (i32.const 2)))
+
+  ;; `name`, which `$buf_lend` made for `b`, is done with. If nothing has
+  ;; the bytes through it, and `b` has not got an array of its own since,
+  ;; `b` can change without a copy as before.
+  (func $buf_give_back (param $b (ref null $buf)) (param $name (ref null $buf))
+    (if (i32.and
+          (i32.eq (struct.get $buf $shared (local.get $name)) (i32.const 2))
+          (i32.and
+            (i32.ge_u (struct.get $buf $shared (local.get $b)) (i32.const 2))
+            (ref.eq (struct.get $buf $items (local.get $b)) (struct.get $buf $items (local.get $name)))))
+      (then
+        (struct.set $buf $shared (local.get $b)
+          (i32.sub (struct.get $buf $shared (local.get $b)) (i32.const 2))))))
 
   ;; `b`, out of a value that may have two names: shared if it has.
   (func $buf_out (param $b (ref null $buf)) (result (ref null $buf))
-    (if (result (ref null $buf)) (struct.get $buf $shared (local.get $b))
+    (if (result (ref null $buf)) (i32.and (struct.get $buf $shared (local.get $b)) (i32.const 1))
       (then (call $buf_share (local.get $b)))
       (else (local.get $b))))
 

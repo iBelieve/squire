@@ -85,7 +85,7 @@ pub fn changeable(c: &mut Compiler, f: &mut FnGen, ty: &Ty, at: u32, what: i32) 
     walkers(f, list, at);
     f.open(I::If(BlockType::Empty));
     walkers(f, list, at);
-    f.emit(I::I32Const(!SHARED));
+    f.emit(I::I32Const(WALKS));
     f.emit(I::I32And);
     f.open(I::If(BlockType::Empty));
     f.emit(I::I32Const(what));
@@ -113,7 +113,17 @@ pub fn bytes_changeable(f: &mut FnGen, at: u32) {
 /// Set in [`WALKERS`] while another list may have the same array.
 const SHARED: i32 = i32::MIN;
 
-/// How many loops walk the list in `local`, and [`SHARED`].
+/// The bits of [`WALKERS`] that count the loops walking the list.
+const WALKS: i32 = 0xffff;
+
+/// One `let` name that only reads the list, in [`WALKERS`], whose bits in
+/// [`READERS`] count those: the list copies its array to change while there
+/// is one, as if it were [`SHARED`]. The name's own list has just this.
+const READER: i32 = 0x1_0000;
+const READERS: i32 = 0x7fff_0000;
+
+/// How many loops walk the list in `local`, how many names only read it,
+/// and [`SHARED`].
 fn walkers(f: &mut FnGen, list: u32, local: u32) {
     f.emit(I::LocalGet(local));
     f.emit(I::StructGet {
@@ -185,6 +195,109 @@ fn share(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         }
         Ok(())
     })
+}
+
+/// The function that gives a list a second name that only reads it, until
+/// [`give_back`] says that it is done with: a struct of its own on the same
+/// array.
+pub fn lend(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    if *ty == Ty::Bytes {
+        return Ok(rt::func::buf_lend);
+    }
+    let val = c.val(ty);
+    helper(c, "lend", ty, vec![val], Some(val), |c, f| {
+        match c.lower(ty) {
+            Lowered::List { list, .. } => {
+                // With as many as can be counted, it is as any name.
+                let share = share(c, ty)?;
+                walkers(f, list, 0);
+                f.emit(I::I32Const(READERS));
+                f.emit(I::I32And);
+                f.emit(I::I32Const(READERS));
+                f.emit(I::I32Eq);
+                f.open(I::If(BlockType::Empty));
+                f.emit(I::LocalGet(0));
+                f.emit(I::Call(share));
+                f.emit(I::Return);
+                f.close();
+                count_readers(f, list, 0, READER);
+                len(f, list, 0);
+                items(f, list, 0);
+                f.emit(I::I32Const(READER));
+                f.emit(I::StructNew(list));
+            }
+            // A Map or a Set: its lists, each lent.
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    f.get_field(0, st, i);
+                    if list_like(c, field).is_some() {
+                        let lend = lend(c, field)?;
+                        f.emit(I::Call(lend));
+                    }
+                }
+                f.emit(I::StructNew(st));
+            }
+            _ => return Err(format!("a {ty} is not a list")),
+        }
+        Ok(())
+    })
+}
+
+/// The function that ends what [`lend`] started, given the list and the name
+/// it made for it. If nothing has the array through that name, and the list
+/// has not got one of its own since, the list can change without a copy, as
+/// before.
+pub fn give_back(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    if *ty == Ty::Bytes {
+        return Ok(rt::func::buf_give_back);
+    }
+    let val = c.val(ty);
+    helper(c, "give back", ty, vec![val, val], None, |c, f| {
+        match c.lower(ty) {
+            Lowered::List { list, .. } => {
+                walkers(f, list, 1);
+                f.emit(I::I32Const(READER));
+                f.emit(I::I32Eq);
+                walkers(f, list, 0);
+                f.emit(I::I32Const(READERS));
+                f.emit(I::I32And);
+                f.emit(I::I32Const(0));
+                f.emit(I::I32Ne);
+                f.emit(I::I32And);
+                items(f, list, 0);
+                items(f, list, 1);
+                f.emit(I::RefEq);
+                f.emit(I::I32And);
+                f.open(I::If(BlockType::Empty));
+                count_readers(f, list, 0, -READER);
+                f.close();
+            }
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if list_like(c, field).is_some() {
+                        let give_back = give_back(c, field)?;
+                        f.get_field(0, st, i);
+                        f.get_field(1, st, i);
+                        f.emit(I::Call(give_back));
+                    }
+                }
+            }
+            _ => return Err(format!("a {ty} is not a list")),
+        }
+        Ok(())
+    })
+}
+
+/// Add `by` to the count of the names that only read the list in `local`.
+fn count_readers(f: &mut FnGen, list: u32, local: u32, by: i32) {
+    f.emit(I::LocalGet(local));
+    walkers(f, list, local);
+    f.emit(I::I32Const(by));
+    f.emit(I::I32Add);
+    f.emit(I::StructSet {
+        struct_type_index: list,
+        field_index: WALKERS,
+    });
 }
 
 /// The function that notes that something else has the lists in a value of
@@ -372,8 +485,9 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
         let new = f.local(reference(array));
         let n = f.local(ValType::I32);
         walkers(f, list, 0);
-        f.emit(I::I32Const(0));
-        f.emit(I::I32GeS);
+        f.emit(I::I32Const(!WALKS));
+        f.emit(I::I32And);
+        f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
         f.emit(I::Return);
         f.close();
@@ -401,7 +515,7 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
         });
         f.emit(I::LocalGet(0));
         walkers(f, list, 0);
-        f.emit(I::I32Const(!SHARED));
+        f.emit(I::I32Const(WALKS));
         f.emit(I::I32And);
         f.emit(I::StructSet {
             struct_type_index: list,
@@ -451,7 +565,8 @@ fn items_copied(
     Ok(())
 }
 
-/// A list's field counting the loops walking it (and [`SHARED`]).
+/// A list's field counting the loops walking it (and [`READERS`] and
+/// [`SHARED`]).
 pub const WALKERS: u32 = 2;
 
 /// `xs.push(x)`: in place, growing the array when it is full.
@@ -524,7 +639,7 @@ pub fn list_insert(c: &mut Compiler, ty: &Ty) -> u32 {
         let at = f.local(ValType::I32);
         // (The push below gives it items of its own.)
         walkers(f, list, 0);
-        f.emit(I::I32Const(!SHARED));
+        f.emit(I::I32Const(WALKS));
         f.emit(I::I32And);
         f.open(I::If(BlockType::Empty));
         f.text(c, "insert");

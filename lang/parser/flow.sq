@@ -263,6 +263,8 @@ fn Checker.new_loop(self) -> LoopMoves {
         changed: Set(),
         names: self.snapshots,
         handed_on: self.handed_on.len(),
+        names_after: NO_SNAPSHOTS,
+        places_changed: [],
     }
 }
 
@@ -272,6 +274,8 @@ fn Checker.end_loop(self) -> Result<Nil, Str> {
     if !self.diverges {
         self.not_moved_again(this)?
         self.not_changed_again(this)?
+        self.names_still_follow(this)?
+        self.stale_after(this)
     }
     // The next time round uses what this one handed on.
     for one in self.handed_on.iter().skip(this.handed_on).filter(fn(h) { h.depth < this.outside }) {
@@ -282,7 +286,7 @@ fn Checker.end_loop(self) -> Result<Nil, Str> {
     // before it still is.
     self.moved = if this.can_end { this.at_breaks } else { this.before }
     // The body may not run at all.
-    self.snapshots = self.snapshots.with(this.names)
+    self.snapshots = self.snapshots.with(this.names).with(this.names_after)
     self.diverges = !this.can_end
     Ok(nil)
 }
@@ -370,6 +374,9 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let local = Local.new(item, .Let, self.at)
     local.is_lent = is_lent
     local.lender = lender
+    if let (Some(_), Some(walked_at)) = (lender, walks.place()) {
+        local.item_of = Some(walked_at.under(ITEM))
+    }
     if is_list {
         local.has = .Some
     }

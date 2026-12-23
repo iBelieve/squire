@@ -1,0 +1,192 @@
+// Lists that a `var` is given. One that the code never changes the list of is a name that
+// only reads, as a `let` is, so it takes a list from anywhere, and the program writes no
+// copy. Whether the code does is known only after all of it, so what it was given is noted,
+// and an error once both are known, in either order.
+use @/checker/Checker
+use @/checks/all_answer
+use @/lexer/Pos
+use @/own/{Collection, LoopMoves, never_changes}
+use @/places/Place
+use @/scope/{Local, Move}
+use @/tree/Expr
+use @/types/Ty
+
+/// Where a `var` was given a list that stays in another place too, and why it needs a copy
+/// if the code changes it.
+pub record Stays { at: Pos, why: Str }
+
+/// What a `var` is given: whether the list stays where it was, the places it is in there
+/// that can change, and the `var`s that it moves out of.
+pub record Given { stays: Option<Stays>, places: List<Place>, from: List<Local> }
+
+/// Nothing that another place has.
+pub let GIVEN = Given { stays: None, places: [], from: [] }
+
+/// The `var` that `expr` is, or is an item in the lists in, if it is a local one.
+pub fn Checker.whole_var(self, expr: Expr) -> Option<(Int, Local)> {
+    let place = expr.place()?
+    let (depth, local) = self.local(place.root)?
+    if local.kind == .Var && place.only_items() { Some((depth, local)) } else { None }
+}
+
+/// `value`, of type `ty`, goes to the `var` `name`, which is the function's own or not: a
+/// list goes to any other as to a place that can change.
+pub fn Checker.give_var(self, name: Str, value: Expr, ty: Ty, is_own: Bool) -> Result<Given, Str> {
+    let kind = self.list_like(value, ty)
+    if let (true, Some(of)) = (is_own, kind) {
+        if let Some(why) = self.why_stays(name, value, of)? {
+            self.consume_to(.OnlyRead, value, ty)?
+            let places = self.changing_places(value)?.iter().filter(fn(place) { place.root != name }).to_list()
+            return Ok(Given { stays: Some(Stays { at: self.at, why }), places, from: [] })
+        }
+        var places: List<Place> = []
+        var from: List<Local> = []
+        for tail in value.tails() {
+            // It moves here, and is still a name for whatever it was one for.
+            if let (Some(_), Some((depth, local))) = (tail.variable(), self.whole_var(tail)) {
+                from.push(local)
+                places = places + self.named_places(depth, tail.variable().unwrap_or(""))
+            }
+        }
+        self.consume_to(.Change, value, ty)?
+        return Ok(Given { stays: None, places, from })
+    }
+    self.consume_to(.Change, value, ty)?
+    self.not_shared(name, value, ty)?
+    Ok(GIVEN)
+}
+
+/// Why the `var` `name` cannot have the list, a `kind`, that `value` gives for its own, if it
+/// cannot: that stays where it is too.
+fn Checker.why_stays(self, name: Str, value: Expr, kind: Collection) -> Result<Option<Str>, Str> {
+    for tail in value.tails() {
+        let Some(place) = tail.place() else {
+            if let Err(why) = self.not_kept_in(tail, kind) {
+                return Ok(Some(why))
+            }
+            continue
+        }
+        let is_frozen = self.list_frozen(tail)? is Some(_)
+        if let Some(why) = self.why_not_moved(place, kind, is_frozen) {
+            return Ok(Some(why))
+        }
+        if is_frozen {
+            return Ok(Some(never_changes(name, place, kind)))
+        }
+    }
+    Ok(None)
+}
+
+/// The `var` `local` has what it was `given` now: fail if the code changes a list that stays in
+/// another place, in it or in a `var` that it goes on to.
+pub fn Checker.var_given(self, local: Local, given: Given) -> Result<Nil, Str> {
+    if let Some(stays) = given.stays {
+        self.var_reads(local, stays)?
+    }
+    for from in given.from {
+        from.moved_to.push(local)
+        if let Some(stays) = from.stays {
+            self.var_reads(local, stays)?
+        }
+    }
+    Ok(nil)
+}
+
+fn Checker.var_reads(self, local: Local, stays: Stays) -> Result<Nil, Str> {
+    if local.list_changes {
+        self.at = stays.at
+        return Err(stays.why)
+    }
+    if local.stays is None {
+        local.stays = Some(stays)
+        for next in local.moved_to {
+            self.var_reads(next, stays)?
+        }
+    }
+    Ok(nil)
+}
+
+/// The code changes the list in the `var` `local`: fail if one that it is given stays in
+/// another place.
+pub fn Checker.var_changes(self, local: Local) -> Result<Nil, Str> {
+    local.list_changes = true
+    if let Some(stays) = local.stays {
+        self.at = stays.at
+        return Err(stays.why)
+    }
+    Ok(nil)
+}
+
+// Loops.
+
+/// Fail if a `var` from outside the loop `this` was given a list in it that the loop changes
+/// where it is: the next time round, the `var` would not follow.
+pub fn Checker.names_still_follow(self, this: LoopMoves) -> Result<Nil, Str> {
+    for one in self.snapshots.all {
+        let is_outside = one.depth < this.outside && match one.place_depth { Some(depth) => depth < this.outside, None => true }
+        if !is_outside || this.names.all.contains(one) || !this.places_changed.iter().any(fn(place) { one.place.holds_items(place) }) {
+            continue
+        }
+        self.at = one.at
+        let shown = one.place.shown()
+        return Err("{one.name} is given {shown} here, and would not change with it as the loop goes on changing {shown}: give it a copy: {self.kind_at(one.name).copy(one.place.copied())}")
+    }
+    Ok(nil)
+}
+
+/// After the loop `this`, the names from outside it that its body left out of date still are.
+pub fn Checker.stale_after(self, this: LoopMoves) {
+    for ((depth, name), moved) in self.moved.all.iter() {
+        if depth < this.outside && moved.stale is Some(_) {
+            this.at_breaks.add(depth, name, Move { stale: moved.stale, ..Move.none(moved.at) })
+        }
+    }
+}
+
+test "a var that the code never changes the list of takes one from anywhere" {
+    all_answer([
+        // An item, a lent list, a lent item, a `let`, a record's field, a class's and an Option's.
+        ("fn f(xss: List<List<Int>>) -> List<Int> {{ var best = xss[0]; for xs in xss {{ if xs.len() > best.len() {{ best = xs }} }}; best }}", "f: fn(List<List<Int>>) -> List<Int>"),
+        ("record P {{ xs: List<Int> }}\nfn f(ps: List<P>) -> List<Int> {{ let none = [0]; var best = none; for p in ps {{ best = p.xs }}; best + none }}", "record P; f: fn(List<P>) -> List<Int>"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K, x: Option<List<Int>>) -> Option<Int> {{ var ys = k.xs; print(ys); ys = x?; Some(ys.len()) }}", "class K; f: fn(K, Option<List<Int>>) -> Option<Int>"),
+        // It can go on into a list, or to another such var.
+        ("fn f(xss: List<List<Int>>) -> List<List<Int>> {{ var out = []; var last = []; var now = xss[0]; for xs in xss {{ out.push(last); last = now; now = xs }}; out }}", "f: fn(List<List<Int>>) -> List<List<Int>>"),
+        ("class K {{ var xs: List<Int> }}\nfn f(ks: List<K>) -> List<Int> {{ var best = []; for k in ks {{ k.xs.push(1); best = k.xs; if best.len() > 3 {{ break }}; best = [] }}; best }}", "class K; f: fn(List<K>) -> List<Int>"),
+    ])
+}
+
+test "a var given a list that stays in its place cannot change it" {
+    all_answer([
+        // Whichever comes first.
+        ("fn f(xss: List<List<Int>>) -> List<Int> {{ var ys = []; ys = xss[0]; ys.push(1); ys }}", "1:56: xss[_] is lent to this function, so the list cannot go where it could change: take it with own xss, or give a copy: list(...)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = []; ys.push(1); ys = xs; ys }}", "1:61: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        // Nor can what it goes on to, or what takes it.
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = xs; var zs = ys; zs.push(1); zs }}", "1:36: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = []; for _ in 0..2 {{ var zs = ys; zs.push(1); ys = xs }}; ys }}", "1:90: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn grow(own xs: List<Int>) -> Int {{ xs.push(2); xs.len() }}\nfn f(xs: List<Int>) -> Int {{ var ys = xs; grow(ys) }}", "2:30: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K, xs: List<Int>) {{ var ys = xs; k.xs = ys }}", "2:29: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = xs; let zs = take(ys); print(ys); zs }}", "1:36: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        // One that a function in it assigns is not followed.
+        ("fn f(xss: List<List<Int>>) -> Int {{ var ys = []; let put = fn(xs: List<Int>) {{ ys = xs }}; put(xss[0]); ys.len() }}", "1:80: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+    ])
+}
+
+test "a var for a list does not follow what changes where it is" {
+    all_answer([
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; ys = k.xs; k.xs.push(1); ys }}", "2:65: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; print(ys); ys = [1]; k.xs.push(1); ys }}", "class K; f: fn(K) -> List<Int>"),
+        // Through another name, an item of a loop, and a loop left early.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; var zs = ys; ys = []; k.xs.push(1); print(ys); zs }}", "2:89: k.xs changed on line 2 after zs was named for it on line 2, so zs has the old one: use k.xs for the new one"),
+        ("fn f() -> List<Int> {{ var xss = [[1]]; var ys = []; for xs in xss {{ ys = xs }}; xss[0].push(1); ys }}", "1:96: xss[_] changed on line 1 after ys was named for it on line 1, so ys has the old one: use xss[_] for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; for i in 0..3 {{ if i == 1 {{ ys = k.xs; break }} }}; k.xs.push(1); ys }}", "2:104: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ let ys = k.xs; for i in 0..3 {{ k.xs.push(i) }}; ys }}", "2:74: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        // The next time round.
+        ("fn f() -> List<Int> {{ var xss = [[1]]; var ys = []; for i in 0..3 {{ xss[0].push(i); ys = xss[0] }}; ys }}", "1:85: ys is given xss[_] here, and would not change with it as the loop goes on changing xss[_]: give it a copy: list(...)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; for i in 0..3 {{ k.xs.push(i); if i == 1 {{ ys = k.xs; continue }}; print(ys) }}; ys }}", "2:82: ys is given k.xs here, and would not change with it as the loop goes on changing k.xs: give it a copy: list(k.xs)"),
+        // Nor does it as it is assigned again.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; k.xs.push(1); ys = ys + [2]; ys }}", "2:61: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("fn f(own xs: List<Int>) -> List<List<Int>> {{ var out = []; var ys = xs; out.push(ys); ys = ys; out[0].push(1); ys.push(2); out }}", "1:92: ys was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(ys)"),
+        // One made in each round is another list.
+        ("fn f() -> List<Int> {{ var ys = []; for i in 0..3 {{ var xss = [[i]]; xss[0].push(i); ys = xss[0] }}; ys }}", "f: fn() -> List<Int>"),
+    ])
+}
