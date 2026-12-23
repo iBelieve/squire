@@ -57,6 +57,7 @@ instance "test-http" {
     restart: true
     link clock { from: .Kernel }
     link egress { from: .Instance("test-egress") }
+    link timer { from: .Kernel }
 }
 
 instance fetch {

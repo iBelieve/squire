@@ -80,6 +80,7 @@ instance "terminal-shell-http" {
     restart: true
     link clock { from: .Kernel }
     link egress { from: .Instance("terminal-shell-egress") }
+    link timer { from: .Kernel }
 }
 
 instance todo {
@@ -133,6 +134,7 @@ instance "ssh-shell-http" {
     restart: true
     link clock { from: .Kernel }
     link egress { from: .Instance("ssh-shell-egress") }
+    link timer { from: .Kernel }
 }
 
 instance "ssh-shell" {
