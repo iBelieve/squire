@@ -63,20 +63,36 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Finish a journal of a transaction over several databases, or of an SQLite before 3.5.8. Both are an error.
 - Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
 - `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
-- Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
-- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them.
-- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
-- Views, virtual tables, and tables with generated columns.
+- Row values such as `(a, b) = (1, 2)`, window functions (`OVER`), `ORDER BY` in an aggregate, and functions as tables, such as `json_each(x)`.
+- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them, the rows that a `LIMIT` leaves, and `group_concat`.
+- Join tables faster. The second table is read whole for each row of the first, unless its rowid is given; SQLite chooses the order of the tables and makes an index for the query if there is none.
+- Merge a query in `FROM` into the one around it, as SQLite does. Besides being slower, it shows in one place: `SELECT x, count(*) FROM (SELECT 5 AS x FROM t) WHERE 0` gives 5 for `x` in SQLite, and NULL here.
+- Allow more queries in each other than about 100, counting those of the views and `WITH`s they read.
+- Allow more than about 20,000 rows of `VALUES` in a query. An `INSERT` can have as many as fit in a statement of 100,000 words and signs.
+- Go through a table faster. 100,000 rows take about 50 ms to count and 80 ms to filter and add up, roughly 25 times what SQLite takes.
+- Virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
 - Read a value larger than 1 MiB, the most that Bytes can hold.
-- Sort, and tell apart for `DISTINCT`, more rows than fit in 16 MiB of memory: about 50,000 small ones. More is an error, unless a `LIMIT` leaves few.
+- Sort, group, and tell apart for `DISTINCT` or `UNION`, more rows than fit in 16 MiB of memory: about 50,000 small ones. The rows of a query that is read more than once have to fit there too. More is an error, unless a `LIMIT` leaves few.
 - Allow expressions of 1000 levels, as SQLite does. It is 200 now.
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## Regular expressions (`lib/regex`)
+
+- Use it: nothing in the system does yet. The shell could search files with it.
+- Find groups faster. Finding a match takes at most about 7 ns for each byte of text, but its groups about 300 ns for each byte of the match.
+- Look for more of a pattern at once than its first byte, or for its rarest byte. A text such as `retry` is slower to find where `r` is common.
+- Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
+- Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
+- Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.
+- Allow more than 50 groups in each other, once the interpreter allows deeper calls.
+
 ## Language
 
+- Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
+- Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
 - Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
 - Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
 - Let a class's `var` field, a global `var`, and a `var` that a function in the code uses take a list without a copy if the code never changes it, as other `var`s do.
@@ -106,6 +122,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Let a `const` hold a Map or a Set, which cannot change once made, so that the keyword sets of `lib/sqlite` are worked out as the program is built. A const holds no class's object now, since its fields could change.
+- Let a range in a pattern start or end with a const, as in `LOW..=HIGH`. The parser checks a range's ends now, before it knows what a const is.
+- Let a const that a function or a shift works out be a pattern. The checker works out a pattern's const by itself (`lang/parser/const_patterns.sq`), before the consts are run, and a shift drops bits by its type.
+- Use consts in the patterns of `lang/parser`, once the seed is made from a parser that knows them.
 - Use `const` in `lang/parser` (its keyword list and map, and every top-level `let` of data), once the seed is made from a parser that knows it; then drop `Checker.data_lets` for the package `squire:parser`, which lets its lets of data stay lets.
 - Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
 - Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
@@ -115,6 +134,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
+- Make `xs.pop_first()` as fast for a long queue as for a short one. It moves all other items up: 20 ns for 16 items, 0.4 µs for 1,000, 70 µs for 200,000. No queue in Squire is long now. A `Queue` type could do it, but classes cannot hold resources, and a program that has a `Queue` of its own, as the drivers do, could not use it.
+- Let go of what `xs.pop()` takes off a list at once. The list keeps it in memory until another item takes its place, and clearing that made a `pop` with a `push` 8 ns instead of 6.
 - Give Str a `repeat`, as lists have. It is `[" "].repeat(n).join("")` now.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
@@ -157,6 +178,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
+- Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 

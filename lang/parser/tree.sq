@@ -378,6 +378,8 @@ pub enum Pattern {
     Char(Char),
     Str(Str),
     Bool(Bool),
+    /// `OFFER`: the value of a const.
+    Const(Name),
     /// A range of integers, or of characters, by their numbers (`chars`).
     Range { chars: Bool, start: Option<Integer>, end: Option<Integer>, included: Bool },
     Case { case: CaseName, inner: Option<Pattern> },

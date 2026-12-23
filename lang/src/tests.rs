@@ -1099,7 +1099,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
-        "syntax error: in a pattern, a case has a dot before its name: .One"
+        "type error: One is not defined: in a pattern, a name with a capital is a const, and a new name starts with a small letter"
     );
     // Two enums can share a case.
     assert_eq!(
@@ -1223,7 +1223,9 @@ fn cases_have_a_dot() {
     }
     assert_eq!(
         eval(&[defs, "match Color.Red { Red => 1, _ => 2 }"]),
-        ["syntax error: in a pattern, a case has a dot before its name: .Red"]
+        [
+            "type error: Red is not defined: the case of Color is .Red, or Color.Red where nothing says its type"
+        ]
     );
 }
 
@@ -5081,6 +5083,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
     );
     assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop_first() } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(

@@ -649,3 +649,31 @@ fn pairs() -> Option<Str> {
 }
 print(pairs())
 print(some([1, 2, 3].iter(), keep: fn(x) { x > 1 }).to_list())
+---
+// A function passed by its name, where the loop it is called in is compiled in place.
+fn short(n: Int) -> Bool { n < 3 }
+fn fails(n: Int) -> Int { 6 / (2 - n) }
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n + 1
+}
+fn same<T>(x: T) -> T { x }
+fn steps(n: Int) -> List<Int> { (0..n).iter().to_list() }
+fn counted(it: Iter<Int>, f: fn(Int) -> Int) -> Int {
+    let twice = fn(n: Int) { await f(await f(n)) }
+    var total = 0
+    for await n in it { total += await twice(n) * 100 + await f(n) }
+    total
+}
+fn nested(it: Iter<Int>, f: fn(Int) -> Int) -> Int { await counted(it.map(f), f) }
+print([1, 2, 3].iter().filter(short).map(same).to_list(), [2, 1].iter().map(steps).to_list())
+print(await [1, 2].iter().map(slow).map(slow).to_list(), await counted([1, 2].iter(), slow), await nested([1, 2].iter(), slow))
+{
+    let short = fn(n: Int) { n > 2 }
+    print([1, 2, 3].iter().filter(short).to_list())
+}
+var late = same
+print([4].iter().map(late).to_list())
+late = fn(n: Int) { n * 2 }
+print([4].iter().map(late).to_list())
+print([1, 2].iter().map(fails).to_list())

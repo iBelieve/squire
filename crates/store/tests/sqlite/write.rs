@@ -436,3 +436,22 @@ fn changes_to_damaged_files() {
         "only {errors} of the damaged databases were noticed"
     );
 }
+
+/// Only SQLite can make a trigger, but it goes with its table or view.
+#[test]
+fn triggers_go_with_what_they_are_of() {
+    let Some(judge) = Judge::find("triggers") else {
+        return;
+    };
+    let database = judge.make(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t;
+         CREATE TRIGGER on_view INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+         CREATE TRIGGER on_table AFTER INSERT ON t BEGIN SELECT 1; END;",
+    );
+    let names = "SELECT name FROM sqlite_schema";
+    judge.same_changes(
+        &database,
+        &strings(&["DROP VIEW v", names, "DROP TABLE t", names]),
+        "triggers",
+    );
+}

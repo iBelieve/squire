@@ -278,6 +278,18 @@ pub fn pop(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn pop_first(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    match &tys[0] {
+        list @ Ty::List(_) => {
+            let pop_first = helpers::list_pop_first(c, list);
+            f.emit(I::Call(pop_first));
+        }
+        Ty::Bytes => f.emit(I::Call(rt::func::bytes_pop_first)),
+        _ => return Err(bad("pop_first", tys)),
+    }
+    Ok(())
+}
+
 pub fn list(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         Ty::Range => {

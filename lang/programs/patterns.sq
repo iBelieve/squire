@@ -329,3 +329,41 @@ fn near(o: Option<Int>) -> Str {
     if let Some(0..10 | 90..) = o { "edge" } else { "middle" }
 }
 print(near(Some(5)), near(Some(50)), near(Some(95)), near(Some(100)), near(None))
+---
+// Consts: a name with a capital in a pattern is one, and fits its value.
+const OFFER: U8 = 2
+const ACK = u8(5)
+const NAK: U8 = 5 + 1
+const LOW = -3
+const QUIT = "quit"
+const STAR = '*'
+const ON = true
+enum Kind { Offer, Answer(U8), Other }
+fn kind(n: U8) -> Kind {
+    match n {
+        OFFER => .Offer,
+        ACK | NAK => .Answer(n),
+        _ => .Other,
+    }
+}
+print(kind(2), kind(5), kind(6), kind(7))
+fn part(p: (Int, Option<Str>)) -> Int {
+    match p {
+        (LOW, Some(QUIT)) => 1,
+        (_, Some(QUIT)) => 2,
+        (LOW | 4, None) => 3,
+        _ => 4,
+    }
+}
+print(part((-3, Some("quit"))), part((3, Some("quit"))), part((-3, None)), part((4, Some("q"))))
+fn lit(b: Bool) -> Str { match b { ON => "on", false => "off" } }
+print(lit(true), lit(false))
+fn star(c: Char) -> Bool { c is STAR }
+if star('*') { print("star") }
+fn acked(o: Option<U8>) -> Str {
+    let Some(ACK) = o else { return "no" }
+    "yes"
+}
+print(acked(Some(5)), acked(Some(6)), acked(None))
+fn is_offer(n: U8) -> Int { if n is OFFER { 1 } else { 0 } }
+print(is_offer(2), is_offer(3))
