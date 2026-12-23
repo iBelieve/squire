@@ -1,0 +1,101 @@
+// Places: a variable, or a part of what is in one, `p.a[i].b`.
+use @/scope/own_name
+use @/tree/{Expr, Stmt}
+
+pub record Place {
+    root: Str,
+    /// The fields under it, and `[]` for an item of a list: any item is one
+    /// place.
+    fields: List<Str>,
+}
+
+pub let ITEM = "[]"
+
+/// The variable that it is only the name of.
+pub fn Expr.variable(self) -> Option<Str> { match self.kind { .Var(name) | .Argument(name) => Some(name.means), _ => None } }
+
+/// Whether it is a variable, or a part of a value: not a value made just here.
+pub fn Expr.is_place(self) -> Bool {
+    match self.kind { .Var(_) | .Argument(_) | .Field { .. } | .Index { .. } => true, _ => false }
+}
+
+/// The place it names, if it is one.
+pub fn Expr.place(self) -> Option<Place> {
+    match self.kind {
+        .Var(name) | .Argument(name) => Some(Place { root: name.means, fields: [] }),
+        .Field { base, name } => {
+            let of = base.place()?
+            Some(of.under(name))
+        }
+        .Index { base, .. } => {
+            let of = base.place()?
+            Some(of.under(ITEM))
+        }
+        _ => None,
+    }
+}
+
+/// The place `field` in it.
+pub fn Place.under(self, field: Str) -> Place { Place { root: self.root, fields: self.fields + [field] } }
+
+/// Whether it is the variable itself, or an item in the lists in it.
+pub fn Place.only_items(self) -> Bool { self.fields.iter().all(fn(f) { f == ITEM }) }
+
+/// Whether one is the other or inside it.
+pub fn Place.overlaps(self, other: Place) -> Bool {
+    self.root == other.root && self.fields.iter().zip(other.fields).all(fn(pair) { pair.0 == pair.1 })
+}
+
+/// As its file writes it.
+pub fn Place.shown(self) -> Str {
+    let parts = self.fields.iter().map(fn(field) { if field == ITEM { "[_]" } else { ".{field}" } })
+    "{own_name(self.root)}{parts.to_list().join("")}"
+}
+
+/// What to show as the argument of a copy of it: the place, unless it is an item
+/// of a list, whose index is not known here.
+pub fn Place.copied(self) -> Str { if self.fields.contains(ITEM) { "..." } else { self.shown() } }
+
+/// The places (and `x?`s) that it may give as its value: itself, or the last lines of its
+/// block, its if's branches or its match's arms. Not those in a name that its block
+/// or arm defines, which is gone when it is done (and checked there).
+pub fn Expr.tails(self) -> List<Expr> {
+    match self.kind {
+        _ if self.is_place() => [self],
+        .Try(_) => [self],
+        .Await(inner) => inner.tails(),
+        .Block(body) => block_tails(body),
+        .If { then, otherwise, .. } => {
+            let rest = match otherwise { Some(other) => other.tails(), None => [] }
+            block_tails(then) + rest
+        }
+        .Match { arms, .. } => {
+            var all: List<Expr> = []
+            for arm in arms {
+                let names = arm.pattern.names().iter().map(fn(name) { name.means }).to_list()
+                all = all + outside(arm.body.tails(), names)
+            }
+            all
+        }
+        _ => [],
+    }
+}
+
+/// Those that are not in a variable of `names`.
+fn outside(places: List<Expr>, names: List<Str>) -> List<Expr> {
+    places.iter().filter(fn(expr) { match expr.place() { Some(place) => !names.contains(place.root), None => true } }).to_list()
+}
+
+/// The value that a block gives, if it gives one.
+pub fn last_value(body: List<Stmt>) -> Option<Expr> { match body.last()?.kind { .Expr(value) => Some(value), _ => None } }
+
+fn block_tails(body: List<Stmt>) -> List<Expr> {
+    let Some(value) = last_value(body) else { return [] }
+    var names: List<Str> = []
+    for stmt in body {
+        if (stmt.kind is .Let { .. } | .Unpack { .. } | .LetElse { .. } | .Fn(_)) {
+            names = names + stmt.kind.defined()
+        }
+    }
+    outside(value.tails(), names)
+}

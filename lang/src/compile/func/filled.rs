@@ -29,7 +29,7 @@ impl FnGen {
         {
             return Ok(false);
         }
-        let ty = self.ty(c, receiver);
+        let ty = self.ty(receiver);
         let Ty::List(item_ty) = &ty else {
             return Err("a list of a type that is not a list".into());
         };

@@ -1,0 +1,283 @@
+// Patterns: whether they can match, and the names that they bind.
+use @/checker/Checker
+use @/literals/{quoted, quoted_char}
+use @/records/{left_out, no_field}
+use @/scope/Local
+use @/tree/{Expr, FieldPattern, Maker, Pattern}
+use @/types/Ty
+use @/lexer/Pos
+use @/tree/CaseName
+
+/// What a match, a `while let` or a `let` takes apart: its type, and whether that only
+/// looks at it, so that the resources that it names in a field, a global or a lent
+/// variable are lent. Otherwise it takes the value.
+pub record Looked { ty: Ty, is_lent: Bool }
+
+pub fn Checker.subject(self, subject: Expr) -> Result<Looked, Str> {
+    let ty = self.expr(subject)?
+    let is_lent = match (subject.kind, self.local(subject.variable().unwrap_or(""))) {
+        (.Var(_), Some((_, local))) => local.is_lent,
+        _ => subject.is_place(),
+    }
+    if is_lent { self.lends(subject, ty) } else { self.consume(subject, ty)? }
+    Ok(Looked { ty, is_lent })
+}
+
+/// `subject` for an `is`, which only looks at a variable too.
+pub fn Checker.looked_at(self, subject: Expr) -> Result<Looked, Str> {
+    if subject.is_place() { Ok(Looked { ty: self.expr(subject)?, is_lent: true }) } else { self.subject(subject) }
+}
+
+/// The value that a `let` takes apart.
+pub fn Checker.unpacked(self, value: Expr) -> Result<Looked, Str> {
+    let ty = self.expr(value)?
+    let local = match value.variable() { Some(name) => self.local(name), None => None }
+    // Taking apart a lent variable lends its parts, as a match on it does. A global's or a
+    // field's resources would be lent for the rest of the block: match on it.
+    let is_lent = match (value.variable(), local) {
+        (Some(_), Some((_, of))) => of.is_lent,
+        (Some(_), None) => self.scopes.len() > 0,
+        _ => value.is_place(),
+    }
+    if is_lent && local is None && self.is_affine(ty) {
+        let held_by = if value.variable() is Some(_) { "global" } else { "field" }
+        return Err("this would lend the resources in a {held_by} for the rest of the block: match on it to look at its parts")
+    }
+    if is_lent { self.lends(value, ty) } else { self.consume(value, ty)? }
+    Ok(Looked { ty, is_lent })
+}
+
+/// Define the names of a `let`'s `pattern`, which takes apart `looked`.
+pub fn Checker.names_of(self, pattern: Pattern, looked: Looked) -> Result<Nil, Str> {
+    self.pattern(pattern, looked.ty)?
+    self.have_parts(pattern.names().iter().map(fn(name) { name.means }).to_list(), looked)
+    Ok(nil)
+}
+
+/// Note what `names`, which a pattern gave the parts of `looked`, have of the lists in it.
+fn Checker.have_parts(self, names: List<Str>, looked: Looked) {
+    for name in names {
+        if let Some(local) = self.newest(name) {
+            local.is_lent = local.is_lent || looked.is_lent
+            local.has = if looked.is_lent { .Some } else { self.has_part(whole: looked.ty, part: local.ty) }
+        }
+    }
+}
+
+/// The names of a pattern are lent the parts of `value`, of type `ty`.
+fn Checker.lends(self, value: Expr, ty: Ty) {
+    if let (true, Some(place)) = (self.has_lists(ty), value.place()) {
+        self.lends_part(place.root)
+    }
+}
+
+/// Start to check code that has the names of `pattern` (at `at`), which matches `subject`.
+/// If that is lent, it is to `what`, and it must stay put while the code has it. Gives
+/// whether it does, for `end_match`.
+pub fn Checker.start_match(self, pattern: Pattern, at: Pos, subject: Expr, looked: Looked, what: Str) -> Result<Bool, Str> {
+    self.at = at
+    self.open_scope()
+    let place = if looked.is_lent && self.is_affine(looked.ty) { subject.place() } else { None }
+    if let Some(lent) = place {
+        self.lent_places.push((lent, what))
+    }
+    self.pattern(pattern, looked.ty)?
+    self.have_parts(self.scopes[self.scopes.len() - 1].keys().to_list(), looked)
+    Ok(place is Some(_))
+}
+
+pub fn Checker.end_match(self, is_lent: Bool) {
+    self.close_scope(is_checked: true)
+    if is_lent {
+        let _ = self.lent_places.pop()
+    }
+}
+
+/// Say whether the locals of the innermost scope are lent.
+fn Checker.lend_scope(self, is_lent: Bool) {
+    for local in self.scopes[self.scopes.len() - 1].values() {
+        local.is_lent = is_lent
+    }
+}
+
+/// Check the guard of an arm, whose pattern's names are defined: they are lent to it, and
+/// then to the arm if `lends`.
+pub fn Checker.guard(self, guard: Expr, lends: Bool) -> Result<Nil, Str> {
+    let depth = self.scopes.len() - 1
+    self.lend_scope(true)
+    self.expect(guard, .Bool, "the condition of this arm")?
+    if let Some(((_, name), moved)) = self.moved.all.iter().find(fn(m) { m.0.0 == depth && (m.1.is_gone || m.1.unsure is Some(_)) }) {
+        self.at = moved.at
+        return Err("this arm's condition only looks at {name}, so it cannot move it: the next arm is tried with it if the condition is false")
+    }
+    self.lend_scope(lends)
+    Ok(nil)
+}
+
+/// Check that `pattern` can match a `ty`, and define the names it binds.
+pub fn Checker.pattern(self, pattern: Pattern, ty: Ty) -> Result<Nil, Str> {
+    match pattern {
+        .Any => Ok(nil),
+        .Bind(name) => self.define(name.means, ty, .Let),
+        .Int(n) => self.literal_pattern(ty, is_a: self.literal(.Int(n)), n.shown()),
+        .Char(c) => self.literal_pattern(ty, is_a: self.literal(.Char(c)), quoted_char(c)),
+        .Str(s) => self.literal_pattern(ty, is_a: .Str, quoted(s)),
+        .Bool(b) => self.literal_pattern(ty, is_a: .Bool, "{b}"),
+        .Range { chars, start, end, .. } => {
+            for last in [start, end] {
+                if let Some(n) = last {
+                    self.pattern(if chars { .Char(char(n.size)) } else { .Int(n) }, ty)?
+                }
+            }
+            Ok(nil)
+        }
+        .Case { case, inner } => self.case_pattern(case, inner, ty),
+        .Fields { maker, fields, rest } => self.fields_pattern(maker, fields, rest, ty),
+        .Tuple(parts) => {
+            let types = parts.iter().map(fn(_) { self.unknowns.fresh() }).to_list()
+            if !self.unify(ty, .Tuple(types)) {
+                return Err("a pattern of a tuple of {parts.len()} parts cannot match a {self.shown(ty)}")
+            }
+            for (part, of) in parts.iter().zip(types) {
+                self.pattern(part, of)?
+            }
+            Ok(nil)
+        }
+        .Or(either) => self.either(either, ty),
+    }
+}
+
+/// Fail unless a pattern of a literal of type `is`, written as `text`, can match a `ty`.
+fn Checker.literal_pattern(self, ty: Ty, is_a: Ty, text: Str) -> Result<Nil, Str> {
+    if self.unify(self.base(ty), is_a) {
+        return Ok(nil)
+    }
+    let article = if self.unknowns.can_be(is_a) == Some(.Integer) { "an" } else { "a" }
+    Err("the pattern {text} is {article} {self.shown(is_a)}, but this matches a {self.shown(ty)}")
+}
+
+fn Checker.case_pattern(self, case: CaseName, inner: Option<Pattern>, ty: Ty) -> Result<Nil, Str> {
+    let (case_type, parts) = self.case(case, Some(ty))?
+    let name = case.shown()
+    if !self.unify(ty, case_type) {
+        return Err("{name} is a case of {self.shown(case_type)}, but this matches a {self.shown(ty)}")
+    }
+    match (parts, inner) {
+        (.One(held), Some(part)) => self.pattern(part, held.ty),
+        (.One(_), None) => Err("{name} holds a value: match it with {name}(x), or {name}(_) to ignore it"),
+        (.Nothing, Some(_)) => Err("{name} holds no value: write just {name}"),
+        (.Nothing, None) => Ok(nil),
+        (.Fields(fields), _) => {
+            let names = fields.iter().map(fn(f) { f.0 }).to_list().join(", ")
+            Err("{name} holds a value for each of its fields: match it with {name} {{ {names} }}, or {name} {{ .. }} to ignore them")
+        }
+    }
+}
+
+/// Check the patterns between `|`: whichever fits, the same names are defined.
+fn Checker.either(self, patterns: List<Pattern>, ty: Ty) -> Result<Nil, Str> {
+    var scopes: List<Map<Str, Local>> = []
+    for pattern in patterns {
+        self.open_scope()
+        self.pattern(pattern, ty)?
+        scopes.push(self.scopes.pop())
+    }
+    for pattern in patterns {
+        for name in pattern.names() {
+            if !scopes.iter().all(fn(scope) { scope.contains_key(name.means) }) {
+                return Err("only some of the patterns between | name {name.text}: name it in each, or write _ for it")
+            }
+        }
+    }
+    let first = scopes[0].copy()
+    for scope in scopes.iter().skip(1) {
+        for name in patterns[0].names() {
+            let (one, other) = (first[name.means].ty, scope[name.means].ty)
+            if !self.unify(one, other) {
+                return Err("{name.text} is a different type in the patterns between |, {self.shown(one)} and {self.shown(other)}: use another name in an arm of its own")
+            }
+        }
+    }
+    for name in patterns[0].names() {
+        self.define(name.means, first[name.means].ty, .Let)?
+    }
+    Ok(nil)
+}
+
+/// Fail if the pattern of a `let` or a `for` names a case: a value may be another.
+pub fn always_fits(pattern: Pattern) -> Result<Nil, Str> {
+    let parts = match pattern {
+        .Tuple(parts) => parts,
+        .Fields { maker: .Case(case), .. } =>
+            return Err("{case.shown()} is a case, and let and for take apart only what always fits, a record or a tuple: match on it"),
+        .Fields { fields, .. } => fields.iter().map(fn(f) { f.pattern }).to_list(),
+        _ => [],
+    }
+    for part in parts {
+        always_fits(part)?
+    }
+    Ok(nil)
+}
+
+/// Fail if `pattern`, an `if let`'s, a `let ... else`'s or an `is`'s, fits every value of
+/// `ty`, so `otherwise`.
+pub fn Checker.may_not_fit(self, pattern: Pattern, ty: Ty, otherwise: Str) -> Result<Nil, Str> {
+    if self.missing([pattern], ty) is Some(_) {
+        return Ok(nil)
+    }
+    Err("this pattern fits every {self.shown(ty)}, so {otherwise}")
+}
+
+/// Check `Name { fields }`, a record's or a case's with named fields, and `..` if `rest`.
+fn Checker.fields_pattern(self, maker: Maker, fields: List<FieldPattern>, rest: Bool, ty: Ty) -> Result<Nil, Str> {
+    let (of, def) = match maker { .Record(name) => self.record_pattern(name.means)?, .Case(case) => self.case_fields(case, ty)? }
+    let name = maker.shown()
+    if !self.unify(ty, of) {
+        return Err("a pattern of a {name} cannot match a {self.shown(ty)}")
+    }
+    for field in fields {
+        let Some((_, field_type)) = def.iter().find(fn(f) { f.0 == field.name }) else { return Err(no_field_of(name, field: field.name, def)) }
+        self.pattern(field.pattern, field_type)?
+    }
+    match left_out(def, fields.iter().map(fn(f) { f.name }).to_list()) {
+        Some(missing) if !rest => Err("this pattern leaves out {missing} of {name}: match every field, or end it with .. to ignore the rest"),
+        None if rest => Err("this pattern has every field of {name}, so its .. ignores nothing: leave out the .."),
+        _ => Ok(nil),
+    }
+}
+
+/// That `name` has no field `field`, which a pattern names: maybe `_x`, as a name that is not
+/// used is written elsewhere.
+fn no_field_of(name: Str, field: Str, def: List<(Str, Ty)>) -> Str {
+    let ignored = if field.starts_with("_") { field.byte_slice(start: 1, end: field.byte_len()) } else { field }
+    if ignored != field && def.iter().any(fn(f) { f.0 == ignored }) {
+        return "{name} has no field {field}: to ignore {ignored}, write {ignored}: _"
+    }
+    no_field(name, field, def)
+}
+
+/// The type of a pattern of the record `name`, and the types of its fields.
+fn Checker.record_pattern(self, name: Str) -> Result<(Ty, List<(Str, Ty)>), Str> {
+    let Some(info) = self.known.types.get(name) else { return Err("there is no record named {name}{self.as_a_case(name)}") }
+    let .Record(def) = info.body else { return Err("{name} is an enum, not a record: match its cases") }
+    if !self.may_look_into(name) {
+        return Err("a pattern looks into records and cases, and {name} is a class: name it, and use its methods, like x.len()")
+    }
+    if info.is_class {
+        let first = match def.first() { Some((field, _)) => field, None => "field" }
+        return Err("a pattern looks into records and cases, and {name} is a {if info.is_resource { "resource" } else { "class" }}: name it, and use its fields, like x.{first}")
+    }
+    let args = self.fresh_args(name, info)
+    Ok((.Named { name, args }, def.iter().map(fn(f) { (f.0, f.1.with_params(args)) }).to_list()))
+}
+
+/// The type of a pattern of `case`, for a value of type `ty`, and the types of its fields.
+fn Checker.case_fields(self, case: CaseName, ty: Ty) -> Result<(Ty, List<(Str, Ty)>), Str> {
+    let (of, parts) = self.case(case, Some(ty))?
+    let name = case.shown()
+    match parts {
+        .Fields(def) => Ok((of, def.iter().map(fn(f) { (f.0, f.1.ty) }).to_list())),
+        .One(_) => Err("{name} holds a value with no name: match it with {name}(x)"),
+        .Nothing => Err("{name} holds no value: write just {name}"),
+    }
+}

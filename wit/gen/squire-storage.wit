@@ -9,9 +9,10 @@ package squire:storage@0.1.0;
 /// its parent. It knows its name for people, never a path. Handing someone a
 /// Folder or a File is granting them that folder or file.
 ///
-/// A file keeps every version saved to it: saving adds a version, and an old
-/// one can be read or made the newest again. Contents are checked against
-/// their hash when they are read.
+/// A file keeps the versions saved to it: saving adds a version, and an old
+/// one can be read or made the newest again. The newest 20 stay, and the last
+/// one of each day (UTC) before those. Contents are checked against their
+/// hash when they are read.
 ///
 /// A file can be of any size, so its contents come and go as streams. For
 /// small ones, `read_all` and `write_all` are less work.
@@ -36,8 +37,9 @@ interface files {
   record file-info {
     /// Its size in bytes.
     size: u64,
-    /// How many versions it has.
-    versions: u32,
+    /// The number of its newest version; 0 if nothing was saved yet, or it
+    /// is unversioned.
+    version: u32,
     /// Whether it has no versions, and changes in place:
     /// `open_unversioned` opens it to change it.
     unversioned: bool,
@@ -45,12 +47,15 @@ interface files {
 
   /// One version of a file.
   record version {
-    /// From 1, oldest first.
+    /// The first is 1. A number stays with its version, so there are gaps
+    /// where old ones were not kept.
     number: u32,
     /// Its size in bytes.
     size: u64,
     /// SHA-256 of its contents, in hex.
     hash: string,
+    /// When it was saved, in seconds since 1970.
+    time: u64,
   }
 
   resource folder {
@@ -69,11 +74,13 @@ interface files {
     /// The unversioned file `path` inside it, which has to exist, or is made
     /// empty if `create`.
     open-unversioned: func(path: string, create: bool) -> result<unversioned-file, string>;
-    /// Remove the file, or empty folder, `path`.
+    /// Remove the file, or empty folder, `path`. A file and its versions stay
+    /// on the disk for 30 days, though nothing shows them yet, unless the disk
+    /// is full.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
     /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
-    /// file replaces a file there, which goes with its versions, and a folder
+    /// file replaces a file there, as if that were removed, and a folder
     /// replaces an empty one.
     ///
     /// @default replace = false
@@ -89,8 +96,9 @@ interface files {
     ///
     /// The copy of an unversioned file is one too. It takes the place
     /// of `copy_path` in one step, which can't be a file with versions, and
-    /// the number returned is 0. The file is copied a part at a time: what is
-    /// written to it meanwhile can be in the copy or not.
+    /// the number returned is 0. What it replaces is kept as `remove` does.
+    /// The file is copied a part at a time: what is written to it meanwhile
+    /// can be in the copy or not.
     copy: async func(path: string, copy-path: string) -> result<u32, string>;
   }
 
@@ -112,7 +120,7 @@ interface files {
     /// Save `data`, at most 1 MiB, as its newest version, and return its
     /// number.
     write-all: func(data: list<u8>) -> result<u32, string>;
-    /// Its versions, oldest first.
+    /// The versions that were kept, oldest first.
     versions: func() -> result<list<version>, string>;
     /// The contents of version `number`, as `read` gives them.
     read-version: async func(number: u32) -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
