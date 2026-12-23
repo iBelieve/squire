@@ -58,6 +58,8 @@ pub(super) enum Binding {
     Closure(Rc<iter::ClosureArg>),
     /// Always this number.
     Constant(I<'static>),
+    /// Code that makes the value, once it is needed (see [`small`]).
+    Late(Rc<[I<'static>]>),
 }
 
 /// The most locals a function may have: what engines accept
@@ -457,6 +459,7 @@ impl FnGen {
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
+            Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -537,7 +540,7 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
-            Binding::Constant(_) => unreachable!("a constant never changes"),
+            Binding::Constant(_) | Binding::Late(_) => unreachable!("a constant never changes"),
         }
     }
 
@@ -830,7 +833,9 @@ impl FnGen {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Iter(_) => ValType::I32,
-                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
+                Binding::Constant(_) | Binding::Late(_) => {
+                    unreachable!("code compiled in place makes no function")
+                }
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
                 Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => reference(*boxed),
             });
@@ -865,7 +870,9 @@ impl FnGen {
                             field,
                         }
                     }
-                    Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
+                    Binding::Constant(_) | Binding::Late(_) => {
+                        unreachable!("code compiled in place makes no function")
+                    }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
                         local: env_local,
                         env,
@@ -888,7 +895,9 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
-                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
+                Binding::Constant(_) | Binding::Late(_) => {
+                    unreachable!("code compiled in place makes no function")
+                }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
@@ -3428,6 +3437,19 @@ impl FnGen {
         note(|| format!("call {name}/{}", tys.len()));
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
+        }
+        // A message is made only for a check that fails.
+        if let ("assert", [ok, why]) = (name, args)
+            && self.can_wait(c, why)
+        {
+            self.expr(c, ok)?;
+            self.emit(I::I32Eqz);
+            self.open(I::If(BlockType::Empty));
+            self.expr(c, why)?;
+            self.emit(I::Call(rt::func::fail_assert));
+            self.close();
+            self.emit(I::I32Const(0));
+            return self.site(c, e);
         }
         // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
