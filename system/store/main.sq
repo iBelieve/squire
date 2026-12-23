@@ -249,7 +249,7 @@ test "folders and files are kept in their zone" {
     assert_eq(note.write_all(bytes("hello"))?, 1)
 
     let docs = user.open_folder("docs")?
-    let file = FileInfo { size: 5, versions: 1 }
+    let file = FileInfo { size: 5, versions: 1, in_place: false }
     assert_eq(docs.entries()?, [Entry { name: "note.txt", modified: Some(1_800_000_000), file: Some(file) }])
     assert_eq(user.entries()?, [Entry { name: "docs", modified: Some(1_800_000_000), file: None }])
     assert_eq(docs.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
@@ -308,6 +308,33 @@ test "what is not there, or is something else, is an error" {
     assert_eq(why(user.create_folder("none/a")), "there is no such folder")
     assert_eq(why(user.create_folder("note/a")), "that is not a folder")
     assert_eq(why(user.open_folder("../system")), "'..' is not a name for a file or folder")
+}
+
+test "a file that changes in place has no versions" {
+    let user = Zones.user()?
+    assert_eq(why(user.open_data("db", create: false)), "there is no file db")
+    let db = user.open_data("db", create: true)?
+    db.set_size(5000)?
+    db.write(4000, bytes("here"))?
+    db.write(4002, bytes("!"))?
+    db.flush()?
+    // Another handle has the same file.
+    let same = user.open_data("db", create: false)?
+    assert_eq((same.size()?, same.read(3999, 6)?), (5000, bytes("\0he!e\0")))
+    assert_eq(same.read(4998, 10)?, bytes(2))
+    let info = FileInfo { size: 5000, versions: 0, in_place: true }
+    assert_eq(user.entries()?, [Entry { name: "db", modified: Some(1_800_000_000), file: Some(info) }])
+    assert_eq(same.write(4999, bytes("no")), Err("the file has 5000 bytes, and not 2 from byte 4999"))
+    assert(same.write(0xffff_ffff_ffff_ffff, bytes("no")) is Err(_), "no file is that long")
+    db.set_size(3)?
+    assert_eq(db.size()?, 3)
+
+    // Neither kind is the other.
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("note", create: true)?
+    assert_eq(why(user.open_data("docs", create: true)), "docs is a folder")
+    assert_eq(why(user.open_data("note", create: true)), "note has versions, and does not change in place")
+    assert_eq(why(user.open_file("db", create: true)), "db changes in place, and has no versions")
 }
 
 test "a cache entry is there once all its parts are" {

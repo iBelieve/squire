@@ -183,7 +183,7 @@ fake Zones {
         let files = saved.iter().filter(fn(kept) { kept.0.starts_with(start) })
         Ok(inside.map(fn(path) { Entry { name: Zones.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
             let (path, versions) = kept
-            let info = FileInfo { size: u64(versions[versions.len() - 1].len()), versions: u32(versions.len()) }
+            let info = FileInfo { size: u64(versions[versions.len() - 1].len()), versions: u32(versions.len()), in_place: false }
             Entry { name: Zones.last(path), modified: None, file: Some(info) }
         }).to_list())
     }

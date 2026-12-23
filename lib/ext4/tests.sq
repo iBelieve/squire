@@ -105,6 +105,33 @@ test "a file is cut, and grows with zeros" {
     assert_eq(volume.truncate(file, -1), Err("a file cannot have -1 bytes"))
 }
 
+test "a file changes in place, outside a transaction" {
+    let disk = formatted(.Plain)?
+    let volume = Volume.open_to_write(disk)?
+    // It has blocks at its start only.
+    var file = volume.write(volume.create(volume.root()?, "file")?, 0, data_of(3000))?
+    file = volume.truncate(file, 9000)?
+    assert_eq(volume.overwrite(file, 0, bytes("x")), Err("a file can only change in place between transactions"))
+    volume.commit()?
+
+    var want = data_of(3000) + bytes(6000)
+    // Parts of sectors, whole ones, and up to where it has no place.
+    for (start, count, done) in [(5, 3, 3), (510, 1500, 1500), (1024, 1024, 1024), (2500, 2000, 572), (5000, 5, 0), (9000, 5, 0)] {
+        var new = bytes(count)
+        for i in 0..count {
+            new[i] = 200
+        }
+        assert_eq((start, volume.overwrite(file, start, new)), (start, Ok(done)))
+        want.set_bytes(start, new[0..done])
+    }
+    volume.flush()?
+    assert_eq(volume.read(file, start: 0, count: 9999)?, want)
+    // It is on the disk, without a commit.
+    assert_eq(Volume.open(disk)?.read(file, start: 0, count: 9999)?, want)
+    assert_eq(volume.overwrite(file, -1, bytes("x")), Err("a file cannot have bytes at -1"))
+    assert_eq(volume.overwrite(volume.root()?, 0, bytes("x")) is Err(_), true)
+}
+
 test "a name changes, in its folder or to another" {
     let volume = Volume.open_to_write(formatted(.Plain)?)?
     let root = volume.root()?
