@@ -63,7 +63,7 @@ pub fn pad_start(text: Str, width: Int) -> Str {
 }
 
 fn spaces(n: Int) -> Str {
-    (0..max(n, 0)).iter().map(fn(_) { " " }).to_list().join("")
+    [" "].repeat(max(n, 0)).join("")
 }
 
 test "lines are cut, and safe for a terminal" {
