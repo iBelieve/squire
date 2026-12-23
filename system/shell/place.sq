@@ -163,6 +163,7 @@ fake Zones {
 
     resource Folder { path: Str, since: Int }
     resource File { path: Str, since: Int }
+    resource History { file: File }
 
     fn zone(path: Str) -> Result<Folder, Str> {
         if is_lost { Err("no disk") } else { Ok(Folder { path: path, since: restarts }) }
@@ -270,14 +271,18 @@ fake Zones {
         Ok(number)
     }
 
-    fn File.versions(self) -> Result<List<Version>, Str> {
-        Ok(self.kept().iter().enumerate().map(fn(kept) {
+    fn File.history(self) -> Result<Option<History>, Str> {
+        Ok(if self.path.ends_with(".db") { None } else { Some(History { file: File { path: self.path, since: self.since } }) })
+    }
+
+    fn History.versions(self) -> Result<List<Version>, Str> {
+        Ok(self.file.kept().iter().enumerate().map(fn(kept) {
             let (i, data) = kept
             Version { number: u32(i + 1), size: u64(data.len()), hash: "0123456789abcdef0123456789abcdef", time: 0 }
         }).to_list())
     }
 
-    fn File.revert(self, number: U32) -> Result<U32, Str> { self.write_all(self.kept()[int(number) - 1]) }
+    fn History.revert(self, number: U32) -> Result<U32, Str> { self.file.write_all(self.file.kept()[int(number) - 1]) }
 
     fn File.labels(self) -> Result<List<Str>, Str> { Ok(["private", "yours"]) }
 }
