@@ -16,11 +16,66 @@ use std::rc::Rc;
 pub struct At<T> {
     pub pos: Pos,
     pub node: T,
+    /// What the checker says of the list this expression gives, if it is
+    /// anything special (perhaps only once it finds another use of it).
+    pub uses: OnceCell<Uses>,
+}
+
+/// How code uses the list that an expression gives.
+pub type Uses = Rc<ListUses>;
+
+#[derive(Debug, Default)]
+pub struct ListUses {
+    /// Whether the expression is a second name for it.
+    pub share: Cell<Share>,
+    /// Whether an item of it changes where it is: `xs` in `xs[0].push(1)`.
+    pub changes: Cell<bool>,
+}
+
+/// How much of a second name for a list an expression is. Two names
+/// share the items until code changes one of them: that one gets items of
+/// its own first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Share {
+    /// None: whatever held the list is done with it.
+    #[default]
+    No,
+    /// One if the list comes out of a value that something else may hold
+    /// too, like `Some(xs)`. The list knows, when the code is compiled.
+    IfHeld,
+    /// One: the list goes on where it is.
+    Yes,
 }
 
 impl<T> At<T> {
     pub fn new(pos: Pos, node: T) -> At<T> {
-        At { pos, node }
+        At {
+            pos,
+            node,
+            uses: OnceCell::new(),
+        }
+    }
+
+    /// How the expression shares the list it gives.
+    pub fn share(&self) -> Share {
+        self.uses.get().map_or(Share::No, |uses| uses.share.get())
+    }
+
+    /// Whether an item of the list changes where it is.
+    pub fn changes(&self) -> bool {
+        self.uses.get().is_some_and(|uses| uses.changes.get())
+    }
+
+    /// Where that is said, for the checker.
+    pub fn uses(&self) -> &Uses {
+        self.uses.get_or_init(Uses::default)
+    }
+
+    /// Say that the expression shares its list as `share` says, or more.
+    pub fn shares(&self, share: Share) -> Uses {
+        let uses = self.uses();
+        uses.share.set(uses.share.get().max(share));
+        uses.clone()
     }
 }
 

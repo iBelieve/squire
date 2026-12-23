@@ -114,7 +114,7 @@ pub fn Graph.parse(text: Str) -> Result<Graph, Str> {
             Err(e) => { return Err("line {i + 1}: {e}") }
         }
     }
-    Ok(Graph { steps: list(reader.steps) })
+    Ok(Graph { steps: reader.steps })
 }
 
 // What a graph is read into, line by line.

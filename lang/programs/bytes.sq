@@ -63,9 +63,13 @@ print(bytes(3).u32_le(-1))
 ---
 print(bytes(8).u64_be(1))
 ---
-bytes(1).set_be(0, u16(1))
+var small = bytes(1)
+small.set_be(0, u16(1))
+print(small)
 ---
-bytes(3).set_le(4, u8(1))
+var few = bytes(3)
+few.set_le(4, u8(1))
+print(few)
 ---
 print(bytes(0).pop())
 ---

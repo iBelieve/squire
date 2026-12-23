@@ -1,0 +1,263 @@
+// Many names may read a list, and one may change it: what each sees.
+record Page {
+    title: Str
+    lines: List<Int>
+}
+class Book {
+    var lines: List<Int>
+    var pages: List<Page>
+}
+fn Book.all(self) -> List<Int> {
+    self.lines
+}
+fn Book.page(self, title: Str) -> Page {
+    Page { title, lines: self.lines }
+}
+let book = Book { lines: [1, 2], pages: [] }
+let before = book.all()
+let page = book.page("first")
+book.lines.push(3)
+book.lines[0] = 9
+print(before, page.lines, book.lines)
+book.pages.push(page)
+book.pages.push(Page { title: "second", ..page })
+let kept = book.pages
+book.pages.push(book.page("third"))
+print(kept.len(), book.pages.len(), book.pages[2].lines)
+var more = list(book.lines)
+more.push(4)
+print(more, book.lines)
+let taken = take(book.lines)
+book.lines.push(7)
+print(taken, book.lines)
+---
+// A list of lists: changing one of them changes no other name's.
+class Grid {
+    var rows: List<List<Int>>
+}
+fn Grid.copy(self) -> Grid {
+    Grid { rows: list(self.rows) }
+}
+fn Grid.row(self, y: Int) -> List<Int> {
+    self.rows[y]
+}
+fn Grid.all(self) -> List<List<Int>> {
+    self.rows
+}
+let grid = Grid { rows: [[1], [2]] }
+let first = grid.row(0)
+let all = grid.all()
+grid.rows[0].push(10)
+grid.rows[1][0] = 20
+print(first, all, grid.rows)
+let copy = grid.copy()
+copy.rows[0].push(11)
+grid.rows[0][0] = 0
+print(copy.rows, grid.rows)
+var row = list(grid.rows[0])
+row.push(5)
+grid.rows.push(list(row))
+grid.rows[2].push(6)
+print(grid.rows)
+---
+// Lists inside options, results, tuples and records come out as they were.
+class Cache {
+    var last: Option<List<Int>>
+    var pair: (List<Int>, Bytes)
+    var read: Result<List<Int>, Str>
+}
+fn Cache.last_or_fail(self) -> Option<List<Int>> {
+    Some(self.last?)
+}
+fn Cache.add(self) -> Result<List<Int>, Str> {
+    var xs = list(self.read?)
+    xs.push(3)
+    Ok(xs)
+}
+let cache = Cache { last: Some([1]), pair: ([2], bytes("ab")), read: Ok([4]) }
+let was = cache.last
+if let Some(xs) = cache.last {
+    var more = list(xs)
+    more.push(2)
+    cache.last = Some(more)
+}
+print(was, cache.last, cache.last_or_fail())
+print(cache.add(), cache.read)
+let (numbers, letters) = cache.pair
+var upper = bytes(letters)
+upper[0] = 65
+var grown = list(numbers)
+grown.push(3)
+print(cache.pair, upper, grown)
+var slot = Some([1, 2])
+let old = slot
+match take(slot) {
+    Some(xs) => {
+        var mine = list(xs)
+        mine.push(3)
+        slot = Some(mine)
+    },
+    None => print("none"),
+}
+print(old, slot)
+---
+// An own parameter has a list of its own, whoever else has the items.
+fn sorted_with(own xs: List<Int>, x: Int) -> List<Int> {
+    xs.push(x)
+    xs.sort()
+}
+var xs = [3, 1]
+let shown = xs
+print(shown)
+let sorted = sorted_with(list(xs), x: 2)
+xs.push(0)
+print(sorted, xs)
+fn both(xs: List<Int>) -> (List<Int>, List<Int>) {
+    var ys = list(xs)
+    ys.push(100)
+    (xs, ys)
+}
+let (a, b) = both(xs)
+let _ = xs.pop()
+print(a, b, xs)
+---
+// Maps and sets too.
+class Index {
+    var by_name: Map<Str, List<Int>>
+    var seen: Set<Int>
+}
+fn Index.names(self) -> Map<Str, List<Int>> {
+    self.by_name
+}
+let index = Index { by_name: Map(), seen: Set() }
+index.by_name["a"] = [1]
+index.seen.insert(1)
+let names = index.names()
+let seen = index.seen
+index.by_name["a"].push(2)
+index.by_name["b"] = [3]
+index.seen.insert(2)
+print(names, seen)
+print(index.by_name, index.seen)
+let found = index.by_name.get("a")
+index.by_name["a"].push(5)
+print(found, index.by_name.get("a"))
+let copy = index.by_name.copy()
+index.by_name["b"].push(6)
+print(copy, index.by_name)
+let emptied = take(index.by_name)
+print(emptied.len(), index.by_name.len())
+---
+// A tree's lists, taken out by a pattern.
+enum Tree {
+    Leaf(List<Int>)
+    Node(List<Tree>)
+}
+fn Tree.numbers(self) -> List<Int> {
+    match self {
+        Leaf(xs) => xs,
+        Node(trees) => {
+            var out = []
+            for tree in trees {
+                for x in tree.numbers() {
+                    out.push(x)
+                }
+            }
+            out
+        },
+    }
+}
+let leaf = Leaf([1, 2])
+let tree = Node([leaf, Leaf([3])])
+var numbers = leaf.numbers()
+numbers.push(9)
+var all = tree.numbers()
+all[0] = 5
+print(numbers, all, tree)
+---
+// Generic functions and types pass lists on as they are.
+record Box<T> {
+    value: T
+}
+class Cell<T> {
+    var value: T
+}
+fn same<T>(x: T) -> T {
+    x
+}
+fn Cell<T>.get(self) -> T {
+    self.value
+}
+fn twice<T>(x: T) -> List<T> {
+    [x, x]
+}
+let cell = Cell { value: [1] }
+let got = cell.get()
+let box = Box { value: cell.get() }
+cell.value.push(2)
+print(got, box, cell.value)
+var pair = twice(cell.value)
+pair[0].push(3)
+print(pair, cell.value)
+var again = same(pair)
+again[1].push(4)
+print(pair, again)
+---
+// Functions that keep a list, and change it.
+fn counter() -> (fn(Int), fn() -> List<Int>) {
+    var xs = []
+    (fn(x: Int) { xs.push(x) }, fn() -> List<Int> { xs })
+}
+let (add, get) = counter()
+add(1)
+let one = get()
+add(2)
+print(one, get())
+---
+// A name in a loop keeps what the list was.
+fn run() {
+    var row = [0]
+    var rows = []
+    var seen = []
+    for i in 0..3 {
+        row.push(i)
+        rows.push(list(row))
+        let now = rows[i]
+        seen.push(now.len())
+        rows[i].push(-1)
+    }
+    print(row, rows, seen)
+    var line = []
+    var lines = []
+    for x in 0..5 {
+        line.push(x)
+        if line.len() == 2 {
+            lines.push(line)
+            line = []
+        }
+    }
+    lines.push(line)
+    print(lines)
+}
+run()
+---
+// Bytes, and what goes on being changed after a copy was read.
+class Buffer {
+    var raw: Bytes
+}
+fn Buffer.view(self) -> Bytes {
+    self.raw
+}
+fn Buffer.fill(self, x: U8) {
+    for i in 0..self.raw.len() {
+        self.raw[i] = x
+    }
+}
+let buffer = Buffer { raw: bytes(3) }
+let zeros = buffer.view()
+buffer.fill(1)
+let ones = buffer.view()
+buffer.raw.set_be(0, u16(515))
+buffer.raw.push(4)
+print(zeros, ones, buffer.raw)
+print(take(buffer.raw), buffer.raw)

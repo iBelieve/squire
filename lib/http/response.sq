@@ -122,12 +122,12 @@ pub fn ResponseReader.has_head(self) -> Bool {
 /// The response's status and headers, once `has_head`.
 pub fn ResponseReader.head(self) -> Head {
     assert(self.has_head(), "the response's headers are not all there yet")
-    Head { status: self.status, reason: self.reason, headers: list(self.headers) }
+    Head { status: self.status, reason: self.reason, headers: self.headers }
 }
 
 /// The part of the body that came since the last `take`.
 pub fn ResponseReader.take(self) -> Bytes {
-    replace(self.body, bytes(0))
+    take(self.body)
 }
 
 /// Take the next bytes of the connection, or None at its end. An error if

@@ -114,21 +114,364 @@ pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// Fail (as `fail_walked(what)`) if a loop is walking the list in local
-/// `at`, of struct type `list`: it cannot change until the loop ends.
-pub fn changeable(f: &mut FnGen, list: u32, at: u32, what: i32) {
-    f.emit(I::LocalGet(at));
-    f.emit(I::StructGet {
-        struct_type_index: list,
-        field_index: WALKERS,
-    });
+/// Before the list in local `at`, of type `ty`, changes: fail (as
+/// `fail_walked(what)`) if a loop is walking it, and give it items of its
+/// own if it shares them.
+pub fn changeable(c: &mut Compiler, f: &mut FnGen, ty: &Ty, at: u32, what: i32) {
+    let (list, _, _) = list_parts(c, ty);
+    let own = list_own(c, ty);
+    // Neither, nearly always.
+    walkers(f, list, at);
+    f.open(I::If(BlockType::Empty));
+    walkers(f, list, at);
+    f.emit(I::I32Const(!SHARED));
+    f.emit(I::I32And);
     f.open(I::If(BlockType::Empty));
     f.emit(I::I32Const(what));
     f.emit(I::Call(rt::func::fail_walked));
     f.close();
+    f.emit(I::LocalGet(at));
+    f.emit(I::Call(own));
+    f.close();
 }
 
-/// A list's field counting the loops walking it.
+/// Set in [`WALKERS`] while another list may have the same array.
+const SHARED: i32 = i32::MIN;
+
+/// How many loops walk the list in `local`, and [`SHARED`].
+fn walkers(f: &mut FnGen, list: u32, local: u32) {
+    f.emit(I::LocalGet(local));
+    f.emit(I::StructGet {
+        struct_type_index: list,
+        field_index: WALKERS,
+    });
+}
+
+/// Set [`SHARED`] for the list in `local`.
+fn set_shared(f: &mut FnGen, list: u32, local: u32) {
+    f.emit(I::LocalGet(local));
+    walkers(f, list, local);
+    f.emit(I::I32Const(SHARED));
+    f.emit(I::I32Or);
+    f.emit(I::StructSet {
+        struct_type_index: list,
+        field_index: WALKERS,
+    });
+}
+
+/// The kind of list a `ty` is, if it is one whose names share its items.
+fn list_like(c: &Compiler, ty: &Ty) -> Option<Collection> {
+    collection(ty).filter(|_| !c.checker.affine(ty))
+}
+
+/// The function that gives a value of type `ty` a second name, if it is
+/// or holds a list. A list gets a struct of its own on the same array, and
+/// both know it: the first to change copies the array. The lists in any
+/// other value only note that it has two names, and get a struct of their
+/// own as they come out of it ([`taken_out`]).
+pub fn second_name(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
+    match list_like(c, ty) {
+        Some(_) => share(c, ty).map(Some),
+        None => hold(c, ty),
+    }
+}
+
+/// The function that gives a list a struct of its own on the same array.
+fn share(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    if *ty == Ty::Bytes {
+        return Ok(rt::func::buf_share);
+    }
+    let val = c.val(ty);
+    helper(c, "share", ty, vec![val], Some(val), |c, f| {
+        match c.lower(ty) {
+            Lowered::List { list, .. } => {
+                set_shared(f, list, 0);
+                len(f, list, 0);
+                items(f, list, 0);
+                f.emit(I::I32Const(SHARED));
+                f.emit(I::StructNew(list));
+            }
+            // A Map or a Set: its lists, each shared.
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    if list_like(c, field).is_some() {
+                        let share = share(c, field)?;
+                        f.emit(I::Call(share));
+                    }
+                }
+                f.emit(I::StructNew(st));
+            }
+            _ => return Err(format!("a {ty} is not a list")),
+        }
+        Ok(())
+    })
+}
+
+/// The function that notes that something else has the lists in a value of
+/// type `ty` too, and gives the value back; none if it has no lists.
+fn hold(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
+    if c.checker.affine(ty) || !c.checker.has_lists(ty) {
+        return Ok(None);
+    }
+    let val = c.val(ty);
+    helper(c, "hold", ty, vec![val], Some(val), |c, f| {
+        hold_in(c, f, ty, 0, &mut Vec::new())?;
+        f.emit(I::LocalGet(0));
+        Ok(())
+    })
+    .map(Some)
+}
+
+/// Note it for the lists in the `ty` in `local`. Not for those in a value
+/// inside one of its own type (`around`), like a tree's: the checker has
+/// those shared as they come out, noted or not.
+fn hold_in(c: &mut Compiler, f: &mut FnGen, ty: &Ty, local: u32, around: &mut Vec<Ty>) -> Result<(), String> {
+    if *ty == Ty::Bytes {
+        f.emit(I::LocalGet(local));
+        f.emit(I::Call(rt::func::buf_hold));
+        return Ok(());
+    }
+    let held = |c: &Compiler, part: &Ty| c.checker.has_lists(part);
+    if !held(c, ty) || around.contains(ty) {
+        return Ok(());
+    }
+    around.push(ty.clone());
+    match c.lower(ty) {
+        Lowered::List { list, .. } => set_shared(f, list, local),
+        Lowered::Record { ty: st, fields } => {
+            for (i, (_, field)) in fields.iter().enumerate() {
+                if held(c, field) {
+                    f.get_field(local, st, i);
+                    let part = f.local(c.val(field));
+                    f.emit(I::LocalSet(part));
+                    hold_in(c, f, field, part, around)?;
+                }
+            }
+        }
+        Lowered::Enum { base, cases } => {
+            for (k, (_, body)) in cases.iter().enumerate() {
+                let Some(body) = body.as_ref().filter(|b| b.fields().any(|(_, ty)| held(c, ty))) else {
+                    continue;
+                };
+                f.get_field(local, base, 0);
+                f.emit(I::I32Const(k as i32));
+                f.emit(I::I32Eq);
+                f.open(I::If(BlockType::Empty));
+                for (i, field) in body.fields() {
+                    if !held(c, field) {
+                        continue;
+                    }
+                    f.emit(I::LocalGet(local));
+                    f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                    f.emit(I::StructGet {
+                        struct_type_index: body.ty,
+                        field_index: i,
+                    });
+                    let part = f.local(c.val(field));
+                    f.emit(I::LocalSet(part));
+                    hold_in(c, f, field, part, around)?;
+                }
+                f.close();
+            }
+        }
+        Lowered::Fn { .. } => {}
+    }
+    around.pop();
+    Ok(())
+}
+
+/// The function a list goes through as it comes out of a value that may
+/// have two names: it shares the list if so ([`second_name`]).
+pub fn taken_out(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
+    let Some(kind) = list_like(c, ty) else {
+        return Ok(None);
+    };
+    if kind == Collection::Bytes {
+        return Ok(Some(rt::func::buf_out));
+    }
+    let val = c.val(ty);
+    let share = share(c, ty)?;
+    helper(c, "taken out", ty, vec![val], Some(val), |c, f| {
+        // A Map notes it on its lists, and a Set on its Map's: on the first.
+        let mut ty = ty.clone();
+        let mut at = 0;
+        let list = loop {
+            match c.lower(&ty) {
+                Lowered::List { list, .. } => break list,
+                Lowered::Record { ty: st, fields } => {
+                    let (_, first) = fields.first().ok_or("a Map with no fields")?;
+                    f.get_field(at, st, 0);
+                    at = f.local(c.val(first));
+                    f.emit(I::LocalSet(at));
+                    ty = first.clone();
+                }
+                _ => return Err(format!("a {ty} is not a list")),
+            }
+        };
+        walkers(f, list, at);
+        f.emit(I::I32Const(0));
+        f.emit(I::I32LtS);
+        f.open(I::If(BlockType::Result(val)));
+        f.emit(I::LocalGet(0));
+        f.emit(I::Call(share));
+        f.emit(I::Else);
+        f.emit(I::LocalGet(0));
+        f.close();
+        Ok(())
+    })
+    .map(Some)
+}
+
+/// The function that gives a list, or a Map's values, items of its own if
+/// it shares them, before one changes in place (`xs[0].push(1)`); none
+/// for what has no such items.
+pub fn own_items(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
+    if c.checker.affine(ty) {
+        return Ok(None);
+    }
+    match (collection(ty), c.lower(ty)) {
+        (Some(Collection::List), _) => Ok(Some(list_own(c, ty))),
+        (Some(Collection::Map), Lowered::Record { ty: st, fields }) => {
+            let i = fields
+                .iter()
+                .position(|(f, _)| &**f == "values")
+                .ok_or("a Map with no values")?;
+            let own = list_own(c, &fields[i].1);
+            let val = c.val(ty);
+            helper(c, "own values", ty, vec![val], None, |_, f| {
+                f.get_field(0, st, i);
+                f.emit(I::Call(own));
+                Ok(())
+            })
+            .map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// An empty list, Bytes, Map or Set.
+pub fn empty(c: &mut Compiler, f: &mut FnGen, ty: &Ty) -> Result<(), String> {
+    if *ty == Ty::Bytes {
+        f.emit(I::I32Const(0));
+        f.emit(I::Call(rt::func::buf_new));
+        return Ok(());
+    }
+    match c.lower(ty) {
+        Lowered::List { list, array } => {
+            f.emit(I::I32Const(0));
+            f.emit(I::I32Const(4));
+            f.emit(I::ArrayNewDefault(array));
+            f.emit(I::I32Const(0));
+            f.emit(I::StructNew(list));
+        }
+        // A Map's lists and how many keys it has, or a Set's Map.
+        Lowered::Record { ty: st, fields } => {
+            for (_, field) in &fields {
+                match field {
+                    Ty::Int => f.emit(I::I64Const(0)),
+                    field => empty(c, f, field)?,
+                }
+            }
+            f.emit(I::StructNew(st));
+        }
+        _ => return Err(format!("a {ty} cannot be empty")),
+    }
+    Ok(())
+}
+
+/// The function that copies the array of a list if it is shared. An item
+/// then has two names: one in each array.
+fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, _) = list_parts(c, ty);
+    helper(c, "own", ty, vec![reference(list)], None, |c, f| {
+        let new = f.local(reference(array));
+        let n = f.local(ValType::I32);
+        walkers(f, list, 0);
+        f.emit(I::I32Const(0));
+        f.emit(I::I32GeS);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
+        // Room for a few more, as it is about to change.
+        len(f, list, 0);
+        f.emit(I::LocalTee(n));
+        f.emit(I::I32Const(4));
+        f.emit(I::I32Add);
+        f.emit(I::ArrayNewDefault(array));
+        f.emit(I::LocalTee(new));
+        f.emit(I::I32Const(0));
+        items(f, list, 0);
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalGet(n));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        items_copied(c, f, n, array, new, item_of(ty))?;
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(new));
+        f.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        f.emit(I::LocalGet(0));
+        walkers(f, list, 0);
+        f.emit(I::I32Const(!SHARED));
+        f.emit(I::I32And);
+        f.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: WALKERS,
+        });
+        Ok(())
+    })
+    .expect("list helpers do not fail")
+}
+
+/// The first `n` items of the array `new` were copied there from another,
+/// which still has them.
+fn items_copied(
+    c: &mut Compiler,
+    f: &mut FnGen,
+    n: u32,
+    array: u32,
+    new: u32,
+    item: &Ty,
+) -> Result<(), String> {
+    let Some(second) = second_name(c, item)? else {
+        return Ok(());
+    };
+    let i = f.local(ValType::I32);
+    f.emit(I::I32Const(0));
+    f.emit(I::LocalSet(i));
+    let done = f.open(I::Block(BlockType::Empty));
+    let top = f.open(I::Loop(BlockType::Empty));
+    f.emit(I::LocalGet(i));
+    f.emit(I::LocalGet(n));
+    f.emit(I::I32GeU);
+    f.br_if(done);
+    f.emit(I::LocalGet(new));
+    f.emit(I::LocalGet(i));
+    f.emit(I::LocalGet(new));
+    f.emit(I::LocalGet(i));
+    f.array_get(array, item);
+    f.emit(I::Call(second));
+    f.array_set(array, item);
+    f.emit(I::LocalGet(i));
+    f.emit(I::I32Const(1));
+    f.emit(I::I32Add);
+    f.emit(I::LocalSet(i));
+    f.br(top);
+    f.close();
+    f.close();
+    Ok(())
+}
+
+/// A list's field counting the loops walking it (and [`SHARED`]).
 pub const WALKERS: u32 = 2;
 
 /// `xs[i] = x`.
@@ -156,10 +499,10 @@ pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
 /// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
-    helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
+    helper(c, "push", ty, vec![reference(list), item], None, |c, f| {
         let n = f.local(ValType::I32);
         let grown = f.local(reference(array));
-        changeable(f, list, 0, 0);
+        changeable(c, f, ty, 0, 0);
         len(f, list, 0);
         f.emit(I::LocalTee(n));
         f.emit(I::I32Const(MAX_LEN));
@@ -216,9 +559,9 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
 /// `xs.pop()`.
 pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
-    helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
+    helper(c, "pop", ty, vec![reference(list)], Some(item), |c, f| {
         let n = f.local(ValType::I32);
-        changeable(f, list, 0, 1);
+        changeable(c, f, ty, 0, 1);
         len(f, list, 0);
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
@@ -250,7 +593,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
         ty,
         vec![reference(list), reference(list)],
         Some(reference(list)),
-        |_, f| {
+        |c, f| {
             let total = f.local(ValType::I32);
             let out = f.local(reference(array));
             len(f, list, 0);
@@ -283,6 +626,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
                 array_type_index_dst: array,
                 array_type_index_src: array,
             });
+            items_copied(c, f, total, array, out, item_of(ty))?;
             f.emit(I::LocalGet(total));
             f.emit(I::LocalGet(out));
             f.emit(I::I32Const(0));
@@ -302,7 +646,7 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
         ty,
         vec![reference(list), ValType::I64, ValType::I64],
         Some(reference(list)),
-        |_, f| {
+        |c, f| {
             let n = f.local(ValType::I32);
             let out = f.local(reference(array));
             // 0 <= start <= end <= len
@@ -341,6 +685,7 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
                 array_type_index_dst: array,
                 array_type_index_src: array,
             });
+            items_copied(c, f, n, array, out, item_of(ty))?;
             f.emit(I::LocalGet(n));
             f.emit(I::LocalGet(out));
             f.emit(I::I32Const(0));

@@ -261,7 +261,7 @@ pub fn Tree.put(self, piece: Piece) -> Nil {
         self.add(piece)
         return nil
     }
-    let before = replace(self.pieces, [])
+    let before = take(self.pieces)
     var waits = true
     for old in before {
         if old.block < piece.block {
@@ -296,7 +296,7 @@ fn Tree.add(self, piece: Piece) -> Nil {
 /// Take out all from the file's block `end` on: gives what was there.
 pub fn Tree.cut(self, end: Int) -> List<Piece> {
     var gone = []
-    for old in replace(self.pieces, []) {
+    for old in take(self.pieces) {
         if old.block < end {
             self.pieces.push(old.part(from: old.block, to: min(old.end(), end)))
         }

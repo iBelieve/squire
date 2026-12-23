@@ -107,7 +107,7 @@ pub fn Hasher.finish(self) -> Bytes {
 
 /// Hash the block at `at` in `data`.
 fn Hasher.block(self, data: Bytes, at: Int) -> Nil {
-    var words = replace(self.words, [])
+    var words = take(self.words)
     for i in 0..16 {
         words[i] = data.u32_be(at + i * 4)
     }

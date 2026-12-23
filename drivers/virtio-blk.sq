@@ -134,7 +134,7 @@ fn Disk.check(self, sector: U64, count: Int) -> Result<Nil, Str> {
 // the device to be done with it. A WRITE writes `new`, and the result is
 // what a READ read (no bytes for the others).
 fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<Bytes, Str> {
-    var buffers = replace(self.buffers, [])
+    var buffers = take(self.buffers)
     let data = buffers.pop()
     let status = buffers.pop()
     let header = buffers.pop()
@@ -201,7 +201,7 @@ fake Device {
     }
 
     fn Queue.wait(self) -> Used {
-        var chain = replace(self.chain, [])
+        var chain = take(self.chain)
         let last = chain.pop()
         assert(last.device_writes && last.len == 1, "the last part is the status")
         var buffers = [last.buffer]

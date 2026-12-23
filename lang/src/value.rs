@@ -5,7 +5,7 @@ use crate::interp::Env;
 use crate::package::own_name;
 use crate::text;
 use crate::types::Width;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -33,7 +33,7 @@ pub enum Value {
     Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
-    Bytes(Rc<RefCell<Vec<u8>>>),
+    Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -96,7 +96,8 @@ impl Drop for Tuple {
 /// A list's items, and whether they are resources (known from its type,
 /// so even an empty list of them is moved rather than shared).
 pub struct List {
-    pub items: RefCell<Vec<Value>>,
+    /// Other lists can have the same items: the first to change copies them.
+    pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
     /// How many loops are walking the list: while any is, it cannot
     /// change, so loops need not copy it.
@@ -114,10 +115,25 @@ impl List {
             _ => Err(WALKED.into()),
         }
     }
+
+    /// The items, to change: this list's alone.
+    pub fn change(&self) -> RefMut<'_, Vec<Value>> {
+        let mut items = self.items.borrow_mut();
+        if Rc::get_mut(&mut items).is_none() {
+            *items = Rc::new(copied(&items));
+        }
+        RefMut::map(items, |items| Rc::get_mut(items).expect("just made"))
+    }
+}
+
+/// Copies of a list's items, for another list: an item that is a list
+/// then has two names.
+pub fn copied(items: &[Value]) -> Vec<Value> {
+    items.iter().map(Value::second_name).collect()
 }
 
 impl std::ops::Deref for List {
-    type Target = RefCell<Vec<Value>>;
+    type Target = RefCell<Rc<Vec<Value>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.items
@@ -275,8 +291,10 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                 }
             }
             Value::List(list) => {
-                if let Ok(list) = Rc::try_unwrap(list) {
-                    stack.extend(list.items.into_inner());
+                if let Ok(list) = Rc::try_unwrap(list)
+                    && let Ok(items) = Rc::try_unwrap(list.items.into_inner())
+                {
+                    stack.extend(items);
                 }
             }
             _ => {}
@@ -354,7 +372,70 @@ impl Value {
     }
 
     pub fn bytes(bytes: Vec<u8>) -> Value {
-        Value::Bytes(Rc::new(RefCell::new(bytes)))
+        Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
+    }
+
+    /// Another name for the value. For a list (or Bytes, a Map or a Set)
+    /// that is a list with the same items, and the first of the two to
+    /// change copies them.
+    pub fn second_name(&self) -> Value {
+        match self {
+            Value::List(list) if !list.owns => Value::List(Rc::new(List {
+                items: RefCell::new(list.borrow().clone()),
+                owns: false,
+                walkers: Default::default(),
+            })),
+            Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
+                let fields = object.fields.borrow();
+                Value::Object(Rc::new(Object {
+                    name: object.name.clone(),
+                    fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
+                    resource: object.resource,
+                    resources: object.resources,
+                }))
+            }
+            value => value.clone(),
+        }
+    }
+
+    /// What `take` leaves where it takes the value from: None, or an empty
+    /// list, Bytes, Map or Set.
+    pub fn emptied(&self) -> Value {
+        match self {
+            Value::List(list) => Value::list_of(Vec::new(), list.owns),
+            Value::Bytes(_) => Value::bytes(Vec::new()),
+            // A Map's lists and how many keys it has, or a Set's Map.
+            Value::Object(object) => Value::Object(Rc::new(Object {
+                name: object.name.clone(),
+                fields: RefCell::new(
+                    object
+                        .fields
+                        .borrow()
+                        .iter()
+                        .map(|(f, v)| (f.clone(), v.emptied()))
+                        .collect(),
+                ),
+                resource: false,
+                resources: 0,
+            })),
+            Value::Int(_) => Value::Int(0),
+            _ => Value::Case("None".into(), None),
+        }
+    }
+
+    /// Give a list, or a Map's values, items of its own, as code is to
+    /// change one where it is: `xs[0].push(1)`.
+    pub fn own_items(&self) {
+        match self {
+            Value::List(list) if !list.owns => drop(list.change()),
+            Value::Object(object) if &*object.name == "Map" => {
+                if let Some(values) = object.get("values") {
+                    values.own_items();
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -364,7 +445,7 @@ impl Value {
     /// A list, of resources if `owns`.
     pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
         Value::List(Rc::new(List {
-            items: RefCell::new(items),
+            items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
         }))
@@ -907,11 +988,11 @@ mod tests {
     fn a_list_that_holds_itself_still_prints() {
         let list = Value::list(vec![]);
         let Value::List(items) = &list else { unreachable!() };
-        items.borrow_mut().push(list.clone());
+        items.change().push(list.clone());
         assert!(list.repr().contains("[...]"));
         assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
         // Break the cycle so the test does not leak.
-        items.borrow_mut().clear();
+        items.change().clear();
     }
 
     #[test]

@@ -34,8 +34,9 @@
   (type $range (struct (field $start i64) (field $end i64)))
   ;; A list: its length, an array with room for more, and how many loops
   ;; are walking it (while any is, it cannot change).
-  ;; Bytes: like a list, its length and an array with room for more.
-  (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
+  ;; Bytes: like a list, its length and an array with room for more; and
+  ;; whether other Bytes may have the same array.
+  (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes))) (field $shared (mut i32))))
   ;; What a program owes a drop to later: a resource (or a value holding
   ;; one), the function that drops it, and how many calls of async exports
   ;; had begun by then ($opened). Kept in lists the compiler makes.
@@ -328,7 +329,7 @@
 
   ;; Bytes the host handed over, as `$str_given`.
   (func $bytes_given (param $ptr i32) (param $len i32) (result (ref null $buf))
-    (struct.new $buf (local.get $len) (call $str_given (local.get $ptr) (local.get $len))))
+    (struct.new $buf (local.get $len) (call $str_given (local.get $ptr) (local.get $len)) (i32.const 0)))
 
   ;; A copy of `b` in memory, for its address (its length is its own).
   (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
@@ -1023,7 +1024,33 @@
 
   ;; Bytes `len` long, all zeros.
   (func $buf_new (param $len i32) (result (ref null $buf))
-    (struct.new $buf (local.get $len) (array.new_default $bytes (local.get $len))))
+    (struct.new $buf (local.get $len) (array.new_default $bytes (local.get $len)) (i32.const 0)))
+
+  ;; A second name for `b`: Bytes of its own on the same array. Both know
+  ;; it, and the first to change copies the array.
+  (func $buf_share (param $b (ref null $buf)) (result (ref null $buf))
+    (call $buf_hold (local.get $b))
+    (struct.new $buf (struct.get $buf $len (local.get $b)) (struct.get $buf $items (local.get $b)) (i32.const 1)))
+
+  ;; Something else has `b` too, in a value with two names.
+  (func $buf_hold (param $b (ref null $buf))
+    (struct.set $buf $shared (local.get $b) (i32.const 1)))
+
+  ;; `b`, out of a value that may have two names: shared if it has.
+  (func $buf_out (param $b (ref null $buf)) (result (ref null $buf))
+    (if (result (ref null $buf)) (struct.get $buf $shared (local.get $b))
+      (then (call $buf_share (local.get $b)))
+      (else (local.get $b))))
+
+  ;; Copy the array of `b`, which is shared, as `b` is about to change.
+  (func $buf_own (param $b (ref null $buf))
+    (local $new (ref null $bytes)) (local $len i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $new (array.new_default $bytes (local.get $len)))
+    (array.copy $bytes $bytes (local.get $new) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $len))
+    (struct.set $buf $items (local.get $b) (local.get $new))
+    (struct.set $buf $shared (local.get $b) (i32.const 0)))
 
   ;; `bytes(n)`: n zeros.
   (func $bytes_zeros (param $n i64) (result (ref null $buf))
@@ -1095,6 +1122,7 @@
 
   ;; `b[i] = x`.
   (func $bytes_set (param $b (ref null $buf)) (param $i i64) (param $x i64)
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (call $bytes_check (local.get $b) (local.get $i))
     (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i))
       (i32.wrap_i64 (local.get $x))))
@@ -1102,6 +1130,7 @@
   ;; `b.push(x)`: in place, growing the array when it is full.
   (func $bytes_push (param $b (ref null $buf)) (param $x i64)
     (local $len i32) (local $grown (ref null $bytes))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
     (if (i32.ge_u (local.get $len) (i32.const 1048576))
       (then (call $fail_too_long (i32.const 0))))
@@ -1133,6 +1162,7 @@
   ;; its length when it is full: 1 if it would be too long.
   (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
     (local $len i32) (local $need i32) (local $grown (ref null $bytes))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
     (local.set $need (i32.add (local.get $len) (local.get $n)))
     (if (i32.gt_u (local.get $need) (i32.const 1048576))
@@ -1327,6 +1357,7 @@
   ;; `b.set_be(at, x)` and `set_le`: the low `size` bytes of `bits`.
   (func $bytes_write (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $bits i64) (param $who (ref null $bytes))
     (local $start i32) (local $k i32) (local $shift i32)
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
     (block $done
       (loop $next
@@ -1344,6 +1375,7 @@
 
   ;; `b.set_bytes(at, from)`. `from` can be `b`.
   (func $bytes_set_bytes (param $b (ref null $buf)) (param $at i64) (param $from (ref null $buf)) (param $who (ref null $bytes))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (array.copy $bytes $bytes
       (struct.get $buf $items (local.get $b))
       (call $bytes_place (local.get $b) (local.get $at) (struct.get $buf $len (local.get $from)) (local.get $who))

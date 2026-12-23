@@ -7,13 +7,13 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Stmt,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share, Stmt,
     StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
-use crate::value::{Closure, Held, IterCall, Object, Record, Value, equal};
+use crate::value::{Closure, Held, IterCall, Object, Record, Value, copied, equal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -186,8 +186,8 @@ type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 /// Whether `expr` needs no future: a literal, a variable, or an operator on
 /// such. Most expressions are, and they cost no allocation. (The parser
 /// bounds how deeply expressions nest.)
-fn simple(expr: &Expr) -> bool {
-    match expr {
+fn simple(expr: &At<Expr>) -> bool {
+    match &expr.node {
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Int(..)
@@ -893,7 +893,7 @@ impl Interp {
                 }
                 // Its items, the first first.
                 Value::List(list) if list.owns => {
-                    let items = std::mem::take(&mut *list.borrow_mut());
+                    let items = std::mem::take(&mut *list.change());
                     stack.extend(items.into_iter().rev().filter(Value::holds_resource));
                 }
                 _ => {}
@@ -918,8 +918,8 @@ impl Interp {
     /// resource: the variable will not be read again (the checker made
     /// sure), and is not dropped when its scope ends. If it is a field of
     /// the variable, what else that holds still is.
-    async fn take(&self, expr: &Expr, env: &Option<Env>) -> Eval {
-        if let Expr::Field(..) = expr {
+    async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
+        if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
                 && let Some((name, path)) = field_path(expr)
@@ -928,7 +928,7 @@ impl Interp {
             }
             return Ok(value);
         }
-        let Expr::Var(name) = expr else {
+        let Expr::Var(name) = &expr.node else {
             return self.expr(expr, env).await;
         };
         let mut scope = env.as_deref();
@@ -937,7 +937,7 @@ impl Interp {
                 return Ok(if slot.holds_resource() {
                     std::mem::replace(slot, Value::Nil)
                 } else {
-                    slot.clone()
+                    self.shared(expr, slot.clone())
                 });
             }
             scope = s.parent.as_deref();
@@ -950,7 +950,7 @@ impl Interp {
     /// be lent, to drop after the call.
     async fn args_for(
         &self,
-        args: &[&Expr],
+        args: &[&At<Expr>],
         owns: impl Fn(usize) -> bool,
         env: &Option<Env>,
     ) -> Result<(Vec<Value>, Vec<Value>), Flow> {
@@ -1087,7 +1087,7 @@ impl Interp {
                     let Value::Sized(Width::U8, byte) = value else {
                         return self.fail("only U8s go in Bytes".into());
                     };
-                    bytes.borrow_mut()[i] = byte as u8;
+                    Rc::make_mut(&mut bytes.borrow_mut())[i] = byte as u8;
                     return Ok(Value::Nil);
                 }
                 if let map @ Value::Object(_) = list {
@@ -1110,7 +1110,7 @@ impl Interp {
                     let old = items.borrow()[i].clone();
                     value = self.binary(*op, old, value)?;
                 }
-                let old = std::mem::replace(&mut items.borrow_mut()[i], value);
+                let old = std::mem::replace(&mut items.change()[i], value);
                 // As for a field: what it held may be lent to a caller,
                 // so it ends with the call (or the statement).
                 if old.holds_resource() {
@@ -1251,9 +1251,9 @@ impl Interp {
     ///
     /// [`simple`] expressions, the most common, need no future at all: they
     /// are ready at once.
-    fn expr<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> ExprFut<'a> {
+    fn expr<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> ExprFut<'a> {
         // `await` only marks the calls in it.
-        if let Expr::Await(inner) = expr {
+        if let Expr::Await(inner) = &expr.node {
             return self.expr(inner, env);
         }
         match simple(expr) {
@@ -1262,14 +1262,27 @@ impl Interp {
         }
     }
 
+    /// `value`, which `expr` gave, as the checker says code goes on with
+    /// it: with a name of its own for a list something else has too, or
+    /// with the items of the list its own, as one of them is to change.
+    fn shared(&self, expr: &At<Expr>, value: Value) -> Value {
+        if expr.changes() {
+            value.own_items();
+        }
+        match expr.share() {
+            Share::No => value,
+            Share::IfHeld | Share::Yes => value.second_name(),
+        }
+    }
+
     /// Evaluate a [`simple`] expression, counting its steps and nesting as
     /// [`Interp::counted`] does.
-    fn now(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+    fn now(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
         self.step()?;
         if self.depth.get() >= MAX_DEPTH {
             return self.fail("nested too deeply: is there endless recursion?".into());
         }
-        Ok(match expr {
+        Ok(match &expr.node {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
@@ -1299,6 +1312,7 @@ impl Interp {
             }
             _ => unreachable!("not a simple expression"),
         })
+        .map(|value| self.shared(expr, value))
     }
 
     fn step(&self) -> Result<(), Flow> {
@@ -1313,8 +1327,8 @@ impl Interp {
     }
 
     /// Evaluate an expression that needs a future.
-    fn nested<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> Fut<'a, Eval> {
-        match expr {
+    fn nested<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> Fut<'a, Eval> {
+        match &expr.node {
             Expr::Call(..) => self.counted(self.eval_call(expr, env)),
             Expr::Method(..) => self.counted(self.eval_method(expr, env)),
             Expr::Binary(op, left, right) => self.counted(async move {
@@ -1322,7 +1336,7 @@ impl Interp {
                 let r = self.expr(right, env).await?;
                 self.binary(*op, l, r)
             }),
-            _ => self.counted(self.eval(expr, env)),
+            _ => self.counted(async move { Ok(self.shared(expr, self.eval(expr, env).await?)) }),
         }
     }
 
@@ -1340,8 +1354,8 @@ impl Interp {
         })
     }
 
-    async fn eval(&self, expr: &Expr, env: &Option<Env>) -> Eval {
-        Ok(match expr {
+    async fn eval(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
+        Ok(match &expr.node {
             Expr::Nil
             | Expr::Bool(_)
             | Expr::Int(..)
@@ -1510,7 +1524,7 @@ impl Interp {
                     Value::Bytes(bytes) => {
                         self.charge(bytes.borrow().len())?;
                         let bytes = bytes.borrow().clone();
-                        Box::new(bytes.into_iter().map(|b| Value::of_bits(Width::U8, b.into())))
+                        Box::new((0..bytes.len()).map(move |i| Value::of_bits(Width::U8, bytes[i].into())))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
                     Value::Str(s) => {
@@ -1720,14 +1734,14 @@ impl Interp {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
                 let resources = args.resources(resources_in(env));
-                let args: Vec<&Expr> = args.all().into_iter().map(|a| &a.node).collect();
+                let args: Vec<&At<Expr>> = args.all();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
                     return self.call_global(&f, &args, resources, env).await;
                 }
                 match &callee.node {
                     Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
-                    callee => {
+                    _ => {
                         let f = self.expr(callee, env).await?;
                         self.call_value(&f, &args, 0, env).await?
                     }
@@ -1746,11 +1760,11 @@ impl Interp {
                 let chosen = chosen.borrow().clone();
                 let resources = args.resources(resources_in(env));
                 let args = args.all();
-                let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                let mut all: Vec<&At<Expr>> = Vec::with_capacity(args.len() + 1);
                 if !matches!(chosen, Callee::Static(_)) {
                     all.push(receiver);
                 }
-                all.extend(args.iter().map(|a| &a.node));
+                all.extend(args);
                 match chosen {
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(&f, &all, resources, env).await?
@@ -1924,7 +1938,7 @@ impl Interp {
             .all(|(field, value)| self.matches(pattern.field(field), value, scope, unbound))
     }
 
-    async fn truth(&self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
+    async fn truth(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<bool, Flow> {
         match self.expr(expr, env).await? {
             Value::Bool(b) => Ok(b),
             _ => self.fail("conditions are Bools".into()),
@@ -1940,7 +1954,7 @@ impl Interp {
         }
     }
 
-    async fn call_named(&self, name: &str, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
+    async fn call_named(&self, name: &str, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
             Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.call_unbound(name, args, env).await,
@@ -1953,7 +1967,7 @@ impl Interp {
     fn call_unbound<'a>(
         &'a self,
         name: &'a str,
-        args: &'a [&'a Expr],
+        args: &'a [&'a At<Expr>],
         env: &'a Option<Env>,
     ) -> Fut<'a, Eval> {
         Box::pin(async move {
@@ -1968,7 +1982,7 @@ impl Interp {
                 // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
-                let object = match args[0] {
+                let object = match &args[0].node {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
                         _ => {
@@ -1978,20 +1992,21 @@ impl Interp {
                     _ => None,
                 };
                 let new = match args.get(1) {
-                    Some(value) => self.take(value, env).await?,
-                    None => Value::Case("None".into(), None),
+                    Some(value) => Some(self.take(value, env).await?),
+                    None => None,
                 };
-                match args[0] {
+                match &args[0].node {
                     Expr::Var(var) => {
                         let Some(old) = self.lookup(var, env) else {
                             return self.fail(format!("{var} has no value yet"));
                         };
-                        self.set(var, new, env);
+                        self.set(var, new.unwrap_or_else(|| old.emptied()), env);
                         Ok(old)
                     }
                     Expr::Field(_, field) => {
                         let object = object.expect("an object");
-                        match object.set(field, new) {
+                        let new = new.or_else(|| object.get(field).map(|old| old.emptied()));
+                        match new.and_then(|new| object.set(field, new)) {
                             Some(old) => Ok(old),
                             None => self.fail(format!("{} has no field {field}", object.name)),
                         }
@@ -2006,7 +2021,7 @@ impl Interp {
             } else {
                 // `__host(import, owns, args...)`: `owns` says which of the
                 // arguments the import takes for good.
-                let host_owns = match (name == crate::module::HOST, args.get(1)) {
+                let host_owns = match (name == crate::module::HOST, args.get(1).map(|a| &a.node)) {
                     (true, Some(Expr::Int(owns, _))) => Some(*owns as u64),
                     _ => None,
                 };
@@ -2031,7 +2046,7 @@ impl Interp {
     }
 
     /// Call the global function `name`.
-    async fn call_global(&self, name: &str, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
+    async fn call_global(&self, name: &str, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         match self.global(name) {
             Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.fail(format!("no function {name}")),
@@ -2040,7 +2055,7 @@ impl Interp {
 
     /// Call the function `f` with `args`, moving them into its `own`
     /// parameters and lending them to the rest.
-    async fn call_value(&self, f: &Value, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
+    async fn call_value(&self, f: &Value, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         let def = match f {
             Value::Fn(closure) => Some(closure.def.clone()),
             _ => None,
@@ -2086,7 +2101,7 @@ impl Interp {
             "yield_now" => return self.yield_now().await,
             "at_once" => {
                 let fs = match &args[0] {
-                    Value::List(fs) => fs.borrow().clone(),
+                    Value::List(fs) => fs.borrow().to_vec(),
                     _ => return self.fail("at_once: expected a list of functions".into()),
                 };
                 return self.at_once(fs).await;
@@ -2234,8 +2249,8 @@ impl Interp {
             }
             (BinOp::Add, Value::List(a), Value::List(b)) => {
                 self.charge(a.borrow().len() + b.borrow().len())?;
-                let mut items = a.borrow().clone();
-                items.extend(b.borrow().iter().cloned());
+                let mut items = copied(&a.borrow());
+                items.extend(copied(&b.borrow()));
                 if items.len() > MAX_LEN {
                     return self.fail(format!("lists can hold at most {MAX_LEN} items"));
                 }

@@ -1279,6 +1279,7 @@ impl Parser<'_> {
                 At {
                     pos,
                     node: Expr::Int(n, _),
+                    ..
                 } => At::new(pos, Expr::int(n + 1)),
                 right => {
                     let one = At::new(right.pos, Expr::int(1));

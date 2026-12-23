@@ -17,10 +17,10 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
-    Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share,
+    StmtKind, Target, UnOp,
 };
-use crate::check::{built_in_case, map_types, type_key};
+use crate::check::{built_in_case, collection, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -1088,7 +1088,7 @@ impl FnGen {
     /// The value of `e`, moved out of the local that holds it if it holds
     /// a resource: the local is not read again (the checker made sure),
     /// and not dropped when its block ends.
-    pub(super) fn take(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+    pub(super) fn take(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         if !self.can_suspend() {
             return self.take_raw(c, e);
         }
@@ -1097,9 +1097,9 @@ impl FnGen {
         self.resumable(c, sites, Some(val), |f, c| f.take_raw(c, e))
     }
 
-    fn take_raw(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+    fn take_raw(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         self.expr_raw(c, e)?;
-        if let Expr::Var(name) = e
+        if let Expr::Var(name) = &e.node
             && let Some(Binding::Local(local)) = self.lookup(name)
             && c.checker.affine(&self.ty(c, e))
         {
@@ -1109,7 +1109,7 @@ impl FnGen {
             self.emit(I::RefNull(r.heap_type));
             self.emit(I::LocalSet(local));
         }
-        if let Expr::Field(..) = e
+        if let Expr::Field(..) = e.node
             && c.checker.affine(&self.ty(c, e))
         {
             self.leave_field(c, e)?;
@@ -1173,7 +1173,7 @@ impl FnGen {
     }
 
     /// Field `index` of the record (of the struct type `st`) in `local`.
-    fn get_field(&mut self, local: u32, st: u32, index: usize) {
+    pub(super) fn get_field(&mut self, local: u32, st: u32, index: usize) {
         self.emit(I::LocalGet(local));
         self.emit(I::StructGet {
             struct_type_index: st,
@@ -1486,10 +1486,7 @@ impl FnGen {
                     ),
                     Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
                     _ => {
-                        let Lowered::List { list, .. } = c.lower(&list_ty) else {
-                            return Err("not a list".into());
-                        };
-                        helpers::changeable(self, list, l, 2);
+                        helpers::changeable(c, self, &list_ty, l, 2);
                         (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty))
                     }
                 };
@@ -1549,9 +1546,9 @@ impl FnGen {
 
     // Expressions.
 
-    pub fn expr(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+    pub fn expr(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         // `await` only marks the calls in it.
-        if let Expr::Await(inner) = e {
+        if let Expr::Await(inner) = &e.node {
             note(|| coverage::expr(e).into());
             return self.expr(c, inner);
         }
@@ -1563,9 +1560,42 @@ impl FnGen {
         self.resumable(c, sites, Some(val), |f, c| f.expr_raw(c, e))
     }
 
-    fn expr_raw(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+    fn expr_raw(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
+        self.expr_plain(c, e)?;
+        if !e.changes() && e.share() == Share::No {
+            return Ok(());
+        }
+        let ty = self.ty(c, e);
+        if e.changes() {
+            let own = helpers::own_items(c, &ty)?;
+            self.keep_calling(c, &ty, own);
+        }
+        let shared = match e.share() {
+            Share::No => None,
+            Share::IfHeld => helpers::taken_out(c, &ty)?,
+            Share::Yes => helpers::second_name(c, &ty)?,
+        };
+        if let Some(shared) = shared {
+            note(|| format!("second name {}", kind(c.checker, &ty)));
+            self.emit(I::Call(shared));
+        }
+        Ok(())
+    }
+
+    /// Call `func`, if there is one, with the value of type `ty` on the
+    /// stack, and leave that there.
+    fn keep_calling(&mut self, c: &mut Compiler, ty: &Ty, func: Option<u32>) {
+        if let Some(func) = func {
+            let value = self.local(c.val(ty));
+            self.emit(I::LocalTee(value));
+            self.emit(I::Call(func));
+            self.emit(I::LocalGet(value));
+        }
+    }
+
+    fn expr_plain(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         note(|| coverage::expr(e).into());
-        match e {
+        match &e.node {
             Expr::Await(inner) => self.expr(c, inner)?,
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
@@ -1713,8 +1743,8 @@ impl FnGen {
                         self.call_global(c, e, &method, Some(receiver), &args.all())?;
                     }
                     Callee::Builtin => {
-                        let mut all: Vec<&Expr> = vec![receiver];
-                        all.extend(args.given.iter().map(|a| &a.node));
+                        let mut all: Vec<&At<Expr>> = vec![receiver];
+                        all.extend(&args.given);
                         self.builtin(c, e, name, &all)?;
                     }
                 }
@@ -1931,6 +1961,10 @@ impl FnGen {
                                 struct_type_index: st,
                                 field_index: i as u32,
                             });
+                            // The base goes on having it.
+                            if let Some(shared) = helpers::second_name(c, &order[i].1)? {
+                                self.emit(I::Call(shared));
+                            }
                         }
                     }
                 }
@@ -2043,7 +2077,7 @@ impl FnGen {
     /// The value a match or a `while let` matches, and whether it only
     /// looks at it: what it names in a field, a global or a lent variable
     /// is lent to its body. Otherwise it takes the value.
-    fn subject(&mut self, c: &mut Compiler, subject: &Expr) -> Result<bool, String> {
+    fn subject(&mut self, c: &mut Compiler, subject: &At<Expr>) -> Result<bool, String> {
         let lends = self.lends(subject);
         match lends {
             true => self.expr(c, subject)?,
@@ -2055,7 +2089,7 @@ impl FnGen {
     /// The guard of a match's arm whose pattern fits: go to `next` if it is
     /// false. It only looks at what the pattern names; until it is true,
     /// the value matched, in the local `s`, is whole and the match's.
-    fn guard(&mut self, c: &mut Compiler, guard: &Expr, s: u32, ty: &Ty, lends: bool, next: u32) -> Gen {
+    fn guard(&mut self, c: &mut Compiler, guard: &At<Expr>, s: u32, ty: &Ty, lends: bool, next: u32) -> Gen {
         note(|| "expr match with a guard".into());
         let sites = self.can_suspend() && self.has_sites(c, guard);
         if sites {
@@ -2084,7 +2118,7 @@ impl FnGen {
 
     /// `let pattern = value else { ... }`: the names are the block's, and
     /// so are the resources they hold, but not in the `else`.
-    fn let_else(&mut self, c: &mut Compiler, pattern: &Pattern, value: &Expr, otherwise: &Block) -> Gen {
+    fn let_else(&mut self, c: &mut Compiler, pattern: &Pattern, value: &At<Expr>, otherwise: &Block) -> Gen {
         let ty = self.ty(c, value);
         let lends = self.subject(c, value)?;
         let s = self.local(c.val(&ty));
@@ -2203,7 +2237,7 @@ impl FnGen {
     }
 
     /// Make the case `name` of the enum `ty`, holding the value of `holds`.
-    fn case(&mut self, c: &mut Compiler, name: &str, ty: &Ty, holds: Option<&Expr>) -> Gen {
+    fn case(&mut self, c: &mut Compiler, name: &str, ty: &Ty, holds: Option<&At<Expr>>) -> Gen {
         let Lowered::Enum { base, cases } = c.lower(ty) else {
             return Err(format!("{name} is not a case of {ty}"));
         };
@@ -2243,7 +2277,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
-        receiver: Option<&Expr>,
+        receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Gen {
         let callee_ty = self.concrete(
@@ -2261,8 +2295,8 @@ impl FnGen {
         let type_args = c.type_args(name, &callee_ty);
         let effs = c.effect_args(name, &callee_ty);
         self.check_suspends(c, e, name, &type_args, &effs)?;
-        let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args.iter().map(|a| &a.node));
+        let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
+        all.extend(args);
         if let Some(small) = self.small(c, name, &type_args, &effs) {
             return self.call_small(c, name, &small, (type_args, effs), &all);
         }
@@ -2302,6 +2336,7 @@ impl FnGen {
         };
         match args.get(1) {
             Some(new) => self.take(c, new)?,
+            None if collection(&ty).is_some() => helpers::empty(c, self, &ty)?,
             None => self.case(c, "None", &ty, None)?,
         }
         let new = self.local(val);
@@ -2345,14 +2380,14 @@ impl FnGen {
         Ok(())
     }
 
-    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
-        if let Expr::Var(name) = callee
+    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &At<Expr>, args: &[&At<Expr>]) -> Gen {
+        if let Expr::Var(name) = &callee.node
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
             note(|| "call fn literal in place".into());
             return self.inline_closure(c, e, &f, args);
         }
-        if let Expr::Var(name) = callee {
+        if let Expr::Var(name) = &callee.node {
             let is_local = self.lookup(name).is_some();
             let is_global_var = c.globals.contains_key(name);
             if !is_local && !is_global_var {
@@ -2361,7 +2396,7 @@ impl FnGen {
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first().map(|a| &a.node));
+                    return self.case(c, name, &ty, args.first().copied());
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2386,12 +2421,12 @@ impl FnGen {
                 if **name == *crate::module::HOST {
                     return self.host(c, e, args);
                 }
-                let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
+                let args: Vec<&At<Expr>> = args.to_vec();
                 return self.builtin(c, e, name, &args);
             }
         }
         // A function value. A name's type is noted at the call.
-        let fty = match callee {
+        let fty = match &callee.node {
             Expr::Var(_) => self.concrete(
                 c.rec
                     .callees
@@ -2401,14 +2436,14 @@ impl FnGen {
             callee => self.ty(c, callee),
         };
         let (closure, func) = c.fn_types(&fty);
-        match callee {
+        match &callee.node {
             Expr::Var(name) => self.var(c, name, &fty)?,
-            callee => self.expr(c, callee)?,
+            _ => self.expr(c, callee)?,
         }
         let f = self.local(reference(closure));
         self.emit(I::LocalTee(f));
         // A function value lends what it is given.
-        let all: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
+        let all: Vec<&At<Expr>> = args.to_vec();
         let temps = self.args(c, &all, &[])?;
         self.emit(I::LocalGet(f));
         self.emit(I::StructGet {
@@ -2444,7 +2479,7 @@ impl FnGen {
         let owns: Vec<bool> = (0..args.len())
             .map(|i| *owns as u64 >> i.min(63) & 1 == 1)
             .collect();
-        let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
+        let args: Vec<&At<Expr>> = args.to_vec();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
         self.site(c, e)?;
@@ -2452,7 +2487,7 @@ impl FnGen {
     }
 
     /// `x?`: the value in a Some or Ok, or return the None or Err.
-    fn try_op(&mut self, c: &mut Compiler, inner: &Expr) -> Gen {
+    fn try_op(&mut self, c: &mut Compiler, inner: &At<Expr>) -> Gen {
         let ty = self.ty(c, inner);
         let Lowered::Enum { base, cases } = c.lower(&ty) else {
             return Err("? on something that is not an Option or Result".into());
@@ -2537,8 +2572,8 @@ impl FnGen {
     /// Whether a match on `subject` (or a `let` taking it apart) only
     /// looks, lending what it names: a field, a global or a lent variable.
     /// Otherwise it takes the value.
-    fn lends(&self, subject: &Expr) -> bool {
-        match subject {
+    fn lends(&self, subject: &At<Expr>) -> bool {
+        match &subject.node {
             Expr::Var(name) => !matches!(
                 self.lookup(name),
                 Some(Binding::Local(local)) if !self.lent.contains(&local)
@@ -2916,7 +2951,14 @@ impl FnGen {
         }
     }
 
-    fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
+    fn for_loop(
+        &mut self,
+        c: &mut Compiler,
+        e: &Expr,
+        name: &Rc<str>,
+        iter: &At<Expr>,
+        body: &Rc<Block>,
+    ) -> Gen {
         let ty = self.ty(c, iter);
         if let Ty::Iter(..) = ty {
             note(|| "for Iter".into());
@@ -3217,7 +3259,7 @@ impl FnGen {
 
     /// A call of the built-in `name` (the method-call form passes the
     /// receiver first): its arguments, then its compiled form.
-    fn builtin(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&Expr]) -> Gen {
+    fn builtin(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&At<Expr>]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
         let result = self.ty(c, e);
@@ -3239,7 +3281,7 @@ impl FnGen {
     /// for the caller to drop (with [`drop_all`](Self::drop_all)) once the
     /// call returns. What is taken or made for the call so far drops if a
     /// later argument leaves (with `?`, `return` or `break`).
-    fn args(&mut self, c: &mut Compiler, args: &[&Expr], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
+    fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
         if !tys.iter().any(|ty| c.checker.affine(ty)) {
             for arg in args {

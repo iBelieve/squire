@@ -61,12 +61,12 @@ pub fn Blocks<D>.has(self, start: Int, count: Int) -> Bool {
 /// A copy of block `number`, which is kept for the next time.
 pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
     if self.changed.contains_key(number) {
-        return Ok(bytes(self.changed[number]))
+        return Ok(self.changed[number])
     }
     if !self.kept.contains_key(number) {
         self.keep(number, self.read(start: number, count: 1)?)
     }
-    Ok(bytes(self.kept[number]))
+    Ok(self.kept[number])
 }
 
 /// Keep `data` as what the disk has in block `number`, in place of the block
@@ -85,7 +85,7 @@ fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil {
 pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str> {
     let number = START / self.size
     if self.changed.contains_key(number) {
-        return Ok(bytes(self.changed[number]))
+        return Ok(self.changed[number])
     }
     read_bytes(self.disk, start: number * self.size, count: self.size)
 }
@@ -150,7 +150,7 @@ pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str> {
 }
 
 fn Blocks<D>.send(self) -> Result<Nil, Str> {
-    let data = replace(self.queued, bytes(0))
+    let data = take(self.queued)
     if data.len() == 0 {
         return Ok(nil)
     }

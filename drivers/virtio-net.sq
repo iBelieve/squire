@@ -89,7 +89,7 @@ provide squire:ethernet/Link {
     }
 
     fn receive() -> Result<List<Bytes>, Str> {
-        Ok(replace(held, []) + arrived())
+        Ok(take(held) + arrived())
     }
 
     fn arrival(timeout_ns: U64) -> Result<Nil, Str> {

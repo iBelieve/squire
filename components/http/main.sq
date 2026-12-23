@@ -86,23 +86,23 @@ provide squire:net/Http {
     }
 
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Get, url: url, headers: list(headers), body: bytes(0) })
+        await Http.send(Request { method: Get, url: url, headers: headers, body: bytes(0) })
     }
 
     fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Post, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: Post, url: url, headers: headers, body: body })
     }
 
     fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Put, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: Put, url: url, headers: headers, body: body })
     }
 
     fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Patch, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: Patch, url: url, headers: headers, body: body })
     }
 
     fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Delete, url: url, headers: list(headers), body: bytes(0) })
+        await Http.send(Request { method: Delete, url: url, headers: headers, body: bytes(0) })
     }
 }
 
@@ -268,7 +268,7 @@ fn Incoming.next(self, end: U64) -> Result<Option<Bytes>, Str> {
 /// Read what comes next from the connection. If that was the end of the
 /// response, or an error, give the connection up.
 fn Incoming.receive(self) -> Result<Nil, Str> {
-    var held = replace(self.line, [])
+    var held = take(self.line)
     if held.len() == 0 {
         return Err(if self.is_reading { "another call is reading it" } else { "the response from {self.url.host} broke off before" })
     }
@@ -307,7 +307,7 @@ fn keep(own connection: Connection, url: Url, reader: ResponseReader) {
 fn Pool.take(self, url: Url) -> Option<Connection> {
     var found: Option<Connection> = None
     var is_found = false
-    var all = replace(self.kept, [])
+    var all = take(self.kept)
     var rest: List<Kept> = []
     while all.len() > 0 {
         let kept = all.pop()
@@ -327,7 +327,7 @@ fn Pool.take(self, url: Url) -> Option<Connection> {
 
 /// Keep a connection, and drop the oldest if that is one too many.
 fn Pool.keep(self, own kept: Kept) {
-    var all = reversed(replace(self.kept, []))
+    var all = reversed(take(self.kept))
     if all.len() == MAX_KEPT {
         let _ = all.pop()
     }
