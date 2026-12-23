@@ -93,7 +93,7 @@ test "a request says where it goes and who sends it" {
 
 test "a port of 443 is not named" {
     let url = Url.parse("https://squire.test")?
-    let text = Request { method: "GET", url: url, headers: [], body: bytes(0) }.head()?.utf8()?
+    let text = Request { method: "GET", url: url, headers: [], body: bytes(0) }.head()?.utf8().ok_or("the head is not text")?
     assert(text.starts_with("GET / HTTP/1.1\r\nHost: squire.test\r\n"), text)
 }
 

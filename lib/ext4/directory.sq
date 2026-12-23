@@ -357,21 +357,21 @@ test "entries go where there is room, and leave it to the one before them" {
     let block = first_block(inode: 12, parent: 2, size: 64)
     assert_eq(inode_of(block, name: bytes("."))?, Some(12))
     assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
-    let one = add(block: bytes(block), name: bytes("abcde"), 13, .File)??
+    let one = add(block: bytes(block), name: bytes("abcde"), 13, .File)?.ok_or("there is no room")?
     // The 24 bytes that are left take a name of up to 16.
     assert_eq(add(block: bytes(one), name: bytes("a name of 17 byte"), 14, .File)?, None)
-    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, .Folder)??
+    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, .Folder)?.ok_or("there is no room")?
     assert_eq(entries(two)?, [
         Entry { name: "abcde", inode: 13, kind: .File },
         Entry { name: "a name of 16 byt", inode: 14, kind: .Folder },
     ])
     assert_eq(add(block: bytes(two), name: bytes("x"), 15, .File)?, None)
-    let less = remove(block: bytes(two), name: bytes("abcde"))??
+    let less = remove(block: bytes(two), name: bytes("abcde"))?.ok_or("it is not there")?
     assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: .Folder }])
     assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
     assert(add(block: bytes(less), name: bytes("x"), 15, .File)? is Some(_), "the room is free again")
     // The first entry has none before it.
-    var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))??
+    var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))?.ok_or("it is not there")?
     assert_eq(entries(alone)?, [])
     let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, .File)?
     assert_eq(again, None)

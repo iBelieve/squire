@@ -398,10 +398,6 @@ mod tests {
             "",
             "print(half(2))",
             "assert_eq(half(4)?, 2)",
-            "assert_eq([1, 2].first()?, 1)",
-            "let nested: Result<Option<Int>, Str> = Ok(Some(3))\nassert_eq(nested??, 3)",
-            // In a closure, it returns from that.
-            "assert_eq([[1], []].iter().map(fn(xs) { Some(xs.first()? + 1) }).to_list(), [Some(2), None])",
             "assert_eq([Some(\"a\")], [Some(\"a\")])",
             "assert_eq(P { x: 1, name: \"a\" }, P { x: 1, name: \"a\" })",
             "assert_eq(await at_once([fn() { await yield_now(); 1 }, fn() { 2 }]), [1, 2])",
@@ -413,19 +409,6 @@ mod tests {
             "FAIL  :7: t\n      assert: got [\"1\"], want [\"2\"]\n      it printed:\n        a\n        b"
         );
         assert_eq!(one(code, "\nprint(half(3)?)"), "FAIL  :7: t\n      odd: 3");
-        let none = "fn first(xs: List<Int>) -> Option<Int> {\n    xs.first()\n}";
-        for (body, line) in [
-            ("\nprint(first([])?)", 6),
-            ("let x = first([1])?\nlet y = first([])?\nprint(x + y)", 6),
-            (
-                "await yield_now()\nfor xs in [[1], []] {\n    let _ = first(xs)?\n}",
-                7,
-            ),
-            ("let _ = first([1])? + first(\n    [],\n)?", 5),
-        ] {
-            let failed = format!("FAIL  :{line}: t\n      ? on a None");
-            assert_eq!(one(none, body), failed, "{body}");
-        }
     }
 
     #[test]
@@ -1085,23 +1068,13 @@ mod tests {
         let shown = one(code, "let _r = R { name: \"local\" }\nprint(global.name)");
         assert_eq!(shown, "ok    : t");
         // `?` leaves the test as `return` does: what it holds is dropped.
-        let code = format!(
-            "{code}\nfn bad() -> Result<Int, Str> {{ Err(\"bad\") }}\nfn none() -> Option<Int> {{ None }}"
-        );
-        for (body, why) in [
-            ("let _r = R { name: \"local\" }\nlet _ = bad()?", "bad\n"),
-            ("let _r = R { name: \"local\" }\nlet _ = none()?", "? on a None\n"),
-            (
-                "for i in 0..3 {\n    let _r = R { name: \"{i}\" }\n    print(bad()?)\n}",
-                "bad\n",
-            ),
-            (
-                "for i in 0..3 {\n    let _r = R { name: \"{i}\" }\n    print(none()?)\n}",
-                "? on a None\n",
-            ),
+        let code = format!("{code}\nfn bad() -> Result<Int, Str> {{ Err(\"bad\") }}");
+        for body in [
+            "let _r = R { name: \"local\" }\nlet _ = bad()?",
+            "for i in 0..3 {\n    let _r = R { name: \"{i}\" }\n    print(bad()?)\n}",
         ] {
             let shown = one(&code, body);
-            assert!(shown.contains(why) && shown.contains("drop "), "{shown}");
+            assert!(shown.contains("bad\n") && shown.contains("drop "), "{shown}");
             assert!(!shown.contains("differ"), "{shown}");
         }
     }

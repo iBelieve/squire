@@ -321,7 +321,7 @@ test "attributes go in the inode, and in a block if they do not fit" {
     assert_eq(none, None)
     let (rest, block) = laid_out([small, large, access, empty], room: 64, size: 1024)?
     assert_eq(in_inode(rest)?, [small, access])
-    assert_eq(in_block(block?)?, [large, empty])
+    assert_eq(in_block(block.ok_or("they take no block")?)?, [large, empty])
     assert_eq(laid_out([large], room: 0, size: 128), Err("the file has more attributes than fit in a block"))
     assert_eq(laid_out([], room: 96, size: 1024)?, (bytes(96), None))
 }

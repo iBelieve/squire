@@ -272,7 +272,7 @@ test "a component's error stays on its line, and is cut" {
     assert_eq(end_of("a", Ok(nil), false), End { line: "a finished", is_failure: false })
     assert_eq(end_of("a", Err("x\r\nFiles> ls"), false).line, "a failed: x??Files> ls")
     assert_eq(end_of("a", Err("trapped"), true).line, "stopped a")
-    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { 'x' }).to_list()).utf8()?
+    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { 'x' }).to_list()).utf8().ok_or("not text")?
     assert_eq(end_of("a", Err(long), false).line.byte_len(), "a failed: ".byte_len() + MAX_ERROR)
 }
 

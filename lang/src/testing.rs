@@ -11,8 +11,7 @@
 //!
 //! A test passes if its body runs to the end. It fails if anything in it
 //! does: an `assert` or `assert_eq`, an index out of range, or `?` on an
-//! `Err` or a `None` (so `items.first()?` is the first item, which there
-//! has to be). It can call everything its file can, private or not, and can
+//! `Err`. It can call everything its file can, private or not, and can
 //! `await`. Tests are checked with the file (`squire check` too), but are
 //! no part of what it builds to, and do not count as uses of an interface
 //! its `use` lines name. `squire test` runs them; in the REPL, one runs as

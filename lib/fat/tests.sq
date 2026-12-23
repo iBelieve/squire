@@ -159,7 +159,7 @@ test "files are saved, replaced and removed" {
         assert_eq(read(again, "/A.TXT")?, Some(data_of(1300)))
         assert_eq(read(again, "/a LONG name.txt")?, Some(bytes("hello")))
         assert_eq(read(again, "/empty")?, Some(bytes(0)))
-        assert_eq(again.find("/a.txt")??.modified, 1_000_000_000)
+        assert_eq(again.find("/a.txt")?.ok_or("there is no /a.txt")?.modified, 1_000_000_000)
         assert_eq(again.find("/a.txt/b")?, None)
 
         // Into clusters that are not next to each other.
@@ -167,7 +167,7 @@ test "files are saved, replaced and removed" {
         volume.save("/b", data_of(5000))?
         volume.save("/A long name.txt", data_of(600))?
         assert_eq(read(volume, "/b")?, Some(data_of(5000)))
-        let b = volume.find("/b")??
+        let b = volume.find("/b")?.ok_or("there is no /b")?
         assert_eq(volume.read(b, start: 1000, count: 50)?, data_of(1050)[1000..1050])
         assert_eq(volume.read(b, start: 4990, count: 50)?, data_of(5000)[4990..5000])
         assert_eq(read(volume, "/a long name.txt")?, Some(data_of(600)))
@@ -235,9 +235,9 @@ test "what cannot be done says why" {
     assert_eq(volume.save("/b", bytes(1)), Err("'/b' is a folder"))
     assert_eq(volume.create_folder("/b"), Err("there is something named 'b' already"))
     assert(volume.save("/a?", bytes(1)) is Err(_), "a name has a ?")
-    let folder = volume.find("/b")??
+    let folder = volume.find("/b")?.ok_or("there is no /b")?
     assert_eq(volume.read(folder, start: 0, count: 1), Err("'b' is not a file"))
-    let file = volume.find("/a")??
+    let file = volume.find("/a")?.ok_or("there is no /a")?
     assert(volume.list(file) is Err(_), "a file has files")
     assert_eq(volume.read(file, start: -1, count: 1), Err("a read is of 0 to 1048576 bytes of a file, not 1 from -1"))
 
@@ -280,7 +280,7 @@ test "a FAT12 folder grows from the cluster whose entry is in two sectors" {
     // The next cluster is 341, whose entry starts at byte 511.
     volume.save("/large", bytes((341 - 2) * SECTOR))?
     volume.create_folder("/folder")?
-    assert_eq(volume.find("/folder")??.cluster, 341)
+    assert_eq(volume.find("/folder")?.ok_or("there is no /folder")?.cluster, 341)
     for i in 0..10 {
         volume.save("/folder/a long name {i}", bytes(1))?
     }
@@ -293,8 +293,8 @@ test "a damaged disk gives errors" {
         let volume = Volume.open_to_write(disk)?
         volume.create_folder("/folder")?
         volume.save("/file", bytes(3 * SECTOR))?
-        let folder = volume.find("/folder")??.cluster
-        let file = volume.find("/file")??.cluster
+        let folder = volume.find("/folder")?.ok_or("there is no /folder")?.cluster
+        let file = volume.find("/file")?.ok_or("there is no /file")?.cluster
         let at = if bits == 32 { TABLE_32 } else { TABLE }
         fn damaged(entry: Int, value: Int) -> Volume<Memory> {
             let copy = disk.copy(-1)
