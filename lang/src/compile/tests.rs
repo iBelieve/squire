@@ -3333,6 +3333,33 @@ fn lists_of_equal_items_are_filled_at_once() {
     assert!(has(own, "List.repeat"));
 }
 
+/// How many calls of function values the module's code holds.
+fn calls_of_values(wasm: &[u8]) -> usize {
+    use wasmparser::{Operator, Parser, Payload};
+    let payloads = Parser::new(0).parse_all(wasm);
+    let bodies = payloads.filter_map(|payload| match payload.expect("the module parses") {
+        Payload::CodeSectionEntry(body) => Some(body),
+        _ => None,
+    });
+    bodies
+        .flat_map(|body| body.get_operators_reader().expect("code").into_iter())
+        .filter(|op| matches!(op, Ok(Operator::CallRef { .. })))
+        .count()
+}
+
+#[test]
+fn a_named_function_is_called_as_itself_in_a_loop() {
+    let calls = |f: &str| {
+        let source = format!(
+            "record P {{ x: Int }}\nfn P.size(self) -> Int {{ self.x }}\nfn size(p: P) -> Int {{ p.x }}\n\
+             print([P {{ x: 1 }}].iter().map({f}).filter(fn(n) {{ n > 0 }}).sum())"
+        );
+        calls_of_values(&super::module(&source).unwrap())
+    };
+    let written_out = calls("fn(p) { p.size() }");
+    assert_eq!((calls("P.size"), calls("size")), (written_out, written_out));
+}
+
 #[test]
 fn a_message_is_made_only_where_it_is_used() {
     // Making this one fails, so that it was made shows.
@@ -4742,6 +4769,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
             "hi! x  | q",
             "true true false",
+            r#"[Point { x: 4, y: 5 }] ["circle 2", "circle 3"]"#,
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",

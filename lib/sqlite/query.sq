@@ -74,7 +74,7 @@ pub fn Query.new(select: Select, table: Table, given: Given) -> Result<Query, St
         table: table,
         names: outputs.names,
         outputs: bounds.iter().map(fn(b) { b.code }).to_list(),
-        collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
+        collations: bounds.iter().map(Bound.collation).to_list(),
         distinct: select.distinct,
         filter: filter,
         rowid: filter.and_then(fn(code) { rowid_in(code, table) }),

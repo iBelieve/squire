@@ -50,3 +50,19 @@ Err("1: a1 of 2") changed
 Err("2: a2 of 2") changed
 1
 error: assert: the port of none is 0
+---
+Some(Point { x: 3, y: 4 }) None
+[Some(Point { x: 3, y: 4 }), None, Some(Point { x: 1, y: 2 })]
+[25, 5] ["<3 4>", "<1 2>"] ["<3 4>!", "<1 2>!"]
+Point { x: 5, y: 8 }
+4
+["<3 4>+<1 2>", ""] [1, 2] Some(Box { held: "a" })
+20 ['1', '2'] [4, 8]
+size 25
+sum 7
+---
+[Some(4), None] Some(4)
+Some(Ok(Head { kind: 1, size: 2 })) [bytes([0x01, 0x00, 0x02, 0x00])]
+closing notes
+notes!
+error: Int.part requires self > 0, but self is 0

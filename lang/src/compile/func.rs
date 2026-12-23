@@ -58,6 +58,9 @@ pub(super) enum Binding {
     /// A function literal passed to code compiled into its caller: its
     /// value is in a local, and a call of it is its code (see [`iter`]).
     Closure(Rc<iter::ClosureArg>),
+    /// The function of this name passed to code compiled into its caller:
+    /// its value is in the local, and a call of it is one of the function.
+    Function(Rc<str>, u32),
     /// Always this number.
     Constant(I<'static>),
     /// Code that makes the value, once it is needed (see [`small`]).
@@ -468,6 +471,7 @@ impl FnGen {
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+            Binding::Function(_, value) => self.emit(I::LocalGet(value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
@@ -519,7 +523,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
-            Binding::Iter(_) | Binding::Closure(_) => {}
+            Binding::Iter(_) | Binding::Closure(_) | Binding::Function(..) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -845,6 +849,7 @@ impl FnGen {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
+                Binding::Function(_, value) => self.local_type(*value),
                 Binding::Iter(_) => ValType::I32,
                 Binding::Constant(_) | Binding::Late(_) => {
                     unreachable!("code compiled in place makes no function")
@@ -876,13 +881,15 @@ impl FnGen {
             bindings.push((
                 name.clone(),
                 match binding {
-                    Binding::Local(_) | Binding::Iter(_) | Binding::Closure(_) | Binding::Captured { .. } => {
-                        Binding::Captured {
-                            local: env_local,
-                            env,
-                            field,
-                        }
-                    }
+                    Binding::Local(_)
+                    | Binding::Iter(_)
+                    | Binding::Closure(_)
+                    | Binding::Function(..)
+                    | Binding::Captured { .. } => Binding::Captured {
+                        local: env_local,
+                        env,
+                        field,
+                    },
                     Binding::Constant(_) | Binding::Late(_) => {
                         unreachable!("code compiled in place makes no function")
                     }
@@ -912,6 +919,7 @@ impl FnGen {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+                Binding::Function(_, value) => self.emit(I::LocalGet(value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
                 | Binding::CapturedBox {
@@ -2606,6 +2614,11 @@ impl FnGen {
         {
             note(|| "call fn literal in place".into());
             return self.inline_closure(c, e, &f, args);
+        }
+        if let Expr::Var(name) = &callee.node
+            && let Some(Binding::Function(f, _)) = self.lookup(name)
+        {
+            return self.call_global(c, e, &f, None, args);
         }
         if let Expr::Var(name) = &callee.node {
             let is_local = self.lookup(name).is_some();
