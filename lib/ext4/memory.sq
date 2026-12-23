@@ -1,11 +1,12 @@
 // A small disk in memory with an empty file system, for the tests of this
 // library and of the programs that use it: two groups of 256 blocks of 1 KiB,
 // a journal and a root folder.
-use @/checksum/{NOTHING, crc32c, file_seed, sum_without}
+use @/checksum/{file_seed, sum_without}
 use @/directory/{TAIL, first_block, with_tail}
 use @/extents/leaf
 use @/inode/{new_inode, sealed}
 use @/superblock/{START, recovering}
+use crc/{NO_CRC32C, crc32c}
 use disk/{Disk, SECTOR}
 
 /// The size of its blocks, and how many it and each of its groups has.
@@ -136,7 +137,7 @@ fn with_checksums(own data: Bytes) -> Bytes {
     data.set_le(START + 0x64, data.u32_le(START + 0x64) | 0x400)
     data[START + 0x174] = 1
     data[START + 0x175] = 1
-    let seed = crc32c(NOTHING, data[START + 0x68..START + 0x78])
+    let seed = crc32c(NO_CRC32C, data[START + 0x68..START + 0x78])
 
     // The second group's maps are not there.
     data.set_le(2 * BLOCK + WIDE_SIZE + 0x12, u16(0x3))

@@ -1,0 +1,4 @@
+// Compression, as in gzip, zip and PNG: see lib.sq.
+package: "squire:deflate@0.1.0"
+
+library crc { path: "../crc" }

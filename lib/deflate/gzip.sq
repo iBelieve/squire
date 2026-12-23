@@ -1,0 +1,378 @@
+// The gzip format (RFC 1952): a header, compressed data, and a checksum and
+// the size of what it was. A file can have several of these in a row, which
+// stand for all their data together.
+use @/deflate/Deflater
+use @/inflate/Inflater
+use crc/{NO_CRC32, crc32_after}
+
+/// The first bytes of a file, and the only method there is.
+let MAGIC = bytes([u8(0x1f), 0x8b, 8])
+
+/// What a header can have after its first 10 bytes, as bits of its flags.
+let HAS_SUM = 2
+let HAS_EXTRA = 4
+let HAS_NAME = 8
+let HAS_COMMENT = 16
+let UNKNOWN = 0xe0
+
+/// What comes next.
+enum Next {
+    /// The first 10 bytes of a header, and then what its flags say, in the
+    /// order it is here.
+    Header,
+    ExtraSize,
+    Extra(Int),
+    Name,
+    Comment,
+    HeaderSum,
+    Data,
+    /// The checksum and the size of the data.
+    Sums,
+    /// Another header, zeros that fill up a tape's block, or nothing.
+    End,
+}
+
+/// Decompresses a gzip file that comes in parts:
+///
+///     let reader = GzipReader()
+///     while let Some(part) = file.read()? {
+///         reader.add(part)
+///         while let Some(out) = reader.next()? {
+///             ..
+///         }
+///     }
+///     reader.finish()?
+///
+/// Damage is only noticed at the end of the data, and a file that ends too
+/// soon by `finish`: until then, what came out may be wrong.
+pub class GzipReader {
+    body: Inflater,
+    var next: Next,
+    var flags: Int,
+    /// The checksum of the header so far, or of the data, and its size.
+    var sum: U32,
+    var size: Int,
+}
+
+pub fn GzipReader.new() -> GzipReader {
+    GzipReader { body: Inflater(), next: .Header, flags: 0, sum: NO_CRC32, size: 0 }
+}
+
+/// Add the next part of the file.
+pub fn GzipReader.add(self, part: Bytes) {
+    self.body.input.add(part)
+}
+
+/// Some more of the decompressed data, less than 100 KiB, or None if that
+/// takes more of the file.
+pub fn GzipReader.next(self) -> Result<Option<Bytes>, Str> {
+    while true {
+        if self.next is .Data {
+            if let Some(out) = self.body.next()? {
+                self.sum = crc32_after(self.sum, out)
+                self.size += out.len()
+                return Ok(Some(out))
+            }
+            if !self.body.is_done() {
+                return Ok(None)
+            }
+            self.body.restart()
+            self.body.input.align()
+            self.next = .Sums
+        }
+        match self.read_next()? {
+            Some(next) => { self.next = next }
+            None => return Ok(None),
+        }
+    }
+}
+
+/// An error unless the whole file came.
+pub fn GzipReader.finish(self) -> Result<Nil, Str> {
+    if self.next is .End { Ok(nil) } else { Err("the gzip data ends too soon") }
+}
+
+/// Read the part that comes next, which is not data: what comes after it, or
+/// None if not all of it is there.
+fn GzipReader.read_next(self) -> Result<Option<Next>, Str> {
+    Ok(match self.next {
+        .Header => match self.take(10) {
+            Some(header) => Some(self.read_header(header)?),
+            None => None,
+        },
+        .ExtraSize => self.take(2).map(fn(size) { Next.Extra(int(size.u16_le(0))) }),
+        .Extra(size) => self.take(size).map(fn(_) { self.after(HAS_EXTRA) }),
+        .Name => self.skip_text().map(fn(_) { self.after(HAS_NAME) }),
+        .Comment => self.skip_text().map(fn(_) { self.after(HAS_COMMENT) }),
+        .HeaderSum => {
+            let sum = int(self.sum) & 0xffff
+            match self.take(2) {
+                Some(sent) if int(sent.u16_le(0)) != sum => return Err("the gzip data's header is damaged"),
+                Some(_) => Some(self.after(HAS_SUM)),
+                None => None,
+            }
+        }
+        .Data => None,
+        .Sums => {
+            let sum = self.sum
+            match self.take(8) {
+                // Of the size, there are only the lowest 32 bits.
+                Some(sent) if sent.u32_le(0) != sum || int(sent.u32_le(4)) != self.size & 0xffff_ffff => {
+                    return Err("the gzip data is damaged: its checksum or size is not right")
+                }
+                Some(_) => Some(.End),
+                None => None,
+            }
+        }
+        .End => {
+            let input = self.body.input
+            while input.left() > 0 && input.data[input.at] == 0 {
+                let _ = input.take_bytes(1)
+            }
+            self.sum = NO_CRC32
+            if input.left() > 0 { Some(.Header) } else { None }
+        }
+    })
+}
+
+/// The next `n` bytes, if they are all there.
+fn GzipReader.take(self, n: Int) -> Option<Bytes>
+    requires n >= 0
+{
+    let input = self.body.input
+    if input.left() < n {
+        return None
+    }
+    let taken = input.take_bytes(n)
+    self.sum = crc32_after(self.sum, taken)
+    Some(taken)
+}
+
+/// Go past a text and the zero that ends it, or as much of it as is there.
+fn GzipReader.skip_text(self) -> Option<Nil> {
+    let input = self.body.input
+    let start = input.at
+    var end = start
+    while end < input.data.len() && input.data[end] != 0 {
+        end += 1
+    }
+    let ends = end < input.data.len()
+    let _ = self.take(end - start + if ends { 1 } else { 0 })
+    if ends { Some(nil) } else { None }
+}
+
+fn GzipReader.read_header(self, header: Bytes) -> Result<Next, Str>
+    requires header.len() == 10
+{
+    if header[0..2] != MAGIC[0..2] {
+        return Err("this is not gzip data")
+    }
+    self.flags = int(header[3])
+    if header[2] != MAGIC[2] || self.flags & UNKNOWN != 0 {
+        return Err("the gzip data is of a kind that is not known")
+    }
+    // The rest says when, by which program and on which system it was made.
+    Ok(self.after(0))
+}
+
+/// What comes after the part of the header with the flag `part`.
+fn GzipReader.after(self, part: Int) -> Next {
+    // The parts come in the order of their flags, but for the checksum.
+    let has = fn(flag) { flag > part && part != HAS_SUM && self.flags & flag != 0 }
+    if has(HAS_EXTRA) {
+        .ExtraSize
+    } else if has(HAS_NAME) {
+        .Name
+    } else if has(HAS_COMMENT) {
+        .Comment
+    } else if part != HAS_SUM && self.flags & HAS_SUM != 0 {
+        .HeaderSum
+    } else {
+        self.sum = NO_CRC32
+        self.size = 0
+        .Data
+    }
+}
+
+/// The header of what `GzipWriter` makes: no name and no time, and made on a
+/// system that the format has no number for.
+let HEADER = MAGIC + bytes([u8(0), 0, 0, 0, 0, 0, 255])
+
+record Sums le { sum: U32 at 0, size: U32 at 4 }
+
+/// Compresses data that comes in parts to a gzip file:
+///
+///     let writer = GzipWriter()
+///     while let Some(part) = file.read()? {
+///         writer.add(part)
+///         while let Some(out) = writer.next() {
+///             ..
+///         }
+///     }
+///     writer.finish()
+///     while let Some(out) = writer.next() {
+///         ..
+///     }
+pub class GzipWriter {
+    body: Deflater,
+    /// What is done of the file and not given yet.
+    var ready: Bytes,
+    /// The checksum and the size of the data.
+    var sum: U32,
+    var size: Int,
+    var is_done: Bool,
+}
+
+pub fn GzipWriter.new() -> GzipWriter {
+    GzipWriter { body: Deflater(), ready: bytes(HEADER), sum: NO_CRC32, size: 0, is_done: false }
+}
+
+/// Add the next part of the data.
+pub fn GzipWriter.add(self, part: Bytes)
+    requires !self.body.finished
+{
+    self.body.add(part)
+    self.sum = crc32_after(self.sum, part)
+    self.size += part.len()
+}
+
+/// Say that all of the data came.
+pub fn GzipWriter.finish(self) {
+    self.body.finish()
+}
+
+/// Some more of the file, or None if that takes more of the data, or all of
+/// it came out.
+pub fn GzipWriter.next(self) -> Option<Bytes> {
+    if self.ready.len() > 0 {
+        return Some(take(self.ready))
+    }
+    if let Some(out) = self.body.next() {
+        return Some(out)
+    }
+    if self.is_done || !self.body.is_done {
+        return None
+    }
+    self.is_done = true
+    Some(Sums { sum: self.sum, size: u32(self.size & 0xffff_ffff) }.to_bytes())
+}
+
+/// For the tests: `data` through a writer or a reader, in parts of `size`
+/// bytes.
+pub fn compressed(data: Bytes, size: Int) -> Bytes {
+    let writer = GzipWriter()
+    var out = bytes(0)
+    for part in data.chunks(size) {
+        writer.add(part)
+        while let Some(more) = writer.next() {
+            out.push_bytes(more)
+        }
+    }
+    writer.finish()
+    while let Some(more) = writer.next() {
+        out.push_bytes(more)
+    }
+    out
+}
+
+fn decompressed(file: Bytes, size: Int) -> Result<Bytes, Str> {
+    let reader = GzipReader()
+    var out = bytes(0)
+    for part in file.chunks(size) {
+        reader.add(part)
+        while let Some(more) = reader.next()? {
+            out.push_bytes(more)
+        }
+    }
+    reader.finish()?
+    Ok(out)
+}
+
+/// Data of `size` bytes with `kinds` different ones, that repeats some of
+/// itself.
+fn sample(size: Int, kinds: Int) -> Bytes {
+    var data = bytes(0)
+    var random = u32(1)
+    while data.len() < size {
+        random = random.wrapping_mul(0x915f_77f5).wrapping_add(12345)
+        let n = int(random >> 8)
+        if n % 8 == 0 && data.len() > 0 {
+            let from = data.len() - 1 - n / 8 % data.len()
+            for i in from..from + n / 2048 % 300 {
+                data.push(data[i])
+            }
+        }
+        data.push(u8(n / 64 % kinds))
+    }
+    data[0..size]
+}
+
+/// Fails unless each sample comes back.
+fn check_samples(samples: List<(Int, Int)>) -> Result<Nil, Str> {
+    for (size, kinds) in samples {
+        let data = sample(size, kinds)
+        assert_eq(decompressed(compressed(data, 487), 487)?, data)
+    }
+    Ok(nil)
+}
+
+test "small files come back" {
+    check_samples([(0, 1), (1, 1), (5, 256)])?
+}
+
+test "files of few different bytes come back" {
+    check_samples([(3000, 1), (2000, 4)])?
+}
+
+test "files of many different bytes come back" {
+    check_samples([(2000, 60), (2000, 256)])?
+}
+
+/// `TEXT` as the program gzip has it: with everything a header can have, and
+/// then zeros and the same file with a short header.
+let TEXT = "to be or not to be, that is the question"
+let FILES = "1f8b081e00000000000303006162636e616d65006120636f6d6d656e7400e3f72bc957484a55c82f52c8cb2f5128017174144a32124b14328b8174aa4261696a7149667e1e00454ae21c2800000000000000001f8b08000000000002ff2bc957484a55c82f52c8cb2f5128017174144a32124b14328b8174aa4261696a7149667e1e00454ae21c28000000"
+
+/// For the tests: the Bytes that `text` has in hexadecimal digits.
+pub fn from_hex(text: Str) -> Bytes {
+    var out = bytes(0)
+    for pair in bytes(text).chunks(2) {
+        let digits = pair.iter().map(fn(c) { if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 } })
+        out.push(u8(digits.reduce(0, fn(sum, digit) { sum * 16 + digit })))
+    }
+    out
+}
+
+test "files made by gzip, however they are cut" {
+    let files = from_hex(FILES)
+    for size in [1, 7, files.len()] {
+        assert_eq(decompressed(files, size)?.utf8(), Some(TEXT + TEXT))
+    }
+    let writer = GzipWriter()
+    writer.add(bytes(TEXT))
+    writer.finish()
+    let _ = writer.next()
+    let _ = writer.next()
+    assert_eq(writer.next(), Some(files[files.len() - 8..files.len()]))
+    assert_eq(writer.next(), None)
+}
+
+test "damaged files are errors" {
+    let files = from_hex(FILES)
+    for (at, why) in [
+        (0, "this is not gzip data"),
+        (1, "this is not gzip data"),
+        (2, "the gzip data is of a kind that is not known"),
+        (12, "the gzip data's header is damaged"),
+        (35, "the gzip data is damaged: its checksum or size is not right"),
+        (72, "the gzip data is damaged: its checksum or size is not right"),
+        (files.len() - 1, "the gzip data is damaged: its checksum or size is not right"),
+    ] {
+        var damaged = bytes(files)
+        damaged[at] ^= 0x80
+        assert_eq(decompressed(damaged, 1000), Err(why))
+    }
+    for size in [0, 9, 11, 14, 17, 27, 30, 50, 75, 90] {
+        assert_eq(decompressed(files[0..size], 1000), Err("the gzip data ends too soon"))
+    }
+}

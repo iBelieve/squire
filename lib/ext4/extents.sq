@@ -5,7 +5,7 @@
 // they start at. The root is in the inode, the other nodes have a block
 // each.
 use @/blocks/Blocks
-use @/checksum/crc32c
+use crc/crc32c
 use disk/Disk
 
 /// A run of a file's blocks: where it starts on the disk, or None if it is

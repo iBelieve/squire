@@ -1,0 +1,9 @@
+// Compression with DEFLATE, which gzip, zip files, PNG and HTTP use. All of it
+// works on data that comes in parts, and holds little of it at a time: a part
+// goes in with `add`, and what is done comes out of `next` until it gives
+// None. `GzipReader` and `GzipWriter` are for gzip files, and show how.
+// `Inflater` and `Deflater` are for the compressed data in other formats.
+pub use @/bits/BitReader
+pub use @/deflate/Deflater
+pub use @/gzip/{GzipReader, GzipWriter}
+pub use @/inflate/Inflater

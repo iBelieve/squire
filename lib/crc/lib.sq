@@ -1,0 +1,93 @@
+// The checksums called CRC, 32 bits long: they say nearly always whether data
+// is as it was written. They do not stop anybody from changing it on purpose.
+//
+//     crc32(data)
+//
+// or of data that comes in parts:
+//
+//     var sum = NO_CRC32
+//     sum = crc32_after(sum, part)
+
+/// What each of 8 bytes adds to the checksum of the bytes after them: 256
+/// numbers for the last of the 8, then as many for the one before it, ...
+/// `polynomial` has its lowest bit first.
+fn tables(polynomial: U32) -> List<U32> {
+    var all = []
+    for byte in 0..256 {
+        var sum = u32(byte)
+        for _ in 0..8 {
+            sum = sum >> 1 ^ if sum & 1 != 0 { polynomial } else { 0 }
+        }
+        all.push(sum)
+    }
+    for i in 256..8 * 256 {
+        let before = all[i - 256]
+        all.push(before >> 8 ^ all[int(before & 0xff)])
+    }
+    all
+}
+
+/// The checksum of what `start` is the checksum of, and `data`, both of them
+/// not inverted.
+fn sum_of(data: Bytes, start: U32, tables: List<U32>) -> U32 {
+    let end = data.len()
+    var sum = start
+    var at = 0
+    while at + 8 <= end {
+        let a = data.u32_le(at) ^ sum
+        let b = data.u32_le(at + 4)
+        sum = tables[int(a & 0xff | 0x700)] ^ tables[int(a >> 8 & 0xff | 0x600)] ^
+            tables[int(a >> 16 & 0xff | 0x500)] ^ tables[int(a >> 24 | 0x400)] ^
+            tables[int(b & 0xff | 0x300)] ^ tables[int(b >> 8 & 0xff | 0x200)] ^
+            tables[int(b >> 16 & 0xff | 0x100)] ^ tables[int(b >> 24)]
+        at += 8
+    }
+    while at < end {
+        sum = sum >> 8 ^ tables[int((sum ^ u32(data[at])) & 0xff)]
+        at += 1
+    }
+    sum
+}
+
+let CRC32: List<U32> = tables(0xedb8_8320)
+
+let CRC32C: List<U32> = tables(0x82f6_3b78)
+
+/// The CRC-32 of no data.
+pub let NO_CRC32 = u32(0)
+
+/// The CRC-32 of `data`, as in Ethernet, gzip, PNG and GPT.
+pub fn crc32(data: Bytes) -> U32 {
+    crc32_after(NO_CRC32, data)
+}
+
+/// The CRC-32 of what `before` is the CRC-32 of, and `data` after it.
+pub fn crc32_after(before: U32, data: Bytes) -> U32 {
+    !sum_of(data, !before, CRC32)
+}
+
+/// The CRC-32C of no data, as `crc32c` has it.
+pub let NO_CRC32C = u32(0xffff_ffff)
+
+/// The CRC-32C, as in ext4 and iSCSI, of what `start` is the CRC-32C of, and
+/// `data`. It is not inverted at the end as most uses of it are: ext4 goes on
+/// from it as it is.
+pub fn crc32c(start: U32, data: Bytes) -> U32 {
+    sum_of(data, start, CRC32C)
+}
+
+test "the check values that every description of them has" {
+    assert_eq(crc32(bytes("123456789")), 0xcbf4_3926)
+    assert_eq(crc32(bytes(0)), NO_CRC32)
+    assert_eq(!crc32c(NO_CRC32C, bytes("123456789")), 0xe306_9283)
+    assert_eq(crc32c(NO_CRC32C, bytes(0)), NO_CRC32C)
+}
+
+test "parts of any size give the checksum of the whole" {
+    let text = bytes("a text that is longer than two times eight bytes")
+    for i in 0..text.len() {
+        let (start, end) = (text[0..i], text[i..text.len()])
+        assert_eq(crc32_after(crc32(start), end), crc32(text))
+        assert_eq(crc32c(crc32c(NO_CRC32C, start), end), crc32c(NO_CRC32C, text))
+    }
+}

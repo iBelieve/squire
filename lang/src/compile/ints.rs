@@ -127,8 +127,24 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
                     return Ok(());
                 }
             }
+            // Checked right here, as data is often shifted bit by bit. The
+            // function is only called to fail: it says why.
             let func = shift(c, op, width, by)?;
+            let [a, b] = [0, 1].map(|n| f.scratch(ValType::I64, n));
+            f.emit(I::LocalSet(b));
+            f.emit(I::LocalSet(a));
+            f.emit(I::LocalGet(b));
+            f.emit(I::I64Const(i64::from(width.bits())));
+            f.emit(I::I64GeU);
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(a));
+            f.emit(I::LocalGet(b));
             f.emit(I::Call(func));
+            f.emit(I::Drop);
+            f.close();
+            f.emit(I::LocalGet(a));
+            f.emit(I::LocalGet(b));
+            shift_bits(f, op, width);
         }
         Same | NotSame => return Err(format!("{op} is for objects, not integers")),
     }

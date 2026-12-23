@@ -2,7 +2,8 @@
 // They are in the rest of its inode, and in a block of their own when they
 // do not all fit there. In both, entries with the names come first, up to
 // four zero bytes, and say where their values are.
-use @/checksum/{crc32c, sum_without}
+use @/checksum/sum_without
+use crc/crc32c
 
 /// An extended attribute, such as `user.squire.labels`.
 pub record Attribute {

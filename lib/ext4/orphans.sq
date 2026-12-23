@@ -5,9 +5,9 @@
 // transactions. Linux writes these down, in one of two places: a list that
 // starts in the superblock and goes on in the files' inodes, or a file of its
 // own, the orphan file. This library makes none, but finishes what Linux left.
-use @/checksum/crc32c
 use @/inode/Inode
 use @/volume/Volume
+use crc/crc32c
 
 /// What each block of the orphan file ends with: this number, and the block's
 /// checksum. Before them it has inodes' numbers, or zeros.

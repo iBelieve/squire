@@ -1,0 +1,116 @@
+// Picks how long the code of each symbol is, so that data takes the fewest
+// bits (Huffman's algorithm).
+use @/codes/{MAX_BITS, unused, zeros}
+
+/// The lengths of codes of up to `most` bits, for symbols that are in the
+/// data as many times as `counts` says. Those that are not get none, but
+/// there are always at least two codes: some programs refuse fewer.
+pub fn lengths_of(counts: List<Int>, most: Int) -> Bytes
+    requires 1 <= most && most <= MAX_BITS && counts.len() >= 2 && counts.len() <= 1 << most
+    ensures result.len() == counts.len()
+{
+    // The symbols with a code, the rarest first.
+    var found = []
+    for (symbol, count) in counts.iter().enumerate() {
+        if count > 0 {
+            found.push((count, symbol))
+        }
+    }
+    for symbol in 0..2 {
+        if found.len() < 2 && counts[symbol] == 0 {
+            found.push((1, symbol))
+        }
+    }
+    let used = found.sort()
+    var numbers = counts_of(depths(used.iter().map(fn(one) { one.0 }).to_list()), most)
+    // The rarest get the longest.
+    var lengths = bytes(counts.len())
+    var length = most
+    for (_, symbol) in used {
+        while numbers[length] == 0 {
+            length -= 1
+        }
+        numbers[length] -= 1
+        lengths[symbol] = u8(length)
+    }
+    lengths
+}
+
+/// How deep in Huffman's tree the symbols are that come `weights` times,
+/// which are in order. The two rarest things are put together into one, until
+/// all are.
+fn depths(weights: List<Int>) -> List<Int> {
+    let leaves = weights.len()
+    // The things after the symbols are those put together. They come in
+    // order too, so the rarest is the first symbol or the first of them.
+    var all = list(weights)
+    var parents = zeros(2 * leaves - 1)
+    var symbol = 0
+    var pair = leaves
+    for new in leaves..2 * leaves - 1 {
+        var sum = 0
+        for _ in 0..2 {
+            if symbol < leaves && (pair >= new || all[symbol] <= all[pair]) {
+                sum += all[symbol]
+                parents[symbol] = new
+                symbol += 1
+            } else {
+                sum += all[pair]
+                parents[pair] = new
+                pair += 1
+            }
+        }
+        all.push(sum)
+    }
+    var depths = zeros(2 * leaves - 1)
+    for i in (0..2 * leaves - 2).rev() {
+        depths[i] = depths[parents[i]] + 1
+    }
+    depths[0..leaves]
+}
+
+/// How many codes of each length there are for symbols that are `depths`
+/// deep, with none of more than `most` bits.
+fn counts_of(depths: List<Int>, most: Int) -> List<Int> {
+    var numbers = zeros(most + 1)
+    // How much the codes say, of 1 << most.
+    var said = 0
+    for depth in depths {
+        let length = min(depth, most)
+        numbers[length] += 1
+        said += 1 << most - length
+    }
+    // Shorter codes than the tree has say too much. Each step takes one of
+    // the longest, and puts it next to one that is less long, which gets a
+    // bit longer too.
+    while said > 1 << most {
+        var length = most - 1
+        while numbers[length] == 0 {
+            length -= 1
+        }
+        numbers[length] -= 1
+        numbers[length + 1] += 2
+        numbers[most] -= 1
+        said -= 1
+    }
+    numbers
+}
+
+test "common symbols have short codes" {
+    assert_eq(lengths_of([5, 0, 1, 1, 2], MAX_BITS), bytes([u8(1), 0, 3, 3, 2]))
+    assert_eq(lengths_of([0, 0, 0, 7], MAX_BITS), bytes([u8(1), 0, 0, 1]))
+    assert_eq(lengths_of([0, 0, 0], MAX_BITS), bytes([u8(1), 1, 0]))
+}
+
+test "codes stay within the most bits, and are complete" {
+    // Fibonacci's numbers make the deepest tree.
+    var counts = [1, 1]
+    for i in 2..30 {
+        counts.push(counts[i - 1] + counts[i - 2])
+    }
+    for most in [5, 7, 15] {
+        let lengths = lengths_of(counts, most)
+        assert_eq(unused(lengths), 0)
+        assert(lengths.iter().all(fn(length) { int(length) <= most }), "{lengths}")
+    }
+}

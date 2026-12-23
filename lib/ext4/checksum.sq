@@ -7,52 +7,7 @@ use @/attributes/{SUM_AT, block_sum}
 use @/directory/is_sound_folder
 use @/extents/is_sound_node
 use @/orphans/is_sound_list
-
-/// The checksum of nothing. (Unlike elsewhere, a finished one is not
-/// inverted, so another can go on from it.)
-pub let NOTHING = u32(0xffff_ffff)
-
-/// What each of 8 bytes adds to the checksum of the bytes after them: 256
-/// numbers for the last of the 8, then as many for the one before it, ...
-let TABLES: List<U32> = tables()
-
-fn tables() -> List<U32> {
-    var all = []
-    for byte in 0..256 {
-        var sum = u32(byte)
-        for _ in 0..8 {
-            sum = sum >> 1 ^ if sum & 1 != 0 { 0x82f6_3b78 } else { 0 }
-        }
-        all.push(sum)
-    }
-    for i in 256..8 * 256 {
-        let before = all[i - 256]
-        all.push(before >> 8 ^ all[int(before & 0xff)])
-    }
-    all
-}
-
-/// The checksum of the bytes `start` is the checksum of, and `data`.
-pub fn crc32c(start: U32, data: Bytes) -> U32 {
-    let tables = TABLES
-    let end = data.len()
-    var sum = start
-    var at = 0
-    while at + 8 <= end {
-        let a = data.u32_le(at) ^ sum
-        let b = data.u32_le(at + 4)
-        sum = tables[int(a & 0xff | 0x700)] ^ tables[int(a >> 8 & 0xff | 0x600)] ^
-            tables[int(a >> 16 & 0xff | 0x500)] ^ tables[int(a >> 24 | 0x400)] ^
-            tables[int(b & 0xff | 0x300)] ^ tables[int(b >> 8 & 0xff | 0x200)] ^
-            tables[int(b >> 16 & 0xff | 0x100)] ^ tables[int(b >> 24)]
-        at += 8
-    }
-    while at < end {
-        sum = sum >> 8 ^ tables[int((sum ^ u32(data[at])) & 0xff)]
-        at += 1
-    }
-    sum
-}
+use crc/{NO_CRC32C, crc32c}
 
 /// What is in a block of the file system's own, to check it or give it its
 /// checksum.
@@ -102,13 +57,6 @@ pub fn file_seed(start: U32, number: Int, generation: U32) -> U32 {
     crc32c(start, file)
 }
 
-test "the checksum is CRC-32C" {
-    // The check value that every description of it has, which is inverted.
-    assert_eq(!crc32c(NOTHING, bytes("123456789")), 0xe306_9283)
-    assert_eq(crc32c(NOTHING, bytes(0)), NOTHING)
-    let text = bytes("a text that is longer than two times eight bytes")
-    for i in 0..text.len() {
-        assert_eq(crc32c(crc32c(NOTHING, text[0..i]), text[i..text.len()]), crc32c(NOTHING, text))
-    }
-    assert_eq(sum_without(NOTHING, bytes("ab12cd"), at: 2, size: 2), crc32c(NOTHING, bytes("ab\0\0cd")))
+test "a checksum of data that has it in it" {
+    assert_eq(sum_without(NO_CRC32C, bytes("ab12cd"), at: 2, size: 2), crc32c(NO_CRC32C, bytes("ab\0\0cd")))
 }

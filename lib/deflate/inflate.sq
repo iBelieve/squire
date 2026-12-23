@@ -1,0 +1,306 @@
+// Decompression (RFC 1951): blocks of bytes as they are, or of codes for
+// bytes and for repeats of what came up to 32 KiB before.
+use @/bits/{BitReader, Stop}
+use @/gzip/from_hex
+use @/symbols/{END, FIXED, FIXED_DISTANCES, MAX_LENGTH, ORDER, WINDOW}
+use @/table/{ADDS, ENDS, KIND, PLAIN, Table, code_lengths, distances, literals}
+
+/// While fewer bytes than this are in the buffer, any repeat fits.
+let FULL = 3 * WINDOW
+
+/// The size of the buffer that data is decompressed in: after the longest
+/// repeat there is room for 8 bytes, because they are copied by eight.
+let BUFFER = FULL + MAX_LENGTH + 8
+
+/// What comes next.
+enum Next {
+    /// A block, or the end if the one before was the last.
+    Block,
+    /// This many bytes as they are.
+    Stored(Int),
+    /// Codes, which these find.
+    Codes { literals: Table, distances: Table },
+}
+
+/// Decompresses data that comes in parts:
+///
+///     inflater.input.add(part)
+///     while let Some(out) = inflater.next()? { .. }
+///
+/// It gives less than 100 KiB at a time, however well the data was
+/// compressed.
+pub class Inflater {
+    /// The compressed data. Once `is_done`, it is at the byte after it.
+    input: BitReader,
+    var next: Next,
+    /// Whether the block it is in, or was in, is the last one.
+    var last: Bool,
+    /// What came out: `put` bytes, of which those before `given` are only
+    /// here to be repeated.
+    var out: Bytes,
+    var put: Int,
+    var given: Int,
+    invariant given >= 0 && given <= put
+}
+
+pub fn Inflater.new() -> Inflater {
+    Inflater { input: BitReader(), next: .Block, last: false, out: bytes(BUFFER), put: 0, given: 0 }
+}
+
+/// Whether the data ended.
+pub fn Inflater.is_done(self) -> Bool {
+    self.last && self.next is .Block
+}
+
+/// Start again, with other data that comes right after.
+pub fn Inflater.restart(self)
+    requires self.is_done() && self.given == self.put
+{
+    self.last = false
+    self.put = 0
+    self.given = 0
+}
+
+/// Some more of the decompressed data, or None if that takes more input or
+/// `is_done`.
+pub fn Inflater.next(self) -> Result<Option<Bytes>, Str> {
+    if self.put >= FULL {
+        // Only what can be repeated stays.
+        self.out.set_bytes(0, self.out[self.put - WINDOW..self.put])
+        self.put = WINDOW
+        self.given = WINDOW
+    }
+    while self.put < FULL && !self.is_done() {
+        match self.step() {
+            Ok(_) => {}
+            Err(.Short) => break,
+            Err(.Damaged(why)) => return Err("the compressed data is damaged: {why}"),
+        }
+    }
+    let start = self.given
+    self.given = self.put
+    Ok(if start < self.put { Some(self.out[start..self.put]) } else { None })
+}
+
+/// Read what comes next, or as much of it as fits.
+fn Inflater.step(self) -> Result<Nil, Stop> {
+    match self.next {
+        .Block => {
+            // What a block starts with is short: until all of it is there,
+            // it is read again.
+            let start = self.input.mark()
+            let next = self.read_start()
+            if next is Err(_) {
+                self.input.move_to(start)
+            }
+            self.next = next?
+            Ok(nil)
+        }
+        .Stored(left) => {
+            let n = min(left, min(self.input.left(), FULL - self.put))
+            self.out.set_bytes(self.put, self.input.take_bytes(n))
+            self.put += n
+            self.next = if n == left { .Block } else { .Stored(left - n) }
+            if n < left && self.put < FULL { Err(.Short) } else { Ok(nil) }
+        }
+        .Codes { literals, distances } => self.run(literals, distances),
+    }
+}
+
+/// Read the start of a block.
+fn Inflater.read_start(self) -> Result<Next, Stop> {
+    let last = self.input.take(1)?
+    let next: Next = match self.input.take(2)? {
+        0 => {
+            self.input.align()
+            let size = self.input.take(16)?
+            if self.input.take(16)? != size ^ 0xffff {
+                return Err(.Damaged("the size of a stored block makes no sense"))
+            }
+            .Stored(size)
+        }
+        1 => .Codes { literals: literals(FIXED)?, distances: distances(FIXED_DISTANCES)? },
+        2 => self.read_codes()?,
+        _ => return Err(.Damaged("there is no such kind of block")),
+    }
+    self.last = last == 1
+    Ok(next)
+}
+
+/// Read the codes that a block brings: the lengths of its codes, in a code
+/// of their own.
+fn Inflater.read_codes(self) -> Result<Next, Stop> {
+    let input = self.input
+    let first = input.take(5)? + 257
+    let second = input.take(5)? + 1
+    let given = input.take(4)? + 4
+    if first > 286 || second > 30 {
+        return Err(.Damaged("a block has too many codes"))
+    }
+    var of_lengths = bytes(ORDER.len())
+    for symbol in ORDER[0..given] {
+        of_lengths[symbol] = u8(input.take(3)?)
+    }
+    let table = code_lengths(of_lengths)?
+    var lengths = bytes(0)
+    while lengths.len() < first + second {
+        let symbol = table.next(input)?
+        // A length, or some more of the one before or of 0.
+        let (length, times) = match symbol {
+            16 => {
+                if lengths.len() == 0 {
+                    return Err(.Damaged("its first code's length repeats one"))
+                }
+                (lengths[lengths.len() - 1], 3 + input.take(2)?)
+            }
+            17 => (0, 3 + input.take(3)?),
+            18 => (0, 11 + input.take(7)?),
+            _ => (u8(symbol), 1),
+        }
+        for _ in 0..times {
+            lengths.push(length)
+        }
+    }
+    if lengths.len() > first + second {
+        return Err(.Damaged("a block has more codes than it says"))
+    }
+    if lengths[END] == 0 {
+        return Err(.Damaged("a block has no code for its end"))
+    }
+    Ok(.Codes { literals: literals(lengths[0..first])?, distances: distances(lengths[first..lengths.len()])? })
+}
+
+/// Read codes until the block ends, or the buffer is full.
+///
+/// This is where the time goes, so all that it uses is in variables.
+fn Inflater.run(self, literals: Table, distances: Table) -> Result<Nil, Stop> {
+    let input = self.input
+    let data = input.data
+    var at = input.at
+    var bits = input.bits
+    var count = input.count
+    var out = take(self.out)
+    var put = self.put
+    var stop: Option<Stop> = None
+    var ended = false
+    while put < FULL && !ended {
+        // A length and a distance take up to 48 bits.
+        if count < 48 {
+            if at + 8 <= data.len() {
+                // This may put some bits after the first `count`: the same
+                // ones will be put over them.
+                bits |= data.u64_le(at) << count
+                at += 63 - count >> 3
+                count |= 56
+            } else {
+                while count < 56 && at < data.len() {
+                    bits |= u64(data[at]) << count
+                    at += 1
+                    count += 8
+                }
+            }
+        }
+        let entry = literals.find(bits)
+        let length_bits = int(entry & 15)
+        if entry & KIND == PLAIN && length_bits <= count {
+            out[put] = u8(entry >> 16)
+            put += 1
+            bits >>= length_bits
+            count -= length_bits
+            continue
+        }
+        if entry & KIND == ENDS && length_bits <= count {
+            bits >>= length_bits
+            count -= length_bits
+            ended = true
+            continue
+        }
+        // The length of a repeat, and how far back it is.
+        var rest = bits >> length_bits
+        let extra = int(entry >> 4 & 15)
+        let length = int(entry >> 16) + (rest.signed() & (1 << extra) - 1)
+        rest >>= extra
+        let place = distances.find(rest)
+        let place_bits = int(place & 15)
+        rest >>= place_bits
+        let place_extra = int(place >> 4 & 15)
+        let distance = int(place >> 16) + (rest.signed() & (1 << place_extra) - 1)
+        let used = length_bits + extra + place_bits + place_extra
+        if entry & KIND != ADDS || place & KIND != ADDS || used > count {
+            // With too few bits, the codes are not what they seem.
+            stop = Some(if count < 48 { .Short } else { .Damaged("it has a code that is not one of its block's") })
+            break
+        }
+        if distance > put {
+            stop = Some(.Damaged("it repeats what is before its start"))
+            break
+        }
+        bits = rest >> place_extra
+        count -= used
+        var from = put - distance
+        let end = put + length
+        if distance >= 8 {
+            while put < end {
+                out.set_le(put, out.u64_le(from))
+                put += 8
+                from += 8
+            }
+            put = end
+        }
+        // One by one, when it repeats some of what it puts there.
+        while put < end {
+            out[put] = out[from]
+            put += 1
+            from += 1
+        }
+    }
+    // Give back the bytes that are not used.
+    input.at = at - count / 8
+    input.count = count % 8
+    input.bits = bits & (u64(1) << input.count) - 1
+    self.out = out
+    self.put = put
+    if ended {
+        self.next = .Block
+    }
+    match stop {
+        Some(why) => Err(why),
+        None => Ok(nil),
+    }
+}
+
+/// What the compressed `data`, in hexadecimal digits, was.
+fn inflated(data: Str) -> Result<Option<Bytes>, Str> {
+    let inflater = Inflater()
+    inflater.input.add(from_hex(data))
+    let out = inflater.next()?
+    assert_eq(inflater.is_done(), out is Some(_) || data.ends_with("5f03"))
+    Ok(out)
+}
+
+test "blocks of each kind" {
+    assert_eq(inflated("010300fcff616263")?, Some(bytes("abc")))
+    assert_eq(inflated("4b4c4a0600")?, Some(bytes("abc")))
+    // One with only a code for its end.
+    assert_eq(inflated("05e081000000000010fc5f03")?, None)
+}
+
+test "data that makes no sense is an error" {
+    for (data, why) in [
+        ("07", "there is no such kind of block"),
+        ("0103000300", "the size of a stored block makes no sense"),
+        ("f50000", "a block has too many codes"),
+        ("051e00", "a block has too many codes"),
+        ("05e00104000000000000", "the codes of its code lengths make no sense"),
+        ("05e00304000000000004", "its first code's length repeats one"),
+        ("05e081040000000000fcff03", "a block has more codes than it says"),
+        ("05e081040000000000fc6f03", "a block has no code for its end"),
+        ("05e081000000000010000000000000000000000000000000000000000000000000000000000000000000", "a block's codes make no sense"),
+        ("05e081000000000010fc5ff3ffffffffffffff0f", "it has a code that is not one of its block's"),
+        ("0302000000000000", "it repeats what is before its start"),
+        ("4b043e000000000000", "it has a code that is not one of its block's"),
+        ("1b030000000000", "it has a code that is not one of its block's"),
+    ] {
+        assert_eq(inflated(data), Err("the compressed data is damaged: {why}"))
+    }
+}
