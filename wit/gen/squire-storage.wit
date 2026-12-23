@@ -96,8 +96,9 @@ interface files {
     ///
     /// The copy of an unversioned file is one too. It takes the place
     /// of `copy_path` in one step, which can't be a file with versions, and
-    /// the number returned is 0. What it replaces is kept as `remove` does. The file is copied a part at a time: what is
-    /// written to it meanwhile can be in the copy or not.
+    /// the number returned is 0. What it replaces is kept as `remove` does.
+    /// The file is copied a part at a time: what is written to it meanwhile
+    /// can be in the copy or not.
     copy: async func(path: string, copy-path: string) -> result<u32, string>;
   }
 

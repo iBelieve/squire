@@ -102,8 +102,9 @@ interface Files {
     ///
     /// The copy of an unversioned file is one too. It takes the place
     /// of `copy_path` in one step, which can't be a file with versions, and
-    /// the number returned is 0. What it replaces is kept as `remove` does. The file is copied a part at a time: what is
-    /// written to it meanwhile can be in the copy or not.
+    /// the number returned is 0. What it replaces is kept as `remove` does.
+    /// The file is copied a part at a time: what is written to it meanwhile
+    /// can be in the copy or not.
     async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
 
     resource File
