@@ -1,6 +1,7 @@
 //! The part of the compiler that is written in Squire (`lang/parser`): its
-//! lexer and its parser. This is how the rest, in Rust, calls it, and reads
-//! what it gives: `lexer.rs` its tokens, `parser.rs` its syntax tree.
+//! lexer, its parser, and packages. This is how the rest, in Rust, calls it,
+//! and reads what it gives: `lexer.rs` its tokens, `parser.rs` its syntax
+//! tree.
 //!
 //! It is a component. On a computer Wasmtime runs it in this process
 //! (`front/host.rs`); in the language's own component
@@ -22,7 +23,6 @@ use host as part;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{component, component_for_browsers};
 
-use crate::ast::FnDef;
 use crate::lexer::{Pos, SyntaxError};
 use std::rc::Rc;
 
@@ -49,7 +49,8 @@ impl Encoded {
         }
     }
 
-    /// It, to read from the start. `source` is what it was given for.
+    /// It, to read from the start. `source` is what it was given for (or
+    /// see [`Reader::of_source`]).
     pub fn reader<'a>(&'a self, source: &'a str) -> Reader<'a> {
         Reader {
             source,
@@ -57,8 +58,6 @@ impl Encoded {
             texts: &self.texts,
             read: vec![None; self.texts.len()],
             floats: &self.floats,
-            made: Vec::new(),
-            failed: None,
         }
     }
 }
@@ -71,10 +70,54 @@ pub struct Reader<'a> {
     /// Those already read, which share their text.
     read: Vec<Option<Rc<str>>>,
     floats: &'a [f64],
-    /// The functions of the byte layout just read, to go after its record.
-    pub made: Vec<Rc<FnDef>>,
-    /// Why some of them could not be made.
-    pub failed: Option<SyntaxError>,
+}
+
+/// A file, or the files of a package and of the libraries it uses.
+pub struct Sources<'a> {
+    /// The root first.
+    pub files: Vec<SourceFile<'a>>,
+    /// The program's own package first; none for a file on its own.
+    pub packages: Vec<SourcePackage<'a>>,
+    /// Whether the program's own package is a library.
+    pub library: bool,
+}
+
+pub struct SourceFile<'a> {
+    /// Where it is, as the person knows it.
+    pub path: &'a str,
+    /// Which of the packages it is in.
+    pub package: usize,
+    /// Its path in the module tree, `commands/ls`; empty for the root.
+    pub module: &'a str,
+    /// The number of its first line in the whole program.
+    pub line: u32,
+    pub text: &'a str,
+}
+
+pub struct SourcePackage<'a> {
+    pub name: &'a str,
+    /// What it calls each of its libraries, and which of the packages that
+    /// is.
+    pub libraries: Vec<(&'a str, usize)>,
+}
+
+/// What is wrong with a program: with its syntax, or what its files ask of
+/// each other.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub pos: Pos,
+    pub message: String,
+    pub is_syntax: bool,
+}
+
+impl From<SyntaxError> for Problem {
+    fn from(e: SyntaxError) -> Problem {
+        Problem {
+            pos: e.at(),
+            message: e.message,
+            is_syntax: true,
+        }
+    }
 }
 
 /// The tokens of `source`, whose first line is number `line`.
@@ -83,11 +126,26 @@ pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
     part::lex(source, line)
 }
 
-/// The syntax tree of the file `source`, whose first line is number `line`.
-/// If others can use what it defines (`shared`), it marks that `pub`.
-pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded, SyntaxError> {
+/// The code of a program that is no component, whose first line is number
+/// `line`.
+pub fn parse(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
     fits(source, line)?;
-    part::parse(source, line, shared)
+    part::parse(source, line)
+}
+
+/// What the program in `sources` is, apart from its code.
+pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
+    for file in &sources.files {
+        fits(file.text, file.line)?;
+    }
+    part::outline(sources)
+}
+
+/// The code of the program in `sources`, once there is an [`outline`] of it:
+/// for its `tests`, with its fakes, or without them. `world` names what its
+/// imports define.
+pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded, Vec<Problem>> {
+    part::program(sources, world, tests)
 }
 
 fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
@@ -144,6 +202,11 @@ impl<'a> Reader<'a> {
         Pos::new(line, self.number())
     }
 
+    /// Read on what was given for `source`.
+    pub fn of_source(&mut self, source: &'a str) {
+        self.source = source;
+    }
+
     /// A piece of the source, by where it starts and ends.
     pub fn span(&mut self) -> &'a str {
         let start = self.number() as usize;
@@ -160,25 +223,60 @@ impl<'a> Reader<'a> {
 }
 
 /// The functions that make what `squire:parser/syntax` gave, whose generated
-/// types the module `$wire` holds, into this module's types: the host and the
-/// guest generate those types each for itself.
+/// types the module `$wire` holds, into this module's types, and back: the
+/// host and the guest generate those types each for itself.
 macro_rules! from_wire {
     ($wire:ident) => {
         fn from_wire(
             given: Result<$wire::Encoded, $wire::SyntaxError>,
         ) -> Result<super::Encoded, crate::lexer::SyntaxError> {
             match given {
-                Ok($wire::Encoded {
-                    numbers,
-                    texts,
-                    floats,
-                }) => Ok(super::Encoded::new(numbers, texts, floats)),
+                Ok(given) => Ok(encoded(given)),
                 Err(e) => Err(crate::lexer::SyntaxError {
                     line: e.line,
                     col: e.col,
                     message: e.message,
                     incomplete: e.incomplete,
                 }),
+            }
+        }
+
+        fn encoded(given: $wire::Encoded) -> super::Encoded {
+            super::Encoded::new(given.numbers, given.texts, given.floats)
+        }
+
+        fn problem(e: $wire::Problem) -> super::Problem {
+            super::Problem {
+                pos: crate::lexer::Pos::new(e.line, e.col),
+                message: e.message,
+                is_syntax: e.is_syntax,
+            }
+        }
+
+        fn to_wire(sources: &super::Sources) -> $wire::Sources {
+            let number = |n: usize| u32::try_from(n).expect("far fewer packages than that");
+            $wire::Sources {
+                files: (sources.files.iter())
+                    .map(|file| $wire::Source {
+                        path: file.path.into(),
+                        package: number(file.package),
+                        module: file.module.into(),
+                        line: file.line,
+                        text: file.text.into(),
+                    })
+                    .collect(),
+                packages: (sources.packages.iter())
+                    .map(|package| $wire::Package {
+                        name: package.name.into(),
+                        libraries: (package.libraries.iter())
+                            .map(|(name, package)| $wire::Library {
+                                name: (*name).into(),
+                                package: number(*package),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                library: sources.library,
             }
         }
     };
