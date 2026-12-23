@@ -3443,12 +3443,13 @@ fn calls_of_values(wasm: &[u8]) -> usize {
 fn a_named_function_is_called_as_itself_in_a_loop() {
     let calls = |f: &str| {
         let source = format!(
-            "record P {{ x: Int }}\nfn size(p: P) -> Int {{ p.x }}\n\
+            "record P {{ x: Int }}\nfn P.size(self) -> Int {{ self.x }}\nfn size(p: P) -> Int {{ p.x }}\n\
              print([P {{ x: 1 }}].iter().map({f}).filter(fn(n) {{ n > 0 }}).sum())"
         );
         calls_of_values(&super::module(&source).unwrap())
     };
-    assert_eq!(calls("size"), calls("fn(p) { size(p) }"));
+    let written_out = calls("fn(p) { p.size() }");
+    assert_eq!((calls("P.size"), calls("size")), (written_out, written_out));
 }
 
 #[test]
@@ -4860,6 +4861,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
             "hi! x  | q",
             "true true false",
+            r#"[Point { x: 4, y: 5 }] ["circle 2", "circle 3"]"#,
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",

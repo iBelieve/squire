@@ -369,15 +369,11 @@ fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
 fn parse_hex(text: Str) -> Result<Int, Str>
     ensures Ok(size) => size >= 0
 {
-    let bad = Err("a bad chunk size: {printable(text)}")
-    if text == "" {
-        return bad
+    if text == "" || !text.chars().all(Char.is_ascii_hexdigit) {
+        return Err("a bad chunk size: {printable(text)}")
     }
     var size = 0
     for c in text.chars() {
-        if !c.is_ascii_hexdigit() {
-            return bad
-        }
         // One more digit might not fit an Int.
         if size >= 1 << 56 {
             return Err("a chunk too big: {text}")

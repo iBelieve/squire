@@ -238,7 +238,7 @@ fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
 }
 
 /// A name that stands for a value.
-fn Checker.named(self, name: Name) -> Result<Ty, Str> {
+pub fn Checker.named(self, name: Name) -> Result<Ty, Str> {
     let text = name.means
     if self.owns_of(text).contains(true) {
         return Err("{text} takes own parameters, so it is only called, never passed as a value")
