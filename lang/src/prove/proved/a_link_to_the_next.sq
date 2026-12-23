@@ -1,0 +1,16 @@
+// What an Option in a loop holds, if it holds anything.
+record P { start: Int, n: Int } where start >= 0
+fn need(here: Int) -> Int requires here >= 0 { here }
+fn link(i: Int) -> Option<Int> { if i > 4 { None } else { Some(i) } }
+fn a(ps: List<P>) -> Int {
+    var s = 0
+    for outer in ps {
+        var next = Some(outer.start)
+        while let Some(here) = next {
+            s += need(here)
+            next = match link(here) { Some(l) => Some(outer.start + max(l, 0) + 1), None => None }
+        }
+    }
+    s
+}
+print(a([P { start: 1, n: 1 }]))

@@ -3,13 +3,17 @@
 pub fn printable(text: Str) -> Str {
     let out = StrBuilder()
     for c in text {
-        out.push_char(match c {
-            '\t' => ' ',
-            ' '..='~' => c,
-            _ => '?',
-        })
+        out.push_char(shown(c))
     }
     out.to_str()
+}
+
+fn shown(c: Char) -> Char {
+    match c {
+        '\t' => ' ',
+        ' '..='~' => c,
+        _ => '?',
+    }
 }
 
 /// `data` as text: UTF-8, or if it is not, its ASCII, with a `?` for each
@@ -28,7 +32,9 @@ pub fn decode(data: Bytes) -> Str {
 }
 
 /// `body` as lines of text for a terminal, each cut to `width` characters.
-pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
+pub fn text_lines(body: Bytes, width: Int) -> List<Str>
+    requires width >= 0
+{
     let lines = decode(body).lines()
     lines.iter().map(fn(line) { cut(line, width) }).to_list()
 }
@@ -39,12 +45,13 @@ pub fn cut(text: Str, width: Int) -> Str
     requires width >= 0
     ensures result.char_len() <= width
 {
-    printable(text.byte_slice(start: 0, end: bytes_of(text, width)))
-}
-
-// How many bytes the first `n` characters of `text` take.
-fn bytes_of(text: Str, n: Int) -> Int {
-    text.chars().take(n).map(Char.len_utf8).sum()
+    let out = StrBuilder()
+    for c in text {
+        // Each is one byte now.
+        if out.byte_len() >= width { break }
+        out.push_char(shown(c))
+    }
+    out.to_str()
 }
 
 /// The words of `line`: what is between its spaces.

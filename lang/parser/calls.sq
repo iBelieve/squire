@@ -15,7 +15,7 @@ use @/own/collection
 let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
 
 /// Their methods that only their other methods call: they could break what the class keeps true.
-let COLLECTION_OWN = ["Map.at", "Map.entry_of", "Map.place", "Map.rebuild"]
+let COLLECTION_OWN = ["Map.at", "Map.code", "Map.entry_of", "Map.place", "Map.rebuild", "Map.search"]
 
 /// What the code made for a world's imports calls: `__host(import, owns, args...)`.
 let HOST = "__host"

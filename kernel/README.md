@@ -46,8 +46,8 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 ## Running
 
 ```sh
-cargo run              # debug build
-cargo run --release
+cargo run              # debug build: Squire code checks every contract as it runs
+cargo run --release    # leaves out the contracts that the compiler can prove
 SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
 SQUIRE_CMDLINE="-- system/demos.sqd system/boot.sqd" cargo run   # words after -- are init's arguments: the graphs to follow
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'

@@ -10,6 +10,9 @@
 use squire:ping/Pong
 use squire:clock/Clock
 
+// How many bytes a string has.
+type Size = Int where self >= 0
+
 // A kind of call to time.
 enum Call {
     // A call to a function inside ping itself: the baseline.
@@ -21,7 +24,7 @@ enum Call {
     // Making a counter and dropping it again.
     CounterNew,
     // Pong.echo with a string of this many bytes.
-    Echo(Int),
+    Echo(Size),
 }
 
 fn label(call: Call) -> Str {

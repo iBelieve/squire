@@ -18,7 +18,7 @@
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
 # The boot image is built with tools/build-image.sh unless SQUIRE_IMAGE names
-# one.
+# one: a debug image for a debug kernel (one in a folder named debug).
 #
 # Environment:
 #   SQUIRE_CMDLINE  kernel command line (QEMU -append)
@@ -63,11 +63,14 @@ for device in $without; do
     }
 done
 
-boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
+# A debug kernel gets a debug image, whose Squire code checks every contract.
+build_image=("$root/tools/build-image.sh")
+[[ "$kernel" != */debug/* ]] || build_image+=(--debug)
+boot_image="${SQUIRE_IMAGE:-$("${build_image[@]}")}"
 disk="${SQUIRE_DISK:-$(dirname "$boot_image")/disk.img}"
 if [[ "$without" != *" disk "* && ! -e "$disk" ]]; then
     fresh="${boot_image%.img}-fresh-disk.img"
-    [[ -e "$fresh" ]] || fresh="$(dirname "$("$root/tools/build-image.sh")")/boot-fresh-disk.img"
+    [[ -e "$fresh" ]] || fresh="$(dirname "$("${build_image[@]}")")/boot-fresh-disk.img"
     cp "$fresh" "$disk"
     echo "made $disk, a copy of $fresh" >&2
 fi
