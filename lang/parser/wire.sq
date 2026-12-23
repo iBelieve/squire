@@ -451,6 +451,10 @@ fn Writer.type_def(self, def: TypeDef) {
             self.put(3)
             self.cases(cases)
         }
+        .Refined(base) => {
+            self.put(4)
+            self.ty(base)
+        }
     }
     self.values(def.defaults)
 }

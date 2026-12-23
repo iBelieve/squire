@@ -48,7 +48,7 @@ pub struct Api {
 /// Something that other code can use.
 #[derive(Debug)]
 pub struct Item {
-    /// `fn`, `let`, `var`, `record`, `class`, `resource`, `enum`, `trait`,
+    /// `fn`, `let`, `var`, `record`, `class`, `resource`, `enum`, `type`, `trait`,
     /// `impl`, `provide` or `interface`.
     pub kind: &'static str,
     /// Its name, as other code writes it: `Url.parse`.
@@ -341,7 +341,7 @@ impl Writer<'_> {
     /// What `stmt` defines, unless it defines nothing with a name.
     fn item(&mut self, stmt: &Stmt) -> Option<Item> {
         let (kind, text) = match &stmt.kind {
-            StmtKind::Fn(def) if def.layout => return None,
+            StmtKind::Fn(def) if def.layout || def.is_check() => return None,
             StmtKind::Fn(def) => ("fn", self.dedented(def.pos, signature(&def.source))),
             StmtKind::Type(def) => {
                 let kind = match def.body {
@@ -349,6 +349,7 @@ impl Writer<'_> {
                     TypeBody::Class(_) => "class",
                     TypeBody::Resource(_) => "resource",
                     TypeBody::Enum(_) => "enum",
+                    TypeBody::Refined(_) => "type",
                 };
                 (kind, self.dedented(def.pos, &def.source))
             }
@@ -799,6 +800,48 @@ fn each(sizes: List<Float>, f: fn(Float) -> Float) -> Float // pure if its argum
 fn later() -> Int // suspends
 
 fn all() -> Iter<Int> // its items suspend
+"#;
+        assert_eq!(text(&source.into(), None), want);
+    }
+
+    #[test]
+    fn contracts_and_rules_are_part_of_what_is_offered() {
+        let source = r#"/// Where a server listens.
+type Port = U16 where self > 0
+
+record Span {
+    from: Int,
+    to: Int,
+} where from <= to
+
+class Tank {
+    var level: Int
+    invariant level >= 0
+}
+
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+    ensures result * 2 == n
+{
+    n / 2
+}
+"#;
+        let want = r#"/// Where a server listens.
+type Port = U16 where self > 0
+
+record Span {
+    from: Int,
+    to: Int,
+} where from <= to
+
+class Tank {
+    var level: Int
+    invariant level >= 0
+}
+
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+    ensures result * 2 == n // pure
 "#;
         assert_eq!(text(&source.into(), None), want);
     }

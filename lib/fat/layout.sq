@@ -33,7 +33,7 @@ pub record Layout {
     /// Whether the first sector says that the volume was not closed, as some
     /// systems do there and not in the table.
     unclosed: Bool,
-}
+} where bits is 12 | 16 | 32 && cluster_sectors > 0
 
 /// The first sector, up to where FAT32 differs from the others.
 record Boot le {
@@ -82,6 +82,9 @@ let MOST_32 = 0x0fff_fff5
 
 let DAMAGED = "the file system's first sector is damaged"
 
+/// How large a volume's sectors can be.
+let SECTOR_SIZES = [512, 1024, 2048, 4096]
+
 /// Where FAT12 has the state in the first sector: its table has none.
 pub let STATE_AT = 37
 
@@ -96,14 +99,15 @@ pub fn Layout.read<D: Disk>(disk: Sectors<D>, disk_sectors: Int) -> Result<Layou
         return Err("the file system is exFAT, which cannot be read yet")
     }
     let sector_size = int(boot.sector_size)
-    let sizes = [512, 1024, 2048, 4096]
-    if boot.magic != MAGIC || !sizes.contains(sector_size) || boot.tables == 0 || boot.reserved == 0 {
+    if boot.magic != MAGIC || !SECTOR_SIZES.contains(sector_size) || boot.tables == 0 || boot.reserved == 0 {
         return Err("the disk has no FAT file system")
     }
     layout(boot, Boot32.from_bytes(first, 0)?, disk_sectors)
 }
 
-fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str> {
+fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str>
+    requires SECTOR_SIZES.contains(int(boot.sector_size))
+{
     let wide = boot.table_sectors == 0
     // Its sectors can be larger than the disk's.
     let scale = int(boot.sector_size) / SECTOR

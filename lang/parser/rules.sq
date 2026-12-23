@@ -1,0 +1,142 @@
+// What is true of every value of a type: a record's `where`, a class's or a
+// resource's `invariant`s, and the `where` of a type made from another. The
+// checks are functions that go after the type, so that the rest of the
+// compiler has little to know about them:
+//
+// ```text
+// record Span { lo: Int, hi: Int } where lo <= hi
+// type Port = U16 where self != 0
+// ```
+//
+// come with (each `Claim` a condition that fails if it is false)
+//
+// ```text
+// fn Span.(rules)(self) { self.lo <= self.hi }
+// fn Port.new(value: U16) -> Port { let self = value; self != 0; value }
+// fn Port.from(value: U16) -> Option<Port> {
+//     let self = value
+//     let port: Port = value
+//     if self != 0 { Some(port) } else { None }
+// }
+// ```
+//
+// The names that they give things are ones no program can write. Making a
+// Span calls the first, as does each method of a class that changes it, at
+// its end. Only these functions make a Port of a U16.
+use @/claims/shown_in
+use @/lexer/Pos
+use @/tree/{Arg, CaseName, Claim, Expr, ExprKind, FieldValue, Function, Generic, Name, Param, Stmt, StmtKind}
+use @/tree/Type
+
+/// The method that fails if an object of the type breaks its rules.
+let KEEPER = "(rules)"
+
+/// What a type's value is given as, and is called once it is known to be one.
+let GIVEN = "the value"
+let KNOWN = "the checked value"
+
+/// Why the type `ty` cannot be in a `provide` or `interface` block.
+pub fn crossing(ty: Str) -> Str {
+    "{ty} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+}
+
+/// The type whose rules `def` checks, if that is what it is for.
+pub fn kept_by(def: Function) -> Option<Str> {
+    let parts = def.name?.text.split(".")
+    if parts.len() == 2 && parts[1] == KEEPER { Some(parts[0]) } else { None }
+}
+
+pub record Rule {
+    at: Pos,
+    /// The line it ends on.
+    end: U32,
+    /// The type and what it says: `Span needs lo <= hi`.
+    title: Str,
+    condition: Expr,
+}
+
+/// The field `name` of the value that a rule is about.
+pub fn own_field(name: Str, at: Pos) -> Expr {
+    Expr { at, kind: .Field { base: Expr { at, kind: .Var(Name.of("self")) }, name } }
+}
+
+/// The statement that fails if the rule is broken. What it shows is by the
+/// names the rule has for it: `lo`, not `self.lo`.
+fn Rule.stmt(self) -> Stmt {
+    let shown = shown_in(self.condition, []).iter().map(fn(v) {
+        FieldValue { name: if v.name.starts_with("self.") { v.name.byte_slice(start: 5, end: v.name.byte_len()) } else { v.name }, value: v.value }
+    }).to_list()
+    let kind = StmtKind.Contract(Claim { ensures: false, title: self.title, condition: self.condition, shown })
+    self.around(kind)
+}
+
+/// The method that fails if one of the `rules` of the type `owner` is broken.
+pub fn keeper(owner: Str, generics: List<Generic>, rules: List<Rule>, at: Pos, start: U32, end: U32) -> Function {
+    var args = generics.iter().map(fn(g) { named_type(g.name, []) }).to_list()
+    Function {
+        name: Some(Name.of("{owner}.{KEEPER}")),
+        receiver: Some(named_type(owner, args)),
+        generics: list(generics),
+        params: [Param { name: "self", ty: None, owned: false, default: None }],
+        ret: Some(named_type("Nil", [])),
+        symmetric: [],
+        requires: [],
+        body: rules.iter().map(fn(rule) { rule.stmt() }).to_list(),
+        of_layout: false,
+        at,
+        start,
+        end,
+    }
+}
+
+/// `new` and `from` of the type `name`, whose values are those of `base` that
+/// `rule` is true of.
+pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U32) -> List<Function> {
+    let made = named_type(name, [])
+    let given = rule.expr(.Var(Name.of(GIVEN)))
+    let its_self = rule.around(.Let { name: Name.of("self"), ty: None, value: given, mutable: false })
+    let known = rule.around(.Let { name: Name.of(KNOWN), ty: Some(made), value: given, mutable: false })
+    let some = rule.expr(.Case(prelude_case("Some")))
+    let holds = rule.expr(.Call { callee: some, args: [Arg { name: None, value: rule.expr(.Var(Name.of(KNOWN))) }] })
+    let none = rule.expr(.Block([rule.around(.Expr(rule.expr(.Case(prelude_case("None")))))]))
+    let choice = rule.expr(.If { cond: rule.condition, then: [rule.around(.Expr(holds))], otherwise: Some(none) })
+    let converter = Function {
+        name: None,
+        receiver: Some(made),
+        generics: [],
+        params: [Param { name: GIVEN, ty: Some(base), owned: false, default: None }],
+        ret: None,
+        symmetric: [],
+        requires: [],
+        body: [],
+        of_layout: false,
+        at,
+        start,
+        end,
+    }
+    [
+        Function {
+            name: Some(Name.of("{name}.new")),
+            ret: Some(made),
+            body: [its_self, rule.stmt(), rule.around(.Expr(given))],
+            ..converter
+        },
+        Function {
+            name: Some(Name.of("{name}.from")),
+            ret: Some(named_type("Option", [made])),
+            body: [its_self, known, rule.around(.Expr(choice))],
+            ..converter
+        },
+    ]
+}
+
+/// An expression that is where the rule is.
+fn Rule.expr(self, kind: ExprKind) -> Expr { Expr { at: self.at, kind } }
+
+/// A statement that is where the rule is.
+fn Rule.around(self, kind: StmtKind) -> Stmt { Stmt { at: self.at, end: self.end, public: false, kind } }
+
+fn named_type(name: Str, own args: List<Type>) -> Type { .Named { name: Name.of(name), args } }
+
+/// A case of the prelude's Option.
+fn prelude_case(name: Str) -> CaseName { CaseName { name, owner: Some(Name.of("Option")), bare: true } }

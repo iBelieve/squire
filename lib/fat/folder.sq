@@ -98,6 +98,18 @@ pub class Slots {
     /// Only the last piece can be shorter than the others.
     places: List<Int>,
     pieces: List<Bytes>,
+    invariant places.len() == pieces.len() && are_pieces(pieces)
+}
+
+/// Whether `pieces` are whole slots, and all but the last of one size.
+fn are_pieces(pieces: List<Bytes>) -> Bool {
+    for (i, piece) in pieces.iter().enumerate() {
+        let size = pieces[0].len()
+        if piece.len() == 0 || piece.len() % SLOT != 0 || piece.len() > size || piece.len() < size && i < pieces.len() - 1 {
+            return false
+        }
+    }
+    true
 }
 
 pub fn Slots.count(self) -> Int {
@@ -109,17 +121,23 @@ pub fn Slots.count(self) -> Int {
 }
 
 /// The piece that has slot `number`, and where in it.
-pub fn Slots.place(self, number: Int) -> (Int, Int) {
+pub fn Slots.place(self, number: Int) -> (Int, Int)
+    requires number >= 0 && number < self.count()
+{
     let size = self.pieces[0].len()
     (number * SLOT / size, number * SLOT % size)
 }
 
-pub fn Slots.raw(self, number: Int) -> Bytes {
+pub fn Slots.raw(self, number: Int) -> Bytes
+    requires number >= 0 && number < self.count()
+{
     let (piece, at) = self.place(number)
     self.pieces[piece][at..at + SLOT]
 }
 
-fn Slots.first_byte(self, number: Int) -> U8 {
+fn Slots.first_byte(self, number: Int) -> U8
+    requires number >= 0 && number < self.count()
+{
     let (piece, at) = self.place(number)
     self.pieces[piece][at]
 }
@@ -343,7 +361,9 @@ pub fn has_parent(slots: Slots) -> Bool {
 }
 
 /// Whether slot `number` is free, before the end of those in use.
-pub fn Slots.is_free(self, number: Int) -> Bool {
+pub fn Slots.is_free(self, number: Int) -> Bool
+    requires number >= 0 && number < self.count()
+{
     self.first_byte(number) == REMOVED
 }
 

@@ -520,6 +520,7 @@ impl FnGen {
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
+        let self_ty = params.first().cloned().unwrap_or(Ty::Nil);
         let bound = self.bind_args(c, &all, &params)?;
         if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             return Ok(());
@@ -541,7 +542,10 @@ impl FnGen {
             }),
         });
         let memo = self.begin_inlined();
-        let generated = self.block(c, &def.body);
+        let generated = match def.keeps.get() {
+            true => self.keeping(c, &def.body, &self_ty),
+            false => self.block(c, &def.body),
+        };
         self.end_inlined(memo);
         if generated.is_ok() {
             self.emit(I::LocalSet(result));

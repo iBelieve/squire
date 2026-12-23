@@ -84,7 +84,7 @@ test "a module's lets come first, and its names say where they are from" {
 /// What is wrong with a block that starts with `uses`, in a package whose
 /// module a has these.
 fn wrong_block(uses: Str) -> Str {
-    let a = "pub record R {{ x: Int }}\npub enum E {{ A }}\npub class C {{ x: Int }}\npub fn f() {{}}\nrecord Own {{ x: Int }}\n"
+    let a = "pub record R {{ x: Int }}\npub enum E {{ A }}\npub class C {{ x: Int }}\npub fn f() {{}}\nrecord Own {{ x: Int }}\npub record Span {{ lo: Int, hi: Int }} where lo < hi\npub type Port = U16 where self > 0\n"
     wrong_with([(0, "", "provide P {{ {uses}; fn g() -> Int {{ 1 }} }}"), (0, "a", a), (1, "", "pub use @/b/R as S\n"), (1, "b", "pub record R {{ x: Int }}\n")])
 }
 
@@ -112,6 +112,9 @@ test "what a block cannot take" {
     assert_eq(wrong_block("use @/a/{{R, E}}"), "nothing")
     for (uses, name) in [("use @/a/C", "C"), ("use @/a/f", "f")] {
         assert_eq(wrong_block(uses), "1:13: a block takes only records and enums from other files, and {name} is neither: define a class or a resource in the block, and call the rest from its functions")
+    }
+    for name in ["Span", "Port"] {
+        assert_eq(wrong_block("use @/a/{name}"), "1:13: {name} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in")
     }
     assert_eq(wrong_block("use x/S"), "1:13: S is another name of R, and a contract's types go by their own")
     assert_eq(wrong_block("use @/a/Own"), "1:13: Own is private to a.sq: mark it pub there to use it here")
