@@ -184,6 +184,8 @@ pub enum Form {
     IfLet,
     /// `if let` with an `else`, which is the `_` arm.
     IfLetElse,
+    /// `ensures pattern => condition`: the `_` arm is `true`.
+    Ensures,
 }
 
 /// An enum's case, as code names it.

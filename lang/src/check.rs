@@ -6813,6 +6813,7 @@ impl Checker {
                     let what = match form {
                         Form::Match => "this match's arm",
                         Form::IfLet | Form::IfLetElse => "this if let",
+                        Form::Ensures => "this ensures",
                     };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         if let Some(guard) = &arm.guard {
@@ -6842,10 +6843,13 @@ impl Checker {
                             Form::IfLet | Form::IfLetElse => format!(
                                 "the branches of this if give different types, {first} and {second}: end both with the same type"
                             ),
+                            Form::Ensures => {
+                                format!("a contract's condition should be {second}, not {first}")
+                            }
                         });
                     }
                 }
-                if *form != Form::Match {
+                if matches!(form, Form::IfLet | Form::IfLetElse) {
                     self.pos = arms[0].pos;
                     self.may_not_fit(&arms[0].pattern, &subject_ty)?;
                 }

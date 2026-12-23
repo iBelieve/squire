@@ -51,7 +51,9 @@ pub fn Place.is_zone(self) -> Bool {
 
 /// The place `path` inside it: names with `/` between, none of which can
 /// lead out of it.
-pub fn Place.join(self, path: Str) -> Result<Place, Str> {
+pub fn Place.join(self, path: Str) -> Result<Place, Str>
+    ensures Ok(place) => place.path().starts_with("{self.path()}/")
+{
     if path.byte_len() > MAX_PATH {
         return too_long()
     }

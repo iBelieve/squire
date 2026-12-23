@@ -120,6 +120,7 @@ pub const FORMS: &[&str] = &[
     "expr if else",
     "expr if let",
     "expr if let else",
+    "expr ensures",
     "expr while",
     "expr while let",
     "expr for",
@@ -222,6 +223,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Match(_, _, Form::Match) => "expr match",
         Expr::Match(_, _, Form::IfLet) => "expr if let",
         Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
+        Expr::Match(_, _, Form::Ensures) => "expr ensures",
         Expr::Try(_) => "expr ?",
     }
 }

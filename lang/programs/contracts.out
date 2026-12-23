@@ -5,6 +5,8 @@ Ok(15) Err("only 15") Err("unlucky") Ok(0)
 81
 11
 9 18
+Ok((3, 4)) Err("not -1")
+(3, 5)
 1a
 true
 ---
@@ -20,6 +22,8 @@ error: first requires xs.len() > 0, but xs.len() is 0
 error: find requires words.contains(word) && limit > 0, but words is ["b", "c"] and word is "a\"é" and limit is 3
 ---
 error: worse ensures result > n && !(result == 7), but result is 7 and n is 6
+---
+error: at ensures Some(i) => i < xs.len() && xs[i] == x, but result is Some(9) and xs.len() is 2 and xs is [1, 2] and x is 9
 ---
 error: Counter.bump ensures self.n == old(self.n) + 1, but self.n is 7 and old(self.n) is 5
 ---

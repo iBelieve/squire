@@ -52,7 +52,9 @@ pub record Group {
 
 /// The block with group `number`'s descriptor, and where in it. They come
 /// right after the superblock's block.
-fn Volume<D>.descriptor(self, number: Int) -> (Int, Int) {
+fn Volume<D>.descriptor(self, number: Int) -> (Int, Int)
+    requires number >= 0 && number < self.superblock.groups()
+{
     let layout = self.superblock
     let per_block = layout.block_size / layout.descriptor_size
     (layout.first_block + 1 + number / per_block, number % per_block * layout.descriptor_size)
@@ -151,7 +153,10 @@ fn damaged<T>() -> Result<T, Str> {
 /// Take up to `most` blocks that are next to each other for a file: from
 /// block `goal` on if it is free, else as near after it as there are. Gives
 /// the first, and how many.
-pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), Str> {
+pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), Str>
+    requires most > 0
+    ensures Ok((_, count)) => count >= 1 && count <= most
+{
     let layout = self.superblock
     let wanted = if goal >= layout.first_block && goal < layout.blocks { goal - layout.first_block } else { 0 }
     let home = wanted / layout.blocks_per_group
@@ -213,13 +218,18 @@ pub fn Volume<D>.give_blocks(self, start: Int, count: Int) -> Result<Nil, Str> {
 }
 
 /// The group inode `number` is in, and which of its inodes it is.
-pub fn Volume<D>.group_of(self, number: Int) -> (Int, Int) {
+pub fn Volume<D>.group_of(self, number: Int) -> (Int, Int)
+    requires number >= 1
+{
     let per_group = self.superblock.inodes_per_group
     ((number - 1) / per_group, (number - 1) % per_group)
 }
 
 /// Take a free inode, in group `home` or one after it.
-pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str> {
+pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str>
+    requires home >= 0
+    ensures Ok(number) => number >= 1 && number <= self.superblock.inodes
+{
     let groups = self.superblock.groups()
     let per_group = self.superblock.inodes_per_group
     for i in 0..groups {
@@ -263,7 +273,10 @@ fn bit_of(bit: Int) -> U8 {
 
 /// The first bit from `from` on, and before `end`, that is not set in `map`,
 /// and how many follow it, itself included: at most `most`.
-fn find_free(map: Bytes, from: Int, end: Int, most: Int) -> Option<(Int, Int)> {
+fn find_free(map: Bytes, from: Int, end: Int, most: Int) -> Option<(Int, Int)>
+    requires from >= 0 && end <= map.len() * 8 && most > 0
+    ensures Some((at, count)) => at >= from && count >= 1 && count <= most && at + count <= end
+{
     var at = from
     while at < end {
         // Most of a full map is passed 64 bits at a time.

@@ -189,7 +189,9 @@ fn wasm_name(source: Str) -> Str {
 
 // A name for an instance of the component in `file`, not among `taken`:
 // `hello` for `hello.wasm`, or `hello-2` and so on.
-fn instance_name(file: Str, taken: List<Str>) -> Str {
+fn instance_name(file: Str, taken: List<Str>) -> Str
+    ensures !taken.contains(result)
+{
     let plain = without(name: file, ending: ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
     let base = if plain.len() == 0 { "component" } else { plain.join("") }
     var name = base

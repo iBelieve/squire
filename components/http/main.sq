@@ -153,7 +153,9 @@ class Places {
 /// One of them, until it is dropped.
 resource Place {}
 
-fn Places.take(self) -> Result<Place, Str> {
+fn Places.take(self) -> Result<Place, Str>
+    ensures self.taken <= MAX_OPEN
+{
     if self.taken >= MAX_OPEN {
         return Err("{MAX_OPEN} requests are under way already: read their responses to the end, or drop them")
     }
@@ -161,7 +163,9 @@ fn Places.take(self) -> Result<Place, Str> {
     Ok(Place {})
 }
 
-fn Place.drop(self) {
+fn Place.drop(self)
+    ensures places.taken >= 0
+{
     places.taken -= 1
 }
 
@@ -326,7 +330,9 @@ fn Pool.take(self, url: Url) -> Option<Connection> {
 }
 
 /// Keep a connection, and drop the oldest if that is one too many.
-fn Pool.keep(self, own kept: Kept) {
+fn Pool.keep(self, own kept: Kept)
+    ensures self.kept.len() <= MAX_KEPT
+{
     var all = reversed(replace(self.kept, []))
     if all.len() == MAX_KEPT {
         let _ = all.pop()

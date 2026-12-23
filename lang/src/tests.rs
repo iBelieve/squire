@@ -3057,6 +3057,18 @@ fn contracts_say_what_is_true_of_a_call() {
             "fn f(xs: List<Int>) ensures { var ys = list(xs); ys.push(1); ys.len() > 0 } { print(xs) }",
             "",
         ),
+        (
+            "fn f(n: Int) -> Option<Int> ensures Ok(m) => m > n { Some(n) }",
+            "type error: Ok is a case of Result<_, _>, but this matches a Option<Int>",
+        ),
+        (
+            "fn f(n: Int) -> Option<Int> ensures Some(m) => m { Some(n) }",
+            "type error: a contract's condition should be Bool, not Int",
+        ),
+        (
+            "fn f(n: Option<Int>) requires Some(m) => m > 0 { print(n) }",
+            "syntax error: a pattern before => is for what the function gives, as in ensures Some(x) => x > 0",
+        ),
         // What an Iter's function gives comes after it returns.
         (
             "fn f(n: Int) -> Iter<Int> ensures n > 0 { yield n }",

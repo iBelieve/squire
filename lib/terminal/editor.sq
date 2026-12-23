@@ -57,7 +57,9 @@ pub fn Editor.new() -> Editor {
 }
 
 /// Take one typed `byte`.
-pub fn Editor.feed(self, byte: U8) -> Edit {
+pub fn Editor.feed(self, byte: U8) -> Edit
+    ensures self.line.byte_len() <= MAX_LINE
+{
     let code = int(byte)
     let after_cr = replace(self.after_cr, code == CR)
     match self.escape {
@@ -103,7 +105,9 @@ fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
 }
 
 // Take the last `n` characters back.
-fn Editor.rub_out(self, n: Int) -> Edit {
+fn Editor.rub_out(self, n: Int) -> Edit
+    requires n >= 0 && n <= self.line.byte_len()
+{
     self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
     if n == 0 { .Nothing } else { .Echo((0..n).iter().map(fn(_) { RUB_OUT }).to_list().join("")) }
 }

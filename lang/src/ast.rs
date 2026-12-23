@@ -203,6 +203,8 @@ pub enum Form {
     /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
     /// after the `else`.
     IfLetElse,
+    /// `ensures pattern => condition`: the `_` arm is `true`.
+    Ensures,
 }
 
 /// Values for a record's fields, by name.

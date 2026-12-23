@@ -1,18 +1,22 @@
 // Blobs: the contents of files, each in a file named by its hash.
 use @/store/Store
-use @/versions/Saved
+use @/versions/{Saved, is_hash}
 use ext4/{Disk, MAX_READ}
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
 let BLOBS = "/squire/blobs"
 
-fn folder_of(saved: Saved) -> Str {
+fn folder_of(saved: Saved) -> Str
+    requires is_hash(saved.hash)
+{
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
 }
 
 /// Make sure the blob `saved`, which is of `data`, is there: a change.
-pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str> {
+pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str>
+    requires saved.size == data.len()
+{
     let folder = folder_of(saved)
     let path = "{folder}/{saved.hash}"
     if store.find(path)? != None {

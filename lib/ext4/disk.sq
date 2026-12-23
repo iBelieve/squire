@@ -48,7 +48,10 @@ pub class Blocks<D: Disk> {
     var queued_at: Int,
 }
 
-pub fn Blocks<D>.new(disk: D, size: Int, count: Int) -> Blocks<D> {
+pub fn Blocks<D>.new(disk: D, size: Int, count: Int) -> Blocks<D>
+    requires size >= 1024 && size % SECTOR == 0
+    requires count >= 0
+{
     Blocks { disk: disk, size: size, count: count, kept: Map(), changed: Map(), queued: bytes(0), queued_at: 0 }
 }
 
@@ -59,7 +62,9 @@ pub fn Blocks<D>.has(self, start: Int, count: Int) -> Bool {
 }
 
 /// A copy of block `number`, which is kept for the next time.
-pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
+pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str>
+    ensures Ok(data) => data.len() == self.size
+{
     if self.changed.contains_key(number) {
         return Ok(bytes(self.changed[number]))
     }
@@ -71,7 +76,10 @@ pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
 
 /// Keep `data` as what the disk has in block `number`, in place of the block
 /// kept the longest if there are too many.
-fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil {
+fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil
+    requires data.len() == self.size
+    ensures self.kept.len() <= KEPT
+{
     if self.kept.len() >= KEPT && !self.kept.contains_key(number) {
         if let Some(first) = self.kept.keys().find(fn(_) { true }) {
             let _ = self.kept.remove(first)
@@ -91,7 +99,9 @@ pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str> {
 }
 
 /// The `count` blocks from block `start`, not kept.
-pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
+pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str>
+    ensures Ok(data) => data.len() == count * self.size
+{
     if !self.has(start, count) {
         return Err("the file system is damaged: it points to block {start}, which the disk does not have")
     }
@@ -111,7 +121,9 @@ pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
 }
 
 /// Change block `number` to `data` in the transaction under way.
-pub fn Blocks<D>.put(self, number: Int, own data: Bytes) -> Nil {
+pub fn Blocks<D>.put(self, number: Int, own data: Bytes) -> Nil
+    requires number >= 0 && data.len() == self.size
+{
     let _ = self.kept.remove(number)
     self.changed.insert(number, data)
 }
@@ -139,7 +151,11 @@ pub fn Blocks<D>.forget_all(self) -> Nil {
 
 /// Write `data`, whole sectors, from the disk's byte `start` on, by the next
 /// `flush` at the latest.
-pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str> {
+pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str>
+    requires start >= 0 && start % SECTOR == 0
+    requires data.len() % SECTOR == 0 && data.len() <= MAX_REQUEST
+    ensures self.queued.len() <= MAX_REQUEST
+{
     let full = self.queued.len() + data.len() > MAX_REQUEST
     if full || start != self.queued_at + self.queued.len() {
         self.send()?
@@ -164,7 +180,11 @@ pub fn Blocks<D>.flush(self) -> Result<Nil, Str> {
 }
 
 /// The `count` bytes from byte `start` of `disk`, both whole sectors.
-pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str> {
+pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str>
+    requires start >= 0 && start % SECTOR == 0
+    requires count >= 0 && count % SECTOR == 0
+    ensures Ok(data) => data.len() == count
+{
     var data = bytes(0)
     while data.len() < count {
         let more = min(count - data.len(), MAX_REQUEST)

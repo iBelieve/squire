@@ -28,7 +28,9 @@ let ROUNDS: List<U32> = [
 let BLOCK = 64
 
 /// The SHA-256 hash of `data`: 32 bytes.
-pub fn sha256(data: Bytes) -> Bytes {
+pub fn sha256(data: Bytes) -> Bytes
+    ensures result.len() == 32
+{
     let hasher = Hasher()
     hasher.add(data)
     hasher.finish()
@@ -75,7 +77,9 @@ pub fn Hasher.new() -> Hasher {
 }
 
 /// Hash `data` too, after what came before.
-pub fn Hasher.add(self, data: Bytes) -> Nil {
+pub fn Hasher.add(self, data: Bytes) -> Nil
+    ensures self.rest.len() < BLOCK
+{
     self.length += data.len()
     var at = 0
     if self.rest.len() > 0 {
@@ -95,7 +99,9 @@ pub fn Hasher.add(self, data: Bytes) -> Nil {
 }
 
 /// The hash of all that was added: 32 bytes.
-pub fn Hasher.finish(self) -> Bytes {
+pub fn Hasher.finish(self) -> Bytes
+    ensures result.len() == 32
+{
     // A bit that is 1, zeros, and the length in bits end the last block.
     let zeros = (2 * BLOCK - 9 - self.rest.len()) % BLOCK
     var end = bytes(1 + zeros + 8)
@@ -106,7 +112,9 @@ pub fn Hasher.finish(self) -> Bytes {
 }
 
 /// Hash the block at `at` in `data`.
-fn Hasher.block(self, data: Bytes, at: Int) -> Nil {
+fn Hasher.block(self, data: Bytes, at: Int) -> Nil
+    requires at >= 0 && at + BLOCK <= data.len()
+{
     var words = replace(self.words, [])
     for i in 0..16 {
         words[i] = data.u32_be(at + i * 4)

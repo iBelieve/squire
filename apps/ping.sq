@@ -131,7 +131,10 @@ fn local(x: Int) -> Int {
 }
 
 // `s`, `n` times over.
-fn repeat(s: Str, n: Int) -> Str {
+fn repeat(s: Str, n: Int) -> Str
+    requires n >= 0
+    ensures result.byte_len() == s.byte_len() * n
+{
     let b = StrBuilder()
     for _ in 0..n {
         b.push(s)

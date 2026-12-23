@@ -68,6 +68,18 @@ record Box { side: Int }
 impl Area for Box { fn area(self) -> Int ensures result >= 0 { self.side * self.side } }
 print(Box { side: 3 }.area(), Box { side: 3 }.twice())
 
+// Of what fits a pattern, and of parts of it.
+fn halves(n: Int) -> Result<(Int, Int), Str>
+    ensures Ok((a, b)) =>
+        a + b == n && b - a <= 1
+    ensures Err(why) => why.contains("{n}")
+{
+    if n < 0 { Err("not {n}") } else { Ok((n / 2, n - n / 2)) }
+}
+print(halves(7), halves(-1))
+fn sides(n: Int) -> (Int, Int) ensures (low, high) => low < high { (n - 1, n + 1) }
+print(sides(4))
+
 // It is a name anywhere else.
 fn old(requires: Int, ensures: Str) -> Str { "{requires}{ensures}" }
 print(old(1, "a"))
@@ -121,6 +133,9 @@ print(find("a\"é", ["b", "c"], 3))
 ---
 fn worse(n: Int) -> Int ensures result > n && !(result == 7) { if n == 6 { return 7 }; n }
 print(worse(6))
+---
+fn at(x: Int, xs: List<Int>) -> Option<Int> ensures Some(i) => i < xs.len() && xs[i] == x { Some(x) }
+print(at(9, [1, 2]))
 ---
 class Counter { var n: Int }
 fn Counter.bump(self) ensures self.n == old(self.n) + 1 { self.n += 2 }

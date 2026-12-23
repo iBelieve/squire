@@ -47,8 +47,9 @@
 // alike    = "symmetric" "(" NAME "," NAME {"," NAME} ")"
 // contract = "requires" expr                          (`available NAME`s with "&&" between them:
 //                                                     the interfaces it needs)
-//          | "ensures" expr                          (where `result` is what the function gives,
-//                                                     and `old(expr)` a value from its start)
+//          | "ensures" [pattern "=>"] expr           (where `result` is what the function gives,
+//                                                     which the pattern is for, and `old(expr)`
+//                                                     a value from its start)
 //                                                     (`requires`, `ensures`, `old` and
 //                                                     `available` are names anywhere else)
 // args     = [arg {"," arg}];  arg = [NAME ":"] expr
@@ -1010,7 +1011,7 @@ fn Parser.contracts(self, owner: Option<Str>, params: List<Param>) -> Result<Con
             break
         }
         let (at, first) = (self.pos(), self.at)
-        let condition = self.condition(params, ends)?
+        let (condition, shown) = self.condition(params, ends)?
         let asked = if ends { None } else { interfaces(condition) }
         if let Some(names) = asked {
             for asked_for in names {
@@ -1037,7 +1038,7 @@ fn Parser.contracts(self, owner: Option<Str>, params: List<Param>) -> Result<Con
             ensures: ends,
             title: "{name} {word} {self.text_from(first)}",
             condition,
-            shown: shown_in(condition),
+            shown,
         })
         let stmt = Stmt { at, end: self.tokens[self.at - 1].at.line, public: false, kind }
         if ends { ensures.push(stmt) } else { requires.push(stmt) }
@@ -1048,9 +1049,9 @@ fn Parser.contracts(self, owner: Option<Str>, params: List<Param>) -> Result<Con
     Ok(Contracts { needs, requires, olds: replace(self.olds, list(outer_olds)), ensures })
 }
 
-/// What a contract says of a function with `params`: an `ensures` if it
-/// `ends` it.
-fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<Expr, SyntaxError> {
+/// What a contract says of a function with `params`, and what to show of it
+/// when it is false: an `ensures` if it `ends` it.
+fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<(Expr, List<FieldValue>), SyntaxError> {
     var names = params.iter().map(fn(p) { p.name }).to_list()
     if ends {
         if names.contains(RESULT) {
@@ -1060,10 +1061,46 @@ fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<Expr, Synta
     }
     let locals = self.add_locals(names)
     let in_ensures = replace(self.in_ensures, ends)
+    let at = self.pos()
+    let of_result = if ends { self.result_pattern() } else { None }
+    let held = match of_result {
+        Some(pattern) => pattern.names(),
+        None => [],
+    }
+    let _ = self.add_locals(held)
     let condition = self.head()?
+    if self.is(.FatArrow) {
+        return Err(self.wrong("a pattern before => is for what the function gives, as in ensures Some(x) => x > 0"))
+    }
     self.in_ensures = in_ensures
     self.drop_locals(locals)
-    Ok(condition)
+    let Some(pattern) = of_result else { return Ok((condition, shown_in(condition, []))) }
+    let subject = Expr { at, kind: .Var(RESULT) }
+    let fits = Arm { at, pattern, guard: None, body: condition }
+    let rest = Arm { at, pattern: .Any, guard: None, body: Expr { at, kind: .Bool(true) } }
+    let whole = Expr { at, kind: .Match { subject, arms: [fits, rest], form: .Ensures } }
+    var shown = [FieldValue { name: RESULT, value: subject }]
+    for one in shown_in(condition, held) {
+        if one.name != RESULT {
+            shown.push(one)
+        }
+    }
+    Ok((whole, shown))
+}
+
+/// The pattern of `ensures pattern => condition`, and its arrow, if they are
+/// here: else nothing is taken.
+fn Parser.result_pattern(self) -> Option<Pattern> {
+    let (at, nesting) = (self.at, self.nesting)
+    if let Ok(pattern) = self.pattern() {
+        if self.eat(.FatArrow) {
+            self.skip_newlines()
+            return Some(pattern)
+        }
+    }
+    self.at = at
+    self.nesting = nesting
+    None
 }
 
 /// `old(expr)`, whose `old` was at `at`, at the `(`: a name for the value that

@@ -316,7 +316,8 @@ fn is_operator(tok: &Tok) -> bool {
     use Tok::*;
     matches!(
         tok,
-        AndAnd
+        FatArrow
+            | AndAnd
             | OrOr
             | Eq
             | Ne

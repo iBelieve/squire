@@ -68,7 +68,9 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
 }
 
 /// The block with inode `number`, one of the disk's, and where in it.
-pub fn Volume<D>.place_of(self, number: Int) -> Result<(Int, Int), Str> {
+pub fn Volume<D>.place_of(self, number: Int) -> Result<(Int, Int), Str>
+    requires number >= 1 && number <= self.superblock.inodes
+{
     let layout = self.superblock
     let (group, index) = self.group_of(number)
     let offset = index * layout.inode_size
@@ -124,7 +126,9 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
 
 /// The first block of `folder` from its block `from` on that is not a hole,
 /// and its number in the folder.
-pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str> {
+pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str>
+    requires from >= 0
+{
     if folder.kind != .Folder {
         return Err("inode {folder.number} is not a folder")
     }
@@ -153,7 +157,9 @@ fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
 
 /// The `count` bytes from byte `start` of `file`, or fewer where it ends:
 /// at most `MAX_READ`.
-pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes, Str> {
+pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes, Str>
+    ensures Ok(data) => data.len() <= count
+{
     if start < 0 || count < 0 || count > MAX_READ {
         return Err("a read is of 0 to {MAX_READ} bytes of a file, not {count} from {start}")
     }
