@@ -586,15 +586,16 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
-/// core module at `core`) joined with the part written in Squire, the lexer.
+/// core module at `core`) joined with the part written in Squire, the lexer and
+/// the parser.
 /// `browser` keeps the Squire part to what browsers can run.
 fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
-    let lexer = match browser {
-        true => lang::lexer::component_for_browsers(),
-        false => lang::lexer::component(),
+    let parser = match browser {
+        true => lang::front::component_for_browsers(),
+        false => lang::front::component(),
     };
-    let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
-        .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    let joined = squire_compose::compose(componentize(core)?, vec![parser.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the parser: {e}", core.display())))?;
     // Written only if it changed: the boot image is made again when a file
     // that goes into it is newer.
     if fs::read(out).is_ok_and(|old| old == joined) {

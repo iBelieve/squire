@@ -2064,6 +2064,45 @@ mod load {
             })
         }
 
+        /// The package in the folder `dir` whose files are these, by name:
+        /// its manifest, `main.sq` and the modules beside it. It has no
+        /// libraries.
+        pub(crate) fn of_files(dir: &str, files: &[(&str, &str)]) -> Result<Source, String> {
+            let mut of_package = Vec::new();
+            let mut manifest = None;
+            for (name, text) in files {
+                let path = format!("{dir}/{name}");
+                let Some(module) = name.strip_suffix(".sq") else {
+                    let read = Manifest::parse(text);
+                    manifest = Some(read.map_err(|errors| errors[0].show(&path))?);
+                    continue;
+                };
+                let file = File {
+                    path,
+                    package: 0,
+                    module: if module == MAIN {
+                        String::new()
+                    } else {
+                        module.into()
+                    },
+                    text: text.to_string(),
+                };
+                match module == MAIN {
+                    true => of_package.insert(0, file),
+                    false => of_package.push(file),
+                }
+            }
+            Ok(Source {
+                files: of_package,
+                packages: vec![Member {
+                    manifest: manifest.ok_or_else(|| format!("{dir} has no {MANIFEST}"))?,
+                    libraries: BTreeMap::new(),
+                }],
+                library: false,
+                testing: false,
+            })
+        }
+
         /// The folder of each Rust crate that is joined with the package.
         pub fn crates(&self) -> Vec<PathBuf> {
             let Some(package) = self.packages.first() else {
