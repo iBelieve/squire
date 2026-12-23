@@ -65,6 +65,7 @@ use crate::ast::{
 };
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
+use crate::fix::{self, Fix};
 use crate::front::Encoded;
 use crate::lexer::SyntaxError;
 use crate::module::{Header, ModuleUse, Package, Use};
@@ -819,6 +820,15 @@ impl Source {
             ..d.clone()
         };
         (path, placed)
+    }
+
+    /// The fix for an error, if it has one, in the lines of its file: only in
+    /// the program's own package, as a library is fixed as itself.
+    pub fn fix(&self, d: &Diagnostic) -> Option<Fix> {
+        let (file, _) = self
+            .line(d.line)
+            .filter(|(file, _)| self.files[*file].package == 0)?;
+        fix::of(&self.place(d).1, &self.files[file].text)
     }
 
     /// An error that came as text (`type error: line 120: ...`), with the
