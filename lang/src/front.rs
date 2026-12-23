@@ -141,6 +141,29 @@ pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
     part::outline(sources)
 }
 
+/// Whether `text` is a file that parses: one on its own, or one that others
+/// can use. What it says may be wrong in other ways.
+pub fn parses(text: &str) -> bool {
+    [false, true].into_iter().any(|library| {
+        let package = SourcePackage {
+            name: "",
+            libraries: Vec::new(),
+        };
+        let found = outline(&Sources {
+            files: vec![SourceFile {
+                path: "",
+                package: 0,
+                module: "",
+                line: 1,
+                text,
+            }],
+            packages: library.then_some(package).into_iter().collect(),
+            library,
+        });
+        !found.is_err_and(|problem| problem.is_syntax)
+    })
+}
+
 /// The code of the program in `sources`, once there is an [`outline`] of it:
 /// for its `tests`, with its fakes, or without them. `world` names what its
 /// imports define.
