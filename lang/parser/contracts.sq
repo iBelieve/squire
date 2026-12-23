@@ -118,6 +118,7 @@ fn Shown.look(self, expr: Expr) {
             self.look(index)
         }
         .Field { base, .. } => self.look(base),
+        .Match { subject, form: .Is, .. } => self.look(subject),
         .Call { args, .. } => {
             for arg in args {
                 self.look(arg.value)

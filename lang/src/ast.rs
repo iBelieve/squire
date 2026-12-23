@@ -207,6 +207,9 @@ pub enum Form {
     IfLetElse,
     /// `ensures pattern => condition`: the `_` arm is `true`.
     Ensures,
+    /// `value is pattern`: an arm for the pattern that gives true, and a `_`
+    /// arm that gives false. It only looks at the value.
+    Is,
 }
 
 /// Values for a record's fields, by name.

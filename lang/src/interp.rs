@@ -1855,7 +1855,11 @@ impl Interp {
                 }
             },
             Expr::Match(subject_expr, arms, form) => {
-                let (subject, lends) = self.subject(subject_expr, env).await?;
+                let (subject, lends) = match form {
+                    // It only looks at a variable too.
+                    Form::Is if is_place(subject_expr) => (self.expr(subject_expr, env).await?, true),
+                    _ => self.subject(subject_expr, env).await?,
+                };
                 let line = self.line.get();
                 for arm in arms {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {

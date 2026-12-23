@@ -11,8 +11,9 @@
 // Its numbers are big-endian, unlike the rest of ext4's. Of its features
 // (checksums, wider block numbers, blocks not to be replayed) it uses none,
 // and refuses to replay a journal that has some.
-use @/disk/{Blocks, Disk, read_bytes}
+use @/blocks/Blocks
 use @/superblock/{START, SIZE, recovering}
+use disk/{Disk, read_bytes}
 
 /// What each of its own blocks starts with.
 record Header be {

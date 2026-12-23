@@ -588,7 +588,8 @@ fn Writer.expr(self, expr: Expr) {
                 .Match => 0,
                 .IfLet => 1,
                 .IfLetElse => 2,
-                .Ensures => 3,
+                .Is => 3,
+                .Ensures => 4,
             })
             self.expr(subject)
             self.count(arms.len())

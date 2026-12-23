@@ -131,6 +131,10 @@ fn find(word: Str, words: List<Str>, limit: Int) -> Int
 }
 print(find("a\"é", ["b", "c"], 3))
 ---
+fn named(id: Option<Int>, name: Str) -> Str requires id is Some(1..9) && !(name is "") { name }
+print(named(Some(3), "a"))
+print(named(Some(3), ""))
+---
 fn worse(n: Int) -> Int ensures result > n && !(result == 7) { if n == 6 { return 7 }; n }
 print(worse(6))
 ---

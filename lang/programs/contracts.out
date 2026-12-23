@@ -21,6 +21,9 @@ error: first requires xs.len() > 0, but xs.len() is 0
 ---
 error: find requires words.contains(word) && limit > 0, but words is ["b", "c"] and word is "a\"é" and limit is 3
 ---
+a
+error: named requires id is Some(1..9) && !(name is ""), but id is Some(3) and name is ""
+---
 error: worse ensures result > n && !(result == 7), but result is 7 and n is 6
 ---
 error: at ensures Some(i) => i < xs.len() && xs[i] == x, but result is Some(9) and xs.len() is 2 and xs is [1, 2] and x is 9

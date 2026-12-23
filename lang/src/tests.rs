@@ -2610,6 +2610,102 @@ fn static_functions() {
 }
 
 #[test]
+fn is_asks_whether_a_value_fits() {
+    let red = "enum Color { Red, Blue(Int), Rgb { r: Int } }";
+    for (code, want) in [
+        (
+            "fn f(c: Color) -> Bool { c is .Red | .Blue(1) }",
+            "f : fn(Color) -> Bool",
+        ),
+        ("fn f(c: Color) { if c is .Red { print(1) } }", "f : fn(Color)"),
+        (
+            "fn f(c: Color) { if c is Color.Rgb { print(1) } }",
+            "type error: ",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is .Blue(n) }",
+            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+        ),
+        (
+            "fn f(a: Int, b: Int) -> Bool { a is b }",
+            "syntax error: is only asks whether a value fits, so it cannot name b",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is _ }",
+            "type error: this pattern fits every Color, so this is always true: leave it out",
+        ),
+        (
+            "fn f(c: Bool) -> Bool { c is true | false }",
+            "type error: this pattern fits every Bool, so this is always true",
+        ),
+        ("fn f(c: Int) -> Bool { c is .Red }", "type error: "),
+        (
+            "fn f(c: Int) -> Bool { 1 < c is 2 }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 is true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 == true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Color) -> Bool { !c is .Red }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n is 1 }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n & 1 is 0 && (!n) is 1 }",
+            "f : fn(Int) -> Bool",
+        ),
+        ("fn f(c: Color) -> Bool { !(c is .Red) }", "f : fn(Color) -> Bool"),
+        (
+            "record P { x: Int }; fn f(p: P) { if p is P { x: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is P { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { .. } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { r: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if (c is .Rgb { r: 1 }) { print(1) } }",
+            "f : fn(Color)",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is }",
+            "syntax error: expected a pattern",
+        ),
+    ] {
+        let results = eval(&[red, code]);
+        let got = results.last().expect("a result");
+        assert!(got.starts_with(want), "{code}: {got}");
+    }
+    // It leaves a variable's resource there, and one that was moved is gone.
+    for (code, want) in [
+        (
+            "fn f(own a: Option<File>) -> Bool { let there = a is Some(_); drop(a); there }",
+            "f : fn(Option<File>) -> Bool",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Bool { drop(a); a is Some(_) }",
+            "type error: a was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let results = eval(&["resource File { name: Str }", code]);
+        assert_eq!(results.last().expect("a result"), want, "{code}");
+    }
+}
+
+#[test]
 fn if_let_and_let_else_try_a_pattern() {
     for (code, want) in [
         (

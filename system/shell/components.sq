@@ -105,7 +105,7 @@ fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, 
         return Err("give it a component's file")
     }
     let file = place.open_file(args[0], false)?
-    let wasm = file.read()?
+    let wasm = file.read_all()?
     let before = Clock.now()
     let file_name = name_of(file, args[0])
     let component = Component.compile(file_name, wasm)?
@@ -161,13 +161,13 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     }
     let source = args[1]
     let out = args.get(2).unwrap_or(wasm_name(source))
-    match place.open_file(source, false)?.read()?.utf8() {
+    match place.open_file(source, false)?.read_all()?.utf8() {
         Some(text) => {
             let before = Clock.now()
             let wasm = Compiler.build(text)?
             let ms = ms_since(before)
             let file = place.open_file(out, true)?
-            let version = file.write(wasm)?
+            let version = file.write_all(wasm)?
             let kib = (wasm.len() + 1023) / 1024
             Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
         }

@@ -2072,7 +2072,14 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                let lends = self.subject(c, subject)?;
+                let lends = match form {
+                    // It only looks at a variable too.
+                    Form::Is if is_place(subject) => {
+                        self.expr(c, subject)?;
+                        true
+                    }
+                    _ => self.subject(c, subject)?,
+                };
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));

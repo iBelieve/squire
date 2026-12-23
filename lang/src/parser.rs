@@ -420,7 +420,8 @@ impl Encoded<'_> {
             0 => Form::Match,
             1 => Form::IfLet,
             2 => Form::IfLetElse,
-            3 => Form::Ensures,
+            3 => Form::Is,
+            4 => Form::Ensures,
             form => unknown("match", form),
         };
         let subject = self.boxed();
