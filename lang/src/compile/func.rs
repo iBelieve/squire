@@ -12,7 +12,7 @@ use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
 use super::layout;
-use super::module::FuncBody;
+use super::module::Code;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
@@ -250,7 +250,7 @@ impl FnGen {
 
     /// The function's code, or an error if it needs more locals than
     /// WebAssembly engines accept.
-    pub fn finish(self, c: &Compiler) -> Result<FuncBody, String> {
+    pub fn finish(self, c: &Compiler) -> Result<Code, String> {
         let mut locals = self.param_types;
         locals.extend(self.locals);
         let code = layout::pack(self.code, c.m.layouts(), &mut locals);
@@ -261,7 +261,7 @@ impl FnGen {
                 locals.len()
             ));
         }
-        Ok(FuncBody::new(locals, &code))
+        Ok(Code::func(locals, &code))
     }
 
     /// How many locals the function has.

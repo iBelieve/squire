@@ -10,14 +10,14 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["macros", "realloc"], optional = true }
-wasm-encoder = { workspace = true, features = ["wasmparser"] }
-# A world's file, compiled: its imports are made in a last pass
-# (`src/compile/link.rs`).
-wasmparser = { workspace = true }
+wasm-encoder = { workspace = true }
 
-# On a computer: WIT worlds (`src/wit.rs`), and the lexer and
-# the parser, which are a component (`src/front/host.rs`).
+# On a computer: WIT worlds (`src/wit.rs`), modules for browsers
+# (`src/compile/plain.rs`), and the lexer and the parser, which are a
+# component (`src/front/host.rs`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
+wasmparser = { workspace = true }
 wit-component = { workspace = true }
 wit-parser = { workspace = true }
 semver = { workspace = true }

@@ -55,7 +55,6 @@ mod func;
 mod helpers;
 mod ints;
 mod layout;
-mod link;
 mod module;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
@@ -71,12 +70,11 @@ use crate::check::{Body, Checker, replace_params};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
-use module::{FuncBody, ModuleBuilder, sub};
+use module::{Code, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_encoder::{
-    ArrayType, CompositeInnerType, ConstExpr, FieldType, GlobalType, HeapType, RefType, StorageType,
-    StructType, ValType,
+    ArrayType, CompositeInnerType, FieldType, GlobalType, HeapType, RefType, StorageType, StructType, ValType,
 };
 
 /// Compile `source` to a component in the `squire:console/app` world: its
@@ -131,7 +129,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     }
     let mut c = Compiler::new(&checker, &[&prelude.block, &program]);
     c.program(&program)?;
-    c.m.finish()
+    c.m.finish(true)
 }
 
 /// Compile the file of a world (see [`crate::module`]) to a core module:
@@ -154,21 +152,9 @@ pub fn world_module(
     }
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(checker, &blocks);
-    // The imports first: the file's top-level code may call them.
-    let mut stubs = Vec::new();
-    // Each exported resource's intrinsics, imported after the world's
-    // functions.
-    let mut import_names: Vec<(String, String)> = names
-        .imports
-        .iter()
-        .zip(&desc.imports)
-        .map(|((module, name), func)| match func.is_async {
-            true => (module.clone(), format!("[async-lower]{name}")),
-            false => (module.clone(), name.clone()),
-        })
-        .collect();
+    // The imports first: the file's top-level code may call them. These are
+    // each exported resource's intrinsics.
     let mut intrinsics = HashMap::new();
-    let mut intrinsic_stubs = Vec::new();
     for resource in &names.resources {
         use crate::abi::Core;
         let sigs: [(&str, &[Core], &[Core]); 3] = [
@@ -177,32 +163,30 @@ pub fn world_module(
             ("resource-drop", &[Core::I32], &[]),
         ];
         let made = sigs.map(|(what, params, results)| {
-            import_names.push((resource.module.clone(), format!("[{what}]{}", resource.name)));
-            let stub = wit::stub(&mut c, params, results);
-            intrinsic_stubs.push(stub);
-            stub
+            let name = format!("[{what}]{}", resource.name);
+            wit::import(&mut c, &resource.module, name, params, results)
         });
         intrinsics.insert(resource.index, made);
     }
-    let mut stream_imports = Vec::new();
     let streams = names.streams.iter().enumerate().map(|(k, names)| {
         let stream = desc.squire_type(&crate::abi::AbiType::Stream(k as u32));
-        wit_stream::Kind::new(&mut c, names, &stream, &mut stream_imports)
+        wit_stream::Kind::new(&mut c, names, &stream)
     });
     let streams = streams.collect();
-    for (name, stub) in stream_imports {
-        import_names.push(name);
-        intrinsic_stubs.push(stub);
-    }
     let glue = wit::Glue {
         desc,
         intrinsics,
         streams,
     };
+    let mut imports = Vec::new();
     let mut glue_fns = Vec::new();
-    for func in &desc.imports {
+    for (func, (module, name)) in desc.imports.iter().zip(&names.imports) {
         let (params, results) = glue.lowered_signature(func);
-        stubs.push(wit::stub(&mut c, &params, &results));
+        let name = match func.is_async {
+            true => format!("[async-lower]{name}"),
+            false => name.clone(),
+        };
+        imports.push(wit::import(&mut c, module, name, &params, &results));
         let squire: Vec<ValType> = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
         let ret = c.val(&ret);
@@ -212,8 +196,10 @@ pub fn world_module(
         c.host_imports.push(index);
         glue_fns.push(index);
     }
-    for ((func, stub), index) in desc.imports.iter().zip(&stubs).zip(&glue_fns) {
-        glue.import(&mut c, func, *stub, *index)?;
+    // `print` prints on the world's console, as in the interpreter.
+    c.m.print_to(crate::module::console(desc).map(|i| imports[i]));
+    for ((func, import), index) in desc.imports.iter().zip(&imports).zip(&glue_fns) {
+        glue.import(&mut c, func, *import, *index)?;
     }
     for k in 0..desc.streams.len() {
         for call in crate::module::StreamCall::ALL {
@@ -255,10 +241,13 @@ pub fn world_module(
                     Some((interface, method)) => (interface, method),
                     None => ("$root", name.as_str()),
                 };
-                import_names.push((format!("[export]{module}"), format!("[task-return]{method}")));
-                let result = glue.returned_signature(func);
-                let returned = wit::stub(&mut c, &result, &[]);
-                intrinsic_stubs.push(returned);
+                let returned = wit::import(
+                    &mut c,
+                    &format!("[export]{module}"),
+                    format!("[task-return]{method}"),
+                    &glue.returned_signature(func),
+                    &[],
+                );
                 wit::Target::Tasks(c.as_task(&func.name, target, params, ret), returned)
             }
             false => wit::Target::Call(target),
@@ -275,13 +264,10 @@ pub fn world_module(
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
-    let module = c.m.finish()?;
-    let console = crate::module::console(desc);
-    stubs.extend(intrinsic_stubs);
     // What the runtime waits for async imports with, and runs async
     // exports.
     if desc.imports.iter().chain(&desc.exports).any(|f| f.is_async) {
-        for (name, stub) in [
+        for (name, func) in [
             ("[waitable-set-new]", rt::func::waitable_set_new),
             ("[waitable-set-poll]", rt::func::waitable_set_poll),
             ("[waitable-set-drop]", rt::func::waitable_set_drop),
@@ -290,19 +276,11 @@ pub fn world_module(
             ("[context-get-0]", rt::func::context_get),
             ("[context-set-0]", rt::func::context_set),
         ] {
-            import_names.push(("$root".into(), name.into()));
-            stubs.push(stub);
+            c.m.import(func, "$root", name);
         }
     }
-    let linked = link::link(
-        &module,
-        &link::Imports {
-            names: &import_names,
-            stubs: &stubs,
-            console,
-        },
-    )?;
-    Ok(linked)
+    // Names would make a component's WebAssembly 10 to 20% larger.
+    c.m.finish(false)
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -346,7 +324,7 @@ pub(crate) fn test_module(
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
-    c.m.finish()
+    c.m.finish(true)
 }
 
 /// The names a top-level `let` or `var` defines. `_` is none: no code can
@@ -686,7 +664,7 @@ impl<'a> Compiler<'a> {
                         mutable: true,
                         shared: false,
                     },
-                    zero(ValType::I32),
+                    &[zero(ValType::I32)],
                 );
                 self.m.name_global(set, format!("{name}.set"));
                 self.global_set.insert(name.clone(), set);
@@ -710,7 +688,7 @@ impl<'a> Compiler<'a> {
                 mutable: true,
                 shared: false,
             },
-            zero(val),
+            &[zero(val)],
         );
         self.m.name_global(index, name.to_string());
         self.globals.insert(name.clone(), (index, ty));
@@ -795,7 +773,7 @@ impl<'a> Compiler<'a> {
                 I::End,
             ]);
         }
-        self.m.define_func(main, FuncBody::new([], &code));
+        self.m.define_func(main, Code::func([], &code));
         if suspends {
             self.m.declare(main);
         }
@@ -827,7 +805,7 @@ impl<'a> Compiler<'a> {
                 I::Call(rt::func::fail),
                 I::Unreachable,
             ];
-            self.m.define_func(index, FuncBody::new([], &code));
+            self.m.define_func(index, Code::func([], &code));
             self.host_imports.push(index);
         }
     }
@@ -840,7 +818,7 @@ impl<'a> Compiler<'a> {
                 mutable: true,
                 shared: false,
             },
-            zero(ValType::I32),
+            &[zero(ValType::I32)],
         );
         self.m.name_global(flag, name);
         flag
@@ -892,7 +870,7 @@ impl<'a> Compiler<'a> {
                     mutable: true,
                     shared: false,
                 },
-                zero(val),
+                &[zero(val)],
             )
         };
         let args: Vec<u32> = params.into_iter().map(|val| global(self, val)).collect();
@@ -907,7 +885,7 @@ impl<'a> Compiler<'a> {
         // in again, unused.
         let mut code: Vec<I> = args.iter().map(|arg| I::GlobalGet(*arg)).collect();
         code.extend([I::Call(target), I::GlobalSet(result)]);
-        self.m.define_func(run, FuncBody::new([], &code));
+        self.m.define_func(run, Code::func([], &code));
         self.m.declare(run);
         AsTask { run, args, result }
     }
@@ -948,7 +926,7 @@ impl<'a> Compiler<'a> {
             I::End,
             I::Call(rt::func::err_result),
         ]);
-        self.m.define_func(run, FuncBody::new([], &code));
+        self.m.define_func(run, Code::func([], &code));
         self.m.export_func(name, run);
     }
 
@@ -1063,7 +1041,7 @@ impl<'a> Compiler<'a> {
                     mutable: true,
                     shared: false,
                 },
-                zero(val),
+                &[zero(val)],
             )
         });
         for (i, global) in globals.iter().enumerate() {
@@ -1101,8 +1079,6 @@ impl<'a> Compiler<'a> {
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
         let text = self.fns[name].shown();
-        // The global names it: it is kept even if no code calls it.
-        self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
         init.extend(
             text.bytes()
@@ -1119,7 +1095,7 @@ impl<'a> Compiler<'a> {
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended(init),
+            &init,
         );
         self.m
             .name_global(global, format!("{}.value", instance_name(&key.0, &key.1)));
@@ -1147,7 +1123,7 @@ impl<'a> Compiler<'a> {
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended(init),
+            &init,
         );
         let holds_name = match holds {
             Constant::Nothing => String::new(),
@@ -1195,7 +1171,7 @@ impl<'a> Compiler<'a> {
             .map(|i| wasm_encoder::Instruction::LocalGet(i as u32 + 1))
             .collect();
         code.push(wasm_encoder::Instruction::Call(target));
-        self.m.define_func(index, FuncBody::new([], &code));
+        self.m.define_func(index, Code::func([], &code));
         self.m.declare(index);
         Ok(index)
     }
@@ -1524,12 +1500,13 @@ fn field(val: ValType, mutable: bool) -> FieldType {
 }
 
 /// The zero of a WebAssembly type: what a local or global starts as.
-pub fn zero(val: ValType) -> ConstExpr {
+pub fn zero(val: ValType) -> wasm_encoder::Instruction<'static> {
+    use wasm_encoder::Instruction as I;
     match val {
-        ValType::I32 => ConstExpr::i32_const(0),
-        ValType::I64 => ConstExpr::i64_const(0),
-        ValType::F64 => ConstExpr::f64_const(0.0.into()),
-        ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
+        ValType::I32 => I::I32Const(0),
+        ValType::I64 => I::I64Const(0),
+        ValType::F64 => I::F64Const(0.0.into()),
+        ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     }
 }
