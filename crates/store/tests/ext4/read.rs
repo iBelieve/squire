@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Files of every kind the library reads, in the folder `dir`.
-fn make_tree(dir: &Path) {
+pub fn make_tree(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir.join("a/b/c")).unwrap();
     fs::write(dir.join("empty"), b"").unwrap();
@@ -61,7 +61,7 @@ fn make_tree(dir: &Path) {
 }
 
 /// The lines the reader should print for what is in `dir`, at `path`.
-fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: &mut Vec<String>) {
+pub fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: &mut Vec<String>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let name = format!("{path}/{}", entry.file_name().to_str().unwrap());
@@ -77,6 +77,8 @@ fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: 
         } else if meta.is_symlink() {
             let target = fs::read_link(entry.path()).unwrap();
             ("Link", meta.nlink(), format!("-> {}", target.display()))
+        } else if !meta.is_file() {
+            ("Special", meta.nlink(), String::new())
         } else {
             let data = fs::read(entry.path()).unwrap();
             (
