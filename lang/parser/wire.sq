@@ -11,8 +11,9 @@
 // Changing how a thing is written takes a new seed (tools/seed.sh), as the
 // parser in it writes the old way. Adding a kind of thing does not.
 use @/lexer/{Token, Piece, Pos}
-use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, Fake, FieldDef, FieldValue, File, Function, Generic}
-use @/tree/{Header, ImplDef, Integer, InterfaceUse, ItemUse, Maker, Mention, Named, Op, Package, Param, Pattern}
+use @/package/{Faked, Kind, Parsed, Program}
+use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
+use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
 /// How many numbers a part of them has: fewer than the most a list holds.
@@ -33,13 +34,13 @@ pub fn Writer.new() -> Writer {
 
 /// The parts of the numbers, the texts and the floats.
 pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
-    self.parts.push(replace(self.numbers, []))
-    (replace(self.parts, []), replace(self.texts, []), replace(self.floats, []))
+    self.parts.push(take(self.numbers))
+    (self.parts, self.texts, self.floats)
 }
 
 fn Writer.put(self, n: U32) {
     if self.numbers.len() == PART {
-        self.parts.push(replace(self.numbers, []))
+        self.parts.push(take(self.numbers))
     }
     self.numbers.push(n)
 }
@@ -65,6 +66,9 @@ fn Writer.text(self, text: Str) {
     }
     self.put(n)
 }
+
+/// What a name means.
+fn Writer.name(self, name: Name) { self.text(name.means) }
 
 fn Writer.float(self, x: Float) {
     self.count(self.floats.len())
@@ -144,9 +148,107 @@ fn Writer.pieces(self, pieces: List<Piece>) {
     }
 }
 
-/// What the rest of the compiler wants of a file on its own comes first.
-pub fn Writer.file(self, file: File) {
-    self.header(file.header)
+/// What a program is, apart from its code: `kind`, and the interfaces it
+/// `uses`; then its root's blocks, and what each file asks for.
+pub fn Writer.outline(self, program: Parsed, kind: Kind, uses: List<InterfaceUse>) {
+    match kind {
+        .Program => self.put(0),
+        .World(name) => {
+            self.put(1)
+            self.text(name)
+        }
+        .Serves => self.put(2),
+        .Uses => self.put(3),
+    }
+    let root = program.files[0]
+    // A file on its own says which package it is; another's manifest does.
+    match root.header.package {
+        None => self.put(0),
+        Some(Package { at, name, version }) => {
+            self.put(1)
+            self.pos(at)
+            self.text(name)
+            self.text(version)
+        }
+    }
+    self.interface_uses(uses)
+    self.blocks(root)
+    self.flag(program.files.iter().any(fn(f) { f.prints }))
+    self.count(program.files.len())
+    for file in program.files {
+        self.asks(file)
+    }
+}
+
+/// What a file uses and defines, and what its code asks for.
+fn Writer.asks(self, file: File) {
+    self.interface_uses(file.header.interfaces)
+    let taken = file.header.items.iter().map(fn(one) { one.names }).to_list()
+    self.count(taken.iter().map(fn(names) { names.len() }).sum())
+    for names in taken {
+        for one in names {
+            self.pos(one.at)
+            self.text(one.alias.unwrap_or(one.name))
+        }
+    }
+    self.mentions(file.mentions)
+    // Its fakes' too, though not for others.
+    var defined: List<(Str, Bool, Bool)> = []
+    for stmt in file.stmts {
+        if let Some(name) = stmt.kind.defines() {
+            defined.push((name, stmt.public, stmt.kind.is_type()))
+        }
+    }
+    for fake in file.fakes {
+        for stmt in fake.stmts {
+            if let Some(name) = stmt.kind.defines() {
+                defined.push((name, false, stmt.kind.is_type()))
+            }
+        }
+    }
+    self.count(defined.len())
+    for (name, public, is_type) in defined {
+        self.text(name)
+        self.flag(public)
+        self.flag(is_type)
+    }
+}
+
+/// A program's code. Before each statement is which file it is in, whose
+/// source its spans are of.
+pub fn Writer.program(self, program: Program) {
+    self.count(program.stmts.len())
+    for one in program.stmts {
+        self.count(one.file)
+        self.one_stmt(one.stmt)
+    }
+    self.count(program.private.len())
+    for method in program.private {
+        self.text(method.name)
+        self.count(method.file)
+    }
+    self.count(program.fakes.len())
+    for Faked { name, at, end, fns, types, says_available } in program.fakes {
+        self.text(name)
+        self.pos(at)
+        self.put(end)
+        self.count(fns.len())
+        for one in fns {
+            self.named(one)
+        }
+        self.count(types.len())
+        for ty in types {
+            self.text(ty.name)
+            self.pos(ty.at)
+            self.flag(ty.is_resource)
+        }
+        self.flag(says_available)
+    }
+    self.flag(program.has_fakes)
+}
+
+/// What the file's `provide` and `interface` blocks are.
+pub fn Writer.blocks(self, file: File) {
     self.count(file.contracts.len())
     for contract in file.contracts {
         self.contract(contract)
@@ -156,46 +258,22 @@ pub fn Writer.file(self, file: File) {
         self.text(of)
         self.text(text)
     }
-    self.count(file.mentions.len())
-    for Mention { at, of, name, tested } in file.mentions {
+}
+
+pub fn Writer.mentions(self, mentions: List<Mention>) {
+    self.count(mentions.len())
+    for Mention { at, of, name, tested } in mentions {
         self.pos(at)
         self.text(of)
         self.text(name)
         self.flag(tested)
     }
-    self.flag(file.prints)
-    self.stmts(file.stmts)
-    self.count(file.fakes.len())
-    for Fake { name, at, end, stmts } in file.fakes {
-        self.text(name)
-        self.pos(at)
-        self.put(end)
-        self.stmts(stmts)
-    }
 }
 
-fn Writer.header(self, header: Header) {
-    self.optional_name(header.world)
-    match header.package {
-        None => self.put(0),
-        Some(Package { at, name, version }) => {
-            self.put(1)
-            self.pos(at)
-            self.text(name)
-            self.text(version)
-        }
-    }
-    self.count(header.interfaces.len())
-    for one in header.interfaces {
+fn Writer.interface_uses(self, uses: List<InterfaceUse>) {
+    self.count(uses.len())
+    for one in uses {
         self.interface_use(one)
-    }
-    self.count(header.items.len())
-    for ItemUse { at, public, inside, path, names } in header.items {
-        self.pos(at)
-        self.flag(public)
-        self.flag(inside)
-        self.names(path)
-        self.used(names)
     }
 }
 
@@ -236,14 +314,18 @@ fn Writer.contract(self, contract: Contract) {
     self.names(contract.waits)
 }
 
-fn Writer.stmts(self, stmts: List<Stmt>) {
+pub fn Writer.stmts(self, stmts: List<Stmt>) {
     self.count(stmts.len())
     for stmt in stmts {
-        self.pos(stmt.at)
-        self.put(stmt.end)
-        self.flag(stmt.public)
-        self.stmt(stmt.kind)
+        self.one_stmt(stmt)
     }
+}
+
+fn Writer.one_stmt(self, stmt: Stmt) {
+    self.pos(stmt.at)
+    self.put(stmt.end)
+    self.flag(stmt.public)
+    self.stmt(stmt.kind)
 }
 
 fn Writer.stmt(self, kind: StmtKind) {
@@ -254,7 +336,7 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Let { name, ty, value, mutable } => {
             self.put(1)
-            self.text(name)
+            self.name(name)
             self.optional_type(ty)
             self.expr(value)
             self.flag(mutable)
@@ -334,12 +416,15 @@ fn Writer.generics(self, generics: List<Generic>) {
     self.count(generics.len())
     for Generic { name, traits } in generics {
         self.text(name)
-        self.names(traits)
+        self.count(traits.len())
+        for bound in traits {
+            self.name(bound)
+        }
     }
 }
 
 fn Writer.type_def(self, def: TypeDef) {
-    self.text(def.name)
+    self.name(def.name)
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.generics(def.generics)
@@ -360,17 +445,8 @@ fn Writer.type_def(self, def: TypeDef) {
             self.put(3)
             self.cases(cases)
         }
-        .Layout { fields, places, big_endian } => {
-            self.put(4)
-            self.fields(fields)
-            for place in places {
-                self.u64(place.start)
-                self.u64(place.end)
-            }
-            self.flag(big_endian)
-        }
         .Refined(base) => {
-            self.put(5)
+            self.put(4)
             self.ty(base)
         }
     }
@@ -405,7 +481,7 @@ fn Writer.cases(self, cases: List<CaseDef>) {
 }
 
 fn Writer.trait_def(self, def: TraitDef) {
-    self.text(def.name)
+    self.name(def.name)
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.count(def.methods.len())
@@ -416,8 +492,8 @@ fn Writer.trait_def(self, def: TraitDef) {
 }
 
 fn Writer.impl_def(self, def: ImplDef) {
-    self.text(def.trait_name)
-    self.text(def.target)
+    self.name(def.trait_name)
+    self.name(def.target)
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.generics(def.generics)
@@ -429,7 +505,14 @@ fn Writer.impl_def(self, def: ImplDef) {
 }
 
 fn Writer.function(self, def: Function) {
-    self.optional_text(def.name)
+    match def.name {
+        None => self.put(0),
+        Some(name) => {
+            self.put(1)
+            self.name(name)
+        }
+    }
+    self.flag(def.of_layout)
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.optional_type(def.receiver)
@@ -445,7 +528,7 @@ fn Writer.function(self, def: Function) {
     self.names(def.symmetric)
     self.count(def.requires.len())
     for needed in def.requires {
-        self.named(needed)
+        self.needed(needed)
     }
     self.stmts(def.body)
 }
@@ -474,7 +557,7 @@ fn Writer.ty(self, ty: Type) {
     match ty {
         .Named { name, args } => {
             self.put(0)
-            self.text(name)
+            self.name(name)
             self.types(args)
         }
         .Fn { params, ret } => {
@@ -523,8 +606,14 @@ fn Writer.values(self, fields: List<FieldValue>) {
 
 fn Writer.args(self, args: List<Arg>) {
     self.count(args.len())
-    for Arg { name, value } in args {
-        self.optional_name(name)
+    for Arg { name: parameter, value } in args {
+        self.optional_name(parameter)
+        // Just a variable: it names the parameter it has the name of, as the
+        // file calls it.
+        self.optional_text(match (parameter, value.kind) {
+            (None, .Var(name)) | (None, .Argument(name)) => Some(name.text),
+            _ => None,
+        })
         self.expr(value)
     }
 }
@@ -537,6 +626,11 @@ fn Writer.optional_name(self, name: Option<Named>) {
             self.named(given)
         }
     }
+}
+
+fn Writer.needed(self, given: Needed) {
+    self.pos(given.at)
+    self.name(given.name)
 }
 
 fn Writer.named(self, given: Named) {
@@ -579,11 +673,11 @@ fn Writer.expr(self, expr: Expr) {
         }
         .Var(name) => {
             self.put(7)
-            self.text(name)
+            self.name(name)
         }
         .Argument(name) => {
             self.put(8)
-            self.text(name)
+            self.name(name)
         }
         .Not(value) => {
             self.put(9)
@@ -707,7 +801,7 @@ fn Writer.expr(self, expr: Expr) {
         }
         .Available(asked) => {
             self.put(29)
-            self.named(asked)
+            self.needed(asked)
         }
         .Body(stmts) => {
             self.put(30)
@@ -719,14 +813,22 @@ fn Writer.expr(self, expr: Expr) {
 fn Writer.case(self, case: CaseName) {
     self.text(case.name)
     self.flag(case.bare)
-    self.optional_text(case.owner)
+    match case.owner {
+        None => self.put(0),
+        Some(owner) => {
+            self.put(1)
+            self.name(owner)
+            // How the code wrote it.
+            self.text(owner.text)
+        }
+    }
 }
 
 fn Writer.maker(self, maker: Maker) {
     match maker {
         .Record(name) => {
             self.put(0)
-            self.text(name)
+            self.name(name)
         }
         .Case(case) => {
             self.put(1)
@@ -782,7 +884,7 @@ fn Writer.pattern(self, pattern: Pattern) {
         .Any => self.put(0),
         .Bind(name) => {
             self.put(1)
-            self.text(name)
+            self.name(name)
         }
         .Int(n) => {
             self.put(2)

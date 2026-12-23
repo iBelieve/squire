@@ -2,6 +2,17 @@
 // its own (lang/src/ast.rs), made from this one: see wire.sq.
 use @/lexer/Pos
 
+/// A name in the code that can mean something of another file's, or that
+/// defines something others can name. Names (names.sq) says what it means.
+pub class Name {
+    text: Str,
+    /// Its name in the whole program: its text, until something says
+    /// otherwise.
+    var means: Str,
+}
+
+pub fn Name.of(text: Str) -> Name { Name { text, means: text } }
+
 /// A file.
 pub record File {
     header: Header,
@@ -100,7 +111,7 @@ pub record Stmt {
 
 pub enum StmtKind {
     /// `let name = value`, or a `var` (`mutable`).
-    Let { name: Str, ty: Option<Type>, value: Expr, mutable: Bool },
+    Let { name: Name, ty: Option<Type>, value: Expr, mutable: Bool },
     /// `let (a, b) = value`: names and `_` only.
     Unpack { pattern: Pattern, value: Expr },
     /// `let Some(n) = value else { ... }`; `at` is where the pattern is.
@@ -137,10 +148,10 @@ pub record Claim {
 pub record Fake { name: Str, at: Pos, end: U32, stmts: List<Stmt> }
 
 /// `T: Show + Eq`: a type parameter, and the traits it must have.
-pub record Generic { name: Str, traits: List<Str> }
+pub record Generic { name: Str, traits: List<Name> }
 
 pub record TypeDef {
-    name: Str,
+    name: Name,
     generics: List<Generic>,
     body: TypeBody,
     /// The values of the fields that can be left out.
@@ -153,8 +164,6 @@ pub record TypeDef {
 
 pub enum TypeBody {
     Record(List<FieldDef>),
-    /// A record with a byte layout: where each field is.
-    Layout { fields: List<FieldDef>, places: List<Place>, big_endian: Bool },
     Class(List<FieldDef>),
     Resource(List<FieldDef>),
     Enum(List<CaseDef>),
@@ -164,9 +173,6 @@ pub enum TypeBody {
 
 pub record FieldDef { name: Str, ty: Type, mutable: Bool }
 
-/// A field's bytes in a byte layout.
-pub record Place { start: U64, end: U64 }
-
 pub record CaseDef { name: Str, holds: Holds }
 
 pub enum Holds {
@@ -175,15 +181,15 @@ pub enum Holds {
     Fields(List<FieldDef>),
 }
 
-pub record TraitDef { name: Str, methods: List<Method>, at: Pos, start: U32, end: U32 }
+pub record TraitDef { name: Name, methods: List<Method>, at: Pos, start: U32, end: U32 }
 
 /// A trait's or an impl's method, and whether it has a body.
 pub record Method { def: Function, has_body: Bool }
 
 pub record ImplDef {
-    trait_name: Str,
+    trait_name: Name,
     generics: List<Generic>,
-    target: Str,
+    target: Name,
     /// The type's arguments, each one of the type parameters.
     args: List<Str>,
     methods: List<Function>,
@@ -194,7 +200,7 @@ pub record ImplDef {
 
 pub record Function {
     /// None for a value, `fn(x) { ... }`. A method's is `Type.name`.
-    name: Option<Str>,
+    name: Option<Name>,
     receiver: Option<Type>,
     generics: List<Generic>,
     params: List<Param>,
@@ -202,8 +208,10 @@ pub record Function {
     symmetric: List<Str>,
     /// The interfaces that have to be there to call it. The conditions it
     /// `requires` and `ensures` are in its body.
-    requires: List<Named>,
+    requires: List<Needed>,
     body: List<Stmt>,
+    /// Whether its type's byte layout gives it (layout.sq).
+    of_layout: Bool,
     at: Pos,
     start: U32,
     end: U32,
@@ -212,7 +220,7 @@ pub record Function {
 pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr> }
 
 pub enum Type {
-    Named { name: Str, args: List<Type> },
+    Named { name: Name, args: List<Type> },
     Fn { params: List<Type>, ret: Option<Type> },
     Tuple(List<Type>),
 }
@@ -229,19 +237,19 @@ pub enum ExprKind {
     Char(Char),
     Str(Str),
     List(List<Expr>),
-    Var(Str),
+    Var(Name),
     /// One that holds a value is what a Call calls.
     Case(CaseName),
     /// A name that is a call's argument or a list's item, and is not a
     /// parameter's or a loop variable's: if it is a built-in function's, it
     /// stands for a function that calls it. The rest of the compiler knows
     /// which those are.
-    Argument(Str),
+    Argument(Name),
     Not(Expr),
     Negative(Expr),
     Await(Expr),
     /// `available Clock`: whether the interface is there.
-    Available(Named),
+    Available(Needed),
     Binary { op: Op, left: Expr, right: Expr },
     Call { callee: Expr, args: List<Arg> },
     Method { base: Expr, name: Str, args: List<Arg> },
@@ -284,7 +292,7 @@ pub enum Form {
 pub record CaseName {
     name: Str,
     /// The enum, if the code says: `Kind.Folder`.
-    owner: Option<Str>,
+    owner: Option<Name>,
     /// Whether it is written as only its name, `None`, as only the prelude's
     /// enums' can be.
     bare: Bool,
@@ -292,7 +300,7 @@ pub record CaseName {
 
 /// What the `Name` of `Name { ... }` is.
 pub enum Maker {
-    Record(Str),
+    Record(Name),
     Case(CaseName),
 }
 
@@ -317,6 +325,9 @@ pub record Arg { name: Option<Named>, value: Expr }
 /// A name in the code, and where it is.
 pub record Named { at: Pos, name: Str }
 
+/// An interface that code asks for.
+pub record Needed { at: Pos, name: Name }
+
 pub record FieldValue { name: Str, value: Expr }
 
 /// A piece of a string with code in it.
@@ -329,7 +340,7 @@ pub record Arm { at: Pos, pattern: Pattern, guard: Option<Expr>, body: Expr }
 
 pub enum Pattern {
     Any,
-    Bind(Str),
+    Bind(Name),
     Int(Integer),
     Char(Char),
     Str(Str),
@@ -347,7 +358,7 @@ pub record FieldPattern { name: Str, pattern: Pattern }
 
 /// The names it binds, in order (of an Or, as its first pattern has
 /// them).
-pub fn Pattern.names(self) -> List<Str> {
+pub fn Pattern.names(self) -> List<Name> {
     match self {
         .Bind(name) => [name],
         .Case { inner: Some(inner), .. } => inner.names(),
@@ -358,8 +369,8 @@ pub fn Pattern.names(self) -> List<Str> {
     }
 }
 
-fn all_names(patterns: List<Pattern>) -> List<Str> {
-    var names: List<Str> = []
+fn all_names(patterns: List<Pattern>) -> List<Name> {
+    var names: List<Name> = []
     for pattern in patterns {
         for name in pattern.names() {
             names.push(name)
@@ -367,6 +378,9 @@ fn all_names(patterns: List<Pattern>) -> List<Str> {
     }
     names
 }
+
+/// Their texts.
+pub fn Pattern.texts(self) -> List<Str> { self.names().iter().map(fn(n) { n.text }).to_list() }
 
 /// Whether it is only names and `_`, of a tuple's or a record's parts.
 pub fn Pattern.only_unpacks(self) -> Bool {
