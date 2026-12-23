@@ -56,6 +56,8 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Char => "Char".into(),
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
+        Ty::U8x16 => "U8x16".into(),
+        Ty::Mask16 => "Mask16".into(),
         Ty::Range => "Range".into(),
         Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
