@@ -352,12 +352,12 @@ impl Encoded<'_> {
             16 => Expr::Field(self.boxed(), self.text()),
             17 => Expr::Block(self.block()),
             18 => Expr::If(self.boxed(), self.block(), self.optional(Self::boxed)),
-            19 => Expr::While(self.boxed(), self.block()),
+            19 => Expr::While(self.boxed(), Rc::new(self.block())),
             20 => {
                 let (pattern, value, body) = self.fitting();
-                Expr::WhileLet(Box::new(pattern), Box::new(value), body)
+                Expr::WhileLet(Box::new(pattern), Box::new(value), Rc::new(body))
             }
-            21 => Expr::For(self.text(), self.boxed(), Rc::new(self.block())),
+            21 => Expr::For(self.text(), self.boxed(), Rc::new(self.block()), OnceCell::new()),
             22 => Expr::Fn(Rc::new(self.function())),
             23 => Expr::Interp(self.list(|p| match p.flag() {
                 false => Piece::Text(p.text()),

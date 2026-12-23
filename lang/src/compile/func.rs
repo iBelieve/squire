@@ -164,6 +164,9 @@ pub struct FnGen {
     top: bool,
     /// The function's name, for the name section and its closures' names.
     pub name: String,
+    /// If its code writes a Stream, the local holding the writer (see
+    /// `stream`).
+    pub(super) writer: Option<u32>,
     /// Its parameters' and locals' names, for the name section.
     local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
@@ -204,6 +207,7 @@ impl FnGen {
             deferred: None,
             top,
             name: String::new(),
+            writer: None,
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
@@ -711,9 +715,18 @@ impl FnGen {
                     }
                 }
             }
-            Ok(())
+            // Never read: it ends as it starts.
+            match f.writer {
+                Some(writer) => f.leave_if_stopped(c, writer),
+                None => Ok(()),
+            }
         })?;
         self.block_in_scope(c, &def.body)?;
+        if self.writer.is_some() {
+            // Its last line has no value.
+            self.emit(I::Drop);
+            self.ended_well(c)?;
+        }
         self.scopes.pop();
         self.close_frame(c)?;
         self.settle_deferred(c);
@@ -938,7 +951,7 @@ impl FnGen {
 
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
-    fn leave(&mut self, c: &mut Compiler) -> Gen {
+    pub(super) fn leave(&mut self, c: &mut Compiler) -> Gen {
         if self.leave_inline(c)? {
             return Ok(());
         }
@@ -1312,6 +1325,7 @@ impl FnGen {
         note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
+            StmtKind::Yield(value) if self.is_writers() => self.yield_part(c, value)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
             StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
@@ -1529,6 +1543,7 @@ impl FnGen {
             StmtKind::Return(value) => {
                 match value {
                     Some(value) => self.take(c, value)?,
+                    None if self.is_writers() => self.ended_well(c)?,
                     None => self.emit(I::I32Const(0)),
                 }
                 self.leave(c)?;
@@ -1845,7 +1860,11 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
-            Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                note(|| "for Stream".into());
+                self.for_stream(c, e, iter, stream)?;
+            }
+            Expr::For(name, iter, body, _) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
                 self.closure(c, def, &ty)?;
@@ -2144,6 +2163,37 @@ impl FnGen {
         self.block(c, body)?;
         let ty = self.block_ty(c, body);
         self.discard(c, &ty)
+    }
+
+    /// A loop over the Stream `iter` (the loop `e`): it takes the Stream,
+    /// runs the `while let` that `stream` is, and drops it.
+    fn for_stream(&mut self, c: &mut Compiler, e: &Expr, iter: &Expr, stream: &Expr) -> Gen {
+        let iter = crate::ast::loop_head(iter);
+        let ty = self.ty(c, iter);
+        self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        let sites = self.has_sites(c, iter);
+        let result = self
+            .resumable(c, sites, None, |f, c| {
+                f.take(c, iter)?;
+                f.bind_value(c, &crate::ast::LOOP_STREAM.into(), key(e), &ty);
+                Ok(())
+            })
+            .and_then(|()| self.expr(c, stream));
+        self.scopes.pop();
+        result?;
+        self.close_frame(c)
+    }
+
+    /// Whether the code being compiled is the function's own, not another's
+    /// compiled into it.
+    pub(super) fn in_own_code(&self) -> bool {
+        self.inline.is_none() && self.expansions.is_empty()
+    }
+
+    /// The type of what the code being compiled returns.
+    pub(super) fn ret_ty(&self) -> Ty {
+        self.ret.clone()
     }
 
     /// A string constant.
