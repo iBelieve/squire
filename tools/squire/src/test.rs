@@ -718,6 +718,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(errors(EGRESS), Vec::<String>::new());
+        // A fake holds no consts, so its data lets are not asked to be ones.
+        let stepping = "fake Clock {\n    let step: U64 = 500\n    fn now() -> U64 { step }\n}";
+        assert_eq!(errors(&format!("{EGRESS}{stepping}")), Vec::<String>::new());
         for (fake, want) in [
             (
                 "fake Clock {\n    fn now() -> Int { 1 }\n}",

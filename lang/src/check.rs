@@ -914,6 +914,8 @@ pub struct Checker {
     pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
     /// The functions of the file's fakes, by their full names.
     pub faked: BTreeSet<Rc<str>>,
+    /// The lines of the file's fakes, whose lets cannot be consts.
+    pub fake_lines: Vec<std::ops::RangeInclusive<u32>>,
     /// Which of those interfaces are there, and which are missing, wherever
     /// the code being checked runs: an `if available Clock` or a `requires
     /// Clock` around it says so.
@@ -7277,6 +7279,8 @@ impl Checker {
             .stmts
             .iter()
             .filter(|s| !s.comptime && matches!(&s.kind, StmtKind::Let(name, _, _, crate::ast::Mutable(false)) if &**name != "_"))
+            // A fake holds no consts: its lets stand in for the interface's.
+            .filter(|s| !self.fake_lines.iter().any(|lines| lines.contains(&s.pos.line)))
             .collect();
         let mut fixed = self.consts.clone();
         let mut found: Vec<&Stmt> = Vec::new();

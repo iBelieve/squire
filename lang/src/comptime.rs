@@ -119,15 +119,33 @@ pub fn files_embed(starts: Vec<(u32, String)>) -> Rc<Embed> {
         read(
             std::path::Path::new(file)
                 .parent()
-                .unwrap_or(std::path::Path::new(""))
-                .join(path),
+                .unwrap_or(std::path::Path::new("")),
+            path,
         )
     })
 }
 
+/// Reads `path` in `folder`. A link that leads out of the folder is refused,
+/// so a package cannot embed what is not its own.
 #[cfg(not(target_arch = "wasm32"))]
-fn read(full: std::path::PathBuf) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(&full)
+fn read(folder: &std::path::Path, path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let full = folder.join(path);
+    let reading = |e: std::io::Error| format!("reading {}: {e}", full.display());
+    let folder = std::fs::canonicalize(if folder.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        folder
+    })
+    .map_err(reading)?;
+    let real = std::fs::canonicalize(&full).map_err(reading)?;
+    if !real.starts_with(&folder) {
+        return Err(format!(
+            "{} leads out of its folder, to {}: a const embeds only files in its own file's folder",
+            full.display(),
+            real.display()
+        ));
+    }
+    let size = std::fs::metadata(&real)
         .map_err(|e| format!("reading {}: {e}", full.display()))?
         .len();
     if size > MAX_EMBED as u64 {
@@ -136,15 +154,15 @@ fn read(full: std::path::PathBuf) -> Result<Vec<u8>, String> {
             full.display()
         ));
     }
-    std::fs::read(&full).map_err(|e| format!("reading {}: {e}", full.display()))
+    std::fs::read(&real).map_err(reading)
 }
 
 /// The compiler in a component reads no files.
 #[cfg(target_arch = "wasm32")]
-fn read(full: std::path::PathBuf) -> Result<Vec<u8>, String> {
+fn read(folder: &std::path::Path, path: &std::path::Path) -> Result<Vec<u8>, String> {
     Err(format!(
         "{} cannot be read here: build a package that embeds files with squire-mkimage, which reads them",
-        full.display()
+        folder.join(path).display()
     ))
 }
 
@@ -252,6 +270,18 @@ mod tests {
         for path in ["../main.sq", "/etc/passwd", "", "data/../data/a.bin"] {
             let why = embed(12, path).unwrap_err();
             assert!(why.contains("is not a file beside this one"), "{path}: {why}");
+        }
+        // A link out of the folder is refused; one inside it is read.
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("outside.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("data/out.txt")).unwrap();
+            std::os::unix::fs::symlink(dir.join("data/a.bin"), dir.join("data/in.bin")).unwrap();
+            let lib = dir.join("data/lib.sq").display().to_string();
+            let embed = files_embed(vec![(1, lib)]);
+            let why = embed(2, "out.txt").unwrap_err();
+            assert!(why.contains("leads out of its folder"), "{why}");
+            assert_eq!(embed(2, "in.bin").unwrap(), [1, 2, 3]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

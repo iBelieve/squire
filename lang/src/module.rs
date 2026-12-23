@@ -1892,6 +1892,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
                 .flat_map(|f| &f.fns)
                 .map(|(name, _)| name.clone())
                 .collect();
+            checker.fake_lines = fakes.iter().map(|f| f.lines.clone()).collect();
         }
         checker.host_lines = match what {
             "" => IMPORTS_LINE..u32::MAX,
