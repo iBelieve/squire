@@ -12,7 +12,8 @@
 //! and its end), an `&&` (its right side asked, or not needed) and a `?`
 //! (on, or out). One with no such choice is covered if a test calls it.
 //! Functions inside a function count as its code. A `while true` is no
-//! choice.
+//! choice, and what a `requires` or an `ensures` asks is none either: no test
+//! takes the way where one is false.
 //!
 //! Its branches are its complexity, but with each `match` as 1, whatever
 //! its arms. (CRAP proper adds the complexity there too.) A match on an enum
@@ -26,7 +27,7 @@
 //!
 //! The interpreter notes each way it goes ([`Taken`]).
 
-use crate::ast::{Block, Expr, FnDef, Form, Node, StmtKind, walk};
+use crate::ast::{Block, Expr, FnDef, Form, Node, StmtKind, walk, walk_expr};
 use crate::lexer::Pos;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -192,6 +193,7 @@ struct Choice {
 
 /// The choices in `block`, and in the functions inside it.
 fn choices_in(block: &Block, out: &mut Vec<Choice>) {
+    let mut in_contracts = HashSet::new();
     walk(block, true, &mut |node, pos| {
         let mut add = |node: usize, line: u32, branches: bool, ways: &[(usize, &'static str)]| {
             out.push(Choice {
@@ -202,7 +204,15 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
             });
         };
         let expr = match node {
+            Node::Expr(expr) if in_contracts.contains(&address(expr)) => return,
             Node::Expr(expr) => expr,
+            Node::Stmt(StmtKind::Contract(contract)) => {
+                return walk_expr(&contract.condition, true, &mut |node, _| {
+                    if let Node::Expr(expr) = node {
+                        in_contracts.insert(address(expr));
+                    }
+                });
+            }
             Node::Stmt(StmtKind::LetElse(_, _, otherwise)) => {
                 let ways = [(IN, "a value that fits"), (PAST, "the else")];
                 return add(address(otherwise), pos.line, true, &ways);

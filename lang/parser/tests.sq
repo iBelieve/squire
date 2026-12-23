@@ -145,8 +145,8 @@ test "functions, traits and impls" {
             "Point.norm Point self Int x List.second List T U Show u",
         ),
         (
-            "fn now() -> Int requires Clock,\n Rng {{ if available Clock {{ Clock.now() }} else {{ 0 }} }}",
-            "Clock requires Rng available now Int",
+            "fn now() -> Int requires available Clock &&\n available Rng {{ if available Clock {{ Clock.now() }} else {{ 0 }} }}",
+            "Clock available Rng now Int",
         ),
         ("let f = fn(x: Int) -> Int {{ x }}\nlet g = fn(x, y) symmetric(x, y) {{ x }}", "f x Int g y"),
         (
@@ -285,6 +285,37 @@ test "what is wrong with a type" {
     ])
 }
 
+test "what functions require and ensure" {
+    check([
+        ("fn f(n: Int) -> Int requires n > 0\n ensures result > old(n) {{ n }}", "f n Int f requires n > 0 old(n) result f ensures result > old(n)"),
+        ("fn f(n: Int) -> Int\n requires n > 0 // enough\n ensures result >\n old(n) && result != old(n)\n{{ n }}", "f n Int f requires n > 0 old(n) result f ensures result > old(n) && result != old(n)"),
+        ("fn f(xs: List<Int>) -> Option<Int> ensures Some(i) => i < xs.len() && !(i == -xs[0]) {{ None }}", "f xs List Int Option result None f ensures Some(i) => i < xs.len() && !(i == -xs[0]) Some i len xs.len()"),
+        ("fn f(p: P) ensures (p.x, 1) is (_, 2) || g([-p.y]) || p.z.has(Set.new(), p.w) {{}}", "Set new f p P result f ensures (p.x, 1) is (_, 2) || g([-p.y]) || p.z.has(Set.new(), p.w) x g y z has w p.x p.y p.z p.w"),
+        ("fn f(x: Int) ensures match x {{ 1 => true, _ => old(x) == 1 }} {{}}", "f x Int old(x) result f ensures match x {{ 1 => true, _ => old(x) == 1 }}"),
+        ("fn f() -> Int ensures g(fn(x) {{ x }}) {{ 1 }}", "f Int result f ensures g(fn(x) {{ x }}) g x"),
+        ("trait T {{ fn f(self) -> Int ensures result > 0 {{ 1 }} }}", "T T.f Self self Int result T.f ensures result > 0"),
+        ("provide T {{ fn f() -> Int\n ensures result > 0 {{ 1 }} }}", "T f T.f Int result T.f ensures result > 0"),
+        ("let requires = 1\nlet ensures = old(result)", "requires ensures old result"),
+    ], shared: false)
+}
+
+test "what is wrong with what a function requires" {
+    check_wrong([
+        ("fn f() requires Clock {{}}", "1:17: requires takes a condition: write requires available Clock"),
+        ("fn f() requires available A && available A {{}}", "1:42: requires names A twice"),
+        ("fn f(n: Int) requires n > 0 && available A {{}}", "1:23: give this a requires of its own: requires available A"),
+        ("fn f(n: Int) requires available A && n > 0 {{}}", "1:23: give this a requires of its own: requires available A"),
+        ("let f = fn(n: Int) requires n > 0 {{}}", "1:29: only a function with a name has requires and ensures"),
+        ("fn f(result: Int) ensures result > 0 {{}}", "1:27: in an ensures, result is what the function gives: pick another name for the parameter"),
+        ("fn f() ensures Some(x) > 0 => true {{}}", "1:28: a pattern before => is for what the function gives, as in ensures Some(x) => x > 0"),
+        ("fn f() -> Option<Int> ensures Some(x) => old(x) > 0 {{ None }}", "1:42: old(...) is what something was when the function was called, so it cannot use x, which the condition names"),
+        ("fn f() -> Option<Str> ensures Some(x) => old(\"{{x}}\") == x {{ None }}", "1:42: old(...) is what something was when the function was called, so it cannot use x, which the condition names"),
+        ("trait T {{ fn f(self, n: Int) requires n > 0 }}", "1:45: T.f is a trait's method, and what calls one may not know whose it is, so it cannot have requires: check inside it, and give an Err or a None"),
+        ("trait T {{ fn f(self) -> Int ensures result > 0 }}", "1:48: T.f has no code here, so it has nothing to ensure: put ensures on the methods of its impls"),
+        ("interface T {{ fn f() -> Int ensures result > 0 }}", "1:15: T.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it"),
+    ], shared: false)
+}
+
 test "what is wrong with a function" {
     check_wrong([
         ("fn Kind(x) {{}}", "1:8: function names start with a lowercase letter, like kind"),
@@ -315,15 +346,13 @@ test "what is wrong with a function" {
             "1:40: b has a default, so a call names it anyway: leave it out of symmetric",
         ),
         ("fn P.f(self, a: Int) symmetric(self, a) {{}}", "1:36: symmetric names parameters, and self is not one"),
-        ("fn f() requires clock {{}}", "1:17: requires names interfaces that a `use optional` line names, like requires Clock"),
-        ("fn f() requires A, A {{}}", "1:20: requires names A twice"),
         ("trait T {{ x: Int }}", "1:11: expected fn: a trait holds methods, found x"),
         ("trait T {{ fn f(self), fn f(self) }}", "1:34: T has two methods named f"),
         ("trait T {{ fn f(x) }}", "1:19: a method's first parameter is self: fn Point.norm(self) -> Int"),
         ("trait T {{ fn f(self, own x: Int) }}", "1:26: a trait's methods lend their parameters: own is not for them yet"),
         (
-            "trait T {{ fn f(self) requires Clock }}",
-            "1:37: T.f is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available Clock {{ ... }}",
+            "trait T {{ fn f(self) requires available Clock }}",
+            "1:47: T.f is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available Clock {{ ... }}",
         ),
         ("impl T for P {{ fn f(self) {{}}, fn f(self) {{}} }}", "1:45: two methods named f"),
         ("impl T for P {{ x }}", "1:16: expected fn: an impl holds methods, found x"),
