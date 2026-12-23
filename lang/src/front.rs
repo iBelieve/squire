@@ -256,8 +256,8 @@ macro_rules! from_wire {
             match given {
                 Ok(given) => Ok(encoded(given)),
                 Err(e) => Err(crate::lexer::SyntaxError {
-                    line: e.line,
-                    col: e.col,
+                    line: e.at.line,
+                    col: e.at.col,
                     message: e.message,
                     incomplete: e.incomplete,
                 }),
@@ -270,14 +270,14 @@ macro_rules! from_wire {
 
         fn problem(e: $wire::Problem) -> super::Problem {
             super::Problem {
-                pos: crate::lexer::Pos::new(e.line, e.col),
+                pos: crate::lexer::Pos::new(e.at.line, e.at.col),
                 message: e.message,
                 is_syntax: e.is_syntax,
             }
         }
 
         fn to_wire(sources: &super::Sources) -> $wire::Sources {
-            let number = |n: usize| u32::try_from(n).expect("far fewer packages than that");
+            let number = |n: usize| i64::try_from(n).expect("far fewer packages than that");
             $wire::Sources {
                 files: (sources.files.iter())
                     .map(|file| $wire::Source {
