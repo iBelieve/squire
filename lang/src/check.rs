@@ -35,7 +35,7 @@ use crate::ast::{
     Pattern, Piece, Pos, RangePattern, Share, Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef,
     TypeExpr, UnOp, Uses, asks_about, over_stream, same_constants, walk,
 };
-use crate::auto_traits::{Auto, EQ};
+use crate::auto_traits::{Auto, EQ, Looked};
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
@@ -283,6 +283,8 @@ struct Obligation {
     pos: Pos,
     /// The code it is for: which impls it relies on are noted there.
     user: User,
+    /// The top-level `let` it is in, by its place in the program.
+    let_at: Option<usize>,
     /// The type parameters of the function it is in, and their bounds.
     generics: Rc<[Rc<str>]>,
     bounds: Bounds,
@@ -859,7 +861,7 @@ pub struct Checker {
     /// not: a module's.
     pub top_never: Option<String>,
     /// What each top-level `let` of the program reads or calls as it is
-    /// set, by its place in the program.
+    /// set, and the impls it relies on, by its place in the program.
     set_from: BTreeMap<usize, BTreeSet<Rc<str>>>,
     /// The globals the code outside functions reads or calls, in the
     /// top-level statement being checked.
@@ -1413,6 +1415,15 @@ impl Checker {
                 places.extend(defined_names(&stmt.kind).into_iter().map(|name| (name, i)));
             }
         }
+        // What a call through a trait, or `==`, may run: the impl's methods.
+        let mut run: BTreeMap<Rc<str>, Vec<Rc<str>>> = BTreeMap::new();
+        for (of, key) in self.impls.keys() {
+            let methods = self.traits.get(of).into_iter().flat_map(|t| &t.methods);
+            run.insert(
+                impl_tag(of, key),
+                methods.map(|m| format!("{key}.{}", m.name).into()).collect(),
+            );
+        }
         for (&i, from) in &self.set_from {
             // A module's: only their functions can use a let further down.
             if !defined_names(&program.stmts[i].kind)
@@ -1439,6 +1450,10 @@ impl Checker {
                     None if seen.insert(name.clone()) => {
                         let uses = self.globals.get(&name).into_iter().flat_map(|g| &g.uses);
                         next.extend(uses.map(|u| (u.clone(), through.clone())));
+                        for method in run.get(&name).into_iter().flatten() {
+                            let called = if through == name { method } else { &through };
+                            next.push((method.clone(), called.clone()));
+                        }
                     }
                     None => {}
                 }
@@ -1474,7 +1489,11 @@ impl Checker {
                 if let Some(info) = self.type_info(name) {
                     for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
                         for which in bounds.iter().filter_map(|b| Auto::named(b)) {
-                            which.check(self, arg, &holder.generics, &holder.bounds, &mut BTreeSet::new())?;
+                            let needs = Needs {
+                                generics: &holder.generics,
+                                bounds: &holder.bounds,
+                            };
+                            which.check(self, arg, &needs, &mut Looked::default())?;
                         }
                     }
                 }
@@ -1495,6 +1514,7 @@ impl Checker {
         self.pos = stmt.pos;
         self.uses.clear();
         self.reads.clear();
+        let obliged = self.obligations.len();
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
         // anywhere (an expression or an assignment).
@@ -1582,6 +1602,9 @@ impl Checker {
                 from.extend(self.globals.get(name).into_iter().flat_map(|g| g.uses.clone()));
             }
             self.set_from.insert(i, from);
+            for o in &mut self.obligations[obliged..] {
+                o.let_at = Some(i);
+            }
         }
         match users {
             Some(users) => {
@@ -2981,6 +3004,7 @@ impl Checker {
             trait_name: trait_name.clone(),
             pos: self.pos,
             user: self.user_now(),
+            let_at: None,
             generics: self.generics.clone(),
             bounds: self.bounds.clone(),
         });
@@ -2991,7 +3015,11 @@ impl Checker {
     pub fn require(&mut self, ty: &Ty, which: Auto) -> Checked<()> {
         let known = self.zonk(ty);
         if !known.has_vars() {
-            which.check(self, &known, &self.generics, &self.bounds, &mut BTreeSet::new())?;
+            let needs = Needs {
+                generics: &self.generics,
+                bounds: &self.bounds,
+            };
+            which.check(self, &known, &needs, &mut Looked::default())?;
         }
         self.oblige(ty, &which.name().into());
         Ok(())
@@ -3011,8 +3039,11 @@ impl Checker {
     fn check_obligations(&mut self) -> Checked<()> {
         for o in std::mem::take(&mut self.obligations) {
             self.pos = o.pos;
-            let mut impls = Vec::new();
-            self.satisfies(&o.ty, &o.trait_name, &o.needs(), &mut impls)?;
+            let mut looked = Looked::default();
+            self.satisfies(&o.ty, &o.trait_name, &o.needs(), &mut looked)?;
+            if let Some(from) = o.let_at.and_then(|i| self.set_from.get_mut(&i)) {
+                from.extend(looked.uses.iter().cloned());
+            }
             let uses = match &o.user {
                 User::Now => continue,
                 User::Global(name) => match self.globals.get_mut(name) {
@@ -3025,7 +3056,7 @@ impl Checker {
                 },
                 User::Stored => &mut self.pinned,
             };
-            uses.extend(impls);
+            uses.extend(looked.uses);
         }
         Ok(())
     }
@@ -3067,21 +3098,12 @@ impl Checker {
     }
 
     /// Whether `ty` implements `trait_name`, inside the function `o` is of,
-    /// adding the impls that says so to `impls`.
-    pub fn satisfies(
-        &self,
-        ty: &Ty,
-        trait_name: &Rc<str>,
-        o: &Needs,
-        impls: &mut Vec<Rc<str>>,
-    ) -> Checked<()> {
+    /// adding the impls that say so to `looked`.
+    pub fn satisfies(&self, ty: &Ty, trait_name: &Rc<str>, o: &Needs, looked: &mut Looked) -> Checked<()> {
         let ty = self.zonk(ty);
         let ty = self.refined(&ty).cloned().unwrap_or(ty);
         if let Some(which) = Auto::named(trait_name) {
-            let mut looked = BTreeSet::new();
-            which.check(self, &ty, o.generics, o.bounds, &mut looked)?;
-            impls.extend(looked);
-            return Ok(());
+            return which.check(self, &ty, o, looked);
         }
         match &ty {
             Ty::Var(_) => Err(format!(
@@ -3106,7 +3128,7 @@ impl Checker {
                         "{shown} does not implement {trait_name}: impl {trait_name} for {key} {{ ... }} adds it"
                     ));
                 };
-                impls.push(impl_tag(trait_name, key));
+                looked.uses.insert(impl_tag(trait_name, key));
                 self.impl_takes_no_resource(&ty, trait_name)?;
                 let args: Vec<Ty> = match &ty {
                     Ty::List(item) => vec![(**item).clone()],
@@ -3115,7 +3137,7 @@ impl Checker {
                 };
                 for (arg, needs) in args.iter().zip(&info.arg_bounds) {
                     for need in needs.iter() {
-                        self.satisfies(arg, need, o, impls)
+                        self.satisfies(arg, need, o, looked)
                             .map_err(|e| format!("{e} (impl {} needs it, for {shown})", info.title))?;
                     }
                 }

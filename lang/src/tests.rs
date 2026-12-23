@@ -6869,6 +6869,18 @@ fn a_class_says_when_two_are_equal() {
         ]),
         "type error: Cell<Int> does not implement Eq: Int does not implement Show: impl Show for Int { ... } adds it (impl Eq for Cell<T> needs it)"
     );
+    // Eq and another trait can need each other, through a type that holds itself.
+    assert_eq!(
+        last(&[
+            CELL,
+            "trait Show { fn show(self) -> Str }",
+            "impl<T: Eq> Show for List<T> { fn show(self) -> Str { \"{self.len()}\" } }",
+            "impl<T: Show> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { self.value.show() == other.value.show() } }",
+            "record R { c: Cell<List<R>> }",
+            "R { c: cell([]) } == R { c: cell([]) }"
+        ]),
+        "true : Bool"
+    );
     // A type that needs Eq of what it is made of, in any order.
     assert_eq!(
         last(&[

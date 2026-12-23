@@ -14,7 +14,7 @@
 
 use crate::check::{Body, Checker, Needs, collection, impl_tag, replace_params};
 use crate::package::own_name;
-use crate::types::{Bounds, Ty};
+use crate::types::Ty;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -55,25 +55,15 @@ impl Auto {
     }
 
     /// Fail unless `ty` (solved) has the trait, saying why it does not.
-    /// `generics` and `bounds` are the type parameters in force. The
-    /// types it looks into, and the impls it relies on, go in `looked`: a
-    /// change to one may take the trait away. An unknown in it is not held
-    /// against it.
-    pub fn check(
-        self,
-        checker: &Checker,
-        ty: &Ty,
-        generics: &[Rc<str>],
-        bounds: &Bounds,
-        looked: &mut BTreeSet<Rc<str>>,
-    ) -> Result<(), String> {
+    /// `needs` has the type parameters in force. What it relies on goes in
+    /// `looked`. An unknown in it is not held against it.
+    pub fn check(self, checker: &Checker, ty: &Ty, needs: &Needs, looked: &mut Looked) -> Result<(), String> {
+        let generics = needs.generics;
         let mut search = Search {
             which: self,
             checker,
-            generics,
-            bounds,
+            needs,
             looked,
-            seen: Vec::new(),
         };
         let Some((part, why)) = search.lacking(ty) else {
             return Ok(());
@@ -99,15 +89,22 @@ impl Auto {
     }
 }
 
+/// What a search for a type's traits looked at.
+#[derive(Default)]
+pub struct Looked {
+    /// The types it looked into and the impls it relies on: a change to one
+    /// may take the trait away.
+    pub uses: BTreeSet<Rc<str>>,
+    /// The types it looked into for each trait: one that holds itself has
+    /// the trait if the rest of it does.
+    seen: Vec<(Auto, Ty)>,
+}
+
 struct Search<'a> {
     which: Auto,
     checker: &'a Checker,
-    generics: &'a [Rc<str>],
-    bounds: &'a Bounds,
-    looked: &'a mut BTreeSet<Rc<str>>,
-    /// The types it is looking into: one that holds itself has the trait
-    /// if the rest of it does.
-    seen: Vec<Ty>,
+    needs: &'a Needs<'a>,
+    looked: &'a mut Looked,
 }
 
 impl Search<'_> {
@@ -152,10 +149,15 @@ impl Search<'_> {
             Ty::List(item) => self.lacking(item),
             Ty::Tuple(parts) => parts.iter().find_map(|part| self.lacking(part)),
             Ty::Named(name, args) => {
-                if self.seen.contains(ty) {
+                if self
+                    .looked
+                    .seen
+                    .iter()
+                    .any(|(which, seen)| *which == self.which && seen == ty)
+                {
                     return None;
                 }
-                self.looked.insert(name.clone());
+                self.looked.uses.insert(name.clone());
                 let info = self.checker.type_info(name)?;
                 if collection(ty).is_some() {
                     return match self.which {
@@ -174,7 +176,7 @@ impl Search<'_> {
                         _ => self.class_lacks_eq(ty, name, args),
                     };
                 }
-                self.seen.push(ty.clone());
+                self.looked.seen.push((self.which, ty.clone()));
                 info.body
                     .types()
                     .find_map(|held| self.lacking(&replace_params(held, args)))
@@ -201,11 +203,7 @@ impl Search<'_> {
             );
             return Some((ty.clone(), why));
         };
-        self.looked.insert(impl_tag(&eq, name));
-        let needs = Needs {
-            generics: self.generics,
-            bounds: self.bounds,
-        };
+        self.looked.uses.insert(impl_tag(&eq, name));
         for (arg, traits) in args.iter().zip(&info.arg_bounds) {
             for needed in traits.iter() {
                 if *needed == eq {
@@ -214,11 +212,9 @@ impl Search<'_> {
                     }
                     continue;
                 }
-                let mut impls = Vec::new();
-                if let Err(why) = self.checker.satisfies(arg, needed, &needs, &mut impls) {
+                if let Err(why) = self.checker.satisfies(arg, needed, self.needs, self.looked) {
                     return Some((ty.clone(), format!("{why} (impl {} needs it)", info.title)));
                 }
-                self.looked.extend(impls);
             }
         }
         None
@@ -226,14 +222,15 @@ impl Search<'_> {
 
     fn is_record(&mut self, name: &Rc<str>) -> bool {
         // Another kind of type may become a record, and the other way round.
-        self.looked.insert(name.clone());
+        self.looked.uses.insert(name.clone());
         self.checker
             .type_info(name)
             .is_some_and(|info| !info.class && !info.resource && matches!(info.body, Body::Record(_)))
     }
 
     fn bound(&self, param: u32) -> bool {
-        self.bounds
+        self.needs
+            .bounds
             .get(param as usize)
             .is_some_and(|bounds| self.which.bound_by(bounds))
     }
