@@ -339,21 +339,32 @@ test "a file that changes in place has no versions" {
     let file = user.open_file("db", create: false)?
     assert_eq((file.read_all()?, file.labels()?), (bytes("one"), ["private"]))
     assert_eq((await whole(file.read()?))?, bytes("one"))
-    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 1)
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    let copied = user.open_data("copy", create: false)?
+    assert_eq((copied.read(0, 9)?, user.open_file("copy", create: false)?.labels()?), (bytes("one"), ["private"]))
+    // Each changes alone, and another copy takes its place.
+    copied.write(0, bytes("two"))?
+    assert_eq(db.read(0, 9)?, bytes("one"))
     db.set_size(20_000)?
-    db.write(15_000, bytes("two"))?
-    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 2)
-    let copied = (await whole(user.open_file("copy", create: false)?.read()?))?
-    assert_eq((copied.len(), copied[0..4], copied[15_000..15_004]), (20_000, bytes("one\0"), bytes("two\0")))
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    assert_eq((copied.size()?, copied.read(0, 4)?), (20_000, bytes("one\0")))
+    db.set_size(0)?
+    assert_eq((await user.copy(path: "db", copy_path: "none"))?, 0)
+    assert_eq(user.open_data("none", create: false)?.size()?, 0)
+    assert_eq((await user.copy(path: "db", copy_path: "db")), Err("a file cannot be copied to itself"))
+    assert_eq((await user.copy(path: "db", copy_path: "docs")), Err("that is a folder"))
+    assert_eq((await user.copy(path: "db", copy_path: "no/where")), Err("there is no such folder"))
+    assert((await user.copy(path: "db", copy_path: "note")) is Err(_), "its versions would be lost")
     let refused = "that file changes in place, and has no versions"
     assert_eq(file.write_all(bytes("new")), Err(refused))
     assert_eq((await user.copy(path: "note", copy_path: "db")), Err("that file was never saved"))
-    assert_eq((await user.copy(path: "copy", copy_path: "db")), Err(refused))
-    assert_eq((await user.copy(path: "db", copy_path: "db")), Err(refused))
+    assert_eq(user.open_file("text", create: true)?.write_all(bytes("text"))?, 1)
+    assert_eq((await user.copy(path: "text", copy_path: "db")), Err(refused))
     assert_eq((await user.save("db", sent(["new"]))), Err(refused))
     assert_eq((file.versions() is Err(_), file.revert(1) is Err(_)), (true, true))
 
     // What takes its place while it is read is not taken for it.
+    db.set_size(9)?
     let reading = file.read()?
     user.rename(old_path: "note", new_path: "db", replace: true)?
     assert((await whole(reading)) is Err(_), "it is another file")

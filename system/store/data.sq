@@ -20,7 +20,12 @@ pub fn is_data<D: Disk>(store: Store<D>, file: Inode) -> Result<Bool, Str> {
 
 /// Make the file `place`, empty.
 pub fn create_data<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
-    store.change(fn() { store.volume.set_attribute(make_empty(store, place)?, IN_PLACE, bytes(0)) })
+    store.change(fn() { mark(store, make_empty(store, place)?) })
+}
+
+/// Have `file` change in place, which has no versions: a change.
+pub fn mark<D: Disk>(store: Store<D>, file: Inode) -> Result<Nil, Str> {
+    store.volume.set_attribute(file, IN_PLACE, bytes(0))
 }
 
 /// The file at `place`, which changes in place.

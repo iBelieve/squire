@@ -1,6 +1,6 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, load, load_all, too_many}
-use @/data/{is_data, parts}
+use @/data/{is_data, mark, parts}
 use @/place/Place
 use @/store/{PART, Store, TMP}
 use @/versions/{Saved, no_versions, parse}
@@ -110,8 +110,13 @@ fn make<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
 /// Make the file `place`, with nothing in it but its zone's labels.
 pub fn make_empty<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     let made = store.volume.create(folder(store, place.folder)?, place.entry)?
-    store.volume.set_attribute(made, LABELS, bytes(place.zone.labels().join("\n")))?
+    set_labels(store, made, place)?
     Ok(made)
+}
+
+/// Give `file`, the one at `place`, the labels of its zone.
+fn set_labels<D: Disk>(store: Store<D>, file: Inode, place: Place) -> Result<Nil, Str> {
+    store.volume.set_attribute(file, LABELS, bytes(place.zone.labels().join("\n")))
 }
 
 /// The labels of the file `place`.
@@ -250,18 +255,56 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
     })
 }
 
-/// Save the newest version of the file `from`, or what one that changes in
-/// place has, as the newest of the file `to`, which is made if it is not
-/// there. Gives the version's number.
+/// Save the newest version of the file `from` as the newest of the file
+/// `to`, which is made if it is not there. Gives the version's number.
+///
+/// The copy of one that changes in place does so too, and has no number: 0.
 pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
     if is_data(store, any_file(store, from)?)? {
-        return await write(store, to, read(store, from, None)?)
+        let draft = Draft.new(store)
+        let result = await copy_data(store, from, to, draft)
+        if result is Err(_) {
+            draft.discard(store)
+        }
+        result?
+        return Ok(0)
     }
     let versions = versions(store, from)?
     if versions.len() == 0 {
         return Err("that file was never saved")
     }
     store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
+}
+
+/// Copy the file `from`, which changes in place, to `to`, through `draft`.
+fn copy_data<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Draft) -> Result<Nil, Str> {
+    if from.path() == to.path() {
+        return Err("a file cannot be copied to itself")
+    }
+    check_target(store, to)?
+    for await part? in parts(store, from, any_file(store, from)?) {
+        draft.add(store, part)?
+    }
+    store.change(fn() {
+        // Something else can be there by now.
+        check_target(store, to)?
+        let made = draft.place(store, folder(store, to.folder)?, to.entry)?
+        set_labels(store, made, to)?
+        mark(store, made)
+    })
+}
+
+/// Fail if a file that changes in place can't take the place of `to`.
+fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
+    match look(store, to)? {
+        None => {
+            let _ = folder(store, to.folder)?
+            Ok(nil)
+        }
+        Some(.Data(_)) => Ok(nil),
+        Some(.Folder) => Err("that is a folder"),
+        Some(.File { .. }) => Err("a file with versions is there, which would be lost: remove it first, or pick another name"),
+    }
 }
 
 fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {

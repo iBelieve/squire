@@ -92,8 +92,10 @@ interface Files {
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
     ///
-    /// One that changes in place is copied a part at a time, to a file with
-    /// versions. What is written to it meanwhile can be in the copy or not.
+    /// The copy of one that changes in place does so too. It takes the place
+    /// of `copy_path` in one step, which can't be a file with versions, and
+    /// the number returned is 0. The file is copied a part at a time: what is
+    /// written to it meanwhile can be in the copy or not.
     async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
 
     resource File

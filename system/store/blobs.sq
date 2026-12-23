@@ -126,6 +126,16 @@ pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
     Ok(saved)
 }
 
+/// Move its file to `entry` in `folder`, in place of what is there, instead of
+/// making it a blob: a change. Gives the file.
+pub fn Draft.place<D: Disk>(self, store: Store<D>, folder: Inode, entry: Str) -> Result<Inode, Str> {
+    let path = "{TMP}/{self.name}"
+    self.begun = true
+    let file = if self.size == 0 { store.make_file(path, bytes(0))? } else { store.inode(path)? }
+    store.volume.rename(store.inode(TMP)?, self.name, folder, entry, replace: true)?
+    Ok(file)
+}
+
 /// Remove what there is of it.
 pub fn Draft.discard<D: Disk>(self, store: Store<D>) -> Nil {
     if self.begun {

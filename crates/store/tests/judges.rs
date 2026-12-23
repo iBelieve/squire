@@ -784,18 +784,23 @@ fn files_that_change_in_place_are_no_files_with_versions() {
     assert!(contents(&mut store, "a.db") == expected);
     assert_eq!(store.read_data(user, "a.db", 9000, 5).unwrap(), b"");
 
-    // It can be read as a file, and copied to one with versions.
+    // It can be read as a file, and a copy changes in place too.
     assert!(store.read(user, "a.db", None).unwrap() == expected);
     assert!(store.read_all(user, "a.db").unwrap() == expected);
-    assert_eq!(store.copy(user, "a.db", "note"), Ok(2));
-    assert!(store.read(user, "note", None).unwrap() == expected);
+    assert!(store.copy(user, "a.db", "note").is_err());
+    assert_eq!(store.copy(user, "a.db", "b.db"), Ok(0));
+    assert!(contents(&mut store, "b.db") == expected);
+    store.write_data(user, "b.db", 0, b"new").unwrap();
+    assert!(contents(&mut store, "a.db") == expected);
+    store.remove(user, "b.db").unwrap();
 
     // Also if that takes more than one part.
     store.create_data(user, "big.db").unwrap();
     store.resize_data(user, "big.db", 700_000).unwrap();
     store.write_data(user, "big.db", 262_000, &[7; 300_000]).unwrap();
-    assert_eq!(store.copy(user, "big.db", "big"), Ok(1));
-    assert!(store.read(user, "big", None).unwrap() == contents(&mut store, "big.db"));
+    store.create_data(user, "big").unwrap();
+    assert_eq!(store.copy(user, "big.db", "big"), Ok(0));
+    assert!(contents(&mut store, "big") == contents(&mut store, "big.db"));
     store.remove(user, "big").unwrap();
     store.remove(user, "big.db").unwrap();
 
@@ -809,7 +814,7 @@ fn files_that_change_in_place_are_no_files_with_versions() {
     let info: Vec<_> = info
         .map(|(name, i)| (name, i.size, i.versions, i.in_place))
         .collect();
-    assert_eq!(info, [("c.db", 9000, 0, true), ("note", 9000, 2, false)]);
+    assert_eq!(info, [("c.db", 9000, 0, true), ("note", 2, 1, false)]);
     store.remove(user, "c.db").unwrap();
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after files changed in place");
@@ -847,6 +852,13 @@ fn a_crash_loses_only_what_was_not_flushed() {
         let mut states = vec![(0, true, held.clone())];
         for step in 0..40u8 {
             let which = below(2) as usize;
+            if below(16) == 0 {
+                // The other becomes a copy, in one step.
+                store.copy(Zone::User, DATA[which], DATA[1 - which]).unwrap();
+                held[1 - which] = held[which].clone();
+                states.push((log.lock().unwrap().len(), true, held.clone()));
+                continue;
+            }
             let (path, now) = (DATA[which], &mut held[which]);
             let durable = match below(16) {
                 0 => {
