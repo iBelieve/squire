@@ -901,10 +901,14 @@ fn half(n: Int) -> Int
 
     #[test]
     fn a_library_s_users_decide_what_its_traits_do() {
-        let disk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/disk");
-        let shown = text(&Source::load(&disk).unwrap(), None);
+        let api = |name: &str| {
+            let libraries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib");
+            text(&Source::load(&libraries.join(name)).unwrap(), None)
+        };
+        let pure = "pub fn crc32(data: Bytes) -> U32 // pure";
+        assert!(api("crc").lines().any(|l| l == pure));
+        let shown = api("disk");
         for line in [
-            "pub fn crc32(data: Bytes) -> U32 // pure",
             "pub fn partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> // pure if its arguments are",
             "impl<D> Disk for Part<D>",
         ] {
