@@ -629,6 +629,18 @@ print([1, 2, 3].repeat(1), [1, 2, 3].repeat(5))
 print(["a", "b"].repeat(3), [true].repeat(2), [1.5].repeat(3), ['c'].repeat(2), [u8(7)].repeat(4))
 print([Cell { mark: "x", at: Some(1) }].repeat(2), filled((1, "one"), 3), filled(bytes("ab"), 2))
 let places: List<Option<Int>> = [None].repeat(3)
+let few = 3
+let small: List<U8> = [200].repeat(few)
+let wide: List<S16> = [-5].repeat(2)
+var zeros = [0].repeat(few)
+zeros.push(4)
+zeros[1] = 2
+print(small, wide, zeros, [false].repeat(2), [0.0].repeat(2), [7].repeat(0), [[1]].repeat(0))
+fn later(n: Int) -> Int {
+    await yield_now()
+    n
+}
+print([await later(6)].repeat(2), [6].repeat(await later(2)), [nil].repeat(2))
 let nothing: List<Str> = []
 print(places, nothing.repeat(1_000_000_000_000), [1].repeat(1_000).len())
 // The list itself stays, and each list in it is one of its own.
@@ -653,5 +665,12 @@ print(shared[1].rows.len(), shared[0] === shared[1])
 ---
 print([1].repeat(-1))
 ---
+let n = 0 - 2
+print([[1]].repeat(n))
+---
 let n = 1 << 40
 print([1, 2].repeat(n).len())
+---
+print([1].repeat(1 << 21).len())
+---
+print([1].repeat(1_048_576).len())

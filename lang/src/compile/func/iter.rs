@@ -703,7 +703,7 @@ struct Source {
 
 /// Whether `name` is the prelude's own function: a program may define its
 /// own.
-fn in_prelude(c: &Compiler, name: &str) -> bool {
+pub(super) fn in_prelude(c: &Compiler, name: &str) -> bool {
     c.fns
         .get(name)
         .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))
