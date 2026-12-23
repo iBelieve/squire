@@ -251,3 +251,12 @@ fn return_waits(x: Int) -> Str {
 }
 print(await last_return(7), await branches_return(2), await loop_leaves([1, 3]), await loop_leaves([1]))
 print(await return_waits(2), await return_waits(1))
+---
+// The function given to a method of Option or Result can suspend.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n + 1
+}
+let one: Result<Int, Str> = Ok(1)
+print(await Some(1).map(slow), await one.map(slow))
+print(await Some(1).and_then(fn(n) { Some(await slow(n)) }), await one.and_then(fn(n) { Err("{await slow(n)}") }))

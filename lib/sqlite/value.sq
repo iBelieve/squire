@@ -81,6 +81,11 @@ pub fn Value.as_text(self) -> Result<Option<Str>, Str> {
     }
 }
 
+/// `as_text`, where the caller has seen that it is not NULL.
+pub fn Value.not_null_text(self) -> Result<Str, Str> {
+    Ok(self.as_text()?.expect("NULL was ruled out"))
+}
+
 /// Its bytes as SQL has them.
 pub fn Value.as_bytes(self) -> Bytes {
     match self {
@@ -106,7 +111,7 @@ fn latin(b: Bytes) -> Str {
     while end < b.len() && b[end] < 0x80 {
         end += 1
     }
-    let s = b[0..end].utf8().unwrap_or("")
+    let s = b[0..end].utf8().expect("ASCII is UTF-8")
     if end < b.len() { "{s}?" } else { s }
 }
 
@@ -215,7 +220,7 @@ pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {
     }
     Ok(match affinity {
         .Blob => .Blob(self.as_bytes()),
-        .Text => .Text(self.as_text()?.unwrap_or("")),
+        .Text => .Text(self.not_null_text()?),
         .Real => .Real(self.as_float()),
         .Integer => .Integer(self.as_int()),
         .Numeric => match self {
@@ -331,7 +336,7 @@ pub fn lower(s: Str) -> Str {
         }
         i += 1
     }
-    b.utf8().unwrap_or(s)
+    b.utf8().expect("only ASCII letters changed")
 }
 
 /// `s` with the letters a to z in upper case.
@@ -342,7 +347,7 @@ pub fn upper(s: Str) -> Str {
             b[i] -= 32
         }
     }
-    b.utf8().unwrap_or(s)
+    b.utf8().expect("only ASCII letters changed")
 }
 
 /// Whether two names are the same: their case does not matter.

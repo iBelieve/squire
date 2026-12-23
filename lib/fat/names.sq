@@ -88,7 +88,7 @@ pub fn from_units(units: List<Int>) -> Option<Str> {
             out.push_char(char(unit))
             continue
         }
-        let next = units.get(i).unwrap_or(0)
+        let next = units.get(i)?
         if unit >= 0xdc00 || next < 0xdc00 || next >= 0xe000 {
             return None
         }

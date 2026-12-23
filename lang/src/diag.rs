@@ -215,6 +215,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
         source: read.text,
         program: source.own_code(program),
         todos: found,
+        checker,
     })
 }
 
@@ -226,6 +227,8 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
+    /// What checked it, which knows its types.
+    pub checker: Checker,
 }
 
 impl Checked {
@@ -1044,6 +1047,7 @@ static CODES: &[Code] = &[
             "there is no record named",
             "has no part",
             "is not defined",
+            "_ is no name",
             "nothing here says which enum",
             "no function named",
             "unknown type",
@@ -1147,6 +1151,7 @@ mod tests {
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
+            (crate::check::UNNAMED, "undefined"),
             (
                 "List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)",
                 "undefined",

@@ -130,6 +130,9 @@ pub struct Program {
     pub private: Vec<(Rc<str>, usize)>,
     pub fakes: Vec<Faked>,
     pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on: its name there, and in
+    /// `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
@@ -203,6 +206,12 @@ impl<'a> Reader<'a> {
                 }
             }),
             has_fakes: self.flag(),
+            // The seed does not write these, and it reads only the parser,
+            // which passes nothing on.
+            passed_on: match self.at_end() {
+                true => Vec::new(),
+                false => self.list(|p| (p.text(), p.text())),
+            },
         }
     }
 

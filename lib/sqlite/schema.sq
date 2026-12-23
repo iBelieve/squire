@@ -731,10 +731,7 @@ fn constant(expr: Expr) -> Option<Value> {
             _ => .Text(name),
         }),
         .Unary { op: .Plus, of } => constant(of),
-        .Cast { of, name } => match constant(of)?.cast(Affinity.of_cast(name)) {
-            Ok(value) => Some(value),
-            Err(_) => None,
-        },
+        .Cast { of, name } => constant(of)?.cast(Affinity.of_cast(name)).ok(),
         .Unary { op: .Negate, of } => match constant(of)?.cast(.Numeric) {
             Ok(.Integer(n)) if n != LEAST => Some(.Integer(-n)),
             Ok(.Integer(n)) => Some(.Real(-float(n))),

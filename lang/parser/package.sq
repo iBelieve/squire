@@ -3,7 +3,7 @@
 // one thing it means (names.sq), and all of their statements become one list,
 // which the rest of the compiler takes as it takes a single file's.
 use @/lexer/{Pos, SyntaxError}
-use @/names/{Modules, Private}
+use @/names/{Modules, Passed, Private}
 use @/parser/parse
 use @/tree/{Doc, File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
 
@@ -270,6 +270,8 @@ pub record Program {
     fakes: List<Faked>,
     /// Whether the files have fakes, whatever it is for.
     has_fakes: Bool,
+    /// What the root's `pub use` lines pass on, in their order.
+    passed_on: List<Passed>,
 }
 
 /// The program's code, for its tests or not. `world` names what the program's
@@ -282,7 +284,7 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
     let codes = self.codes(has_fakes, tests)
     let placed: List<Faked> = if tests { fakes } else { [] }
     if self.sources.packages.len() == 0 {
-        return Ok(Program { stmts: fakes_first(codes[0]), private: [], fakes: placed, has_fakes })
+        return Ok(Program { stmts: fakes_first(codes[0]), private: [], fakes: placed, has_fakes, passed_on: [] })
     }
     let modules = Modules.new(self.sources, self.files, codes, world.copy(), placed, left_out: has_fakes && !tests)
     modules.imports()
@@ -310,7 +312,7 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
     for one in rest {
         lets.push(one)
     }
-    Ok(Program { stmts: fakes_first(lets), private: modules.private_methods(), fakes: placed, has_fakes })
+    Ok(Program { stmts: fakes_first(lets), private: modules.private_methods(), fakes: placed, has_fakes, passed_on: modules.passed_on() })
 }
 
 /// Each file's statements, as `file_code` gives them.
