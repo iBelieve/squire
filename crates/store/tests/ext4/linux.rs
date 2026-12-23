@@ -587,6 +587,19 @@ fn files_can_be_larger_than_the_disk() {
 /// Where the superblock says that the journal has changes to replay.
 const RECOVERS: (usize, u8) = (1024 + 0x60, 4);
 
+/// `args`, for `mke2fs`, for a disk without the feature `orphan_file` unless
+/// they ask for it: newer versions turn it on otherwise.
+fn without_orphan_file(args: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    match args.iter().position(|arg| arg == "-O") {
+        // Only the last -O counts.
+        Some(i) if !args[i + 1].contains("orphan_file") => args[i + 1] += ",^orphan_file",
+        Some(_) => {}
+        None => args.extend(["-O", "^orphan_file"].map(String::from)),
+    }
+    args
+}
+
 /// The disk as it is while Linux uses it has changes that are only in its
 /// journal, as after a crash. The library finishes them.
 #[test]
@@ -600,7 +613,9 @@ fn it_finishes_the_journal_of_linux() {
                 let kind = &kinds[seed % kinds.len()];
                 let options = ["", ",data=journal"][seed / kinds.len()];
                 let mut script = Script::new(5000 + seed as u64, kind);
-                let empty = judges.empty(&kind.args, 64);
+                let args = without_orphan_file(&kind.args);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let empty = judges.empty(&args, 64);
                 let (copies, _) = judges.mounted(&empty, options, |at| {
                     let mut copies = Vec::new();
                     for _ in 0..4 {
