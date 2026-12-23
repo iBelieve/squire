@@ -1,0 +1,166 @@
+start
+yield 0
+got 0
+yield 1
+got 1
+yield 2
+got 2
+end
+done
+start
+end
+done
+got 0
+got 10
+failed: two is bad
+done
+close a
+Some("a: one")
+not read
+close b
+start
+yield 0
+yield 1
+some 1
+yield 2
+some 2
+start
+yield 0
+yield 1
+yield 2
+end
+Ok(6)
+Err("two is bad")
+start
+yield 0
+got 100
+yield 1
+got 102
+end
+done
+200
+Ok("answer: p")
+Ok("answer: q")
+close answer
+start
+yield 0
+start
+yield 0
+Some(Ok(0)) Some(Ok(0))
+end
+yield 1
+None Some(Ok(1))
+end
+None None
+Stream { writer: Writer, ended: true }
+left: 1
+right: 1
+left: 2
+close left
+right: 2
+close right
+[2, 2]
+Ok([100, 0])
+Ok([101, 1])
+start
+yield 0
+Some(Ok(0))
+yield 1
+Some(Ok(1))
+Ok(0)
+Ok(1)
+Ok(1)
+Ok(0)
+Ok(2)
+Ok(2)
+Ok(0)
+Ok(1)
+Ok(1)
+Ok(0)
+Ok(2)
+Ok(2)
+Ok(0)
+Ok(3)
+Ok(3)
+Ok(1)
+Ok(-1)
+Err("three")
+Ok(6) Ok("0 0! 1 1! ") Ok("it ended well")
+Err("three") Err("too many") Err("three")
+Ok(3) Err("no")
+---
+Ok(0)
+drop 0
+Ok(1)
+drop 1
+Ok(2)
+drop 2
+drop 100
+Ok("x6")
+drop 6
+Ok("x12")
+drop 12
+Err(4)
+drop 100
+drop 0
+Ok(10)
+drop 0
+drop 100
+drop 1
+Ok(20)
+drop 0
+Ok(21)
+drop 1
+drop 100
+drop 2
+drop 100
+drop 100
+drop 0
+Ok(10)
+drop 0
+drop 100
+drop 1
+Ok(20)
+drop 0
+Ok(21)
+drop 1
+drop 100
+drop 2
+drop 100
+Ok(1.5)
+Ok(2.5)
+Ok(true)
+Ok(false)
+Ok(bytes([0x61, 0x62, 0x63]))
+Ok(bytes([0x64, 0x65]))
+held
+drop 0
+got Ok(1)
+drop 1
+drop 100
+Some(Ok(0))
+drop 0
+drop 100
+Some(Ok(0))
+drop 0
+drop 100
+Ok(1)
+error: index 3 is out of range (the length is 0)
+---
+Some(Ok([0, 1]))
+error: this Stream is being read
+---
+Some(Ok(1))
+Some(Ok(2))
+---
+in
+error: this Stream is being read
+---
+3
+drop 3
+2
+drop 2
+drop 1
+Ok(nil)
+end
+drop 4

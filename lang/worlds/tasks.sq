@@ -28,7 +28,7 @@ fn told(what: Str, got: fn() -> Str) {
 }
 
 fn overlaps() -> U32 {
-    let shape = Named("a rather long name for a shape")
+    let shape = Shape.Named("a rather long name for a shape")
     await at_once([
         fn() { await told("slow", fn() { str(await Waiter.wait(u32(30))) }) },
         fn() { await told("names", fn() { (await Waiter.fetch(["ada", "", "grace"], u32(20))).join("+") }) },

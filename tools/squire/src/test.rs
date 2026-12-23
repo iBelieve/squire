@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn a_limit_on_comparing_is_no_difference() {
-        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { End } else { More([deep(n - 1)]) } }";
+        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { .End } else { .More([deep(n - 1)]) } }";
         let shown = one(code, "assert(deep(150) == deep(150), \"not equal\")");
         assert!(shown.contains("nested too deeply to compare"), "{shown}");
         assert!(!shown.contains("differ"), "{shown}");
@@ -414,8 +414,8 @@ mod tests {
 
     #[test]
     fn a_test_has_no_other_components() {
-        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
-        let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
+        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert(run([]) is Ok(_), \"it runs\") }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
+        let source = source.replace("assert(run([]) is Ok(_), \"it runs\")", "run([])?");
         let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         assert_eq!(
             run(Source::from(source.as_str())),
@@ -583,7 +583,7 @@ mod tests {
         );
         write(
             "p/shelf.sq",
-            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { Small => \"small\", Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
         );
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
         let twice = {
@@ -857,5 +857,29 @@ mod tests {
         assert_eq!(found("examples"), 1);
         assert!(found("packages") >= 4);
         assert!(programs(&["a/service.sqd".into()]).is_err());
+    }
+
+    /// What `provide` makes of an interface where a case has a resource's
+    /// name, and another a record's.
+    #[test]
+    fn a_service_s_cases_can_share_names_with_its_types() {
+        let dir = std::env::temp_dir().join(format!("squire-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(repo.join("wit/console.wit"), dir.join("console.wit")).unwrap();
+        std::fs::write(
+            dir.join("shapes.wit"),
+            "package test:shapes@0.1.0;\ninterface shapes {\n  resource thing { name: func() -> string; }\n  record box { n: u32 }\n  variant kind { thing(string), box(box) }\n  open: func(k: kind) -> thing;\n}\n",
+        )
+        .unwrap();
+        let shown = run_in(
+            Source::from(
+                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Box { n: u32(2) })).name(), \"2\")\n}\n",
+            ),
+            dir.clone(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("ok "), "{shown:?}");
     }
 }

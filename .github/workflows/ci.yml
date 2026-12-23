@@ -75,14 +75,23 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: Install mtools and dosfstools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools
+      - name: Install SQLite for the tests
+        # Its answers change from version to version.
+        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
       - name: host tools and apps
-        # The store's tests check its disks with e2fsprogs (on the runner).
+        # The tests of disks and file systems check them with e2fsprogs and
+        # fdisk (on the runner), mtools and dosfstools, and those of
+        # lib/sqlite with the real SQLite.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
-        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
         run: cargo test --doc --workspace --exclude squire-kernel

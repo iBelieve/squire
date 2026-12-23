@@ -10,11 +10,10 @@
 
 mod common;
 
-use common::{DISK_MIB, Judges, bytes, judges, store_wasm, sum};
+use common::{DISK_MIB, Judges, bytes, judges, store_wasm, sum, write_sparse};
 use squire_store::{Disk, Program, SECTOR_SIZE, Store, Zone};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What a crash test replays: every write and flush.
 #[derive(Clone)]
@@ -25,18 +24,19 @@ enum Op {
 
 /// A disk in memory that logs what is written to it.
 struct MemDisk {
-    data: Rc<RefCell<Vec<u8>>>,
-    log: Rc<RefCell<Vec<Op>>>,
+    data: Arc<Mutex<Vec<u8>>>,
+    log: Arc<Mutex<Vec<Op>>>,
     /// How many more writes and flushes succeed, if not all.
-    fail_after: Rc<Cell<Option<usize>>>,
+    fail_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl MemDisk {
     fn fail(&self) -> Result<(), String> {
-        match self.fail_after.get() {
+        let mut left = self.fail_after.lock().unwrap();
+        match *left {
             Some(0) => Err("the disk failed".into()),
             Some(n) => {
-                self.fail_after.set(Some(n - 1));
+                *left = Some(n - 1);
                 Ok(())
             }
             None => Ok(()),
@@ -46,22 +46,22 @@ impl MemDisk {
 
 impl Disk for MemDisk {
     fn sectors(&self) -> u64 {
-        (self.data.borrow().len() / SECTOR_SIZE) as u64
+        (self.data.lock().unwrap().len() / SECTOR_SIZE) as u64
     }
 
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), String> {
         let at = sector as usize * SECTOR_SIZE;
-        buf.copy_from_slice(&self.data.borrow()[at..at + buf.len()]);
+        buf.copy_from_slice(&self.data.lock().unwrap()[at..at + buf.len()]);
         Ok(())
     }
 
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
         self.fail()?;
         let at = sector as usize * SECTOR_SIZE;
-        self.data.borrow_mut()[at..at + data.len()].copy_from_slice(data);
+        self.data.lock().unwrap()[at..at + data.len()].copy_from_slice(data);
         // One write per 4 KiB block, as a disk may tear a longer write
         // there.
-        let mut log = self.log.borrow_mut();
+        let mut log = self.log.lock().unwrap();
         for (i, block) in data.chunks(4096).enumerate() {
             log.push(Op::Write(
                 sector + (i * 4096 / SECTOR_SIZE) as u64,
@@ -73,19 +73,24 @@ impl Disk for MemDisk {
 
     fn flush(&mut self) -> Result<(), String> {
         self.fail()?;
-        self.log.borrow_mut().push(Op::Flush);
+        self.log.lock().unwrap().push(Op::Flush);
         Ok(())
     }
 }
 
-fn open(data: &Rc<RefCell<Vec<u8>>>, log: &Rc<RefCell<Vec<Op>>>) -> Store {
-    open_failing(data, log, &Rc::default())
+thread_local! {
+    /// The time that the stores of this thread's test see.
+    static NOW: Cell<u64> = const { Cell::new(0) };
+}
+
+fn open(data: &Arc<Mutex<Vec<u8>>>, log: &Arc<Mutex<Vec<Op>>>) -> Store {
+    open_failing(data, log, &Arc::default())
 }
 
 fn open_failing(
-    data: &Rc<RefCell<Vec<u8>>>,
-    log: &Rc<RefCell<Vec<Op>>>,
-    fail_after: &Rc<Cell<Option<usize>>>,
+    data: &Arc<Mutex<Vec<u8>>>,
+    log: &Arc<Mutex<Vec<Op>>>,
+    fail_after: &Arc<Mutex<Option<usize>>>,
 ) -> Store {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     let program = PROGRAM.get_or_init(|| Program::new(&store_wasm()).unwrap());
@@ -94,13 +99,14 @@ fn open_failing(
         log: log.clone(),
         fail_after: fail_after.clone(),
     };
-    let mut store = Store::on(program, Box::new(disk)).unwrap();
+    let mut store = Store::on(program, Box::new(disk), Box::new(|| NOW.get())).unwrap();
     // It opens the disk now, not at the first change.
     store.entries(Zone::User, "").unwrap();
     store
 }
 
-/// Everything in the store: each file and folder by path, a file with its
+/// Everything in the store: each file and folder by path and when it
+/// changed, a file with its
 /// contents (every version, checked against its hash) and labels; and the
 /// compile cache's entries.
 fn snapshot(store: &mut Store) -> Vec<String> {
@@ -123,12 +129,13 @@ fn walk(store: &mut Store, zone: Zone, folder: &str, out: &mut Vec<String>) {
             _ => format!("{folder}/{}", entry.name),
         };
         let Some(file) = entry.file else {
-            out.push(format!("{zone:?} {path}/"));
+            out.push(format!("{zone:?} {path}/, changed {:?}", entry.modified));
             walk(store, zone, &path, out);
             continue;
         };
         let mut line = format!(
-            "{zone:?} {path}: {} bytes, {} versions, labels {:?}",
+            "{zone:?} {path}: changed {:?}, {} bytes, {} versions, labels {:?}",
+            entry.modified,
             file.size,
             file.versions,
             store.labels(zone, &path).unwrap()
@@ -146,12 +153,13 @@ const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const KEY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// What the tests do with a store: every kind of change, with small and
-/// big files.
+/// big files, a minute apart.
 fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     use Zone::User;
     let mut done = |store: &mut Store, result: Result<u32, String>| {
         result.unwrap();
         after_each(store);
+        NOW.set(NOW.get() + 60);
     };
     macro_rules! step {
         ($call:ident($($arg:expr),*)) => {{
@@ -166,6 +174,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
             step!(write($zone, $path, $data));
         }};
     }
+    NOW.set(1_800_000_000);
     step!(create_folder(User, "Documents"));
     save!(User, "Documents/note.txt", b"first draft");
     step!(write(
@@ -173,12 +182,15 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
         "Documents/note.txt",
         b"second draft, longer than the first"
     ));
-    // The most a file can have.
-    save!(User, "big.bin", &bytes(1 << 20, 1));
+    // One saved in parts, and the same again.
+    save!(User, "big.bin", &bytes((1 << 20) + 5000, 1));
+    save!(User, "big-copy.bin", &bytes((1 << 20) + 5000, 1));
     step!(revert(User, "Documents/note.txt", 1));
     // The same contents again: the blob is there already.
     save!(User, "Documents/copy.txt", b"first draft");
-    step!(rename(User, "Documents/copy.txt", "moved.txt"));
+    step!(rename(User, "Documents/copy.txt", "moved.txt", false));
+    step!(copy(User, "big.bin", "Documents/big.bin"));
+    step!(copy(User, "moved.txt", "Documents/note.txt"));
     step!(create_folder(User, "Photos"));
     for i in 0..8 {
         let photo = bytes(3000 + i * 1000, i as u8);
@@ -189,6 +201,15 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     }
     step!(create_folder(User, "Empty"));
     step!(remove(User, "Empty"));
+    // A folder with files in it moves into another, and a file replaces one.
+    step!(create_folder(User, "Documents/Trips"));
+    step!(rename(User, "Photos", "Documents/Trips/2027", false));
+    step!(rename(
+        User,
+        "moved.txt",
+        "Documents/Trips/2027/photo-01.jpg",
+        true
+    ));
     save!(Zone::App("notes"), "settings", b"theme=dark");
     step!(cache_put(KEY_A, &bytes(2 << 20, 7)));
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
@@ -201,22 +222,22 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
     let Some(judges) = judges("round-trip") else {
         return;
     };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let log = Rc::default();
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let log = Arc::default();
     let mut store = open(&data, &log);
     assert_eq!(store.printed(), [format!("opened the disk ({DISK_MIB} MiB)")]);
     let mut snapshots = Vec::new();
     workload(&mut store, |s| snapshots.push(snapshot(s)));
     let last = snapshots.last().unwrap().clone();
     drop(store);
-    judges.check(&data.borrow(), false, "after the workload");
+    judges.check(&data.lock().unwrap(), false, "after the workload");
     // Everything is there after opening it again.
     let mut store = open(&data, &log);
     assert_eq!(snapshot(&mut store), last);
     let note = "Documents/note.txt";
     assert_eq!(store.read(Zone::User, note, None).unwrap(), b"first draft");
     let versions = store.versions(Zone::User, note).unwrap();
-    assert_eq!(versions.len(), 3);
+    assert_eq!(versions.len(), 4);
     assert_eq!(versions[2].hash, versions[0].hash);
     assert_eq!(store.labels(Zone::User, note).unwrap(), ["private"]);
     assert_eq!(
@@ -231,8 +252,8 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
 fn places_never_lead_out_of_their_zone() {
     use Zone::User;
     let Some(judges) = judges("places") else { return };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let mut store = open(&data, &Rc::default());
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
     for bad in ["..", "../system", "a/../../x", "/squire", "", "a//b", "./a"] {
         assert!(store.write(User, bad, b"x").is_err(), "{bad:?}");
         assert!(store.create_folder(User, bad).is_err(), "{bad:?}");
@@ -262,11 +283,10 @@ fn places_never_lead_out_of_their_zone() {
     fails(store.read(User, "folder/x", Some(2)).map(drop), "no version 2");
     fails(store.revert(User, "folder/x", 0).map(drop), "no version 0");
     fails(store.entries(User, "folder/x").map(drop), "is a file");
-    fails(store.rename(User, "folder", "other"), "folders cannot move yet");
-    fails(store.rename(User, "nothing", "other"), "no such file");
-    store.write(User, "y", b"y").unwrap();
-    fails(store.rename(User, "y", "folder/x"), "already");
-    store.remove(User, "y").unwrap();
+    fails(store.rename(User, "nothing", "other", false), "nothing");
+    fails(store.rename(User, "folder", "folder/x", false), "into itself");
+    fails(store.rename(User, "folder", "folder/x/y", false), "not a folder");
+    fails(store.rename(User, "folder/x", "folder", true), "already");
     // Compile cache entries come in order, and whole.
     fails(store.cache_put_part("abc", 0, b"x"), "64 lowercase hex digits");
     fails(store.cache_put_part(KEY_A, 1, b"x"), "not started");
@@ -275,7 +295,7 @@ fn places_never_lead_out_of_their_zone() {
     fails(store.cache_put_done(KEY_A, 2), "not all there");
     assert_eq!(snapshot(&mut store), before);
     drop(store);
-    judges.check(&data.borrow(), false, "after errors");
+    judges.check(&data.lock().unwrap(), false, "after errors");
 }
 
 /// Every disk a crash could leave: the writes up to each flush, and some
@@ -286,19 +306,19 @@ fn every_crash_recovers_to_a_whole_change() {
     let Some(judges) = judges("crash") else { return };
     let base = judges.mkfs();
     // Open once, so the store's folders exist before the log starts.
-    let data = Rc::new(RefCell::new(base));
-    drop(open(&data, &Rc::default()));
-    let base = data.borrow().clone();
-    let log: Rc<RefCell<Vec<Op>>> = Rc::default();
+    let data = Arc::new(Mutex::new(base));
+    drop(open(&data, &Arc::default()));
+    let base = data.lock().unwrap().clone();
+    let log: Arc<Mutex<Vec<Op>>> = Arc::default();
     let mut store = open(&data, &log);
     // Where the log was after each change, and what the store held then.
     let mut ends = vec![(0, snapshot(&mut store))];
     workload(&mut store, |s| {
-        let end = log.borrow().len();
+        let end = log.lock().unwrap().len();
         ends.push((end, snapshot(s)));
     });
     drop(store);
-    let log = log.borrow().clone();
+    let log = log.lock().unwrap().clone();
     let flushes: Vec<usize> = log
         .iter()
         .enumerate()
@@ -371,8 +391,8 @@ fn every_crash_recovers_to_a_whole_change() {
                     // The store recovers it too, to the state after some
                     // whole change: at least every change that finished
                     // before the crash.
-                    let data = Rc::new(RefCell::new(image));
-                    let mut store = open(&data, &Rc::default());
+                    let data = Arc::new(Mutex::new(image));
+                    let mut store = open(&data, &Arc::default());
                     let state = snapshot(&mut store);
                     let finished = ends.iter().rposition(|(end, _)| *end <= epoch_start).unwrap();
                     assert!(
@@ -381,7 +401,7 @@ fn every_crash_recovers_to_a_whole_change() {
                     );
                     drop(store);
                     judges.check(
-                        &data.borrow(),
+                        &data.lock().unwrap(),
                         false,
                         &format!("{what}, after the store recovered it"),
                     );
@@ -399,28 +419,37 @@ fn every_crash_recovers_to_a_whole_change() {
 /// failure left a commit half done) and the file system stays whole.
 #[test]
 fn a_failed_write_heals_once_the_disk_works() {
-    let Some(judges) = judges("failures") else { return };
-    let base = Rc::new(RefCell::new(judges.mkfs()));
+    heals("failures", &bytes(100_000, 3));
+}
+
+/// The same for one saved in parts, of which nothing is left over.
+#[test]
+fn a_failed_write_of_parts_heals_once_the_disk_works() {
+    heals("failures-in-parts", &bytes(600_000, 3));
+}
+
+fn heals(test: &str, after: &[u8]) {
+    let Some(judges) = judges(test) else { return };
+    let base = Arc::new(Mutex::new(judges.mkfs()));
     let note = "note.txt";
-    open(&base, &Rc::default())
+    open(&base, &Arc::default())
         .write(Zone::User, note, b"before")
         .unwrap();
-    let after = bytes(100_000, 3);
     // How many failures left a commit for the store to finish.
     let mut finished = 0;
     for n in 0.. {
-        let data = Rc::new(RefCell::new(base.borrow().clone()));
-        let fail_after = Rc::new(Cell::new(None));
-        let mut store = open_failing(&data, &Rc::default(), &fail_after);
-        fail_after.set(Some(n));
-        let first = store.write(Zone::User, note, &after);
+        let data = Arc::new(Mutex::new(base.lock().unwrap().clone()));
+        let fail_after = Arc::new(Mutex::new(None));
+        let mut store = open_failing(&data, &Arc::default(), &fail_after);
+        *fail_after.lock().unwrap() = Some(n);
+        let first = store.write(Zone::User, note, after);
         if first.is_ok() {
             assert!(n > 3, "the change needs more than {n} writes");
             assert!(finished > 0, "no failure left a commit to finish");
             eprintln!("{n} failures, {finished} finished");
             break;
         }
-        fail_after.set(None);
+        *fail_after.lock().unwrap() = None;
         // The store heals itself (replaying the journal) once the disk
         // works again.
         store.write(Zone::User, note, b"more").unwrap();
@@ -429,16 +458,20 @@ fn a_failed_write_heals_once_the_disk_works() {
         finished += usize::from(versions == 3);
         assert_eq!(store.read(Zone::User, note, None).unwrap(), b"more");
         judges.check(
-            &data.borrow(),
+            &data.lock().unwrap(),
             false,
             &format!("healed after failing after {n} writes"),
         );
         drop(store);
-        let mut store = open(&data, &Rc::default());
+        let disk = judges.dir.join("disk.img");
+        write_sparse(&disk, &data.lock().unwrap());
+        let left = judges.debugfs(&disk, "ls -p /squire/tmp");
+        assert!(!left.contains("draft"), "failing after {n} writes left {left}");
+        let mut store = open(&data, &Arc::default());
         assert_eq!(store.read(Zone::User, note, None).unwrap(), b"more");
         store.write(Zone::User, note, b"again").unwrap();
         drop(store);
-        judges.check(&data.borrow(), false, &format!("failing after {n} writes"));
+        judges.check(&data.lock().unwrap(), false, &format!("failing after {n} writes"));
     }
 }
 
@@ -449,8 +482,8 @@ fn the_compile_cache_stays_small() {
     let Some(judges) = judges("cache-limit") else {
         return;
     };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let mut store = open(&data, &Rc::default());
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
     let keys: Vec<String> = (0..6u8).map(|i| format!("{i:x}").repeat(64)).collect();
     for (i, key) in keys.iter().enumerate() {
         store.cache_put(key, &bytes(5 << 20, i as u8)).unwrap();
@@ -462,24 +495,42 @@ fn the_compile_cache_stays_small() {
         assert!(kept * 5 <= DISK_MIB / 4, "{kept} entries of 5 MiB kept");
     }
     drop(store);
-    judges.check(&data.borrow(), false, "after pruning the cache");
+    judges.check(&data.lock().unwrap(), false, "after pruning the cache");
 }
 
-/// What is saved can be read back: a file of the most bytes there can be,
-/// and one with a longer list of versions than one read gives.
+/// What is saved can be read back: a file larger than one call can pass, or
+/// than the journal takes at once, and one with a longer list of versions
+/// than one read gives.
 #[test]
 fn large_files_and_long_lists_read_back() {
     let Some(judges) = judges("large") else { return };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let mut store = open(&data, &Rc::default());
-    let most = bytes(1 << 20, 7);
-    store.write(Zone::User, "large", &most).unwrap();
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let large = bytes((20 << 20) + 1, 7);
+    store.write(Zone::User, "large", &large).unwrap();
+    assert!(store.read(Zone::User, "large", None).unwrap() == large);
     let e = store
-        .write(Zone::User, "large", &bytes((1 << 20) + 1, 7))
+        .write_all(Zone::User, "large", &large[..(1 << 20) + 1])
         .unwrap_err();
-    assert!(e.contains("at most 1 MiB"), "{e}");
-    assert_eq!(store.read(Zone::User, "large", None).unwrap(), most);
+    assert!(e.contains("as a stream"), "{e}");
+    let e = store.read_all(Zone::User, "large").unwrap_err();
+    assert!(e.contains("as a stream"), "{e}");
     assert_eq!(store.versions(Zone::User, "large").unwrap().len(), 1);
+    // The most that one call takes, and sizes around a part's.
+    for size in [1 << 20, (256 << 10) - 1, 256 << 10, (256 << 10) + 1] {
+        store.write_all(Zone::User, "all", &large[..size]).unwrap();
+        assert!(store.read(Zone::User, "all", None).unwrap() == large[..size]);
+        let hash = store.versions(Zone::User, "all").unwrap().pop().unwrap().hash;
+        store.write(Zone::User, "parts", &large[1..=size]).unwrap();
+        assert!(store.read_all(Zone::User, "parts").unwrap() == large[1..=size]);
+        store.write(Zone::User, "parts", &large[..size]).unwrap();
+        assert_eq!(
+            store.versions(Zone::User, "parts").unwrap().pop().unwrap().hash,
+            hash
+        );
+    }
+    store.remove(Zone::User, "all").unwrap();
+    store.remove(Zone::User, "parts").unwrap();
     store.write(Zone::User, "often", b"saved").unwrap();
     let hash = store.versions(Zone::User, "often").unwrap()[0].hash.clone();
     drop(store);
@@ -490,20 +541,103 @@ fn large_files_and_long_lists_read_back() {
     assert!(lines.len() > 1 << 20);
     std::fs::write(&list, format!("squire-file 1\n{lines}")).unwrap();
     let disk = judges.dir.join("disk.img");
-    std::fs::write(&disk, &*data.borrow()).unwrap();
+    std::fs::write(&disk, &*data.lock().unwrap()).unwrap();
     judges.debugfs(
         &disk,
         &format!("write {} /squire/zones/user/listed", list.display()),
     );
-    *data.borrow_mut() = std::fs::read(&disk).unwrap();
-    let mut store = open(&data, &Rc::default());
+    *data.lock().unwrap() = std::fs::read(&disk).unwrap();
+    let mut store = open(&data, &Arc::default());
     assert_eq!(store.write(Zone::User, "listed", b"more").unwrap(), 20_001);
     assert_eq!(store.read(Zone::User, "listed", None).unwrap(), b"more");
     assert_eq!(store.read(Zone::User, "listed", Some(20_000)).unwrap(), b"saved");
     let listed = store.entries(Zone::User, "").unwrap();
     assert_eq!(listed.len(), 3);
     drop(store);
-    judges.check(&data.borrow(), false, "large files");
+    judges.check(&data.lock().unwrap(), false, "large files");
+}
+
+/// Folders move with all that is in them, and what moves replaces what was
+/// there, unless that would lose what is in a folder.
+#[test]
+fn folders_move_and_files_are_replaced() {
+    use Zone::User;
+    let Some(judges) = judges("moves") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    for folder in ["a", "a/b", "a/b/c", "d", "empty"] {
+        store.create_folder(User, folder).unwrap();
+    }
+    store.write(User, "a/b/c/deep", b"one").unwrap();
+    store.write(User, "a/b/c/deep", b"two").unwrap();
+    store.rename(User, "a/b", "d/e", false).unwrap();
+    assert_eq!(store.read(User, "d/e/c/deep", Some(1)).unwrap(), b"one");
+    assert!(store.entries(User, "a").unwrap().is_empty());
+    // It can go on to a folder that was above it, but not into itself.
+    store.rename(User, "d/e/c", "a/c", false).unwrap();
+    store.rename(User, "a", "d/e/a", false).unwrap();
+    let e = store.rename(User, "d", "d/e/a/c/d", false).unwrap_err();
+    assert!(e.contains("into itself"), "{e}");
+
+    // What is there stays, unless it is to be replaced.
+    store.write(User, "new", b"new").unwrap();
+    for (from, to) in [("new", "d/e/a/c/deep"), ("d/e/a", "empty")] {
+        let e = store.rename(User, from, to, false).unwrap_err();
+        assert!(e.contains("already"), "{e}");
+    }
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"two");
+    store.rename(User, "new", "d/e/a/c/deep", true).unwrap();
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"new");
+    assert_eq!(store.versions(User, "d/e/a/c/deep").unwrap().len(), 1);
+    store.rename(User, "d/e/a", "empty", true).unwrap();
+    assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
+    // Onto itself, nothing changes.
+    store.rename(User, "empty", "empty", false).unwrap();
+    store.write(User, "file", b"x").unwrap();
+    for (from, to) in [("d", "empty"), ("file", "d"), ("d", "file")] {
+        assert!(store.rename(User, from, to, true).is_err(), "{from} to {to}");
+    }
+    let before = snapshot(&mut store);
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after moving folders");
+    assert_eq!(snapshot(&mut open(&data, &Arc::default())), before);
+}
+
+/// Files and folders have the time they changed, by the clock.
+#[test]
+fn files_have_dates() {
+    use Zone::User;
+    let Some(judges) = judges("dates") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let dates = |store: &mut Store| {
+        let all = store.entries(User, "").unwrap();
+        all.into_iter().map(|e| (e.name, e.modified)).collect::<Vec<_>>()
+    };
+    let is = |name: &str, date: Option<u64>| (name.to_string(), date);
+    // The clock does not know the time yet.
+    store.write(User, "a", b"early").unwrap();
+    assert_eq!(dates(&mut store), [is("a", None)]);
+    // Past what 32 bits hold.
+    NOW.set(5_000_000_000);
+    store.create_folder(User, "folder").unwrap();
+    store.write(User, "b", b"one").unwrap();
+    NOW.set(5_000_000_100);
+    store.write(User, "a", b"later").unwrap();
+    store.write(User, "folder/c", b"new").unwrap();
+    NOW.set(5_000_000_200);
+    // Reading and moving a file do not change it.
+    store.read(User, "a", None).unwrap();
+    store.rename(User, "b", "d", false).unwrap();
+    let expected = [
+        is("a", Some(5_000_000_100)),
+        is("d", Some(5_000_000_000)),
+        is("folder", Some(5_000_000_100)),
+    ];
+    assert_eq!(dates(&mut store), expected);
+    drop(store);
+    assert_eq!(dates(&mut open(&data, &Arc::default())), expected);
+    judges.check(&data.lock().unwrap(), false, "dates");
 }
 
 /// A disk that cannot be written can still be read, if no crash left
@@ -511,13 +645,95 @@ fn large_files_and_long_lists_read_back() {
 #[test]
 fn a_read_only_disk_can_be_read() {
     let Some(judges) = judges("read-only") else { return };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    open(&data, &Rc::default())
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    open(&data, &Arc::default())
         .write(Zone::User, "note", b"text")
         .unwrap();
-    let before = data.borrow().clone();
-    let mut store = open_failing(&data, &Rc::default(), &Rc::new(Cell::new(Some(0))));
+    let before = data.lock().unwrap().clone();
+    let mut store = open_failing(&data, &Arc::default(), &Arc::new(Mutex::new(Some(0))));
     assert!(store.write(Zone::User, "note", b"new").is_err());
     assert_eq!(store.read(Zone::User, "note", None).unwrap(), b"text");
-    assert!(*data.borrow() == before);
+    assert!(*data.lock().unwrap() == before);
+}
+
+/// A stream that ends with an error leaves no version, and nothing on the
+/// disk: more of them than would fit still leave room.
+#[test]
+fn a_stream_that_fails_leaves_nothing() {
+    let Some(judges) = judges("failed-stream") else {
+        return;
+    };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    store.write(Zone::User, "note", b"text").unwrap();
+    for size in [0, 10, 20 << 20, 20 << 20, 20 << 20] {
+        let end = Err("the sender left".to_string());
+        let e = store
+            .write_stream(Zone::User, "note", &bytes(size, 1), end)
+            .unwrap_err();
+        assert_eq!(e, "the sender left");
+        let end = Err("the sender left".to_string());
+        let e = store
+            .write_stream(Zone::User, "new", &bytes(size, 1), end)
+            .unwrap_err();
+        assert_eq!(e, "the sender left");
+        assert_eq!(store.entries(Zone::User, "").unwrap().len(), 1);
+    }
+    // Nor does one to a file that is removed meanwhile, which stays so.
+    for size in [10, 1 << 20] {
+        let e = store
+            .write_while_removed(Zone::User, "gone", &bytes(size, 1))
+            .unwrap_err();
+        assert!(e.contains("removed or moved"), "{e}");
+        assert_eq!(store.entries(Zone::User, "").unwrap().len(), 1);
+    }
+    // One that does not fit fails too, and leaves room for one that does.
+    let e = store.write(Zone::User, "note", &bytes(60 << 20, 1)).unwrap_err();
+    assert!(e.contains("full"), "{e}");
+    assert_eq!(store.versions(Zone::User, "note").unwrap().len(), 1);
+    store.write(Zone::User, "other", &bytes(20 << 20, 2)).unwrap();
+    assert_eq!(store.read(Zone::User, "note", None).unwrap(), b"text");
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after streams that failed");
+
+    // Nor does one that a crash cuts short, once the disk is opened again.
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let fail_after = Arc::new(Mutex::new(None));
+    let mut store = open_failing(&data, &Arc::default(), &fail_after);
+    *fail_after.lock().unwrap() = Some(1000);
+    let e = store.write(Zone::User, "cut", &bytes(30 << 20, 1)).unwrap_err();
+    assert!(e.contains("the disk failed"), "{e}");
+    drop(store);
+    let mut store = open(&data, &Arc::default());
+    assert!(store.entries(Zone::User, "").unwrap().is_empty());
+    store.write(Zone::User, "cut", &bytes(30 << 20, 1)).unwrap();
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after a crash in a stream");
+}
+
+/// A stream of contents that do not match their hash ends with an error,
+/// wherever the damage is.
+#[test]
+fn damaged_contents_are_noticed() {
+    let Some(judges) = judges("damaged") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let whole = bytes(1 << 20, 9);
+    open(&data, &Arc::default())
+        .write(Zone::User, "large", &whole)
+        .unwrap();
+    let block = whole[..4096].to_vec();
+    let at = {
+        let disk = data.lock().unwrap();
+        // The last copy: the journal has an earlier one.
+        disk.chunks(4096).rposition(|b| b == block).unwrap() * 4096
+    };
+    data.lock().unwrap()[at] ^= 1;
+    let mut store = open(&data, &Arc::default());
+    for result in [
+        store.read(Zone::User, "large", None),
+        store.read_all(Zone::User, "large"),
+    ] {
+        let e = result.unwrap_err();
+        assert!(e.contains("does not match its hash"), "{e}");
+    }
 }

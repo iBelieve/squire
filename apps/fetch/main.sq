@@ -76,13 +76,13 @@ fn show(request: Request, stream: Bool, title: Str) -> Result<Nil, Str> {
 /// Print the response to `request` while it comes.
 fn show_stream(request: Request, title: Str) -> Result<Nil, Str> {
     let response = await Http.stream(request)?
-    let head = response.head()
+    let head = response.head
     print("{title}{head.status} {head.reason}")
     var parts = 0
     var size = 0
     // The start of a line whose end is still to come.
     var rest = bytes(0)
-    while let Some(part) = await response.read()? {
+    for await part? in response.body {
         parts += 1
         size += part.len()
         let text = rest + part
@@ -126,7 +126,7 @@ record Asked {
 
 fn read_args(args: List<Str>) -> Result<Asked, Str> {
     let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL..."
-    var method = Get
+    var method = Method.Get
     var body = bytes(0)
     var headers: List<(Str, Str)> = []
     var urls: List<Str> = []
@@ -147,7 +147,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         at += 1
         match word {
             "--post" => {
-                method = Post
+                method = .Post
                 body = bytes(value)
             }
             "--header" => {

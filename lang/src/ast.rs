@@ -47,6 +47,9 @@ pub enum Expr {
     /// `[a, b]`, and whether its items are resources (the checker says).
     List(Vec<At<Expr>>, Rc<Cell<Owns>>),
     Var(Rc<str>),
+    /// An enum's case: `.Folder`, `Kind.Folder` or `None`. One that holds a
+    /// value is what a [`Expr::Call`] calls: `Some(1)`.
+    Case(Box<CaseName>),
     Unary(UnOp, Box<At<Expr>>),
     /// `await f(x)`: the calls in it may suspend. The checker requires it
     /// exactly where they can; it changes nothing when the code runs.
@@ -66,17 +69,20 @@ pub enum Expr {
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
-    While(Box<At<Expr>>, Block),
+    While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
-    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Block),
-    For(Rc<str>, Box<At<Expr>>, Rc<Block>),
+    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Rc<Block>),
+    /// `for name in items { ... }`. For a loop over a Stream, the checker
+    /// fills in the `while let` it is ([`over_stream`]).
+    For(Rc<str>, Box<At<Expr>>, Rc<Block>, OnceCell<Box<At<Expr>>>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
-    /// `Name { field: value, ..base }`, and the fields left out that have
-    /// defaults, with those (the checker fills them in).
-    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Box<Filled>>),
+    /// `Name { field: value, ..base }`, a record or a case with named fields,
+    /// and the fields left out that have defaults, with those (the checker
+    /// fills them in).
+    Record(Maker, Fields, Option<Box<At<Expr>>>, OnceCell<Box<Filled>>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -84,6 +90,105 @@ pub enum Expr {
     Try(Box<At<Expr>>),
     /// `(a, b)`: a tuple, of two or more values.
     Tuple(Vec<At<Expr>>),
+}
+
+/// An enum's case, as code names it.
+///
+/// `Kind.Folder` says which enum's it is, and so does `None`, as only the
+/// prelude's enums have cases that need no dot. `.Folder` leaves it to the
+/// checker, which notes what it finds.
+#[derive(Debug, Clone)]
+pub struct CaseName {
+    /// As the code writes it, for errors.
+    pub shown: Rc<str>,
+    /// Its own name: `Folder`.
+    pub name: Rc<str>,
+    /// The enum, if the code says.
+    pub owner: Option<Rc<str>>,
+    /// The enum's name and its own, `Kind.Folder`: what its values are
+    /// called as the interpreter runs.
+    full: RefCell<Rc<str>>,
+}
+
+impl CaseName {
+    /// `.name`.
+    pub fn implied(name: Rc<str>) -> Box<CaseName> {
+        let shown: Rc<str> = format!(".{name}").into();
+        Box::new(CaseName {
+            full: RefCell::new(shown.clone()),
+            shown,
+            name,
+            owner: None,
+        })
+    }
+
+    /// The case `name` of `owner`, written `shown`.
+    pub fn of(owner: Rc<str>, name: Rc<str>, shown: Rc<str>) -> Box<CaseName> {
+        Box::new(CaseName {
+            full: RefCell::new(format!("{owner}.{name}").into()),
+            shown,
+            name,
+            owner: Some(owner),
+        })
+    }
+
+    /// Note that it is `owner`'s.
+    pub fn note(&self, owner: &str) {
+        self.full.replace(format!("{owner}.{}", self.name).into());
+    }
+
+    /// `Kind.Folder`, once it is checked.
+    pub fn full(&self) -> Rc<str> {
+        self.full.borrow().clone()
+    }
+
+    /// Another, with nothing of what the checker noted.
+    fn fresh(&self) -> Box<CaseName> {
+        match &self.owner {
+            Some(owner) => CaseName::of(owner.clone(), self.name.clone(), self.shown.clone()),
+            None => CaseName::implied(self.name.clone()),
+        }
+    }
+
+    /// Whether `other` is the same case. (Of the same type, that is; one
+    /// that does not say of which enum could be any's.)
+    fn same(&self, other: &CaseName) -> bool {
+        let owners = self.owner.as_ref().zip(other.owner.as_ref());
+        self.name == other.name && owners.is_none_or(|(a, b)| a == b)
+    }
+}
+
+impl fmt::Display for CaseName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+/// What the `Name` of `Name { ... }` is.
+#[derive(Debug, Clone)]
+pub enum Maker {
+    Record(Rc<str>),
+    Case(Box<CaseName>),
+}
+
+impl Maker {
+    /// The record's name, or the case's own: what tells two apart of one
+    /// type.
+    pub fn own(&self) -> &Rc<str> {
+        match self {
+            Maker::Record(name) => name,
+            Maker::Case(case) => &case.name,
+        }
+    }
+}
+
+impl fmt::Display for Maker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Maker::Record(name) => f.write_str(name),
+            Maker::Case(case) => case.fmt(f),
+        }
+    }
 }
 
 /// How a [`Expr::Match`] is written.
@@ -97,6 +202,9 @@ pub enum Form {
     /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
     /// after the `else`.
     IfLetElse,
+    /// `value is pattern`: an arm for the pattern that gives true, and a `_`
+    /// arm that gives false. It only looks at the value.
+    Is,
 }
 
 /// Values for a record's fields, by name.
@@ -273,8 +381,8 @@ pub enum Pattern {
     Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
-    /// `Case` or `Case(pattern)`.
-    Case(Rc<str>, Option<Box<Pattern>>),
+    /// `.Case` or `.Case(pattern)`.
+    Case(Box<CaseName>, Option<Box<Pattern>>),
     /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with
     /// named fields.
     Fields(FieldsPattern),
@@ -329,7 +437,7 @@ impl fmt::Display for RangePattern {
 #[derive(Debug)]
 pub struct FieldsPattern {
     /// The record's or the case's name.
-    pub name: Rc<str>,
+    pub name: Maker,
     /// The fields it names, as written: `x` alone is `x: x`.
     pub fields: Vec<(Rc<str>, Pattern)>,
     /// Whether it ends in `..`: it leaves out some fields.
@@ -389,10 +497,9 @@ impl Expr {
 
     /// Another expression like this one, with nothing of what the checker
     /// noted in it, if it is a constant: a literal, an enum's case, or a
-    /// list, tuple or record of them. `None` if it is not, or if a name in
-    /// it is not one `is_case` knows.
-    pub fn constant(&self, is_case: &impl Fn(&Rc<str>) -> bool) -> Option<Expr> {
-        let at = |e: &At<Expr>| Some(At::new(e.pos, e.node.constant(is_case)?));
+    /// list, tuple or record of them. `None` if it is not.
+    pub fn constant(&self) -> Option<Expr> {
+        let at = |e: &At<Expr>| Some(At::new(e.pos, e.node.constant()?));
         let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Option<Vec<_>>>();
         Some(match self {
             Expr::Nil => Expr::Nil,
@@ -406,8 +513,8 @@ impl Expr {
             Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
                 Expr::Unary(UnOp::Neg, Box::new(at(e)?))
             }
-            Expr::Var(name) if is_case(name) => Expr::Var(name.clone()),
-            Expr::Call(callee, args, _) if matches!(callee.node, Expr::Var(_)) => {
+            Expr::Case(case) => Expr::Case(case.fresh()),
+            Expr::Call(callee, args, _) if matches!(callee.node, Expr::Case(_)) => {
                 if args.named() {
                     return None;
                 }
@@ -416,12 +523,11 @@ impl Expr {
             }
             Expr::Record(name, fields, None, _) => {
                 let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
-                Expr::Record(
-                    name.clone(),
-                    fields.collect::<Option<_>>()?,
-                    None,
-                    OnceCell::new(),
-                )
+                let name = match name {
+                    Maker::Record(name) => Maker::Record(name.clone()),
+                    Maker::Case(case) => Maker::Case(case.fresh()),
+                };
+                Expr::Record(name, fields.collect::<Option<_>>()?, None, OnceCell::new())
             }
             _ => return None,
         })
@@ -439,11 +545,19 @@ impl Expr {
             (Expr::Int(a, _), Expr::Int(b, _)) => a == b,
             (Expr::Float(a), Expr::Float(b)) => a.to_bits() == b.to_bits(),
             (Expr::Char(a, _), Expr::Char(b, _)) => a == b,
-            (Expr::Str(a), Expr::Str(b)) | (Expr::Var(a), Expr::Var(b)) => a == b,
+            (Expr::Str(a), Expr::Str(b)) => a == b,
+            (Expr::Case(a), Expr::Case(b)) => a.same(b),
             (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
             (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
             (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(&a.given, &b.given),
-            (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => a == b && same_constants(x, y),
+            (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => {
+                let same = match (a, b) {
+                    (Maker::Record(a), Maker::Record(b)) => a == b,
+                    (Maker::Case(a), Maker::Case(b)) => a.same(b),
+                    _ => false,
+                };
+                same && same_constants(x, y)
+            }
             _ => false,
         }
     }
@@ -503,7 +617,7 @@ impl fmt::Display for Constant<'_> {
                 f.write_str(")")
             }
             Expr::Unary(_, e) => write!(f, "-{}", Constant(e)),
-            Expr::Var(name) => f.write_str(name),
+            Expr::Case(case) => case.fmt(f),
             Expr::Call(callee, args, _) => {
                 write!(f, "{}(", Constant(callee))?;
                 list(f, &args.given)?;
@@ -915,6 +1029,45 @@ pub fn loop_head(iter: &Expr) -> &Expr {
     }
 }
 
+/// The name, which no program can write, that a loop over a Stream gives
+/// the Stream.
+pub const LOOP_STREAM: &str = "(stream)";
+
+/// The loop that `for await name in LOOP_STREAM { body }` is, at `pos`:
+/// `while let Some(name) = await LOOP_STREAM.next() { body }`.
+pub fn over_stream(name: &Rc<str>, body: &Rc<Block>, pos: Pos) -> At<Expr> {
+    let item = match &**name {
+        "_" => Pattern::Any,
+        _ => Pattern::Bind(name.clone()),
+    };
+    let some = Pattern::Case(
+        CaseName::of("Option".into(), "Some".into(), "Some".into()),
+        Some(Box::new(item)),
+    );
+    let stream = At::new(pos, Expr::Var(LOOP_STREAM.into()));
+    let next = Expr::Method(
+        Box::new(stream),
+        "next".into(),
+        Box::default(),
+        RefCell::default(),
+    );
+    let next = At::new(pos, Expr::Await(Box::new(At::new(pos, next))));
+    let loops = Expr::WhileLet(Box::new(At::new(pos, some)), Box::new(next), body.clone());
+    At::new(pos, loops)
+}
+
+/// The types of the items and of the error of the Stream that the function
+/// `def` writes, if it does: its result is one, and it yields.
+pub fn writes_stream(def: &FnDef) -> Option<(&TypeExpr, &TypeExpr)> {
+    match &def.ret {
+        Some(TypeExpr::Named(name, args)) if &**name == "Stream" && yields(&def.body) => match &args[..] {
+            [item, error] => Some((item, error)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `block` yields: has a `yield` of its own (not one in a
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
@@ -1010,7 +1163,8 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
         | Expr::Float(_)
         | Expr::Char(..)
         | Expr::Str(_)
-        | Expr::Var(_) => {}
+        | Expr::Var(_)
+        | Expr::Case(_) => {}
         Expr::Fn(def) => {
             if into_fns {
                 walk(&def.body, into_fns, visit);
@@ -1050,7 +1204,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
             go(cond, visit);
             walk(body, into_fns, visit);
         }
-        Expr::For(_, iter, body) => {
+        Expr::For(_, iter, body, _) => {
             go(iter, visit);
             walk(body, into_fns, visit);
         }

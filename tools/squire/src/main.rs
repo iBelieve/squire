@@ -388,7 +388,7 @@ mod tests {
         write("backup/package.sqd", "package: \"acme:backup@0.1.0\"");
         write(
             "backup/lib.sq",
-            "pub record Settings { hours: Int, on: Day = Monday }\npub enum Day { Monday, Friday }\nrecord Own { a: Int }\n",
+            "pub record Settings { hours: Int, on: Day = .Monday }\npub enum Day { Monday, Friday }\nrecord Own { a: Int }\n",
         );
         let check = |path: &str, text: &str| {
             let (found, has_schema) = check_data(&dir.join(path), text);
@@ -400,12 +400,12 @@ mod tests {
         };
         let named = "schema acme:backup/Settings\nhours: 6\n";
         assert_eq!(
-            check("etc/a.sqd", &format!("{named}on: Friday")),
+            check("etc/a.sqd", &format!("{named}on: .Friday")),
             (String::new(), true)
         );
         assert_eq!(
             check("etc/a.sqd", &format!("{named}on: Sunday")).0,
-            "3: on should be one of Monday, Friday, not Sunday"
+            "3: on should be one of .Monday, .Friday, not Sunday"
         );
         assert_eq!(check("etc/a.sqd", "hours: 6"), (String::new(), false));
         assert_eq!(

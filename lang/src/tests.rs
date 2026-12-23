@@ -518,13 +518,13 @@ fn constants_show_as_code() {
         "[1, 2]",
         "(1, \"a\")",
         "None",
-        "Some(End(-1))",
+        "Some(.End(-1))",
         "P { x: 1, q: [Q {}] }",
     ] {
         let parsed = |text: &str| {
             let mut block = crate::parser::parse(&format!("{text}\n")).unwrap();
             match block.stmts.pop().unwrap().kind {
-                StmtKind::Expr(e) => e.constant(&|_| true).unwrap_or_else(|| panic!("{text}")),
+                StmtKind::Expr(e) => e.constant().unwrap_or_else(|| panic!("{text}")),
                 _ => panic!("{text}"),
             }
         };
@@ -1011,22 +1011,22 @@ fn records() {
 #[test]
 fn enums_and_match() {
     let shape = "enum Shape { Circle(Float), Square(Float), Empty }";
-    let area = "fn area(s: Shape) -> Float {\n  match s {\n    Circle(r) => 3.0 * r * r\n    Square(w) => w * w\n    Empty => 0.0\n  }\n}";
+    let area = "fn area(s: Shape) -> Float {\n  match s {\n    .Circle(r) => 3.0 * r * r\n    .Square(w) => w * w\n    .Empty => 0.0\n  }\n}";
     assert_eq!(one(shape), "enum Shape");
     assert_eq!(
         eval(&[
             shape,
             area,
-            "[Circle(1.0), Square(2.0), Empty].iter().map(area).to_list()"
+            "[Shape.Circle(1.0), .Square(2.0), .Empty].iter().map(area).to_list()"
         ]),
         ["[3.0, 4.0, 0.0] : List<Float>"]
     );
     assert_eq!(
         eval(&[
             shape,
-            "fn f(s: Shape) -> Int { match s { Circle(_) => 1, Empty => 0 } }"
+            "fn f(s: Shape) -> Int { match s { .Circle(_) => 1, .Empty => 0 } }"
         ]),
-        ["type error: this match does not cover Square(_): add an arm for it"]
+        ["type error: this match does not cover .Square(_): add an arm for it"]
     );
     assert_eq!(
         one("match Some(Some(1)) { Some(Some(x)) => x, None => 0 }"),
@@ -1052,24 +1052,25 @@ fn enums_and_match() {
         "type error: the arms of this match give different types, Int and Str: end them all with the same type"
     );
     assert_eq!(
-        eval(&[shape, "match Circle(1.0) { Circle => 1, _ => 0 }"]),
-        ["type error: Circle holds a value: match it with Circle(x), or Circle(_) to ignore it"]
+        eval(&[shape, "match Shape.Circle(1.0) { .Circle => 1, _ => 0 }"]),
+        ["type error: .Circle holds a value: match it with .Circle(x), or .Circle(_) to ignore it"]
     );
     assert_eq!(
-        eval(&[shape, "match Some(1) { Circle(_) => 1, _ => 0 }"]),
-        ["type error: Circle is a case of Shape, but this matches a Option<Int>"]
+        eval(&[shape, "match Some(1) { .Circle(_) => 1, _ => 0 }"]),
+        ["type error: Option has no case Circle (its cases: Some, None)"]
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
-        "type error: there is no case named One (in a pattern, a name with a capital letter is a case)"
+        "syntax error: in a pattern, a case has a dot before its name: .One"
     );
+    // Two enums can share a case.
     assert_eq!(
-        eval(&[shape, "enum Other { Circle }"]),
-        ["type error: Circle is already a case of Shape: pick another name"]
-    );
-    assert_eq!(
-        eval(&[shape, "let Empty = 1"]),
-        ["type error: Empty is a case of Shape: pick another name"]
+        eval(&[
+            shape,
+            "enum Other { Circle }",
+            "(Other.Circle, Shape.Circle(1.0))"
+        ]),
+        ["(Circle, Circle(1.0)) : (Other, Shape)"]
     );
     assert_eq!(
         one("enum V { a }"),
@@ -1080,12 +1081,154 @@ fn enums_and_match() {
         "syntax error: a case holds one value in ( ): name several, like A { a: Int, b: Str }"
     );
     assert_eq!(
-        eval(&[shape, "Circle"]),
-        ["type error: Circle holds a value: write Circle(x), or pass fn(x) { Circle(x) }"]
+        eval(&[shape, "Shape.Circle"]),
+        ["type error: Shape.Circle holds a value: write Shape.Circle(x), or pass fn(x) { Shape.Circle(x) }"]
     );
     assert_eq!(
-        eval(&[shape, "Empty(1)"]),
-        ["type error: Empty holds no value: write just Empty"]
+        eval(&[shape, "Shape.Empty(1)"]),
+        ["type error: Shape.Empty holds no value: write just Shape.Empty"]
+    );
+}
+
+/// `.Red` where the type is known, `Color.Red` anywhere.
+#[test]
+fn cases_have_a_dot() {
+    let defs = "enum Color { Red, Green }; enum Light { Red, Lit(Color), Mix { a: Color, b: Color } }; record Pen { color: Color, spare: Option<Color> = Some(.Green) }; class Can { var color: Color }; fn name(c: Color) -> Str { match c { .Red => \"r\", Color.Green => \"g\" } }; fn id<T>(x: T) -> T { x }";
+    // What tells the type: a parameter, a field, a let, a result, the other
+    // side of ==, what a list or a case holds, and all of it further in.
+    for (input, shown) in [
+        ("name(.Red)", "\"r\" : Str"),
+        ("name(if true { .Red } else { .Green })", "\"r\" : Str"),
+        ("name(match 1 { 1 => .Green, _ => { .Red } })", "\"g\" : Str"),
+        (
+            "Pen { color: .Red }",
+            "Pen { color: Red, spare: Some(Green) } : Pen",
+        ),
+        ("Color.Red == .Red", "true : Bool"),
+        (
+            "Light.Mix { a: .Red, b: .Green }",
+            "Mix { a: Red, b: Green } : Light",
+        ),
+        ("Light.Lit(.Red)", "Lit(Red) : Light"),
+        ("[Color.Red, .Green]", "[Red, Green] : List<Color>"),
+        ("[Color.Red].contains(.Green)", "false : Bool"),
+        ("(fn(_c: Color) -> Light { .Red })(.Green)", "Red : Light"),
+        ("id(Color.Red)", "Red : Color"),
+        ("Some(Color.Red) == Some(.Green)", "false : Bool"),
+        ("(Light.Red, Color.Red)", "(Red, Red) : (Light, Color)"),
+        (
+            "[1, 2].iter().map(fn(n) -> Color { if n == 1 { .Red } else { .Green } }).to_list()",
+            "[Red, Green] : List<Color>",
+        ),
+    ] {
+        assert_eq!(eval(&[defs, input]), [shown], "{input}");
+    }
+    for (input, shown) in [
+        ("let c: Color = .Red", "c : Color"),
+        ("let cs: List<Color> = [.Red, .Green]", "cs : List<Color>"),
+        (
+            "let t: (Option<Color>, Light) = (Some(.Red), .Lit(.Red))",
+            "t : (Option<Color>, Light)",
+        ),
+        (
+            "fn f() -> Result<List<Color>, Light> { if true { return Err(.Red) }; Ok([.Green]) }",
+            "f : fn() -> Result<List<Color>, Light>",
+        ),
+        ("fn f(c: Can) { c.color = .Green }", "f : fn(Can)"),
+        (
+            "fn f(c: Color = .Red, l: Light = .Lit(.Green)) -> Bool { c == .Red && l == .Red }",
+            "f : fn(Color, Light) -> Bool",
+        ),
+        (
+            "fn f(p: (Color, Light)) -> Int { match p { (.Red, .Red) => 1, (_, .Lit(.Red | .Green)) => 2, _ => 3 } }",
+            "f : fn((Color, Light)) -> Int",
+        ),
+    ] {
+        assert_eq!(eval(&[defs, input]), [shown], "{input}");
+    }
+    // A line that starts with a case is a match's next arm, not a chain.
+    assert_eq!(
+        eval(&[
+            defs,
+            "match Color.Green {\n  .Red => [1]\n    .iter()\n    .sum()\n  .Green => 7\n}"
+        ]),
+        ["7 : Int"]
+    );
+    for (input, error) in [
+        (
+            "let c = .Red",
+            "nothing here says which enum .Red is a case of: write Color.Red",
+        ),
+        (
+            "id(.Green)",
+            "nothing here says which enum .Green is a case of: write Color.Green",
+        ),
+        (
+            "Red",
+            "Red is not defined: the case of Color is .Red, or Color.Red where nothing says its type",
+        ),
+        ("name(.Blue)", "Color has no case Blue (its cases: Red, Green)"),
+        ("Color.Blue", "Color has no case Blue (its cases: Red, Green)"),
+        ("Colour.Red", "unknown type Colour"),
+        ("name(Light.Red)", "argument 1 of name should be Color, not Light"),
+        (
+            "let n: Int = .Red",
+            ".Red is an enum's case, but this should be a Int",
+        ),
+        (
+            "match Color.Red { Light.Red => 1, _ => 2 }",
+            "Light.Red is a case of Light, but this matches a Color",
+        ),
+        ("Pen.Red", "Pen is no enum, so it has no case Red"),
+    ] {
+        assert_eq!(eval(&[defs, input]), [format!("type error: {error}")], "{input}");
+    }
+    assert_eq!(
+        eval(&[defs, "match Color.Red { Red => 1, _ => 2 }"]),
+        ["syntax error: in a pattern, a case has a dot before its name: .Red"]
+    );
+}
+
+/// The prelude defines Option and Result, and its enums' cases need no dot.
+#[test]
+fn the_prelude_s_cases_need_no_dot() {
+    assert_eq!(one(":show Option"), "enum Option<T> { Some(T), None }");
+    assert_eq!(
+        one("[Some(1), .Some(2), Option.Some(3), None, .None].len()"),
+        "5 : Int"
+    );
+    assert_eq!(
+        eval(&[
+            "enum Fit { None, Some(Int) }",
+            "(Fit.None, Fit.Some(1), None == Some(1))"
+        ]),
+        ["(None, Some(1), false) : (Fit, Fit, Bool)"]
+    );
+    // Functions cannot have names that calls take for cases.
+    assert_eq!(
+        one("fn Some(x: Int) -> Int { x }"),
+        "syntax error: function names start with a lowercase letter, like some"
+    );
+    assert_eq!(
+        eval(&["record Q { a: Int }", "fn Q.New() -> Q { Q { a: 1 } }"])[0],
+        "syntax error: function names start with a lowercase letter, like new"
+    );
+    assert_eq!(
+        one("trait T { fn Go(self) -> Int }"),
+        "syntax error: function names start with a lowercase letter, like go"
+    );
+    // Without its dot, it is the prelude's.
+    assert_eq!(
+        eval(&["enum Fit { None, Some(Int) }", "let f: Fit = None"]),
+        ["type error: f should be Fit, not Option<_>"]
+    );
+    assert_eq!(
+        one("enum Option { A }"),
+        "type error: Option is built in: pick another name"
+    );
+    assert_eq!(
+        one("record Err { x: Int }"),
+        "syntax error: Err is Result.Err: pick another name"
     );
 }
 
@@ -1234,7 +1377,7 @@ fn long_chains_of_records_print_compare_and_go() {
     session.eval(node);
     session.eval(&chain(200_000));
     session.eval("enum Nat { S(Nat), Z }");
-    session.eval("fn nat(n: Int) -> Nat { var x = Z; for i in 0..n { x = S(x) }; x }\nlet b = nat(200000)");
+    session.eval("fn nat(n: Int) -> Nat { var x = .Z; for i in 0..n { x = .S(x) }; x }\nlet b = nat(200000)");
     session.eval("fn wrapped(n: Int) -> List<Option<List<Int>>> { var x = [None]; for i in 0..n { x = [Some(x)] }; x }");
     assert_eq!(
         session.eval(":reset"),
@@ -1736,7 +1879,7 @@ fn traits_give_types_methods() {
             "trait Same {\n  fn eq(self, other: Self) -> Bool\n  fn ne(self, other: Self) -> Bool { !self.eq(other) }\n}",
             "enum Color { Red, Green }",
             "impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }",
-            "[Red.eq(Red), Red.ne(Red), Red.ne(Green)]"
+            "[Color.Red.eq(.Red), Color.Red.ne(.Red), Color.Red.ne(.Green)]"
         ]),
         ["[true, false, true] : List<Bool>"]
     );
@@ -1805,9 +1948,9 @@ fn bounds_let_generic_code_call_trait_methods() {
             SHOW,
             all,
             "enum Shape { Dot, Line(Int) }",
-            "impl Show for Shape { fn show(self) -> Str { match self { Dot => \".\", Line(n) => str(n) } } }",
+            "impl Show for Shape { fn show(self) -> Str { match self { .Dot => \".\", .Line(n) => str(n) } } }",
             "impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => \"none\" } } }",
-            "all([Some(Dot), Some(Line(2)), None])"
+            "all([Some(Shape.Dot), Some(.Line(2)), None])"
         ]),
         ["\".! 2! none!\" : Str"]
     );
@@ -2143,7 +2286,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.slots, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2376,13 +2519,13 @@ fn class_errors() {
         eval(&["fn List<T>.len() -> Int { 0 }", "[1, 2].len()"]),
         ["2 : Int"]
     );
-    // A case named like a type is the case.
+    // A case named like a type is another thing.
     assert_eq!(
         eval(&[
             "record Empty { x: Int }",
             "enum E { Empty, Full }",
             "fn E.d(self) -> Int { 1 }",
-            "Empty.d()"
+            "E.Empty.d()"
         ]),
         ["1 : Int"]
     );
@@ -2464,6 +2607,102 @@ fn static_functions() {
         ]),
         ["Point : Int"]
     );
+}
+
+#[test]
+fn is_asks_whether_a_value_fits() {
+    let red = "enum Color { Red, Blue(Int), Rgb { r: Int } }";
+    for (code, want) in [
+        (
+            "fn f(c: Color) -> Bool { c is .Red | .Blue(1) }",
+            "f : fn(Color) -> Bool",
+        ),
+        ("fn f(c: Color) { if c is .Red { print(1) } }", "f : fn(Color)"),
+        (
+            "fn f(c: Color) { if c is Color.Rgb { print(1) } }",
+            "type error: ",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is .Blue(n) }",
+            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+        ),
+        (
+            "fn f(a: Int, b: Int) -> Bool { a is b }",
+            "syntax error: is only asks whether a value fits, so it cannot name b",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is _ }",
+            "type error: this pattern fits every Color, so this is always true: leave it out",
+        ),
+        (
+            "fn f(c: Bool) -> Bool { c is true | false }",
+            "type error: this pattern fits every Bool, so this is always true",
+        ),
+        ("fn f(c: Int) -> Bool { c is .Red }", "type error: "),
+        (
+            "fn f(c: Int) -> Bool { 1 < c is 2 }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 is true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 == true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Color) -> Bool { !c is .Red }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n is 1 }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n & 1 is 0 && (!n) is 1 }",
+            "f : fn(Int) -> Bool",
+        ),
+        ("fn f(c: Color) -> Bool { !(c is .Red) }", "f : fn(Color) -> Bool"),
+        (
+            "record P { x: Int }; fn f(p: P) { if p is P { x: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is P { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { .. } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { r: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if (c is .Rgb { r: 1 }) { print(1) } }",
+            "f : fn(Color)",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is }",
+            "syntax error: expected a pattern",
+        ),
+    ] {
+        let results = eval(&[red, code]);
+        let got = results.last().expect("a result");
+        assert!(got.starts_with(want), "{code}: {got}");
+    }
+    // It leaves a variable's resource there, and one that was moved is gone.
+    for (code, want) in [
+        (
+            "fn f(own a: Option<File>) -> Bool { let there = a is Some(_); drop(a); there }",
+            "f : fn(Option<File>) -> Bool",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Bool { drop(a); a is Some(_) }",
+            "type error: a was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let results = eval(&["resource File { name: Str }", code]);
+        assert_eq!(results.last().expect("a result"), want, "{code}");
+    }
 }
 
 #[test]
@@ -2563,15 +2802,15 @@ fn an_arm_takes_several_patterns() {
         ])
     };
     let f = "f : fn(Shape) -> Int";
-    assert_eq!(run("Dot | Named(_) => 0, Circle(n) | Square(n) => n"), [f]);
+    assert_eq!(run(".Dot | .Named(_) => 0, .Circle(n) | .Square(n) => n"), [f]);
     // Every case still has to be there.
     assert_eq!(
-        run("Dot | Circle(_) => 0, Named(_) => 1"),
-        ["type error: this match does not cover Square(_): add an arm for it"]
+        run(".Dot | .Circle(_) => 0, .Named(_) => 1"),
+        ["type error: this match does not cover .Square(_): add an arm for it"]
     );
     assert_eq!(
-        run("Dot | Named(_) | Circle(1 | 2) | Square(_) => 0"),
-        ["type error: this match does not cover Circle(_): add an arm for it"]
+        run(".Dot | .Named(_) | .Circle(1 | 2) | .Square(_) => 0"),
+        ["type error: this match does not cover .Circle(_): add an arm for it"]
     );
     // Each names the same things.
     let some = |name: &str| {
@@ -2580,21 +2819,21 @@ fn an_arm_takes_several_patterns() {
         )
     };
     assert_eq!(
-        run("Dot | Circle(n) | Square(n) => n, Named(_) => 0"),
+        run(".Dot | .Circle(n) | .Square(n) => n, .Named(_) => 0"),
         [some("n")]
     );
     assert_eq!(
-        run("Circle(n) | Square(m) => n, Dot | Named(_) => 0"),
+        run(".Circle(n) | .Square(m) => n, .Dot | .Named(_) => 0"),
         [some("n")]
     );
     assert_eq!(
-        run("Circle(n) | Square(n) | Named(n) => 1, Dot => 0"),
+        run(".Circle(n) | .Square(n) | .Named(n) => 1, .Dot => 0"),
         [
             "type error: n is a different type in the patterns between |, Int and Str: use another name in an arm of its own"
         ]
     );
     assert_eq!(
-        run("Circle(n) | Square(n) => 1, Dot | Named(_) => 0"),
+        run(".Circle(n) | .Square(n) => 1, .Dot | .Named(_) => 0"),
         ["type error: n is never used: use it, delete it, or name it _n"]
     );
     assert_eq!(
@@ -3547,6 +3786,10 @@ fn lists_and_records_hold_resources() {
         check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
         ["type error: f was moved on line 1, so it cannot be used after that"]
     );
+    assert_eq!(
+        check("{ var xs = files(); let f = File { name: \"f\" }; xs.insert(0, f); f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
     // A list literal moves each item as it comes.
     assert_eq!(
         check("{ let f = File { name: \"f\" }; let xs = [f, f] }"),
@@ -3564,6 +3807,7 @@ fn lists_and_records_hold_resources() {
     for f in [
         "fn h() { let x = g.pop() }",
         "fn h() { g.push(File { name: \"n\" }) }",
+        "fn h() { g.insert(0, File { name: \"n\" }) }",
         "fn h() { g[0] = File { name: \"n\" } }",
     ] {
         assert_eq!(with_file(&[FILES, "var g = files()", f]), [global], "{f}");
@@ -3827,51 +4071,46 @@ fn tuples_hold_several_values() {
 fn cases_can_have_named_fields() {
     let shape = "enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }";
     assert_eq!(
-        eval(&[shape, "Rect { filled: true, width: 2 }"]),
+        eval(&[shape, "Shape.Rect { filled: true, width: 2 }"]),
         ["Rect { width: 2, filled: true } : Shape"]
     );
     for (input, error) in [
         (
             "Rect",
-            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
+            "Rect is not defined: the case of Shape is .Rect, or Shape.Rect where nothing says its type",
         ),
         (
-            "Rect(1)",
-            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
-        ),
-        ("Rect { width: 1 }", "Rect needs filled too"),
-        (
-            "Rect { width: 1, filled: true, x: 1 }",
-            "Rect has no field x (its fields: width, filled)",
+            "Shape.Rect",
+            "Shape.Rect holds a value for each of its fields: make one with Shape.Rect { width: ..., filled: ... }",
         ),
         (
-            "Rect { width: 1, filled: 2 }",
+            "Shape.Rect(1)",
+            "Shape.Rect holds a value for each of its fields: make one with Shape.Rect { width: ..., filled: ... }",
+        ),
+        ("Shape.Rect { width: 1 }", "Shape.Rect needs filled too"),
+        (
+            "Shape.Rect { width: 1, filled: true, x: 1 }",
+            "Shape.Rect has no field x (its fields: width, filled)",
+        ),
+        (
+            "Shape.Rect { width: 1, filled: 2 }",
             "the field filled should be Bool, not Int",
         ),
         (
-            "let r = Rect { width: 1, filled: true }; Rect { width: 2, ..r }",
-            "Rect is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case",
+            "let r = Shape.Rect { width: 1, filled: true }; Shape.Rect { width: 2, ..r }",
+            "Shape.Rect is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case",
         ),
         (
-            "Circle { r: 1.0 }",
-            "Circle holds a value with no name: write Circle(x)",
+            "Shape.Circle { r: 1.0 }",
+            "Shape.Circle holds a value with no name: write Shape.Circle(x)",
         ),
-        ("Empty { }", "Empty holds no value: write just Empty"),
         (
-            "Rect { width: 1, filled: true }.width",
+            "Shape.Empty { }",
+            "Shape.Empty holds no value: write just Shape.Empty",
+        ),
+        (
+            "Shape.Rect { width: 1, filled: true }.width",
             "Shape is an enum: match on it to see what it holds",
-        ),
-        (
-            "record Rect { x: Int }",
-            "Rect is a case of Shape: pick another name",
-        ),
-        (
-            "record A { x: Int }; enum B { A { x: Int } }",
-            "A is a type, so a case with named fields cannot have its name: pick another name",
-        ),
-        (
-            "enum B { Int { x: Int } }",
-            "Int is a type, so a case with named fields cannot have its name: pick another name",
         ),
         (
             "enum B { C { x: Iter<Int> } }",
@@ -3892,21 +4131,20 @@ fn cases_can_have_named_fields() {
         one("enum B { C { } }"),
         "syntax error: C has no fields: write just C"
     );
-    // Defined again, a name goes from a case to a record.
+    // A record can have the name of a case.
     assert_eq!(
         eval(&[
             shape,
-            "enum Shape { Dot }",
             "record Rect { side: Int }",
-            "match (Rect { side: 2 }) { Rect { side } => side }",
+            "match (Rect { side: 2 }, Shape.Rect { width: 3, filled: true }) { (Rect { side }, .Rect { width, .. }) => side + width, _ => 0 }",
         ]),
-        ["2 : Int"]
+        ["5 : Int"]
     );
 }
 
 #[test]
 fn patterns_look_into_records_and_cases() {
-    let defs = "record Point { x: Int, y: Int }; class Log { n: Int }; resource File { n: Int }; enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }; fn p() -> Point { Point { x: 1, y: 2 } }; fn s() -> Shape { Empty }";
+    let defs = "record Point { x: Int, y: Int }; class Log { n: Int }; resource File { n: Int }; enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }; fn p() -> Point { Point { x: 1, y: 2 } }; fn s() -> Shape { .Empty }";
     for (input, error) in [
         (
             "match p() { Point { x } => x }",
@@ -3937,13 +4175,10 @@ fn patterns_look_into_records_and_cases() {
             "a pattern of a Point cannot match a Int",
         ),
         (
-            "match 1 { Rect { .. } => 1, _ => 2 }",
-            "a pattern of a Rect cannot match a Int",
+            "match true { .Rect { .. } => 1, _ => 2 }",
+            ".Rect is an enum's case, but this should be a Bool",
         ),
-        (
-            "match p() { Nope { .. } => 1 }",
-            "there is no case named Nope, and no record",
-        ),
+        ("match p() { Nope { .. } => 1 }", "there is no record named Nope"),
         (
             "match s() { Shape { .. } => 1 }",
             "Shape is an enum, not a record: match its cases",
@@ -3957,29 +4192,29 @@ fn patterns_look_into_records_and_cases() {
             "a pattern looks into records and cases, and File is a resource: name it, and use its fields, like x.n",
         ),
         (
-            "match s() { Circle { .. } => 1, _ => 2 }",
-            "Circle holds a value with no name: match it with Circle(x)",
+            "match s() { .Circle { .. } => 1, _ => 2 }",
+            ".Circle holds a value with no name: match it with .Circle(x)",
         ),
         (
-            "match s() { Empty { .. } => 1, _ => 2 }",
-            "Empty holds no value: write just Empty",
+            "match s() { .Empty { .. } => 1, _ => 2 }",
+            ".Empty holds no value: write just .Empty",
         ),
         (
-            "match s() { Rect(_) => 1, _ => 2 }",
-            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+            "match s() { .Rect(_) => 1, _ => 2 }",
+            ".Rect holds a value for each of its fields: match it with .Rect { width, filled }, or .Rect { .. } to ignore them",
         ),
         (
-            "match s() { Rect => 1, _ => 2 }",
-            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+            "match s() { .Rect => 1, _ => 2 }",
+            ".Rect holds a value for each of its fields: match it with .Rect { width, filled }, or .Rect { .. } to ignore them",
         ),
         // What a match leaves out, as a pattern.
         (
-            "match s() { Circle(_) => 1, Empty => 2 }",
-            "this match does not cover Rect { .. }: add an arm for it",
+            "match s() { .Circle(_) => 1, .Empty => 2 }",
+            "this match does not cover .Rect { .. }: add an arm for it",
         ),
         (
-            "match s() { Circle(_) => 1, Empty => 2, Rect { filled: true, .. } => 3 }",
-            "this match does not cover Rect { filled: false, .. }: add an arm for it",
+            "match s() { .Circle(_) => 1, .Empty => 2, .Rect { filled: true, .. } => 3 }",
+            "this match does not cover .Rect { filled: false, .. }: add an arm for it",
         ),
         (
             "match p() { Point { x: 0, y } => y, Point { x, y: 0 } => x }",
@@ -4007,12 +4242,13 @@ fn patterns_look_into_records_and_cases() {
 #[test]
 fn a_long_chain_of_cases_with_fields_drops() {
     let list = "enum Chain { End, Link { n: Int, next: Chain } }";
-    let make = "fn chain(n: Int) -> Chain { var c = End; for i in 0..n { c = Link { n: i, next: c } }; c }";
+    let make =
+        "fn chain(n: Int) -> Chain { var c = Chain.End; for i in 0..n { c = .Link { n: i, next: c } }; c }";
     assert_eq!(
         eval(&[
             list,
             make,
-            "match chain(100000) { Link { n, .. } => n, End => 0 }"
+            "match chain(100000) { .Link { n, .. } => n, .End => 0 }"
         ]),
         ["99999 : Int"]
     );
@@ -4048,12 +4284,12 @@ fn let_and_for_take_records_apart() {
             "type error: a pattern looks into records and cases, and Dial is a class: name it, and use its fields, like x.at",
         ),
         (
-            "let Rect { w, h } = Dot",
-            "type error: Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on the Shape",
+            "let .Rect { w, h } = Shape.Dot",
+            "type error: .Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on it",
         ),
         (
-            "for (i, Rect { w, .. }) in [Dot].iter().enumerate() { print(i, w) }",
-            "type error: Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on the Shape",
+            "for (i, .Rect { w, .. }) in [Shape.Dot].iter().enumerate() { print(i, w) }",
+            "type error: .Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on it",
         ),
         (
             "let Some(n) = Some(1)",
@@ -4231,6 +4467,21 @@ fn tuples_holding_resources_are_moved() {
 }
 
 #[test]
+fn rust_s_tests_of_an_option_point_to_is() {
+    for (value, name, pattern) in [
+        ("Some(1)", "is_some", "Some(_)"),
+        ("Some(1)", "is_none", "None"),
+        ("\"1\".parse_int()", "is_ok", "Ok(_)"),
+        ("\"1\".parse_int()", "is_err", "Err(_)"),
+    ] {
+        let got = one(&format!("{value}.{name}()"));
+        let want = format!(" has no method {name}: write x is {pattern}");
+        assert!(got.ends_with(&want), "{got}");
+    }
+    assert!(one("[1].is_some()").ends_with("fn List.is_some(self) defines one"));
+}
+
+#[test]
 fn a_list_cannot_change_while_a_loop_walks_it() {
     // What the loop's own code does to the list is a type error.
     assert_eq!(
@@ -4239,6 +4490,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
     );
     assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.insert(0, x) } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(
@@ -4503,7 +4758,7 @@ fn functions_making_iterators_have_limits() {
     );
     assert_eq!(
         one("fn f() -> Int { yield 1; 2 }"),
-        "type error: yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+        "type error: yield is for a function whose result is an Iter or a Stream, like fn evens() -> Iter<Int>"
     );
     assert_eq!(
         one("fn early(b: Bool) -> Iter<Int> { if b { return [1].iter() }; [2].iter() }"),
@@ -5114,7 +5369,7 @@ fn generic_types() {
     assert_eq!(
         eval(&[
             "enum Maybe<T> { Just(T), Nothing }",
-            "let m: Maybe<Bool> = Nothing",
+            "let m: Maybe<Bool> = .Nothing",
             "m"
         ]),
         ["Nothing : Maybe<Bool>"]
@@ -5262,7 +5517,7 @@ fn a_generic_type_asks_traits_of_its_arguments() {
     );
     // An enum's cases need them too.
     assert_eq!(
-        eval(&[key, "enum Keyed<K: Key> { One(K), None2 }", "One(2.5)"]),
+        eval(&[key, "enum Keyed<K: Key> { One(K), None2 }", "Keyed.One(2.5)"]),
         ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
     );
     assert_eq!(
@@ -5600,8 +5855,8 @@ fn nothing_else_changes_how_a_map_works() {
         "type error: Map's method place is its own: use its others, like x.len()"
     );
     assert_eq!(
-        one("{ let m: Map<Int, Int> = Map(); for i in m.entries() { print(i) } }"),
-        "type error: Map's method entries is its own: use its others, like x.len()"
+        one("{ let m: Map<Int, Int> = Map(); for i in m.slots() { print(i) } }"),
+        "type error: Map's method slots is its own: use its others, like x.len()"
     );
     assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),
@@ -5722,6 +5977,48 @@ fn test_is_only_a_word_before_a_name_in_quotes() {
         one("test \"a\" { }\ntest \"a\" { }"),
         "syntax error: line 2: the file has two tests named \"a\""
     );
+}
+
+#[test]
+fn a_streams_writer_goes_on_across_inputs() {
+    // It uses what was defined since it started.
+    let out = eval(&[
+        "fn show(n: Int) -> Str { \"{n}\" }",
+        "fn g() -> Stream<Str, Str> { yield show(1); yield show(2) }",
+        "let s = g()",
+        "await s.next()",
+        "record R { n: Int }",
+        "fn show(n: Int) -> Str { let r = R { n: n }; \"R {r.n}\" }",
+        "await s.next()",
+    ]);
+    assert_eq!(
+        out.last().unwrap(),
+        "Some(Ok(\"R 2\")) : Option<Result<Str, Str>>"
+    );
+}
+
+#[test]
+fn a_streams_writer_fails_with_the_input_it_waited_in() {
+    let out = transcript(&[
+        "fn slow() -> Stream<List<Int>, Str> { yield await at_once([fn() { await yield_now(); 1 }, fn() { await yield_now(); 2 }]) }",
+        "let s = slow()",
+        "fn reads() { print(await s.next()) }",
+        "fn bad() { let xs: List<Int> = []; print(xs[3]) }",
+        "await at_once([fn() { await reads() }, fn() { bad() }])",
+        "await s.next()",
+        "1 + 1",
+    ]);
+    let n = out.len();
+    assert!(n > 2, "{out:?}");
+    assert!(out[n - 5].contains("index 3 is out of range"), "{out:?}");
+    assert!(out[n - 3].contains("this Stream's writer failed"), "{out:?}");
+    assert_eq!(out[n - 1], "2 : Int");
+}
+
+#[test]
+fn what_writes_a_stream_takes_no_iter() {
+    let error = one("fn f(own xs: Iter<Int>) -> Stream<Int, Str> { for await x in xs { yield x } }");
+    assert!(error.contains("take a List instead of the Iter xs"), "{error}");
 }
 
 /// A generic function takes a resource if its code would be right with one.

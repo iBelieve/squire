@@ -143,6 +143,8 @@ pub(super) struct Glue<'d> {
     /// types: the stand-ins for its `[resource-new]`, `[resource-rep]`
     /// and `[resource-drop]` imports.
     pub intrinsics: HashMap<u32, [u32; 3]>,
+    /// For each kind of stream it passes, what makes and takes one.
+    pub streams: Vec<super::wit_stream::Kind>,
 }
 
 /// A struct with a record's or tuple's parts, in a local: a record, a tuple,
@@ -191,7 +193,7 @@ struct Table {
 }
 
 impl<'d> Glue<'d> {
-    fn abi(&self) -> Abi<'d> {
+    pub(super) fn abi(&self) -> Abi<'d> {
         Abi {
             defs: &self.desc.types,
         }
@@ -266,6 +268,11 @@ impl<'d> Glue<'d> {
                 slot(f, 0);
                 f.emit(I::I32WrapI64);
                 self.lift_handle(c, f, ty)?;
+            }
+            Stream(k) => {
+                slot(f, 0);
+                slot(f, 1);
+                f.emit(I::Call(self.streams[*k as usize].lift));
             }
             String | List(_) => {
                 slot(f, 0);
@@ -485,7 +492,7 @@ impl<'d> Glue<'d> {
 
     /// Push the value of `ty` in memory at the address in the local `ptr`
     /// plus `offset`.
-    fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
+    pub(super) fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
         f.emit(I::LocalGet(ptr));
         match ty {
@@ -513,6 +520,12 @@ impl<'d> Glue<'d> {
             Own(_) | Borrow(_) => {
                 f.emit(I::I32Load(mem(offset, 2)));
                 self.lift_handle(c, f, ty)?;
+            }
+            Stream(k) => {
+                f.emit(I::I64Load32U(mem(offset, 2)));
+                f.emit(I::LocalGet(ptr));
+                f.emit(I::I64Load32U(mem(offset + 4, 2)));
+                f.emit(I::Call(self.streams[*k as usize].lift));
             }
             String | List(_) => {
                 f.emit(I::I32Load(mem(offset, 2)));
@@ -598,6 +611,18 @@ impl<'d> Glue<'d> {
             Own(_) | Borrow(_) => {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I64ExtendI32U);
+            }
+            Stream(k) => {
+                f.emit(I::Call(self.streams[*k as usize].lower));
+                f.emit(I::LocalTee(slots[1]));
+                f.emit(I::I64Const(32));
+                f.emit(I::I64ShrU);
+                f.emit(I::LocalGet(slots[1]));
+                f.emit(I::I64Const(0xffff_ffff));
+                f.emit(I::I64And);
+                f.emit(I::LocalSet(slots[0]));
+                f.emit(I::LocalSet(slots[1]));
+                return Ok(());
             }
             String | List(_) => {
                 self.lower_buffer(c, f, ty)?;
@@ -844,7 +869,15 @@ impl<'d> Glue<'d> {
 
     /// Store the value of `ty` in the local `value` in memory at the
     /// address in the local `ptr` plus `offset`.
-    fn store(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, ptr: u32, offset: u32) -> Gen {
+    pub(super) fn store(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        ty: &AbiType,
+        value: u32,
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
         use AbiType::*;
         match ty {
             _ if let Some(parts) = self.abi().parts(ty) => {
@@ -892,6 +925,11 @@ impl<'d> Glue<'d> {
             Own(_) | Borrow(_) => {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I32Store(mem(offset, 2)));
+            }
+            Stream(k) => {
+                // Both handles at once, the stream's first.
+                f.emit(I::Call(self.streams[*k as usize].lower));
+                f.emit(I::I64Store(mem(offset, 2)));
             }
             String | List(_) => {
                 // Address and value pushed: the buffer's address, then
@@ -1258,7 +1296,7 @@ impl<'d> Glue<'d> {
 
     /// Allocate room for a value of `layout` in the open region: a local
     /// holding its address.
-    fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
+    pub(super) fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
         let ptr = f.local(ValType::I32);
         f.emit(I::I32Const(size as i32));
         f.emit(I::Call(rt::func::alloc));
@@ -1647,6 +1685,30 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(0));
         f.emit(I::Return);
         f.close();
+        // The call ends once its result is given, and the streams it gave
+        // away are written (`wit_stream`).
+        let streams = !self.desc.streams.is_empty();
+        let close = |c: &mut Compiler, f: &mut FnGen| {
+            f.emit(I::Call(rt::func::close_call));
+            if let Some(settle) = settle_retired(c) {
+                f.emit(I::Call(settle));
+            }
+        };
+        if streams {
+            f.emit(I::GlobalGet(rt::global::call));
+            f.emit(I::StructGet {
+                struct_type_index: rt::ty::call,
+                field_index: CALL_DONE,
+            });
+            f.open(I::If(BlockType::Empty));
+            reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+                close(c, f);
+                Ok(())
+            })?;
+            f.emit(I::I32Const(0));
+            f.emit(I::Return);
+            f.close();
+        }
         let value = f.local(c.val(&self.ret(func)));
         f.emit(I::GlobalGet(task.result));
         f.emit(I::LocalSet(value));
@@ -1672,9 +1734,8 @@ impl<'d> Glue<'d> {
                 }
                 f.emit(I::Call(drop));
             }
-            f.emit(I::Call(rt::func::close_call));
-            if let Some(settle) = settle_retired(c) {
-                f.emit(I::Call(settle));
+            if !streams {
+                close(c, f);
             }
             Ok(())
         })?;
@@ -1701,7 +1762,21 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(region));
         f.emit(I::Call(rt::func::region_end));
         f.emit(I::Call(rt::func::region_free));
-        f.emit(I::I32Const(0));
+        if streams {
+            let next = f.local(ValType::I32);
+            reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+                f.emit(I::Call(rt::func::go_on_spawned));
+                f.emit(I::LocalTee(next));
+                f.emit(I::I32Eqz);
+                f.open(I::If(BlockType::Empty));
+                close(c, f);
+                f.close();
+                Ok(())
+            })?;
+            f.emit(I::LocalGet(next));
+        } else {
+            f.emit(I::I32Const(0));
+        }
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         Ok(index)
@@ -1717,6 +1792,8 @@ impl<'d> Glue<'d> {
 
 /// Where `rt.wat`'s `$call` keeps an export's arguments.
 const CALL_ARGS: u32 = 7;
+/// And whether its result is given.
+const CALL_DONE: u32 = 8;
 
 /// Run `code`; if it fails, [`report`] that, after `prefix`.
 fn reported(

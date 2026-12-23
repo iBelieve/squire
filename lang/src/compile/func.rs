@@ -20,7 +20,7 @@ use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
     Target, UnOp,
 };
-use crate::check::{built_in_case, map_types, type_key};
+use crate::check::{map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -65,14 +65,17 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 13] = [
+const NEVER_RETURN: [u32; 16] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
     rt::func::fail_overflow,
     rt::func::fail_div0,
     rt::func::fail_index,
+    rt::func::fail_index_in,
+    rt::func::fail_place,
     rt::func::fail_walked,
+    rt::func::fail_walked_in,
     rt::func::fail_pop,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
@@ -164,6 +167,9 @@ pub struct FnGen {
     top: bool,
     /// The function's name, for the name section and its closures' names.
     pub name: String,
+    /// If its code writes a Stream, the local holding the writer (see
+    /// `stream`).
+    pub(super) writer: Option<u32>,
     /// Its parameters' and locals' names, for the name section.
     local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
@@ -204,6 +210,7 @@ impl FnGen {
             deferred: None,
             top,
             name: String::new(),
+            writer: None,
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
@@ -274,6 +281,19 @@ impl FnGen {
                 Some(i64::from(n as u32))
             }
             _ => None,
+        }
+    }
+
+    /// Cut the i64 on the stack to an i32. One that was just made of an
+    /// i32 is that again: the parts of a calculation on 32-bit integers are
+    /// i64s only where something else looks at them.
+    pub(super) fn wrap(&mut self) {
+        if let Some(n) = self.take_constant() {
+            self.emit(I::I32Const(n as i32));
+        } else if let Some(I::I64ExtendI32U | I::I64ExtendI32S) = self.code.last() {
+            self.code.pop();
+        } else {
+            self.emit(I::I32WrapI64);
         }
     }
 
@@ -711,9 +731,18 @@ impl FnGen {
                     }
                 }
             }
-            Ok(())
+            // Never read: it ends as it starts.
+            match f.writer {
+                Some(writer) => f.leave_if_stopped(c, writer),
+                None => Ok(()),
+            }
         })?;
         self.block_in_scope(c, &def.body)?;
+        if self.writer.is_some() {
+            // Its last line has no value.
+            self.emit(I::Drop);
+            self.ended_well(c)?;
+        }
         self.scopes.pop();
         self.close_frame(c)?;
         self.settle_deferred(c);
@@ -938,7 +967,7 @@ impl FnGen {
 
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
-    fn leave(&mut self, c: &mut Compiler) -> Gen {
+    pub(super) fn leave(&mut self, c: &mut Compiler) -> Gen {
         if self.leave_inline(c)? {
             return Ok(());
         }
@@ -1312,6 +1341,7 @@ impl FnGen {
         note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
+            StmtKind::Yield(value) if self.is_writers() => self.yield_part(c, value)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
             StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
@@ -1479,25 +1509,20 @@ impl FnGen {
                 self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
-                let (get, set) = match list_ty {
-                    _ if map.is_some() => (
-                        helpers::map_method(c, "Map.at", &list_ty)?,
-                        helpers::map_method(c, "Map.insert", &list_ty)?,
-                    ),
-                    Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
+                match &list_ty {
+                    _ if map.is_some() => {}
+                    Ty::Bytes => self.check_index(rt::ty::buf, l, i),
                     _ => {
                         let Lowered::List { list, .. } = c.lower(&list_ty) else {
                             return Err("not a list".into());
                         };
                         helpers::changeable(self, list, l, 2);
-                        (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty))
+                        self.check_index(list, l, i);
                     }
-                };
+                }
                 let v = match op {
                     Some(op) => {
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::Call(get));
+                        self.item(c, &list_ty, l, i)?;
                         self.emit(I::LocalGet(v));
                         self.binary_op(c, *op, &item_ty, &value_ty)?;
                         let result = self.local(item_val);
@@ -1511,24 +1536,28 @@ impl FnGen {
                 if c.checker.affine(&item_ty) {
                     let drop = helpers::drop_any(c, &item_ty)?;
                     let owe = helpers::owe(c, Owed::Deferred);
-                    self.emit(I::LocalGet(l));
-                    self.emit(I::LocalGet(i));
-                    self.emit(I::Call(get));
+                    self.item(c, &list_ty, l, i)?;
                     self.emit(I::RefFunc(drop));
                     self.emit(I::Call(owe));
                 }
-                self.emit(I::LocalGet(l));
-                self.emit(I::LocalGet(i));
-                self.emit(I::LocalGet(v));
-                self.emit(I::Call(set));
-                // Map.insert, a function like any other, gives a Nil itself.
-                if map.is_none() {
+                if map.is_some() {
+                    self.emit(I::LocalGet(l));
+                    self.emit(I::LocalGet(i));
+                    self.emit(I::LocalGet(v));
+                    // A function like any other: it gives a Nil itself.
+                    let insert = helpers::map_method(c, "Map.insert", &list_ty)?;
+                    self.emit(I::Call(insert));
+                } else {
+                    let array = self.items_at(c, &list_ty, l, i);
+                    self.emit(I::LocalGet(v));
+                    self.array_set(array, &item_ty);
                     self.emit(I::I32Const(0));
                 }
             }
             StmtKind::Return(value) => {
                 match value {
                     Some(value) => self.take(c, value)?,
+                    None if self.is_writers() => self.ended_well(c)?,
                     None => self.emit(I::I32Const(0)),
                 }
                 self.leave(c)?;
@@ -1654,6 +1683,16 @@ impl FnGen {
             Expr::Binary(op, left, right) => {
                 let (lty, rty) = (self.ty(c, left), self.ty(c, right));
                 self.expr(c, left)?;
+                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.width(), op)
+                    && width.bits() == 32
+                {
+                    self.wrap();
+                    self.expr(c, right)?;
+                    self.wrap();
+                    self.note_binary(c, *op, &lty, &rty);
+                    ints::bits_32(self, *op, width);
+                    return Ok(());
+                }
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = match &right.node {
@@ -1731,42 +1770,24 @@ impl FnGen {
                 }
                 match ty {
                     Ty::List(_) => {
-                        // Within the list, the item; otherwise the helper,
-                        // which fails saying why.
-                        let get = helpers::list_get(c, &ty);
-                        let Lowered::List { list, array } = c.lower(&ty) else {
+                        let Lowered::List { list, .. } = c.lower(&ty) else {
                             return Err("not a list".into());
                         };
-                        let Ty::List(item_ty) = &ty else { unreachable!() };
-                        let item = c.val(item_ty);
                         // Base and index are on the stack already.
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::StructGet {
-                            struct_type_index: list,
-                            field_index: 0,
-                        });
-                        self.emit(I::I64ExtendI32U);
-                        self.emit(I::I64LtU);
-                        self.open(I::If(BlockType::Result(item)));
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::StructGet {
-                            struct_type_index: list,
-                            field_index: 1,
-                        });
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::I32WrapI64);
-                        self.array_get(array, item_ty);
-                        self.emit(I::Else);
-                        self.emit(I::LocalGet(l));
-                        self.emit(I::LocalGet(i));
-                        self.emit(I::Call(get));
-                        self.close();
+                        self.check_index(list, l, i);
+                        self.item(c, &ty, l, i)?;
                     }
-                    Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
+                    Ty::Bytes => {
+                        let buf = rt::ty::buf;
+                        let (b, i) = (self.scratch(reference(buf), 0), self.scratch(ValType::I64, 0));
+                        self.emit(I::LocalSet(i));
+                        self.emit(I::LocalSet(b));
+                        self.check_index(buf, b, i);
+                        self.item(c, &ty, b, i)?;
+                    }
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
                     ty => return Err(format!("cannot index a {ty}")),
                 }
@@ -1845,7 +1866,11 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
-            Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                note(|| "for Stream".into());
+                self.for_stream(c, e, iter, stream)?;
+            }
+            Expr::For(name, iter, body, _) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
                 self.closure(c, def, &ty)?;
@@ -1875,6 +1900,10 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
+            Expr::Case(case) => {
+                let ty = self.ty(c, e);
+                self.case(c, &case.name, &ty, None)?;
+            }
             Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
@@ -1882,7 +1911,7 @@ impl FnGen {
                     Lowered::Record { ty, fields } => (ty, fields, None),
                     Lowered::Enum { cases, .. } => {
                         note(|| "expr case with fields".into());
-                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        let (tag, st, fields) = case_fields(&ty, cases, name.own())?;
                         (st, fields, Some(tag))
                     }
                     _ => return Err(format!("{name} is not a record")),
@@ -1997,7 +2026,14 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                let lends = self.subject(c, subject)?;
+                let lends = match form {
+                    // It only looks at a variable too.
+                    Form::Is if is_place(subject) => {
+                        self.expr(c, subject)?;
+                        true
+                    }
+                    _ => self.subject(c, subject)?,
+                };
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
@@ -2135,6 +2171,37 @@ impl FnGen {
         self.discard(c, &ty)
     }
 
+    /// A loop over the Stream `iter` (the loop `e`): it takes the Stream,
+    /// runs the `while let` that `stream` is, and drops it.
+    fn for_stream(&mut self, c: &mut Compiler, e: &Expr, iter: &Expr, stream: &Expr) -> Gen {
+        let iter = crate::ast::loop_head(iter);
+        let ty = self.ty(c, iter);
+        self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        let sites = self.has_sites(c, iter);
+        let result = self
+            .resumable(c, sites, None, |f, c| {
+                f.take(c, iter)?;
+                f.bind_value(c, &crate::ast::LOOP_STREAM.into(), key(e), &ty);
+                Ok(())
+            })
+            .and_then(|()| self.expr(c, stream));
+        self.scopes.pop();
+        result?;
+        self.close_frame(c)
+    }
+
+    /// Whether the code being compiled is the function's own, not another's
+    /// compiled into it.
+    pub(super) fn in_own_code(&self) -> bool {
+        self.inline.is_none() && self.expansions.is_empty()
+    }
+
+    /// The type of what the code being compiled returns.
+    pub(super) fn ret_ty(&self) -> Ty {
+        self.ret.clone()
+    }
+
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
         let (number, at, text) = c.m.text(s.as_bytes());
@@ -2168,9 +2235,6 @@ impl FnGen {
             let global = c.fn_value(name, args, ty)?;
             self.emit(I::GlobalGet(global));
             return Ok(());
-        }
-        if c.checker.case_type(name).is_some() {
-            return self.case(c, name, ty, None);
         }
         let _ = self.top;
         Err(format!("{name} is not defined"))
@@ -2346,6 +2410,10 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
+        if let Expr::Case(case) = callee {
+            let ty = self.ty(c, e);
+            return self.case(c, &case.name, &ty, args.first().map(|a| &a.node));
+        }
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2358,10 +2426,6 @@ impl FnGen {
             if !is_local && !is_global_var {
                 if c.fns.contains_key(name) {
                     return self.call_global(c, e, name, None, args);
-                }
-                if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
-                    let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first().map(|a| &a.node));
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2696,7 +2760,7 @@ impl FnGen {
                 };
                 let tag = cases
                     .iter()
-                    .position(|(n, _)| n == name)
+                    .position(|(n, _)| *n == name.name)
                     .ok_or_else(|| format!("{ty} has no case {name}"))?;
                 self.emit(I::LocalGet(s));
                 self.emit(I::StructGet {
@@ -2726,7 +2790,7 @@ impl FnGen {
                 }
                 Lowered::Enum { base, cases } => {
                     note(|| "pattern case with fields".into());
-                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    let (tag, st, fields) = case_fields(ty, cases, pattern.name.own())?;
                     self.emit(I::LocalGet(s));
                     self.emit(I::StructGet {
                         struct_type_index: base,
@@ -2900,6 +2964,64 @@ impl FnGen {
         }
     }
 
+    /// Fail unless the i64 in local `i` is an index of the list or Bytes in
+    /// local `l`, of struct type `list`.
+    fn check_index(&mut self, list: u32, l: u32, i: u32) {
+        let len = |f: &mut FnGen| {
+            f.emit(I::LocalGet(l));
+            f.emit(I::StructGet {
+                struct_type_index: list,
+                field_index: 0,
+            });
+            f.emit(I::I64ExtendI32U);
+        };
+        // A negative index is a huge one, unsigned.
+        self.emit(I::LocalGet(i));
+        len(self);
+        self.emit(I::I64GeU);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(i));
+        len(self);
+        self.emit(I::Call(rt::func::fail_index));
+        self.close();
+    }
+
+    /// Push the array and index of item `i` of the list or Bytes `l` (as in
+    /// [`Self::check_index`], which comes first): gives the array's type.
+    fn items_at(&mut self, c: &mut Compiler, ty: &Ty, l: u32, i: u32) -> u32 {
+        let (list, array) = match ty {
+            Ty::Bytes => (rt::ty::buf, rt::ty::bytes),
+            ty => match c.lower(ty) {
+                Lowered::List { list, array } => (list, array),
+                _ => unreachable!("only lists and Bytes have items"),
+            },
+        };
+        self.emit(I::LocalGet(l));
+        self.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        self.emit(I::LocalGet(i));
+        self.emit(I::I32WrapI64);
+        array
+    }
+
+    /// Push item `i` of the list, Bytes or Map `l`. For a list or Bytes,
+    /// [`Self::check_index`] has checked `i`.
+    fn item(&mut self, c: &mut Compiler, ty: &Ty, l: u32, i: u32) -> Gen {
+        if map_types(ty).is_some() {
+            self.emit(I::LocalGet(l));
+            self.emit(I::LocalGet(i));
+            let at = helpers::map_method(c, "Map.at", ty)?;
+            self.emit(I::Call(at));
+            return Ok(());
+        }
+        let array = self.items_at(c, ty, l, i);
+        let byte = Ty::Sized(Width::U8);
+        self.array_get(array, if let Ty::List(item) = ty { item } else { &byte });
+        Ok(())
+    }
+
     /// Set the item at the array and index on the stack to the value after
     /// them.
     pub(super) fn array_set(&mut self, array: u32, item: &Ty) {
@@ -2912,7 +3034,7 @@ impl FnGen {
         if let Ty::Sized(width) = item
             && width.bits() < 64
         {
-            self.emit(I::I32WrapI64);
+            self.wrap();
         }
     }
 
@@ -2940,6 +3062,15 @@ impl FnGen {
         // As it resumes, the loop is under way: what it walks is known.
         let sites = self.can_suspend() && self.has_sites(c, iter);
         self.resumable(c, sites, None, |f, c| {
+            // `a..b` written here needs no Range.
+            if let Expr::Range(from, to) = iter {
+                note(|| coverage::expr(iter).into());
+                f.expr(c, from)?;
+                f.emit(I::LocalSet(i));
+                f.expr(c, to)?;
+                f.emit(I::LocalSet(end));
+                return Ok(());
+            }
             f.expr(c, iter)?;
             if ty == Ty::Str {
                 f.emit(I::Call(rt::func::chars));
@@ -3094,11 +3225,15 @@ impl FnGen {
         self.binary_known(c, op, ty, right, None)
     }
 
+    fn note_binary(&self, c: &Compiler, op: BinOp, ty: &Ty, right: &Ty) {
+        note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
+    }
+
     /// [`Self::binary_op`], where the right operand is `known` to be that
     /// number if it is `Some`.
     fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
         use BinOp::*;
-        note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
+        self.note_binary(c, op, ty, right);
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
                 return Ok(());
@@ -3225,7 +3360,7 @@ impl FnGen {
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
-        // Built-ins are lent what they are given, but for push's item.
+        // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
         let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
@@ -3356,11 +3491,11 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,
-        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, p.name.own())?.2,
         (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
             let held = cases
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| *n == name.name)
                 .and_then(|(_, body)| body.as_ref());
             let held = held
                 .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?
