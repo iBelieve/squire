@@ -5,7 +5,7 @@ use @/checker/Checker
 use @/known/{Global, ImplInfo, TraitInfo, TraitMethod, TypeInfo}
 use @/scope/hides_built_in
 use @/tree/{Function, ImplDef}
-use @/types/{Scheme, Ty}
+use @/types/{NEVER, Scheme, Ty, function}
 use @/written/{called, generics_of, simple_type, takes_arguments}
 
 /// `Show for List<T>`.
@@ -212,7 +212,9 @@ fn Checker.define_impl_method(self, this: Impl, def: Function, method: TraitMeth
         (other, _) => other,
     }
     let fits = self.generics.names.len() == wanted.params.len() && self.generics.asks_the_same(wanted.bounds, from: this.generics.names.len())
-    if !fits || !self.unify(ty, expected) {
+    // Its calls go by the trait, so it takes the functions that the trait says.
+    let same = self.unify(ty, expected) && self.syncs(ty) == self.syncs(expected)
+    if !fits || !same {
         let found = Scheme { params: self.generics.names, bounds: self.generics.bounds, ty: self.unknowns.settled(ty), effects: 0 }
         let asked = Scheme { ty: self.unknowns.settled(expected), ..wanted }
         return Err("{name} should be {asked.without_effects()}, as trait {this.trait_name} says, not {found.without_effects()}")
@@ -226,8 +228,26 @@ fn Checker.define_impl_method(self, this: Impl, def: Function, method: TraitMeth
     Ok(nil)
 }
 
+/// Which of the functions that a function of type `ty` takes or gives back cannot
+/// suspend, in order.
+fn Checker.syncs(self, ty: Ty) -> List<Bool> {
+    var found: List<Bool> = []
+    for part in self.unknowns.resolve_deep(ty).parts() {
+        if let .Fn { eff, .. } = part {
+            found.push(eff == NEVER)
+        }
+        for inner in self.syncs(part) {
+            found.push(inner)
+        }
+    }
+    found
+}
+
 /// The scheme's text, but for whether calling it suspends.
-fn Scheme.without_effects(self) -> Str { Scheme { ty: self.ty.erased(), ..self }.shown() }
+fn Scheme.without_effects(self) -> Str {
+    let ty = match self.ty { .Fn { params, ret, .. } => function(params, ret), other => other }
+    Scheme { ty, ..self }.shown()
+}
 
 /// Whether its type parameters after the first `from` ask for the same traits as
 /// `bounds` do, in any order.

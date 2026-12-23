@@ -69,7 +69,7 @@ pub class Walk<F: File> {
 pub fn Walk<F>.new(single: Single, run: Run<F>, outer: Option<Row>) -> Walk<F> {
     let around = run.around(outer)
     let levels = single.sources.iter().enumerate().map(fn(numbered) { Level(numbered.1, run, around, once: numbered.0 == 0) }).to_list()
-    let joined = if levels.len() > 1 { levels.iter().map(fn(level) { level.nothing() }).to_list() } else { [] }
+    let joined = if levels.len() > 1 { levels.iter().map(Level.nothing).to_list() } else { [] }
     let row = Row { joined: list(joined), around: Some(around), ..Row.missing(no_table()) }
     Walk { single: single, levels: levels, row: row, at: 0, begun: false, alone: None }
 }
@@ -356,7 +356,7 @@ fn Lines<F>.group(self, row: Row) -> Group {
 /// The row of a query of a whole table without rows, where the aggregates
 /// gave `results`.
 fn Walk<F>.without(self, results: List<Value>) -> Row {
-    let nothing = self.levels.iter().map(fn(level) { level.nothing() }).to_list()
+    let nothing = self.levels.iter().map(Level.nothing).to_list()
     let row = if nothing.len() == 1 { nothing[0] } else { self.row }
     Row { aggregates: results, joined: if nothing.len() > 1 { list(nothing) } else { [] }, ..row }
 }

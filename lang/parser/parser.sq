@@ -83,7 +83,7 @@
 // `Err`. It is only that: the parser puts the case in the name's place.
 //
 // ```text
-// type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
+// type     = NAME ["<" type {"," type} ">"] | ["sync"] "fn" "(" [type {"," type}] ")" ["->" type]
 //          | "(" type "," type {"," type} ")"
 // ```
 //
@@ -197,12 +197,13 @@ let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), (
 /// Whether `name` is one a type or a case can have.
 fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
 
-/// Whether two types that code writes are the same.
+/// Whether two types that code writes are the same, but for `sync`: a function that
+/// does not suspend is of both.
 pub fn same_type(a: Option<Type>, b: Option<Type>) -> Bool symmetric(a, b) {
     match (a, b) {
         (None, None) => true,
         (Some(.Named { name, args }), Some(.Named { name: other, args: others })) => name.means == other.means && same_types(args, others),
-        (Some(.Fn { params, ret }), Some(.Fn { params: others, ret: other })) => same_types(params, others) && same_type(ret, other),
+        (Some(.Fn { params, ret, .. }), Some(.Fn { params: others, ret: other, .. })) => same_types(params, others) && same_type(ret, other),
         (Some(.Tuple(items)), Some(.Tuple(others))) => same_types(items, others),
         _ => false,
     }
@@ -1633,6 +1634,14 @@ fn Parser.offset(self) -> Result<U64, SyntaxError> {
 
 fn Parser.ty(self) -> Result<Type, SyntaxError> {
     self.nest()?
+    // A word only here: a type's name has a capital.
+    let is_sync = self.is_word("sync")
+    if is_sync {
+        self.at += 1
+        if !self.is(.Fn) {
+            return Err(self.wrong("sync goes before a function's type, like sync fn(Int) -> Bool"))
+        }
+    }
     let ty: Type = if self.eat(.Fn) {
         self.expect(.LParen)?
         var params: List<Type> = []
@@ -1643,7 +1652,7 @@ fn Parser.ty(self) -> Result<Type, SyntaxError> {
             }
         }
         self.expect(.RParen)?
-        .Fn { params, ret: self.ret()? }
+        .Fn { params, ret: self.ret()?, is_sync }
     } else if self.eat(.LParen) {
         var parts: List<Type> = []
         let outer = self.open()?

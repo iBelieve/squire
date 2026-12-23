@@ -61,7 +61,7 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
     if let Some(value) = self.with_null(values, collation)? {
         return Ok(value)
     }
-    if values.iter().any(fn(v) { v.is_null() }) {
+    if values.iter().any(Value.is_null) {
         return Ok(.Null)
     }
     let first = values[0]

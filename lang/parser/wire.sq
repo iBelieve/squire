@@ -593,8 +593,8 @@ fn Writer.ty(self, ty: Type) {
             self.name(name)
             self.types(args)
         }
-        .Fn { params, ret } => {
-            self.put(1)
+        .Fn { params, ret, is_sync } => {
+            self.put(if is_sync { 3 } else { 1 })
             self.types(params)
             self.optional_type(ret)
         }

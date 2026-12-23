@@ -7,8 +7,8 @@
 
 use crate::ast::{
     AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, FnDef, Form,
-    Holds, ImplDef, Maker, Mutable, Note, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target,
-    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Holds, ImplDef, IsSync, Maker, Mutable, Note, Param, Pattern, Piece, RangePattern, Stmt, StmtKind,
+    Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::check::reader::width;
 use crate::export::{Exports, Interface, Kind};
@@ -499,7 +499,11 @@ impl<'a> Reader<'a> {
     fn ty(&mut self) -> TypeExpr {
         match self.number() {
             0 => TypeExpr::Named(self.text(), self.list(Self::ty)),
-            1 => TypeExpr::Fn(self.list(Self::ty), self.optional(Self::ty).map(Box::new)),
+            kind @ (1 | 3) => TypeExpr::Fn(
+                self.list(Self::ty),
+                self.optional(Self::ty).map(Box::new),
+                IsSync(kind == 3),
+            ),
             2 => TypeExpr::Tuple(self.list(Self::ty)),
             kind => unknown("written type", kind),
         }

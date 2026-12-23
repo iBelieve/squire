@@ -565,6 +565,8 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         } else {
             wrong.push((site.at, if site.what == LOOP_ITER {
                 "this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+            } else if (match site.eff { .Node(n) => self.unknowns.effects.is_up_to_functions(n), _ => false }) {
+                "{site.what} can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)"
             } else {
                 "{site.what} can suspend, so its call needs `await` before it: other tasks may run while it waits"
             }))
@@ -712,7 +714,7 @@ test "a loop's Iter that suspends" {
     let checker = in_function([])
     checker.reaches(.Suspends, LOOP_ITER)
     assert_eq((checker.own_node(), wrong(checker.check_awaits()).starts_with("this loop's Iter")), (checker.top_node, true))
-    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's")
+    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's", checker.at)
     assert(wrong(checker.solve_effects()).starts_with("it is a module's"), "it says why")
 }
 

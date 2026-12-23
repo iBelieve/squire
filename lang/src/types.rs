@@ -388,6 +388,10 @@ impl fmt::Display for Show<'_> {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
+                    // As in lang/parser/types.sq.
+                    if matches!(param, Ty::Fn(_, _, eff) if eff.is_never()) {
+                        f.write_str("sync ")?;
+                    }
                     write!(f, "{}", show(param))?;
                 }
                 f.write_str(")")?;
@@ -507,7 +511,7 @@ mod tests {
             vec![Ty::list(Ty::Int), Ty::func(vec![Ty::Int], Ty::Bool)],
             Ty::Nil,
         );
-        assert_eq!(ty.to_string(), "fn(List<Int>, fn(Int) -> Bool)");
+        assert_eq!(ty.to_string(), "fn(List<Int>, sync fn(Int) -> Bool)");
         let scheme = Scheme {
             params: Rc::new(["T".into()]),
             bounds: Rc::new([Rc::new([])]),
