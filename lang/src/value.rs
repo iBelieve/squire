@@ -5,7 +5,7 @@ use crate::interp::{Env, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -112,23 +112,14 @@ pub struct List {
     /// Other lists can have the same items: the first to change copies them.
     pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
-    /// How many loops are walking the list: while any is, it cannot
-    /// change, so loops need not copy it.
-    pub walkers: std::cell::Cell<u32>,
+    /// How many loops are walking the list where it is (see
+    /// [`crate::interp`]'s `lend`).
+    pub walkers: Cell<u32>,
+    /// How many times it is lent now, if it is of resources.
+    pub lent: Cell<u32>,
 }
 
-/// What a list that cannot change says when something tries.
-pub const WALKED: &str = "the list cannot change while a loop walks it";
-
 impl List {
-    /// Fail if a loop is walking the list.
-    pub fn changeable(&self) -> Result<(), String> {
-        match self.walkers.get() {
-            0 => Ok(()),
-            _ => Err(WALKED.into()),
-        }
-    }
-
     /// The items, to change: this list's alone.
     pub fn change(&self) -> RefMut<'_, Vec<Value>> {
         let mut items = self.items.borrow_mut();
@@ -175,6 +166,8 @@ pub struct Object {
     /// For a generic resource, its type parameters (as bits) that stand
     /// for resources, for its `drop`.
     pub resources: u64,
+    /// How many times it is lent now (see [`crate::interp`]'s `lend`).
+    pub lent: Cell<u32>,
 }
 
 impl Object {
@@ -397,6 +390,7 @@ impl Value {
                 items: RefCell::new(list.borrow().clone()),
                 owns: false,
                 walkers: Default::default(),
+                lent: Default::default(),
             })),
             Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
             Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
@@ -406,6 +400,7 @@ impl Value {
                     fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
                     resource: object.resource,
                     resources: object.resources,
+                    lent: Default::default(),
                 }))
             }
             value => value.clone(),
@@ -431,6 +426,7 @@ impl Value {
                 ),
                 resource: false,
                 resources: 0,
+                lent: Default::default(),
             })),
             Value::Int(_) => Value::Int(0),
             _ => Value::Case("Option.None".into(), None),
@@ -473,6 +469,7 @@ impl Value {
             items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
+            lent: Default::default(),
         }))
     }
 

@@ -284,8 +284,6 @@ fn Exchange.receive(self) -> Result<Nil, Str> {
     if self.line.len() == 0 {
         return Err("the response from {self.url.host} broke off before")
     }
-    // The line stays in its field: one put back after each read would make
-    // the old field wait for every open stream to end.
     let read = match await self.line[0].connection.read() {
         Ok(more) => self.reader.add(more),
         Err(e) => {

@@ -264,7 +264,7 @@ impl FnGen {
         // A function literal is lent what it is given: what was made just
         // for that drops once it returns.
         let nodes: Vec<&At<Expr>> = args.to_vec();
-        let temps = self.args(c, &nodes, &[])?;
+        let passed = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
         for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
             let local = self.local(c.val(ty));
@@ -294,7 +294,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
-        self.drop_all(c, &temps, true)?;
+        self.after(c, &passed)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())

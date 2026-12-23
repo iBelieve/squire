@@ -4957,6 +4957,11 @@ impl Checker {
         self.affine_in(ty, &mut Vec::new())
     }
 
+    /// Whether `ty` is a resource, rather than something that may hold some.
+    pub fn is_resource(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name, _) if self.type_info(name).is_some_and(|info| info.resource))
+    }
+
     fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match self.resolve(ty) {
             // A list of resources owns them.

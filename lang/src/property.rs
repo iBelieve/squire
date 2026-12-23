@@ -439,6 +439,7 @@ impl Made {
                         fields: RefCell::new(fields),
                         resource: false,
                         resources: 0,
+                        lent: Default::default(),
                     })),
                 }
             }

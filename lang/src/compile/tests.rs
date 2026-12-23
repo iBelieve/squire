@@ -4377,19 +4377,20 @@ fn calls_of_async_exports_overlap() {
             "blue glows",
             "blue glowed",
             "red glowed",
-            // Not before: until then a call lent it to a task.
+            // Not before: until then a task used it.
             "red is out",
             "blue is out",
             "green glows",
             "white glows",
             "green glowed",
-            // No call can lend it now, though another still waits.
+            // Nothing uses it now, though another call still waits.
             "green is out",
             "white glowed",
             "old glows",
+            // No call uses this one.
+            "new is out",
             "old glowed",
             "old is out",
-            "new is out",
             "newer is out",
             "later: [\"a\"]",
             "later: [\"a\", \"b\"]",

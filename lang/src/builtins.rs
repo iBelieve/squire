@@ -367,7 +367,7 @@ pub const BUILTINS: &[Builtin] = &[
             c.want(&args[0], &Ty::list(args[1].clone()), "the list")?;
             Ok(Ty::Nil)
         },
-        run: |_, mut args| {
+        run: |interp, mut args| {
             let item = args.pop().expect("two arguments");
             if let Value::Bytes(bytes) = &args[0] {
                 let Value::Sized(Width::U8, byte) = item else {
@@ -382,7 +382,7 @@ pub const BUILTINS: &[Builtin] = &[
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
-            items.changeable()?;
+            interp.changeable(items)?;
             let mut items = items.change();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
@@ -408,7 +408,7 @@ pub const BUILTINS: &[Builtin] = &[
             let (Value::List(items), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
-            items.changeable()?;
+            interp.changeable(items)?;
             let len = items.borrow().len();
             let at = match usize::try_from(*i) {
                 Ok(at) if at <= len => at,
@@ -491,9 +491,9 @@ pub const BUILTINS: &[Builtin] = &[
             c.want(&args[0], &Ty::list(item.clone()), "the list")?;
             Ok(item)
         },
-        run: |_, args| match &args[0] {
+        run: |interp, args| match &args[0] {
             Value::List(items) => {
-                items.changeable()?;
+                interp.changeable(items)?;
                 items.change().pop().ok_or_else(|| "the list is empty".into())
             }
             Value::Bytes(bytes) => match Rc::make_mut(&mut bytes.borrow_mut()).pop() {

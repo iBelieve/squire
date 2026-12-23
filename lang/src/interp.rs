@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
-    Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
+    Arm, At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN,
+    Maker, Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::auto_traits::EQ;
 use crate::builtins;
@@ -253,6 +253,9 @@ struct TraitDefaults {
     impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
+mod lend;
+use lend::Lent;
+
 /// The interpreter. A clone runs the same program: they share its
 /// [`State`]. A Stream's writer keeps one, as it runs between the calls
 /// that read the Stream.
@@ -277,6 +280,15 @@ impl std::ops::Deref for Interp {
     }
 }
 
+/// The arguments of a call.
+struct Passed {
+    values: Vec<Value>,
+    /// The resources made just to be lent, to drop after the call.
+    temps: Vec<Value>,
+    /// Those lent from where they stay.
+    lent: Lent,
+}
+
 /// What changes as a program runs.
 #[derive(Default)]
 pub struct State {
@@ -294,19 +306,13 @@ pub struct State {
     whole: Cell<bool>,
     line: Cell<u32>,
     /// Resources that globals held before the input defined them again,
-    /// dropped once it finishes; and fields a call of a module's export
-    /// replaced while others waited. Each with how many calls had begun
-    /// ([`Interp::opened`]): it drops once those have ended, as one that
-    /// waits may be lending it.
-    retired: RefCell<Vec<(u64, Value)>>,
-    /// How many calls of a module's exports ever began ([`Interp::calls`]),
-    /// and the numbers of those that wait for their turn.
-    opened: Cell<u64>,
-    waiting: RefCell<Vec<u64>>,
-    /// Resources replaced in fields, dropped when the function call (or
-    /// top-level statement) that replaced them ends: until then, it may
-    /// still be lending them. The running task's: see [`Saved`].
-    deferred: RefCell<Vec<Value>>,
+    /// dropped once it (or a module's call) finishes.
+    retired: RefCell<Vec<Value>>,
+    /// Resources whose owner is done with them, but which something still
+    /// uses: they drop once nothing does (see [`lend`]).
+    unowned: RefCell<Vec<Value>>,
+    /// The loops walking lists now.
+    walks: RefCell<Vec<Rc<lend::Walk>>>,
     /// The tasks `at_once` started, and which may run.
     tasks: RefCell<Tasks>,
     /// Where `yield` puts its item: the slot of each Iter whose code is
@@ -588,31 +594,19 @@ impl Interp {
         self.output.borrow_mut().clear();
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
-        self.deferred.borrow_mut().clear();
-        self.waiting.borrow_mut().clear();
+        self.unowned.borrow_mut().clear();
         *self.tasks.borrow_mut() = Tasks::default();
     }
 
     /// Drop `old`, which a global held, once this input (or call) ends.
     pub(crate) fn retire(&self, old: Value) {
-        self.retired.borrow_mut().push((self.opened.get(), old));
+        self.retired.borrow_mut().push(old);
     }
 
-    /// Drop what globals held before this input replaced them, but what
-    /// calls that wait may be lending.
+    /// Drop what globals held before this input replaced them.
     pub fn finish(&self) -> Result<(), String> {
-        let oldest = self.waiting.borrow().iter().min().copied();
-        let retired = {
-            let mut retired = self.retired.borrow_mut();
-            let unlent = match oldest {
-                Some(oldest) => retired.partition_point(|(opened, _)| *opened < oldest),
-                None => retired.len(),
-            };
-            let lent = retired.split_off(unlent);
-            std::mem::replace(&mut *retired, lent)
-        };
         let mut first = Ok(());
-        for (_, value) in retired {
+        for value in self.retired.take() {
             let dropped = self.finish_value(Some(value));
             if first.is_ok() {
                 first = dropped;
@@ -650,8 +644,7 @@ impl Interp {
     /// Drop what the globals held before they were defined again, then
     /// what they hold, as a program ends.
     pub fn end_program(&self) -> Result<(), String> {
-        let retired = self.retired.take().into_iter().map(|(_, value)| value);
-        let values = retired.chain(self.held_globals());
+        let values = self.retired.take().into_iter().chain(self.held_globals());
         let mut first = Ok(());
         for value in values {
             let dropped = self.drop_value(value).map_err(message);
@@ -889,13 +882,7 @@ impl Interp {
     }
 
     /// End a top-level statement that gave `result`.
-    fn settle_top(&self, mut result: Eval) -> Result<Value, Box<Error>> {
-        let replaced = self.deferred.take();
-        if !matches!(result, Err(Flow::Error(_)))
-            && let Err(e) = self.drop_all(replaced)
-        {
-            result = Err(e);
-        }
+    fn settle_top(&self, result: Eval) -> Result<Value, Box<Error>> {
         match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
@@ -1056,6 +1043,7 @@ impl Interp {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match value {
+                value if value.holds_resource() && self.drops_later(&value) => {}
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
@@ -1113,6 +1101,14 @@ impl Interp {
         }
     }
 
+    /// [`Self::abandon`], for a call that was lent `lent` so far.
+    fn abandon_lent(&self, lent: Lent, flow: Flow, taken: Vec<Value>) -> Flow {
+        match self.give_back(lent, Err(flow)) {
+            Err(flow) => self.abandon(flow, taken),
+            Ok(_) => unreachable!("it failed or left"),
+        }
+    }
+
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
     /// sure), and is not dropped when its scope ends. If it is a field of
@@ -1145,16 +1141,16 @@ impl Interp {
     }
 
     /// The values of `args` for a function with these parameters: moved
-    /// into `own` ones, lent to the rest. Also the resources made just to
-    /// be lent, to drop after the call.
+    /// into `own` ones, lent to the rest.
     async fn args_for(
         &self,
         args: &[&At<Expr>],
         owns: impl Fn(usize) -> bool,
         env: &Option<Env>,
-    ) -> Result<(Vec<Value>, Vec<Value>), Flow> {
+    ) -> Result<Passed, Flow> {
         let mut values = Vec::with_capacity(args.len());
         let mut temps = Vec::new();
+        let mut lent = Lent::default();
         // What this call owns so far: moved in, or made for it.
         let mut taken = Vec::new();
         // The items to change where they are.
@@ -1176,23 +1172,33 @@ impl Interp {
             };
             let value = match value {
                 Ok(value) => value,
-                Err(flow) => return Err(self.abandon(flow, taken)),
+                Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
             if value.holds_resource() && (own || !is_place(arg)) {
                 taken.push(value.clone());
                 if !own {
                     temps.push(value.clone());
                 }
+            } else if value.holds_resource() {
+                lent.join(self.lend(&value));
             }
             values.push(value);
         }
         for (i, steps) in changing {
             values[i] = match Box::pin(self.again(&steps)).await {
                 Ok(value) => value,
-                Err(flow) => return Err(self.abandon(flow, taken)),
+                Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
         }
-        Ok((values, temps))
+        Ok(Passed { values, temps, lent })
+    }
+
+    /// What a call was given, once it gave `result`: what waited for it
+    /// drops, then what was made just to be lent to it.
+    fn after(&self, lent: Lent, temps: Vec<Value>, result: Eval) -> Eval {
+        let value = self.give_back(lent, result)?;
+        self.drop_all(temps)?;
+        Ok(value)
     }
 
     /// The item to change that `indexes` lead to from the list `root`
@@ -1274,6 +1280,9 @@ impl Interp {
                 None => Ok(()),
             },
             _ => {
+                if let Value::List(list) = value {
+                    self.leave_walks(list);
+                }
                 self.charge_change(value)?;
                 value.own_items();
                 Ok(())
@@ -1424,7 +1433,7 @@ impl Interp {
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
-                if let Err(e) = items.changeable() {
+                if let Err(e) = self.changeable(&items) {
                     return self.fail(e);
                 }
                 let i = self.index(&index, items.borrow().len())?;
@@ -1433,11 +1442,7 @@ impl Interp {
                     value = self.binary(*op, old, value)?;
                 }
                 let old = std::mem::replace(&mut items.change()[i], value);
-                // As for a field: what it held may be lent to a caller,
-                // so it ends with the call (or the statement).
-                if old.holds_resource() {
-                    self.deferred.borrow_mut().push(old);
-                }
+                self.drop_value(old)?;
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Field(place, field), op, value) => {
@@ -1453,8 +1458,7 @@ impl Interp {
                     value = self.binary(*op, old, value)?;
                 }
                 match object.set(field, value) {
-                    Some(old) if old.holds_resource() => self.deferred.borrow_mut().push(old),
-                    Some(_) => {}
+                    Some(old) => self.drop_value(old)?,
                     None => return self.fail(format!("{} has no field {field}", object.name)),
                 }
                 // A method's own object is checked when it returns.
@@ -1590,7 +1594,6 @@ impl Interp {
     /// Exchange what a Stream's writer keeps of the interpreter with what
     /// its reader does, whose depth is `depth`.
     fn swap_kept(&self, saved: &mut Saved, depth: u32) {
-        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut saved.deferred);
         let theirs = self.depth.replace(depth + saved.depth);
         saved.depth = theirs - depth;
         saved.line = self.line.replace(saved.line);
@@ -1896,55 +1899,12 @@ impl Interp {
                     Form::Is if is_place(subject_expr) => (self.expr(subject_expr, env).await?, true),
                     _ => self.subject(subject_expr, env).await?,
                 };
-                let line = self.line.get();
-                for (i, arm) in arms.iter().enumerate() {
-                    if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
-                        if let Some(guard) = &arm.guard {
-                            self.line.set(arm.pos.line);
-                            // The guard only looks at what the pattern names.
-                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
-                            let lent = scope.lent.replace(names);
-                            let passes = self.truth(guard, &Some(scope.clone())).await;
-                            scope.lent.replace(lent);
-                            self.line.set(line);
-                            match passes {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    self.goes(expr, risk::guard_fails(i));
-                                    continue;
-                                }
-                                // Leaving ends the value matched.
-                                Err(flow) => {
-                                    return Err(match lends {
-                                        true => flow,
-                                        false => self.abandon(flow, vec![subject]),
-                                    });
-                                }
-                            }
-                        }
-                        self.goes(expr, risk::arm(i));
-                        drop(subject);
-                        self.drop_all(unbound)?;
-                        self.line.set(arm.pos.line);
-                        let scope = Some(scope);
-                        let mut value = self.take(&arm.body, &scope).await;
-                        // Without an else, nothing takes the value.
-                        if *form == Form::IfLet
-                            && let Ok(made) = value
-                        {
-                            value = self.drop_value(made).map(|()| Value::Nil);
-                        }
-                        if !matches!(value, Err(Flow::Error(_)))
-                            && let Some(scope) = &scope
-                            && let Err(e) = self.drop_scope(scope)
-                        {
-                            value = Err(e);
-                        }
-                        self.line.set(line);
-                        return value;
-                    }
+                if lends && subject.holds_resource() {
+                    let lent = self.lend(&subject);
+                    let result = self.arms(expr, subject, lends, arms, form, env).await;
+                    return self.give_back(lent, result);
                 }
-                return self.fail(format!("no arm of this match fits {}", subject.repr()));
+                return self.arms(expr, subject, lends, arms, form, env).await;
             }
             Expr::Try(inner) => match self.take(inner, env).await? {
                 Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
@@ -1990,6 +1950,10 @@ impl Interp {
                         break;
                     };
                     self.goes(expr, risk::IN);
+                    let lent = match lends {
+                        true => self.lend(&subject),
+                        false => Lent::default(),
+                    };
                     drop(subject);
                     self.drop_all(unbound)?;
                     let scope = Some(scope);
@@ -2003,8 +1967,8 @@ impl Interp {
                     {
                         ended = Err(e);
                     }
-                    match ended {
-                        Ok(()) | Err(Flow::Continue) => {}
+                    match self.give_back(lent, ended.map(|()| Value::Nil)) {
+                        Ok(_) | Err(Flow::Continue) => {}
                         Err(Flow::Break) => break,
                         Err(flow) => return Err(flow),
                     }
@@ -2028,62 +1992,72 @@ impl Interp {
                 // the loop, however it ends; its items are lent to it.
                 let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
                     .then(|| iterated.clone());
-                // A list is walked where it is, and cannot change until
-                // the loop ends, however it ends.
-                let mut _walking = None;
-                let items: Box<dyn Iterator<Item = Value>> = match iterated {
+                let result = match iterated {
+                    // A list is walked where it is.
                     Value::List(list) => {
                         let len = list.borrow().len();
                         self.charge(len)?;
-                        _walking = Some(Walking::new(list.clone()));
-                        Box::new((0..len).map(move |i| list.borrow()[i].clone()))
+                        let walking = self.walk(list);
+                        let items = (0..len).map(|i| walking.item(i));
+                        let result = self.rounds(expr, name, items, body, env).await;
+                        drop(walking);
+                        self.give_back(Lent::default(), result)
                     }
                     Value::Bytes(bytes) => {
-                        self.charge(bytes.borrow().len())?;
                         let bytes = bytes.borrow().clone();
-                        Box::new((0..bytes.len()).map(move |i| Value::of_bits(Width::U8, bytes[i].into())))
+                        self.charge(bytes.len())?;
+                        let items = bytes.iter().map(|&b| Value::of_bits(Width::U8, b.into()));
+                        self.rounds(expr, name, items, body, env).await
                     }
-                    Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
+                    Value::Range(start, end) => {
+                        let items = (start..end).map(Value::Int);
+                        self.rounds(expr, name, items, body, env).await
+                    }
                     Value::Str(s) => {
                         self.charge(s.len())?;
-                        Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
+                        self.rounds(expr, name, s.chars().map(Value::Char), body, env)
+                            .await
                     }
                     Value::Iter(it) => return self.for_iter(expr, name, &it, body, env).await,
                     _ => return self.fail("cannot loop over that".into()),
                 };
-                let mut whole = true;
-                for item in items {
-                    self.goes(expr, risk::IN);
-                    // A scope for each round, so closures keep their round's item.
-                    let scope = Scope::new(env.clone());
-                    // Lent its item: a match on it, or a let taking it
-                    // apart, only looks.
-                    scope.lent.borrow_mut().push(name.clone());
-                    scope.define(name, item);
-                    self.steps.set(self.steps.get() + 1);
-                    let ended = match self.block(body, &Some(scope)).await {
-                        Ok(value) => self.drop_value(value),
-                        Err(Flow::Continue) => Ok(()),
-                        Err(Flow::Break) => {
-                            whole = false;
-                            break;
-                        }
-                        Err(flow) => Err(flow),
-                    };
-                    if let Err(flow) = ended {
-                        return Err(self.abandon(flow, temp.into_iter().collect()));
-                    }
+                let temp = temp.into_iter().collect();
+                match result {
+                    Ok(value) => self.drop_all(temp).map(|()| value)?,
+                    Err(flow) => return Err(self.abandon(flow, temp)),
                 }
-                if whole {
-                    self.goes(expr, risk::PAST);
-                }
-                if let Some(temp) = temp {
-                    self.drop_value(temp)?;
-                }
-                Value::Nil
             }
             _ => unreachable!("a loop"),
         })
+    }
+
+    /// The rounds of the loop `expr`, `for name in items { body }`.
+    async fn rounds(
+        &self,
+        expr: &Expr,
+        name: &Rc<str>,
+        items: impl Iterator<Item = Value>,
+        body: &Block,
+        env: &Option<Env>,
+    ) -> Eval {
+        for item in items {
+            self.goes(expr, risk::IN);
+            // A scope for each round, so closures keep their round's item.
+            let scope = Scope::new(env.clone());
+            // Lent its item: a match on it, or a let taking it
+            // apart, only looks.
+            scope.lent.borrow_mut().push(name.clone());
+            scope.define(name, item);
+            self.steps.set(self.steps.get() + 1);
+            match self.block(body, &Some(scope)).await {
+                Ok(value) => self.drop_value(value)?,
+                Err(Flow::Continue) => {}
+                Err(Flow::Break) => return Ok(Value::Nil),
+                Err(flow) => return Err(flow),
+            }
+        }
+        self.goes(expr, risk::PAST);
+        Ok(Value::Nil)
     }
 
     /// Evaluate a call.
@@ -2131,30 +2105,89 @@ impl Interp {
                         self.call_global(&f, &all, resources, env).await?
                     }
                     Callee::Builtin => {
-                        let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
-                        let value = self.call_builtin(name, values).await?;
-                        self.drop_all(temps)?;
-                        value
+                        let passed = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
+                        let value = self.call_builtin(name, passed.values).await;
+                        self.after(passed.lent, passed.temps, value)?
                     }
                     // A trait's method: the one of the type the receiver
                     // has, now. Trait methods lend all their parameters.
                     Callee::Trait(name) => {
-                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
-                        let method: Rc<str> = match self.type_key(&values[0]) {
+                        let passed = self.args_for(&all, |_| false, env).await?;
+                        let method: Rc<str> = match self.type_key(&passed.values[0]) {
                             Some(key) => format!("{key}.{name}").into(),
                             None => return self.fail(format!("a function has no method {name}")),
                         };
                         let value = match self.global(&method) {
-                            Some(f) => self.apply(&f, values, 0).await?,
+                            Some(f) => self.apply(&f, passed.values, 0).await,
                             None => return self.fail(format!("no method {method}")),
                         };
-                        self.drop_all(temps)?;
-                        value
+                        self.after(passed.lent, passed.temps, value)?
                     }
                 }
             }
             _ => unreachable!("a method call"),
         })
+    }
+
+    /// The arm of the match `expr` that fits `subject`, evaluated.
+    async fn arms(
+        &self,
+        expr: &Expr,
+        subject: Value,
+        lends: bool,
+        arms: &[Arm],
+        form: &Form,
+        env: &Option<Env>,
+    ) -> Eval {
+        let line = self.line.get();
+        for (i, arm) in arms.iter().enumerate() {
+            if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                if let Some(guard) = &arm.guard {
+                    self.line.set(arm.pos.line);
+                    // The guard only looks at what the pattern names.
+                    let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+                    let lent = scope.lent.replace(names);
+                    let passes = self.truth(guard, &Some(scope.clone())).await;
+                    scope.lent.replace(lent);
+                    self.line.set(line);
+                    match passes {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.goes(expr, risk::guard_fails(i));
+                            continue;
+                        }
+                        // Leaving ends the value matched.
+                        Err(flow) => {
+                            return Err(match lends {
+                                true => flow,
+                                false => self.abandon(flow, vec![subject]),
+                            });
+                        }
+                    }
+                }
+                self.goes(expr, risk::arm(i));
+                drop(subject);
+                self.drop_all(unbound)?;
+                self.line.set(arm.pos.line);
+                let scope = Some(scope);
+                let mut value = self.take(&arm.body, &scope).await;
+                // Without an else, nothing takes the value.
+                if *form == Form::IfLet
+                    && let Ok(made) = value
+                {
+                    value = self.drop_value(made).map(|()| Value::Nil);
+                }
+                if !matches!(value, Err(Flow::Error(_)))
+                    && let Some(scope) = &scope
+                    && let Err(e) = self.drop_scope(scope)
+                {
+                    value = Err(e);
+                }
+                self.line.set(line);
+                return value;
+            }
+        }
+        self.fail(format!("no arm of this match fits {}", subject.repr()))
     }
 
     /// The value a match or a `while let` matches, and whether it only
@@ -2384,10 +2417,9 @@ impl Interp {
                     Some(owns) => i >= 2 && owns >> (i - 2).min(63) & 1 == 1,
                     None => builtins::owns(name, i),
                 };
-                let (values, temps) = self.args_for(args, owns, env).await?;
-                let value = self.call_builtin(name, values).await?;
-                self.drop_all(temps)?;
-                Ok(value)
+                let passed = self.args_for(args, owns, env).await?;
+                let value = self.call_builtin(name, passed.values).await;
+                self.after(passed.lent, passed.temps, value)
             }
         })
     }
@@ -2454,6 +2486,7 @@ impl Interp {
                 resources: filled
                     .get()
                     .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
+                lent: Default::default(),
             })),
             Maker::Record(name) => Value::record(name.clone(), out.into()),
         };
@@ -2517,12 +2550,11 @@ impl Interp {
             _ => None,
         };
         let params = def.as_deref().map_or(&[][..], |def| &def.params[..]);
-        let (values, temps) = self
+        let passed = self
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
-        let value = self.apply(f, values, resources).await?;
-        self.drop_all(temps)?;
-        Ok(value)
+        let value = self.apply(f, passed.values, resources).await;
+        self.after(passed.lent, passed.temps, value)
     }
 
     /// Drop each of `values`, the last first.
@@ -2625,6 +2657,7 @@ impl Interp {
                 resource: true,
                 // Its drop has no items at hand.
                 resources: 0,
+                lent: Default::default(),
             })));
         }
         if let Value::Fn(closure) = f
@@ -2664,7 +2697,6 @@ impl Interp {
             scope.define(&param.name, arg);
         }
         let caller_line = self.line.get();
-        let deferred = self.deferred.borrow().len();
         self.depth.set(self.depth.get() + 1);
         let whole = def
             .name
@@ -2672,7 +2704,7 @@ impl Interp {
             .is_some_and(|name| name.starts_with("Map.") && WHOLE.contains(&name));
         let deepest = MAX_DEPTH - if whole { WHOLE_DEPTH } else { 0 };
         let outer = self.whole.replace(whole || self.whole.get());
-        let mut result = if self.depth.get() > deepest {
+        let result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
             let result = self.block_in(&def.body, &Some(scope)).await;
@@ -2686,16 +2718,6 @@ impl Interp {
         };
         self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
-        let mut replaced = self.deferred.borrow_mut().split_off(deferred);
-        if !self.waiting.borrow().is_empty() {
-            // Another call may be lending them too.
-            replaced.drain(..).rev().for_each(|old| self.retire(old));
-        }
-        if !matches!(result, Err(Flow::Error(_)))
-            && let Err(e) = self.drop_all(replaced)
-        {
-            result = Err(e);
-        }
         self.line.set(caller_line);
         match result {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),
@@ -2871,22 +2893,6 @@ impl Interp {
     }
 }
 
-/// A loop walking a list: the list cannot change until it is dropped.
-struct Walking(Rc<crate::value::List>);
-
-impl Walking {
-    fn new(list: Rc<crate::value::List>) -> Walking {
-        list.walkers.set(list.walkers.get() + 1);
-        Walking(list)
-    }
-}
-
-impl Drop for Walking {
-    fn drop(&mut self) {
-        self.0.walkers.set(self.0.walkers.get() - 1);
-    }
-}
-
 /// How many Ints `start..end` holds (at most `i64::MAX`). In i64, not
 /// usize: the component's usize is 32 bits.
 pub fn range_len(start: i64, end: i64) -> i64 {
@@ -3059,6 +3065,9 @@ pub fn is_place(expr: &Expr) -> bool {
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
 struct Tasks {
+    /// The number of the call of a module's export they are of, among those
+    /// under way ([`Interp::calls`]); 0 for other code.
+    call: u64,
     current: usize,
     /// Each task but the program, by id: the task whose `at_once` started it.
     parents: HashMap<usize, usize>,
@@ -3085,8 +3094,6 @@ const STUCK: &str = "every task is waiting, and nothing will wake them";
 /// A call of a module's export that is not done.
 struct Open<'a> {
     call: Fut<'a, Eval>,
-    /// Its number: how many had begun, it included.
-    number: u64,
     started: bool,
     /// Its tasks and what the running one keeps, while it has no turn.
     tasks: Tasks,
@@ -3096,13 +3103,12 @@ struct Open<'a> {
 }
 
 /// What a task keeps of the interpreter while it does not run: as it
-/// suspends, its own [`Interp::depth`], [`Interp::line`] and
-/// [`Interp::deferred`] make way for the next task's.
+/// suspends, its own [`Interp::depth`] and [`Interp::line`] make way for the
+/// next task's.
 #[derive(Default)]
 struct Saved {
     depth: u32,
     line: u32,
-    deferred: Vec<Value>,
 }
 
 impl Tasks {
@@ -3158,12 +3164,13 @@ impl Interp {
         };
         let count = calls.len();
         for (i, (f, args)) in calls.iter().enumerate() {
-            self.opened.set(self.opened.get() + 1);
             open.push(Some(Open {
-                number: self.opened.get(),
                 call: Box::pin(self.apply(f, args.clone(), 0)),
                 started: false,
-                tasks: Tasks::default(),
+                tasks: Tasks {
+                    call: i as u64 + 1,
+                    ..Tasks::default()
+                },
                 saved: Saved::default(),
                 can_run: true,
             }));
@@ -3197,7 +3204,6 @@ impl Interp {
     /// host's it made is `done`, if one is: its result, if that ends it.
     fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         self.swap(open);
-        self.waiting.borrow_mut().retain(|number| *number != open.number);
         let mut start = !std::mem::replace(&mut open.started, true);
         if !start {
             let mut tasks = self.tasks.borrow_mut();
@@ -3235,16 +3241,12 @@ impl Interp {
             }
         };
         self.swap(open);
-        if result.is_none() {
-            self.waiting.borrow_mut().push(open.number);
-        }
         result
     }
 
     /// Put the tasks of `open` in the interpreter, or take them out.
     fn swap(&self, open: &mut Open) {
         std::mem::swap(&mut *self.tasks.borrow_mut(), &mut open.tasks);
-        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut open.saved.deferred);
         open.saved.depth = self.depth.replace(open.saved.depth);
         open.saved.line = self.line.replace(open.saved.line);
     }
@@ -3274,7 +3276,6 @@ impl Interp {
         let saved = Saved {
             depth: self.depth.get(),
             line: self.line.get(),
-            deferred: self.deferred.take(),
         };
         let current = tasks.current;
         // A task that ended keeps nothing.
@@ -3284,7 +3285,6 @@ impl Interp {
         let next = tasks.saved.remove(&task).unwrap_or_default();
         self.depth.set(next.depth);
         self.line.set(next.line);
-        *self.deferred.borrow_mut() = next.deferred;
         tasks.current = task;
     }
 
@@ -3321,11 +3321,7 @@ impl Interp {
                 tasks.last += 1;
                 let id = tasks.last;
                 tasks.parents.insert(id, parent);
-                let saved = Saved {
-                    depth,
-                    line,
-                    deferred: Vec::new(),
-                };
+                let saved = Saved { depth, line };
                 tasks.saved.insert(id, saved);
                 id
             };

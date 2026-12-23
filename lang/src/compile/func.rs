@@ -102,6 +102,23 @@ struct Walk {
     l: u32,
     list: u32,
     on: u32,
+    /// If the loop may wait, the local with the runtime's note of it
+    /// (`$walk`), for tasks that change the list meanwhile.
+    noted: Option<u32>,
+    /// Whether it is a list of resources, which may drop once the walk ends.
+    owns: bool,
+}
+
+/// Where the runtime's `$walk` keeps a list's items as they were.
+const WALK_WAS: u32 = 2;
+
+/// What a call was lent, and was made for it, both to give up after it.
+#[derive(Default)]
+struct Passed {
+    /// What is in use, in locals, that stays where it is.
+    lent: Vec<(u32, Ty)>,
+    /// What was made just to be lent.
+    temps: Vec<(u32, Ty)>,
 }
 
 /// A part of a value matched, holding a resource, that the pattern does not
@@ -155,6 +172,9 @@ pub struct FnGen {
     /// loop, and the list's [`Walk`]. Leaving the frame ends the walk, so
     /// the list can change again.
     walking: Vec<(usize, Walk)>,
+    /// The values in locals that code uses where they stay (see
+    /// [`crate::interp`]'s `lend`), innermost last: leaving the frame ends that.
+    lends: Vec<(usize, (u32, Ty))>,
     /// Locals short code sequences share, by type (see [`Self::scratch`]).
     scratch: Vec<(ValType, Vec<u32>)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
@@ -171,9 +191,6 @@ pub struct FnGen {
     /// In a pattern between `|`s: what it names, each in a local. It is
     /// bound once one of them fits.
     named: Option<Vec<Named>>,
-    /// The local holding how many values the function's caller owed
-    /// before the call: fields it replaced drop when it returns.
-    deferred: Option<u32>,
     /// Whether this is `main`, where names outside any block are globals.
     top: bool,
     /// The function's name, for the name section and its closures' names.
@@ -212,13 +229,13 @@ impl FnGen {
             loops: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
+            lends: Vec::new(),
             scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
             unpacking: false,
             unbound: Vec::new(),
             named: None,
-            deferred: None,
             top,
             name: String::new(),
             writer: None,
@@ -625,11 +642,6 @@ impl FnGen {
                         f.emit(I::Drop);
                     }
                 }
-                // As the interpreter's `run_top`: the fields it replaced
-                // drop, then what it made.
-                if c.resources {
-                    f.settle(c, None);
-                }
                 if let Some((local, ty)) = made {
                     f.emit(I::LocalGet(local));
                     let drop = helpers::drop(c, &ty)?;
@@ -648,8 +660,6 @@ impl FnGen {
     pub fn drop_globals(&mut self, c: &mut Compiler) -> Gen {
         let first = self.local(reference(rt::ty::bytes));
         let settle = helpers::settle(c, Owed::Retired);
-        let len = helpers::owed_len(c, Owed::Retired);
-        self.emit(I::GlobalGet(len));
         self.emit(I::Call(settle));
         self.emit(I::LocalSet(first));
         let mut held: Vec<(Rc<str>, u32, Ty)> = c
@@ -731,14 +741,6 @@ impl FnGen {
         self.frames.push(Vec::new());
         // As it resumes, all this was done before it suspended.
         self.resumable(c, false, None, |f, c| {
-            // Fields the call replaces are dropped as it returns.
-            if c.resources {
-                let mark = f.local(ValType::I32);
-                let len = helpers::owed_len(c, Owed::Deferred);
-                f.emit(I::GlobalGet(len));
-                f.emit(I::LocalSet(mark));
-                f.deferred = Some(mark);
-            }
             let first = u32::from(env.is_some());
             if let Some(captures) = env {
                 for (name, binding) in captures {
@@ -777,7 +779,6 @@ impl FnGen {
         }
         self.scopes.pop();
         self.close_frame(c)?;
-        self.settle_deferred(c);
         if self.can_suspend() {
             let ret = c.val(&self.ret);
             self.end_suspending(c, Some(ret))?;
@@ -785,31 +786,57 @@ impl FnGen {
         Ok(())
     }
 
-    /// Drop the fields this call replaced, if it replaced any (the value
-    /// on the stack stays).
-    fn settle_deferred(&mut self, c: &mut Compiler) {
-        let Some(mark) = self.deferred else { return };
-        let len = helpers::owed_len(c, Owed::Deferred);
+    /// The code from here on uses the value of the place `e`, in `local` and
+    /// of type `ty`, where it stays, until the innermost frame closes or
+    /// code leaves that: if it holds resources, they do not drop meanwhile.
+    /// (A variable's cannot: it is their owner, or lent them all along.)
+    fn lend(&mut self, c: &mut Compiler, e: &Expr, local: u32, ty: &Ty) -> Gen {
+        if !c.checker.affine(ty) || matches!(e, Expr::Var(name) if self.lookup(name).is_some()) {
+            return Ok(());
+        }
+        let lend = helpers::in_use(c, "lend", ty)?;
+        self.resumable(c, false, None, |f, _| {
+            f.emit(I::LocalGet(local));
+            f.emit(I::Call(lend));
+            Ok(())
+        })?;
+        self.lends.push((self.frames.len() - 1, (local, ty.clone())));
+        Ok(())
+    }
+
+    /// The values in the locals `lent` are used no more: drop what waited
+    /// for that.
+    fn give_back(&mut self, c: &mut Compiler, lent: &[(u32, Ty)]) -> Gen {
+        for (local, ty) in lent.iter().rev() {
+            let unlend = helpers::in_use(c, "unlend", ty)?;
+            self.emit(I::LocalGet(*local));
+            self.emit(I::Call(unlend));
+        }
+        if !lent.is_empty() {
+            self.drop_unused(c);
+        }
+        Ok(())
+    }
+
+    /// Drop what waited until nothing used it, if that is so now, throwing
+    /// the first failure.
+    fn drop_unused(&mut self, c: &mut Compiler) {
+        let len = helpers::owed_len(c, Owed::Unowned);
+        let settle = helpers::settle(c, Owed::Unowned);
+        let first = self.local(reference(rt::ty::bytes));
         self.emit(I::GlobalGet(len));
-        self.emit(I::LocalGet(mark));
-        self.emit(I::I32Ne);
         self.open(I::If(BlockType::Empty));
-        self.settle(c, Some(mark));
+        self.emit(I::Call(settle));
+        self.emit(I::LocalSet(first));
+        self.throw_first(first);
         self.close();
     }
 
-    /// Drop the fields replaced past the mark in the local `mark` (or 0),
-    /// throwing the first failure.
-    fn settle(&mut self, c: &mut Compiler, mark: Option<u32>) {
-        let settle = helpers::settle(c, Owed::Deferred);
-        match mark {
-            Some(mark) => self.emit(I::LocalGet(mark)),
-            None => self.emit(I::I32Const(0)),
-        }
-        self.emit(I::Call(settle));
-        let first = self.local(reference(rt::ty::bytes));
-        self.emit(I::LocalSet(first));
-        self.throw_first(first);
+    /// After a call: what it was lent is used no more, and what was made
+    /// just for it drops. The call's value on the stack stays.
+    fn after(&mut self, c: &mut Compiler, passed: &Passed) -> Gen {
+        self.give_back(c, &passed.lent)?;
+        self.drop_all(c, &passed.temps, true)
     }
 
     /// Make a closure of `def` (whose type is `ty`) from the names in scope
@@ -965,13 +992,34 @@ impl FnGen {
     fn close_frame(&mut self, c: &mut Compiler) -> Gen {
         let owned = self.frames.pop().expect("a frame");
         let at = self.frames.len();
-        while let Some(&(frame, walk)) = self.walking.last()
-            && frame == at
-        {
-            self.walking.pop();
-            self.end_walk(walk);
-        }
+        self.end_uses(c, at)?;
+        self.walking.retain(|(frame, _)| *frame != at);
+        self.lends.retain(|(frame, _)| *frame != at);
         self.drop_all(c, &owned, true)
+    }
+
+    /// End the walks and lends of frame `at`, as code leaves it.
+    fn end_uses(&mut self, c: &mut Compiler, at: usize) -> Gen {
+        let walks: Vec<Walk> = self
+            .walking
+            .iter()
+            .filter(|(f, _)| *f == at)
+            .map(|&(_, w)| w)
+            .collect();
+        for walk in walks.iter().rev() {
+            self.end_walk(*walk);
+        }
+        let lent: Vec<(u32, Ty)> = self
+            .lends
+            .iter()
+            .filter(|(f, _)| *f == at)
+            .map(|(_, l)| l.clone())
+            .collect();
+        self.give_back(c, &lent)?;
+        if lent.is_empty() && walks.iter().any(|walk| walk.owns) {
+            self.drop_unused(c);
+        }
+        Ok(())
     }
 
     /// End `walk`, if it has not ended yet: code leaving the loop ends it,
@@ -980,7 +1028,15 @@ impl FnGen {
     fn end_walk(&mut self, walk: Walk) {
         self.emit(I::LocalGet(walk.on));
         self.open(I::If(BlockType::Empty));
+        if let Some(noted) = walk.noted {
+            self.emit(I::LocalGet(noted));
+            self.emit(I::Call(rt::func::walk_off));
+            self.open(I::If(BlockType::Empty));
+        }
         self.walk(walk.l, walk.list, -1);
+        if walk.noted.is_some() {
+            self.close();
+        }
         self.emit(I::I32Const(0));
         self.emit(I::LocalSet(walk.on));
         self.close();
@@ -1083,7 +1139,6 @@ impl FnGen {
             return Ok(());
         }
         self.unwind(c, 0)?;
-        self.settle_deferred(c);
         self.emit(I::Return);
         Ok(())
     }
@@ -1106,16 +1161,7 @@ impl FnGen {
         let frames: Vec<(usize, Vec<(u32, Ty)>)> =
             self.frames.iter().cloned().enumerate().skip(from).rev().collect();
         for (at, owned) in frames {
-            let walked: Vec<Walk> = self
-                .walking
-                .iter()
-                .rev()
-                .filter(|(frame, _)| *frame == at)
-                .map(|&(_, walk)| walk)
-                .collect();
-            for walk in walked {
-                self.end_walk(walk);
-            }
+            self.end_uses(c, at)?;
             self.drop_all(c, &owned, true)?;
         }
         Ok(())
@@ -1152,8 +1198,7 @@ impl FnGen {
     }
 
     /// Run `code`, catching what it throws: the first message caught goes
-    /// in the local `first`. As in the interpreter, what a call that
-    /// failed owed for its fields is forgotten, not dropped.
+    /// in the local `first`. What it was using then, it uses no more.
     pub(super) fn guarded(
         &mut self,
         c: &mut Compiler,
@@ -1161,16 +1206,12 @@ impl FnGen {
         code: impl FnOnce(&mut FnGen) -> Gen,
     ) -> Gen {
         let bytes = reference(rt::ty::bytes);
-        let owed = match c.resources {
-            true => {
-                let len = helpers::owed_len(c, Owed::Deferred);
-                let saved = self.local(ValType::I32);
-                self.emit(I::GlobalGet(len));
-                self.emit(I::LocalSet(saved));
-                Some((len, saved))
-            }
-            false => None,
-        };
+        let lent = c.resources.then(|| {
+            let saved = self.local(ValType::I32);
+            self.emit(I::GlobalGet(rt::global::lent_len));
+            self.emit(I::LocalSet(saved));
+            saved
+        });
         let ok = self.open(I::Block(BlockType::Empty));
         self.open(I::Block(BlockType::Result(bytes)));
         self.open(I::TryTable(
@@ -1188,9 +1229,9 @@ impl FnGen {
         // Caught: keep it if it is the first.
         let message = self.local(bytes);
         self.emit(I::LocalSet(message));
-        if let Some((len, saved)) = owed {
+        if let Some(saved) = lent {
             self.emit(I::LocalGet(saved));
-            self.emit(I::GlobalSet(len));
+            self.emit(I::GlobalSet(rt::global::lent_len));
         }
         self.emit(I::LocalGet(first));
         self.emit(I::RefIsNull);
@@ -1527,18 +1568,11 @@ impl FnGen {
                     self.binary_op(c, *op, &field_ty, &value_ty)?;
                     v = self.keep(val);
                 }
-                // What the field held drops when the call doing this
-                // ends: until then, it may still be lending it.
-                if c.checker.affine(&field_ty) {
-                    let drop = helpers::drop_any(c, &field_ty)?;
-                    let owe = helpers::owe(c, Owed::Deferred);
-                    self.emit(I::LocalGet(o));
-                    self.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: index,
-                    });
-                    self.emit(I::RefFunc(drop));
-                    self.emit(I::Call(owe));
+                // What the field held drops once it has the new value.
+                let old = c.checker.affine(&field_ty).then(|| self.local(val));
+                if let Some(old) = old {
+                    self.get_field(o, st, index as usize);
+                    self.emit(I::LocalSet(old));
                 }
                 self.emit(I::LocalGet(o));
                 self.get(&v);
@@ -1546,6 +1580,11 @@ impl FnGen {
                     struct_type_index: st,
                     field_index: index,
                 });
+                if let Some(old) = old {
+                    let drop = helpers::drop(c, &field_ty)?;
+                    self.emit(I::LocalGet(old));
+                    self.emit(I::Call(drop));
+                }
                 // A method's own object is checked when it returns.
                 if !is_self(object) {
                     self.emit(I::LocalGet(o));
@@ -1662,14 +1701,11 @@ impl FnGen {
                     }
                     None => v,
                 };
-                // What the item held drops when the call doing this ends,
-                // as a field's.
-                if c.checker.affine(&item_ty) {
-                    let drop = helpers::drop_any(c, &item_ty)?;
-                    let owe = helpers::owe(c, Owed::Deferred);
+                // As for a field.
+                let old = c.checker.affine(&item_ty).then(|| self.local(item_val));
+                if let Some(old) = old {
                     self.item(c, &list_ty, l, i)?;
-                    self.emit(I::RefFunc(drop));
-                    self.emit(I::Call(owe));
+                    self.emit(I::LocalSet(old));
                 }
                 if map.is_some() {
                     self.emit(I::LocalGet(l));
@@ -1682,6 +1718,11 @@ impl FnGen {
                     let array = self.items_at(c, &list_ty, l, i);
                     self.emit(I::LocalGet(v));
                     self.array_set(array, &item_ty);
+                    if let Some(old) = old {
+                        let drop = helpers::drop(c, &item_ty)?;
+                        self.emit(I::LocalGet(old));
+                        self.emit(I::Call(drop));
+                    }
                     self.emit(I::I32Const(0));
                 }
             }
@@ -2024,7 +2065,7 @@ impl FnGen {
                 self.enter_loop(done, top);
                 self.scopes.push(Vec::new());
                 self.frames.push(Vec::new());
-                let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
+                let result = self.while_let_body(c, pattern, value, s, &ty, lends, misfit, body);
                 self.scopes.pop();
                 self.loops.pop();
                 result?;
@@ -2216,6 +2257,10 @@ impl FnGen {
                 };
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
+                self.frames.push(Vec::new());
+                if lends {
+                    self.lend(c, subject, s, &subject_ty)?;
+                }
                 let done = self.open(I::Block(BlockType::Result(val)));
                 let taken = self.local(ValType::I32);
                 for (i, arm) in arms.iter().enumerate() {
@@ -2250,6 +2295,7 @@ impl FnGen {
                 // The checker made sure some arm fits.
                 self.emit(I::Unreachable);
                 self.close();
+                self.close_frame(c)?;
             }
             Expr::Try(inner) => self.try_op(c, inner)?,
         }
@@ -2317,7 +2363,7 @@ impl FnGen {
         self.br(fits);
         self.close();
         if !lends && c.checker.affine(&ty) {
-            self.resumable(c, false, None, |f, c| f.drop_all(c, &[(s, ty)], true))?;
+            self.resumable(c, false, None, |f, c| f.drop_all(c, &[(s, ty.clone())], true))?;
         }
         self.block(c, otherwise)?;
         self.emit(I::Unreachable);
@@ -2335,6 +2381,7 @@ impl FnGen {
         &mut self,
         c: &mut Compiler,
         pattern: &Pattern,
+        value: &At<Expr>,
         s: u32,
         ty: &Ty,
         lends: bool,
@@ -2346,6 +2393,9 @@ impl FnGen {
             let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
             f.drop_unbound(c, &unbound)
         })?;
+        if lends {
+            self.lend(c, value, s, ty)?;
+        }
         self.block(c, body)?;
         let ty = self.block_ty(c, body);
         self.discard(c, &ty)
@@ -2514,10 +2564,10 @@ impl FnGen {
         }
         let func = c.instance(name, type_args, effs)?;
         let own = owns(&c.fns[name]);
-        let temps = self.args(c, &all, &own)?;
+        let passed = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
         self.site(c, e)?;
-        self.drop_all(c, &temps, true)
+        self.after(c, &passed)
     }
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
@@ -2656,7 +2706,7 @@ impl FnGen {
         self.emit(I::LocalTee(f));
         // A function value lends what it is given.
         let all: Vec<&At<Expr>> = args.to_vec();
-        let temps = self.args(c, &all, &[])?;
+        let passed = self.args(c, &all, &[])?;
         self.emit(I::LocalGet(f));
         self.emit(I::StructGet {
             struct_type_index: closure,
@@ -2664,7 +2714,7 @@ impl FnGen {
         });
         self.emit(I::CallRef(func));
         self.site(c, e)?;
-        self.drop_all(c, &temps, true)
+        self.after(c, &passed)
     }
 
     /// `__host(i, args...)`, in the preamble of a world's file (the call
@@ -2692,10 +2742,10 @@ impl FnGen {
             .map(|i| *owns as u64 >> i.min(63) & 1 == 1)
             .collect();
         let args: Vec<&At<Expr>> = args.to_vec();
-        let temps = self.args(c, &args, &owns)?;
+        let passed = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
         self.site(c, e)?;
-        self.drop_all(c, &temps, true)
+        self.after(c, &passed)
     }
 
     /// `x?`: the value in a Some or Ok, or return the None or Err.
@@ -2732,7 +2782,6 @@ impl FnGen {
             let message = self.local(reference(rt::ty::bytes));
             self.emit(I::LocalSet(message));
             self.unwind(c, 0)?;
-            self.settle_deferred(c);
             self.emit(I::LocalGet(message));
             self.emit(I::Call(rt::func::fail));
             self.emit(I::Unreachable);
@@ -3252,6 +3301,7 @@ impl FnGen {
         let mut changing = None;
         // As it resumes, the loop is under way: what it walks is known.
         let sites = self.can_suspend() && self.has_sites(c, iter);
+        let waits = self.can_suspend() && self.block_has_sites(c, body);
         self.resumable(c, sites, None, |f, c| {
             // `a..b` written here needs no Range.
             if let Expr::Range(from, to) = &iter.node {
@@ -3330,7 +3380,21 @@ impl FnGen {
                     let on = f.local(ValType::I32);
                     f.emit(I::I32Const(1));
                     f.emit(I::LocalSet(on));
-                    walked = Some(Walk { l, list, on });
+                    let noted = waits.then(|| {
+                        let walk = f.local(reference(rt::ty::walk));
+                        f.emit(I::LocalGet(l));
+                        f.emit(I::Call(rt::func::walk_on));
+                        f.emit(I::LocalSet(walk));
+                        walk
+                    });
+                    let owns = c.checker.affine(&ty);
+                    walked = Some(Walk {
+                        l,
+                        list,
+                        on,
+                        noted,
+                        owns,
+                    });
                 }
                 items = Some((a, array));
                 // An item that is a list may change where it is, and the
@@ -3371,13 +3435,7 @@ impl FnGen {
             match items {
                 Some((a, array)) => {
                     match changing {
-                        Some((l, list)) => {
-                            f.emit(I::LocalGet(l));
-                            f.emit(I::StructGet {
-                                struct_type_index: list,
-                                field_index: 1,
-                            });
-                        }
+                        Some((l, list)) => f.items_walked(walked, l, list, array),
                         None => f.emit(I::LocalGet(a)),
                     }
                     f.emit(I::LocalGet(i));
@@ -3422,6 +3480,57 @@ impl FnGen {
         self.close_frame(c)?;
         self.emit(I::I32Const(0));
         Ok(())
+    }
+
+    /// The array of the items of the list in local `l`, which a loop walks:
+    /// where they are now, unless another task changed the list since.
+    fn items_walked(&mut self, walk: Option<Walk>, l: u32, list: u32, array: u32) {
+        let noted = walk.and_then(|walk| walk.noted);
+        if let Some(noted) = noted {
+            let was = |f: &mut FnGen| {
+                f.emit(I::LocalGet(noted));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::walk,
+                    field_index: WALK_WAS,
+                });
+            };
+            was(self);
+            self.emit(I::RefIsNull);
+            self.emit(I::I32Eqz);
+            self.open(I::If(BlockType::Result(reference(array))));
+            was(self);
+            self.emit(I::RefCastNullable(HeapType::Concrete(array)));
+            self.emit(I::Else);
+        }
+        self.emit(I::LocalGet(l));
+        self.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        if noted.is_some() {
+            self.close();
+        }
+    }
+
+    /// Run `code` with each number from 0 up to what `end` pushes in the
+    /// local `i`.
+    pub(super) fn each(&mut self, i: u32, end: impl FnOnce(&mut FnGen), code: impl FnOnce(&mut FnGen)) {
+        self.emit(I::I32Const(0));
+        self.emit(I::LocalSet(i));
+        let done = self.open(I::Block(BlockType::Empty));
+        let top = self.open(I::Loop(BlockType::Empty));
+        self.emit(I::LocalGet(i));
+        end(self);
+        self.emit(I::I32GeU);
+        self.br_if(done);
+        code(self);
+        self.emit(I::LocalGet(i));
+        self.emit(I::I32Const(1));
+        self.emit(I::I32Add);
+        self.emit(I::LocalSet(i));
+        self.br(top);
+        self.close();
+        self.close();
     }
 
     /// `op` on the two values on the stack, of types `ty` and (the right,
@@ -3644,26 +3753,25 @@ impl FnGen {
         }
         // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
-        let temps = self.args(c, args, &owns)?;
+        let passed = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
         self.site(c, e)?;
-        self.drop_all(c, &temps, true)
+        self.after(c, &passed)
     }
 
     /// Push the values of `args` for a call, as the interpreter's
     /// `args_for`: moved into the parameters `own` marks, lent to the
-    /// rest. Returns the locals holding resources made just to be lent,
-    /// for the caller to drop (with [`drop_all`](Self::drop_all)) once the
-    /// call returns. What is taken or made for the call so far drops if a
+    /// rest. Returns what to give up once the call returns (with
+    /// [`after`](Self::after)). What is taken or made for the call so far drops if a
     /// later argument leaves (with `?`, `return` or `break`).
-    fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
+    fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Passed, String> {
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
         let late: Vec<bool> = args.iter().map(|arg| changes_late(arg, args)).collect();
         if !tys.iter().any(|ty| c.checker.affine(ty)) && !late.contains(&true) {
             for arg in args {
                 self.expr(c, arg)?;
             }
-            return Ok(Vec::new());
+            return Ok(Passed::default());
         }
         // The items to change where they are.
         let mut changing = Vec::new();
@@ -3689,9 +3797,20 @@ impl FnGen {
                 if !own {
                     temps.push((local, ty.clone()));
                 }
+            } else if !late[i] {
+                result = self.lend(c, arg, local, ty);
+                if result.is_err() {
+                    break;
+                }
             }
         }
         self.frames.pop();
+        let at = self.frames.len();
+        let lent = self
+            .lends
+            .extract_if(.., |(frame, _)| *frame == at)
+            .map(|(_, lent)| lent)
+            .collect();
         result?;
         for (i, steps) in changing {
             self.again(c, &steps)?;
@@ -3700,7 +3819,7 @@ impl FnGen {
         for local in locals {
             self.emit(I::LocalGet(local));
         }
-        Ok(temps)
+        Ok(Passed { lent, temps })
     }
 
     /// Push the item `e` of a list, which is to change where it is. Gives

@@ -1,0 +1,103 @@
+top cleared
+still a
+closing a
+then a loop
+at b
+drawer cleared
+still b
+at c
+still c
+closing b
+closing c
+end
+---
+changed
+closing a
+["a", "b", "b"]
+took Some(File { name: "b" })
+closing b
+["b", ""]
+end
+---
+closing a
+a with b
+closing b
+b c
+closing c
+c d
+desk 2
+closing e
+e of 2
+end
+desk 1
+closing d
+desk 3
+closing f
+---
+replaced
+closing a
+a
+had b
+closing b
+had c
+closing c
+had d
+closing d
+closing e
+None
+round f
+closing f
+closing g0
+end
+closing g1
+---
+a at 1
+popped 4
+b at 1
+a at 2
+b at 2
+a at 3
+b at 3
+b at 4
+[9]
+[9, 10]
+---
+error: push: the list cannot change while a loop walks it
+---
+error: push: the list cannot change while a loop walks it
+---
+row [1]
+row [2]
+row [3]
+[[1], [2, 20], [3, 30], [4]]
+---
+x 10
+key a
+a is 1
+x 20
+key b
+b is 2
+x 30
+key c
+c is 3
+[1, 2, 3, 4] Map { "e": 5 }
+---
+popped c
+at a
+at A
+at b
+walked to b
+closing a
+closing c
+walked to c
+at A
+at b
+closing A
+closing b
+walked to 
+end
+closing d
+---
+used bad
+closing bad
+error: assert: it would not close

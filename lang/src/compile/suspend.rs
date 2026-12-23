@@ -866,7 +866,7 @@ const TASK_F: u32 = 5;
 const TASK_LEFT: u32 = 7;
 const TASK_RESULTS: u32 = 8;
 const TASK_FAILED: u32 = 9;
-pub(super) const TASK_MEMORY: u32 = 12;
+pub(super) const TASK_MEMORY: u32 = 10;
 
 /// Set the field `field` of the task in local `task` to what `value` pushes.
 fn set_field(g: &mut FnGen, task: u32, field: u32, value: impl FnOnce(&mut FnGen)) {
