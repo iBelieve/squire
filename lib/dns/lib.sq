@@ -1,0 +1,236 @@
+// DNS lookups of IPv4 addresses (RFC 1035): the query to send to a server,
+// and what its reply says. The program does the sending and receiving, over
+// UDP.
+//
+// Anyone can send a datagram, so a reply counts only if it answers the query:
+// it has the same ID, which has to be random, and the same question. Of its
+// addresses, only those of the name asked count, or of one it is an alias of.
+
+/// What a message starts with.
+record Header be {
+    id: U16 at 0
+    flags: U16 at 2
+    questions: U16 at 4
+    answers: U16 at 6
+    /// Records that say who else to ask. None are read.
+    others: U32 at 8
+}
+
+/// What follows a record's name. Its data is after that.
+record Start be {
+    kind: U16 at 0
+    class_: U16 at 2
+    /// For how many seconds it may be kept.
+    keep: U32 at 4
+    size: U16 at 8
+}
+
+let HEADER = 12
+let START = 10
+
+let IS_REPLY = u16(0x8000)
+let IS_CUT = u16(0x0200)
+/// The client wants the server to ask others.
+let ASK_OTHERS = u16(0x0100)
+let ERROR = u16(0x000f)
+let NO_SUCH_NAME = u16(3)
+
+let ADDRESS = u16(1)
+let ALIAS = u16(5)
+let INTERNET = u16(1)
+
+/// A length with both of these bits is a pointer to the rest of the name.
+let POINTER = u8(0xc0)
+
+/// The query for `name`'s addresses, with the random `id`.
+pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
+    let labels = name.split(".")
+    if name.byte_len() > 253 || labels.iter().any(fn(l) { l.byte_len() == 0 || l.byte_len() > 63 }) {
+        return Err("{name} is not a name that DNS can have")
+    }
+    let message = Header { id, flags: ASK_OTHERS, questions: 1, answers: 0, others: 0 }.to_bytes()
+    Ok(message + question(labels))
+}
+
+fn question(labels: List<Str>) -> Bytes {
+    var out = bytes(0)
+    for label in labels {
+        out.push(u8(label.byte_len()))
+        out.push_bytes(bytes(label))
+    }
+    out + bytes([0, 0, 1, 0, 1])
+}
+
+/// The addresses, 4 bytes each, that `reply` gives for the query for `name`
+/// with this `id`. None if it is no reply to that, or damaged: the real one
+/// may still come. An error if the server says that the lookup failed.
+pub fn addresses(reply: Bytes, id: U16, name: Str) -> Result<Option<List<Bytes>>, Str> {
+    let Some(header) = header_of(reply, id) else { return Ok(None) }
+    let reader = Reader { message: reply, at: HEADER }
+    if !reader.is_past(name) {
+        return Ok(None)
+    }
+    if header.flags & ERROR == NO_SUCH_NAME {
+        return Err("{name} does not exist (DNS)")
+    }
+    if header.flags & (ERROR | IS_CUT) != 0 {
+        return Err("the DNS server failed to look up {name} (error {header.flags & ERROR})")
+    }
+    match reader.addresses(name, int(header.answers)) {
+        Some(found) if found.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
+        found => Ok(found),
+    }
+}
+
+/// The header of `reply`, if it is a reply to one query, with this `id`.
+fn header_of(reply: Bytes, id: U16) -> Option<Header> {
+    let header = Header.from_bytes(reply, 0).ok()?
+    if header.id == id && header.flags & IS_REPLY != 0 && header.questions == 1 { Some(header) } else { None }
+}
+
+/// Reads a message from `at` on. Each of its functions gives None if the
+/// message ends too soon.
+class Reader {
+    message: Bytes,
+    var at: Int,
+    invariant at >= 0
+}
+
+/// Take the question, and say whether it is the one for `name`'s addresses.
+fn Reader.is_past(self, name: Str) -> Bool {
+    let asked = self.name()
+    asked == Some(lower(name)) && self.take(4) == Some(bytes([0, 1, 0, 1]))
+}
+
+fn Reader.take(self, count: Int) -> Option<Bytes>
+    requires count >= 0
+{
+    let end = self.at + count
+    if end > self.message.len() {
+        return None
+    }
+    let taken = self.message[self.at..end]
+    self.at = end
+    Some(taken)
+}
+
+/// A name, in lower case.
+fn Reader.name(self) -> Option<Str> {
+    var labels: List<Str> = []
+    // Where to go on after the name, once a pointer has led elsewhere.
+    var after: Option<Int> = None
+    while true {
+        let start = self.at
+        let size = self.take(1)?[0]
+        if size == 0 {
+            self.at = after.unwrap_or(self.at)
+            return Some(labels.join("."))
+        }
+        if size & POINTER == POINTER {
+            let target = int(size & 0x3f) * 256 + int(self.take(1)?[0])
+            // One that did not point back could go around for ever.
+            if target >= start {
+                return None
+            }
+            after = Some(after.unwrap_or(self.at))
+            self.at = target
+        } else {
+            labels.push(lower(self.take(int(size))?.utf8()?))
+        }
+        if labels.len() > 127 {
+            return None
+        }
+    }
+}
+
+/// The addresses of `name` in the next `count` records.
+fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
+    var names = [lower(name)]
+    var found: List<Bytes> = []
+    for _ in 0..count {
+        let owner = self.name()?
+        let start = Start.from_bytes(self.take(START)?, 0).ok()?
+        let end = self.at + int(start.size)
+        if start.class_ == INTERNET && names.contains(owner) {
+            if start.kind == ADDRESS && start.size == 4 {
+                found.push(self.take(4)?)
+            } else if start.kind == ALIAS {
+                names.push(self.name()?)
+            }
+        }
+        if end > self.message.len() {
+            return None
+        }
+        self.at = end
+    }
+    Some(found)
+}
+
+/// `text` with its ASCII letters in lower case.
+fn lower(text: Str) -> Str {
+    let out = StrBuilder()
+    for c in text {
+        out.push_char(c.to_ascii_lowercase())
+    }
+    out.to_str()
+}
+
+// A reply to the query with ID 7 for `name`, with these flags besides those
+// of every reply, and these records.
+fn reply(name: Str, flags: Int, records: List<Bytes>) -> Bytes {
+    var out = Header { id: 7, flags: u16(0x8180 | flags), questions: 1, answers: u16(records.len()), others: 0 }.to_bytes()
+    out.push_bytes(question(name.split(".")))
+    for one in records {
+        out.push_bytes(one)
+    }
+    out
+}
+
+// A record of the name at `at` in the message.
+fn record_of(at: Int, kind: U16, data: Bytes) -> Bytes {
+    let start = Start { kind, class_: INTERNET, keep: 60, size: u16(data.len()) }
+    bytes([0xc0, u8(at)]) + start.to_bytes() + data
+}
+
+test "a query asks for a name's addresses" {
+    assert_eq(query(0x1234, "a.test")?.hex(), "123401000001000000000000" + "0161047465737400" + "00010001")
+    for name in ["", "a..b", "a.", "{bytes(64).hex()}.test"] {
+        assert_eq(query(1, name), Err("{name} is not a name that DNS can have"))
+    }
+}
+
+test "addresses are those of the name, or of what it is an alias of" {
+    let one = bytes([10, 0, 0, 1])
+    let two = bytes([10, 0, 0, 2])
+    let plain = reply("A.test", 0, [record_of(12, ADDRESS, one), record_of(12, ADDRESS, two)])
+    assert_eq(addresses(plain, 7, "a.Test"), Ok(Some([one, two])))
+    // `a.test` is an alias of `b.test`, whose name is at 36 and ends in a
+    // pointer to `test`. What is said of `test` itself, at 14, does not count.
+    let alias = record_of(12, ALIAS, bytes([1, 98, 0xc0, 14]))
+    let through = reply("a.test", 0, [alias, record_of(14, ADDRESS, one), record_of(36, ADDRESS, two)])
+    assert_eq(addresses(through, 7, "a.test"), Ok(Some([two])))
+}
+
+test "a reply to something else does not count" {
+    let good = reply("a.test", 0, [record_of(12, ADDRESS, bytes(4))])
+    assert_eq(addresses(good, 8, "a.test"), Ok(None))
+    assert_eq(addresses(good, 7, "b.test"), Ok(None))
+    assert_eq(addresses(query(7, "a.test")?, 7, "a.test"), Ok(None))
+    // Nor does one that is cut anywhere, or whose names go around in circles.
+    for size in 0..good.len() {
+        assert_eq(addresses(good[0..size], 7, "a.test"), Ok(None))
+    }
+    let circle = reply("a.test", 0, [bytes([0xc0, 24]) + bytes(20)])
+    assert_eq(addresses(circle, 7, "a.test"), Ok(None))
+}
+
+test "a lookup can fail" {
+    for (flags, why) in [
+        (3, "a.test does not exist (DNS)"),
+        (2, "the DNS server failed to look up a.test (error 2)"),
+        (0x200, "the DNS server failed to look up a.test (error 0)"),
+        (0, "a.test has no IPv4 address (DNS)"),
+    ] {
+        assert_eq(addresses(reply("a.test", flags, []), 7, "a.test"), Err(why))
+    }
+}

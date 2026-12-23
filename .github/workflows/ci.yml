@@ -55,8 +55,68 @@ jobs:
         if: github.ref == 'refs/heads/master'
         run: tools/prune-target.sh prune
 
+  # The tests of the host tools and of the apps' crates, split over a few
+  # runners: each builds all of them and runs its share. Master's ruleset
+  # requires each part by its name.
   test:
-    name: unit tests
+    name: unit tests (${{ matrix.part }} of 3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The parts build the same, so they share a cache: the first saves
+          # it.
+          save-if: ${{ github.ref == 'refs/heads/master' && matrix.part == 1 }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master' && matrix.part == 1
+        run: tools/prune-target.sh mark
+      # cargo-nextest runs every crate's tests at once, rather than one
+      # test binary after another: the language's and the store's slowest
+      # tests take most of a minute each, and ran one after the other. It
+      # also splits them into parts.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Install mtools and dosfstools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools
+      - name: Install SQLite for the tests
+        # Its answers change from version to version.
+        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
+      - name: Keep the tests' disks in memory
+        # They write thousands of disk images to this folder for the tools
+        # that check them, and mostly waited for the runner's disk.
+        run: |
+          mkdir -p target/tmp
+          sudo mount -t tmpfs -o size=8g,mode=1777 tmpfs target/tmp
+      - name: host tools and apps
+        # The tests of disks and file systems check them with e2fsprogs and
+        # fdisk (on the runner), mtools and dosfstools, and those of
+        # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
+        # with Linux, through sudo.
+        env:
+          SQUIRE_REQUIRE_JUDGES: 1
+        run: >
+          cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
+          --partition slice:${{ matrix.part }}/3
+      - name: doc tests
+        # nextest does not run them.
+        if: matrix.part == 1
+        run: cargo test --doc --workspace --exclude squire-kernel
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master' && matrix.part == 1
+        run: |
+          sudo umount target/tmp
+          tools/prune-target.sh prune
+
+  test-squire:
+    name: unit tests (kernel and Squire code)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -69,33 +129,9 @@ jobs:
       - name: kernel library
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
-      # cargo-nextest runs every crate's tests at once, rather than one
-      # test binary after another: the language's and the store's slowest
-      # tests take minutes each, and ran one after the other.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: Install mtools and dosfstools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mtools dosfstools
-      - name: Install SQLite for the tests
-        # Its answers change from version to version.
-        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
-      - name: host tools and apps
-        # The tests of disks and file systems check them with e2fsprogs and
-        # fdisk (on the runner), mtools and dosfstools, and those of
-        # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
-        # with Linux, through sudo.
-        env:
-          SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
         run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
-      - name: doc tests
-        # nextest does not run them.
-        run: cargo test --doc --workspace --exclude squire-kernel
       - name: Prune old builds from the cache
         if: github.ref == 'refs/heads/master'
         run: tools/prune-target.sh prune

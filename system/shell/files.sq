@@ -1,8 +1,8 @@
 // The commands that browse and edit storage, in the shell's folder. Each
 // returns the lines to print.
 use @/args/{number, one}
-use @/date/date_and_time
 use @/place/Place
+use dates/date_and_time
 use terminal/{pad_end, pad_start, text_lines}
 
 // The most bytes `cat` prints. The serial port is for ASCII, so any other
