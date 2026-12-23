@@ -1,10 +1,13 @@
 // What the names in an expression are, and how its comparisons compare: from
 // the parser's trees to code.
-use @/code/{Arm, Code, Rule}
+use @/code/{Arm, Code, Rule, Sub}
 use @/functions/Function
 use @/number/LEAST
 use @/parser/{Expr, Quotes}
-use @/schema/Table
+use @/plan/{Needs, Query, Scope}
+use @/schema/{Relation, Table}
+use @/scope/Named
+use @/select/{Common, Select}
 use @/value/{Affinity, Collation, Value, lower, same_name}
 
 pub enum Kind { Average, Count, Concat, Max, Min, Sum, Total }
@@ -16,6 +19,14 @@ pub record Aggregate {
     arguments: List<Code>,
     distinct: Bool,
     collation: Collation,
+    /// Which rows it is of, if not all.
+    filter: Option<Code>,
+}
+
+/// Whether it is a max() or a min(), which choose the row that columns
+/// outside aggregates are of.
+pub fn Aggregate.chooses(self) -> Bool {
+    self.kind == .Max || self.kind == .Min
 }
 
 /// Code, and what comparing it goes by.
@@ -34,21 +45,21 @@ pub fn Bound.collation(self) -> Collation {
 }
 
 /// How `left` and `right` compare.
-fn rule(left: Bound, right: Bound) -> Rule {
-    let is_number = fn(b: Bound) { b.affinity.unwrap_or(.Blob).is_numeric() }
+pub fn rule(left: Bound, right: Bound) -> Rule {
+    let (a, b) = (left.affinity, right.affinity)
     // A number and what is none compare as numbers. Text and what has no
     // affinity compare as text.
-    let turned = fn(side: Bound, other: Bound) -> Affinity {
-        if is_number(other) && !is_number(side) {
-            .Numeric
-        } else if other.affinity == Some(.Text) && side.affinity == None {
-            .Text
-        } else {
-            .Blob
-        }
+    let affinity: Affinity = if a.unwrap_or(.Blob).is_numeric() || b.unwrap_or(.Blob).is_numeric() {
+        .Numeric
+    } else if a is None {
+        b.unwrap_or(.Blob)
+    } else if b is None {
+        a.unwrap_or(.Blob)
+    } else {
+        .Blob
     }
     let collation = first_of([left.explicit, right.explicit, left.column, right.column]).unwrap_or(.Binary)
-    Rule { left: turned(left, right), right: turned(right, left), collation }
+    Rule { affinity, collation }
 }
 
 /// The first of `all` that is one.
@@ -61,10 +72,16 @@ fn first_of<T>(all: List<Option<T>>) -> Option<T> {
     None
 }
 
-/// Code for expressions about `table`, which the query calls `name`.
+/// Code for the expressions of a query, or about a row.
 pub class Binder {
-    table: Table,
-    name: Str,
+    /// The tables that names are looked for in, and the query around this
+    /// one, which comes after them.
+    sources: List<Named>,
+    outer: Option<Binder>,
+    /// How many there are around this one.
+    level: Int,
+    /// The tables of the WITHs around it.
+    scope: Option<Scope>,
     given: Given,
     /// Whether `excluded` is a row that an INSERT could not add.
     with_excluded: Bool,
@@ -82,8 +99,13 @@ pub class Binder {
     /// Whether there can be aggregates here, and those there were.
     var with_aggregates: Bool,
     var aggregates: List<Aggregate>,
-    /// How many of a row's values are needed.
-    var most: Int,
+    /// The last table that was in what was bound, or -1.
+    var highest: Int,
+    /// Whether there was a column of this query, and of one around it.
+    var local: Bool,
+    var reaches: Bool,
+    /// Whether there was a function or a query.
+    var complex: Bool,
     /// The columns that were in it; the number after the last is the rowid's.
     var uses: Set<Int>,
 }
@@ -91,15 +113,108 @@ pub class Binder {
 /// What a statement is given: the values of its parameters, and the time.
 pub class Given {
     values: List<Value>,
-    /// Or why it is not known, for what needs it.
-    now: Result<Int, Str>,
+    clock: Clock,
+    /// Whether a query can be in an expression.
+    with_queries: Bool,
+    /// Gives the table or the view with a name.
+    find: fn(Str) -> Result<Relation, Str>,
+    /// Gets the roots of the tables that the queries read.
+    reads: Reads,
+    /// The tables of its own WITH, if it is not a SELECT.
+    with: List<Common>,
+    /// The views that are being read.
+    var views: List<Str>,
+}
+
+/// For expressions that can have no parameters or queries.
+pub fn Given.alone(clock: Clock) -> Given {
+    Given {
+        values: [],
+        clock: clock,
+        with_queries: false,
+        find: fn(name) { Err("no such table: {name}") },
+        reads: Reads(),
+        with: [],
+        views: [],
+    }
+}
+
+pub class Reads {
+    var roots: Set<Int>,
+    /// About how much memory the plan of the statement takes.
+    var planned: Int,
+    /// How deep the part being planned is in it: how many expressions and
+    /// queries it is in.
+    var depth: Int,
+}
+
+/// The most of that, with `QUERY` for each query. Planning and running what
+/// is in something else takes some of the stack.
+const MAX_DEPTH = 1000
+pub const QUERY = 8
+
+/// Go into `levels` more of them, until `Reads.leave`.
+pub fn Reads.enter(self, levels: Int) -> Result<Nil, Str> {
+    if self.depth + levels > MAX_DEPTH {
+        return Err("too many queries in each other, with those of views and WITH")
+    }
+    self.depth += levels
+    Ok(nil)
+}
+
+pub fn Reads.leave(self, levels: Int) -> Nil {
+    self.depth -= levels
+}
+
+/// The most memory for `planned`. A SELECT in WITH can use the one before it more
+/// than once, and so on: that soon takes all there is.
+const MOST_PLANNED = 8388608
+
+pub fn Reads.plan(self, size: Int) -> Result<Nil, Str> {
+    self.planned += size
+    if self.planned > MOST_PLANNED {
+        Err("the statement is too big, with its views and WITH as often as they are used")
+    } else {
+        Ok(nil)
+    }
+}
+
+pub fn Reads.new() -> Reads {
+    Reads { roots: Set(), planned: 0, depth: 0 }
+}
+
+/// The time, which stays the same for all of a statement.
+pub class Clock {
+    read: fn() -> Result<Int, Str>,
+    /// What it was, or why it is not known.
+    var time: Option<Result<Int, Str>>,
+}
+
+pub fn Clock.new(read: fn() -> Result<Int, Str>) -> Clock {
+    Clock { read: read, time: None }
+}
+
+fn Clock.now(self) -> Result<Int, Str> {
+    if let Some(time) = self.time {
+        return time
+    }
+    let time = (self.read)()
+    self.time = Some(time)
+    time
 }
 
 /// To bind expressions about a row of `table`, without aggregates.
 pub fn Binder.new(table: Table, name: Str, given: Given) -> Binder {
+    Binder { sources: [Named(table, name)], ..Binder.empty(given) }
+}
+
+/// To bind expressions about nothing.
+pub fn Binder.empty(given: Given) -> Binder {
     Binder {
-        table: table,
-        name: name,
+        sources: [],
+        outer: None,
+        level: 0,
+        scope: Scope.of(given.with, None, None),
         given: given,
         with_excluded: false,
         with_time: true,
@@ -109,16 +224,30 @@ pub fn Binder.new(table: Table, name: Str, given: Given) -> Binder {
         with_aliases: false,
         with_aggregates: false,
         aggregates: [],
-        most: 0,
+        highest: -1,
+        local: false,
+        reaches: false,
+        complex: false,
         uses: Set(),
     }
 }
 
-fn plain(code: Code, explicit: Option<Collation>) -> Bound {
+pub fn plain(code: Code, explicit: Option<Collation>) -> Bound {
     Bound { code, affinity: None, explicit, column: None }
 }
 
 pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
+    // The values of an INSERT can be many, but are never planned twice.
+    if !(expr is .Constant(_) | .Parameter(_)) {
+        self.given.reads.plan(80)?
+    }
+    self.given.reads.enter(1)?
+    let bound = self.bind_inside(expr)
+    self.given.reads.leave(1)
+    bound
+}
+
+fn Binder.bind_inside(self, expr: Expr) -> Result<Bound, Str> {
     match expr {
         .Constant(value) => Ok(plain(.Constant(value), None)),
         .Parameter(n) => match self.given.values.get(n - 1) {
@@ -126,7 +255,7 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             None => Err("there can be no parameters here"),
         },
         .Now(_) if !self.with_time => Err("non-deterministic functions prohibited in index expressions"),
-        .Now(moment) => Ok(plain(.Constant(.Text(moment.text(self.given.now?))), None)),
+        .Now(moment) => Ok(plain(.Constant(.Text(moment.text(self.given.clock.now()?))), None)),
         .Name { table, name, quotes } => self.column(table, name, quotes),
         .Unary { op, of } => {
             let bound = self.bind(of)?
@@ -176,6 +305,17 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             let rule = rule(left: value, right: plain(.Constant(.Null), None))
             Ok(plain(.In { of: value.code, items: codes, rule }, value.explicit))
         }
+        .InQuery { of, select } => {
+            let value = self.bind(of)?
+            let sub = self.sub(select, .Members)?
+            let column = sub.query.last[0]
+            Ok(plain(.InQuery { of: value.code, sub, rule: rule(left: value, right: column) }, value.explicit))
+        }
+        .Query(select) => {
+            let sub = self.sub(select, .First)?
+            Ok(Bound { code: .Query(sub), affinity: sub.query.last[0].affinity, explicit: None, column: None })
+        }
+        .Exists(select) => Ok(plain(.Exists(self.query_in(select, .First)?), None)),
         .Case { base, arms, other } => self.case(base, arms, other),
         .Cast { of, name } => {
             let bound = self.bind(of)?
@@ -186,8 +326,24 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             let bound = self.bind(of)?
             Ok(Bound { code: self.marked(bound.code), explicit: Some(Collation.named(name)?), ..bound })
         }
-        .Call { name, arguments, distinct, all } => self.call(name, arguments, distinct, all),
+        .Call { name, arguments, distinct, all, filter } => self.call(name, arguments, distinct, all, filter),
     }
+}
+
+/// The query `select`, which has to give one column.
+fn Binder.sub(self, select: Select, needs: Needs) -> Result<Sub, Str> {
+    let sub = self.query_in(select, needs)?
+    let count = sub.query.names.len()
+    if count == 1 { Ok(sub) } else { Err("sub-select returns {count} columns - expected 1") }
+}
+
+/// The query `select`, which is in an expression.
+fn Binder.query_in(self, select: Select, needs: Needs) -> Result<Sub, Str> {
+    if !self.given.with_queries {
+        return Err("subqueries prohibited here")
+    }
+    self.complex = true
+    Ok(Sub { query: Query(select, self.given, Some(self), self.scope, needs)?, value: None, all: None })
 }
 
 /// `code`, for something that gives the same but is written in another way.
@@ -197,7 +353,7 @@ fn Binder.marked(self, code: Code) -> Code {
 
 /// Whether `expr` is true, if a number in it says so and the rest of it does
 /// not matter.
-fn Binder.decided(self, expr: Expr) -> Option<Bool> {
+pub fn Binder.decided(self, expr: Expr) -> Option<Bool> {
     match expr {
         // SQLite only looks at integers of 32 bits here.
         .Constant(.Integer(n)) if n >= 0 && n < 1 << 31 => Some(n != 0),
@@ -216,7 +372,7 @@ fn Binder.decided(self, expr: Expr) -> Option<Bool> {
 }
 
 /// What `expr` is if it is just `true` or `false`.
-fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
+pub fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
     match expr {
         .Name { table: None, name, quotes: .None } => self.truth_named(name),
         _ => None,
@@ -241,7 +397,7 @@ fn negated(code: Code) -> Code {
 
 /// What `name` is if it is `true` or `false`, and no column has that name.
 fn Binder.truth_named(self, name: Str) -> Option<Bool> {
-    if self.table.column(name) != None {
+    if !(self.find(None, name) is Ok(None)) {
         return None
     }
     match lower(name) {
@@ -252,64 +408,51 @@ fn Binder.truth_named(self, name: Str) -> Option<Bool> {
 }
 
 fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<Bound, Str> {
+    if table is Some(_) && !self.with_rowid {
+        return Err(r#"the "." operator prohibited in index expressions"#)
+    }
+    if let Some(bound) = self.look(table, name)? {
+        return Ok(bound)
+    }
     let missing = match table {
         Some(t) => "no such column: {t}.{name}",
         None => "no such column: {name}",
     }
-    if let (true, "excluded") = (self.with_excluded, lower(table.unwrap_or(""))) {
-        return self.excluded(name)
-    }
-    if let Some(t) = table {
-        if !self.with_rowid {
-            return Err(r#"the "." operator prohibited in index expressions"#)
-        }
-        if !same_name(t, self.name) {
-            return Err(missing)
-        }
-    }
-    if let Some(i) = self.table.column(name) {
-        let column = self.table.columns[i]
-        if self.table.rowid_column != Some(i) {
-            self.most = max(self.most, column.place + 1)
-        }
-        let _ = self.uses.insert(if self.table.rowid_column == Some(i) { self.table.columns.len() } else { i })
-        return Ok(Bound {
-            code: .Column(i),
-            affinity: Some(column.affinity),
-            explicit: None,
-            column: Some(column.collation),
-        })
-    }
-    if self.with_rowid && self.table.is_rowid(name) {
-        let _ = self.uses.insert(self.table.columns.len())
-        let code = match self.table.rowid_column {
-            Some(i) => Code.Column(i),
-            None => Code.Rowid,
-        }
-        return Ok(Bound { code, affinity: Some(.Integer), explicit: None, column: Some(.Binary) })
-    }
-    if table != None {
-        return Err(missing)
-    }
-    if self.with_aliases {
-        if let Some(expr) = self.meant_by(name) {
-            return self.of_alias(expr)
-        }
-    }
     match quotes {
-        .Double => Ok(plain(.Constant(.Text(name)), None)),
-        .Other => Err(missing),
-        .None => match self.truth_named(name) {
+        .Double if table is None => Ok(plain(.Constant(.Text(name)), None)),
+        .None if table is None => match self.truth_named(name) {
             Some(b) => Ok(plain(.Constant(.Integer(if b { 1 } else { 0 })), None)),
             None => Err(missing),
         },
+        _ => Err(missing),
     }
+}
+
+/// What a name is of this query, or of one around it; None if it is nothing.
+fn Binder.look(self, table: Option<Str>, name: Str) -> Result<Option<Bound>, Str> {
+    if let Some(found) = self.find(table, name)? {
+        return Ok(Some(found.bound))
+    }
+    if let (true, "excluded") = (self.with_excluded, lower(table.unwrap_or(""))) {
+        return Ok(Some(self.excluded(name)?))
+    }
+    if self.with_aliases && table is None {
+        if let Some(expr) = self.meant_by(name) {
+            return Ok(Some(self.of_alias(expr)?))
+        }
+    }
+    let Some(outer) = self.outer else { return Ok(None) }
+    let Some(bound) = outer.look(table, name)? else { return Ok(None) }
+    self.reaches = true
+    Ok(Some(Bound { code: .Outer(bound.code), ..bound }))
 }
 
 /// The column `name` of the row that an INSERT could not add.
 fn Binder.excluded(self, name: Str) -> Result<Bound, Str> {
-    let columns = self.table.columns
-    match self.table.column(name) {
+    let table = self.sources[0].table
+    let columns = table.columns
+    self.local = true
+    match table.column(name) {
         Some(i) => Ok(Bound {
             code: .Other(i),
             affinity: Some(columns[i].affinity),
@@ -317,14 +460,14 @@ fn Binder.excluded(self, name: Str) -> Result<Bound, Str> {
             column: Some(columns[i].collation),
         }),
         // The rowid is after the columns.
-        None if self.table.is_rowid(name) =>
+        None if table.is_rowid(name) =>
             Ok(Bound { code: .Other(columns.len()), affinity: Some(.Integer), explicit: None, column: Some(.Binary) }),
         None => Err("no such column: excluded.{name}"),
     }
 }
 
 /// The expression that the query calls `name`.
-fn Binder.meant_by(self, name: Str) -> Option<Expr> {
+pub fn Binder.meant_by(self, name: Str) -> Option<Expr> {
     for (alias, expr) in self.aliases {
         if same_name(alias, name) {
             return Some(expr)
@@ -352,7 +495,7 @@ pub fn Binder.order_term(self, expr: Expr) -> Result<Bound, Str> {
     self.bind(expr)
 }
 
-fn Binder.all(self, exprs: List<Expr>) -> Result<List<Bound>, Str> {
+pub fn Binder.all(self, exprs: List<Expr>) -> Result<List<Bound>, Str> {
     var all = []
     for expr in exprs {
         all.push(self.bind(expr)?)
@@ -400,7 +543,8 @@ fn aggregate_named(name: Str, count: Int) -> Option<Kind> {
     }
 }
 
-fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool) -> Result<Bound, Str> {
+fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool, filter: Option<Expr>) -> Result<Bound, Str> {
+    self.complex = true
     let count = arguments.len()
     let wrong = Err("wrong number of arguments to function {name}()")
     if let Some(kind) = aggregate_named(name, count) {
@@ -412,7 +556,10 @@ fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool
         if !fitting {
             return wrong
         }
-        return self.aggregate(name, kind, arguments, distinct)
+        return self.aggregate(name, kind, arguments, distinct, filter, self.scope)
+    }
+    if filter is Some(_) {
+        return Err("FILTER may not be used with non-aggregate {name}()")
     }
     if all || distinct {
         return Err("{name}() takes no * or DISTINCT")
@@ -442,23 +589,47 @@ fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool
     Ok(plain(.Call { function, arguments: codes, collation: collation.unwrap_or(.Binary) }, explicit))
 }
 
-fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct: Bool) -> Result<Bound, Str> {
-    if !self.with_aggregates {
-        return Err("misuse of aggregate: {name}()")
-    }
+pub fn misused<T>(name: Str) -> Result<T, Str> {
+    Err("misuse of aggregate: {name}()")
+}
+
+/// An aggregate that is in this query, or in one in it, where the tables of
+/// `scope` are known.
+fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct: Bool, filter: Option<Expr>, scope: Option<Scope>) -> Result<Bound, Str> {
     if distinct && arguments.len() != 1 {
         return Err("DISTINCT aggregates must have exactly one argument")
     }
     // There can be none in another.
-    self.with_aggregates = false
-    let bounds = self.all(arguments)?
-    self.with_aggregates = true
+    let inside = Binder { with_aggregates: false, local: false, reaches: false, scope: scope, ..self }
+    let bounds = inside.all(arguments)?
+    let which = match filter {
+        Some(expr) => Some(inside.bind(expr)?.code),
+        None => None,
+    }
+    self.highest = max(self.highest, inside.highest)
+    if inside.reaches {
+        self.reaches = true
+        // One that is only about a query around this one is of that.
+        if let (false, Some(outer)) = (inside.local, self.outer) {
+            let bound = outer.aggregate(name, kind, arguments, distinct, filter, scope)?
+            return Ok(Bound { code: .Outer(bound.code), ..bound })
+        }
+    }
+    if !self.with_aggregates {
+        return misused(name)
+    }
+    self.local = self.local || inside.local
     let collation = if bounds.len() > 0 { bounds[0].collation() } else { Collation.Binary }
-    self.aggregates.push(Aggregate {
+    let new = Aggregate {
         kind,
         arguments: bounds.iter().map(fn(b) { b.code }).to_list(),
         distinct,
         collation,
-    })
-    Ok(plain(.Aggregate(self.aggregates.len() - 1), if bounds.len() > 0 { bounds[0].explicit } else { None }))
+        filter: which,
+    }
+    let known = list(0..self.aggregates.len()).iter().find(fn(i) { self.aggregates[i] == new })
+    if known is None {
+        self.aggregates.push(new)
+    }
+    Ok(plain(.Aggregate(known.unwrap_or(self.aggregates.len() - 1)), if bounds.len() > 0 { bounds[0].explicit } else { None }))
 }

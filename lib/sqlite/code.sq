@@ -3,15 +3,16 @@
 use @/functions/Function
 use @/number/LEAST
 use @/parser/Binary
-use @/record/Record
+use @/plan/Query
+use @/record/{Record, no_record}
+use @/room/{EACH, Room}
 use @/schema/Table
-use @/value/{Affinity, Collation, Value, joined, real, truth}
+use @/value/{Affinity, Collation, Value, joined, key_of, real, truth}
 
 /// How two values compare: what each is turned into first, and how text
 /// does.
 pub record Rule {
-    left: Affinity,
-    right: Affinity,
+    affinity: Affinity,
     collation: Collation,
 }
 
@@ -20,6 +21,17 @@ pub enum Code {
     /// A column of the table, by its number.
     Column(Int),
     Rowid,
+    /// A column of the row of the table `source` of a join, or its rowid.
+    Of { source: Int, column: Int },
+    RowidOf(Int),
+    /// What it is for the row of the query around this one.
+    Outer(Code),
+    /// The first row of a query, with one column; NULL without one.
+    Query(Sub),
+    /// Whether a query gives any row.
+    Exists(Sub),
+    /// Whether a query with one column gives it.
+    InQuery { of: Code, sub: Sub, rule: Rule },
     /// A column of the row that an INSERT could not add.
     Other(Int),
     /// What an aggregate of the query gave.
@@ -46,6 +58,31 @@ pub enum Code {
 
 pub record Arm { test: Code, rule: Rule, then: Code }
 
+/// A query in an expression, and what it gave if that is always the same.
+pub class Sub {
+    query: Query,
+    var value: Option<Value>,
+    var all: Option<Members>,
+}
+
+/// The values a query gave, as `key_of` has them, and whether NULL was one.
+record Members { keys: Set<Str>, count: Int, with_null: Bool }
+
+// Each is another place in the statement.
+impl Eq for Sub {
+    fn eq(self, other: Sub) -> Bool { self === other }
+}
+
+/// How the expressions of a query run others, and what is around it.
+pub class Around {
+    /// The row of the query that this one is in, if it is in one.
+    outer: Option<Row>,
+    /// Starts a query in the one with a row. Each call of what it gives is
+    /// for one more row of it.
+    start: fn(Query, Row) -> Result<fn() -> Result<Option<List<Value>>, Str>, Str>,
+    room: Room,
+}
+
 /// The row an expression is worked out for.
 pub class Row {
     table: Table,
@@ -59,21 +96,39 @@ pub class Row {
     aggregates: List<Value>,
     /// Whether there is one. If not, every column of it is NULL.
     exists: Bool,
+    /// Those of the tables of a join. Then the ones above mean nothing.
+    var joined: List<Row>,
+    /// Where it is, if a query can be in the expression.
+    around: Option<Around>,
 }
 
 pub fn Row.rowid(self) -> Value {
     if self.exists { .Integer(self.record.rowid()) } else { .Null }
 }
 
-/// The row of `table` in `record`.
-pub fn Row.new(table: Table, from: Record) -> Row {
-    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true }
+/// The row of `table` in `from`.
+pub fn Row.new(table: Table, from: Record, around: Option<Around> = None) -> Row {
+    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true, joined: [], around: around }
+}
+
+/// No row of `table`: all in it is NULL.
+pub fn Row.missing(table: Table) -> Row {
+    Row { exists: false, ..Row(table, no_record()) }
+}
+
+/// The row it is in, of the query around this one.
+fn Row.outer(self) -> Row {
+    self.around.and_then(fn(a) { a.outer }).expect("a query in another has a row around it")
 }
 
 /// Column `i`'s value.
 pub fn Row.column(self, i: Int) -> Result<Value, Str> {
     if let Some(values) = self.values {
-        return Ok(values[i])
+        return Ok(match values[i] {
+            // SQLite reads a column of a query as one of a table.
+            .Integer(n) if self.table.columns[i].affinity == .Real => .Real(float(n)),
+            _ => values[i],
+        })
     }
     if self.table.rowid_column == Some(i) {
         return Ok(self.rowid())
@@ -100,6 +155,12 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
         .Constant(value) => Ok(value),
         .Column(i) => row.column(i),
         .Rowid => Ok(row.rowid()),
+        .Of { source, column } => row.joined[source].column(column),
+        .RowidOf(source) => Ok(row.joined[source].rowid()),
+        .Outer(code) => code.of(row.outer()),
+        .Query(sub) => sub.first(row),
+        .Exists(sub) => sub.exists(row),
+        .InQuery { of, sub, rule } => sub.has(of.of(row)?, rule, row),
         .Other(i) => Ok(row.other[i]),
         .Aggregate(i) => Ok(row.aggregates[i]),
         .Math { op, left, right } => math(op, left: left.of(row)?, right: right.of(row)?),
@@ -141,6 +202,95 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
             function.call(values, collation)
         }
     }
+}
+
+/// The first row its query gives for `row`.
+fn Sub.first_row(self, row: Row) -> Result<Option<List<Value>>, Str> {
+    let around = row.around_it()?
+    let before = around.room.mark()
+    let next = (around.start)(self.query, row)?
+    let found = next()?
+    around.room.leave(before)
+    Ok(found)
+}
+
+fn Row.around_it(self) -> Result<Around, Str> {
+    self.around.ok_or("a query cannot be here")
+}
+
+/// `value`, which the query gave. It always does if it is not about the row
+/// around it.
+fn Sub.given(self, value: Value) -> Value {
+    if !self.query.reaches {
+        self.value = Some(value)
+    }
+    value
+}
+
+/// What its query gives first.
+fn Sub.first(self, row: Row) -> Result<Value, Str> {
+    if let Some(value) = self.value {
+        return Ok(value)
+    }
+    Ok(self.given(self.first_row(row)?.map(fn(values) { values[0] }).unwrap_or(.Null)))
+}
+
+/// Whether its query gives any row.
+fn Sub.exists(self, row: Row) -> Result<Value, Str> {
+    if let Some(value) = self.value {
+        return Ok(value)
+    }
+    Ok(self.given(truth(self.first_row(row)? is Some(_))))
+}
+
+/// Whether its query gives `value`.
+fn Sub.has(self, value: Value, rule: Rule, row: Row) -> Result<Value, Str> {
+    let members = match self.all {
+        Some(all) => all,
+        None => {
+            let around = row.around_it()?
+            let before = around.room.mark()
+            let all = self.members(row, around, rule)?
+            if self.query.reaches {
+                around.room.leave(before)
+            } else {
+                around.room.keep(before)
+                self.all = Some(all)
+            }
+            all
+        }
+    }
+    if members.count == 0 {
+        return Ok(truth(false))
+    }
+    if value.is_null() {
+        return Ok(.Null)
+    }
+    if members.keys.contains(key_of([value.with_affinity(rule.affinity)], [rule.collation])?) {
+        return Ok(truth(true))
+    }
+    Ok(if members.with_null { .Null } else { truth(false) })
+}
+
+/// All that its query gives.
+fn Sub.members(self, row: Row, around: Around, rule: Rule) -> Result<Members, Str> {
+    let next = (around.start)(self.query, row)?
+    var keys: Set<Str> = Set()
+    var count = 0
+    var with_null = false
+    while let Some(values) = next()? {
+        count += 1
+        if values[0].is_null() {
+            with_null = true
+            continue
+        }
+        let key = key_of([values[0].with_affinity(rule.affinity)], [rule.collation])?
+        if !keys.contains(key) {
+            around.room.take(key.byte_len() + EACH * 2)?
+            keys.insert(key)
+        }
+    }
+    Ok(Members { keys, count, with_null })
 }
 
 /// Whether `a` and `b` are true.
@@ -239,7 +389,10 @@ fn compare(op: Binary, left: Value, right: Value, rule: Rule) -> Value {
             _ => .Null,
         }
     }
-    let order = left.with_affinity(rule.left).compare(right.with_affinity(rule.right), rule.collation)
+    // Two numbers stay numbers, also where they are to compare as text.
+    let is_apart = rule.affinity == .Text && !(left is .Text(_)) && !(right is .Text(_))
+    let affinity = if is_apart { Affinity.Blob } else { rule.affinity }
+    let order = left.with_affinity(affinity).compare(right.with_affinity(affinity), rule.collation)
     truth(match op {
         .Unequal | .IsNot => order != 0,
         .Less => order < 0,

@@ -36,12 +36,14 @@ fn show(db: Database<Part>, text: Str) -> Result<Nil, Str> {
     if parts[0].starts_with("run ") {
         return db.run(parts[0].byte_slice(start: 4, end: parts[0].byte_len()))
     }
-    if !parts[0].starts_with("SELECT") && !parts[0].starts_with("\u{feff}SELECT") {
-        let changes = db.execute(parts[0], parameters)?
-        print("changes {changes} {db.last_rowid}")
-        return Ok(nil)
+    let rows = match db.query(parts[0], parameters) {
+        Err(why) if why == "only a SELECT gives rows: use execute" => {
+            let changes = db.execute(parts[0], parameters)?
+            print("changes {changes} {db.last_rowid}")
+            return Ok(nil)
+        }
+        other => other?,
     }
-    let rows = db.query(parts[0], parameters)?
     print("columns {rows.columns.join("|").replace(from: "\n", to: " ")}")
     while let Some(row) = rows.next()? {
         print("row {row.iter().map(shown).to_list().join(" ")}")

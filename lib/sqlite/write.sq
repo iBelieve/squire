@@ -2,7 +2,7 @@
 // those of its indexes, after what the constraints say was checked.
 use @/bind/{Binder, Given}
 use @/btree/Cursor
-use @/code/{Code, Row}
+use @/code/{Around, Code, Row}
 use @/file/{File, damaged}
 use @/number/{MOST, exact_int}
 use @/pages/Pages
@@ -79,6 +79,8 @@ pub class Target<F: File> {
     var failed: Option<Conflict>,
     /// Whether the types in the row under way were looked at.
     var typed: Bool,
+    /// For the queries in a statement.
+    var around: Option<Around>,
 }
 
 pub fn Target<F>.new(pages: Pages<F>, table: Table, given: Given) -> Result<Target<F>, Str> {
@@ -89,7 +91,7 @@ pub fn Target<F>.new(pages: Pages<F>, table: Table, given: Given) -> Result<Targ
         return Err("{why}: the table can only be read")
     }
     // These can have no parameters.
-    let alone = Given { values: [], now: given.now }
+    let alone = Given.alone(given.clock)
     var checks = []
     for (name, expr) in table.checks {
         let binder = Binder(table, table.name, alone)
@@ -138,6 +140,7 @@ pub fn Target<F>.new(pages: Pages<F>, table: Table, given: Given) -> Result<Targ
         changes: 0,
         failed: None,
         typed: false,
+        around: None,
     })
 }
 
@@ -651,7 +654,7 @@ pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Confli
     let Some(old) = self.load(given)? else { return Ok(nil) }
     // It can be written in another way: 'A' for 'a'.
     let id = self.id_of(old.values, old.rowid)
-    let before = Row { other: list(other), ..self.row(old.values, old.rowid) }
+    let before = Row { other: list(other), around: self.around, ..self.row(old.values, old.rowid) }
     if let Some(filter) = setter.filter {
         if !filter.holds(before, false)? {
             return Ok(nil)

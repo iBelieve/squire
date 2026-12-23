@@ -1,0 +1,261 @@
+// The tables that the names in a query are looked for in.
+use @/bind/{Binder, Bound}
+use @/code/Code
+use @/schema/{Table, is_schema}
+use @/select/Join
+use @/value/same_name
+
+/// A table that an expression can be about, and how the query has it.
+pub class Named {
+    table: Table,
+    /// Its own name, if the query gives it no other; "" for a query without
+    /// a name.
+    name: Str,
+    aliased: Bool,
+    /// What its columns compare as, if it is a query.
+    bounds: Option<List<Bound>>,
+    /// What each column is of, if it is a join in parentheses.
+    origins: Option<List<Origin>>,
+    /// How it is joined to those before it, and the columns that have to be
+    /// the same there.
+    join: Join,
+    var using: List<Str>,
+    /// How many of a row's values are needed, from the first on.
+    var most: Int,
+}
+
+/// Where a column of a join in parentheses is from.
+pub record Origin {
+    table: Str,
+    name: Str,
+    /// Whether it is one of USING: the same column of more than one table.
+    merged: Bool,
+    /// Whether it is the table's rowid, which `*` leaves out.
+    rowid: Bool,
+}
+
+/// `table`, which a statement calls `name`.
+pub fn Named.new(table: Table, name: Str) -> Named {
+    Named {
+        table: table,
+        name: name,
+        aliased: !same_name(table.name, name),
+        bounds: None,
+        origins: None,
+        join: Join { left: false, right: false, natural: false },
+        using: [],
+        most: 0,
+    }
+}
+
+/// Whether `name.column` means a column of it.
+pub fn Named.is_called(self, name: Str) -> Bool {
+    same_name(self.name, name) || !self.aliased && is_schema(self.name) && is_schema(name)
+}
+
+fn Named.joins_by(self, column: Str) -> Bool {
+    self.using.iter().any(fn(u) { same_name(u, column) })
+}
+
+/// A column that a name is of, and the name it was given when the table was
+/// made.
+pub record Found { bound: Bound, name: Option<Str> }
+
+/// The columns a name could be so far.
+class Finding {
+    /// More than one is the same column of tables of a FULL JOIN.
+    var all: List<Found>,
+    /// How many there are, if that is not wrong.
+    var count: Int,
+    /// The table of the last one.
+    var source: Int,
+    /// The rowids it could be, if it is no column.
+    var rowids: List<Found>,
+}
+
+/// Add `found`, the column `name` of `source`, which is number `i`.
+fn Finding.add(self, source: Named, i: Int, name: Str, found: Found) -> Nil {
+    if self.count > 0 {
+        if !source.joins_by(name) || self.source == i {
+            self.all = []
+        } else if !source.join.right {
+            // The first is the same, or there where this one is not.
+            return
+        } else if !source.join.left {
+            self.all = []
+            self.count = 0
+        }
+    }
+    self.all.push(found)
+    self.count += 1
+    self.source = i
+}
+
+/// The column of this query's tables that `name` is, or None. `table` is the
+/// name of a table, if that was before it.
+pub fn Binder.find(self, table: Option<Str>, name: Str) -> Result<Option<Found>, Str> {
+    let finding = Finding { all: [], count: 0, source: -1, rowids: [] }
+    for (i, source) in self.sources.iter().enumerate() {
+        if let Some(origins) = source.origins {
+            self.find_joined(source, i: i, origins: origins, table: table, name: name, finding: finding)
+            continue
+        }
+        if let Some(t) = table {
+            if !source.is_called(t) {
+                continue
+            }
+        }
+        if let Some(j) = source.table.column(name) {
+            finding.add(source, i, name, self.field(i, j))
+        } else if finding.count == 0 && self.with_rowid && source.table.is_rowid(name) {
+            finding.rowids.push(self.rowid_field(i))
+        }
+    }
+    let all = if finding.count == 0 { finding.rowids } else { finding.all }
+    let count = if finding.count == 0 { finding.rowids.len() } else { finding.count }
+    if count == 0 {
+        return Ok(None)
+    }
+    if count > 1 && (finding.count == 0 || all.len() != count) {
+        let full = match table {
+            Some(t) => "{t}.{name}",
+            None => name,
+        }
+        return Err("ambiguous column name: {full}")
+    }
+    self.local = true
+    if count == 1 {
+        return Ok(Some(all[0]))
+    }
+    Ok(Some(Found { bound: merged(all.iter().map(fn(f) { f.bound }).to_list()), name: None }))
+}
+
+/// Add to `finding` what a name could be in table `i`, a join in parentheses
+/// whose columns are of `origins`.
+fn Binder.find_joined(self, source: Named, i: Int, origins: List<Origin>, table: Option<Str>, name: Str, finding: Finding) -> Nil {
+    let before = finding.count + finding.rowids.len()
+    for (j, origin) in origins.iter().enumerate() {
+        let is_it = match table {
+            Some(t) => !origin.merged && same_name(t, origin.table),
+            None => true,
+        }
+        if !is_it {
+            continue
+        }
+        if origin.rowid {
+            if finding.count == 0 && is_rowid_name(name) {
+                finding.rowids.push(self.field(i, j))
+            }
+        } else if same_name(origin.name, name) {
+            finding.add(source, i, name, self.field(i, j))
+            if origin.merged {
+                break
+            }
+        }
+    }
+    // By the name of the join itself, only one of its columns is found.
+    let is_called = source.name != "" && table.map(fn(t) { same_name(t, source.name) }).unwrap_or(false)
+    if is_called && finding.count + finding.rowids.len() == before {
+        if let Some(j) = source.table.column(name) {
+            finding.add(source, i, name, self.field(i, j: j))
+        }
+    }
+}
+
+fn is_rowid_name(name: Str) -> Bool {
+    same_name(name, "rowid") || same_name(name, "oid") || same_name(name, "_rowid_")
+}
+
+/// The first of `bounds` that is not NULL. It compares as the first does.
+pub fn merged(bounds: List<Bound>) -> Bound {
+    if bounds.len() == 1 {
+        return bounds[0]
+    }
+    Bound { code: .Coalesce(bounds.iter().map(fn(b) { b.code }).to_list()), ..bounds[0] }
+}
+
+/// Column `j` of table `i`.
+pub fn Binder.field(self, i: Int, j: Int) -> Found {
+    let source = self.sources[i]
+    let table = source.table
+    self.highest = max(self.highest, i)
+    if table.rowid_column == Some(j) {
+        self.uses.insert(table.columns.len())
+    } else {
+        source.most = max(source.most, table.columns[j].place + 1)
+        self.uses.insert(j)
+    }
+    let column = table.columns[j]
+    let code = if self.sources.len() == 1 { Code.Column(j) } else { Code.Of { source: i, column: j } }
+    let bound = match source.bounds {
+        Some(bounds) => Bound { code: code, explicit: None, ..bounds[j] },
+        None => Bound { code, affinity: Some(column.affinity), explicit: None, column: Some(column.collation) },
+    }
+    Found { bound, name: Some(column.name) }
+}
+
+/// The rowid of table `i`.
+pub fn Binder.rowid_field(self, i: Int) -> Found {
+    let table = self.sources[i].table
+    if let Some(j) = table.rowid_column {
+        return self.field(i, j)
+    }
+    self.highest = max(self.highest, i)
+    self.uses.insert(table.columns.len())
+    let code = if self.sources.len() == 1 { Code.Rowid } else { Code.RowidOf(i) }
+    Found { bound: Bound { code, affinity: Some(.Integer), explicit: None, column: Some(.Binary) }, name: Some("rowid") }
+}
+
+/// Whether each table before number `i` has the column `name`, the first of
+/// them, and those that are the same as it.
+fn Binder.columns_before(self, i: Int, name: Str) -> List<(Int, Int)> {
+    var all = []
+    for k in 0..i {
+        let source = self.sources[k]
+        let j = match source.origins {
+            Some(origins) => list(0..origins.len()).iter().find(fn(j) { !origins[j].rowid && same_name(origins[j].name, name) }),
+            None => source.table.column(name),
+        }
+        if let Some(column) = j {
+            all.push((k, column))
+        }
+    }
+    all
+}
+
+/// Work out which columns table `i` is joined by, if that is all that both
+/// have.
+pub fn Binder.join_naturally(self, i: Int) -> Nil {
+    let source = self.sources[i]
+    var names: List<Str> = []
+    for (j, column) in source.table.columns.iter().enumerate() {
+        let shown = match source.origins {
+            Some(origins) => !origins[j].rowid,
+            None => true,
+        }
+        if shown && self.columns_before(i, column.name).len() > 0 {
+            names.push(column.name)
+        }
+    }
+    source.using = names
+}
+
+/// What has to be the same for table `i` to be joined by its column `name`:
+/// what those before it have, and that.
+pub fn Binder.joined_by(self, i: Int, name: Str) -> Result<(Bound, Bound), Str> {
+    let source = self.sources[i]
+    let before = self.columns_before(i, name)
+    let (Some(j), Some((first, column))) = (source.table.column(name), before.first()) else {
+        return Err("cannot join using column {name} - column not present in both tables")
+    }
+    var left = [self.field(i: first, j: column).bound]
+    if self.sources.iter().any(fn(s) { s.join.right }) {
+        for (k, other) in before.iter().skip(1) {
+            if !self.sources[k].joins_by(name) {
+                return Err("ambiguous reference to {name} in USING()")
+            }
+            left.push(self.field(i: k, j: other).bound)
+        }
+    }
+    Ok((merged(left), self.field(i, j).bound))
+}
