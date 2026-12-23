@@ -408,6 +408,71 @@ impl Store {
         })
     }
 
+    /// Run `f` with the file `path` of `zone` that changes in place, which is
+    /// made if it is not there and `create`.
+    fn with_data<T>(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        create: bool,
+        f: impl FnOnce(&mut Store, ResourceAny) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.in_zone(zone, |s, folder| {
+            let folders = s.instance.squire_storage_files().folder();
+            let data = flat(folders.call_open_data(&mut s.store, folder, path, create))?;
+            let result = f(s, data);
+            s.drop(data)?;
+            result
+        })
+    }
+
+    /// Make the file `path`, which changes in place, if it is not there.
+    pub fn create_data(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.with_data(zone, path, true, |_, _| Ok(()))
+    }
+
+    /// The size of the file `path` that changes in place.
+    pub fn data_size(&mut self, zone: Zone, path: &str) -> Result<u64, String> {
+        self.with_data(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().data();
+            flat(all.call_size(&mut s.store, data))
+        })
+    }
+
+    /// The `count` bytes from byte `offset` of the file `path` that changes in
+    /// place, or fewer where it ends.
+    pub fn read_data(&mut self, zone: Zone, path: &str, offset: u64, count: u32) -> Result<Vec<u8>, String> {
+        self.with_data(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().data();
+            flat(all.call_read(&mut s.store, data, offset, count))
+        })
+    }
+
+    /// Write `new` in the file `path` that changes in place, from byte
+    /// `offset` on.
+    pub fn write_data(&mut self, zone: Zone, path: &str, offset: u64, new: &[u8]) -> Result<(), String> {
+        self.with_data(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().data();
+            flat(all.call_write(&mut s.store, data, offset, new))
+        })
+    }
+
+    /// Make the file `path` that changes in place `size` bytes long.
+    pub fn resize_data(&mut self, zone: Zone, path: &str, size: u64) -> Result<(), String> {
+        self.with_data(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().data();
+            flat(all.call_set_size(&mut s.store, data, size))
+        })
+    }
+
+    /// Make what was written to the file `path` durable.
+    pub fn flush_data(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.with_data(zone, path, false, |s, data| {
+            let all = s.instance.squire_storage_files().data();
+            flat(all.call_flush(&mut s.store, data))
+        })
+    }
+
     /// The labels of the file `path`.
     pub fn labels(&mut self, zone: Zone, path: &str) -> Result<Vec<String>, String> {
         self.with_file(zone, path, false, |s, file| {

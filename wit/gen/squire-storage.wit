@@ -37,6 +37,9 @@ interface files {
     size: u64,
     /// How many versions it has.
     versions: u32,
+    /// Whether it changes in place: then it has no versions, and
+    /// `open_data` opens it.
+    in-place: bool,
   }
 
   /// One version of a file.
@@ -62,6 +65,9 @@ interface files {
     /// The file `path` inside it, which has to exist, or is made empty if
     /// `create`.
     open-file: func(path: string, create: bool) -> result<file, string>;
+    /// The file `path` inside it that changes in place, which has to exist,
+    /// or is made empty if `create`.
+    open-data: func(path: string, create: bool) -> result<data, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
@@ -107,6 +113,27 @@ interface files {
     revert: func(number: u32) -> result<u32, string>;
     /// Its labels, such as "private" for the user's content.
     labels: func() -> result<list<string>, string>;
+  }
+
+  /// A file that changes in place, for a database: one that reads and
+  /// writes small parts of a large file, and that has its own way to keep
+  /// it whole. It has no versions, and nothing checks what is read. As a
+  /// File it cannot be opened, saved over or copied.
+  resource data {
+    /// Its size in bytes.
+    size: func() -> result<u64, string>;
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    read: func(offset: u64, count: u32) -> result<list<u8>, string>;
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    write: func(offset: u64, data: list<u8>) -> result<_, string>;
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    set-size: func(size: u64) -> result<_, string>;
+    /// Return once all that was written will survive a loss of power.
+    flush: func() -> result<_, string>;
   }
 }
 

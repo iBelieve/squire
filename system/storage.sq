@@ -35,6 +35,9 @@ interface Files {
         size: U64,
         /// How many versions it has.
         versions: U32,
+        /// Whether it changes in place: then it has no versions, and
+        /// `open_data` opens it.
+        in_place: Bool,
     }
 
     /// One version of a file.
@@ -65,6 +68,10 @@ interface Files {
     /// The file `path` inside it, which has to exist, or is made empty if
     /// `create`.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
+
+    /// The file `path` inside it that changes in place, which has to exist,
+    /// or is made empty if `create`.
+    fn Folder.open_data(self, path: Str, create: Bool) -> Result<Data, Str>
 
     /// Remove the file, or empty folder, `path`.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
@@ -120,6 +127,31 @@ interface Files {
 
     /// Its labels, such as "private" for the user's content.
     fn File.labels(self) -> Result<List<Str>, Str>
+
+    /// A file that changes in place, for a database: one that reads and
+    /// writes small parts of a large file, and that has its own way to keep
+    /// it whole. It has no versions, and nothing checks what is read. As a
+    /// File it cannot be opened, saved over or copied.
+    resource Data
+
+    /// Its size in bytes.
+    fn Data.size(self) -> Result<U64, Str>
+
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    fn Data.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    fn Data.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    fn Data.set_size(self, size: U64) -> Result<Nil, Str>
+
+    /// Return once all that was written will survive a loss of power.
+    fn Data.flush(self) -> Result<Nil, Str>
 }
 
 /// The zones: the system's storage, the user's content, and one private

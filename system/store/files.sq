@@ -1,5 +1,6 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, load, load_all}
+use @/data/is_data
 use @/place/Place
 use @/store/{PART, Store, TMP}
 use @/versions/{Saved, no_versions, parse}
@@ -13,6 +14,8 @@ pub enum Found {
     Folder,
     /// How many bytes its newest version has, and how many versions it has.
     File { size: Int, versions: Int },
+    /// A file that changes in place (data.sq), with this many bytes.
+    Data(Int),
 }
 
 /// What a folder has.
@@ -34,6 +37,9 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
 fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(.Folder)
+    }
+    if is_data(store, inode)? {
+        return Ok(.Data(inode.size))
     }
     let versions = listed(store, inode)?
     let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
@@ -69,6 +75,12 @@ fn folder<D: Disk>(store: Store<D>, path: Str) -> Result<Inode, Str> {
 
 /// The file at `place`.
 fn file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let there = any_file(store, place)?
+    if is_data(store, there)? { Err("that file changes in place, and has no versions") } else { Ok(there) }
+}
+
+/// The file at `place`, of either kind.
+pub fn any_file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     match store.find(place.path())? {
         Some(inode) => if inode.is_folder() { Err("that is a folder") } else { Ok(inode) },
         None => Err("there is no such file"),
@@ -92,9 +104,14 @@ pub fn create_file<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
 }
 
 fn make<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    store.volume.write(make_empty(store, place)?, 0, bytes(no_versions()))
+}
+
+/// Make the file `place`, with nothing in it but its zone's labels.
+pub fn make_empty<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
     let made = store.volume.create(folder(store, place.folder)?, place.entry)?
     store.volume.set_attribute(made, LABELS, bytes(place.zone.labels().join("\n")))?
-    store.volume.write(made, 0, bytes(no_versions()))
+    Ok(made)
 }
 
 /// The labels of the file `place`.

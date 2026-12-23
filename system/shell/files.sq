@@ -26,7 +26,10 @@ fn entry_line(entry: Entry) -> Str {
     }, 16)
     match entry.file {
         None => "{modified}  {entry.name}/",
-        Some(info) => "{modified}  {pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
+        Some(info) => {
+            let version = if info.in_place { "in place" } else { "v{info.versions}" }
+            "{modified}  {pad_end(entry.name, 24)} {size(info.size)}  {version}"
+        }
     }
 }
 
@@ -134,7 +137,7 @@ pub fn last_name(path: Str) -> Str {
 test "a folder's entries line up" {
     let folder = Entry { name: "apps", modified: None, file: None }
     assert_eq(entry_line(folder), "-                 apps/")
-    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), versions: u32(3) }) }
+    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), versions: u32(3), in_place: false }) }
     assert_eq(entry_line(file), "2027-01-15 08:00  readme.txt                     562 bytes  v3")
 }
 

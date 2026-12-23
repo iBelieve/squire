@@ -1,0 +1,80 @@
+// Files that change in place, for databases. What is in one is what it holds,
+// without versions or a hash, so a program can change a part of it.
+//
+// Where the file has a place on the disk already, a write goes straight
+// there. Where it has none, the write is a change like all others, which goes
+// through the file system's journal: so a crash never shows what the disk had
+// there before.
+use @/files/{any_file, make_empty}
+use @/place/Place
+use @/store/{PART, Store}
+use ext4/{Disk, Inode, MAX_READ}
+
+/// The extended attribute that says that a file is one.
+let IN_PLACE = "user.squire.in-place"
+
+/// Whether `file` changes in place.
+pub fn is_data<D: Disk>(store: Store<D>, file: Inode) -> Result<Bool, Str> {
+    Ok(store.volume.attributes(file)?.iter().any(fn(a) { a.name == IN_PLACE }))
+}
+
+/// Make the file `place`, empty.
+pub fn create_data<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() { store.volume.set_attribute(make_empty(store, place)?, IN_PLACE, bytes(0)) })
+}
+
+/// The file at `place`, which changes in place.
+fn data<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let there = any_file(store, place)?
+    if is_data(store, there)? { Ok(there) } else { Err("that file has versions, and does not change in place") }
+}
+
+pub fn data_size<D: Disk>(store: Store<D>, place: Place) -> Result<Int, Str> {
+    Ok(data(store, place)?.size)
+}
+
+/// The `count` bytes from byte `offset` of the file `place`, or fewer where
+/// it ends.
+pub fn read_data<D: Disk>(store: Store<D>, place: Place, offset: Int, count: Int) -> Result<Bytes, Str> {
+    store.volume.read(data(store, place)?, start: offset, count: count)
+}
+
+/// Write `new` in the file `place` from byte `offset` on.
+pub fn write_data<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes) -> Result<Nil, Str> {
+    let there = data(store, place)?
+    // Callers can send more than Bytes can hold here.
+    if new.len() > MAX_READ {
+        return Err("{new.len()} bytes are too many to write at once: at most 1 MiB")
+    }
+    if offset < 0 || offset > there.size - new.len() {
+        return Err("the file has {there.size} bytes, and not {new.len()} from byte {offset}")
+    }
+    var done = 0
+    while done < new.len() {
+        done += store.volume.overwrite(there, offset + done, new[done..new.len()])?
+        if done < new.len() {
+            let part = new[done..min(done + PART, new.len())]
+            store.change(fn() {
+                let _ = store.volume.write(there, offset + done, part)?
+                Ok(nil)
+            })?
+            done += part.len()
+        }
+    }
+    Ok(nil)
+}
+
+/// Make the file `place` `size` bytes long.
+pub fn resize_data<D: Disk>(store: Store<D>, place: Place, size: Int) -> Result<Nil, Str> {
+    let there = data(store, place)?
+    store.change(fn() {
+        let _ = store.volume.truncate(there, size)?
+        Ok(nil)
+    })
+}
+
+/// Make all that was written to the file `place` durable.
+pub fn flush_data<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    let _ = data(store, place)?
+    store.volume.flush()
+}
