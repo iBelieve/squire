@@ -21,7 +21,7 @@ use crate::ast::{
     Target, UnOp,
 };
 use crate::check::{map_types, type_key};
-use crate::interp::is_place;
+use crate::interp::{TRIED_NONE, is_place};
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -2534,18 +2534,20 @@ impl FnGen {
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
         // Top-level code: an Err fails a module's start, or a test, with
-        // its message (the checker allows only a Str), once what the code
-        // holds is dropped.
+        // its message (the checker allows only a Str), and a None fails a
+        // test, once what the code holds is dropped.
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
-            let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
-                return Err("? on a Result whose Err holds nothing".into());
-            };
-            self.emit(I::LocalGet(v));
-            self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-            self.emit(I::StructGet {
-                struct_type_index: *st,
-                field_index: 1,
-            });
+            match &cases[1].1 {
+                Some(CaseBody { ty: st, .. }) => {
+                    self.emit(I::LocalGet(v));
+                    self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                    self.emit(I::StructGet {
+                        struct_type_index: *st,
+                        field_index: 1,
+                    });
+                }
+                None => self.text(c, TRIED_NONE),
+            }
             let message = self.local(reference(rt::ty::bytes));
             self.emit(I::LocalSet(message));
             self.unwind(c, 0)?;

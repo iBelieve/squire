@@ -153,6 +153,9 @@ fn message(flow: Flow) -> String {
     }
 }
 
+/// The error of a test's `?` on a None.
+pub(crate) const TRIED_NONE: &str = "? on a None";
+
 /// Whether `message` is the error of running into one of the
 /// interpreter's limits, which compiled code does not have: on steps,
 /// output and nesting, and on comparing and hashing (`crate::value`). A
@@ -865,6 +868,10 @@ impl Interp {
             // test's: it does.
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
+            }
+            // A test's `?` on a None.
+            Err(Flow::Return(Value::Case(name, None))) if &*name == "Option.None" => {
+                Err(self.error(TRIED_NONE.into()))
             }
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))

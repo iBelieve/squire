@@ -359,14 +359,14 @@ test "parts of text" {
 }
 
 test "text that would be too big is an error" {
-    let big = Value.Text(bytes(1_000_000).utf8().unwrap_or(""))
+    let big = Value.Text(bytes(1_000_000).utf8()?)
     assert(call("concat", [big, big]) is Err(_), "concat")
     assert(call("hex", [big]) is Err(_), "hex")
     var letters = bytes(1000)
     for i in 0..letters.len() {
         letters[i] = 'a'
     }
-    let many = Value.Text(letters.utf8().unwrap_or(""))
+    let many = Value.Text(letters.utf8()?)
     assert(call("replace", [many, .Text("a"), many]) is Ok(_), "it fits")
     assert(call("replace", [many, .Text("a"), .Text("{many.text()}{many.text()}")]) is Err(_), "replace")
     assert(call("quote", [big]) is Ok(_), "it fits")

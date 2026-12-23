@@ -751,7 +751,7 @@ pub struct Checker {
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
     /// Whether the code being checked is a test's: `?` works there too, an
-    /// `Err` failing the test.
+    /// `Err` or a `None` failing the test.
     in_test: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
@@ -1359,7 +1359,7 @@ impl Checker {
 
     /// Check a test's body. Like top-level code, but it can suspend even
     /// where a module's top-level code cannot, and its `?` on an `Err`
-    /// fails it.
+    /// or a `None` fails it.
     fn test(&mut self, body: &At<Expr>) -> Checked<()> {
         let own = self.effects.fresh();
         let top = std::mem::replace(&mut self.top_own, own);
@@ -6806,21 +6806,24 @@ impl Checker {
                     if !self.top_fails && !self.in_test {
                         return Err("? returns early, so it works only inside a function".into());
                     }
-                    // A module's top-level code: an Err fails its start.
+                    // A module's top-level code: an Err fails its start. A
+                    // test's: an Err or a None fails it.
                     return match self.concrete(&ty) {
+                        Ty::Named(name, args) if &*name == "Option" && self.in_test => Ok(args[0].clone()),
                         Ty::Named(name, args) if &*name == "Result" && self.unify(&args[1], &Ty::Str) => {
                             Ok(args[0].clone())
                         }
                         Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
                         ty => {
-                            let (place, fails) = match self.in_test {
-                                true => ("a test", "test"),
-                                false => ("the top-level code", "start"),
+                            let works = match self.in_test {
+                                true => {
+                                    "a test works on an Option, or on a Result whose Err is a Str: a None or an Err fails the test"
+                                }
+                                false => {
+                                    "the top-level code works on a Result whose Err is a Str, which fails the start with its message"
+                                }
                             };
-                            Err(format!(
-                                "? in {place} works on a Result whose Err is a Str, which fails the {fails} with its message, not a {}",
-                                self.display(&ty)
-                            ))
+                            Err(format!("? in {works}, not on a {}", self.display(&ty)))
                         }
                     };
                 };

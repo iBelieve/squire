@@ -5924,6 +5924,14 @@ fn tests_run_as_they_are_entered() {
         ["error: \"4x\" is not an Int"]
     );
     assert_eq!(
+        test("assert_eq([double(1)].first()?, 2)"),
+        ["test \"doubles\" passed"]
+    );
+    assert_eq!(
+        test("let none: List<Int> = []; print(none.first()?)"),
+        ["error: ? on a None"]
+    );
+    assert_eq!(
         test("await yield_now(); assert_eq([double(1)], [2])"),
         ["test \"doubles\" passed"]
     );
@@ -5954,8 +5962,12 @@ fn tests_are_checked_as_code_is() {
         "type error: argument 2 of assert_eq should be Int, not Str"
     );
     assert_eq!(
-        one("test \"a\" { let _ = Some(1)? }"),
-        "type error: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Option<Int>"
+        one("test \"a\" { let _ = 1? }"),
+        "type error: ? in a test works on an Option, or on a Result whose Err is a Str: a None or an Err fails the test, not on a Int"
+    );
+    assert_eq!(
+        one("test \"a\" { let r: Result<Int, Int> = Err(1); let _ = r? }"),
+        "type error: ? in a test works on an Option, or on a Result whose Err is a Str: a None or an Err fails the test, not on a Result<Int, Int>"
     );
     assert_eq!(
         one("test \"a\" { return }"),
