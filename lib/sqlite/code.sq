@@ -1,12 +1,11 @@
 // Expressions that are ready to be worked out for a row: names are columns,
 // and comparisons know how to compare.
-use @/scan/size_of
 use @/functions/Function
 use @/number/LEAST
 use @/parser/Binary
 use @/plan/Query
 use @/record/{Record, no_record}
-use @/room/{EACH, Room}
+use @/room/{EACH, Room, size_of}
 use @/schema/Table
 use @/value/{Affinity, Collation, Value, joined, key_of, real, truth}
 

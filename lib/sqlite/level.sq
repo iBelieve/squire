@@ -1,0 +1,457 @@
+// The rows of one table of a join: which ones those before it can go with.
+use @/access/{Access, Asked, Match}
+use @/btree/{Cell, find_row}
+use @/code/{Around, Row}
+use @/file/{File, damaged}
+use @/plan/{Direction, Source}
+use @/record/{Record, only_rowid}
+use @/room/EACH
+use @/run/{Entry, Feed, Run, sorted}
+use @/scan/{Edge, Scan, check_shape, key_in, order_of}
+use @/schema/Key
+use @/tree/{Order, Tree}
+use @/value/{Collation, Value, key_of}
+
+/// What a level is going through.
+enum Way<F: File> {
+    /// Nothing more.
+    End,
+    Scan(Scan<F>),
+    Rowid(Int),
+    /// A part of a path.
+    Path(Scan<F>),
+    /// The rows of the table made for it, from this one on.
+    Made(Int),
+    /// A query's rows, as they come.
+    Feed(Feed<F>),
+    /// The kept rows of a query, from this one on.
+    Kept(Int),
+    One(List<Value>),
+}
+
+/// One table of a join, with where it is in that.
+pub class Level<F: File> {
+    source: Source,
+    run: Run<F>,
+    around: Around,
+    var way: Way<F>,
+    /// The rows of a query, if they are gone through more than once.
+    var kept: Option<List<List<Value>>>,
+    /// The row that it goes through its rows for.
+    var begun: Option<Row>,
+    /// What the first columns of the path can be besides what they are now.
+    var others: List<List<Value>>,
+    /// The table made for it, unless there is no room for that.
+    var made: Option<Made>,
+    var can_make: Bool,
+    /// Whether the rows are only gone through once.
+    once: Bool,
+    /// Whether a row fitted those before it since `begin`.
+    var fitted: Bool,
+    /// Which rows fitted any, by their numbers or keys, if the others are
+    /// wanted too.
+    var matched: Set<Str>,
+    /// Which one is at hand now.
+    var id: Str,
+}
+
+pub fn Level<F>.new(source: Source, run: Run<F>, around: Around, once: Bool) -> Level<F> {
+    Level {
+        source: source,
+        run: run,
+        around: around,
+        way: .End,
+        kept: None,
+        begun: None,
+        others: [],
+        made: None,
+        can_make: true,
+        once: once,
+        fitted: false,
+        matched: Set(),
+        id: "",
+    }
+}
+
+/// Go to before the first row that can join `row`.
+pub fn Level<F>.begin(self, row: Row) -> Result<Nil, Str> {
+    self.fitted = false
+    self.begun = Some(row)
+    match self.source.look {
+        .All => self.restart(),
+        .Rowid(code) => {
+            self.way = match code.of(row)?.with_affinity(.Numeric) {
+                .Integer(n) if self.run.pages.count > 0 => .Rowid(n),
+                _ => .End,
+            }
+            Ok(nil)
+        }
+        .Path(access) => {
+            self.way = .End
+            if self.run.pages.count > 0 {
+                check_shape(self.run.pages, self.run.shape)?
+                self.others = access.starts(row)?.reverse()
+                self.go_on(access, row)?
+            }
+            Ok(nil)
+        }
+        .Made(matches) => self.begin_made(matches, row),
+    }
+}
+
+/// Go to before the first row with the next of the values that its first
+/// columns can have, if there is one.
+fn Level<F>.go_on(self, access: Access, row: Row) -> Result<Nil, Str> {
+    self.way = .End
+    if self.others.len() == 0 {
+        return Ok(nil)
+    }
+    let start = self.others.pop()
+    let path = access.path
+    let next = path.collations.get(start.len())
+    let is_whole = start.len() == 0
+    // Without a limit, it goes from or up to all that start the same.
+    var from = if is_whole { None } else { Some(Edge { key: start, inside: true }) }
+    var to = from
+    let limits = [(access.more, true), (access.less, false)]
+    let is_turned = next is Some(_) && path.descending[start.len()]
+    for (limit, is_low) in limits {
+        let edge = match limit {
+            Some(wanted) => {
+                let value = wanted.value.of(row)?.with_affinity(wanted.rule.affinity)
+                if value.is_null() {
+                    return Ok(nil)
+                }
+                Edge { key: start + [value], inside: wanted.or_equal }
+            }
+            // Nothing is less or more than NULL.
+            None if is_low && access.less is Some(_) => Edge { key: start + [.Null], inside: false },
+            None => { continue }
+        }
+        if is_low != is_turned {
+            from = Some(edge)
+        } else {
+            to = Some(edge)
+        }
+    }
+    let is_rowid = path.is_table && self.source.named.table.has_rowid
+    let order = if is_rowid { None } else { Some(Order { collations: path.collations, descending: path.descending }) }
+    self.way = .Path(Scan.within(self.run.pages, path.root, order, from, to, access.backward)?)
+    Ok(nil)
+}
+
+/// All that the first columns of a path can be.
+fn Access.starts(self, row: Row) -> Result<List<List<Value>>, Str> {
+    var all: List<List<Value>> = [[]]
+    for (i, (asked, rule, with_null)) in self.equal.iter().enumerate() {
+        var values = []
+        for value in asked.values(row)? {
+            if with_null || !value.is_null() {
+                values.push(value.with_affinity(rule.affinity))
+            }
+        }
+        var next = []
+        let some = distinct(values, self.path.collations[i])
+        for start in all {
+            for value in some {
+                next.push(start + [value])
+            }
+        }
+        all = next
+    }
+    Ok(all)
+}
+
+/// `values`, each only once, from the least to the greatest.
+fn distinct(values: List<Value>, collation: Collation) -> List<Value> {
+    if values.len() < 2 {
+        return values
+    }
+    let how = Direction { collation, descending: false, nulls_first: true }
+    var all: List<Value> = []
+    for entry in sorted(values.iter().map(fn(value) { Entry { row: [value], keys: [value], size: 0 } }).to_list(), [how]) {
+        let value = entry.row[0]
+        if all.len() == 0 || value.compare(all[all.len() - 1], collation) != 0 {
+            all.push(value)
+        }
+    }
+    all
+}
+
+/// The values that a column is compared with.
+fn Asked.values(self, row: Row) -> Result<List<Value>, Str> {
+    match self {
+        .One(code) => Ok([code.of(row)?]),
+        .List(codes) => {
+            var all = []
+            for code in codes {
+                all.push(code.of(row)?)
+            }
+            Ok(all)
+        }
+        .Query(sub) => sub.values(row),
+    }
+}
+
+/// A table made for a level: its rows, and which is the first with a key and
+/// the next with the same after each; -1 if there is none.
+class Made { rows: List<Row>, first: Map<Str, Int>, next: List<Int> }
+
+fn Level<F>.begin_made(self, matches: List<Match>, row: Row) -> Result<Nil, Str> {
+    if self.made is None && self.can_make {
+        let room = self.run.room
+        let before = room.left
+        match self.make(matches) {
+            Ok(made) => { self.made = Some(made) }
+            Err(_) => {
+                // Without room for it, all rows are gone through each time.
+                room.give_back(before - room.left)
+                self.kept = None
+                self.can_make = false
+            }
+        }
+    }
+    let Some(made) = self.made else { return self.restart() }
+    var values = []
+    for match_ in matches {
+        let value = match_.value.of(row)?
+        if value.is_null() {
+            self.way = .End
+            return Ok(nil)
+        }
+        // Two numbers stay numbers, also where they are to compare as text.
+        if match_.rule.affinity == .Text && !(value is .Text(_)) {
+            return self.restart()
+        }
+        values.push(value.with_affinity(match_.rule.affinity))
+    }
+    let key = key_of(values, matches.iter().map(fn(m) { m.rule.collation }).to_list())
+    self.way = match key {
+        Ok(found) => .Made(made.first.get(found).unwrap_or(-1)),
+        // It is too long to have been made.
+        Err(_) => .End,
+    }
+    Ok(nil)
+}
+
+/// Make the table that `begin_made` looks in.
+fn Level<F>.make(self, matches: List<Match>) -> Result<Made, Str> {
+    let room = self.run.room
+    let collations = matches.iter().map(fn(m) { m.rule.collation }).to_list()
+    let rowid = self.source.named.table.columns.len()
+    var rows = []
+    var keys: List<Option<Str>> = []
+    self.restart()?
+    while let Some(row) = self.next()? {
+        var values = []
+        for one in matches {
+            let value = if one.column == rowid { row.rowid() } else { row.column(one.column)? }
+            values.push(value.with_affinity(one.rule.affinity))
+        }
+        let key = if values.iter().any(fn(value) { value.is_null() }) { None } else { Some(key_of(values, collations)?) }
+        // The values of a query's row are kept already.
+        room.take(EACH * 6 + key.map(fn(k) { k.byte_len() }).unwrap_or(0) + if row.values is Some(_) { 0 } else { row.record.size() })?
+        rows.push(row)
+        keys.push(key)
+    }
+    var first: Map<Str, Int> = Map()
+    var next = [-1].repeat(rows.len())
+    for i in list(0..rows.len()).reverse() {
+        if let Some(key) = keys[i] {
+            next[i] = first.get(key).unwrap_or(-1)
+            first.insert(key, i)
+        }
+    }
+    Ok(Made { rows, first, next })
+}
+
+/// Go to before the first row.
+pub fn Level<F>.restart(self) -> Result<Nil, Str> {
+    let pages = self.run.pages
+    self.way = match self.source.rows {
+        // An empty file has a list of tables, with none in it.
+        .Table if pages.count == 0 => .End,
+        .Table => {
+            check_shape(pages, self.run.shape)?
+            .Scan(Scan.open(pages, self.source.named.table)?)
+        }
+        .Current(recursion) => .One(recursion.row),
+        .Query(query) if self.once => .Feed(Feed(query, self.run, self.outer())?),
+        .Query(query) => {
+            if self.kept is None {
+                self.kept = Some(Feed(query, self.run, self.outer())?.rest()?)
+            }
+            .Kept(0)
+        }
+    }
+    Ok(nil)
+}
+
+/// The row around its query, if that is about one.
+fn Level<F>.outer(self) -> Option<Row> {
+    var row = self.around.outer
+    for _ in 0..self.source.up {
+        row = row.and_then(fn(r) { r.around }).and_then(fn(a) { a.outer })
+    }
+    row
+}
+
+/// The next row, whether it fits or not.
+pub fn Level<F>.next(self) -> Result<Option<Row>, Str> {
+    match self.way {
+        .Path(scan) => self.next_in(scan),
+        .Made(i) => {
+            let Some(made) = self.made else { return Ok(None) }
+            if i < 0 {
+                return Ok(None)
+            }
+            self.way = .Made(made.next[i])
+            Ok(Some(made.rows[i]))
+        }
+        .End => Ok(None),
+        .Scan(scan) => match scan.next()? {
+            Some(cell) => Ok(Some(self.row_of(cell)?)),
+            None => Ok(None),
+        },
+        .Rowid(n) => {
+            check_shape(self.run.pages, self.run.shape)?
+            self.way = .End
+            match find_row(self.run.pages, root: self.source.named.table.root, rowid: n)? {
+                Some(cell) => Ok(Some(self.row_of(cell)?)),
+                None => Ok(None),
+            }
+        }
+        .Feed(feed) => match feed.next()? {
+            Some(values) => Ok(Some(self.row_with(values))),
+            None => Ok(None),
+        },
+        .Kept(i) => {
+            let all = self.kept.unwrap_or([])
+            if i == all.len() {
+                return Ok(None)
+            }
+            self.way = .Kept(i + 1)
+            self.id = "{i}"
+            Ok(Some(self.row_with(all[i])))
+        }
+        .One(values) => {
+            self.way = .End
+            Ok(Some(self.row_with(values)))
+        }
+    }
+}
+
+/// The next row that a path has an entry for.
+fn Level<F>.next_in(self, first: Scan<F>) -> Result<Option<Row>, Str> {
+    let .Path(access) = self.source.look else { return Ok(None) }
+    var scan = first
+    while true {
+        if let Some(cell) = scan.next()? {
+            return Ok(Some(if access.path.is_table { self.row_of(cell)? } else { self.row_at(cell, access)? }))
+        }
+        self.go_on(access, self.begun.expect("a row that it began for"))?
+        let .Path(next) = self.way else { return Ok(None) }
+        scan = next
+    }
+}
+
+/// The row that `cell` of an index is the entry of.
+fn Level<F>.row_at(self, cell: Cell, access: Access) -> Result<Row, Str> {
+    let table = self.source.named.table
+    let columns = access.path.columns
+    let entry = Record.parse(cell, most: columns.len())?
+    if entry.len() < columns.len() {
+        return damaged("an index's entry has too few values")
+    }
+    let rowid = if table.has_rowid {
+        let .Integer(n) = entry.value(columns.len() - 1)? else { return damaged("an index's entry has no rowid") }
+        n
+    } else {
+        0
+    }
+    Ok(if access.covering {
+        self.row_in(entry, access, rowid)?
+    } else {
+        self.row_of(self.cell_at(entry, access, rowid)?)?
+    })
+}
+
+/// The row that an index's `entry` has all of that is used.
+fn Level<F>.row_in(self, entry: Record, access: Access, rowid: Int) -> Result<Row, Str> {
+    let table = self.source.named.table
+        var values: List<Value> = [Value.Null].repeat(table.columns.len())
+        for (i, column) in access.path.columns.iter().enumerate() {
+            if column < values.len() && self.source.named.used.contains(column) {
+                values[column] = entry.value(i)?
+            }
+        }
+        if let Some(i) = table.rowid_column {
+            values[i] = .Integer(rowid)
+        }
+        Ok(Row { record: only_rowid(rowid), ..self.row_with(values) })
+}
+
+/// The table's row that an index's `entry` is of.
+fn Level<F>.cell_at(self, entry: Record, access: Access, rowid: Int) -> Result<Cell, Str> {
+    let table = self.source.named.table
+    let columns = access.path.columns
+    let pages = self.run.pages
+    let found = match table.key() {
+        None => find_row(pages, root: table.root, rowid)?,
+        Some(key) => key.find_in(Tree { pages, root: table.root, order: Some(order_of(key)) }, entry, columns)?,
+    }
+    match found {
+        Some(cell) => Ok(cell),
+        None => damaged("an index has an entry for a row that is not there"),
+    }
+}
+
+/// The row of `tree`, a table with this key, that `entry` is of: one of an
+/// index with these `columns`.
+fn Key.find_in<F: File>(self, tree: Tree<F>, entry: Record, columns: List<Int>) -> Result<Option<Cell>, Str> {
+    var values = []
+    for column in self.columns {
+        let place = list(0..columns.len()).iter().find(fn(k) { columns[k] == column })
+        values.push(entry.value(place.expect("a column of the key"))?)
+    }
+    let there = tree.find(.Key(values))?
+    Ok(if there.exact { Some(tree.cell_at(there)?) } else { None })
+}
+
+fn Level<F>.row_of(self, cell: Cell) -> Result<Row, Str> {
+    let named = self.source.named
+    if named.join.right {
+        self.id = match named.table.key() {
+            None => "{cell.rowid}",
+            Some(key) => {
+                let values = key_in(cell, key.columns.len())?
+                key_of(values, values.iter().map(fn(_) { Collation.Binary }).to_list())?
+            }
+        }
+    }
+    Ok(Row(named.table, Record.parse(cell, most: named.most)?, around: Some(self.around)))
+}
+
+fn Level<F>.row_with(self, values: List<Value>) -> Row {
+    Row { values: Some(values), exists: true, around: Some(self.around), ..Row.missing(self.source.named.table) }
+}
+
+/// Note that the row at hand fitted.
+pub fn Level<F>.note(self) -> Result<Nil, Str> {
+    self.fitted = true
+    if self.source.named.join.right && !self.matched.contains(self.id) {
+        self.run.room.take(self.id.byte_len() + EACH * 2)?
+        self.matched.insert(self.id)
+    }
+    Ok(nil)
+}
+
+/// Whether the row at hand never fitted.
+pub fn Level<F>.is_alone(self) -> Bool { !self.matched.contains(self.id) }
+
+/// No row of its table.
+pub fn Level<F>.nothing(self) -> Row { self.source.nothing(self.around) }
+
+pub fn Source.nothing(self, around: Around) -> Row {
+    Row { around: Some(around), ..Row.missing(self.named.table) }
+}

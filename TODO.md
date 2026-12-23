@@ -64,8 +64,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
 - `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
 - Row values such as `(a, b) = (1, 2)`, window functions (`OVER`), `ORDER BY` in an aggregate, and functions as tables, such as `json_each(x)`.
-- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them, the rows that a `LIMIT` leaves, and `group_concat`.
-- Join tables faster. The second table is read whole for each row of the first, unless its rowid is given; SQLite chooses the order of the tables and makes an index for the query if there is none.
+- Use more of the indexes: those with a `WHERE`, those of expressions, a different one for each side of an `OR`, and the start of a text for `LIKE 'abc%'` and `GLOB 'abc*'`.
+- Use an index for `GROUP BY` and `DISTINCT`, so that nothing has to be kept or sorted, and to sort only by what an index does not. Sorted rows are also only found by an index of the first table.
+- Know more about the tables when a plan is chosen. It takes 10 rows for each value of an index, whatever is in it: `ANALYZE` and its `sqlite_stat1` are not there.
+- Put a `WHERE` into the query in `FROM` or the view that it is about. Now such a query gives all its rows, and they are filtered after that.
 - Merge a query in `FROM` into the one around it, as SQLite does. Besides being slower, it shows in one place: `SELECT x, count(*) FROM (SELECT 5 AS x FROM t) WHERE 0` gives 5 for `x` in SQLite, and NULL here.
 - Allow more queries in each other than about 100, counting those of the views and `WITH`s they read.
 - Allow more than about 20,000 rows of `VALUES` in a query. An `INSERT` can have as many as fit in a statement of 100,000 words and signs.

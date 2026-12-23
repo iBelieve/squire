@@ -2,14 +2,13 @@
 use @/aggregate/Tally
 use @/code/{Around, Code, Row}
 use @/file/File
+use @/level/Level
 use @/pages/Pages
 use @/plan/{By, Direction, Query, Recursion, Single, Term}
-use @/room/{EACH, Room}
-use @/scan/{Level, size_of}
+use @/room/{EACH, Room, size_of}
 use @/schema/no_table
 use @/select/Compound
-use @/value/{Value, key_of}
-use @/value/Affinity
+use @/value/{Affinity, Value, key_of}
 
 /// What a statement runs its queries with.
 pub class Run<F: File> {

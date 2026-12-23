@@ -34,9 +34,13 @@
 // be read. What is in a file is not trusted: a damaged one gives errors, and
 // never stops the program.
 //
-// Rows without an ORDER BY can come in another order than SQLite's, which may
-// read an index. So can what follows from that order: the rows a LIMIT
-// leaves, or group_concat.
+// It finds rows by an index where that is faster, chooses the order of the
+// tables in a join, and makes a table to look rows up in if there is no index
+// (access.sq). It chooses in its own way, so rows without an ORDER BY can come
+// in another order than SQLite's. So can what follows from that order: the
+// rows a LIMIT leaves, the rowids that INSERT .. SELECT gives them, the order
+// in group_concat, and which of two rows an UPDATE OR IGNORE changes. NOT
+// INDEXED goes through a table in its own order.
 //
 // What it cannot do as SQLite does gives an error, never another answer:
 // - Text, BLOBs and rows have at most 1 MiB.

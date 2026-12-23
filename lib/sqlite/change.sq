@@ -6,8 +6,8 @@ use @/file/File
 use @/parser/Expr
 use @/plan/{Direction, Query, Scope, Single}
 use @/record/Record
+use @/room/size_of
 use @/run/{Entry, Feed, Run, Walk, sorted}
-use @/scan/size_of
 use @/schema/Table
 use @/select/Select
 use @/statements/{Change, Delete, Insert, Update}

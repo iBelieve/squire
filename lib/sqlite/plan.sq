@@ -1,19 +1,15 @@
 // A SELECT, ready to run: what its names are, and how to get its rows
 // (run.sq).
-use @/bind/{Aggregate, Binder, Bound, Given, rule}
+use @/access/{Condition, Look, Wish}
+use @/bind/{Aggregate, Binder, Bound, Given, QUERY, rule}
 use @/code/Code
 use @/number/LEAST
 use @/parser/Expr
+use @/run/NO_LIMIT
 use @/schema/{Column, Table, View, no_table}
 use @/scope/{Found, Named, Origin}
 use @/select/{Common, Compound, Core, From, Order, Output, Select}
-use @/value/{Collation, Value, same_name}
-use @/value/Affinity
-use @/bind/QUERY
-use @/access/Look
-use @/access/Condition
-use @/run/NO_LIMIT
-use @/access/Wish
+use @/value/{Affinity, Collation, Value, same_name}
 
 /// How something to sort by compares.
 pub record Direction {
@@ -264,7 +260,7 @@ fn Select.most(self) -> Option<Int> {
 }
 
 /// About how many rows it gives.
-fn Query.size(self) -> Float {
+pub fn Query.size(self) -> Float {
     let all = self.parts.iter().reduce(0.0, fn(sum, part) { sum + part.1.size })
     match self.limit {
         Some(.Constant(.Integer(n))) if n >= 0 => min(all, float(n)),
@@ -506,21 +502,7 @@ fn Place.single(self, core: Core, order: List<Order>, itself: Option<Recursion>,
         return Err("HAVING clause on a non-aggregate query")
     }
     let (once, conditions) = joining.conditions(core.filter, more)?
-    var groups = []
-    for (i, expr) in core.group.iter().enumerate() {
-        let (by, explicit) = expr.without_collation()?
-        let bound = match column_number(by) {
-            Some(n) => {
-                check_number(n, i, count: items.len(), "GROUP BY")?
-                more.bind(items[n - 1].expr)?
-            }
-            None => more.bind(by)?,
-        }
-        // One that sorts by as many has their directions.
-        let descending = order.len() == core.group.len() && order[i].descending
-        let how = Direction { collation: explicit.unwrap_or(bound.collation()), descending, nulls_first: !descending }
-        groups.push(Term { code: bound.code, how })
-    }
+    let groups = groups_of(core.group, order, more, items)?
     more.with_aggregates = grouped
     let having = match core.having {
         Some(expr) => Some(more.bind(expr)?.code),
@@ -557,6 +539,27 @@ fn Place.single(self, core: Core, order: List<Order>, itself: Option<Recursion>,
         self.first = Some(Planned { single: Single { groups: None, aggregates: [], ..single }, binder: after, ..planned })
     }
     Ok(planned)
+}
+
+/// What a GROUP BY sorts by, in a query that `order` sorts and whose items
+/// are `items`.
+fn groups_of(exprs: List<Expr>, order: List<Order>, binder: Binder, items: List<Item>) -> Result<List<Term>, Str> {
+    var groups = []
+    for (i, expr) in exprs.iter().enumerate() {
+        let (by, explicit) = expr.without_collation()?
+        let bound = match column_number(by) {
+            Some(n) => {
+                check_number(n, i, count: items.len(), "GROUP BY")?
+                binder.bind(items[n - 1].expr)?
+            }
+            None => binder.bind(by)?,
+        }
+        // One that sorts by as many has their directions.
+        let descending = order.len() == exprs.len() && order[i].descending
+        let how = Direction { collation: explicit.unwrap_or(bound.collation()), descending, nulls_first: !descending }
+        groups.push(Term { code: bound.code, how })
+    }
+    Ok(groups)
 }
 
 /// Whether it is a row of VALUES: only their columns have no text.

@@ -627,6 +627,9 @@ fn damaged_files_give_errors() {
         "SELECT * FROM big WHERE id = 19",
         "SELECT count(*), max(b) FROM pairs",
         "SELECT * FROM sqlite_schema",
+        "SELECT count(k), max(data) FROM big WHERE k BETWEEN 3 AND 9",
+        "SELECT data FROM big ORDER BY k DESC LIMIT 40",
+        "SELECT b FROM pairs JOIN big ON c = k ORDER BY c, a LIMIT 200",
     ]);
     let mut rng = Rng(77);
     let mut errors = 0;

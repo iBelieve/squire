@@ -262,9 +262,6 @@ fn Table.keeps_order(self, column: Int, collation: Collation, rule: Rule) -> Boo
 const SEEK = 3.0
 const FEW = 10.0
 
-/// How many values are thought to be in a query after IN.
-const IN_QUERY = 25.0
-
 fn log2(x: Float) -> Float {
     var left = x
     var n = 0.0
@@ -460,7 +457,7 @@ fn Asked.count(self) -> Float {
     match self {
         .One(_) => 1.0,
         .List(items) => float(items.len()),
-        .Query(_) => IN_QUERY,
+        .Query(sub) => max(sub.query.size(), 1.0),
     }
 }
 
