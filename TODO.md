@@ -43,7 +43,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
-- Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
+- List the files in the trash, and bring one back. Deleted files stay there for 30 days, but nothing shows them.
+- Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
+- Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
+- Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
 - Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
 - Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.

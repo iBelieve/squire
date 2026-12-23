@@ -19,18 +19,22 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn entry_line(entry: Entry) -> Str {
-    // As wide as any date and time.
-    let modified = pad_end(match entry.modified {
-        Some(seconds) => date_and_time(int(seconds)),
-        None => "-",
-    }, 16)
+    let modified = when(entry.modified)
     match entry.file {
         None => "{modified}  {entry.name}/",
         Some(info) => {
-            let version = if info.unversioned { "unversioned" } else { "v{info.versions}" }
+            let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
             "{modified}  {pad_end(entry.name, 24)} {size(info.size)}  {version}"
         }
     }
+}
+
+/// The date and time `time`, in seconds since 1970, or "-", as wide.
+fn when(time: Option<U64>) -> Str {
+    pad_end(match time {
+        Some(seconds) => date_and_time(int(seconds)),
+        None => "-",
+    }, 16)
 }
 
 fn size(bytes: U64) -> Str {
@@ -103,7 +107,7 @@ pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
     for v in file.versions()? {
-        lines.push("v{pad_end(str(v.number), 4)} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
+        lines.push("v{pad_end(str(v.number), 4)} {when(if v.time == 0 { None } else { Some(v.time) })} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
     }
     Ok(lines)
 }
@@ -139,7 +143,7 @@ pub fn last_name(path: Str) -> Str {
 test "a folder's entries line up" {
     let folder = Entry { name: "apps", modified: None, file: None }
     assert_eq(entry_line(folder), "-                 apps/")
-    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), versions: u32(3), unversioned: false }) }
+    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), version: u32(3), unversioned: false }) }
     assert_eq(entry_line(file), "2027-01-15 08:00  readme.txt                     562 bytes  v3")
 }
 
@@ -169,8 +173,8 @@ test "files keep their versions" {
     assert_eq((await cat(place, ["note"]))?, ["number two"])
     assert_eq(versions(place, ["note"])?, [
         "labels: private, yours",
-        "v1            3 bytes  0123456789abcdef",
-        "v2           10 bytes  0123456789abcdef",
+        "v1    -                        3 bytes  0123456789abcdef",
+        "v2    -                       10 bytes  0123456789abcdef",
     ])
     assert_eq(revert(place, ["note", "1"])?, ["note version 3 is version 1 again"])
     assert_eq((await cat(place, ["note"]))?, ["one"])
