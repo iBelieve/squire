@@ -26,6 +26,8 @@ pub enum Tok {
     Arrow, FatArrow, Question, Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, AmpAssign,
     PipeAssign, CaretAssign, ShlAssign, ShrAssign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash,
     Percent, Amp, Pipe, Caret, Shl, Shr, Bang, AndAnd, OrOr,
+    /// Only in a file's first lines: `squire:clock/Timer@0.1`, `@/url/Url`.
+    At,
     Newline,
     Eof,
 }
@@ -150,6 +152,7 @@ pub fn Tok.shown(self) -> Str {
         .Bang => "!",
         .AndAnd => "&&",
         .OrOr => "||",
+        .At => "@",
     }
 }
 
@@ -349,6 +352,7 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         ';' => .Semi,
         '?' => .Question,
         '%' => .Percent,
+        '@' => .At,
         '.' => if self.take('.') { self.or_equals(alone: .DotDot, equals: .DotDotEq) } else { .Dot },
         '+' => self.or_equals(alone: .Plus, equals: .PlusAssign),
         '*' => self.or_equals(alone: .Star, equals: .StarAssign),
@@ -686,7 +690,7 @@ test "numbers, ranges and strings" {
     assert_eq(toks("0xff 0b1010 0o17 0xFFFF_FFFF_FFFF_FFFF 18446744073709551615")?, [
         "int 255", "int 10", "int 15", "int 18446744073709551615", "int 18446744073709551615", "eof",
     ])
-    for bad in ["99999999999999999999", "0x1_0000_0000_0000_0000", "0x", "0b2", "\"open", "@"] {
+    for bad in ["99999999999999999999", "0x1_0000_0000_0000_0000", "0x", "0b2", "\"open", "#"] {
         assert(is_refused(bad), "{bad} should not lex")
     }
 }

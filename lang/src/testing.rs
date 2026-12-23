@@ -78,7 +78,6 @@ use crate::ast::{At, Block, Expr, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::compile::{TestImport, let_names};
 use crate::diag::{Diagnostic, Kind};
-use crate::export::{Shift, unshift};
 use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
@@ -108,7 +107,6 @@ pub struct Suite {
     exports: Vec<String>,
     /// The lines of its fakes.
     faked: Vec<RangeInclusive<u32>>,
-    shifts: Vec<Shift>,
     /// The ways its code went in the tests that ran.
     taken: Rc<Taken>,
 }
@@ -205,7 +203,6 @@ impl Suite {
             imports,
             exports: exports.map(|f| desc.export_name(f)).collect(),
             faked: read.fakes.iter().map(|f| f.lines.clone()).collect(),
-            shifts: read.shifts,
             ..Suite::new(&desc.source, checker, checked.blocks)
         })
     }
@@ -227,7 +224,6 @@ impl Suite {
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
-            shifts: Vec::new(),
             taken: Rc::default(),
         }
     }
@@ -337,7 +333,7 @@ impl Suite {
     /// but no test does. In line order.
     pub fn untested(&self) -> Vec<Diagnostic> {
         let at = |pos: Pos, message: String| {
-            let col = unshift(&self.shifts, pos.line, pos.col);
+            let col = pos.col;
             Diagnostic::new(Kind::Type, Pos { col, ..pos }, message)
         };
         let risks = self.risks().into_iter().filter(Risk::is_over);

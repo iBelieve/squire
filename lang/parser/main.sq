@@ -65,10 +65,11 @@ test "tokens and trees are sent as numbers" {
     let Encoded { numbers, texts, .. } = Syntax.lex("a+5", 3).map_err(fn(e) { e.message })?
     assert_eq(numbers, [[4, 3, 1, 0, 1, 6, 0, 3, 2, 1, 2, 0, 3, 3, 2, 3, 1, 5, 0, 3, 4, 3, 3, 8]])
     assert_eq(texts, ["a"])
-    // One statement on line 3 to its end there, not public, a value: the text
-    // of a variable. And no fakes.
+    // No first lines (no world, package, interfaces or items), contracts,
+    // comments or mentions, and no print. One statement on line 3 to its end
+    // there, not public, a value: the text of a variable. And no fakes.
     let tree = Syntax.parse("a", 3, shared: false).map_err(fn(e) { e.message })?
-    assert_eq((tree.numbers, tree.texts), ([[1, 3, 1, 3, 0, 0, 3, 1, 7, 0, 0]], ["a"]))
+    assert_eq((tree.numbers, tree.texts), ([[0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 3, 0, 0, 3, 1, 7, 0, 0]], ["a"]))
 }
 
 test "what is wrong is sent with its place" {

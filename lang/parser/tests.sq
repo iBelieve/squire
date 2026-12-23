@@ -5,30 +5,33 @@ use @/parser/parse
 use @/tree/{Expr, Op}
 use @/wire/Writer
 
-/// The names and strings in the tree of `source`, a module's, in the order
-/// they are written: a name that comes again is not there again.
-fn names_in(source: Str) -> Result<Str, Str> {
+/// The names and strings in the tree of `source`, in the order
+/// they are sent: a name that comes again is not there again.
+fn names_in(source: Str, shared: Bool) -> Result<Str, Str> {
     let writer = Writer.new()
-    writer.file(parse(source, 1, shared: true).map_err(shown)?)
+    writer.file(parse(source, 1, shared).map_err(shown)?)
     let (_, texts, _) = writer.finish()
     Ok(texts.join(" "))
 }
 
+/// Without the examples of `use` lines, which many errors end with.
 fn shown(e: SyntaxError) -> Str {
-    "{e.at.line}:{e.at.col}: {e.message}{if e.incomplete { "..." } else { "" }}"
+    let why = e.message.split(": a use line names ")[0]
+    "{e.at.line}:{e.at.col}: {why}{if e.incomplete { "..." } else { "" }}"
 }
 
-fn check(programs: List<(Str, Str)>) {
+/// Each of these is a program: a module, unless it is not `shared`.
+fn check(programs: List<(Str, Str)>, shared: Bool = true) {
     for (source, names) in programs {
-        assert_eq((source, names_in(source)), (source, Ok(names)))
+        assert_eq((source, names_in(source, shared)), (source, Ok(names)))
     }
 }
 
 /// Each of these is no program, for a reason: `...` after it says that more
 /// lines could make it one.
-fn check_wrong(programs: List<(Str, Str)>) {
+fn check_wrong(programs: List<(Str, Str)>, shared: Bool = true) {
     for (source, why) in programs {
-        assert_eq((source, names_in(source)), (source, Err(why)))
+        assert_eq((source, names_in(source, shared)), (source, Err(why)))
     }
 }
 
@@ -141,7 +144,10 @@ test "functions, traits and impls" {
             "fn Point.norm(self) -> Int {{ self.x }}\nfn List<T>.second<U: Show>(self, own u: U) {{ u }}",
             "Point.norm Point self Int x List.second List T U Show u",
         ),
-        ("fn now() -> Int requires Clock,\n Rng {{ if available Clock {{ Clock.now() }} else {{ 0 }} }}", "now Int Clock Rng"),
+        (
+            "fn now() -> Int requires Clock,\n Rng {{ if available Clock {{ Clock.now() }} else {{ 0 }} }}",
+            "Clock requires Rng available now Int",
+        ),
         ("let f = fn(x: Int) -> Int {{ x }}\nlet g = fn(x, y) symmetric(x, y) {{ x }}", "f x Int g y"),
         (
             "trait Shape {{ fn area(self) -> Int, fn name(self, other: Self) {{ \"shape\" }} }}",
@@ -194,7 +200,7 @@ test "code" {
             "x is .Red; x is Some(_) | None; if x is .Red {{ a }}; if (x is Point {{ a: 5, .. }}) {{ b }}",
             "x Red Some Option None a Point b",
         ),
-        ("is; available; available Clock; available(5)", "is available Clock"),
+        ("is; available; available Clock; available(5)", "Clock available is"),
         ("f(\n  a,\n  b,\n)", "f a b"),
         ("fn f(x) {{ [x, y] }}", "f x y"),
         (
@@ -239,14 +245,6 @@ test "what is wrong with a let" {
         ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum or trait, found 5"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
         ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
-        (
-            "use a/b",
-            "1:1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)",
-        ),
-        (
-            "provide A {{}}",
-            "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
-        ),
     ])
 }
 
@@ -416,5 +414,191 @@ test "what is wrong with code" {
         ("\"a {{b +}}\"", "1:8: expected an expression, found the end of the input"),
         ("\"a {{}}\"", "1:1: {{}} in a string needs code in it: write {{{{ for a {{"),
         ("if a {{ b", "1:9: expected the end of the line or ;, found the end of the input..."),
+    ])
+}
+
+test "a file's first lines" {
+    check([
+        ("world squire:console/app", "squire:console/app"),
+        ("package squire:todo@0.1.0; let x = 1", "squire:todo 0.1.0 x"),
+        ("use squire:todo/Todos", "squire:todo Todos"),
+        ("use squire:todo/Todos@0.1 as Tasks", "squire:todo 0.1 Todos Tasks"),
+        ("use squire:clock/{{Timer, WallClock}}@0.1", "squire:clock 0.1 Timer WallClock"),
+        ("use squire:virtio/Device for \"virtio:rng\"", "squire:virtio Device virtio:rng"),
+        ("use optional squire:random/Entropy", "squire:random Entropy"),
+        ("use optional squire:virtio/Device as Card for \"virtio:net\"", "squire:virtio Device Card virtio:net"),
+        ("use @/url/Url", "url Url"),
+        ("use @/commands/ls/run as ls", "commands ls run"),
+        ("pub use http/{{Url, get as fetch,\n post}}", "http Url get fetch post"),
+        ("use optional/thing/make", "optional thing make"),
+        ("package a:b@1.2.3\nuse a:c/D // a comment\nuse e/f\nfn g() {{}}", "a:b 1.2.3 a:c D e f g"),
+        ("let world = 5", "world"),
+    ])
+}
+
+test "what is wrong with the first lines" {
+    check_wrong([
+        ("world console", "1:1: `console` is not a world's name, like `world squire:console/app`"),
+        ("world squire:console/app\nworld squire:console/app", "2:1: a file names one world"),
+        ("package a:b@1.2.3\npackage a:b@1.2.3", "2:1: a file is in one package"),
+        ("package a:b@1.2.3\nworld a:b/c", "2:1: a file names a world or a package, not both"),
+        ("world a:b/c\nuse d:e/F", "2:1: a file names a world or uses interfaces, not both: the world says what it imports"),
+        (
+            "package Todo@1.2.3",
+            "1:1: `Todo` is not a package name: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b",
+            "1:1: `a:b` has no version: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b@1.2",
+            "1:1: `1.2` is not a version of three numbers: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b@1.x.2",
+            "1:1: `1.x.2` is not a version of three numbers: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        ("use a:b/C D", "1:11: expected the end of the line, found D"),
+        ("pub use a:b/C", "1:1: pub use is for what a module defines: a file that needs an interface has a use line of its own"),
+        ("use a:b/C as d", "1:1: `d` cannot name the interface: it is a type, so Capitalized"),
+        ("use a:b/{{C, D}} as E", "1:1: `as` names one interface, not a list"),
+        ("use a:b/{{C as D}}", "1:1: `as` names one interface, not a list"),
+        (
+            "use a:b/{{C, D}} for \"x:y\"",
+            "1:1: `for` says what one interface is for, not a list: give that interface a use line of its own",
+        ),
+        ("use a:b/C for x", "1:1: `for` takes an ID in quotes, like `for \"virtio:rng\"`"),
+        ("use a:b/C for \"\"", "1:1: `for` takes an ID in quotes, like `for \"virtio:rng\"`"),
+        ("use A:b/C", "1:1: `A:b` is not a package name"),
+        ("use a:b", "1:1: one interface goes after the package"),
+        ("use a:b/C/D", "1:1: one interface goes after the package"),
+        ("use a:b/C@x", "1:1: `x` is not a version"),
+        ("use a:b/wall-clock", "1:1: `wall-clock` is how WIT writes it: name the interface as Squire code calls it, WallClock"),
+        ("use a:b/wall_clock", "1:1: `wall_clock` is not an interface's name"),
+        ("use a:b/{{}}", "1:11: the braces hold no names"),
+        ("use a:b/{{C", "1:11: expected , or }}, found the end of the input..."),
+        ("use optional a/b", "1:1: only an interface of another component can be optional"),
+        ("use a", "1:1: `a` has no item, only a module"),
+        ("use @/a", "1:1: `@/a` names no module"),
+        ("use A/b", "1:1: `A` is not a module's name"),
+        ("use a/2b", "1:1: `2b` is not an item's name"),
+        ("use a/b as fn", "1:1: `fn` is not an item's name"),
+        ("use a/b as C", "1:1: C cannot stand for b: a type is Capitalized, and nothing else is"),
+    ])
+}
+
+test "what a program serves and needs" {
+    check([
+        ("provide Todos {{ fn add(text: Str) -> Int {{ 5 }} }}", "Todos add Todos.add text Str Int"),
+        (
+            "provide Todos {{\n /// Adds it.\n ///\n /// Then more.\n fn add(text: Str) {{}}\n\n record Item {{ /// Its text.\n text: Str }}; enum Kind {{ A }}\n}}",
+            "Todos add Item Kind Todos.add Adds it.\n\nThen more. text Str A",
+        ),
+        (
+            "/// Rolls dice.\nprovide Dice {{ resource Die {{ n: Int }}\n class Cup {{ var n: Int }}\n fn Die.roll(self) -> Int {{ self.n }}\n fn die() -> Die {{ Die {{ n: 5 }} }} }}",
+            "Dice die Die.roll Die Cup Rolls dice. n Int self Dice.die",
+        ),
+        (
+            "provide squire:hw/Rng@0.1 {{ fn read(n: Int) -> Bytes {{ Bytes.new() }} }}",
+            "Rng squire:hw 0.1 read Bytes new Rng.read n Int",
+        ),
+        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw n Int"),
+        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Queue n Int"),
+        ("interface Rng {{ fn read(n: Int) -> Bytes; async fn wait() }}", "Rng read wait Rng.wait Rng.read n Int Bytes Nil"),
+        (
+            "interface Net {{ resource Socket\n async fn Socket.read(self, n: Int) -> Bytes\n fn open(host: Str) -> Socket\n record Host {{ name: Str }} }}",
+            "Net open Socket.read Socket Host self n Int Bytes read Net.open host Str name",
+        ),
+        (
+            "interface Net {{ resource Socket }}\nfn f() {{ 5 }}\ninterface Dice {{ fn roll() -> Int }}",
+            "Net Socket Dice roll f Dice.roll Int",
+        ),
+        ("interface Dice {{ fn roll() -> Int }}\nfn roll() {{ Other.roll() }}", "Dice roll Other Dice.roll Int"),
+        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Socket Kind File f"),
+        ("provide A {{ fn Str.f(self) {{}} }}", "A Str.f Str self"),
+        ("provide A {{ fn List<Int>.f(self) {{}} }}", "A List.f List Int self"),
+        ("interface A {{ resource B }}\ninterface C {{ fn f(b: B) }}", "A B C f C.f b Nil"),
+    ], shared: false)
+}
+
+test "what is wrong with what a program serves" {
+    check_wrong([
+        (
+            "interface a:b/C {{}}",
+            "1:1: an interface block defines a contract, so it has a name, like interface Rng {{: to serve a contract of another package, write provide squire:hw/Rng {{",
+        ),
+        ("provide a:b/{{C, D}} {{}}", "1:1: a provide block serves one interface"),
+        (
+            "provide a:b {{}}",
+            "1:1: one interface goes after the package: provide names a contract of another package as Squire code calls it, like `provide squire:hw/Rng {{`",
+        ),
+        ("provide todos {{}}", "1:1: provide and interface blocks are named as types, so Capitalized, like provide Todos {{"),
+        ("provide A {{ fn f() {{}} }}\nprovide A {{ fn f() {{}} }}", "2:1: the file has two blocks named A"),
+        ("provide A {{}}", "1:1: provide A has no functions to serve"),
+        ("provide a:b/C {{}}", "1:1: provide a:b/C has no functions to serve"),
+        ("provide A", "1:10: expected {{, found the end of the input..."),
+        ("provide A {{ fn f() {{}} fn g() {{}} }}", "1:23: expected the end of the line or ;, found fn"),
+        (
+            "provide A {{ async fn f() {{}} }}",
+            "1:13: whether a function here can wait follows from its code: write fn, without async (only an interface block, which has no code, says it)",
+        ),
+        (
+            "provide A {{ let x = 5 }}",
+            "1:13: provide A holds only its types and functions, like fn add(text: Str) -> Item: put other code outside it",
+        ),
+        (
+            "interface A {{ let x = 5 }}",
+            "1:15: interface A holds only its types and functions, like fn add(text: Str) -> Item: put other code outside it",
+        ),
+        (
+            "provide A {{ fn f() }}",
+            "1:13: A.f has no body: a provide block serves its functions, so each has its code (a contract alone is interface A {{ ... }})",
+        ),
+        ("provide A {{ fn f() {{}}\n fn f() {{}} }}", "2:2: A has two functions named f"),
+        ("provide A {{ class B {{}}\n fn B.f(self) {{}}\n fn B.f(self) {{}} }}", "3:2: A has two functions named B.f"),
+        (
+            "provide a:b/C {{ record D {{ x: Int }} }}",
+            "1:17: C's types come with its contract: a provide block for another package's interface holds only functions, and the classes and resources it hands out",
+        ),
+        (
+            "interface A {{ class B {{ x: Int }} }}",
+            "1:15: an interface hands out a B as a handle, so write resource B: whoever serves it can make it a class",
+        ),
+        (
+            "interface A {{ resource B {{ x: Int }} }}",
+            "1:26: an interface is a contract, so its resource is only a name, resource B, and its functions, like fn B.close(self): its fields are for whoever serves it",
+        ),
+        (
+            "interface A {{ fn f() {{}} }}",
+            "1:15: an interface is a contract, so f has no body here: to define and serve it, write provide A {{ ... }}",
+        ),
+        (
+            "interface A {{ resource B\n fn B.drop(self) }}",
+            "2:2: B.drop is not the contract's: a B drops when its handle goes, and whoever serves it says what that does",
+        ),
+        (
+            "interface A {{ fn f() }}\nfn g() {{ A.f() }}",
+            "2:10: A.f is a contract only (interface A): nothing here serves it, so the file cannot call it",
+        ),
+        (
+            "interface A {{ resource B }}\nfn g(b: B) {{}}",
+            "2:9: B is a resource of a contract only (interface A): nothing here serves it, so only an interface block can name it",
+        ),
+        ("fn f() {{ provide A {{ fn g() {{}} }} }}", "1:10: provide and interface blocks go at the top level of the file"),
+        ("provide A {{ fn b.f(self) {{}} }}", "1:13: a function of A is named plainly, like fn add(...), and called A.add(...)"),
+    ], shared: false)
+}
+
+test "what a module cannot serve" {
+    check_wrong([
+        (
+            "provide A {{ fn f() {{}} }}",
+            "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
+        ),
+        (
+            "interface A {{ fn f() }}",
+            "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
+        ),
     ])
 }
