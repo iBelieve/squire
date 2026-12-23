@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use wasmtime::Engine;
 use wasmtime::component::{Component, Linker, Val};
+use wasmtime::{Engine, StoreLimits, StoreLimitsBuilder};
 
 /// A change to a disk.
 #[derive(Clone)]
@@ -65,6 +65,9 @@ impl Machine {
     }
 }
 
+/// The memory of an app: `APP_MEMORY` of `crates/runtime`.
+const MEMORY: usize = 64 << 20;
+
 /// More than any run here takes: running out is a loop without end.
 const FUEL: u64 = 200_000_000_000;
 
@@ -88,7 +91,7 @@ pub fn program() -> &'static (Engine, Component) {
 pub fn run(machine: &mut Machine, args: &[&str], what: &str) -> Result<(), String> {
     let (engine, component) = program();
     let shared = Arc::new(Mutex::new(std::mem::take(machine)));
-    let mut linker = Linker::<()>::new(engine);
+    let mut linker = Linker::<StoreLimits>::new(engine);
     let host = shared.clone();
     linker
         .instance("squire:console/console@0.1.0")
@@ -160,7 +163,9 @@ pub fn run(machine: &mut Machine, args: &[&str], what: &str) -> Result<(), Strin
         .unwrap();
     linker.define_unknown_imports_as_traps(component).unwrap();
 
-    let mut store = wasmtime::Store::new(engine, ());
+    let limits = StoreLimitsBuilder::new().memory_size(MEMORY).build();
+    let mut store = wasmtime::Store::new(engine, limits);
+    store.limiter(|limits| limits);
     store.set_fuel(FUEL).unwrap();
     // Nothing moves the engine's epoch on.
     store.set_epoch_deadline(1);
