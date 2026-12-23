@@ -43,6 +43,10 @@
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
 //!
+//! An import that takes every provider (`use every`) is linked to all that
+//! step 2, or else step 3, finds, which can be none. So are the interfaces
+//! that it has types from, if its providers export them.
+//!
 //! What a service is given, or allowed, is also for the instances of per-app
 //! components that work for it: they serve nobody else.
 //!
@@ -60,6 +64,7 @@ use lang::ast::At;
 use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
+use squire_optional::EVERY;
 use squire_runtime::{
     CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, SET_CLOCK, TIMER, VIRTIO_DEVICE,
     VIRTIO_TYPES, WALL_CLOCK,
@@ -267,8 +272,12 @@ fn shown(errors: &[Diagnostic], file: &Path) -> Error {
 struct Import {
     /// The interface's full name, or the name the component gave it.
     name: String,
-    /// The interface's full name.
+    /// The interface's full name; after [`EVERY`], if the import takes every
+    /// provider of it.
     interface: String,
+    /// For the interface of an import that takes every provider, or one that
+    /// such an import has types from: that import's interface, as above.
+    types_of: Option<String>,
     /// The device it is for.
     external_id: Option<String>,
     /// Whether its component can do without it.
@@ -315,13 +324,36 @@ impl Component {
             exports: Vec::new(),
             runs: false,
         };
+        // The interfaces that each import with every provider has types from.
+        let mut types_of = BTreeMap::new();
+        for item in world.imports.values() {
+            if let WorldItem::Interface {
+                id,
+                external_id: Some(every),
+                ..
+            } = item
+                && every.starts_with(EVERY)
+            {
+                let mut todo = vec![*id];
+                while let Some(id) = todo.pop() {
+                    for from in resolve.interface_direct_deps(id) {
+                        types_of.insert(from, every.clone());
+                        todo.push(from);
+                    }
+                }
+            }
+        }
         let optional = squire_optional::read(wasm).map_err(|e| Error::msg(format!("{path}: {e}")))?;
         for (key, item) in &world.imports {
             match item {
                 WorldItem::Interface { id, external_id, .. } => {
                     let name = resolve.name_world_key(key);
                     component.imports.push(Import {
-                        interface: interface(key, *id)?,
+                        interface: match external_id {
+                            Some(every) if every.starts_with(EVERY) => every.clone(),
+                            _ => interface(key, *id)?,
+                        },
+                        types_of: types_of.get(id).cloned(),
                         external_id: external_id.clone(),
                         optional: optional.contains(&name),
                         name,
@@ -483,6 +515,16 @@ struct Place {
 /// components of one service that are per app work for the same app.
 /// Empty for an instance that is shared.
 type Client = Vec<usize>;
+
+/// Who an instance of another component of the same service is for, if `user`
+/// is whom one of another service's would be for: one that is per app itself
+/// uses the same app's.
+fn same_client(user: &[usize]) -> &[usize] {
+    match user {
+        [client @ .., _] if !client.is_empty() => client,
+        _ => user,
+    }
+}
 
 /// An instance the graph starts.
 struct Instance<'a> {
@@ -847,26 +889,24 @@ impl<'a> Linker<'a> {
             return Ok(Some(".Kernel".into()));
         }
 
+        if let Some(interface) = interface.strip_prefix(EVERY) {
+            return self.every(place, interface, user).map(Some);
+        }
+        if let Some(every) = &import.types_of
+            && let every = every.strip_prefix(EVERY).expect("it starts so")
+            && let mut providers = self.each(place, every).into_iter()
+            && providers.all(|p| self.component(p).exports.iter().any(|e| e == interface))
+        {
+            return self.every(place, every, user).map(Some);
+        }
+
         let own = &self.services[place.service];
         if !component.driver {
-            let mut inside: Vec<usize> = (0..own.components.len())
-                .filter(|&c| c != place.component && own.components[c].exports.iter().any(|e| e == interface))
-                .collect();
-            if inside.iter().any(|&c| !own.components[c].driver) {
-                // Unless this one stands there itself.
-                let between = component.exports.iter().any(|e| e == interface);
-                inside.retain(|&c| own.components[c].driver == between);
-            }
-            match *inside.as_slice() {
+            match *self.inside(place, interface) {
                 [] => {}
                 [component] => {
                     let service = place.service;
-                    // One that is per app itself uses the same app's.
-                    let user = match user {
-                        [client @ .., _] if !client.is_empty() => client,
-                        _ => user,
-                    };
-                    return self.linked(Place { service, component }, user);
+                    return self.linked(Place { service, component }, same_client(user));
                 }
                 [a, b, ..] => bail!(
                     "{} and {} of its service both export {short}",
@@ -898,6 +938,57 @@ impl<'a> Linker<'a> {
             None if import.optional => nothing(),
             None => bail!("no service in the image provides {interface}"),
         }
+    }
+
+    /// The components of the same service that the one at `place`, which is no
+    /// driver, could have `interface` from, by number.
+    fn inside(&self, place: Place, interface: &str) -> Vec<usize> {
+        let components = &self.services[place.service].components;
+        let exports = |c: &usize| components[*c].exports.iter().any(|e| e == interface);
+        let mut inside: Vec<usize> = (0..components.len())
+            .filter(|c| *c != place.component && exports(c))
+            .collect();
+        if inside.iter().any(|&c| !components[c].driver) {
+            // Unless this one stands there itself.
+            let between = exports(&place.component);
+            inside.retain(|&c| components[c].driver == between);
+        }
+        inside
+    }
+
+    /// Every provider of `interface` for the component at `place`: those of
+    /// its own service, or if it has none, one of each service that provides
+    /// it.
+    fn each(&self, place: Place, interface: &str) -> Vec<Place> {
+        let service = place.service;
+        if !self.component(place).driver {
+            let inside = self.inside(place, interface);
+            if !inside.is_empty() {
+                let place = |component| Place { service, component };
+                return inside.into_iter().map(place).collect();
+            }
+        }
+        let providers = self.providers(|i| i == interface);
+        providers.into_iter().map(|(_, place)| place).collect()
+    }
+
+    /// A link to every provider of `interface`, started, for the component at
+    /// `place`.
+    fn every(&mut self, place: Place, interface: &str, user: &[usize]) -> Result<String> {
+        let mut names = Vec::new();
+        for provider in self.each(place, interface) {
+            let inside = provider.service == place.service;
+            let provided = self.services[provider.service].provides.iter();
+            let restricted = provided
+                .filter(|(p, _)| p.interface == interface)
+                .any(|(p, _)| p.restricted);
+            if restricted && !inside {
+                self.check_given(place, user[0], interface)?;
+            }
+            let user = if inside { same_client(user) } else { user };
+            names.push(quoted(&self.provided(provider, user)?));
+        }
+        Ok(format!(".Every([{}])", names.join(", ")))
     }
 
     /// The instance at `provider`, as a link names it.
@@ -968,8 +1059,9 @@ mod tests {
     use super::*;
 
     /// A component at `path` (in `services/`) with these imports, by the
-    /// interface, `INTERFACE for ID` or `optional INTERFACE`, and these exports. `run` is the
-    /// function.
+    /// interface, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`
+    /// or `INTERFACE with every INTERFACE` (for one it has types from), and
+    /// these exports. `run` is the function.
     fn component(path: &str, imports: &[&str], exports: &[&str]) -> Component {
         let name = path.rsplit('/').next().unwrap();
         Component {
@@ -981,13 +1073,20 @@ mod tests {
                 .map(|import| {
                     let path = import.strip_prefix("optional ");
                     let (import, optional) = (path.unwrap_or(import), path.is_some());
+                    let (import, types_of) = match import.split_once(" with ") {
+                        Some((interface, every)) => (interface, Some(every.to_string())),
+                        None => (import, None),
+                    };
                     let (interface, id) = match import.split_once(" for ") {
                         Some((interface, id)) => (interface, Some(id.to_string())),
                         None => (import, None),
                     };
                     Import {
-                        name: interface.into(),
+                        // (A component calls one with every provider as it
+                        // likes.)
+                        name: interface.trim_start_matches(EVERY).into(),
                         interface: interface.into(),
+                        types_of,
                         external_id: id,
                         optional,
                     }
@@ -1161,6 +1260,76 @@ instance shell {
     /// Each service using a per-app one gets an instance of it, with its
     /// own hosts; they share everything else. One allowed no hosts gets an
     /// egress that was never configured, which refuses every host.
+    /// `use every`: the providers in the same service, or else in all others,
+    /// and the interfaces that come with their types.
+    #[test]
+    fn an_import_can_have_every_provider() {
+        const VOLUMES: &str = "squire:storage/volumes@0.1.0";
+        let every = format!("every {VOLUMES}");
+        let files = format!("{FILES} with {every}");
+        let system = |name: &str, provides: &str| {
+            let system = component(&format!("{name}/{name}"), &[], &[VOLUMES, FILES]);
+            service(name, provides, vec![system])
+        };
+        let links = |services: &[Service], init: &str| {
+            let graph = graph(services, init).unwrap();
+            let (_, shell) = graph.split_once("instance shell {\n").unwrap();
+            let links = shell.lines().filter(|line| line.contains("link"));
+            links.map(|line| line.trim().to_string()).collect::<Vec<_>>()
+        };
+        let shell = || app("shell", &[&every, &files]);
+        let open = "provide Volumes";
+        assert_eq!(
+            links(
+                &[system("fat", open), system("ext4", open), shell()],
+                "start shell"
+            ),
+            [
+                r#"link files { from: .Every(["fat", "ext4"]) }"#,
+                r#"link volumes { from: .Every(["fat", "ext4"]) }"#,
+            ]
+        );
+        assert_eq!(
+            links(&[shell()], "start shell"),
+            [
+                "link files { from: .Every([]) }",
+                "link volumes { from: .Every([]) }"
+            ]
+        );
+        // One of them has to be given.
+        let services = [
+            system("fat", open),
+            system("ext4", "provide Volumes { restricted: true }"),
+            shell(),
+        ];
+        let refused = error(&services, "start shell");
+        assert!(refused.contains("Volumes is restricted"), "{refused}");
+        let given = links(&services, "start shell { give Volumes }");
+        assert_eq!(given[1], r#"link volumes { from: .Every(["fat", "ext4"]) }"#);
+        // Those of the same service come before others, and what stands
+        // between them and the rest uses every driver.
+        let block = format!("every {BLOCK}");
+        let drivers = service(
+            "shell",
+            "",
+            vec![
+                component("shell/shell", &[&block], &["run"]),
+                component("shell/disks", &[&block], &[BLOCK]),
+                component("shell/drivers/card", &[], &[BLOCK]),
+                component("shell/drivers/stick", &[], &[BLOCK]),
+            ],
+        );
+        let graph = graph(&[drivers, system("fat", open)], "start shell").unwrap();
+        let every: Vec<&str> = graph.lines().filter(|line| line.contains(".Every")).collect();
+        assert_eq!(
+            every,
+            [
+                r#"    link "block-device" { from: .Every(["card", "stick"]) }"#,
+                r#"    link "block-device" { from: .Every(["disks"]) }"#,
+            ]
+        );
+    }
+
     #[test]
     fn per_app_services_have_an_instance_for_each_user() {
         let services = [network(), app("mail", &[NET]), app("chat", &[NET])];

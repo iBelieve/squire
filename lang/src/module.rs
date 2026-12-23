@@ -48,6 +48,28 @@
 //! }
 //! ```
 //!
+//! `use every` is for an interface that several components may provide, such
+//! as a disk. The interface's name is then a type whose values are its
+//! providers: `BlockDevice.all()` gives those that run now (none is no error),
+//! the interface's functions are methods, and `name()` is what the system
+//! calls the provider. Types that the interface hands out are the same type
+//! whichever provider they come from, and a call of a resource's method goes to
+//! the provider that has the resource.
+//!
+//! ```text
+//! use every squire:block/BlockDevice as Disk
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     for disk in Disk.all() {
+//!         print("{disk.name()}: {disk.sectors()?} sectors")
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
+//! In WIT, that is a resource of an interface of the component's own, made
+//! from the one it uses (`every` in `crate::wit`).
+//!
 //! ```text
 //! use squire:todo/Todos
 //!
@@ -555,6 +577,8 @@ pub struct Use {
     /// Whether the file can do without them (`use optional`): it runs where
     /// nothing provides them, and asks before it calls them.
     pub optional: bool,
+    /// Whether it uses every provider there is, each a value (`use every`).
+    pub every: bool,
     /// Its line, from 1.
     pub line: usize,
 }

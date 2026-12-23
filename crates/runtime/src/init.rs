@@ -273,6 +273,16 @@ impl kernel::HostInstance for Init {
         // The links' handles are taken, whatever becomes of the call.
         let mut spawned = None;
         let mut providers = Vec::new();
+        let instances = &mut self.instances;
+        let mut take = |instance: Resource<Running>| {
+            let provider = instances.remove(&instance)?;
+            // Its store is busy for as long as its `run` runs, so calls to it
+            // would wait forever.
+            if provider.spawned.load(core::sync::atomic::Ordering::Relaxed) {
+                spawned.get_or_insert_with(|| provider.name.clone());
+            }
+            Result::<_>::Ok(provider)
+        };
         for link in links {
             let provider = match link.provider {
                 Provider::BuiltIn => Provided::Kernel,
@@ -283,14 +293,13 @@ impl kernel::HostInstance for Init {
                         None => Provided::NoDevice(device),
                     }
                 }
-                Provider::ExportOf(instance) => {
-                    let provider = self.instances.remove(&instance)?;
-                    // Its store is busy for as long as its `run` runs, so
-                    // calls to it would wait forever.
-                    if provider.spawned.load(core::sync::atomic::Ordering::Relaxed) {
-                        spawned.get_or_insert_with(|| provider.name.clone());
-                    }
-                    provider.provided()
+                Provider::ExportOf(instance) => take(instance)?.provided(),
+                Provider::Every(instances) => {
+                    let each = instances.into_iter().map(|instance| {
+                        let provider = take(instance)?;
+                        Ok((provider.name, provider.callee))
+                    });
+                    Provided::Every(each.collect::<Result<_>>()?)
                 }
                 Provider::Nothing => Provided::Nothing,
             };

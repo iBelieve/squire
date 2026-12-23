@@ -238,8 +238,18 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
         .Kernel => Ok(.BuiltIn),
         .Device(device) => Ok(.Device(device)),
         .Nothing => Ok(.Nothing),
-        .Instance(name) => Ok(.ExportOf(self.places[self.place(name)?].instance.share()?)),
+        .Instance(name) => Ok(.ExportOf(self.share(name)?)),
+        .Every(names) => {
+            var each = []
+            for name in names { each.push(self.share(name)?) }
+            Ok(.Every(each))
+        }
     }
+}
+
+// Another handle to the instance called `name`.
+fn System.share(self, name: Str) -> Result<Instance, Str> {
+    self.places[self.place(name)?].instance.share()
 }
 
 // Where the instance called `name` is in `places`: if it is not, the graph
@@ -291,6 +301,12 @@ fake Kernel {
         Instance { name: name }
     }
 
+    fn names_of(instances: List<Instance>) -> Str {
+        var names = []
+        for instance in instances { names.push(instance.name) }
+        names.join(" ")
+    }
+
     fn Component.load(path: Str) -> Result<Component, Str> {
         if path == "missing" { return Err("the boot image has no missing") }
         asked.push("load {path}")
@@ -321,6 +337,7 @@ fake Kernel {
                 .BuiltIn => ", {link.name} <- kernel",
                 .Device(device) => ", {link.name} <- device {device}",
                 .ExportOf(instance) => ", {link.name} <- {instance.name}",
+                .Every(each) => ", {link.name} <- each of {Kernel.names_of(each)}",
                 .Nothing => ", {link.name} <- nothing",
             }
         }
@@ -393,6 +410,20 @@ test "init does what the graph says, in order" {
     assert_eq(handles, 0)
 }
 
+test "an import can have every provider there is" {
+    Kernel.follow([
+        "instance x {{ component: \"a.wasm\" }}",
+        "instance gone {{ component: \"a.wasm\" }}",
+        "instance user {{",
+        "    component: \"a.wasm\"",
+        "    link device {{ from: .Every([\"x\", \"gone\"]) }}",
+        "    link console {{ from: .Every([]) }}",
+        "}}",
+    ])?
+    assert_eq(asked[asked.len() - 1], "start user = a.wasm, test:a/device <- each of x gone, squire:console/console@0.1.0 <- each of ")
+    assert_eq(handles, 0)
+}
+
 test "what the machine has nothing for is left out, which is no failure" {
     Kernel.follow([
         "instance gone {{ component: \"a.wasm\", keep_compiled: true, run }}",
@@ -449,8 +480,8 @@ test "a graph that is not there, or that init cannot read, is one failure" {
 }
 
 test "an instance's line says how it is linked" {
-    let link = [Wire { name: "clock", from: .Kernel }, Wire { name: "pong", from: .Instance("p") }]
+    let link = [Wire { name: "clock", from: .Kernel }, Wire { name: "pong", from: .Instance("p") }, Wire { name: "disk", from: .Every(["a", "b"]) }, Wire { name: "card", from: .Every([]) }]
     let setup = Setup { name: "ping", component: "ping.wasm", link }
-    assert_eq(started_line(setup), "started ping: clock <- kernel, pong <- p")
+    assert_eq(started_line(setup), "started ping: clock <- kernel, pong <- p, disk <- each of a b, card <- none")
     assert_eq(started_line(Setup { link: [], restart: true, ..setup }), "started ping (restarts if it traps), with no links")
 }

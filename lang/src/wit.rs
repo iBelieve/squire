@@ -11,6 +11,7 @@ use crate::module::{
 };
 use crate::package::{Source, Wrong};
 use crate::parser::{Asks, Mention};
+use squire_optional::EVERY;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -342,6 +343,9 @@ enum Base {
 /// what this one is for. Then it is a named import (`import tablet:
 /// squire:virtio/device`), which the composition graph links by that name.
 ///
+/// A `use every` line imports an interface of the file's own instead, which
+/// [`every`] makes, with [`EVERY`] and the interface's name as its ID.
+///
 /// Also the type name each interface goes by in the file, where a line
 /// gives one to an interface imported as itself.
 fn file_world(
@@ -398,6 +402,7 @@ fn file_world(
     let mut aliases = HashMap::new();
     let mut plain = HashMap::new();
     let mut types = HashMap::new();
+    let mut every_ids = HashMap::new();
     // Each line's import in the world, and what the line says of it.
     let mut said = Vec::new();
     for &(one, name, alias, id, iface) in &found {
@@ -414,6 +419,22 @@ fn file_world(
         }
         let path = path(resolve, id, name);
         let key = match alias {
+            _ if one.every => {
+                if let Some(other) = found.iter().find(|f| f.4 == iface && f.0.line != one.line) {
+                    return Err(at(format!(
+                        "{} is used on line {} too: a file uses one provider, or each there is",
+                        one.path(name),
+                        other.0.line
+                    )));
+                }
+                let ty = alias.cloned().unwrap_or_else(|| type_name(name));
+                let wit = crate::export::wit_name(&ty).map_err(at)?;
+                let made = every(resolve, iface, &path, &wit)
+                    .map_err(|e| at(format!("use every {}: {e}", one.path(name))))?;
+                text.push_str(&format!("  import %{wit}: {made}"));
+                every_ids.insert(wit.clone(), format!("{EVERY}{path}"));
+                WorldKey::Name(wit)
+            }
             Some(alias) if times > 1 || one.external_id.is_some() => {
                 let wit = crate::export::wit_name(alias).map_err(at)?;
                 text.push_str(&format!("  import {wit}: {path};\n"));
@@ -458,7 +479,10 @@ fn file_world(
         else {
             unreachable!("the world imports what the lines name");
         };
-        *external_id = one.external_id.clone();
+        *external_id = match &key {
+            WorldKey::Name(wit) if one.every => every_ids.remove(wit),
+            _ => one.external_id.clone(),
+        };
         if one.optional {
             docs.contents = Some(OPTIONAL.to_string());
         }
@@ -526,6 +550,112 @@ fn file_world(
         }
     }
     Ok((world, aliases))
+}
+
+/// The interface that a `use every` line imports for `iface`, whose full name
+/// is `path`: a resource `name` whose values are the providers of `iface`,
+/// and whose methods are its functions. It uses the types of `iface`, so they
+/// are the same types wherever the file gets them.
+fn every(resolve: &Resolve, iface: InterfaceId, path: &str, name: &str) -> Result<String, String> {
+    let iface = &resolve.interfaces[iface];
+    let mut text = String::from("interface {\n");
+    if iface.types.contains_key(name) {
+        return Err(format!(
+            "it has a type {0} of its own: give its providers another name, as in `use every .. as {0}Provider`",
+            type_name(name)
+        ));
+    }
+    if !iface.types.is_empty() {
+        let types: Vec<String> = iface.types.keys().map(|ty| format!("%{ty}")).collect();
+        // (The version goes before the list.)
+        text.push_str(&format!("    use {path}.{{{}}};\n", types.join(", ")));
+    }
+    text.push_str(&format!(
+        "    resource %{name} {{\n      all: static func() -> list<%{name}>;\n      name: func() -> string;\n"
+    ));
+    for f in iface.functions.values() {
+        let start = match f.kind {
+            FunctionKind::Freestanding => "func",
+            FunctionKind::AsyncFreestanding => "async func",
+            FunctionKind::Method(_) | FunctionKind::AsyncMethod(_) => continue,
+            _ => {
+                return Err(format!(
+                    "nothing says which provider its {} would go to: only functions, and methods of its resources, can have several",
+                    f.name
+                ));
+            }
+        };
+        if ["all", "name", "drop"].contains(&f.name.as_str()) {
+            return Err(format!(
+                "its function {0} would hide the {0} that each provider has",
+                f.name
+            ));
+        }
+        for line in f.docs.contents.as_deref().unwrap_or_default().lines() {
+            text.push_str(&format!("      /// {line}\n"));
+        }
+        let params = f
+            .params
+            .iter()
+            .map(|p| Ok(format!("%{}: {}", p.name, type_text(resolve, &p.ty)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let result = match &f.result {
+            Some(ty) => format!(" -> {}", type_text(resolve, ty)?),
+            None => String::new(),
+        };
+        text.push_str(&format!(
+            "      %{}: {start}({}){result};\n",
+            f.name,
+            params.join(", ")
+        ));
+    }
+    text.push_str("    }\n  }\n");
+    Ok(text)
+}
+
+/// `ty` as WIT text, in an interface that uses the types with a name.
+fn type_text(resolve: &Resolve, ty: &Type) -> Result<String, String> {
+    let text = |ty: &Type| type_text(resolve, ty);
+    let or_none = |ty: &Option<Type>| ty.as_ref().map_or(Ok("_".to_string()), text);
+    Ok(match ty {
+        Type::Bool => "bool".into(),
+        Type::U8 => "u8".into(),
+        Type::U16 => "u16".into(),
+        Type::U32 => "u32".into(),
+        Type::U64 => "u64".into(),
+        Type::S8 => "s8".into(),
+        Type::S16 => "s16".into(),
+        Type::S32 => "s32".into(),
+        Type::S64 => "s64".into(),
+        Type::F32 => "f32".into(),
+        Type::F64 => "f64".into(),
+        Type::Char => "char".into(),
+        Type::String => "string".into(),
+        Type::ErrorContext => "error-context".into(),
+        Type::Id(id) => {
+            let def = &resolve.types[*id];
+            if let Some(name) = &def.name {
+                return Ok(format!("%{name}"));
+            }
+            match &def.kind {
+                TypeDefKind::Type(ty) => text(ty)?,
+                TypeDefKind::Option(ty) => format!("option<{}>", text(ty)?),
+                TypeDefKind::List(ty) => format!("list<{}>", text(ty)?),
+                TypeDefKind::Result(r) => format!("result<{}, {}>", or_none(&r.ok)?, or_none(&r.err)?),
+                TypeDefKind::Tuple(t) => {
+                    let parts = t.types.iter().map(text).collect::<Result<Vec<_>, _>>()?;
+                    format!("tuple<{}>", parts.join(", "))
+                }
+                TypeDefKind::Stream(Some(ty)) => format!("stream<{}>", text(ty)?),
+                TypeDefKind::Future(Some(ty)) => format!("future<{}>", text(ty)?),
+                TypeDefKind::Handle(wit_parser::Handle::Own(id)) => text(&Type::Id(*id))?,
+                TypeDefKind::Handle(wit_parser::Handle::Borrow(id)) => {
+                    format!("borrow<{}>", text(&Type::Id(*id))?)
+                }
+                kind => return Err(format!("Squire modules cannot use {} types yet", kind.as_str())),
+            }
+        }
+    })
 }
 
 /// A package file's world, made from its exports ([`crate::export`]).
@@ -960,6 +1090,17 @@ pub fn describe_as(
         ..Descriptor::default()
     };
     let mut names = CoreNames::default();
+    // The interfaces that it uses with `use every`. Such an interface comes
+    // itself only for its types and their methods: its functions are those of
+    // each provider.
+    let every: HashSet<&str> = world
+        .imports
+        .values()
+        .filter_map(|item| match item {
+            WorldItem::Interface { external_id, .. } => external_id.as_deref()?.strip_prefix(EVERY),
+            _ => None,
+        })
+        .collect();
     // What a file asks of its links, and which interfaces it asks why they are
     // missing: only then does it have the type of the answer.
     let mut imported = world.imports.iter().filter_map(|(key, item)| match item {
@@ -990,6 +1131,13 @@ pub fn describe_as(
                 // Types come along with the functions that use them.
                 WorldItem::Type { .. } => continue,
             };
+            let of_every = imports && every.contains(resolve.name_world_key(key).as_str());
+            let funcs: Vec<_> = funcs
+                .into_iter()
+                .filter(|f| {
+                    !of_every || matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_))
+                })
+                .collect();
             if imports
                 && let Some(id) = iface_id
                 && exported_interfaces.contains(&id)
@@ -1003,7 +1151,7 @@ pub fn describe_as(
                         "the world imports and exports {shown}: Squire cannot tell their resources apart yet"
                     ));
                 }
-                if used_as == iface.name.as_deref().map(type_name) {
+                if !of_every && used_as == iface.name.as_deref().map(type_name) {
                     return Err(format!(
                         "the world imports and exports {shown}: give the one it uses another name, as in `use .. as Other`"
                     ));

@@ -259,6 +259,7 @@ test "what a package's first lines cannot say" {
     assert_eq(wrong_with([(0, "", "use a:b/C"), (1, "", "fake C {{}}")]), "101:1: a fake stands in for an interface the file uses, and this code uses none")
     assert_eq(wrong_with([(0, "", "fake C {{}}")], library: true), "1:1: a fake stands in for an interface the file uses, and this code uses none")
     assert_eq(wrong_with([(0, "", "use a:b/C\nuse optional a:b/C")]), "2:1: line 1 says otherwise about whether a:b/C is optional: a package can do without it, or not")
+    assert_eq(wrong_with([(0, "", "use a:b/C\nuse every a:b/C")]), "2:1: line 1 says otherwise about whether this is every a:b/C: a package uses one, or each there is")
     assert_eq(wrong_with([(0, "", "use a:b/C@1.0.0\nuse a:b/C@2.0.0")]), "2:1: line 1 uses another version of a:b/C: a package uses one")
     assert_eq(wrong_with([(0, "", "use a:b/C"), (0, "a", "use a:b/C as D")]), "101:1: line 1 uses a:b/C by another name: a package calls an interface the same in every file")
 }

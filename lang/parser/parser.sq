@@ -4,7 +4,7 @@
 // file     = {header NEWLINE} {(stmt | fake | contract) (NEWLINE | ";")}
 // header   = "world" PATH | "package" PATH           (PATH: names and numbers with ":", "/", "@",
 //                                                     "-" and "." between, and no spaces)
-//          | "use" ["optional"] interface ["as" NAME] ["for" STRING]
+//          | "use" ["optional" | "every"] interface ["as" NAME] ["for" STRING]
 //          | ["pub"] "use" PATH (["as" NAME] | "/" "{" {NAME ["as" NAME] ","} "}")
 // interface = PATH | PATH "/" "{" {NAME ","} "}" ["@" INT {"." INT}]
 // contract = "provide" (NAME | interface) "{" {types} {(item | type) (NEWLINE | ";")} "}"
@@ -474,7 +474,7 @@ fn Parser.path(self) -> Str {
 /// a colon.
 fn Parser.names_interface(self) -> Bool {
     let from = self.at
-    if self.is_optional() {
+    if self.is_before_use("optional") || self.is_before_use("every") {
         self.at += 1
     }
     let path = self.path()
@@ -482,9 +482,10 @@ fn Parser.names_interface(self) -> Bool {
     path.contains(":")
 }
 
-/// Whether the word `optional` is next, and not a library's name.
-fn Parser.is_optional(self) -> Bool {
-    self.is_word("optional") && self.ahead(1) != .Slash
+/// Whether `word`, which says how a `use` line uses an interface, is next, and
+/// not a library's name.
+fn Parser.is_before_use(self, word: Str) -> Bool {
+    self.is_word(word) && self.ahead(1) != .Slash
 }
 
 /// The rest of the line `package squire:todo@0.1.0`, which starts at `at`.
@@ -504,12 +505,13 @@ fn Parser.package(self, at: Pos) -> Result<Package, SyntaxError> {
     Err(wrong_at(at, "{why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"))
 }
 
-let USE_INTERFACE = "a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
+let USE_INTERFACE = "a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"`, `use optional squire:random/Entropy` or `use every squire:block/BlockDevice`"
 
 /// The rest of a `use` line that names interfaces, which starts at `at`.
 fn Parser.interface_use(self, at: Pos) -> Result<InterfaceUse, SyntaxError> {
-    let optional = self.is_optional()
-    if optional {
+    let optional = self.is_before_use("optional")
+    let every = self.is_before_use("every")
+    if optional || every {
         self.at += 1
     }
     let plain = self.interfaces(at, USE_INTERFACE)?
@@ -523,13 +525,16 @@ fn Parser.interface_use(self, at: Pos) -> Result<InterfaceUse, SyntaxError> {
         }
     }
     let names = [Used { alias, ..plain.names[0] }]
-    let named = InterfaceUse { optional, names: if plain.names.len() == 1 { names } else { plain.names }, ..plain }
+    let named = InterfaceUse { optional, every, names: if plain.names.len() == 1 { names } else { plain.names }, ..plain }
     if !self.eat(.For) {
         return Ok(named)
     }
     match self.peek() {
         .Str(id) if is_id(id) => {
             self.at += 1
+            if every {
+                return Err(wrong_at(at, "`for` says which one an interface is for, and `use every` takes each there is"))
+            }
             if names.len() != plain.names.len() {
                 return Err(wrong_at(at, "`for` says what one interface is for, not a list: give that interface a use line of its own"))
             }
@@ -570,7 +575,7 @@ fn Parser.interfaces(self, at: Pos, hint: Str) -> Result<InterfaceUse, SyntaxErr
             }))
         }
     }
-    Ok(InterfaceUse { at, optional: false, package, version, names, id: None })
+    Ok(InterfaceUse { at, optional: false, every: false, package, version, names, id: None })
 }
 
 let USE_ITEM = "a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
@@ -578,8 +583,11 @@ let USE_ITEM = "a use line names items of a module by its path, where @ is the p
 /// The rest of a `use` line that names what a module defines, which starts at
 /// `at`.
 fn Parser.item_use(self, at: Pos, public: Bool) -> Result<ItemUse, SyntaxError> {
-    if self.is_optional() {
+    if self.is_before_use("optional") {
         return Err(wrong_at(at, "only an interface of another component can be optional: {USE_ITEM}"))
+    }
+    if self.is_before_use("every") {
+        return Err(wrong_at(at, "only an interface of another component has several providers: {USE_ITEM}"))
     }
     let whole = self.path()
     var path = whole.split("/")

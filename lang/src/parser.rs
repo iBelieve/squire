@@ -237,6 +237,7 @@ impl<'a> Reader<'a> {
         Use {
             line: self.line(),
             optional: self.flag(),
+            every: self.flag(),
             package: self.string(),
             version: self.optional(Self::string),
             interfaces: self

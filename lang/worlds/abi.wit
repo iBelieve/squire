@@ -153,6 +153,20 @@ interface relay {
   echo-char: func(c: char) -> char;
 }
 
+/// One that cannot have several providers (`use every`), as each has a name.
+interface named {
+  name: func() -> string;
+}
+
+/// Another, unless they go by another name than its type.
+interface typed {
+  record typed {
+    size: u32,
+  }
+
+  get: func() -> typed;
+}
+
 /// Resources a file makes and drops (`drops.sq`).
 world drops {
   import console;

@@ -2984,6 +2984,22 @@ fn use_lines_are_checked() {
             "line 1: test:res/Host is imported twice, and it defines resources",
         ),
         (
+            "use test:abi/Host\nuse every test:abi/Host as Hosts\n",
+            "line 2: test:abi/Host is used on line 1 too: a file uses one provider, or each there is",
+        ),
+        (
+            "use every test:res/Host as Hosts\n",
+            "line 1: use every test:res/Host: nothing says which provider its [constructor]tally would go to",
+        ),
+        (
+            "use every test:abi/Named\n",
+            "line 1: use every test:abi/Named: its function name would hide the name that each provider has",
+        ),
+        (
+            "use every test:abi/Typed\n",
+            "line 1: use every test:abi/Typed: it has a type Typed of its own",
+        ),
+        (
             "use test:abi/{Host, Waiter} for \"x\"\n",
             "`for` says what one interface is for, not a list",
         ),

@@ -206,6 +206,7 @@ image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/cra
 image_files+=("system/tests/crash-gc.wasm=$root/system/tests/crash-gc.wat")
 image_files+=("system/tests/pong.wasm=$root/components/pong.sq")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
+image_files+=("system/tests/drive.wasm=$root/system/tests/drive.sq" "system/tests/drive-client.wasm=$root/system/tests/drive-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
 # A file on the disk larger than one call between components can pass (1 MiB).
 large="$net/numbers.txt"
@@ -890,6 +891,24 @@ expected_tests=(
     "[todo-client] [ ] 2 eggs"
     "[todo-client] no entropy: nothing provides it"
     "[init] todo-client finished"
+    # Two providers of one interface, which a client uses both: each call of
+    # a folder goes to the provider that has it, and one that traps is gone
+    # without the other.
+    "[init] started red-drive, with no links"
+    "[init] started blue-drive, with no links"
+    "[init] started drive-client: console <- kernel, drive <- each of red-drive blue-drive, drives <- each of red-drive blue-drive"
+    "[drive-client] red-drive has 1 folder: photos"
+    "[drive-client] blue-drive has 2 folders: photos music"
+    "[drive-client] photos holds a from red-drive"
+    "[drive-client] music holds b from blue-drive"
+    "[drive-client] mixed: it was given a resource of another provider"
+    "wasm: red-drive trapped: "
+    "[drive-client] smash failed: red-drive trapped: "
+    "[drive-client] left: blue-drive"
+    "[init] drive-client finished"
+    "[init] started no-drive-client: console <- kernel, drive <- none, drives <- none"
+    "[no-drive-client] left: nothing"
+    "[init] no-drive-client finished"
     # A service whose calls overlap: each returns when it is due, and a
     # trap ends those that wait, and not their caller.
     "wasm: compiled alarm ("
