@@ -133,10 +133,8 @@ fn starts_file_system(sector: Bytes) -> Bool {
     jumps && (sector[3..11] == bytes("EXFAT   ") || has_size && sector[13] != 0 && sector[21] >= 0xf0)
 }
 
-fn gpt<D: Disk>(disk: D, sectors: Int) -> Result<List<Partition>, Str> {
-    if sectors < 3 {
-        return damaged()
-    }
+/// The header of `disk`'s GPT, once its checksum was found to be right.
+fn gpt_header<D: Disk>(disk: D) -> Result<Header, Str> {
     let sector = read_bytes(disk, start: SECTOR, count: SECTOR)?
     let header = Header.from_bytes(sector, 0)?
     if header.magic != bytes("EFI PART") || int(header.size) < 92 || int(header.size) > SECTOR {
@@ -150,7 +148,15 @@ fn gpt<D: Disk>(disk: D, sectors: Int) -> Result<List<Partition>, Str> {
     if header.revision >> 16 != 1 {
         return Err("the disk's partition table is of a version this does not know")
     }
+    Ok(header)
+}
 
+/// The partitions that the GPT of `disk`, which has `sectors`, lists.
+fn gpt<D: Disk>(disk: D, sectors: Int) -> Result<List<Partition>, Str> {
+    if sectors < 3 {
+        return damaged()
+    }
+    let header = gpt_header(disk)?
     let entry_size = int(header.entry_size)
     let first = number(header.first)
     let end = number(header.last) + 1
@@ -262,4 +268,129 @@ test "partitions cannot overlap or leave the disk" {
     for bad in [at(start: 0, sectors: 5), at(start: 5, sectors: 0), at(start: 99, sectors: 2)] {
         assert_eq(check([bad], first: 1, end: 100), outside)
     }
+}
+
+/// A disk in memory.
+class Sectors { data: Bytes }
+
+impl Disk for Sectors {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.data.len() / SECTOR) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        Ok(self.data[sector * SECTOR..(sector + count) * SECTOR])
+    }
+}
+
+/// What `partitions` says about a disk of the sectors in `data`.
+fn listed(data: Bytes) -> Result<List<Partition>, Str> {
+    partitions(Sectors { data: bytes(data) })
+}
+
+/// The first sector of a disk whose MBR has the partitions `parts`, each
+/// its kind, start and size.
+fn mbr(parts: List<(Int, Int, Int)>) -> Bytes {
+    var sector = bytes(SECTOR)
+    for i in 0..parts.len() {
+        let (kind, start, count) = parts[i]
+        let at = MBR_ENTRIES + i * 16
+        sector[at + 4] = u8(kind)
+        sector.set_le(at + 8, u32(start))
+        sector.set_le(at + 12, u32(count))
+    }
+    sector.set_le(510, MBR_MAGIC)
+    sector
+}
+
+test "an MBR lists up to four partitions" {
+    let disk = mbr([(0x0c, 1, 40), (0, 0, 0), (0x83, 41, 59)]) + bytes(99 * SECTOR)
+    assert_eq(listed(disk)?, [
+        Partition { number: 1, start: 1, sectors: 40, kind: .Mbr(0x0c), name: "" },
+        Partition { number: 3, start: 41, sectors: 59, kind: .Mbr(0x83), name: "" },
+    ])
+}
+
+test "other first sectors are no table" {
+    let none = Err("the disk has no partition table")
+    assert_eq(listed(bytes(0)), Err("the disk is empty"))
+    assert_eq(listed(bytes(SECTOR)), none)
+    var active = mbr([(0x0c, 1, 40)])
+    active[MBR_ENTRIES] = u8(1)
+    assert_eq(listed(active), none)
+    // File systems on the whole disk.
+    var fat = mbr([])
+    fat[0] = u8(0xeb)
+    fat[2] = u8(0x90)
+    fat.set_le(11, u16(512))
+    fat[13] = u8(8)
+    fat[21] = u8(0xf8)
+    assert_eq(listed(fat), none)
+    fat[21] = u8(0)
+    assert_eq(listed(fat), Ok([]))
+    fat.set_bytes(3, bytes("EXFAT   "))
+    assert_eq(listed(fat), none)
+}
+
+/// The size of the disk that `with_gpt` makes, in sectors.
+let SIZE = 40
+
+/// A disk with a GPT of two partitions, whose header `change` changes
+/// before its checksum is put in.
+fn with_gpt(change: fn(Header) -> Header) -> Bytes {
+    var entry = bytes(128)
+    entry.set_bytes(0, bytes([u8(1)]))
+    entry.set_le(32, u64(5))
+    entry.set_le(40, u64(9))
+    var named = bytes(128)
+    named.set_bytes(0, bytes([u8(2)]))
+    named.set_le(32, u64(10))
+    named.set_le(40, u64(19))
+    named.set_le(56, u16(0x48))
+    named.set_le(58, u16(0xd83d))
+    named.set_le(60, u16(0xe9))
+    let entries = entry + bytes(128) + named
+    let header = await change(Header {
+        magic: bytes("EFI PART"),
+        revision: u32(0x1_0000),
+        size: u32(92),
+        checksum: u32(0),
+        here: u64(1),
+        first: u64(4),
+        last: u64(35),
+        entries: u64(2),
+        count: u32(3),
+        entry_size: u32(128),
+        entries_checksum: crc32(entries),
+    })
+    var sector = bytes(SECTOR)
+    header.write_to(sector, 0)
+    sector.set_le(CHECKSUM_AT, crc32(sector[0..92]))
+    let disk = mbr([(PROTECTIVE, 1, SIZE - 1)]) + sector + entries
+    disk + bytes(SIZE * SECTOR - disk.len())
+}
+
+test "a GPT lists partitions, with their names" {
+    let found = listed(with_gpt(fn(header) { header }))?
+    assert_eq(found.iter().map(fn(one) { (one.number, one.start, one.sectors, one.name) }).to_list(), [
+        (1, 5, 5, ""), (3, 10, 10, "H?é"),
+    ])
+    assert_eq(found[1].kind, .Gpt("00000002-0000-0000-0000-000000000000"))
+}
+
+test "a damaged GPT gives an error" {
+    let changes: List<fn(Header) -> Header> = [
+        fn(h) { Header { magic: bytes("EFI PORT"), ..h } },
+        fn(h) { Header { here: u64(2), ..h } },
+        fn(h) { Header { entry_size: u32(100), ..h } },
+        fn(h) { Header { last: u64(40), ..h } },
+        fn(h) { Header { entries: u64(1), ..h } },
+        fn(h) { Header { entries_checksum: u32(1), ..h } },
+    ]
+    for change in changes {
+        assert_eq(listed(with_gpt(change)), damaged())
+    }
+    let newer = with_gpt(fn(h) { Header { revision: u32(0x2_0000), ..h } })
+    assert_eq(listed(newer), Err("the disk's partition table is of a version this does not know"))
+    let large = with_gpt(fn(h) { Header { count: u32(1_000_000), ..h } })
+    assert_eq(listed(large), Err("the disk's partition table is too large, or damaged"))
+    assert_eq(listed(with_gpt(fn(h) { h })[0..2 * SECTOR]), damaged())
 }

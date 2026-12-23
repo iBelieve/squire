@@ -16,15 +16,15 @@ clippy-wasm = [
     "--package=wasi-adapter",
 ]
 
-# The language's own component has a stack of 8 MiB (lang/build.rs). Its tests
-# run on threads, which have 2 MiB by default: hardly enough for programs that
-# call functions 20 deep, in a debug build.
-[env]
-RUST_MIN_STACK = "8388608"
-
 # Random numbers for the crates in the SSH server (components/ssh) that get
 # them from `getrandom`: from the component's own function, which asks the
 # entropy driver. The crate has no other way for this target, and takes this
 # one only by a flag.
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", 'getrandom_backend="custom"']
+
+# Tests run on threads, whose stacks are 2 MiB if nothing says otherwise. In a
+# debug build that is as much as the Squire interpreter takes for 20 calls
+# within each other.
+[env]
+RUST_MIN_STACK = "8388608"

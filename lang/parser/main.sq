@@ -58,3 +58,27 @@ fn finished(writer: Writer) -> Encoded {
     let (numbers, texts, floats) = writer.finish()
     Encoded { numbers, texts, floats }
 }
+
+test "tokens and trees are sent as numbers" {
+    // How many there are; for each its line, its column, its bytes and what
+    // it is: a name with its text, an operator, an integer in halves.
+    let Encoded { numbers, texts, .. } = Syntax.lex("a+5", 3).map_err(fn(e) { e.message })?
+    assert_eq(numbers, [[4, 3, 1, 0, 1, 6, 0, 3, 2, 1, 2, 0, 3, 3, 2, 3, 1, 5, 0, 3, 4, 3, 3, 8]])
+    assert_eq(texts, ["a"])
+    // No first lines (no world, package, interfaces or items), contracts,
+    // comments or mentions, and no print. One statement on line 3 to its end
+    // there, not public, a value: the text of a variable. And no fakes.
+    let tree = Syntax.parse("a", 3, shared: false).map_err(fn(e) { e.message })?
+    assert_eq((tree.numbers, tree.texts), ([[0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 3, 0, 0, 3, 1, 7, 0, 0]], ["a"]))
+}
+
+test "what is wrong is sent with its place" {
+    assert_eq(
+        Syntax.lex("\"a", 1),
+        Err(SyntaxError { line: 1, col: 1, message: "this string has no closing quote", incomplete: false }),
+    )
+    assert_eq(
+        Syntax.parse("(", 7, shared: false),
+        Err(SyntaxError { line: 7, col: 2, message: "expected an expression, found the end of the input", incomplete: true }),
+    )
+}

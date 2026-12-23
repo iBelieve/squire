@@ -2,8 +2,8 @@
 //! WASI's clocks, randomness, environment and exit, served from Squire's
 //! own capabilities. Programs built with standard toolchains, such as
 //! JavaScript apps componentized with StarlingMonkey, import these; the
-//! composition graph composes such a program with this adapter (`compose
-//! APP wasi`), so each program gets an adapter of its own, which reaches
+//! composition graph composes such a program with this adapter (`plug
+//! "system/wasi.wasm"`), so each program gets an adapter of its own, which reaches
 //! only what the program's links give it.
 //!
 //! - `wasi:clocks/monotonic-clock`: the kernel's clock, and its timer for

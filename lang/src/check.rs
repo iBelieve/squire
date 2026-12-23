@@ -41,6 +41,7 @@ use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
 use crate::package::own_name;
 use crate::parser::case_shown;
+use crate::purity::Defs;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -655,8 +656,8 @@ struct FnCtx {
     returns: bool,
 }
 
-/// The types the compiler needs, which the checker notes as it checks
-/// when asked to ([`Checker::recording`]): each expression's, the type
+/// The types the compiler and [`crate::purity`] need, which the checker
+/// notes as it checks: each expression's, the type
 /// each named function or method call instantiated, and each function's.
 /// Keyed by the address of the syntax node, which the compiler holds too.
 /// Types inside a generic function hold its [`Ty::Param`]s.
@@ -768,9 +769,12 @@ pub struct Checker {
     /// The lines whose code may call [`crate::module::HOST`]: only the code
     /// a module generates for its imports (see [`crate::module`]).
     pub host_lines: Range<u32>,
-    /// Types recorded for the compiler, if it asked: what this input
-    /// recorded is solved and added to `recorded` when the input checks.
-    recording: Option<(Recorded, Recorded)>,
+    /// The types noted in this input, solved and added to `recorded` when
+    /// the input checks.
+    recording: Recorded,
+    recorded: Recorded,
+    /// The code of the functions defined so far, for [`crate::purity`].
+    pub(crate) defs: Defs,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
     /// What each type variable can be.
@@ -1018,57 +1022,50 @@ pub struct Saved {
     owners: BTreeMap<Rc<str>, Rc<str>>,
     pinned: BTreeSet<Rc<str>>,
     gives: BTreeMap<User, BTreeSet<TypeParam>>,
+    defs: Defs,
 }
 
 impl Checker {
-    /// A checker that records types for the compiler.
-    pub fn recording() -> Checker {
-        Checker {
-            recording: Some(Default::default()),
-            ..Checker::default()
-        }
+    /// The types noted so far.
+    pub fn recorded(&self) -> &Recorded {
+        &self.recorded
     }
 
-    /// The types recorded so far, if recording.
-    pub fn recorded(&self) -> Option<&Recorded> {
-        self.recording.as_ref().map(|(done, _)| done)
+    /// The trait that gives the global `name`, a method, if one does.
+    pub fn owner(&self, name: &str) -> Option<&Rc<str>> {
+        self.owners.get(name)
+    }
+
+    /// Every type's method `method` that a trait gives it, by global name.
+    pub fn trait_methods_named(&self, method: &str) -> Vec<Rc<str>> {
+        let named = |name: &&Rc<str>| name.split_once('.').is_some_and(|(_, m)| m == method);
+        self.owners.keys().filter(named).cloned().collect()
     }
 
     fn note_expr(&mut self, expr: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.exprs.insert(expr, ty.clone());
-        }
+        self.recording.exprs.insert(expr, ty.clone());
     }
 
     fn note_callee(&mut self, call: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.callees.insert(call, ty.clone());
-        }
+        self.recording.callees.insert(call, ty.clone());
     }
 
     fn note_target(&mut self, value: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.targets.insert(value, ty.clone());
-        }
+        self.recording.targets.insert(value, ty.clone());
     }
 
     fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.fns.insert(def, ty.clone());
-        }
+        self.recording.fns.insert(def, ty.clone());
     }
 
     fn note_endless(&mut self, expr: &Expr) {
-        if let Some((_, now)) = &mut self.recording {
-            now.endless.insert(expr);
-        }
+        self.recording.endless.insert(expr);
     }
 
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
-        let Some((mut done, now)) = self.recording.take() else {
-            return;
-        };
+        let now = std::mem::take(&mut self.recording);
+        let mut done = std::mem::take(&mut self.recorded);
         done.exprs
             .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.callees
@@ -1078,7 +1075,7 @@ impl Checker {
         done.targets
             .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.endless.extend(now.endless);
-        self.recording = Some((done, Recorded::default()));
+        self.recorded = done;
     }
 
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
@@ -1096,6 +1093,7 @@ impl Checker {
             owners: self.owners.clone(),
             pinned: self.pinned.clone(),
             gives: self.gives.clone(),
+            defs: self.defs.clone(),
         }
     }
 
@@ -1107,6 +1105,7 @@ impl Checker {
         self.owners = saved.owners;
         self.pinned = saved.pinned;
         self.gives = saved.gives;
+        self.defs = saved.defs;
     }
 
     /// The traits defined so far.
@@ -1156,9 +1155,7 @@ impl Checker {
     fn check_top(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
         let saved = self.save();
         self.in_prelude = self.types.is_empty();
-        if let Some((_, now)) = &mut self.recording {
-            *now = Recorded::default();
-        }
+        self.recording = Recorded::default();
         self.clear_vars();
         self.scopes.clear();
         self.strict.clear();
@@ -1214,12 +1211,11 @@ impl Checker {
         match result {
             Ok(shown) => {
                 self.keep_recorded();
+                self.defs.add(program);
                 Ok(shown.iter().map(|s| self.shown(s)).collect())
             }
             Err(message) => {
-                if let Some((_, now)) = &mut self.recording {
-                    *now = Recorded::default();
-                }
+                self.recording = Recorded::default();
                 let mut errors: Vec<TypeError> = match self.collected.take() {
                     Some(found) if !found.is_empty() => found
                         .into_iter()

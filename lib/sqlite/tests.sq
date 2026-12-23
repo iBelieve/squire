@@ -1,0 +1,618 @@
+// The queries of this library's tests, on a small database that is made here
+// as the documents say one is. What each should give is what SQLite 3.55
+// gave. The judges in crates/store/tests/sqlite ask both many more.
+use @/database/Database
+use @/file/{Fixed, header_of}
+use @/value/Value
+
+/// The size of a page.
+let SIZE = 512
+
+/// The pages of a database.
+class Builder { var pages: List<Bytes> }
+
+/// `n`, which is at least 0, in as few bytes as it takes, up to three.
+fn number(n: Int) -> Bytes {
+    var raw = bytes(0)
+    for shift in [14, 7] {
+        if n >> shift != 0 {
+            raw.push(u8(n >> shift & 0x7f | 0x80))
+        }
+    }
+    raw.push(u8(n & 0x7f))
+    raw
+}
+
+/// The bits of `x`, which is not 0.
+fn bits_of(x: Float) -> Int {
+    var power = 1023
+    var rest = x.abs()
+    while rest >= 2.0 {
+        rest = rest / 2.0
+        power += 1
+    }
+    while rest < 1.0 {
+        rest = rest * 2.0
+        power -= 1
+    }
+    (if x < 0.0 { 1 << 63 } else { 0 }) | power << 52 | int((rest - 1.0) * float(1 << 52))
+}
+
+fn eight_bytes(n: Int) -> Bytes {
+    var raw = bytes(8)
+    raw.set_be(0, n)
+    raw
+}
+
+/// The kind of `value`, and its bytes.
+fn stored(value: Value) -> (Int, Bytes) {
+    match value {
+        .Null => (0, bytes(0)),
+        .Integer(0) => (8, bytes(0)),
+        .Integer(1) => (9, bytes(0)),
+        .Integer(n) => (6, eight_bytes(n)),
+        .Real(x) => (7, eight_bytes(bits_of(x))),
+        .Text(s) => (13 + 2 * s.byte_len(), bytes(s)),
+        .Blob(b) => (12 + 2 * b.len(), bytes(b)),
+    }
+}
+
+fn record_of(values: List<Value>) -> Bytes {
+    var kinds = bytes(0)
+    var all = bytes(0)
+    for value in values {
+        let (kind, raw) = stored(value)
+        kinds.push_bytes(number(kind))
+        all.push_bytes(raw)
+    }
+    var row = number(kinds.len() + 1)
+    row.push_bytes(kinds)
+    row.push_bytes(all)
+    row
+}
+
+/// Add a page, and give its number.
+fn Builder.add(self, own page: Bytes) -> Int {
+    self.pages.push(page)
+    self.pages.len()
+}
+
+/// The cell of a row with `values`: of a table if it has a rowid, or else of
+/// an index. What does not fit goes to pages of its own.
+fn Builder.cell(self, rowid: Option<Int>, values: List<Value>) -> Bytes {
+    let row = record_of(values)
+    var cell = number(row.len())
+    if let Some(n) = rowid {
+        cell.push_bytes(number(n))
+    }
+    let most = if rowid == None { 102 } else { SIZE - 35 }
+    if row.len() <= most {
+        cell.push_bytes(row)
+        return cell
+    }
+    let fitting = 39 + (row.len() - 39) % (SIZE - 4)
+    let here = if fitting <= most { fitting } else { 39 }
+    cell.push_bytes(row[0..here])
+    // The last of the other pages is made first, as each has the next.
+    var next = 0
+    var start = here + (row.len() - here - 1) / (SIZE - 4) * (SIZE - 4)
+    while start >= here {
+        var page = bytes(SIZE)
+        page.set_be(0, u32(next))
+        page.set_bytes(4, row[start..min(start + SIZE - 4, row.len())])
+        next = self.add(page)
+        start -= SIZE - 4
+    }
+    var link = bytes(4)
+    link.set_be(0, u32(next))
+    cell.push_bytes(link)
+    cell
+}
+
+/// A node with `cells`, after `start` bytes of something else. It has a last
+/// child unless it is a leaf.
+fn node(kind: Int, cells: List<Bytes>, last: Option<Int>, start: Int) -> Bytes {
+    var page = bytes(SIZE)
+    page[start] = u8(kind)
+    page.set_be(start + 3, u16(cells.len()))
+    var places = start + 8
+    if let Some(n) = last {
+        page.set_be(places, u32(n))
+        places += 4
+    }
+    var end = SIZE
+    for cell in cells {
+        end -= cell.len()
+        page.set_bytes(end, cell)
+        page.set_be(places, u16(end))
+        places += 2
+    }
+    page
+}
+
+/// `raw` after the number of the page `child`.
+fn above(child: Int, raw: Bytes) -> Bytes {
+    var cell = bytes(4)
+    cell.set_be(0, u32(child))
+    cell.push_bytes(raw)
+    cell
+}
+
+/// The tree of a table with `rows`: its root's number.
+fn Builder.table(self, rows: List<List<Value>>) -> Int {
+    self.add(self.root_of(rows, start: 0))
+}
+
+/// The root of a table with `rows`, of which there are three to a leaf.
+fn Builder.root_of(self, rows: List<List<Value>>, start: Int) -> Bytes {
+    var cells = []
+    var children = []
+    var last = 0
+    for (i, row) in rows.iter().enumerate() {
+        cells.push(self.cell(Some(i + 1), row))
+        if cells.len() == 3 || i + 1 == rows.len() {
+            last = self.add(node(13, take(cells), None, start: 0))
+            children.push(above(last, number(i + 1)))
+        }
+    }
+    let _ = children.pop()
+    node(5, children, Some(last), start)
+}
+
+/// The tree of an index with `rows`, where each fourth one is above the
+/// leaves.
+fn Builder.index(self, rows: List<List<Value>>) -> Int {
+    var cells = []
+    var children = []
+    for (i, row) in rows.iter().enumerate() {
+        let cell = self.cell(None, row)
+        if i % 4 == 3 {
+            children.push(above(self.add(node(10, take(cells), None, start: 0)), cell))
+        } else {
+            cells.push(cell)
+        }
+    }
+    let last = self.add(node(10, cells, None, start: 0))
+    self.add(node(2, children, Some(last), start: 0))
+}
+
+let M = "CREATE TABLE m(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, x, c TEXT COLLATE NOCASE, late DEFAULT 'none')"
+let BAG = "CREATE TABLE bag(k TEXT, n INT, PRIMARY KEY(n, k)) WITHOUT ROWID"
+
+/// A database with the table m, of values of every kind; bag, which has no
+/// rowids; long, with a row of many pages; and some that cannot be read.
+fn sample() -> Bytes {
+    let builder = Builder { pages: [bytes(SIZE)] }
+    let m = builder.table([
+        [.Null, .Integer(1), .Integer(1), .Text("a"), .Integer(1), .Text("a")],
+        [.Null, .Integer(-7), .Real(2.5), .Text("A"), .Text("1"), .Text("A")],
+        [.Null, .Integer(0), .Integer(0), .Text(""), .Blob(bytes(0)), .Text("")],
+        [.Null, .Null, .Null, .Null, .Null, .Null],
+        [.Null, .Integer(1000), .Real(-0.5), .Text("1"), .Real(1.0), .Text("Abc")],
+        [.Null, .Integer(12), .Integer(12), .Text("12"), .Blob(bytes("1")), .Text("12")],
+        [.Null, .Text("x"), .Text("x"), .Text("1.0"), .Text("abc"), .Text("ab")],
+        [.Null, .Integer(3), .Integer(300000), .Text(" 2 "), .Text("é"), .Text("z")],
+    ])
+    let bag = builder.index([
+        [.Integer(1), .Text("a")],
+        [.Integer(1), .Text("b")],
+        [.Integer(2), .Text("c")],
+        [.Integer(3), .Text("d")],
+        [.Integer(5), .Text("e")],
+        [.Integer(8), .Text("f")],
+        [.Integer(13), .Text("g")],
+    ])
+    let long = builder.table([[.Text(many("x", 2000))], [.Text("short")]])
+    // After the header, the first page has the root of the list of tables.
+    let schema = builder.root_of([
+        [.Text("table"), .Text("m"), .Text("m"), .Integer(m), .Text(M)],
+        [.Text("table"), .Text("bag"), .Text("bag"), .Integer(bag), .Text(BAG)],
+        [.Text("table"), .Text("long"), .Text("long"), .Integer(long), .Text("CREATE TABLE long(t)")],
+        [.Text("index"), .Text("names"), .Text("m"), .Integer(m), .Null],
+        [.Text("view"), .Text("seen"), .Text("seen"), .Integer(0), .Text("CREATE VIEW seen AS SELECT 1")],
+        [.Text("table"), .Text("search"), .Text("search"), .Integer(0), .Text("CREATE VIRTUAL TABLE search USING fts5")],
+        [.Text("table"), .Text("made"), .Text("made"), .Integer(m), .Text("CREATE TABLE made(a, b AS (a + 1))")],
+        [.Text("table"), .Text("lost"), .Text("lost"), .Integer(900), .Text("CREATE TABLE lost(a)")],
+        [.Text("table"), .Text("swapped"), .Text("swapped"), .Integer(bag), .Text("CREATE TABLE swapped(a)")],
+        [.Text("table"), .Text("none"), .Text("none"), .Null, .Null],
+    ], start: 100)
+    builder.pages[0] = bytes(schema)
+    var data = bytes(0)
+    for page in builder.pages {
+        data.push_bytes(page)
+    }
+    header_of(builder.pages.len()).write_to(data, 0)
+    data
+}
+
+/// `count` of the character `s`.
+fn many(s: Str, count: Int) -> Str {
+    (0..count).iter().map(fn(_) { s }).to_list().join("")
+}
+
+fn shown(value: Value) -> Str {
+    match value {
+        .Null => "NULL",
+        .Text(s) => "'{s}'",
+        .Blob(_) => "x'{value.text()}'",
+        _ => value.text(),
+    }
+}
+
+/// What `sql` gives, as text: a row after a semicolon, and a value after a
+/// comma.
+fn answer(db: Database<Fixed>, sql: Str) -> Result<Str, Str> {
+    let rows = db.query(sql)?
+    var all = []
+    while let Some(row) = rows.next()? {
+        all.push(row.iter().map(shown).to_list().join(", "))
+    }
+    Ok(all.join("; "))
+}
+
+fn check(queries: List<(Str, Str)>) -> Result<Nil, Str> {
+    let db = Database.open(Fixed { data: sample() })?
+    for (sql, want) in queries {
+        assert_eq((sql, answer(db, sql)), (sql, Ok(want)))
+    }
+    Ok(nil)
+}
+
+fn check_errors(queries: List<(Str, Str)>) -> Result<Nil, Str> {
+    let db = Database.open(Fixed { data: sample() })?
+    for (sql, want) in queries {
+        assert_eq((sql, answer(db, sql)), (sql, Err(want)))
+    }
+    Ok(nil)
+}
+
+test "tables, with and without rowids" {
+    check([
+        (
+            "SELECT * FROM m",
+            "1, 1, 1.0, 'a', 1, 'a', 'none'; 2, -7, 2.5, 'A', '1', 'A', 'none'; 3, 0, 0.0, '', x'', '', 'none'; 4, NULL, NULL, NULL, NULL, NULL, 'none'; 5, 1000, -0.5, '1', 1.0, 'Abc', 'none'; 6, 12, 12.0, '12', x'31', '12', 'none'; 7, 'x', 'x', '1.0', 'abc', 'ab', 'none'; 8, 3, 300000.0, ' 2 ', 'é', 'z', 'none'",
+        ),
+        (
+            "SELECT u.id, u.*, late FROM main.m AS u WHERE id < 3",
+            "1, 1, 1, 1.0, 'a', 1, 'a', 'none', 'none'; 2, 2, -7, 2.5, 'A', '1', 'A', 'none', 'none'",
+        ),
+        ("SELECT main.m.id, rowid, oid, m._rowid_ FROM m WHERE i = 1", "1, 1, 1, 1"),
+        ("SELECT * FROM bag", "'a', 1; 'b', 1; 'c', 2; 'd', 3; 'e', 5; 'f', 8; 'g', 13"),
+        ("SELECT * FROM bag AS \"\" WHERE n = 5", "'e', 5"),
+        ("SELECT bag.k FROM bag WHERE n > 1 ORDER BY n DESC", "'g'; 'f'; 'e'; 'd'; 'c'"),
+        ("SELECT length(t), substr(t, 1999) FROM long", "2000, 'xx'; 5, ''"),
+        ("SELECT name, type FROM sqlite_schema WHERE name < 'lost' ORDER BY name", "'bag', 'table'; 'long', 'table'"),
+        ("SELECT count(*) > 2 FROM sqlite_master", "1"),
+        ("SELECT id FROM m WHERE id = 5", "5"),
+        ("SELECT id FROM m WHERE 5.0 = rowid", "5"),
+        ("SELECT id FROM m WHERE id = '7' AND i = 'x'", "7"),
+        ("SELECT id FROM m WHERE i = 'x' AND id = 7", "7"),
+        ("SELECT id FROM m WHERE id = 5.5", ""),
+        ("SELECT id FROM m WHERE id = 99", ""),
+        ("SELECT id FROM m WHERE id = 4 AND i = 5", ""),
+        ("SELECT 1 WHERE 0", ""),
+        ("SELECT 1;", "1"),
+    ])?
+}
+
+test "order, limits and rows that are alike" {
+    check([
+        ("SELECT id, i FROM m ORDER BY i, id DESC", "4, NULL; 2, -7; 3, 0; 1, 1; 8, 3; 6, 12; 5, 1000; 7, 'x'"),
+        ("SELECT id, c FROM m ORDER BY c DESC, id LIMIT 5", "8, 'z'; 5, 'Abc'; 7, 'ab'; 1, 'a'; 2, 'A'"),
+        ("SELECT id FROM m ORDER BY t COLLATE NOCASE, id LIMIT 3, 4", "5; 7; 6; 1"),
+        ("SELECT id FROM m ORDER BY r NULLS LAST, id LIMIT -1 OFFSET 2", "1; 2; 6; 8; 7; 4"),
+        ("SELECT id FROM m ORDER BY r DESC NULLS FIRST, id ASC LIMIT 100 OFFSET -2", "4; 7; 8; 6; 2; 1; 3; 5"),
+        ("SELECT id a, i FROM m ORDER BY 2, a DESC", "4, NULL; 2, -7; 3, 0; 1, 1; 8, 3; 6, 12; 5, 1000; 7, 'x'"),
+        ("SELECT c, id FROM m ORDER BY 1 COLLATE BINARY DESC, 2 LIMIT 2", "'z', 8; 'ab', 7"),
+        ("SELECT c, id FROM m ORDER BY +1, - -2 LIMIT 2", "NULL, 4; '', 3"),
+        ("SELECT -id AS i FROM m ORDER BY i LIMIT 3", "-8; -7; -6"),
+        ("SELECT i + 0 AS z FROM m WHERE z > 0 ORDER BY z + 1, id", "1; 3; 12; 1000"),
+        ("SELECT id FROM m LIMIT '2'", "1; 2"),
+        ("SELECT id FROM m LIMIT 0", ""),
+        ("SELECT id FROM m LIMIT 2 OFFSET 7", "8"),
+        ("SELECT id FROM m ORDER BY id LIMIT 2 OFFSET 9", ""),
+        ("SELECT DISTINCT c FROM m ORDER BY c", "NULL; ''; '12'; 'a'; 'ab'; 'Abc'; 'z'"),
+        ("SELECT DISTINCT i > 1 FROM m", "0; NULL; 1"),
+        ("SELECT DISTINCT x FROM m", "1; '1'; x''; NULL; x'31'; 'abc'; 'é'"),
+        ("SELECT ALL i FROM m WHERE id < 3", "1; -7"),
+    ])?
+}
+
+test "aggregates" {
+    check([
+        (
+            "SELECT count(*), count(i), count(DISTINCT i > 0), sum(i), total(i), avg(i), min(i), max(i) FROM m",
+            "8, 7, 2, 1009.0, 1009.0, 144.14285714285714, -7, 'x'",
+        ),
+        (
+            "SELECT sum(t), sum(x), avg(x), min(c), max(c), min(x), max(x) FROM m",
+            "16.0, 4.0, 0.5714285714285714, '', 'z', 1, x'31'",
+        ),
+        (
+            "SELECT group_concat(t), group_concat(id, '-'), group_concat(DISTINCT c), string_agg(id, x) FROM m",
+            "'a,A,,1,12,1.0, 2 ', '1-2-3-4-5-6-7-8', 'a,,Abc,12,ab,z', '112341.0516abc7é8'",
+        ),
+        (
+            "SELECT count(*), sum(i), total(i), avg(i), max(i), group_concat(i), id, i + 1 FROM m WHERE 0",
+            "0, NULL, 0.0, NULL, NULL, NULL, NULL, NULL",
+        ),
+        ("SELECT max(i), id, t FROM m", "'x', 7, '1.0'"),
+        ("SELECT min(id), t FROM m", "1, 'a'"),
+        ("SELECT count(*) + 1, sum(id) * 2 FROM m WHERE id > 3 ORDER BY sum(id) LIMIT 5", "6, 60"),
+        ("SELECT count(*) FROM m LIMIT 0", ""),
+        ("SELECT count(*) FROM m LIMIT 1 OFFSET 1", ""),
+        (
+            "SELECT sum(id + 9007199254740993 + 0.5), sum(9007199254740993 * id + 0.5), total(9223372036854775807) FROM m",
+            "72057594037927984.0, 3.2425917317067571e+17, 7.3786976294838207e+19",
+        ),
+        (
+            "SELECT sum(CASE id WHEN 1 THEN 0.5 ELSE 922337203685477581 END), sum(9e999), avg(-9223372036854775807) FROM m",
+            "6.4563604257983427e+18, Inf, -9.2233720368547758e+18",
+        ),
+        (
+            "SELECT sum('1' || char(0)), sum('9007199254740993' || char(0)), sum(' 1 '), sum('1x'), sum(x'31'), sum('') FROM m",
+            "8, 72057594037927936.0, 8, 8.0, 8.0, 0.0",
+        ),
+    ])?
+}
+
+test "operators" {
+    check([
+        (
+            "SELECT -2 || 3, 1 || 2 + 3, NOT 1 = 2, 1 < 2 = 1, 1 = 2 < 3, 2 * -3, 1 - - 1, ~ -1, 5 & 3 | 8, 1 + 2 << 1",
+            "'-23', 15, 1, 1, 1, -6, 2, 0, 9, 6",
+        ),
+        (
+            "SELECT 1 == 1, 1 <> 2, 1 != 1, 2 <= 1, 2 >= 1, 2 > 1, 1 IS NOT 2, 1 IS NOT DISTINCT FROM 1, 1 IS DISTINCT FROM NULL",
+            "1, 1, 0, 0, 1, 1, 1, 1, 1",
+        ),
+        (
+            "SELECT 1 NOT NULL, 1 ISNULL, NULL NOTNULL, 5 NOT BETWEEN 1 AND 3 OR 0, 1 NOT IN (), NULL IN (), 1 NOT LIKE 2",
+            "1, 0, 0, 1, 1, 0, 1",
+        ),
+        (
+            "SELECT 1 IN (NULL), 1 IN (1, NULL), 1 NOT IN (2, NULL), NULL IN (1), 2 IN (1, 2, 3)",
+            "NULL, 1, NULL, NULL, 1",
+        ),
+        (
+            "SELECT NULL AND 0, NULL AND 1, NULL OR 1, NULL OR 0, NOT NULL, NOT 'a', NOT '1a', NOT 0.5",
+            "0, NULL, 1, NULL, NULL, 1, 0, 0",
+        ),
+        (
+            "SELECT NULL BETWEEN 1 AND 2, 2 BETWEEN 1 AND NULL, 0 BETWEEN 1 AND NULL, 5 BETWEEN NULL AND 2, 2 BETWEEN 1 AND 2",
+            "NULL, NULL, 0, 0, 1",
+        ),
+        (
+            "SELECT 2 IS TRUE, 0 IS NOT TRUE, 'a' IS FALSE, NULL IS TRUE, NULL IS NOT FALSE, true + 1, false, 1 IS (true)",
+            "1, 1, 1, 0, 1, 2, 0, 1",
+        ),
+        (
+            "SELECT 5 / 0, 5 % 0, 5.0 / 0, 5.5 % 2, 7 / -2, -7 % 3, 7 % -3, 5 / 2.0, 1.5 + 1, 1.5 - 1, 1.5 * 2",
+            "NULL, NULL, NULL, 1.0, -3, -1, 1, 2.5, 2.5, 0.5, 3.0",
+        ),
+        (
+            "SELECT 9223372036854775807 + 1, -9223372036854775808 - 1, 9223372036854775807 * 2, 0 * 5, -1 * 5, 5 * -1",
+            "9.2233720368547758e+18, -9.2233720368547758e+18, 1.8446744073709552e+19, 0, -5, -5",
+        ),
+        (
+            "SELECT 3037000500 * 3037000500, -9223372036854775808 / -1, -9223372036854775808 % -1, -(-9223372036854775808)",
+            "9.2233720370002493e+18, 9.2233720368547758e+18, 0, 9.2233720368547758e+18",
+        ),
+        (
+            "SELECT -9223372036854775808 * -1, -id, -(-id), -(r * 1), -t, ~i FROM m",
+            "9.2233720368547758e+18, -1, 1, -1.0, 0, -2; 9.2233720368547758e+18, -2, 2, -2.5, 0, 6; 9.2233720368547758e+18, -3, 3, 0.0, 0, -1; 9.2233720368547758e+18, -4, 4, NULL, NULL, NULL; 9.2233720368547758e+18, -5, 5, 0.5, -1, -1001; 9.2233720368547758e+18, -6, 6, -12.0, -12, -13; 9.2233720368547758e+18, -7, 7, 0, -1.0, -1; 9.2233720368547758e+18, -8, 8, -300000.0, -2, -4",
+        ),
+        (
+            "SELECT 1 << 64, 1 << 63, 1 << -1, -1 >> 1, -1 >> 70, 5 >> -2, 5 >> 70, 1 >> -9223372036854775808, 1.9 | 0",
+            "0, -9223372036854775808, 0, -1, -1, 20, 0, 0, 1",
+        ),
+        (
+            "SELECT - + 5, + + 5, -0x10, -(5), - 9223372036854775808, -(9223372036854775808), -1.5, -0.0",
+            "-5, 5, -16, -5, -9223372036854775808, -9223372036854775808, -1.5, 0.0",
+        ),
+        (
+            "SELECT 'a' || x'41', 1.0 || 2, NULL || 'a', x'41' = 'A', x'41' > 'zzz', x'41' < x'4100', '1' = 1",
+            "'aA', '1.02', NULL, 0, 1, 1, 0",
+        ),
+        ("SELECT id FROM m WHERE i = '12' OR x = '1' OR 12 = t", "2; 6"),
+        ("SELECT id FROM m WHERE NOT (i > 1 AND t > 1) AND i IS NOT NULL", "1; 2; 3; 5; 8"),
+        ("SELECT id FROM m WHERE (i > 1 OR NULL) IS TRUE", "5; 6; 7; 8"),
+        ("SELECT id FROM m WHERE id + 0 BETWEEN 2 AND 3 OR id + 0 BETWEEN NULL AND 9", "2; 3"),
+        ("SELECT id FROM m WHERE (i AND 1) IS NOT FALSE", "1; 2; 4; 5; 6; 8"),
+        (
+            "SELECT CASE 1 WHEN 1.0 THEN 'a' END, CASE WHEN 0 THEN 1 END, CASE NULL WHEN NULL THEN 1 ELSE 2 END",
+            "'a', NULL, 2",
+        ),
+        (
+            "SELECT CASE i WHEN '1' THEN 'one' WHEN 0 THEN 'none' ELSE i END, CASE WHEN i > 5 THEN 1 ELSE 0 END FROM m",
+            "'one', 0; -7, 0; 'none', 0; NULL, 0; 1000, 1; 12, 1; 'x', 1; 3, 0",
+        ),
+        (
+            "SELECT CAST('12abc' AS INT), CAST(1.9 AS INT), CAST('1.5e1' AS NUMERIC), CAST(x'3132' AS NUMERIC), CAST(5 AS TEXT)",
+            "12, 1, 15, 12, '5'",
+        ),
+        (
+            "SELECT CAST('a' AS BLOB), CAST('abc' AS REAL), CAST(1.5 AS VARCHAR(5)), CAST(NULL AS INT), CAST('5' AS )",
+            "x'61', 0.0, '1.5', NULL, 5",
+        ),
+    ])?
+}
+
+test "an error only counts where it is worked out" {
+    check([
+        (
+            "SELECT 1 OR abs(~9223372036854775807 + id - id), 0 AND abs(~9223372036854775807 + id - id) FROM m WHERE id < 3",
+            "1, 0; 1, 0",
+        ),
+        ("SELECT abs(~9223372036854775807 + id - id) OR (id AND TRUE) OR 5 FROM m WHERE id < 3", "1; 1"),
+        (
+            "SELECT 1 AND 2, 0 OR 0, 1 OR (0 AND 1), (id AND 0) OR 0, (id OR 1) AND 1 FROM m WHERE id < 3",
+            "1, 0, 1, 0, 1; 1, 0, 1, 0, 1",
+        ),
+        ("SELECT id FROM m WHERE id > 7 OR abs(~9223372036854775807 + id - id + 1)", "1; 2; 3; 4; 5; 6; 7; 8"),
+        ("SELECT id FROM m WHERE id + 0 NOT BETWEEN 1 AND 7", "8"),
+        (
+            "SELECT coalesce(1, abs(-9223372036854775808)), iif(1, 2, abs(-9223372036854775808)), if(0, 1), ifnull(NULL, 3)",
+            "1, 2, NULL, 3",
+        ),
+        ("SELECT coalesce(NULL, NULL), coalesce(NULL, 2)", "NULL, 2"),
+    ])?
+}
+
+test "names, and what they are if nothing has them" {
+    check([
+        (
+            "SELECT \"zz\", \"t\", \"rowid\", \"true\" IS TRUE, \"zz\" COLLATE NOCASE = 'ZZ', [t], `t` FROM m WHERE id = 1",
+            "'zz', 'a', 1, 0, 1, 'a', 'a'",
+        ),
+        ("SELECT id AS \"q\" FROM m WHERE \"q\" = 3 LIMIT \"5\"", "3"),
+        ("SELECT id 'the id' FROM m u WHERE u.id = 1", "1"),
+        ("SELECT id FROM m WHERE c = 'ABC'", "5"),
+        ("SELECT id FROM m WHERE 'ABC' = c COLLATE BINARY", ""),
+        ("SELECT id FROM m WHERE +c = 'ABC'", "5"),
+        ("SELECT id FROM m WHERE CAST(c AS TEXT) = 'ABC'", "5"),
+        ("SELECT id FROM m WHERE c IN ('ABC', 'Z')", "5; 8"),
+        ("SELECT 'a ' = 'a' COLLATE RTRIM, 'A' = 'a' COLLATE NOCASE", "1, 1"),
+    ])?
+}
+
+test "functions" {
+    check([
+        (
+            "SELECT typeof(i), typeof(r), typeof(t), typeof(x) FROM m",
+            "'integer', 'real', 'text', 'integer'; 'integer', 'real', 'text', 'text'; 'integer', 'real', 'text', 'blob'; 'null', 'null', 'null', 'null'; 'integer', 'real', 'text', 'real'; 'integer', 'real', 'text', 'blob'; 'text', 'text', 'text', 'text'; 'integer', 'real', 'text', 'text'",
+        ),
+        (
+            "SELECT length(x), hex(x), quote(t), quote(x), octet_length(c) FROM m",
+            "1, '31', ''a'', '1', 1; 1, '31', ''A'', ''1'', 1; 0, '', '''', 'X''', 0; NULL, '', 'NULL', 'NULL', NULL; 3, '312E30', ''1'', '1.0', 3; 1, '31', ''12'', 'X'31'', 2; 3, '616263', ''1.0'', ''abc'', 2; 1, 'C3A9', '' 2 '', ''é'', 1",
+        ),
+        (
+            "SELECT abs(i), abs(-1.5), sign(i), sign(-0.5), sign(0.5), sign(0.0), upper(t), lower(c), unicode(t) FROM m",
+            "1, 1.5, 1, -1, 1, 0, 'A', 'a', 97; 7, 1.5, -1, -1, 1, 0, 'A', 'a', 65; 0, 1.5, 0, -1, 1, 0, '', '', NULL; NULL, 1.5, NULL, -1, 1, 0, NULL, NULL, NULL; 1000, 1.5, 1, -1, 1, 0, '1', 'abc', 49; 12, 1.5, 1, -1, 1, 0, '12', '12', 49; 0.0, 1.5, NULL, -1, 1, 0, '1.0', 'ab', 49; 3, 1.5, 1, -1, 1, 0, ' 2 ', 'z', 32",
+        ),
+        (
+            "SELECT round(2.5), round(-2.5), round(1.005, 2), round(5), round('x'), round(123.456, 1), round(1.0, NULL)",
+            "3.0, -3.0, 1.0, 5.0, 0.0, 123.5, NULL",
+        ),
+        (
+            "SELECT quote(1e999), quote(-1e999), quote(1.5), quote('it''s'), quote(NULL)",
+            "'9.0e+999', '-9.0e+999', '1.5', ''it''s'', 'NULL'",
+        ),
+        (
+            "SELECT nullif(1, 1.0), nullif(1, 2), nullif(NULL, 1), nullif('a', 'A' COLLATE NOCASE)",
+            "NULL, 1, NULL, NULL",
+        ),
+        (
+            "SELECT max(1, 'a', 2.5), min(1, NULL), min('b', 'A' COLLATE NOCASE, 'C'), min(2, 1.5, '0'), min(0, 0.0)",
+            "'a', NULL, 'A', 1.5, 0.0",
+        ),
+        (
+            "SELECT instr('hello', 'll'), instr('hello', 'z'), instr(x'c3a6', x'a6'), instr(x'c3a6', x'00'), instr(123, 2)",
+            "3, 0, 2, 0, 2",
+        ),
+        (
+            "SELECT replace('aXbX', 'X', 'yy'), replace('abc', '', NULL), replace(NULL, '', 1), replace(5, '5', NULL)",
+            "'ayybyy', 'abc', NULL, NULL",
+        ),
+        ("SELECT trim('  a '), ltrim('xxa', 'x'), rtrim('a  '), trim('abcba', 'ab')", "'a', 'a', 'a', 'c'"),
+        (
+            "SELECT char(65, 233, 128512, -1), char(), concat('a', NULL, 1), concat_ws(',', 'a', NULL, 1), concat_ws(NULL, 1)",
+            "'Aé😀�', '', 'a1', 'a,1', NULL",
+        ),
+        (
+            "SELECT 'a' LIKE 'A', 'abc' LIKE 'a\\_c' ESCAPE '\\', 'a_c' LIKE 'a\\_c' ESCAPE '\\', 'a' NOT GLOB 'A', 'a' LIKE 'a' ESCAPE NULL",
+            "1, 0, 1, 1, NULL",
+        ),
+        ("SELECT id FROM m WHERE t LIKE '%1%' OR c GLOB 'A*'", "2; 5; 6; 7"),
+        (
+            "SELECT unicode(''), 'inf' + 0, x'696e66ff' + 0, 'abc' + 1, '1e2' + 0, substring('abc', 2)",
+            "NULL, Inf, 0, 1, 100.0, 'bc'",
+        ),
+    ])?
+}
+
+test "what SQL does not have is an error" {
+    check_errors([
+        ("SELECT * FROM zilch", "no such table: zilch"),
+        ("SELECT zilch FROM m", "no such column: zilch"),
+        ("SELECT zilch.id FROM m", "no such column: zilch.id"),
+        ("SELECT m.zilch FROM m", "no such column: m.zilch"),
+        ("SELECT [zz] FROM m", "no such column: zz"),
+        ("SELECT m.id FROM m u", "no such column: m.id"),
+        ("SELECT m.id", "no such column: m.id"),
+        ("SELECT *", "there is no table for * to be the columns of"),
+        ("SELECT zilch.* FROM m", "no such table: zilch"),
+        ("SELECT * FROM other.m", "no such database: other"),
+        ("SELECT a.b.c FROM m", "no such database: a"),
+        ("SELECT zilch(1)", "no such function: zilch"),
+        ("SELECT abs(1, 2)", "wrong number of arguments to function abs()"),
+        ("SELECT sum(*) FROM m", "wrong number of arguments to function sum()"),
+        ("SELECT sum(1, 2) FROM m", "wrong number of arguments to function sum()"),
+        ("SELECT sum(sum(1)) FROM m", "misuse of aggregate: sum()"),
+        ("SELECT abs(*)", "abs() takes no * or DISTINCT"),
+        ("SELECT abs(DISTINCT 1)", "abs() takes no * or DISTINCT"),
+        ("SELECT group_concat(DISTINCT t, 'a') FROM m", "DISTINCT aggregates must have exactly one argument"),
+        ("SELECT id FROM m WHERE count(*) > 1", "misuse of aggregate: count()"),
+        ("SELECT id FROM m ORDER BY 2", "ORDER BY term 1 is not from 1 to 1, the columns there are"),
+        ("SELECT id FROM m LIMIT 1.5", "LIMIT and OFFSET take an integer"),
+        ("SELECT id FROM m LIMIT id", "no such column: id"),
+        ("SELECT id FROM m ORDER BY id COLLATE zilch", "no such collation sequence: zilch"),
+        ("SELECT 1 = 1 COLLATE zilch", "no such collation sequence: zilch"),
+        ("SELECT ?", "the statement has 1 parameters, and was given 0 values"),
+        ("SELECT ?0", "parameters are numbered from 1 to 32766"),
+        ("SELECT abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT abs(-9223372036854775808) IN (1)", "integer overflow"),
+        ("SELECT -abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT ~abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT NOT abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT abs(-9223372036854775808) + 1", "integer overflow"),
+        ("SELECT 1 = abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT 1 AND abs(-9223372036854775808)", "integer overflow"),
+        ("SELECT abs(-9223372036854775808) BETWEEN 1 AND 2", "integer overflow"),
+        ("SELECT abs(-9223372036854775808) IS TRUE", "integer overflow"),
+        ("SELECT CASE abs(-9223372036854775808) WHEN 1 THEN 1 END", "integer overflow"),
+        ("SELECT coalesce(NULL, abs(-9223372036854775808))", "integer overflow"),
+        ("SELECT CAST(abs(-9223372036854775808) AS TEXT)", "integer overflow"),
+        ("SELECT length(abs(-9223372036854775808))", "integer overflow"),
+        ("SELECT id FROM m WHERE abs(~9223372036854775807 + id - 1)", "integer overflow"),
+        ("SELECT sum(9223372036854775807) FROM m", "integer overflow"),
+        ("SELECT 'a' LIKE 'a' ESCAPE 'ab'", "ESCAPE expression must be a single character"),
+        ("SELECT 1 +", "the statement is not complete"),
+        ("SELECT (1", "the statement is not complete"),
+        ("SELECT 1 2", "syntax error near 2"),
+        ("SELECT 1, FROM m", "syntax error near FROM"),
+        ("SELECT 1 FROM m WHERE", "the statement is not complete"),
+        ("SELECT 1 FROM m ORDER id", "syntax error near id"),
+        ("SELECT 1 FROM m ORDER BY id NULLS id", "syntax error near id"),
+        ("SELECT CASE 1 END", "syntax error near END"),
+        ("SELECT CASE WHEN 1 ELSE 2 END", "syntax error near ELSE"),
+        ("SELECT 1 BETWEEN 2", "the statement is not complete"),
+        ("SELECT 1 LIMIT 'a'", "LIMIT and OFFSET take an integer"),
+    ])?
+}
+
+test "what is not there yet, or makes no sense, is an error" {
+    check_errors([
+        ("SELECT 1 UNION SELECT 2", "UNION is not supported yet"),
+        ("SELECT (SELECT 1)", "a SELECT in another is not supported yet"),
+        ("SELECT EXISTS (SELECT 1)", "a SELECT in another is not supported yet"),
+        ("SELECT * FROM (SELECT 1)", "FROM only takes the name of a table yet"),
+        ("SELECT * FROM m, bag", "a query of more than one table is not supported yet"),
+        ("SELECT count(*) FROM m GROUP BY id", "GROUP is not supported yet"),
+        ("SELECT 1 IN m", "IN only takes a list in parentheses yet"),
+        ("SELECT (1, 2) = (1, 2)", "a list of values is only supported after IN"),
+        ("SELECT 1 REGEXP 2", "REGEXP is not supported"),
+        ("SELECT CURRENT_TIME", "a database has no clock: give the time as a parameter"),
+        ("SELECT sum(id) OVER () FROM m", "OVER and FILTER are not supported yet"),
+        ("SELECT count(*) FILTER (WHERE id) FROM m", "OVER and FILTER are not supported yet"),
+        ("SELECT char(55296)", "55296 is half of a character, which text here cannot have"),
+        ("DELETE FROM m", "DELETE is not supported yet: only SELECT is"),
+        ("SELECT -0x8000000000000000", "hex literal too big: -0x8000000000000000"),
+        ("SELECT * FROM seen", "seen is a view: queries of views are not supported yet"),
+        ("SELECT * FROM search", "search is a virtual table, which only SQLite can read"),
+        ("SELECT * FROM made", "a table with generated columns cannot be read yet"),
+        ("SELECT * FROM lost", "the database is damaged: it points to page 900, which it does not have"),
+        ("SELECT * FROM swapped", "the database is damaged: a page of a table is in an index, or the other way around"),
+        ("SELECT * FROM none", "the database is damaged: the table none makes no sense"),
+    ])?
+}
