@@ -62,23 +62,23 @@ provide squire:net/Http {
     }
 
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: .Get, url: url, headers: list(headers), body: bytes(0) })
+        await Http.send(Request { method: .Get, url: url, headers: headers, body: bytes(0) })
     }
 
     fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: .Post, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: .Post, url: url, headers: headers, body: body })
     }
 
     fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: .Put, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: .Put, url: url, headers: headers, body: body })
     }
 
     fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: .Patch, url: url, headers: list(headers), body: bytes(body) })
+        await Http.send(Request { method: .Patch, url: url, headers: headers, body: body })
     }
 
     fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: .Delete, url: url, headers: list(headers), body: bytes(0) })
+        await Http.send(Request { method: .Delete, url: url, headers: headers, body: bytes(0) })
     }
 }
 
@@ -155,7 +155,9 @@ class Places {
 /// One of them, until it is dropped.
 resource Place {}
 
-fn Places.take(self) -> Result<Place, Str> {
+fn Places.take(self) -> Result<Place, Str>
+    ensures self.taken <= MAX_OPEN
+{
     if self.taken >= MAX_OPEN {
         return Err("{MAX_OPEN} requests are under way already: read their responses to the end, or drop them")
     }
@@ -172,7 +174,9 @@ fn Places.wait(self) {
     }
 }
 
-fn Place.drop(self) {
+fn Place.drop(self)
+    ensures places.taken >= 0
+{
     places.taken -= 1
 }
 
@@ -295,7 +299,7 @@ fn Exchange.receive(self) -> Result<Nil, Str> {
     if read == Ok(nil) && !self.reader.is_done() {
         return Ok(nil)
     }
-    var held = replace(self.line, [])
+    var held = take(self.line)
     read?
     if self.is_sent && self.reader.leaves_open() {
         // Had not all of the request gone out, the server would read what
@@ -320,7 +324,7 @@ fn keep(own connection: Connection, url: Url, reader: ResponseReader) {
 fn Pool.take(self, url: Url) -> Option<Connection> {
     var found: Option<Connection> = None
     var is_found = false
-    var all = replace(self.kept, [])
+    var all = take(self.kept)
     var rest: List<Kept> = []
     while all.len() > 0 {
         let kept = all.pop()
@@ -339,8 +343,10 @@ fn Pool.take(self, url: Url) -> Option<Connection> {
 }
 
 /// Keep a connection, and drop the oldest if that is one too many.
-fn Pool.keep(self, own kept: Kept) {
-    var all = reversed(replace(self.kept, []))
+fn Pool.keep(self, own kept: Kept)
+    ensures self.kept.len() <= MAX_KEPT
+{
+    var all = reversed(take(self.kept))
     if all.len() == MAX_KEPT {
         let _ = all.pop()
     }

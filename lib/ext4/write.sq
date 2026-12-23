@@ -211,7 +211,9 @@ fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Ni
 
 /// Write `tree` as the extents of inode `number`, which has `size` bytes
 /// now.
-fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str> {
+fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
+    requires size >= 0
+{
     let block_size = self.superblock.block_size
     let needed = tree.nodes_needed(block_size)
     while tree.nodes.len() > needed {
@@ -266,7 +268,9 @@ fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Ino
 }
 
 /// Write `data` in the file or folder `file` from byte `start` on.
-fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str> {
+fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str>
+    requires start >= 0 && data.len() > 0
+{
     let size = self.superblock.block_size
     if start > MAX_BLOCKS * size - data.len() {
         return Err("a file cannot have bytes at {start}")
@@ -389,7 +393,9 @@ fn Volume<D>.entries_size(self) -> Int {
 }
 
 /// Make `data`, entries without a checksum, block `i` of `folder`.
-fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str> {
+fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str>
+    requires i >= 0 && data.len() == self.entries_size()
+{
     let whole = if self.superblock.seed == None { bytes(data) } else { with_tail(data, folder.seed) }
     self.put_contents(self.inode(folder.number)?, i * self.superblock.block_size, whole)?
     // An index of the names would have to change too. Without one, programs
@@ -569,7 +575,7 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
     let file = self.now_of(inode)?
     var all = self.attributes(file)?.iter().filter(fn(one) { one.name != name }).to_list()
     match value {
-        Some(new) => all.push(Attribute { name: name, value: bytes(new) }),
+        Some(new) => all.push(Attribute { name: name, value: new }),
         None => {}
     }
     let layout = self.superblock

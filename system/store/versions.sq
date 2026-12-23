@@ -13,7 +13,9 @@ pub record Saved {
     size: Int,
 }
 
-pub fn Saved.of(data: Bytes) -> Saved {
+pub fn Saved.of(data: Bytes) -> Saved
+    ensures is_hash(result.hash)
+{
     Saved { hash: sha256(data).hex(), size: data.len() }
 }
 
@@ -58,7 +60,8 @@ pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List
 /// The versions that `text`, whole lines, lists.
 fn parse_lines(text: Bytes) -> Result<List<Saved>, Str> {
     var versions = []
-    let lines = text.utf8().unwrap_or("").split("\n")
+    let Some(whole) = text.utf8() else { return corrupt() }
+    let lines = whole.split("\n")
     for line in lines.iter().take(lines.len() - 1) {
         let parts = line.split(" ")
         let size = match parts[parts.len() - 1].parse_int() {
@@ -100,4 +103,7 @@ test "versions go to text and back" {
     for bad in ["", "squire-file 1", "squire-file 2\n", "{HEADER}\nabc 5\n", "{HEADER}\n{hello_hash} x\n", "{HEADER}\n{hello_hash} 5"] {
         assert_eq(listed(bad, 100), Err("a file's list of versions is corrupt"))
     }
+    let garbled = bytes(no_versions()) + bytes([u8(0xff), '\n'])
+    let read = fn(start, count) { Ok(garbled[min(start, garbled.len())..min(start + count, garbled.len())]) }
+    assert_eq(parse(read, 100), Err("a file's list of versions is corrupt"))
 }

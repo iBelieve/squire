@@ -763,7 +763,7 @@ impl<'a> Abi<'a> {
             (AbiType::List(item), Value::List(items)) => {
                 // Copied first: lowering an item cannot change the list,
                 // but a list may hold itself.
-                let items: Vec<Value> = items.borrow().clone();
+                let items: Vec<Value> = items.borrow().to_vec();
                 let (size, align) = self.layout(item);
                 let len = u32::try_from(items.len()).map_err(|_| "a list is too long")?;
                 let bytes = size.checked_mul(len).ok_or("a list is too long")?;

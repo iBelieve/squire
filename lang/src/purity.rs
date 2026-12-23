@@ -57,6 +57,21 @@ pub struct Defs {
 }
 
 impl Defs {
+    /// Whether adding `program` can change what the functions here do: it
+    /// defines one of them again, or gives a type a trait's methods.
+    pub fn changed_by(&self, program: &Block) -> bool {
+        program.stmts.iter().any(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => def.name.as_ref().is_some_and(|name| self.fns.contains_key(name)),
+            StmtKind::Impl(_) => true,
+            _ => false,
+        })
+    }
+
+    /// The code of them all.
+    pub fn all(&self) -> impl Iterator<Item = &Rc<FnDef>> {
+        self.fns.values().chain(self.defaults.values())
+    }
+
     /// Add what `program` defines.
     pub fn add(&mut self, program: &Block) {
         // Traits first: an impl can come before its trait.
@@ -165,11 +180,14 @@ pub enum Purity {
 
 /// As the REPL shows it after a function's type.
 impl Purity {
+    /// What most functions are.
+    pub const NOT: &str = "not pure";
+
     pub fn brief(&self) -> &'static str {
         match self {
             Purity::Pure => "pure",
             Purity::IfPassed => "pure if its arguments are",
-            Purity::Not(_) => "not pure",
+            Purity::Not(_) => Purity::NOT,
         }
     }
 }
@@ -341,14 +359,6 @@ impl Types<'_> {
         fields
             .iter()
             .any(|(name, ty)| **name == *field && collection(ty).is_some())
-    }
-
-    /// [`Types::is_part`], of what `maker` makes: a case has no parts.
-    fn is_part_made(&self, maker: &Maker, field: &str) -> bool {
-        match maker {
-            Maker::Record(name) => self.is_part(name, field),
-            Maker::Case(_) => false,
-        }
     }
 }
 
@@ -570,6 +580,9 @@ struct Walk<'p, 'a> {
     scopes: Vec<HashMap<Rc<str>, usize>>,
     /// The functions around the code, innermost last.
     inside: Vec<*const FnDef>,
+    /// The [`Expr::Body`]s around the code: the function each is in, and
+    /// what the returns so far gave it.
+    bodies: Vec<(*const FnDef, Things)>,
     doing: HashMap<*const FnDef, Doing>,
     pos: Pos,
     /// Whether anything was found since this was last false.
@@ -596,6 +609,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             defined: HashMap::new(),
             scopes: Vec::new(),
             inside: Vec::new(),
+            bodies: Vec::new(),
             doing: HashMap::new(),
             pos: Pos::line(1),
             grew: false,
@@ -1109,9 +1123,9 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             Pattern::Fields(FieldsPattern { name, fields, .. }) => {
                 for (field, inner) in fields {
-                    let held = match self.pass.types.is_part_made(name, field) {
-                        true => self.with_parts(value),
-                        false => self.held(value),
+                    let held = match name {
+                        Maker::Record(ty) => self.field(value, ty, field),
+                        Maker::Case(_) => self.held(value),
                     };
                     self.bind(node, inner, &held);
                 }
@@ -1155,7 +1169,14 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn returns(&mut self, value: &Things) {
-        let result = &mut self.doing().result;
+        let inside = self.inside.last().copied().unwrap_or(NO_FN);
+        let result = match self.bodies.last_mut() {
+            Some((def, result)) if *def == inside => {
+                result.extend(value);
+                return;
+            }
+            _ => &mut self.doing().result,
+        };
         let before = result.len();
         result.extend(value);
         let grew = result.len() > before;
@@ -1250,6 +1271,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                 self.returns(&items);
             }
             StmtKind::Expr(expr) => return self.expr(expr),
+            StmtKind::Contract(contract) => {
+                self.expr(&contract.condition);
+                for (_, value) in &contract.shown {
+                    self.expr(value);
+                }
+            }
             StmtKind::Type(_)
             | StmtKind::Trait(_)
             | StmtKind::Impl(_)
@@ -1342,11 +1369,14 @@ impl<'p, 'a> Walk<'p, 'a> {
         let expr = &at.node;
         let node = place(expr);
         match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {
-                Things::new()
-            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Str(_)
+            | Expr::Case(_) => Things::new(),
             Expr::Var(name) => self.named(name),
-            Expr::Case(_) => Things::new(),
             Expr::List(items, _) | Expr::Tuple(items) => {
                 let held = self.exprs(items);
                 self.made(node, 0, &held)
@@ -1385,6 +1415,15 @@ impl<'p, 'a> Walk<'p, 'a> {
                 self.held(&value)
             }
             Expr::Block(block) => self.block(block),
+            // What a return in it gives is its value.
+            Expr::Body(block) => {
+                let def = self.inside.last().copied().unwrap_or(NO_FN);
+                self.bodies.push((def, Things::new()));
+                let mut value = self.block(block);
+                let (_, returned) = self.bodies.pop().expect("its own");
+                value.extend(returned);
+                value
+            }
             Expr::If(cond, then, otherwise) => {
                 self.expr(cond);
                 let mut value = self.block(then);
@@ -1411,7 +1450,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     Expr::Await(inner) => inner,
                     _ => iter,
                 };
-                debug_assert!(std::ptr::eq(loop_head(iter), &iter.node));
+                debug_assert!(std::ptr::eq(loop_head(iter), &**iter));
                 let items = self.expr(iter);
                 if let Some(Ty::Iter(item, _)) = self.ty(iter) {
                     self.pos = iter.pos;
@@ -1464,7 +1503,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let new = self.made(node, 0, &Things::new());
                 for (field, value) in fields.iter().chain(Filled::defaults(defaults)) {
                     let value = self.expr(value);
-                    let part = self.pass.types.is_part_made(name, field);
+                    let part = matches!(name, Maker::Record(ty) if self.pass.types.is_part(ty, field));
                     self.put(&new, &value, part);
                 }
                 if let Some(base) = base {
@@ -1491,11 +1530,11 @@ impl<'p, 'a> Walk<'p, 'a> {
                         walk.pos = at.pos;
                         walk.call(node, f, &args)
                     }
-                    (None, Expr::Var(name)) => walk.call_name(at, name, args),
                     (None, Expr::Case(_)) => {
                         let held = walk.exprs(args.all());
                         walk.made(node, 0, &held)
                     }
+                    (None, Expr::Var(name)) => walk.call_name(at, name, args),
                     (None, _) => {
                         let function = walk.expr(callee);
                         let args = walk.args(None, args).into_iter().flatten().collect();
@@ -1552,7 +1591,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         all.map(|arg| self.expr(arg)).collect()
     }
 
-    /// The value of the variable, function or case `name`.
+    /// The value of the variable or function `name`.
     fn named(&mut self, name: &Rc<str>) -> Things {
         if let Some(n) = self.local(name) {
             return self.read(n);
@@ -1858,18 +1897,18 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
                 counter("fn f(c: Counter) -> Nil { let g = fn() { c.n += 1 }; g() }"),
                 "not pure: it changes c",
             ),
-            // A case holds it, and a pattern takes it out.
+            // What a return gives, when a contract looks at it first.
             (
                 counter(
-                    "enum Slot { Free, Used(Counter), Named { c: Counter } }\nfn f(c: Counter) -> Nil { let s = Slot.Used(c); match s { .Used(d) => { d.n = 1 }, .Named { c: d } => { d.n = 2 }, .Free => { } } }",
+                    "fn id(c: Counter) -> Counter ensures result.n == old(c.n) { if c.n > 0 { return c }; Counter { n: c.n } }\nfn f(c: Counter) -> Nil { id(c).n = 1 }",
                 ),
-                "not pure: it changes d",
+                "not pure: it changes something it did not make",
             ),
             (
                 counter(
-                    "enum Slot { Free, Named { c: Counter } }\nfn f(c: Counter) -> Nil { let s = Slot.Named { c: c }; match s { .Named { c: d } => { d.n = 2 }, .Free => { } } }",
+                    "fn f(c: Counter) -> Counter ensures result.n > 0 { let d = Counter { n: 1 }; if c.n > 0 { return d }; d.bump(); d }",
                 ),
-                "not pure: it changes d",
+                "pure",
             ),
             // A new one put in what it made is not the one it was given.
             (
@@ -2161,7 +2200,7 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
     #[test]
     fn the_prelude() {
         let mut session = session("1");
-        let block = crate::parser::prelude();
+        let block = crate::parser::parse(crate::session::PRELUDE).unwrap();
         let mut found = Vec::new();
         for stmt in &block.stmts {
             if let StmtKind::Fn(def) = &stmt.kind {
@@ -2172,6 +2211,7 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
             }
         }
         let want = "\
+List.sort_by is pure if its arguments are
 Iter.map is pure if its arguments are
 Iter.filter is pure if its arguments are
 Iter.take is pure if its arguments are
@@ -2198,7 +2238,15 @@ Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
+Option.map is pure if its arguments are
+Option.and_then is pure if its arguments are
+Option.ok_or is pure if its arguments are
+Option.expect is pure if its arguments are
+Result.expect is pure if its arguments are
+Result.ok is pure if its arguments are
+Result.map is pure if its arguments are
 Result.map_err is pure if its arguments are
+Result.and_then is pure if its arguments are
 StrBuilder.push is not pure: it changes self
 StrBuilder.push_char is not pure: it changes self";
         assert_eq!(found.join("\n"), want);
@@ -2220,7 +2268,9 @@ fn f(c: Counter, g: fn() -> Int) -> Int {
     1
 }";
         let mut checker = Checker::default();
-        checker.check_program(&crate::parser::prelude()).unwrap();
+        checker
+            .check_program(&crate::parser::parse(crate::session::PRELUDE).unwrap())
+            .unwrap();
         let block = crate::parser::parse(program).unwrap();
         checker.check_program(&block).unwrap();
         let StmtKind::Fn(def) = &block.stmts.last().unwrap().kind else {

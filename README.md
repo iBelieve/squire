@@ -80,6 +80,7 @@ To work on Squire code from the host:
 
 ```sh
 cargo run -p squire-cli -- check app.sq            # type-check a file or package
+cargo run -p squire-cli -- api lib/http            # what a file or package offers, as signatures
 cargo run -p squire-cli -- test apps components    # run the `test` blocks in files, packages or folders
 ```
 

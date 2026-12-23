@@ -1,8 +1,8 @@
-// SQL's grammar: a SELECT to a tree. schema.sq reads CREATE TABLE with the
-// same parser.
+// SQL's grammar: expressions and SELECT. What changes the database is in
+// statements.sq, and CREATE TABLE in schema.sq.
 use @/number/{LEAST, TOO_BIG, is_space, whole_number}
 use @/tokens/{Tok, Token, tokens}
-use @/value/{Value, lower, same_name}
+use @/value/{Collation, Value, lower, same_name}
 
 pub enum Binary {
     Or, And,
@@ -15,6 +15,9 @@ pub enum Binary {
 }
 
 pub enum Unary { Not, Negate, Plus, Invert }
+
+/// What CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP give.
+pub enum Moment { Date, Time, Both }
 
 /// What a name was in. One in any quotes is never `true` or `false`, and one
 /// in double quotes is text if nothing has that name.
@@ -34,6 +37,8 @@ pub enum Expr {
     /// To the type with this name.
     Cast { of: Expr, name: Str },
     Collate { of: Expr, name: Str },
+    /// The time, when the statement runs.
+    Now(Moment),
     /// Its name is in lower case. `all` is for count(*).
     Call { name: Str, arguments: List<Expr>, distinct: Bool, all: Bool },
 }
@@ -61,8 +66,6 @@ pub record Select {
     order: List<Order>,
     limit: Option<Expr>,
     offset: Option<Expr>,
-    /// How many parameters it takes.
-    parameters: Int,
 }
 
 /// Words that are never a name without quotes.
@@ -91,6 +94,11 @@ pub class Parser {
     var at: Int,
     /// How many parameters there were.
     var parameters: Int,
+    /// Whether the time was in it.
+    var timed: Bool,
+    /// What is wrong, but only if the statement does something: CREATE .. IF
+    /// NOT EXISTS of what there is does not.
+    var refused: Option<Str>,
     /// How many expressions this is in, and how many levels the last one
     /// that was read has.
     var depth: Int,
@@ -98,11 +106,11 @@ pub class Parser {
 }
 
 pub fn Parser.new(sql: Str) -> Result<Parser, Str> {
-    Ok(Parser { sql: sql, tokens: tokens(sql)?, at: 0, parameters: 0, depth: 0, height: 0 })
+    Ok(Parser { sql: sql, tokens: tokens(sql)?, at: 0, parameters: 0, timed: false, refused: None, depth: 0, height: 0 })
 }
 
 /// The token `n` after the next one.
-fn Parser.ahead(self, n: Int) -> Tok {
+pub fn Parser.ahead(self, n: Int) -> Tok {
     self.tokens[min(self.at + n, self.tokens.len() - 1)].tok
 }
 
@@ -135,6 +143,13 @@ pub fn Parser.expect_sign(self, sign: Str) -> Result<Nil, Str> {
     if self.sign(sign) { Ok(nil) } else { self.wrong() }
 }
 
+/// Note `why` the statement can't be done, and read on.
+pub fn Parser.refuse(self, why: Str) {
+    if self.refused is None {
+        self.refused = Some(why)
+    }
+}
+
 /// The error for the next token, which cannot be there.
 pub fn Parser.wrong<T>(self) -> Result<T, Str> {
     let token = self.tokens[self.at]
@@ -165,7 +180,7 @@ pub fn Parser.name(self) -> Result<Str, Str> {
 }
 
 /// The name after `AS`, which can be left out.
-fn Parser.alias(self) -> Result<Option<Str>, Str> {
+pub fn Parser.alias(self) -> Result<Option<Str>, Str> {
     if self.word("AS") {
         return Ok(Some(self.name()?))
     }
@@ -176,23 +191,7 @@ fn Parser.alias(self) -> Result<Option<Str>, Str> {
     }
 }
 
-/// The statement `sql`, which has to be a SELECT.
-pub fn parse_select(sql: Str) -> Result<Select, Str> {
-    let parser = Parser(sql)?
-    match parser.peek() {
-        .Word("SELECT") => {}
-        .Word(word) => { return Err("{word} is not supported yet: only SELECT is") }
-        _ => { return parser.wrong() }
-    }
-    let select = parser.select()?
-    let _ = parser.sign(";")
-    if parser.peek() != .End {
-        return parser.wrong()
-    }
-    Ok(select)
-}
-
-fn Parser.select(self) -> Result<Select, Str> {
+pub fn Parser.select(self) -> Result<Select, Str> {
     self.expect_word("SELECT")?
     let distinct = self.word("DISTINCT")
     if !distinct {
@@ -223,7 +222,7 @@ fn Parser.select(self) -> Result<Select, Str> {
             offset = replace(limit, Some(self.expr()?))
         }
     }
-    Ok(Select { distinct, outputs, table, filter, order, limit, offset, parameters: self.parameters })
+    Ok(Select { distinct, outputs, table, filter, order, limit, offset })
 }
 
 fn Parser.output(self) -> Result<Output, Str> {
@@ -250,26 +249,76 @@ fn Parser.table(self) -> Result<(Str, Str), Str> {
     if self.peek() == .Sign("(") {
         return Err("FROM only takes the name of a table yet")
     }
-    var name = self.name()?
-    if self.sign(".") {
-        if !same_name(name, "main") {
-            return Err("no such database: {name}")
-        }
-        name = self.name()?
-    }
+    let name = self.name_in_main()?
     let alias = self.alias()?.unwrap_or(name)
+    self.not_indexed()?
     if self.peek() == .Sign(",") {
         return Err("a query of more than one table is not supported yet")
     }
     Ok((name, alias))
 }
 
-fn Parser.order(self) -> Result<Order, Str> {
-    let by = self.expr()?
-    let descending = self.word("DESC")
-    if !descending {
+/// Read NOT INDEXED, if it is there. No query uses an index yet.
+pub fn Parser.not_indexed(self) -> Result<Nil, Str> {
+    if self.word("INDEXED") {
+        return Err("INDEXED BY is not supported yet")
+    }
+    if self.word("NOT") { self.expect_word("INDEXED") } else { Ok(nil) }
+}
+
+/// The name of a table or an index, which can have the database's name,
+/// main, before it.
+pub fn Parser.name_in_main(self) -> Result<Str, Str> {
+    let (database, name) = self.qualified()?
+    in_main(database, name)
+}
+
+/// The names of a database and of a table or an index in it.
+pub fn Parser.qualified(self) -> Result<(Str, Str), Str> {
+    let name = self.name()?
+    if self.sign(".") { Ok((name, self.name()?)) } else { Ok(("main", name)) }
+}
+
+/// `name`, if `database` is main, the only one there is.
+pub fn in_main(database: Str, name: Str) -> Result<Str, Str> symmetric(database, name) {
+    if same_name(database, "main") { Ok(name) } else { Err("no such database: {database}") }
+}
+
+/// Read DESC or ASC, if one is there. Gives whether it is DESC.
+pub fn Parser.descending(self) -> Bool {
+    let found = self.word("DESC")
+    if !found {
         let _ = self.word("ASC")
     }
+    found
+}
+
+/// The expression without the COLLATE after it, and the collation that says.
+pub fn Expr.without_collation(self) -> Result<(Expr, Option<Collation>), Str> {
+    var expr = self
+    var collation = None
+    while let .Collate { of, name } = expr {
+        // The last one says it.
+        if collation is None {
+            collation = Some(Collation.named(name)?)
+        }
+        expr = of
+    }
+    Ok((expr, collation))
+}
+
+/// The expression without the COLLATE after it, whatever that says.
+pub fn Expr.collated(self) -> Expr {
+    var expr = self
+    while let .Collate { of, .. } = expr {
+        expr = of
+    }
+    expr
+}
+
+fn Parser.order(self) -> Result<Order, Str> {
+    let by = self.expr()?
+    let descending = self.descending()
     // NULL is before all else.
     var nulls_first = !descending
     if self.word("NULLS") {
@@ -420,7 +469,7 @@ fn is_null(op: Binary, left: Expr) -> Expr {
 }
 
 /// Expressions up to a closing parenthesis, which may be none.
-fn Parser.list(self) -> Result<List<Expr>, Str> {
+pub fn Parser.list(self) -> Result<List<Expr>, Str> {
     var items = []
     var height = 0
     if !self.sign(")") {
@@ -526,13 +575,21 @@ fn Parser.primary(self) -> Result<Expr, Str> {
         }
         .Word("CASE") => self.case(),
         .Word("CAST") if self.ahead(1) == .Sign("(") => self.cast(),
-        .Word("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") => Err("a database has no clock: give the time as a parameter"),
+        .Word("CURRENT_DATE") => self.moment(.Date),
+        .Word("CURRENT_TIME") => self.moment(.Time),
+        .Word("CURRENT_TIMESTAMP") => self.moment(.Both),
         .Word("EXISTS") => Err("a SELECT in another is not supported yet"),
         .Word(_) if self.ahead(1) == .Sign("(") => self.call(),
         // Here text is text, and not a name.
         .Word(_) | .Quoted(_) => self.column(),
         _ => self.wrong(),
     }
+}
+
+fn Parser.moment(self, moment: Moment) -> Result<Expr, Str> {
+    self.advance()
+    self.timed = true
+    Ok(.Now(moment))
 }
 
 /// The most parameters, as in SQLite.
@@ -545,8 +602,10 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if parts == 2 && !same_name(table.unwrap_or(""), "main") {
-            return Err("no such database: {table.unwrap_or("")}")
+        if let Some(database) = table {
+            if !same_name(database, "main") {
+                return Err("no such database: {database}")
+            }
         }
         table = Some(name)
         quotes = self.quotes()
@@ -557,7 +616,7 @@ fn Parser.column(self) -> Result<Expr, Str> {
 }
 
 /// What the next token is in.
-fn Parser.quotes(self) -> Quotes {
+pub fn Parser.quotes(self) -> Quotes {
     let start = self.tokens[self.at].start
     if start == self.sql.byte_len() {
         return .None
@@ -643,15 +702,38 @@ pub fn Parser.type_name(self) -> Result<Str, Str> {
     }
     if parts.len() > 0 && self.peek() == .Sign("(") {
         // How big its values are does not matter.
-        self.skip_group()?
+        self.advance()
+        self.size()?
+        if self.sign(",") {
+            self.size()?
+        }
+        self.expect_sign(")")?
         parts.push("()")
     }
     Ok(parts.join(" "))
 }
 
+/// Go past a number of a type.
+fn Parser.size(self) -> Result<Nil, Str> {
+    if !self.sign("-") {
+        let _ = self.sign("+")
+    }
+    if !(self.peek() is .Constant(.Integer(_) | .Real(_))) {
+        return self.wrong()
+    }
+    self.advance()
+    Ok(nil)
+}
+
 /// The statement's text from token `first` to the one before `end`.
 pub fn Parser.text_between(self, first: Int, end: Int) -> Str {
     self.sql.byte_slice(start: self.tokens[first].start, end: self.tokens[end - 1].end)
+}
+
+/// The statement's text from token `first` to the next, with what is
+/// between that and the one before.
+pub fn Parser.text_to_next(self, first: Int) -> Str {
+    self.sql.byte_slice(start: self.tokens[first].start, end: self.tokens[self.at].start)
 }
 
 /// Go past what is in the parentheses that come next.

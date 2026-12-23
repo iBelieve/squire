@@ -25,7 +25,8 @@
 //! whether it is there, which stays as it is while the component runs. The
 //! checker sees that the file asks before it calls the interface: in an `if
 //! available Clock { ... }`, after an `if !available Clock { return ... }`,
-//! or in a function that `requires Clock`, which only such code can call.
+//! or in a function with `requires available Clock`, which only such code can
+//! call.
 //! Where it is known to be missing, `Clock.why_missing()` says why, as a
 //! `Missing` (`wit/link.wit`), whose `message` is a line for people.
 //! Without `optional`, the component needs a provider to start.
@@ -33,7 +34,7 @@
 //! ```text
 //! use optional squire:clock/Clock
 //!
-//! fn stamp() -> Str requires Clock {
+//! fn stamp() -> Str requires available Clock {
 //!     "at {Clock.now()}"
 //! }
 //!
@@ -1466,6 +1467,7 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
                 source: read.text,
                 program,
                 todos,
+                checker,
             });
         }
         Err(Found::All(diagnostics)) => diagnostics,
@@ -1518,6 +1520,11 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
         if let Some(interface) = requires {
             return Err(Found::Message(format!(
                 "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+            )));
+        }
+        if checker.globals().get(&*name).is_some_and(|g| g.checks_caller) {
+            return Err(Found::Message(format!(
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: check inside it, and give an Err or a None"
             )));
         }
         let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
@@ -2336,6 +2343,14 @@ fn all() -> List<Item> { swap(); list(items) }",
         )
         .unwrap();
         assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        // A byte layout's functions are the file's, wherever the record is.
+        let read = exports(
+            "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",
+        )
+        .unwrap();
+        let mut checker = Checker::default();
+        checker.check_program(&crate::parser::prelude()).unwrap();
+        checker.check_program(&read.block).unwrap();
         // A use line is no code that uses a contract's resource.
         exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
             .unwrap();

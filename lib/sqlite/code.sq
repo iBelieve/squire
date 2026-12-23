@@ -20,6 +20,8 @@ pub enum Code {
     /// A column of the table, by its number.
     Column(Int),
     Rowid,
+    /// A column of the row that an INSERT could not add.
+    Other(Int),
     /// What an aggregate of the query gave.
     Aggregate(Int),
     Not(Code),
@@ -48,18 +50,31 @@ pub record Arm { test: Code, rule: Rule, then: Code }
 pub class Row {
     table: Table,
     record: Record,
+    /// Its values by the numbers of the columns, if it is not in the table
+    /// yet: the record has only its rowid then.
+    values: Option<List<Value>>,
+    /// The row that an INSERT could not add, and its rowid after the rest.
+    other: List<Value>,
     /// What the query's aggregates gave.
     aggregates: List<Value>,
     /// Whether there is one. If not, every column of it is NULL.
     exists: Bool,
 }
 
-fn Row.rowid(self) -> Value {
+pub fn Row.rowid(self) -> Value {
     if self.exists { .Integer(self.record.rowid()) } else { .Null }
 }
 
+/// The row of `table` in `record`.
+pub fn Row.new(table: Table, from: Record) -> Row {
+    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true }
+}
+
 /// Column `i`'s value.
-fn Row.column(self, i: Int) -> Result<Value, Str> {
+pub fn Row.column(self, i: Int) -> Result<Value, Str> {
+    if let Some(values) = self.values {
+        return Ok(values[i])
+    }
     if self.table.rowid_column == Some(i) {
         return Ok(self.rowid())
     }
@@ -85,6 +100,7 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
         .Constant(value) => Ok(value),
         .Column(i) => row.column(i),
         .Rowid => Ok(row.rowid()),
+        .Other(i) => Ok(row.other[i]),
         .Aggregate(i) => Ok(row.aggregates[i]),
         .Math { op, left, right } => math(op, left: left.of(row)?, right: right.of(row)?),
         .Compare { op, left, right, rule } => Ok(compare(op, left: left.of(row)?, right: right.of(row)?, rule)),
@@ -241,7 +257,7 @@ fn math(op: Binary, left: Value, right: Value) -> Result<Value, Str> {
         return Ok(.Null)
     }
     if op == .Join {
-        return Ok(.Text(joined(left.as_text()?.unwrap_or(""), right.as_text()?.unwrap_or(""))?))
+        return Ok(.Text(joined(left.not_null_text()?, right.not_null_text()?)?))
     }
     let a = left.number()
     let b = right.number()

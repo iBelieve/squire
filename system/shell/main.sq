@@ -123,7 +123,7 @@ provide squire:shells/Shells {
 
     fn Shell.more(self) -> Result<Shown, Str> {
         let out = StrBuilder()
-        match replace(self.entered, None) {
+        match take(self.entered) {
             Some(line) => {
                 self.is_busy = true
                 let lines = await self.run_line(line)
@@ -208,7 +208,7 @@ fn Shell.take(self, typed: Bytes, out: StrBuilder) {
     if self.doing() == .Running && self.interrupted(typed, out) {
         return nil
     }
-    let all = replace(self.ahead, bytes(0)) + self.after_lost(typed)
+    let all = take(self.ahead) + self.after_lost(typed)
     var at = 0
     while at < all.len() && self.doing() == .Waiting {
         self.take_byte(all[at], out)
@@ -442,7 +442,9 @@ fn hours(ns: U64) -> Str {
     "{seconds / 3600}:{two_digits(seconds / 60 % 60)}:{two_digits(seconds % 60)}"
 }
 
-fn two_digits(n: Int) -> Str {
+fn two_digits(n: Int) -> Str
+    requires n >= 0 && n < 100
+{
     if n < 10 { "0{n}" } else { "{n}" }
 }
 
