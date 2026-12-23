@@ -1,7 +1,7 @@
 //! What a call can change, and which objects it can look at, for every
 //! function of a program: what the prover knew of those is gone after it.
 //!
-//! [`crate::purity`] asks a finer question, of a few functions at a time.
+//! `lang/parser/purity.sq` asks a finer question, of a few functions at a time.
 //! Here one set for each function does, by the names of fields and the types
 //! of lists: a call that sets a `Reader`'s `at` may have set any Reader's.
 

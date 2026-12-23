@@ -1,0 +1,1182 @@
+// What the code of one function does, for purity.sq: a walk through it that follows
+// values.
+//
+// Everything that can change is a thing: what a parameter was given, what is inside
+// that, what an expression makes, a variable a closure can assign, or something from
+// outside. The value of an expression is the set of things it may be, and each thing
+// has the set of things it may hold. The order code runs in does not matter to it, so
+// the sets only grow, until they stop. Values that never change and hold no functions
+// (an Int, a Str, a record of them) are no things: their set is empty. Where the walk
+// cannot tell, it says that a function is not pure.
+//
+// Types make this sharper: an expression of type `List<Str>` cannot be what a
+// parameter of type `Point` was given, or in it, unless a `Point` holds one.
+//
+// An Iter runs its code as it is read. What the code does counts where the Iter is
+// made, and a function that reads one it was passed is pure if that code is.
+//
+// The code is walked again until nothing new is found, each time the same way. So what
+// tells one expression from another is its number: how many the walk came to before it.
+use @/builtins/{Does, builtin, is_place_form}
+use @/calls/HOST
+use @/flow/LOOP_STREAM
+use @/known/Kind
+use @/lexer/Pos
+use @/own/collection
+use @/purity/{Purity, Seen, Summary, Why, in_order}
+use @/scope/own_name
+use @/things/{NOTHING, Things, only}
+use @/tree/{Arg, Expr, ExprKind, FieldValue, Function, Maker, Pattern, Stmt, StmtKind}
+use @/types/Ty
+
+enum What {
+    /// What the function was given for this parameter.
+    Param(Int),
+    /// Anything in that.
+    Within(Int),
+    /// Something from outside: a global, or what a closure is given.
+    Outside,
+    /// What the expression (or statement) of this number makes, and which of the things
+    /// it makes.
+    Made { node: Int, which: Int },
+    /// The function written here, by its number.
+    Closure(Int),
+    /// The global function of this name.
+    Function(Str),
+    /// A closure from elsewhere that is not pure, and what it does.
+    Other(Str),
+    /// The variable of this number, which a closure assigns.
+    Var(Int),
+}
+
+/// Which of the things an expression makes: its value, what a function that it calls
+/// gives back, and the Iter or Stream that a function that yields is.
+let VALUE = 0
+let GIVEN_BACK = 1
+let ITEMS = 2
+
+class Thing {
+    what: What,
+    /// The function whose code made it, which can change it freely.
+    var owner: Int,
+    /// What may be in it.
+    var holds: Things,
+    /// The lists and the like that are its fields.
+    var parts: Things,
+}
+
+/// What the code of one function, or of a closure in it, does: the things that it
+/// changes and calls, and the Iters that it reads, each with the reason first found.
+class Doing {
+    var does: Option<Why>,
+    changes: Reasons,
+    calls: Reasons,
+    pulls: Reasons,
+    var result: Things,
+}
+
+fn Doing.new() -> Doing { Doing { does: None, changes: Reasons.new(), calls: Reasons.new(), pulls: Reasons.new(), result: NOTHING } }
+
+/// Why something is done to each of the things it is done to.
+class Reasons { var by_thing: Map<Int, Why> }
+
+fn Reasons.new() -> Reasons { Reasons { by_thing: Map() } }
+
+/// The things in the order they were found in.
+fn Reasons.in_order(self) -> List<(Int, Why)> { self.by_thing.iter().to_list().sort_by(fn(one) { one.0 }) }
+
+class Variable {
+    var value: Things,
+    owner: Int,
+}
+
+/// An expression whose own code gives what its `return`s do: the function it is in, and
+/// what those gave so far.
+class Returned {
+    of: Int,
+    var value: Things,
+}
+
+/// The function that an expression on its own is in.
+let NO_FUNCTION = -1
+
+/// The function that is walked.
+let ITSELF = 0
+
+pub class Walk {
+    pass: Purity,
+    /// The function, if it is one: an expression on its own is not.
+    name: Option<Str>,
+    /// The types of its parameters.
+    params: List<Ty>,
+    var things: List<Thing>,
+    var numbers: Map<What, Int>,
+    var variables: List<Variable>,
+    /// How many expressions and functions, and how many variables, it came to.
+    var nodes: Int,
+    var defined: Int,
+    var scopes: List<Map<Str, Int>>,
+    /// The functions around the code, innermost last.
+    var inside: List<Int>,
+    var bodies: List<Returned>,
+    var doing: Map<Int, Doing>,
+    var at: Pos,
+    /// Whether anything was found since this was last false.
+    var grew: Bool,
+}
+
+pub fn Walk.new(pass: Purity, name: Option<Str>, params: List<Ty>) -> Walk {
+    Walk {
+        pass,
+        name,
+        params: list(params),
+        things: [],
+        numbers: Map(),
+        variables: [],
+        nodes: ITSELF,
+        defined: 0,
+        scopes: [],
+        inside: [],
+        bodies: [],
+        doing: Map(),
+        at: Pos { line: 1, col: 1 },
+        grew: false,
+    }
+}
+
+/// What the function `def`, whose code this is, does.
+pub fn Walk.of_function(self, def: Function) -> Summary {
+    self.until_known(fn() {
+        self.at = def.at
+        self.inside = [ITSELF]
+        let given = self.params.iter().enumerate().map(fn(one) { self.fitting(only(self.thing(.Param(one.0))), one.1) }).to_list()
+        for (param, value) in def.params.iter().zip(given) {
+            self.define(param.name, value)
+        }
+        self.returns(self.block(def.body))
+        for (i, param) in def.params.iter().enumerate() {
+            if param.owned {
+                self.owns(self.node(), given[i], self.params[i])
+            }
+        }
+    })
+    self.summary(def)
+}
+
+/// Why `expr` is not pure, by what is known so far. `names` are those that it can use
+/// besides the globals, with their types.
+pub fn Walk.of_expr(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> {
+    self.until_known(fn() {
+        for (i, (name, ty)) in names.iter().enumerate() {
+            self.define(name, self.fitting(only(self.thing(.Param(i))), ty))
+        }
+        let _ = self.expr(expr)
+    })
+    let doing = self.here()
+    if let Some(why) = doing.does {
+        return Some(why)
+    }
+    for (thing, why) in doing.changes.in_order() + doing.calls.in_order() + doing.pulls.in_order() {
+        if (self.things[thing].what is .Param(_) | .Within(_)) {
+            return Some(why)
+        }
+    }
+    None
+}
+
+/// Walk the code as `walk` does, from its start, until that finds nothing new, or asks for
+/// a function that was not looked at yet: then it is walked again once that was.
+fn Walk.until_known(self, walk: fn()) {
+    let asked = self.pass.next.len()
+    self.grew = true
+    while self.grew && self.pass.next.len() == asked {
+        self.grew = false
+        self.nodes = ITSELF
+        self.defined = 0
+        self.scopes = [Map()]
+        await walk()
+    }
+}
+
+/// A number for an expression or a function.
+fn Walk.node(self) -> Int {
+    self.nodes += 1
+    self.nodes
+}
+
+// Things.
+
+fn Walk.thing(self, what: What) -> Int {
+    if let Some(known) = self.numbers.get(what) {
+        return known
+    }
+    let n = self.things.len()
+    self.things.push(Thing { what, owner: self.function_here(), holds: NOTHING, parts: NOTHING })
+    self.numbers.insert(what, n)
+    self.grew = true
+    match what {
+        .Param(i) => {
+            self.things[n].holds = only(self.thing(.Within(i)))
+        }
+        .Within(_) | .Outside => {
+            self.things[n].holds = only(n)
+        }
+        _ => {}
+    }
+    n
+}
+
+/// The global function `name`, as a value: it holds what it gives back, but for what it
+/// is given.
+fn Walk.function_value(self, name: Str) -> Things {
+    if let Some(known) = self.numbers.get(.Function(name)) {
+        return only(known)
+    }
+    let function = self.thing(.Function(name))
+    let summary = self.ask(name)
+    for seen in summary.result.union(summary.new_holds).union(summary.new_parts).iter() {
+        if !(seen is .Param(_) | .Within(_)) {
+            // No expression has a number like it.
+            self.put(into: only(function), value: self.at_call(NO_FUNCTION - 1 - function, seen, []), is_part: false)
+        }
+    }
+    only(function)
+}
+
+fn Walk.outside(self) -> Things { only(self.thing(.Outside)) }
+
+/// Something new, made at `node`, holding `held`.
+fn Walk.made(self, node: Int, which: Int, held: Things) -> Things {
+    let new = only(self.thing(.Made { node, which }))
+    self.put(into: new, value: held, is_part: false)
+    new
+}
+
+/// Put `value` in each of `into`: as a part of it, or not.
+fn Walk.put(self, into: Things, value: Things, is_part: Bool) {
+    for n in into.numbers() {
+        let thing = self.things[n]
+        let held = if is_part { thing.parts } else { thing.holds }
+        if held.has_all(value) {
+            continue
+        }
+        self.grew = true
+        if is_part {
+            thing.parts = held.and(value)
+        } else {
+            thing.holds = held.and(value)
+        }
+    }
+}
+
+/// What may be in `things`, but for their parts.
+fn Walk.held(self, things: Things) -> Things { things.numbers().iter().reduce(NOTHING, fn(all, n) { all.and(self.things[n].holds) }) }
+
+/// `things`, and their parts.
+fn Walk.with_parts(self, things: Things) -> Things { self.reach(things, fn(thing) { thing.parts }) }
+
+/// `things`, and all that can be reached from them.
+fn Walk.all_in(self, things: Things) -> Things { self.reach(things, fn(thing) { thing.holds.and(thing.parts) }) }
+
+fn Walk.reach(self, things: Things, through: fn(Thing) -> Things) -> Things {
+    var found = things
+    var next = things
+    while !next.is_empty() {
+        var held = NOTHING
+        for n in next.numbers() {
+            held = held.and(await through(self.things[n]))
+        }
+        next = held.without(found)
+        found = found.and(next)
+    }
+    found
+}
+
+/// Those of `things` that something of type `ty` can be.
+fn Walk.fitting(self, things: Things, ty: Ty) -> Things {
+    if things.is_empty() {
+        return things
+    }
+    let holds = self.pass.holds(ty)
+    if holds.is_fixed {
+        return NOTHING
+    }
+    if holds.has_functions {
+        return things
+    }
+    let text = ty.unique()
+    var other = NOTHING
+    for n in things.numbers() {
+        if let .Param(i) | .Within(i) = self.things[n].what {
+            let given = self.pass.holds(self.params[i])
+            if !given.has_functions && !given.types.contains(text) {
+                other = other.and(only(n))
+            }
+        }
+    }
+    things.without(other)
+}
+
+// What the code does.
+
+/// The function that the code is in.
+fn Walk.function_here(self) -> Int { self.inside.last().unwrap_or(NO_FUNCTION) }
+
+fn Walk.here(self) -> Doing {
+    let of = self.function_here()
+    if let Some(known) = self.doing.get(of) {
+        return known
+    }
+    let doing = Doing.new()
+    self.doing.insert(of, doing)
+    doing
+}
+
+/// The code does something that is not pure.
+fn Walk.does(self, why: Why) {
+    let doing = self.here()
+    if doing.does is None {
+        doing.does = Some(why)
+        self.grew = true
+    }
+}
+
+/// Note in `found` that code does something to `thing`, for the first reason found.
+fn Walk.note(self, found: Reasons, thing: Int, why: Why) {
+    if !found.by_thing.contains_key(thing) {
+        found.by_thing.insert(thing, why)
+        self.grew = true
+    }
+}
+
+/// The code changes `things`.
+fn Walk.change(self, things: Things, why: Why) {
+    for thing in things.numbers() {
+        if self.things[thing].what == .Outside {
+            self.does(why)
+        } else {
+            self.note(self.here().changes, thing, why)
+        }
+    }
+}
+
+/// Whether what the function was given for its parameter `i` can hold a function.
+fn Walk.can_run(self, i: Int) -> Bool { self.pass.holds(self.params[i]).has_functions }
+
+/// The code calls what is in `functions`, with `args`, for what they may give back. `why`
+/// says how, if one of them does anything.
+fn Walk.run(self, node: Int, functions: Things, args: Things, why: Why) -> Things {
+    var result = self.all_in(args)
+    var seen = functions
+    var next = functions
+    while !next.is_empty() {
+        var more = NOTHING
+        for function in next.numbers() {
+            match self.things[function].what {
+                .Param(i) | .Within(i) => if self.can_run(i) {
+                    self.note(self.here().calls, function, why)
+                    result = result.and(self.all_in(only(function)))
+                },
+                .Outside => {
+                    self.does(why)
+                    result = result.and(only(function))
+                }
+                .Other(does) => {
+                    self.does(Why { at: self.at, calls: ["a function"], does })
+                    result = result.and(self.outside())
+                }
+                // One of the things a call made can be a function it was given, or one
+                // it made.
+                .Made { .. } => {
+                    result = result.and(self.all_in(only(function)))
+                    more = more.and(self.things[function].holds).and(self.things[function].parts)
+                }
+                .Closure(of) => {
+                    result = result.and(self.run_closure(of))
+                }
+                .Function(name) => {
+                    if let Some(first) = self.ask(name).why_ever() {
+                        self.does(first.through(self.at, name))
+                    }
+                    result = result.and(self.all_in(only(function)))
+                }
+                .Var(_) => {}
+            }
+        }
+        next = more.without(seen)
+        seen = seen.and(next)
+    }
+    result.and(self.made(node, which: GIVEN_BACK, result))
+}
+
+/// The code runs the closure `of`, which is written in it (or in a function around it): it
+/// does what that does.
+fn Walk.run_closure(self, of: Int) -> Things {
+    let Some(closure) = self.doing.get(of) else { return NOTHING }
+    let result = closure.result
+    if let Some(why) = closure.does {
+        self.does(why)
+    }
+    // It may run itself, and so add to what this reads.
+    for (thing, why) in closure.changes.in_order() {
+        self.change(only(thing), why)
+    }
+    for (thing, why) in closure.calls.in_order() {
+        self.note(self.here().calls, thing, why)
+    }
+    for (thing, why) in closure.pulls.in_order() {
+        self.pull(only(thing), why)
+    }
+    result
+}
+
+/// The code asks the Iters `iters` for items. What one made here (or in a function called
+/// here) does counted when it was made, so only those from elsewhere matter.
+fn Walk.pull(self, iters: Things, why: Why) {
+    for iter in iters.numbers() {
+        match self.things[iter].what {
+            .Param(i) | .Within(i) => if self.can_run(i) {
+                self.note(self.here().pulls, iter, why)
+            },
+            .Outside => self.does(why),
+            _ => {}
+        }
+    }
+}
+
+fn Walk.ask(self, name: Str) -> Summary { self.pass.ask(name, user: self.name) }
+
+/// A call at `node` of the global function `name`, with `args`, for what it may give back.
+fn Walk.call(self, node: Int, name: Str, args: List<Things>) -> Things {
+    let summary = self.ask(name)
+    let at = self.at
+    if let Some(why) = summary.does {
+        self.does(why.through(at, name))
+    }
+    for (seen, why) in in_order(summary.changes) {
+        self.change(self.at_call(node, seen, args), why.through(at, name))
+    }
+    let all = any_of(args)
+    var result = NOTHING
+    for (seen, why) in in_order(summary.calls) {
+        let functions = self.at_call(node, seen, args)
+        result = result.and(self.run(node, functions, args: all, why.through(at, name)))
+    }
+    for (seen, why) in in_order(summary.pulls) {
+        self.pull(self.at_call(node, seen, args), why.through(at, name))
+    }
+    self.keep(node, summary, args)
+    // What the functions it calls give back can be in what it does.
+    if summary.result.contains(.New) {
+        self.put(into: self.at_call(node, .New, args), value: result, is_part: false)
+    }
+    for seen in summary.result.iter() {
+        result = result.and(self.at_call(node, seen, args))
+    }
+    result
+}
+
+/// The call at `node` puts what `summary` says in its `args`, and in what it makes.
+fn Walk.keep(self, node: Int, summary: Summary, args: List<Things>) {
+    for (into, is_part, value) in summary.puts.iter() {
+        self.put(into: self.at_call(node, into, args), value: self.at_call(node, value, args), is_part)
+    }
+    for (held, is_part) in [(summary.new_holds, false), (summary.new_parts, true)] {
+        for seen in held.iter() {
+            self.put(into: self.at_call(node, .New, args), value: self.at_call(node, seen, args), is_part)
+        }
+    }
+}
+
+fn any_of(all: List<Things>) -> Things { all.iter().reduce(NOTHING, fn(joined, one) { joined.and(one) }) }
+
+/// What `seen`, of the function called at `node` with `args`, is here.
+fn Walk.at_call(self, node: Int, seen: Seen, args: List<Things>) -> Things {
+    match seen {
+        .Param(i) => self.with_parts(args.get(i).unwrap_or(NOTHING)),
+        .Within(i) => {
+            let arg = args.get(i).unwrap_or(NOTHING)
+            let whole = self.with_parts(arg)
+            self.all_in(self.held(whole).and(whole.without(arg)))
+        }
+        .Outside => self.outside(),
+        .Function(name) => self.function_value(name),
+        .Closure(does) => only(self.thing(.Other(does))),
+        .New => self.made(node, which: VALUE, NOTHING),
+    }
+}
+
+/// The code owns `value`, of type `ty`: when it is done with it, the `drop` of each
+/// resource in it runs.
+fn Walk.owns(self, node: Int, value: Things, ty: Ty) {
+    for name in self.pass.holds(ty).resources {
+        let drops = "{name}.drop"
+        if self.pass.checker.known.globals.contains_key(drops) {
+            let _ = self.call(node, drops, [value])
+        }
+    }
+}
+
+// What its callers see.
+
+/// Whether the thing is the function `of`'s own.
+fn Walk.is_own(self, thing: Int, of: Int) -> Bool {
+    let known = self.things[thing]
+    (known.what is .Made { .. } | .Var(_)) && known.owner == of
+}
+
+/// What the closure `of` does that is not pure, if anything.
+fn Walk.closure_does(self, of: Int) -> Option<Why> {
+    let doing = self.doing.get(of)?
+    if let Some(why) = doing.does {
+        return Some(why)
+    }
+    match doing.changes.in_order().iter().find(fn(one) { !self.is_own(thing: one.0, of) }) { Some((_, why)) => Some(why), None => None }
+}
+
+/// What callers see of `things`.
+fn Walk.seen(self, things: Things) -> Set<Seen> {
+    var seen: Set<Seen> = Set()
+    for thing in things.numbers() {
+        match self.things[thing].what {
+            .Param(i) => seen.insert(.Param(i)),
+            .Within(i) => seen.insert(.Within(i)),
+            .Outside => seen.insert(.Outside),
+            .Function(name) => seen.insert(.Function(name)),
+            .Other(does) => seen.insert(.Closure(does)),
+            .Made { .. } => seen.insert(.New),
+            .Var(_) => {}
+            .Closure(of) => {
+                if let Some(why) = self.closure_does(of) {
+                    seen.insert(.Closure(why.text()))
+                }
+                seen.insert(.New)
+            }
+        }
+    }
+    seen
+}
+
+/// What it puts in its parameters' arguments, and all that the callers can come to hold.
+fn Walk.puts(self, result: Things) -> (Set<(Seen, Bool, Seen)>, Things) {
+    var puts: Set<(Seen, Bool, Seen)> = Set()
+    var out = result
+    for (n, thing) in self.things.iter().enumerate() {
+        let (into, i) = match thing.what { .Param(i) => (Seen.Param(i), i), .Within(i) => (Seen.Within(i), i), _ => continue }
+        for (held, is_part) in [(thing.holds, false), (thing.parts, true)] {
+            let value = held.without(only(n))
+            out = out.and(value)
+            for seen in self.seen(value).iter() {
+                // What is in a parameter's argument is, before anything is put there.
+                if !(into is .Param(_) && seen == .Within(i)) {
+                    puts.insert((into, is_part, seen))
+                }
+            }
+        }
+    }
+    (puts, out)
+}
+
+/// Whether the parameter `i` of `def` is a list or a resource that it takes for good:
+/// nobody else sees that change.
+fn Walk.is_mine(self, def: Function, i: Int) -> Bool {
+    let ty = self.params[i]
+    let is_resource = match ty {
+        .Named { name, .. } => match self.pass.checker.known.types.get(name) { Some(info) => info.is_resource, None => false },
+        _ => false,
+    }
+    def.params[i].owned && (is_resource || collection(ty) is Some(_))
+}
+
+/// The summary of `def`, whose code this walked.
+fn Walk.summary(self, def: Function) -> Summary {
+    let doing = self.here()
+    let (puts, out) = self.puts(doing.result)
+    var holds = NOTHING
+    var parts = NOTHING
+    for n in self.all_in(out).numbers() {
+        let thing = self.things[n]
+        if (thing.what is .Made { .. } | .Closure(_)) {
+            holds = holds.and(thing.holds)
+            parts = parts.and(thing.parts)
+        }
+    }
+    let of_params = fn(found: Reasons) {
+        var seen: Map<Seen, Why> = Map()
+        for (thing, why) in found.in_order() {
+            match self.things[thing].what {
+                .Param(i) => seen.insert(.Param(i), why),
+                .Within(i) => seen.insert(.Within(i), why),
+                _ => {}
+            }
+        }
+        seen
+    }
+    var changes = of_params(doing.changes)
+    for i in 0..def.params.len() {
+        if self.is_mine(def, i) {
+            let _ = changes.remove(.Param(i))
+        }
+    }
+    let ends_any = def.params.iter().zip(self.params).any(fn(one) { one.0.owned && self.pass.holds(one.1).has_any })
+    Summary {
+        does: doing.does,
+        changes,
+        calls: of_params(doing.calls),
+        pulls: of_params(doing.pulls),
+        ends_any,
+        result: self.seen(doing.result),
+        new_holds: self.seen(holds),
+        new_parts: self.seen(parts),
+        puts: puts.copy(),
+    }
+}
+
+// Names.
+
+/// Define `name` in the innermost scope, with `value`.
+fn Walk.define(self, name: Str, value: Things) {
+    let n = self.defined
+    self.defined += 1
+    if n == self.variables.len() {
+        self.variables.push(Variable { value: NOTHING, owner: self.function_here() })
+    }
+    self.assign(n, value)
+    self.scopes[self.scopes.len() - 1].insert(name, n)
+}
+
+fn Walk.assign(self, variable: Int, value: Things) {
+    let known = self.variables[variable]
+    if !known.value.has_all(value) {
+        known.value = known.value.and(value)
+        self.grew = true
+    }
+}
+
+fn Walk.local(self, name: Str) -> Option<Int> {
+    for scope in self.scopes.rev() {
+        if let Some(n) = scope.get(name) {
+            return Some(n)
+        }
+    }
+    None
+}
+
+/// The value of the local `n`. A closure that uses one of the code around it holds what is
+/// in it.
+fn Walk.read(self, n: Int) -> Things {
+    let variable = self.variables[n]
+    self.capture(variable.value, variable.owner)
+    variable.value
+}
+
+/// The closures that the code is in, up to the function `owner`'s own code, hold `value`.
+fn Walk.capture(self, value: Things, owner: Int) {
+    for of in self.inside.rev() {
+        if of == owner {
+            break
+        }
+        self.put(into: only(self.thing(.Closure(of))), value, is_part: false)
+    }
+}
+
+/// Take `value` apart as `pattern` does, naming its parts. If `is_again`, its names are
+/// those of the pattern before it, `Ok(n) | Err(n)`, and have this value too.
+fn Walk.bind(self, pattern: Pattern, value: Things, is_again: Bool = false) {
+    match pattern {
+        .Bind(name) => match self.scopes[self.scopes.len() - 1].get(name.means) {
+            Some(n) if is_again => self.assign(n, value),
+            _ => self.define(name.means, value),
+        },
+        .Case { inner: Some(inner), .. } => self.bind(inner, self.held(value), is_again: is_again),
+        .Tuple(parts) => {
+            let held = self.held(value)
+            for part in parts {
+                self.bind(part, held, is_again: is_again)
+            }
+        }
+        .Fields { maker, fields, .. } => for one in fields {
+            let held = match maker { .Record(ty) => self.field(value, ty: ty.means, field: one.name), .Case(_) => self.held(value) }
+            self.bind(one.pattern, held, is_again: is_again)
+        },
+        .Or(either) => for (i, one) in either.iter().enumerate() {
+            self.bind(one, value, is_again: is_again || i > 0)
+        },
+        _ => {}
+    }
+}
+
+/// The field `field` of `value`, of the type `ty`.
+fn Walk.field(self, value: Things, ty: Str, field: Str) -> Things {
+    if self.pass.is_part(ty, field) { self.with_parts(value) } else { self.held(value) }
+}
+
+// Code.
+
+fn Walk.returns(self, value: Things) {
+    if let Some(body) = self.bodies.last() {
+        if body.of == self.function_here() {
+            body.value = body.value.and(value)
+            return
+        }
+    }
+    let doing = self.here()
+    if !doing.result.has_all(value) {
+        doing.result = doing.result.and(value)
+        self.grew = true
+    }
+}
+
+/// The closure `def`, whose number is `of`: what it may be given can come from anywhere.
+fn Walk.closure(self, def: Function, of: Int) -> Things {
+    let closure = only(self.thing(.Closure(of)))
+    let at = self.at
+    self.inside.push(of)
+    self.scopes.push(Map())
+    for (i, param) in def.params.iter().enumerate() {
+        let given = self.outside()
+        self.define(param.name, match def.note.ty { Some(.Fn { params, .. }) => self.fitting(given, params[i]), _ => given })
+    }
+    self.returns(self.block(def.body))
+    let result = self.here().result
+    let _ = self.scopes.pop()
+    let _ = self.inside.pop()
+    self.at = at
+    // Whoever has it can get what it gives back.
+    self.put(into: closure, value: result, is_part: false)
+    closure
+}
+
+/// Walk the statements in a scope of their own, for their value.
+fn Walk.block(self, stmts: List<Stmt>) -> Things {
+    self.scopes.push(Map())
+    // Its functions can be called before the line they are on.
+    var functions: Map<Str, Int> = Map()
+    for stmt in stmts {
+        if let .Fn(Function { name: Some(name), .. }) = stmt.kind {
+            let of = self.node()
+            functions.insert(name.means, of)
+            self.define(name.means, only(self.thing(.Closure(of))))
+        }
+    }
+    var value = NOTHING
+    for stmt in stmts {
+        self.at = stmt.at
+        value = match stmt.kind {
+            .Expr(expr) => self.expr(expr),
+            .Fn(def) => {
+                if let Some(name) = def.name {
+                    let _ = self.closure(def, functions[name.means])
+                }
+                NOTHING
+            }
+            kind => {
+                self.stmt(kind)
+                NOTHING
+            }
+        }
+    }
+    let _ = self.scopes.pop()
+    value
+}
+
+fn Walk.stmt(self, kind: StmtKind) {
+    match kind {
+        .Let { name, value, .. } => self.define(name.means, self.expr(value)),
+        .Unpack { pattern, value } => self.bind(pattern, self.expr(value)),
+        .LetElse { pattern, value, otherwise, .. } => {
+            let given = self.expr(value)
+            let _ = self.block(otherwise)
+            self.bind(pattern, given)
+        }
+        .Assign { target, op, value } => self.assignment(target, value, is_joined: op is Some(_)),
+        .Return(Some(value)) => self.returns(self.expr(value)),
+        .Yield(value) => self.returns(self.made(node: self.function_here(), which: ITEMS, self.expr(value))),
+        .Contract(claim) => {
+            let _ = self.expr(claim.condition)
+            let _ = self.fields(claim.shown)
+        }
+        _ => {}
+    }
+}
+
+/// `target = value`, or, if `is_joined`, `target += value` or the like.
+fn Walk.assignment(self, target: Expr, value: Expr, is_joined: Bool) {
+    let at = self.at
+    match target.kind {
+        .Var(name) => {
+            let given = self.expr(value)
+            self.at = at
+            self.assign_name(name.means, given, is_joined)
+        }
+        .Index { base, index } => {
+            let into = self.expr(base)
+            // A Map's key goes in too.
+            let given = self.expr(value).and(self.expr(index))
+            self.change(into, changing(at, base))
+            self.put(into, value: given, is_part: false)
+        }
+        .Field { base, name } => {
+            let into = self.expr(base)
+            let given = self.expr(value)
+            self.change(into, changing(at, base))
+            self.set_field(into: into, base, name, value: given)
+        }
+        _ => {}
+    }
+}
+
+fn Walk.assign_name(self, name: Str, value: Things, is_joined: Bool) {
+    let why = Why.new(self.at, "changes {own_name(name)}")
+    let Some(n) = self.local(name) else { return self.does(why) }
+    if is_joined {
+        // A list in it may grow where it is.
+        let into = self.read(n)
+        self.change(into, why)
+        self.put(into, value: self.held(value), is_part: false)
+    }
+    self.assign(n, value)
+    // A closure changes a variable of the code around it.
+    let owner = self.variables[n].owner
+    if self.function_here() != owner {
+        let variable = self.thing(.Var(n))
+        self.things[variable].owner = owner
+        self.change(only(variable), why)
+        self.capture(value, owner)
+    }
+}
+
+fn Walk.set_field(self, into: Things, base: Expr, field: Str, value: Things) {
+    let is_part = match base.note.ty { Some(.Named { name, .. }) => self.pass.is_part(ty: name, field), _ => false }
+    self.put(into, value, is_part)
+}
+
+/// Walk `expr`, for what its value may be.
+fn Walk.expr(self, expr: Expr) -> Things {
+    self.at = expr.at
+    let kind = match (expr.kind, expr.note.means) { (.For { .. }, _) | (_, None) => expr.kind, (_, Some(longer)) => longer.kind }
+    let value = self.value(expr, kind, self.node())
+    match expr.note.ty { Some(ty) => self.fitting(value, ty), None => value }
+}
+
+/// Walk each of `exprs`, for what any of them may be.
+fn Walk.exprs(self, exprs: List<Expr>) -> Things { any_of(self.each(exprs)) }
+
+fn Walk.each(self, exprs: List<Expr>) -> List<Things> { exprs.iter().map(fn(e) { self.expr(e) }).to_list() }
+
+fn Walk.fields(self, fields: List<FieldValue>) -> Things { self.exprs(fields.iter().map(fn(one) { one.value }).to_list()) }
+
+/// What `expr`, which is `kind`, may be. Its number is `node`.
+fn Walk.value(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
+    match kind {
+        .Var(name) | .Argument(name) => self.named(name.means),
+        .List(items) | .Tuple(items) => self.made(node, which: VALUE, self.exprs(items)),
+        .Await(e) => self.expr(e),
+        .Not(e) | .Negative(e) => {
+            let _ = self.expr(e)
+            NOTHING
+        }
+        .Binary { op, left, right } => {
+            let both = self.exprs([left, right])
+            // Two lists make a new one, of the items of both.
+            if (op is .And | .Or | .To) { NOTHING } else { self.made(node, which: VALUE, self.held(both)) }
+        }
+        .Index { base, index } => {
+            let of = self.expr(base)
+            let _ = self.expr(index)
+            self.held(of)
+        }
+        .Field { base, name } => {
+            let of = self.expr(base)
+            match base.note.ty { Some(.Named { name: ty, .. }) => self.field(of, ty, field: name), _ => self.all_in(of) }
+        }
+        .Interp(parts) => {
+            for part in parts {
+                if let .Code(code) = part {
+                    let _ = self.expr(code)
+                }
+            }
+            NOTHING
+        }
+        .Record { maker, fields, base } => self.record(expr, maker, fields, base, node),
+        .Fn(def) => match def.builtin { Some(name) => self.builtin_value(name), None => self.closure(def, node) },
+        .Call { callee, args } => self.called(expr, node, self.call_of(expr, callee, args, node)),
+        .Method { base, name, args } => self.called(expr, node, self.method(expr, base, name, args, node)),
+        _ => self.flow(expr, kind, node),
+    }
+}
+
+/// What code that runs other code, or some of it, may be.
+fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
+    match kind {
+        .Try(e) => {
+            // A None or an Err goes back as it is.
+            let value = self.expr(e)
+            self.returns(value)
+            self.held(value)
+        }
+        .Block(stmts) => self.block(stmts),
+        .Body(stmts) => {
+            // What a return in it gives is its value.
+            let body = Returned { of: self.function_here(), value: NOTHING }
+            self.bodies.push(body)
+            let value = self.block(stmts)
+            let _ = self.bodies.pop()
+            value.and(body.value)
+        }
+        .If { cond, then, otherwise } => {
+            let _ = self.expr(cond)
+            let value = self.block(then)
+            match otherwise { Some(other) => value.and(self.expr(other)), None => value }
+        }
+        .While { cond, body } => {
+            let _ = self.expr(cond)
+            let _ = self.block(body)
+            NOTHING
+        }
+        .WhileLet { pattern, value, body, .. } => {
+            let given = self.expr(value)
+            self.scopes.push(Map())
+            self.bind(pattern, given)
+            let _ = self.block(body)
+            let _ = self.scopes.pop()
+            NOTHING
+        }
+        .For { name, items, body } => {
+            self.loop_over(name, items, body, expr, node)
+            NOTHING
+        }
+        .Match { subject, arms, .. } => {
+            let value = self.expr(subject)
+            var result = NOTHING
+            for arm in arms {
+                self.scopes.push(Map())
+                self.bind(arm.pattern, value)
+                if let Some(guard) = arm.guard {
+                    let _ = self.expr(guard)
+                }
+                result = result.and(self.expr(arm.body))
+                let _ = self.scopes.pop()
+            }
+            result
+        }
+        _ => NOTHING,
+    }
+}
+
+/// The loop `expr`, whose number is `node`.
+fn Walk.loop_over(self, name: Str, items: Expr, body: List<Stmt>, expr: Expr, node: Int) {
+    let iter = match items.kind { .Await(inner) => inner, _ => items }
+    let given = self.expr(iter)
+    let each = self.held(given)
+    if let Some(.Iter { item, .. }) = iter.note.ty {
+        self.at = iter.at
+        self.pull(given, Why.new(iter.at, "asks an Iter for items, which could do anything"))
+        // The loop owns each item.
+        self.owns(node, each, item)
+    }
+    self.scopes.push(Map())
+    match expr.note.means {
+        // Over a Stream.
+        Some(longer) => {
+            self.define(LOOP_STREAM, given)
+            let _ = self.expr(longer)
+        }
+        None => {
+            self.define(name, each)
+            let _ = self.block(body)
+        }
+    }
+    let _ = self.scopes.pop()
+}
+
+/// The record, or case with named fields, that `expr` makes.
+fn Walk.record(self, expr: Expr, maker: Maker, fields: List<FieldValue>, base: Option<Expr>, node: Int) -> Things {
+    let new = self.made(node, which: VALUE, NOTHING)
+    let ty = match maker { .Record(name) => name.means, .Case(_) => "" }
+    for one in fields {
+        self.put(into: new, value: self.expr(one.value), is_part: self.pass.is_part(ty, field: one.name))
+    }
+    if let Some(filled) = expr.note.filled {
+        for (place, value) in filled.defaults {
+            self.put(into: new, value: self.expr(value), is_part: self.pass.has_part(ty, place))
+        }
+    }
+    if let Some(from) = base {
+        let known = self.expr(from)
+        self.put(into: new, value: self.held(known), is_part: false)
+        self.put(into: new, value: self.with_parts(known), is_part: true)
+    }
+    self.called(expr, node, new)
+}
+
+/// `value`, which `expr` gave, is the code's, so what it does as that ends is too.
+fn Walk.called(self, expr: Expr, node: Int, value: Things) -> Things {
+    self.at = expr.at
+    if let Some(ty) = expr.note.ty {
+        self.owns(node, value, ty)
+    }
+    value
+}
+
+/// Every argument that the call `expr` of a function passes, those it leaves out too.
+fn Walk.args(self, expr: Expr, args: List<Arg>, receiver: Option<Expr> = None) -> List<Things> {
+    var all = args.iter().map(fn(arg) { arg.value }).to_list()
+    if let Some(filled) = expr.note.filled {
+        for (place, value) in filled.defaults {
+            all.insert(place, value)
+        }
+    }
+    if let Some(on) = receiver {
+        all.insert(0, on)
+    }
+    let given = self.each(all)
+    self.at = expr.at
+    given
+}
+
+/// The call `expr` of what `callee` is.
+fn Walk.call_of(self, expr: Expr, callee: Expr, args: List<Arg>, node: Int) -> Things {
+    if let Some(.Static(name)) = expr.note.callee {
+        return self.call(node, name, self.args(expr, args))
+    }
+    match callee.kind {
+        .Case(_) => self.made(node, which: VALUE, any_of(self.args(expr, args))),
+        .Var(name) => self.call_name(expr, name.means, args, node),
+        _ => {
+            let function = self.expr(callee)
+            self.run(node, functions: function, args: any_of(self.args(expr, args)), unknown(expr.at, "a function"))
+        }
+    }
+}
+
+fn Walk.method(self, expr: Expr, base: Expr, name: Str, args: List<Arg>, node: Int) -> Things {
+    match expr.note.callee {
+        Some(.Static(f)) => self.call(node, f, self.args(expr, args)),
+        Some(.Method(f)) => self.call(node, f, self.args(expr, args, receiver: Some(base))),
+        Some(.Trait(method)) => {
+            // Any type's that has it.
+            let given = self.args(expr, args, receiver: Some(base))
+            any_of(self.pass.of_traits(method).iter().map(fn(f) { self.call(node, f, given) }).to_list())
+        }
+        // A new list, of plain values.
+        Some(.Cases(_)) => self.made(node, which: VALUE, NOTHING),
+        Some(.CaseIndex) => {
+            let _ = self.expr(base)
+            NOTHING
+        }
+        _ => self.call_builtin(expr, name, Some(base), self.args(expr, args, receiver: Some(base)), node),
+    }
+}
+
+/// How `name` was defined, if it is a global.
+fn Walk.global(self, name: Str) -> Option<Kind> { match self.pass.checker.known.globals.get(name) { Some(global) => Some(global.kind), None => None } }
+
+/// The value of the variable or function `name`.
+fn Walk.named(self, name: Str) -> Things {
+    if let Some(n) = self.local(name) {
+        return self.read(n)
+    }
+    match self.global(name) { Some(.Fn) => self.function_value(name), Some(_) => self.outside(), None => NOTHING }
+}
+
+/// A built-in passed on as a value.
+fn Walk.builtin_value(self, name: Str) -> Things {
+    if self.local(name) is Some(_) || self.global(name) is Some(_) {
+        return self.named(name)
+    }
+    match builtin(name) {
+        Some(known) if known.does() == .Nothing => NOTHING,
+        _ => only(self.thing(.Other(own_doing(name)))),
+    }
+}
+
+/// The call `expr`: `name(args)`.
+fn Walk.call_name(self, expr: Expr, name: Str, args: List<Arg>, node: Int) -> Things {
+    let global = self.global(name)
+    if self.local(name) is Some(_) || global is Some(.Let | .Var) {
+        let function = self.named(name)
+        return self.run(node, functions: function, args: any_of(self.args(expr, args)), unknown(expr.at, own_name(name)))
+    }
+    if global is Some(_) {
+        return self.call(node, name, self.args(expr, args))
+    }
+    if name == HOST {
+        let _ = self.args(expr, args)
+        self.does(Why.new(expr.at, "calls another component"))
+        return self.outside()
+    }
+    if is_place_form(name, args.len()) {
+        return self.place_form(expr, args)
+    }
+    let first = match args.first() { Some(arg) => Some(arg.value), None => None }
+    self.call_builtin(expr, name, first, self.args(expr, args), node)
+}
+
+/// The call `expr`, `take(place)` or `replace(place, value)`: gives what was there.
+fn Walk.place_form(self, expr: Expr, args: List<Arg>) -> Things {
+    let place = args[0].value
+    let old = self.expr(place)
+    let value = if args.len() > 1 { self.expr(args[1].value) } else { NOTHING }
+    self.at = expr.at
+    match place.kind {
+        .Var(name) => self.assign_name(name.means, value, is_joined: false),
+        .Field { base, name } => {
+            let into = self.expr(base)
+            self.change(into, changing(expr.at, base))
+            self.set_field(into: into, base, name, value: value)
+        }
+        _ => {}
+    }
+    old
+}
+
+/// The call `expr` of the built-in `name`, with `args`, of which `first` is the first.
+fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: List<Things>, node: Int) -> Things {
+    let on = args.first().unwrap_or(NOTHING)
+    let does = match builtin(name) { Some(known) => known.does(), None => Does.More }
+    match (does, first) {
+        (.Nothing, _) => {}
+        (.Changes, Some(place)) => {
+            self.change(on, changing(expr.at, place))
+            for value in args[1..args.len()] {
+                self.put(into: on, value, is_part: false)
+            }
+        }
+        (.Runs, _) => {
+            let results = self.run(node, functions: self.held(on), args: NOTHING, unknown(expr.at, "the functions in a list"))
+            return self.made(node, which: VALUE, results)
+        }
+        _ => self.does(Why.new(expr.at, own_doing(name))),
+    }
+    match name {
+        // A copy: new, with the same items.
+        "list" | "bytes" | "slice" | "sort" => self.made(node, which: VALUE, self.held(on)),
+        "pop" | "pop_first" => self.held(on),
+        // Whatever its type lets it be.
+        _ => self.all_in(any_of(args)),
+    }
+}
+
+/// What a call of the built-in `name`, which is not pure, does.
+fn own_doing(name: Str) -> Str {
+    match name {
+        "print" => "prints",
+        "yield_now" => "lets other tasks run",
+        "__written" => "runs what writes the Stream",
+        "__stop" => "ends what writes the Stream",
+        _ => "calls {name}",
+    }
+}
+
+/// Why code that changes what `place` is, is not pure.
+fn changing(at: Pos, place: Expr) -> Why {
+    match place.kind {
+        .Field { base, .. } | .Index { base, .. } => changing(at, base),
+        .Var(name) => Why.new(at, "changes {own_name(name.means)}"),
+        _ => Why.new(at, "changes something it did not make"),
+    }
+}
+
+/// Why code that calls `what`, a value, may not be pure.
+fn unknown(at: Pos, what: Str) -> Why { Why.new(at, "calls {what}, which could do anything") }

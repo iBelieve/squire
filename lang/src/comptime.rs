@@ -8,7 +8,7 @@
 //!
 //! The checker sees that each holds only data and reads no global but other
 //! constants (`lang/parser/consts.sq`), and that it is pure
-//! (`Checker::consts_are_pure`), so the interpreter can
+//! (`lang/parser/promises.sq`), so the interpreter can
 //! work them out before anything runs: [`run`] does, over the checked
 //! program. The values go into the program as it is built: compiled code
 //! holds them as data (`compile::constant`), and the interpreter is given

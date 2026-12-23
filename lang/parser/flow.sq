@@ -476,7 +476,7 @@ fn Checker.pulls(self, ty: Ty) {
 }
 
 /// The variable that a loop over a Stream keeps it in: no name in the source is like it.
-let LOOP_STREAM = "(stream)"
+pub let LOOP_STREAM = "(stream)"
 
 /// A loop over `items`, a Stream of type `ty`: it takes the Stream, which ends with it, and
 /// is `while let Some(name) = await (stream).next() { body }`.

@@ -52,7 +52,7 @@
 //! is tested against.
 //!
 //! The checker also works out which functions are pure, when something asks,
-//! as the REPL does to show it with a function's type ([`purity`]).
+//! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
 //! What a package offers other code, with its signatures, is what
 //! `squire api` prints: see [`api`].
@@ -90,7 +90,6 @@ pub mod package;
 pub mod parser;
 pub mod property;
 pub mod prove;
-pub mod purity;
 pub mod risk;
 pub mod rules;
 pub mod session;
@@ -168,6 +167,8 @@ impl GuestSession for SessionResource {
 #[cfg(feature = "repl")]
 export!(Lang);
 
+#[cfg(test)]
+mod purity_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

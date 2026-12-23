@@ -21,7 +21,7 @@
 //! `symmetric`, or that takes or gives something of a type with rules (a
 //! `where` or an `invariant`), if
 //!
-//! - it does nothing outside its arguments ([`Pass::stays_inside`]), so that
+//! - it does nothing outside its arguments ([`Checker::stays_inside`]), so that
 //!   calling it a few hundred times is harmless, and
 //! - its arguments can be made up. A function, a Stream or a resource cannot;
 //!   a class's object can if the class has an `invariant`, which says which
@@ -38,10 +38,9 @@
 //! numbers and texts that the function's own code and contracts have.
 
 use crate::ast::{CaseName, Expr, FnDef, Holds, Node, StmtKind, walk};
-use crate::check::{Body, Checker, STREAM, TypeInfo};
+use crate::check::{Body, Checker, STREAM, TypeInfo, replace_params};
 use crate::interp::{Error, Interp, is_limit};
 use crate::package::own_name;
-use crate::purity::{Pass, filled};
 use crate::rules::{self, Fixed, KEEPER};
 use crate::testing::Suite;
 use crate::types::{Ty, Width};
@@ -291,17 +290,21 @@ impl Kinds<'_> {
         };
         let same = held.iter().enumerate().all(|(i, ty)| *ty == Ty::Param(i as u32));
         let def = self.0.defs.get(&new, None)?;
-        (**made == *name && same && scheme.params.len() == args.len())
-            .then(|| (def.clone(), params.iter().map(|ty| filled(ty, args)).collect()))
+        (**made == *name && same && scheme.params.len() == args.len()).then(|| {
+            (
+                def.clone(),
+                params.iter().map(|ty| replace_params(ty, args)).collect(),
+            )
+        })
     }
 
     /// Whether values of `ty` can be made up. `inside` are the types it is
     /// in: one that holds itself can be if another of its cases does not.
-    fn can_make(&self, ty: &Ty, pass: &mut Pass, inside: &mut Vec<Rc<str>>) -> bool {
+    fn can_make(&self, ty: &Ty, inside: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
             Ty::Iter(..) | Ty::Writer | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return false,
-            Ty::List(item) => return self.can_make(item, pass, inside),
-            Ty::Tuple(parts) => return parts.iter().all(|ty| self.can_make(ty, pass, inside)),
+            Ty::List(item) => return self.can_make(item, inside),
+            Ty::Tuple(parts) => return parts.iter().all(|ty| self.can_make(ty, inside)),
             Ty::Named(name, args) => (name, args),
             _ => return true,
         };
@@ -318,12 +321,12 @@ impl Kinds<'_> {
         let can = if info.class && info.rules.is_none() {
             let new: Rc<str> = format!("{name}.new").into();
             self.new_of(name, args).is_some_and(|(_, params)| {
-                pass.stays_inside(&new) && params.iter().all(|ty| self.can_make(ty, pass, inside))
+                self.0.stays_inside(&new) && params.iter().all(|ty| self.can_make(ty, inside))
             })
         } else {
             info.body
                 .types()
-                .all(|ty| self.can_make(&filled(ty, args), pass, inside))
+                .all(|ty| self.can_make(&replace_params(ty, args), inside))
         };
         inside.pop();
         can
@@ -349,7 +352,6 @@ impl Kinds<'_> {
 /// The functions of `suite` to try, in the order they are in.
 pub fn properties(suite: &Suite) -> Vec<Property> {
     let checker = suite.checker();
-    let mut pass = Pass::new(checker);
     let mut found: Vec<Property> = Vec::new();
     for stmt in &suite.file().stmts {
         let defs: Vec<&Rc<FnDef>> = match &stmt.kind {
@@ -360,14 +362,14 @@ pub fn properties(suite: &Suite) -> Vec<Property> {
         let own = defs
             .into_iter()
             .filter(|def| suite.source().is_own(def.pos.line) && !def.is_check());
-        found.extend(own.filter_map(|def| property(checker, &mut pass, def)));
+        found.extend(own.filter_map(|def| property(checker, def)));
     }
     found.sort_by_key(|property| (property.def.pos.line, property.def.pos.col));
     found
 }
 
 /// `def`, if it says something of itself that can be tried.
-fn property(checker: &Checker, pass: &mut Pass, def: &Rc<FnDef>) -> Option<Property> {
+fn property(checker: &Checker, def: &Rc<FnDef>) -> Option<Property> {
     let kinds = Kinds(checker);
     let name = def.name.as_ref()?;
     let scheme = &checker.globals().get(name)?.scheme;
@@ -380,16 +382,16 @@ fn property(checker: &Checker, pass: &mut Pass, def: &Rc<FnDef>) -> Option<Prope
         return None;
     }
     let ints = vec![Ty::Int; scheme.params.len()];
-    let params: Vec<Ty> = params.iter().map(|ty| filled(ty, &ints)).collect();
+    let params: Vec<Ty> = params.iter().map(|ty| replace_params(ty, &ints)).collect();
     let ruled = |ty: &Ty| kinds.any(ty, &|info| info.rules.is_some(), &mut BTreeSet::new());
     let says = rules::rules(def).next().is_some()
         || !def.symmetric.is_empty()
         || params.iter().any(ruled)
         || ruled(ret);
-    if params.is_empty() || !says || !pass.stays_inside(name) {
+    if params.is_empty() || !says || !checker.stays_inside(name) {
         return None;
     }
-    if !params.iter().all(|ty| kinds.can_make(ty, pass, &mut Vec::new())) {
+    if !params.iter().all(|ty| kinds.can_make(ty, &mut Vec::new())) {
         return None;
     }
     // An object is only equal to itself.
@@ -934,7 +936,7 @@ impl<'a> Maker<'a> {
                 Some(match holds {
                     Holds::Nothing => Made::Case(name.clone(), case.clone(), Vec::new()),
                     Holds::One(ty) => {
-                        let held = self.make(&filled(ty, args), depth + 1)?;
+                        let held = self.make(&replace_params(ty, args), depth + 1)?;
                         Made::Case(name.clone(), case.clone(), vec![held])
                     }
                     Holds::Fields(fields) => {
@@ -953,7 +955,7 @@ impl<'a> Maker<'a> {
     ) -> Option<Vec<(Rc<str>, Made)>> {
         let made = fields
             .iter()
-            .map(|(field, ty)| Some((field.clone(), self.make(&filled(ty, args), depth + 1)?)));
+            .map(|(field, ty)| Some((field.clone(), self.make(&replace_params(ty, args), depth + 1)?)));
         made.collect()
     }
 }

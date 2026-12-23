@@ -26,7 +26,13 @@ parser=lang/parser
 seed=$parser/seed.wasm
 record=$parser/seed.txt
 
-tree="$(mktemp -d)"
+# Always the same folder, for the same bytes: compilers from before
+# `--remap-path-prefix` in lang/rt/link.rs put its path in what they compile.
+tree=/tmp/squire-seed
+mkdir "$tree" || {
+    echo "if nothing else makes a seed now, delete $tree" >&2
+    exit 1
+}
 trap 'git worktree remove --force "$tree/compiler" 2>/dev/null || true; rm -rf "$tree"' EXIT
 
 # The SHA-256 of the files of the package in the folder $1, one after another,

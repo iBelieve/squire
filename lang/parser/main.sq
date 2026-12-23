@@ -12,6 +12,7 @@ provide Syntax {
     use @/fakes/{Import, ImportParam}
     use @/lexer/{Pos, SyntaxError}
     use @/package/{Library, Package, Problem, Source, Sources}
+    use @/purity/Pure
 
     /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
     ///
@@ -91,6 +92,13 @@ provide Syntax {
     /// Forget what the last input defined.
     fn Checker.undo(self) { self.session.undo() }
 
+    /// Whether the global function `name` is pure.
+    fn Checker.is_pure(self, name: Str) -> Pure { self.session.is_pure(name) }
+
+    /// Whether the global function `name` does nothing outside its arguments, which it can
+    /// change, and calls no function they hold.
+    fn Checker.stays_inside(self, name: Str) -> Bool { self.session.stays_inside(name) }
+
     /// The type of the expression `source`, without running it.
     fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
 }
@@ -153,8 +161,9 @@ test "checked code is sent with what the checker found out" {
     let one = checker.code("1", 1, None).map_err(why)?
     // It took no method away, and defines no global, type or impl. Its one statement, of
     // file 0, is as `Syntax.parse` sends it, but its expression has a note after its
-    // place: it has a type, an integer's, the eighth. It shows an Int, and has no todo().
-    assert_eq(one.numbers, [[0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 2, 7, 2, 0, 1, 0, 1, 1, 0, 0]])
+    // place: it has a type, an integer's, the eighth. It shows an Int, has no todo(),
+    // and no method that checks invariants.
+    assert_eq(one.numbers, [[0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 2, 7, 2, 0, 1, 0, 1, 1, 0, 0, 0]])
     assert_eq(one.texts, ["Int"])
     // A call says what it runs, a static function (3), and what it leaves out: one
     // argument, the second, which is a 2.
@@ -175,6 +184,9 @@ test "checked code is sent with what the checker found out" {
     checker.undo()
     assert_eq(checker.type_of("x").map_err(fn(e) { e.message }), Err("x is not defined"))
     assert_eq(other.type_of("x").map_err(fn(e) { e.message }), Ok("Option<U8>"))
+    let _ = checker.code("fn noisy(n: Int) {{ print(n) }}", 1, None).map_err(why)?
+    assert_eq((checker.is_pure("noisy"), checker.stays_inside("noisy")), (Pure.No("prints"), false))
+    assert_eq((checker.is_pure("P.more"), checker.stays_inside("P.more")), (Pure.Yes, true))
 }
 
 test "a program is read, and then checked with its world" {

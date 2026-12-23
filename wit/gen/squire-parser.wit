@@ -100,6 +100,16 @@ interface syntax {
     library: bool,
   }
 
+  /// What is known of a function.
+  variant pure {
+    yes,
+    /// It is if the functions and Iters it is passed are, and the `drop` of what it is
+    /// given for good.
+    if-passed,
+    /// It is not, and why: what comes after "it".
+    no(string),
+  }
+
   /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
   ///
   /// It is not types of its own because a compiler reads the parser's
@@ -131,6 +141,11 @@ interface syntax {
     fork: func() -> checker;
     /// Forget what the last input defined.
     undo: func();
+    /// Whether the global function `name` is pure.
+    is-pure: func(name: string) -> pure;
+    /// Whether the global function `name` does nothing outside its arguments, which it can
+    /// change, and calls no function they hold.
+    stays-inside: func(name: string) -> bool;
     /// The type of the expression `source`, without running it.
     type-of: func(source: string) -> result<string, problem>;
   }
