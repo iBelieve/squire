@@ -234,6 +234,8 @@ test "a type's functions as values" {
         [(file, defines), ("File.eat", "1:6: File.eat takes own parameters, so it is only called, never passed as a value")],
         [(file, defines), ("File.size", "1:6: File has no function size: fn File.size(self) defines one")],
         [(file, defines), ("{{ let File = (1, 2); File.0 }}", "Int")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.cases", "1:6: Side.cases is built in: call it, or pass fn() {{ Side.cases() }} instead")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.index", "1:6: index is a built-in method: call it, or pass fn(x) {{ x.index() }} instead")],
         [("trait Show {{ fn show(self) -> Str }}", "trait Show"), ("[1].iter().map(Show.show)", "1:21: Show.show is a trait's: call it on a value, or pass fn(x) {{ x.show() }} instead")],
         [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.to_bytes", "fn(Size) -> Bytes")],
         [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.write_to", "1:6: Size.write_to changes what it is given, so it is only called, never passed as a value")],

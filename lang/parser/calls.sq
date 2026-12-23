@@ -67,12 +67,7 @@ pub fn Checker.is_type(self, name: Str) -> Bool {
 /// method takes what it is called on first. `expr` is all of it.
 pub fn Checker.type_function(self, expr: Expr, of: Str, name: Str) -> Result<Ty, Str> {
     let f = "{of}.{name}"
-    let Some(global) = self.known.globals.get(f) else {
-        return Err(match builtin(name) {
-            Some(found) if found.is_method && BUILT_IN_TYPES.contains(of) => "{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead",
-            _ => "{of} has no function {name}{self.instead_of(key: of, name)}",
-        })
-    }
+    let Some(global) = self.known.globals.get(f) else { return Err(self.no_type_function(of, name)) }
     if !global.is_static {
         let _ = self.has_method(key: of, name)?
         let is_resource = match self.known.types.get(of) { Some(info) => info.is_resource, None => false }
@@ -88,6 +83,19 @@ pub fn Checker.type_function(self, expr: Expr, of: Str, name: Str) -> Result<Ty,
     let function = Name.of(f)
     expr.note.means = Some(Expr.of(expr.at, .Var(function)))
     self.named(function)
+}
+
+/// Why the type `of` has no function `name` that can be a value, which no code defines.
+fn Checker.no_type_function(self, of: Str, name: Str) -> Str {
+    let is_enum = self.known.is_enum(.Named { name: of, args: [] })
+    let is_method = match builtin(name) { Some(found) => found.is_method && BUILT_IN_TYPES.contains(of), None => is_enum && name == "index" }
+    if is_method {
+        return "{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead"
+    }
+    if is_enum && name == "cases" {
+        return "{of}.cases is built in: call it, or pass fn() {{ {of}.cases() }} instead"
+    }
+    "{of} has no function {name}{self.instead_of(key: of, name)}"
 }
 
 /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
