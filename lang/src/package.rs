@@ -65,11 +65,14 @@ use crate::ast::{
 };
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
-use crate::lexer::Tok;
-use crate::module::{FileHeader, Header, ModuleUse, Package, Use, file_header};
+use crate::front::Encoded;
+use crate::lexer::SyntaxError;
+use crate::module::{Header, ModuleUse, Package, Use};
+use crate::parser::{Head, Mention};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 /// The manifest's name, in a package's folder.
 pub const MANIFEST: &str = "package.sqd";
@@ -209,6 +212,18 @@ pub struct Source {
     /// Whether it is read to run its tests: with its fakes, which nothing
     /// else has ([`Source::for_tests`]).
     testing: bool,
+    parsed: Parsed,
+}
+
+/// What the parser gave for each file of a [`Source`], once something asked:
+/// the same for any with these files.
+#[derive(Debug, Clone, Default)]
+struct Parsed(Arc<OnceLock<Result<Vec<Encoded>, SyntaxError>>>);
+
+impl PartialEq for Parsed {
+    fn eq(&self, _: &Parsed) -> bool {
+        true
+    }
 }
 
 impl Default for Source {
@@ -230,6 +245,7 @@ impl From<&str> for Source {
             packages: Vec::new(),
             library: false,
             testing: false,
+            parsed: Parsed::default(),
         }
     }
 }
@@ -259,12 +275,9 @@ pub struct Read {
     /// the modules' lets, each module's after those of the modules it
     /// uses, then the rest of the modules, and the root last.
     pub block: Block,
-    /// Every file's text, the root first, with header lines blanked: the
-    /// text the lines of `block` are lines of.
+    /// Every file's text, the root first: the text the lines of `block` are
+    /// lines of.
     pub text: String,
-    /// Where a package file's rewrite moved code within its lines
-    /// ([`crate::export::rewrite`]).
-    pub shifts: Vec<crate::export::Shift>,
     /// What a package file defines and serves.
     pub exports: Option<crate::export::Exports>,
     /// The methods only their own file can call.
@@ -322,6 +335,12 @@ impl Wrong {
     }
 }
 
+impl From<SyntaxError> for Wrong {
+    fn from(e: SyntaxError) -> Wrong {
+        Wrong::Syntax(Diagnostic::syntax(&e))
+    }
+}
+
 impl From<String> for Wrong {
     fn from(message: String) -> Wrong {
         Wrong::Message(message)
@@ -331,8 +350,9 @@ impl From<String> for Wrong {
 /// A file's code that calls WIT interfaces, for the check of its `use`
 /// lines.
 pub struct Calls {
-    /// The code, header lines blanked, at the lines it has in the program.
-    pub code: String,
+    pub mentions: Vec<Mention>,
+    /// The types and traits it defines.
+    pub defined: HashSet<Rc<str>>,
     pub uses: Vec<Use>,
     /// The names its `use` lines take from modules.
     pub names: Vec<String>,
@@ -385,26 +405,75 @@ impl Source {
         Some((file, line - bases[file] as u32))
     }
 
-    /// Each file's header: the lines naming what it is and uses.
-    fn headers(&self) -> Result<Vec<FileHeader>, String> {
-        let bases = self.bases();
-        let mut out = Vec::new();
-        for (file, base) in self.files.iter().zip(bases) {
-            let header = file_header(&file.text, base)?;
+    /// What the parser gave for each file.
+    fn parsed(&self) -> Result<impl Iterator<Item = (&File, &Encoded)>, Wrong> {
+        let parse = || {
+            let files = self.files.iter().zip(self.bases()).enumerate();
+            files
+                .map(|(i, (file, base))| {
+                    // In a package, all but main.sq are for others to use.
+                    let shared = !self.packages.is_empty() && (i > 0 || self.library);
+                    crate::front::parse(&file.text, base as u32 + 1, shared)
+                })
+                .collect()
+        };
+        match self.parsed.0.get_or_init(parse) {
+            Ok(parsed) => Ok(self.files.iter().zip(parsed)),
+            Err(e) => Err(e.clone().into()),
+        }
+    }
+
+    /// What each file is and uses.
+    fn heads(&self) -> Result<Vec<Head>, Wrong> {
+        self.fitting(
+            self.parsed()?
+                .map(|(file, given)| given.reader(&file.text).head())
+                .collect(),
+        )
+        .map_err(Wrong::Message)
+    }
+
+    /// `heads`, if each is what its file can be.
+    fn fitting(&self, heads: Vec<Head>) -> Result<Vec<Head>, String> {
+        for (file, head) in self.files.iter().zip(&heads) {
             let at = |line: usize, why: String| Err(format!("type error: line {line}: {why}"));
+            let aliases = head
+                .modules
+                .iter()
+                .flat_map(|m| m.items.iter().map(move |(_, alias)| (m, alias)));
+            for (one, alias) in aliases.filter_map(|(one, alias)| Some((one, alias.as_ref()?))) {
+                if crate::builtins::find(alias).is_some() {
+                    return Err(format!(
+                        "syntax error: line {}: {alias} is built in: pick another name",
+                        one.line
+                    ));
+                }
+            }
+            let blocks = head.exports.interfaces.first();
+            let serves = match &head.header {
+                Header::Package(..) => true,
+                Header::World(_) => false,
+                Header::Program | Header::Uses(_) => !self.packages.is_empty(),
+            };
+            if let Some(block) = blocks.filter(|_| !serves) {
+                return Err(format!(
+                    "syntax error: line {}: {}",
+                    block.line,
+                    crate::parser::NO_BLOCKS
+                ));
+            }
             if self.packages.is_empty() {
-                if let Some(one) = header.modules.first() {
+                if let Some(one) = head.modules.first() {
                     return at(
                         one.line,
                         "a use line names an item of a module only in a package, a folder with a package.sqd, and this file is not in one".into(),
                     );
                 }
-                out.push(header);
                 continue;
             }
             let root = file.module.is_empty();
             let in_library = file.package > 0 || self.library;
-            match &header.header {
+            match &head.header {
                 Header::Package(package, _) => {
                     return at(
                         package.line,
@@ -413,7 +482,7 @@ impl Source {
                 }
                 Header::World(_) if in_library || !root => {
                     return at(
-                        base + 1,
+                        head.line.unwrap_or(1),
                         "only a package's main.sq names a world: this file is a part of whatever uses it"
                             .into(),
                     );
@@ -426,7 +495,7 @@ impl Source {
                 }
                 _ => {}
             }
-            if let Some(one) = header.modules.iter().find(|m| m.public)
+            if let Some(one) = head.modules.iter().find(|m| m.public)
                 && !(root && in_library)
             {
                 return at(
@@ -435,19 +504,18 @@ impl Source {
                         .into(),
                 );
             }
-            out.push(header);
         }
-        Ok(out)
+        Ok(heads)
     }
 
     /// What it is: what the root file's first lines say, with a package's
     /// name from its manifest, and every interface its files use.
     pub fn header(&self) -> Result<Header, String> {
-        self.header_of(&self.headers()?)
+        self.header_of(&self.heads().map_err(Wrong::message)?)
     }
 
-    fn header_of(&self, headers: &[FileHeader]) -> Result<Header, String> {
-        let root = &headers[0];
+    fn header_of(&self, heads: &[Head]) -> Result<Header, String> {
+        let root = &heads[0];
         let Some(member) = self.packages.first() else {
             return Ok(root.header.clone());
         };
@@ -455,7 +523,7 @@ impl Source {
             return Ok(Header::Program);
         }
         let mut uses: Vec<Use> = Vec::new();
-        for one in headers.iter().flat_map(|h| h.header.uses()) {
+        for one in heads.iter().flat_map(|h| h.header.uses()) {
             for (name, alias) in &one.interfaces {
                 let same = |u: &&Use| u.package == one.package && u.interfaces[0].0 == *name;
                 if let Some(other) = uses
@@ -509,97 +577,78 @@ impl Source {
             }
             return Ok(Header::World(world.clone()));
         }
-        let serves = crate::export::code_tokens(&root.code).is_some_and(|tokens| {
-            tokens
-                .iter()
-                .any(|t| matches!(t.tok, Tok::Provide | Tok::Interface))
-        });
-        Ok(match serves {
-            true => Header::Package(member.manifest.package.clone(), uses),
-            false => Header::Uses(uses),
+        Ok(match root.exports.interfaces.is_empty() {
+            false => Header::Package(member.manifest.package.clone(), uses),
+            true => Header::Uses(uses),
         })
-    }
-
-    /// The root file's code, header lines blanked.
-    pub(crate) fn root_code(&self) -> Result<String, String> {
-        Ok(self.headers()?.remove(0).code)
     }
 
     /// Each of the program's own files that is not a library's, for the
     /// check of its `use` lines.
     pub fn calls(&self) -> Result<Vec<Calls>, String> {
-        let bases = self.bases();
-        let mut headers = self.headers()?;
-        if matches!(self.header_of(&headers)?, Header::Package(..)) {
-            headers[0].code = crate::export::rewrite(&headers[0].code)?.0;
-        }
-        let own = self.files.iter().zip(headers).zip(bases);
-        Ok(own
-            .filter(|((file, _), _)| file.package == 0)
-            .map(|((_, header), base)| Calls {
-                code: "\n".repeat(base) + &header.code,
-                uses: header.header.uses().to_vec(),
-                names: header
+        self.calls_in().map_err(Wrong::message)
+    }
+
+    fn calls_in(&self) -> Result<Vec<Calls>, Wrong> {
+        let own = self.parsed()?.filter(|(file, _)| file.package == 0);
+        own.map(|(file, given)| {
+            let mut given = given.reader(&file.text);
+            let head = given.head();
+            let (block, fakes) = given.code()?;
+            let stmts = block.stmts.iter().chain(fakes.iter().flat_map(|f| &f.stmts));
+            let defined = stmts.filter_map(|stmt| match &stmt.kind {
+                StmtKind::Type(def) => Some(def.name.clone()),
+                StmtKind::Trait(def) => Some(def.name.clone()),
+                _ => None,
+            });
+            Ok(Calls {
+                mentions: head.mentions,
+                defined: defined.collect(),
+                uses: head.header.uses().to_vec(),
+                names: head
                     .modules
                     .iter()
                     .flat_map(|m| &m.items)
                     .map(|(name, alias)| alias.clone().unwrap_or_else(|| name.clone()))
                     .collect(),
             })
-            .collect())
+        })
+        .collect()
     }
 
     /// Whether the program's code (not its tests') calls `print`, which
     /// needs the console.
     pub fn prints(&self) -> Result<bool, String> {
-        Ok(self.headers()?.iter().any(|header| {
-            crate::export::program_tokens(&header.code).is_some_and(|tokens| {
-                tokens.windows(2).any(|w| {
-                    matches!(&w[0].tok, Tok::Ident(name) if &**name == "print") && w[1].tok == Tok::LParen
-                })
-            })
-        }))
+        let heads = self.heads().map_err(Wrong::message)?;
+        Ok(heads.iter().any(|head| head.prints))
     }
 
     /// The files as one program. `world` names what the program's imports
     /// define (types and interfaces), once that is known: a library cannot
     /// name them.
     pub fn read(&self, world: &HashSet<String>) -> Result<Read, Wrong> {
-        let headers = self.headers()?;
-        let header = self.header_of(&headers)?;
+        let mut heads = self.heads()?;
+        let header = self.header_of(&heads)?;
         let bases = self.bases();
-        let mut shifts = Vec::new();
-        let mut exports = None;
         let mut text = String::new();
         let mut blocks = Vec::new();
         let mut fakes = Vec::new();
-        for (i, (file, base)) in headers.iter().zip(&bases).enumerate() {
-            let mut code = file.code.clone();
-            if i == 0 && matches!(header, Header::Package(..)) {
-                let (rewritten, made) = crate::export::rewrite(&code)?;
-                code = rewritten;
-                shifts = made.shifts.clone();
-                exports = Some(made);
-            }
-            // In a package, all but main.sq are for others to use.
-            let shared = !self.packages.is_empty() && (i > 0 || self.library);
-            let (block, faked) = crate::parser::parse_file(&code, *base as u32 + 1, shared).map_err(|e| {
-                let mut d = Diagnostic::syntax(&e);
-                d.col = crate::export::unshift(&shifts, d.line, d.col);
-                Wrong::Syntax(d)
-            })?;
+        for (i, (file, given)) in self.parsed()?.enumerate() {
+            let mut given = given.reader(&file.text);
+            given.head();
+            let (block, faked) = given.code()?;
             blocks.push(block);
             fakes.extend(faked.into_iter().map(|fake| (i, fake)));
-            while text.matches('\n').count() < *base {
+            while text.matches('\n').count() < bases[i] {
                 text.push('\n');
             }
-            text.push_str(&code);
+            text.push_str(&file.text);
         }
         let has_fakes = !fakes.is_empty();
         let (fakes, faked_lines) = self.place_fakes(&header, fakes, &mut blocks, world)?;
         let mut private = Private::new();
         if !self.packages.is_empty() {
-            let mut modules = Modules::new(self, &headers, &bases, world);
+            let mut modules = Modules::new(self, &heads, &bases, world);
             modules.faked = faked_names(&fakes);
             modules.faked_types = fakes.iter().flat_map(|f| &f.types).map(|t| t.pos).collect();
             modules.left_out = has_fakes && !self.testing;
@@ -612,11 +661,7 @@ impl Source {
                 let mut found: Vec<Diagnostic> = modules
                     .errors
                     .into_iter()
-                    .map(|(pos, message)| {
-                        let mut d = Diagnostic::new(crate::diag::Kind::Type, pos, message);
-                        d.col = crate::export::unshift(&shifts, d.line, d.col);
-                        d
-                    })
+                    .map(|(pos, message)| Diagnostic::new(Kind::Type, pos, message))
                     .collect();
                 found.sort_by_key(|d| (d.line, d.col));
                 found.dedup();
@@ -652,11 +697,11 @@ impl Source {
             };
             blocks[0].stmts.sort_by_key(|s| !in_fake(s));
         }
+        let exports = matches!(header, Header::Package(..)).then(|| heads.remove(0).exports);
         Ok(Read {
             header,
             block: blocks.remove(0),
             text,
-            shifts,
             exports,
             private,
             fakes,
@@ -851,25 +896,37 @@ impl Source {
         let Some(name) = missing.filter(|_| !self.packages.is_empty()) else {
             return message.into();
         };
-        let own = self
-            .files
-            .iter()
-            .filter(|f| f.package == 0 && !f.module.is_empty());
-        let mut found: Vec<String> = own
-            .filter(|file| {
-                crate::export::code_tokens(&file.text).is_some_and(|tokens| {
-                    tokens
-                        .windows(3)
-                        .any(|w| w[0].tok == Tok::Pub && matches!(&w[2].tok, Tok::Ident(n) if **n == *name))
-                })
+        let Ok(files) = self.parsed() else {
+            return message.into();
+        };
+        let mut found: Vec<String> = files
+            .filter(|(file, _)| file.package == 0 && !file.module.is_empty())
+            .filter(|(file, given)| {
+                let mut given = given.reader(&file.text);
+                given.head();
+                let stmts = given.code().map(|(block, _)| block.stmts).unwrap_or_default();
+                stmts
+                    .iter()
+                    .any(|stmt| stmt.public && defines(stmt).is_some_and(|n| **n == *name))
             })
-            .map(|file| format!("`use @/{}/{name}`", file.module))
+            .map(|(file, _)| format!("`use @/{}/{name}`", file.module))
             .collect();
         found.sort();
         match found.is_empty() {
             true => message.into(),
             false => format!("{message}; to use a module's, add {}", found.join(" or ")),
         }
+    }
+}
+
+/// The name that a statement of a module gives something, if it gives one.
+fn defines(stmt: &Stmt) -> Option<&Rc<str>> {
+    match &stmt.kind {
+        StmtKind::Let(name, ..) => Some(name),
+        StmtKind::Fn(def) if def.receiver.is_none() => def.name.as_ref(),
+        StmtKind::Trait(def) => Some(&def.name),
+        StmtKind::Type(def) => Some(&def.name),
+        _ => None,
     }
 }
 
@@ -910,7 +967,7 @@ struct Meaning {
 /// The files' names, resolved.
 struct Modules<'a> {
     source: &'a Source,
-    headers: &'a [FileHeader],
+    headers: &'a [Head],
     bases: &'a [usize],
     world: &'a HashSet<String>,
     /// What each file defines.
@@ -935,7 +992,7 @@ struct Modules<'a> {
 impl<'a> Modules<'a> {
     fn new(
         source: &'a Source,
-        headers: &'a [FileHeader],
+        headers: &'a [Head],
         bases: &'a [usize],
         world: &'a HashSet<String>,
     ) -> Modules<'a> {
@@ -2061,6 +2118,7 @@ mod load {
                 packages: loader.packages,
                 library,
                 testing: false,
+                parsed: Parsed::default(),
             })
         }
 
@@ -2100,6 +2158,7 @@ mod load {
                 }],
                 library: false,
                 testing: false,
+                parsed: Parsed::default(),
             })
         }
 
@@ -2455,12 +2514,12 @@ mod tests {
             let got = one(main, a);
             assert!(got.starts_with(want), "{main}: {got}");
         }
+        assert_eq!(one("use @/a/{f", a), "p/main.sq:2:4: expected , or }, found run");
         for (main, want) in [
             ("use f", "`f` has no item, only a module"),
             ("use @/f", "`@/f` names no module"),
             ("use @/a/f as F", "F cannot stand for f"),
             ("use @/a/f as str", "str is built in: pick another name"),
-            ("use @/a/{f", "no } after the items"),
             ("use @/A/f", "`A` is not a module's name"),
             ("use @/a/{f, 2x}", "`2x` is not an item's name"),
         ] {

@@ -11,9 +11,9 @@
 // Changing how a thing is written takes a new seed (tools/seed.sh), as the
 // parser in it writes the old way. Adding a kind of thing does not.
 use @/lexer/{Token, Piece, Pos}
-use @/parser/File
-use @/tree/{Arg, Arm, CaseDef, CaseName, Expr, Fake, FieldDef, FieldValue, Function, Generic, ImplDef}
-use @/tree/{Integer, Maker, Named, Op, Param, Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
+use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, Fake, FieldDef, FieldValue, File, Function, Generic}
+use @/tree/{Header, ImplDef, Integer, InterfaceUse, ItemUse, Maker, Mention, Named, Op, Package, Param, Pattern}
+use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
 /// How many numbers a part of them has: fewer than the most a list holds.
 let PART = 1 << 19
@@ -144,7 +144,26 @@ fn Writer.pieces(self, pieces: List<Piece>) {
     }
 }
 
+/// What the rest of the compiler wants of a file on its own comes first.
 pub fn Writer.file(self, file: File) {
+    self.header(file.header)
+    self.count(file.contracts.len())
+    for contract in file.contracts {
+        self.contract(contract)
+    }
+    self.count(file.docs.len())
+    for Doc { of, text } in file.docs {
+        self.text(of)
+        self.text(text)
+    }
+    self.count(file.mentions.len())
+    for Mention { at, of, name, tested } in file.mentions {
+        self.pos(at)
+        self.text(of)
+        self.text(name)
+        self.flag(tested)
+    }
+    self.flag(file.prints)
     self.stmts(file.stmts)
     self.count(file.fakes.len())
     for Fake { name, at, end, stmts } in file.fakes {
@@ -153,6 +172,68 @@ pub fn Writer.file(self, file: File) {
         self.put(end)
         self.stmts(stmts)
     }
+}
+
+fn Writer.header(self, header: Header) {
+    self.optional_name(header.world)
+    match header.package {
+        None => self.put(0),
+        Some(Package { at, name, version }) => {
+            self.put(1)
+            self.pos(at)
+            self.text(name)
+            self.text(version)
+        }
+    }
+    self.count(header.interfaces.len())
+    for one in header.interfaces {
+        self.interface_use(one)
+    }
+    self.count(header.items.len())
+    for ItemUse { at, public, inside, path, names } in header.items {
+        self.pos(at)
+        self.flag(public)
+        self.flag(inside)
+        self.names(path)
+        self.used(names)
+    }
+}
+
+fn Writer.interface_use(self, one: InterfaceUse) {
+    self.pos(one.at)
+    self.flag(one.optional)
+    self.text(one.package)
+    self.optional_text(one.version)
+    self.used(one.names)
+    self.optional_text(one.id)
+}
+
+fn Writer.used(self, names: List<Used>) {
+    self.count(names.len())
+    for Used { name, alias, .. } in names {
+        self.text(name)
+        self.optional_text(alias)
+    }
+}
+
+fn Writer.contract(self, contract: Contract) {
+    self.pos(contract.at)
+    self.text(contract.name)
+    match contract.kind {
+        .Interface => self.put(0),
+        .Provide => self.put(1),
+        .Serve(served) => {
+            self.put(2)
+            self.interface_use(served)
+        }
+    }
+    for list in [contract.fns, contract.methods, contract.types] {
+        self.count(list.len())
+        for one in list {
+            self.named(one)
+        }
+    }
+    self.names(contract.waits)
 }
 
 fn Writer.stmts(self, stmts: List<Stmt>) {
@@ -337,13 +418,7 @@ fn Writer.impl_def(self, def: ImplDef) {
 }
 
 fn Writer.function(self, def: Function) {
-    match def.name {
-        None => self.put(0),
-        Some(name) => {
-            self.put(1)
-            self.text(name)
-        }
-    }
+    self.optional_text(def.name)
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.optional_type(def.receiver)
@@ -362,6 +437,16 @@ fn Writer.function(self, def: Function) {
         self.named(needed)
     }
     self.stmts(def.body)
+}
+
+fn Writer.optional_text(self, text: Option<Str>) {
+    match text {
+        None => self.put(0),
+        Some(given) => {
+            self.put(1)
+            self.text(given)
+        }
+    }
 }
 
 fn Writer.optional_type(self, ty: Option<Type>) {
@@ -428,14 +513,18 @@ fn Writer.values(self, fields: List<FieldValue>) {
 fn Writer.args(self, args: List<Arg>) {
     self.count(args.len())
     for Arg { name, value } in args {
-        match name {
-            None => self.put(0),
-            Some(called) => {
-                self.put(1)
-                self.named(called)
-            }
-        }
+        self.optional_name(name)
         self.expr(value)
+    }
+}
+
+fn Writer.optional_name(self, name: Option<Named>) {
+    match name {
+        None => self.put(0),
+        Some(given) => {
+            self.put(1)
+            self.named(given)
+        }
     }
 }
 
@@ -614,13 +703,7 @@ fn Writer.expr(self, expr: Expr) {
 fn Writer.case(self, case: CaseName) {
     self.text(case.name)
     self.flag(case.bare)
-    match case.owner {
-        None => self.put(0),
-        Some(owner) => {
-            self.put(1)
-            self.text(owner)
-        }
-    }
+    self.optional_text(case.owner)
 }
 
 fn Writer.maker(self, maker: Maker) {

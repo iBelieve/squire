@@ -56,6 +56,7 @@ component http = services/network/http.wasm
 instance terminal-shell-http = http restart
     clock <- kernel
     egress <- terminal-shell-egress
+    timer <- kernel
 
 component todo = services/todo/todo.wasm
 instance todo = todo restart
@@ -93,6 +94,7 @@ run ssh-shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.o
 instance ssh-shell-http = http restart
     clock <- kernel
     egress <- ssh-shell-egress
+    timer <- kernel
 
 instance ssh-shell = shell restart
     clock <- kernel
