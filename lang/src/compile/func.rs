@@ -2929,6 +2929,7 @@ impl FnGen {
                 self.emit(I::I32Ne);
                 self.br_if(fail);
             }
+            Pattern::Const(name) => unreachable!("checked code has the value of {name}"),
             Pattern::Str(text) => {
                 // Most texts differ in length, or in their first byte: no
                 // call for those.
@@ -3856,7 +3857,8 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
         | Pattern::Char(_)
         | Pattern::Range(_)
         | Pattern::Str(_)
-        | Pattern::Bool(_) => return Ok(Vec::new()),
+        | Pattern::Bool(_)
+        | Pattern::Const(_) => return Ok(Vec::new()),
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,

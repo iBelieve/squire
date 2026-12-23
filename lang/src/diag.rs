@@ -947,6 +947,24 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "const-pattern",
+        title: "a name in a pattern that is not a const it can match",
+        explain: "In a pattern, a name that starts with a capital is a const, and the pattern fits its\n\
+                  value. A name that starts with a small letter is new: it fits anything, and names it.\n\
+                  A match has to say what its arms leave out, so the const is a number, a character, a\n\
+                  Str or a Bool, worked out with no function and no shift, though u8(1) is fine.\n\
+                  Any other value goes in a condition.\n\n\
+                  const OFFER: U8 = 2\n\
+                  const ACK: U8 = 5\n\
+                  match kind { OFFER => \"offer\", ACK => \"ack\", _ => \"other\" }\n\
+                  match kind { k if k == last() => \"last\", _ => \"other\" }",
+        patterns: &[
+            "a name with a capital is a const",
+            "so a const in a pattern is",
+            "is a type, not a const",
+        ],
+    },
+    Code {
         name: "either-pattern",
         title: "patterns between | that name different things",
         explain: "a | b fits what either pattern fits, and the code after => cannot tell which it was, so\n\

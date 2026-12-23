@@ -1,0 +1,182 @@
+// The values of consts in patterns: `match kind { OFFER => ... }`. A match has to know
+// them, to say what its arms leave out, so a const is only a pattern if its value can be
+// told from its code. The checked code has the value in its place (wire.sq).
+use @/checker/Checker
+use @/fixed/Fixed
+use @/package/code_only
+use @/tree/{Arg, Expr, FieldPattern, Integer, Name, Op, Pattern, Stmt}
+use @/types/Ty
+
+/// The value of `expr`, a const's, if it is fixed: a literal, another const, or a number
+/// made from them. Where running it fails, its value is of no use: the program does not
+/// build then.
+pub fn Checker.fixed_value(self, expr: Expr) -> Option<Fixed> {
+    match expr.kind {
+        .Bool(b) => Some(.Bool(b)),
+        .Var(name) | .Argument(name) => self.known.globals.get(name.means)?.value,
+        .Negative(inner) => match self.fixed_value(inner)? { .Int(n) => Some(.Int(n.negated())), _ => None },
+        .Binary { op, left, right } => op.of_fixed(left: self.fixed_value(left)?, right: self.fixed_value(right)?),
+        .Call { callee, args } => self.converted(callee.variable()?, args),
+        kind => kind.literal(),
+    }
+}
+
+/// The functions that make a whole number of one type from one of another, or from a character.
+let TO_NUMBER = ["int", "u8", "u16", "u32", "u64", "s8", "s16", "s32"]
+
+/// What `name(args)` is, if it does. (One that does not fit the type fails the build.)
+fn Checker.converted(self, name: Str, args: List<Arg>) -> Option<Fixed> {
+    if !TO_NUMBER.contains(name) {
+        return None
+    }
+    match self.fixed_value(args.first()?.value)? {
+        .Int(n) => Some(.Int(n)),
+        .Char(c) => Some(.Int(Integer { negative: false, size: u64(c) })),
+        _ => None,
+    }
+}
+
+/// `left op right`, of two consts' values.
+fn Op.of_fixed(self, left: Fixed, right: Fixed) -> Option<Fixed> {
+    if let (.Int(a), .Int(b)) = (left, right) {
+        if let Some(n) = self.of_small(a: a, b: b) {
+            return Some(.Int(n))
+        }
+    }
+    self.of(left: left, right: right)
+}
+
+/// Two sizes below this have a sum that a U64 holds.
+let HALF = u64(0x8000_0000_0000_0000)
+
+/// Two sizes below this have a product that a U64 holds.
+let SMALL = u64(0x1_0000_0000)
+
+/// `a op b`, if the operator is one that gives the same number in every type that can hold it: a
+/// shift drops the bits that its type has no place for.
+fn Op.of_small(self, a: Integer, b: Integer) -> Option<Integer> {
+    let fits = fn(most: U64) { a.size < most && b.size < most }
+    match self {
+        .BitOr if !a.negative && !b.negative => Some(Integer { negative: false, size: a.size | b.size }),
+        .Add if a.negative == b.negative && fits(HALF) => Some(Integer { negative: a.negative, size: a.size + b.size }),
+        .Add if a.negative == b.negative => None,
+        .Add if a.size < b.size => Some(Integer { negative: b.negative, size: b.size - a.size }),
+        .Add => Some(Integer { negative: a.negative && a.size > b.size, size: a.size - b.size }),
+        .Sub => Op.Add.of_small(a: a, b: b.negated()),
+        .Mul if fits(SMALL) => Some(Integer { negative: a.negative != b.negative && a.size > 0 && b.size > 0, size: a.size * b.size }),
+        _ => None,
+    }
+}
+
+/// The value of the const `name` as a pattern. `check_const` has seen that it is one.
+fn Checker.const_pattern(self, name: Name) -> Pattern {
+    let Some(global) = self.known.globals.get(name.means) else { return .Any }
+    match global.value {
+        Some(.Int(n)) => .Int(n),
+        Some(.Char(c)) => .Char(c),
+        Some(.Str(s)) => .Str(s),
+        Some(.Bool(b)) => .Bool(b),
+        Some(.Float(_)) | None => .Any,
+    }
+}
+
+/// `pattern` with the consts' values in place of their names.
+pub fn Checker.with_values(self, pattern: Pattern) -> Pattern {
+    match pattern {
+        .Const(name) => self.const_pattern(name),
+        .Case { case, inner: Some(part) } => .Case { case, inner: Some(self.with_values(part)) },
+        .Fields { maker, fields, rest } => {
+            let valued = fields.iter().map(fn(f) { FieldPattern { name: f.name, pattern: self.with_values(f.pattern) } }).to_list()
+            .Fields { maker, fields: valued, rest }
+        }
+        .Tuple(parts) => .Tuple(parts.iter().map(fn(p) { self.with_values(p) }).to_list()),
+        .Or(either) => .Or(either.iter().map(fn(p) { self.with_values(p) }).to_list()),
+        _ => pattern,
+    }
+}
+
+/// How a pattern tells a const from a new name.
+let CAPITALS = "in a pattern, a name with a capital is a const, and a new name starts with a small letter"
+
+/// How to have a value that a pattern cannot.
+fn condition(name: Str) -> Str { "use a condition, like x if x == {name}" }
+
+/// Why `name` cannot be a pattern, where it is no const.
+fn Checker.no_const(self, name: Name) -> Str {
+    let text = name.text
+    if self.known.types.contains_key(name.means) {
+        return "{text} is a type, not a const: a pattern of one has its fields, like {text} {{ .. }}"
+    }
+    if self.is_value(name.means) {
+        return "{text} is not a const, so it cannot be a pattern: {condition(text)} ({CAPITALS})"
+    }
+    let case = self.as_a_case(text)
+    "{text} is not defined{if case == "" { ": {CAPITALS}" } else { case }}"
+}
+
+/// Check that `name` in a pattern is a const that can match a `ty`.
+pub fn Checker.check_const(self, name: Name, ty: Ty) -> Result<Nil, Str> {
+    let text = name.text
+    if !self.consts.contains(name.means) || self.local(name.means) is Some(_) {
+        return Err(self.no_const(name))
+    }
+    let of = self.variable(name.means)?
+    if !self.unify(self.base(ty), self.base(of)) {
+        return Err("the pattern {text} is a const of type {self.shown(of)}, but this matches a {self.shown(ty)}")
+    }
+    self.uses.insert(value_of(name.means))
+    if self.with_values(.Const(name)) == Pattern.Any {
+        return Err("a match has to know what {text} is before the program runs, so a const in a pattern is a number, a character, a Str or a Bool, worked out with no function and no shift: {condition(text)}")
+    }
+    Ok(nil)
+}
+
+/// What code uses that has the value of the const `name` in it, not only its type.
+pub fn value_of(name: Str) -> Str { "the value of {name}" }
+
+test "the values of consts" {
+    let checker = Checker.new()
+    let shown = fn(code: Str) {
+        let stmts = code_only(code, 1).map_err(fn(e) { e.message })?
+        let Some(Stmt { kind: .Expr(expr), .. }) = stmts.first() else { return Err("no expression") }
+        Ok(match checker.fixed_value(expr) {
+            Some(.Int(n)) => n.shown(),
+            Some(.Char(c)) => "'{c}'",
+            Some(.Str(s)) => s,
+            Some(.Bool(b)) => "{b}",
+            Some(.Float(x)) => "{x}",
+            None => "?",
+        })
+    }
+    let cases = [
+        ("5 + -3", "2"),
+        ("-5 + 3", "-2"),
+        ("3 + -3", "0"),
+        ("-3 - 4", "-7"),
+        ("3 - 4", "-1"),
+        ("-(3 * -4)", "12"),
+        ("0 * -4", "0"),
+        ("7 / 2 + 7 % 2", "4"),
+        ("0xffff_0000_0000 | 1", "281470681743361"),
+        ("-9223372036854775807 - 1", "-9223372036854775808"),
+        ("0xffff_ffff_ffff_ffff + 1", "?"),
+        ("0xffff_ffff_ffff_ffff - 1", "18446744073709551614"),
+        ("0x1_0000_0000 * 2", "?"),
+        ("1 << 4", "?"),
+        ("u8('a')", "97"),
+        ("s16(-2)", "-2"),
+        ("u8(\"a\")", "?"),
+        ("f(1)", "?"),
+        ("A", "?"),
+        ("'a'", "'a'"),
+        ("-'a'", "?"),
+        ("\"a\"", "a"),
+        ("true", "true"),
+        ("1 < 2", "true"),
+        ("1.5", "1.5"),
+        ("[1]", "?"),
+    ]
+    for (code, value) in cases {
+        assert_eq((code, shown(code)?), (code, value))
+    }
+}

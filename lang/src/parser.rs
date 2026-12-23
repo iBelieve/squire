@@ -677,6 +677,7 @@ impl<'a> Reader<'a> {
             }),
             9 => Pattern::Tuple(self.list(Self::pattern)),
             10 => Pattern::Or(self.list(Self::pattern)),
+            11 => Pattern::Const(self.text()),
             kind => unknown("pattern", kind),
         }
     }

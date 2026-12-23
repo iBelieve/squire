@@ -275,6 +275,7 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Range(_) => "pattern range",
         Pattern::Str(_) => "pattern Str",
         Pattern::Bool(_) => "pattern Bool",
+        Pattern::Const(_) => unreachable!("checked code has the const's value"),
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
         Pattern::Tuple(_) => "pattern tuple",

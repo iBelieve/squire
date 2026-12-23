@@ -86,28 +86,25 @@ fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
     if code == CR || (code == LF && !after_cr) {
         return .Enter(replace(self.line, ""))
     }
-    if code == CTRL_C {
-        self.line = ""
-        return .Cancel
+    match code {
+        CTRL_C => {
+            self.line = ""
+            .Cancel
+        }
+        CTRL_D if size == 0 => .End,
+        CTRL_U => self.rub_out(size),
+        BACKSPACE | DEL => self.rub_out(min(size, 1)),
+        ESC => {
+            self.escape = .Started
+            .Nothing
+        }
+        0x20..=0x7e if size < MAX_LINE => {
+            let typed = str(char(code))
+            self.line = self.line + typed
+            .Echo(typed)
+        }
+        _ => .Nothing,
     }
-    if code == CTRL_D && size == 0 {
-        return .End
-    }
-    if code == CTRL_U {
-        return self.rub_out(size)
-    }
-    if code == BACKSPACE || code == DEL {
-        return self.rub_out(min(size, 1))
-    }
-    if code == ESC {
-        self.escape = .Started
-    }
-    if code >= 0x20 && code <= 0x7e && size < MAX_LINE {
-        let typed = str(char(code))
-        self.line = self.line + typed
-        return .Echo(typed)
-    }
-    .Nothing
 }
 
 // Take the last `n` characters back.

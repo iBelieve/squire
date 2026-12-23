@@ -187,6 +187,11 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     let result = self.top_kind(input, i, stmt)
     self.in_const = false
     let gave = result?
+    if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
+        if let Some(global) = self.known.globals.get(name.means) {
+            global.value = self.fixed_value(value)
+        }
+    }
     self.check_instances()?
     if let Some(wrong) = found {
         self.strict_in(wrong)
