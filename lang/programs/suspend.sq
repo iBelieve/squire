@@ -260,3 +260,33 @@ fn slow(n: Int) -> Int {
 let one: Result<Int, Str> = Ok(1)
 print(await Some(1).map(slow), await one.map(slow))
 print(await Some(1).and_then(fn(n) { Some(await slow(n)) }), await one.and_then(fn(n) { Err("{await slow(n)}") }))
+---
+// A function that calls one it is passed without await runs in one step, in
+// tasks too, and beside one that waits.
+fn twice(f: fn(Int) -> Int, n: Int) -> Int { f(f(n)) }
+fn sum_of(xs: Iter<Int>, f: fn(Int) -> Int) -> Int {
+    var sum = 0
+    for x in xs {
+        sum += f(x)
+    }
+    sum
+}
+fn mixed(name: Str, quick: fn(Int) -> Int, wait: fn(Int) -> Int) -> Int {
+    var total = 0
+    for i in 0..3 {
+        total += twice(quick, i) + await wait(i)
+        print("{name} {i} {total}")
+    }
+    total + sum_of([1, 2, 3].iter().map(quick), fn(x) { twice(quick, x) })
+}
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 100
+}
+let both = await at_once([
+    fn() { await mixed("a", quick: fn(n) { n + 1 }, wait: slow) },
+    fn() { mixed("b", quick: fn(n) { n * 2 }, wait: fn(n) { n }) },
+])
+print("{both}")
+let add = 5
+print(twice(fn(n) { n + add }, 1), mixed("c", quick: fn(n) { n - add }, wait: fn(n) { n }))

@@ -792,6 +792,7 @@ static CODES: &[Code] = &[
         patterns: &[
             "parameters differently",
             "would change type from",
+            "would change which functions it is passed",
             "would change the names or defaults",
             "would change, but",
             "would go, its trait no longer having it",
@@ -804,7 +805,9 @@ static CODES: &[Code] = &[
         title: "a call that can suspend without await, or await on one that cannot",
         explain: "A call that can suspend (it waits, so other tasks run) is marked with await, so readers\n\
                   see where the world may change. await before a call that cannot suspend is an error too.\n\n\
-                  let body = await fetch(url)",
+                  let body = await fetch(url)\n\n\
+                  A function that calls what it is passed chooses: with await, that may suspend, and then\n\
+                  so does the function. Without, only functions that do not suspend can be passed to it.",
         patterns: &[
             "the loop needs `await`",
             "so it needs `await`",
@@ -816,7 +819,9 @@ static CODES: &[Code] = &[
         name: "cannot-suspend",
         title: "code that can suspend where nothing may",
         explain: "Some places run without waiting: a trait's methods, a record's function fields, a\n\
-                  module's top-level code. A function that can suspend cannot go there (not yet).",
+                  module's top-level code. A function that can suspend cannot go there (not yet). Nor can it\n\
+                  be passed to a function that calls it without await: add await to that call, and the\n\
+                  function takes both kinds.",
         patterns: &[
             "cannot suspend",
             "a function that can suspend cannot go",

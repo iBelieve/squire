@@ -1,6 +1,7 @@
 // Code that may or may not run, or runs more than once: ifs, matches and loops, and
 // what they move and know of interfaces.
-use @/checker/{Checker, LOOP_ITER}
+use @/checker/Checker
+use @/effects/LOOP_ITER
 use @/define/STREAM
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
 use @/notes/Note

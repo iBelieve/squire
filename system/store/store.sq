@@ -72,11 +72,12 @@ pub fn Store<D>.now(self) -> Int {
 }
 
 /// Do `f`, which makes changes: all of them if it succeeds, or none. What it
-/// changes gets the time that it is now.
+/// changes gets the time that it is now. It cannot wait, as another change could begin
+/// then.
 pub fn Store<D>.change<T>(self, f: fn() -> Result<T, Str>) -> Result<T, Str> {
     self.recover()?
     self.volume.set_time(self.now())
-    match await f() {
+    match f() {
         Ok(value) => {
             self.unsure = true
             self.volume.commit()?

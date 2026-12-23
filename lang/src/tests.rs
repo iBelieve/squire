@@ -3184,7 +3184,7 @@ fn contracts_say_what_is_true_of_a_call() {
         // Nothing says that a function it is given only looks.
         (
             "fn f(n: Int, ok: fn(Int) -> Bool) requires ok(n) { print(n) }",
-            "type error: ok can suspend, so its call needs `await` before it: other tasks may run while it waits",
+            "type error: a contract only looks at values, but that of f calls ok, which could do anything",
         ),
         // What it makes itself can change.
         (
@@ -4409,14 +4409,6 @@ fn calls_that_can_suspend_need_await_and_only_they() {
             "type error: f can suspend, so its call needs `await` before it: other tasks may run while it waits"
         ]
     );
-    // A call of what a function is passed may suspend: it needs one too,
-    // which does nothing when what it is passed does not suspend.
-    assert_eq!(
-        eval(&["fn apply(k: fn() -> Int) -> Int { k() }"]),
-        [
-            "type error: k can suspend, so its call needs `await` before it: other tasks may run while it waits"
-        ]
-    );
     // An `await` with nothing that can suspend after it is an error.
     assert_eq!(
         eval(&["fn h() -> Int { await 1 + 2 }"]),
@@ -4454,6 +4446,109 @@ fn calls_that_can_suspend_need_await_and_only_they() {
             "fn g() -> Int { await f(f(1)) + 1 }\nfn h() -> Option<Int> { Some(await f(2)) }"
         ]),
         ["g : fn() -> Int, suspends", "h : fn() -> Option<Int>, suspends"]
+    );
+}
+
+#[test]
+fn a_function_called_without_await_must_not_suspend() {
+    let apply = "fn apply(k: fn() -> Int) -> Int { k() }";
+    let slow = "fn slow() -> Int { await yield_now(); 1 }";
+    // In one input, and in several, directly and passed on.
+    let on = "fn on(j: fn() -> Int) -> Int { apply(fn() { j() + 1 }) }";
+    assert_eq!(
+        eval(&[apply, on, "apply(fn() { 1 }) + on(fn() { 2 })"])
+            .last()
+            .unwrap(),
+        "4 : Int"
+    );
+    assert_eq!(
+        eval(&[&format!(
+            "{apply}\n{on}\nprint(apply(fn() {{ 1 }}) + on(fn() {{ 2 }}))"
+        )])
+        .last()
+        .unwrap(),
+        "4"
+    );
+    assert_eq!(
+        eval(&[&format!("{apply}\n{slow}\nfn f() -> Int {{ await apply(slow) }}")]),
+        [
+            "type error: line 3: the call of k has no `await` (line 1), so what it runs cannot suspend, but it calls slow (line 3), which can suspend"
+        ]
+    );
+    assert_eq!(
+        eval(&[&format!("{apply}\n{on}\n{slow}\nfn f() -> Int {{ on(slow) }}")]),
+        [
+            "type error: line 4: the call of apply has no `await` (line 2), so what it runs cannot suspend, but it calls slow (line 4), which can suspend"
+        ]
+    );
+    for call in ["apply(slow)", "on(fn() { await slow() })"] {
+        let said = eval(&[apply, on, slow, call]).pop().unwrap();
+        assert!(said.contains("cannot suspend"), "{said}");
+    }
+    // One parameter must not, and another can.
+    let both = "fn both(k: fn() -> Int, j: fn() -> Int) -> Int { k() + await j() }";
+    assert_eq!(
+        eval(&[both, slow, "fn f() -> Int { await both(k: fn() { 1 }, j: slow) }"])
+            .last()
+            .unwrap(),
+        "f : fn() -> Int, suspends"
+    );
+    // The same function called both ways is a mistake in one of them.
+    assert_eq!(
+        eval(&["fn two(k: fn() -> Int) -> Int { k() + await k() }"]),
+        [
+            "type error: nothing after this `await` can suspend, as the call of k has no `await` (line 1): add one there, or remove this one"
+        ]
+    );
+    // An Iter's functions too.
+    assert_eq!(
+        eval(&[&format!(
+            "fn total(xs: Iter<Int>) -> Int {{ var t = 0; for x in xs {{ t += x }}; t }}\n{slow}\nfn f() -> Int {{ total([1].iter().map(fn(x) {{ x + await slow() }})) }}"
+        )]),
+        [
+            "type error: line 3: the loop over an Iter has no `await` (line 1), so what it runs cannot suspend, but it calls Iter.map (line 3), which can suspend"
+        ]
+    );
+    // A trait's method can be passed any function, as calls do not know
+    // which type's it is.
+    let each = "trait Each { fn each(self, k: fn() -> Int) -> Int }";
+    assert_eq!(
+        eval(&[&format!(
+            "{each}\nimpl Each for Int {{ fn each(self, k: fn() -> Int) -> Int {{ k() }} }}"
+        )]),
+        [
+            "type error: line 2: k can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        eval(&[&format!(
+            "{apply}\n{each}\nimpl Each for Int {{ fn each(self, k: fn() -> Int) -> Int {{ apply(k) }} }}"
+        )]),
+        [
+            "type error: line 3: Int.each is a trait's method, which can be passed a function that suspends, but the call of k has no `await` (line 1), so what it runs cannot suspend"
+        ]
+    );
+    // One kept in a record cannot suspend, also through a function.
+    assert_eq!(
+        eval(&[
+            "record Op { run: fn() }\nfn keep(run: fn()) -> Op { Op { run } }",
+            "keep(fn() { await yield_now() })"
+        ])
+        .last()
+        .unwrap(),
+        "type error: it goes where a function that cannot suspend goes, but it calls yield_now (line 1), which can suspend"
+    );
+    // Code that passes one that suspends keeps the function as it is.
+    assert_eq!(
+        eval(&[
+            "fn apply(k: fn() -> Int) -> Int { await k() }",
+            slow,
+            "fn f() -> Int { await apply(slow) }",
+            apply
+        ])
+        .last()
+        .unwrap(),
+        "type error: apply would change which functions it is passed can suspend, but f uses it: redefine it too, in the same input"
     );
 }
 

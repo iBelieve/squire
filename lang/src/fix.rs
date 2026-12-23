@@ -497,6 +497,10 @@ fn argument_name(code: &Code, message: &str) -> Option<Edits> {
 /// `await` goes before a call, or after a loop's `for`; or out.
 fn needs_await(code: &Code, message: &str) -> Option<Edits> {
     let here = code.here;
+    // Either this `await` goes or another call gets one: only its author knows.
+    if message.contains("or remove this one") {
+        return None;
+    }
     if message.contains("remove the `await`") {
         // A loop's error is at its start: `for await x in`, or `in await`.
         let at = match code.is(here, &Tok::For) && !code.is(here + 1, &Tok::Await) {
@@ -851,6 +855,8 @@ mod tests {
                 "fn f(xs: List<Str>) { for x in xs { print(x) } }",
             ),
         ]);
+        // Either call may be the wrong one.
+        left(&[("fn f(g: fn()) { g(); await g() }", "needs-await")]);
     }
 
     #[test]

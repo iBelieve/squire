@@ -42,13 +42,13 @@ pub fn no_versions() -> Str { "{HEADER}\n" }
 /// those there are.
 pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List<Version>, Str> {
     let header = bytes(no_versions())
-    if await read(0, header.len())? != header {
+    if read(0, header.len())? != header {
         return corrupt()
     }
     var versions = []
     var at = header.len()
     while true {
-        let text = await read(at, part)?
+        let text = read(at, part)?
         if text.len() == 0 {
             return Ok(versions)
         }

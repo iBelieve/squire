@@ -291,7 +291,7 @@ fn refused(change: fn(Volume<Memory>) -> Result<Nil, Str>) -> Result<Str, Str> {
     let _ = volume.create(folder, "in it")?
     let _ = volume.create(volume.root()?, "file")?
     volume.commit()?
-    match await change(volume) {
+    match change(volume) {
         Ok(_) => Err("it did not fail"),
         Err(why) => {
             assert_eq(volume.commit(), Err(why))

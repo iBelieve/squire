@@ -601,8 +601,8 @@ fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes 
     var disk = mbr([(PROTECTIVE, 1, SIZE - 1)]) + bytes((SIZE - 1) * SECTOR)
     disk.set_bytes(2 * SECTOR, entries)
     disk.set_bytes((SIZE - 2) * SECTOR, entries)
-    disk.set_bytes(SECTOR, header_sector(await first(header)))
-    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(await second(last)))
+    disk.set_bytes(SECTOR, header_sector(first(header)))
+    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(second(last)))
     disk
 }
 

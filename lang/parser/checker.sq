@@ -7,7 +7,7 @@
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/changes/Input
-use @/effects/{Provisional, Solved, Why}
+use @/effects/{LOOP_ITER, Never, Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
@@ -74,9 +74,6 @@ pub record Site {
     /// Which of the input's `await`s it is under, if any.
     under: Option<Int>,
 }
-
-/// What a loop over an Iter runs, as errors name it.
-pub let LOOP_ITER = "a loop's Iter"
 
 pub class Checker {
     var known: Known,
@@ -532,7 +529,9 @@ pub fn Checker.note_todo(self) -> Ty {
 }
 
 /// Once effects are solved: a call that can suspend needs `await`, and an
-/// `await` needs a call that can suspend. The error is the first by place.
+/// `await` needs a call that can suspend. The error is the first by place. (A call that
+/// only what the function is passed could make suspend needs none: without it, the
+/// function takes none that does.)
 pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     var used: Set<Int> = Set()
     var wrong: List<(Pos, Str)> = []
@@ -553,7 +552,10 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     }
     for (i, at) in self.awaits.iter().enumerate() {
         if !used.contains(i) {
-            wrong.push((at, "nothing after this `await` can suspend: remove the `await`"))
+            wrong.push((at, match self.kept_from_suspending(i) {
+                Some(call) => "nothing after this `await` can suspend, as {call.has_no_await()}: add one there, or remove this one"
+                None => "nothing after this `await` can suspend: remove the `await`"
+            }))
         }
     }
     for call in self.unknown_results {
@@ -564,6 +566,19 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     let Some((at, message)) = earliest(wrong) else { return Ok(nil) }
     self.at = at
     Err(message)
+}
+
+/// The call without `await` that says that what is after the `i`th `await` does not
+/// suspend, if one does.
+fn Checker.kept_from_suspending(self, i: Int) -> Option<Why> {
+    for site in self.sites {
+        if let (true, .Node(n)) = (site.under == Some(i), site.eff) {
+            if let Some(Never { unmarked: Some(call), .. }) = self.unknowns.effects.never(n) {
+                return Some(call)
+            }
+        }
+    }
+    None
 }
 
 /// The first of them by place.
@@ -584,7 +599,13 @@ pub fn Pos.is_before(self, other: Pos) -> Bool { self.line < other.line || (self
 /// top-level function of the input its effect.
 pub fn Checker.solve_effects(self) -> Result<Nil, Str> {
     let effects = self.unknowns.effects
-    if let Err((message, at)) = effects.solve() {
+    var calls: List<(Int, Why)> = []
+    for site in self.sites {
+        if let (None, .Node(n)) = (site.under, site.eff) {
+            calls.push((n, Why { at: site.at, what: site.what }))
+        }
+    }
+    if let Err((message, at)) = effects.solve(calls, methods: self.trait_methods) {
         self.at = at
         return Err(message)
     }
@@ -693,7 +714,7 @@ test "a loop's Iter that suspends" {
     let checker = in_function([])
     checker.reaches(.Suspends, LOOP_ITER)
     assert_eq((checker.own_node(), wrong(checker.check_awaits()).starts_with("this loop's Iter")), (checker.top_node, true))
-    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's")
+    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's", checker.at)
     assert(wrong(checker.solve_effects()).starts_with("it is a module's"), "it says why")
 }
 

@@ -308,7 +308,9 @@ fn slots_text(slots: Option<List<Slot>>) -> Str { match slots { Some(all) => all
 
 /// How it differs from the `old` one of its name for code that uses it, if it does.
 fn Global.changed_from(self, old: Global) -> Option<Str> {
-    if old.scheme != self.scheme {
+    if old.scheme.shown() == self.scheme.shown() && old.scheme != self.scheme {
+        Some("would change which functions it is passed can suspend")
+    } else if old.scheme != self.scheme {
         Some("would change type from {old.scheme.shown()} to {self.scheme.shown()}")
     } else if old.owns != self.owns {
         Some("would take its own parameters differently")

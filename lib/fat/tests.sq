@@ -322,7 +322,7 @@ test "a damaged disk gives errors" {
 /// written to.
 fn refused(bits: Int, change: fn(Bytes) -> Bytes) -> Str {
     let disk = formatted(bits)
-    disk.written.insert(0, await change(disk.sector(0)))
+    disk.written.insert(0, change(disk.sector(0)))
     match Volume.open_to_write(disk) {
         Ok(_) => "",
         Err(why) => why,

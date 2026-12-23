@@ -94,9 +94,6 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.in_prelude = self.known.types.len() == 0
     self.unknowns = Unknowns.new()
     self.top_node = self.unknowns.effects.fresh()
-    if let Some(why) = self.top_never {
-        self.unknowns.effects.pin_never(self.top_node, why)
-    }
     self.trait_methods = []
     self.literals = []
     self.negated = []
@@ -108,6 +105,9 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.removed = Set()
     self.user = .Now
     self.at = match program.get(0) { Some(stmt) => stmt.at, None => Pos { line: 1, col: 1 } }
+    if let Some(why) = self.top_never {
+        self.unknowns.effects.pin_never(self.top_node, why, self.at)
+    }
     self.forget_input()
 }
 

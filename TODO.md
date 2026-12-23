@@ -118,6 +118,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
+- Say in a trait that a method's function cannot suspend, so that its impls can call it without `await`. Every impl has to write `await` now.
+- Show in a function's type and in `squire api` which functions it is passed cannot suspend, as it calls them without `await`. Only the error for passing one that does says so now.
+- Drop the `await` before calls of passed functions in `lang/parser` that never suspend, once the seed is made from a checker that allows it.
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
