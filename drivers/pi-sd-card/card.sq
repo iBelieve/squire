@@ -2,7 +2,7 @@
 //
 // The commands are those of the SD Association's "Physical Layer Simplified
 // Specification". It has a diagram of how a card is started (4.2.3).
-use @/host/{CARD_ERRORS, Host, LONG, MS, NOTHING, SECTOR, SHORT, THEN_BUSY, UNCHECKED}
+use @/host/{CARD_ERRORS, Host, LONG, MS, NOTHING, NO_ANSWER, SECTOR, SHORT, THEN_BUSY, UNCHECKED}
 
 // Commands. APP_COMMAND says that the next one is of a second set, of which
 // START and SET_LINES are.
@@ -74,7 +74,7 @@ pub fn Card.start() -> Result<Card, Str> {
 fn is_newer(host: Host) -> Result<Bool, Str> {
     match host.command(SEND_VOLTAGE, argument: VOLTAGE, answer: SHORT) {
         Ok(answer) => if answer[0] & 0xfff == VOLTAGE { Ok(true) } else { Err("the SD card does not work with 3.3 volts") },
-        Err(_) => Ok(false),
+        Err(why) => if why == NO_ANSWER { Ok(false) } else { Err(why) },
     }
 }
 

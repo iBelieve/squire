@@ -18,6 +18,7 @@ instance "virtio-blk" {
 instance "pi-sd-card" {
     component: "services/storage/drivers/pi-sd-card.wasm"
     restart: true
+    link clock { from: .Kernel }
     link console { from: .Kernel }
     link device { from: .Device("sd-card") }
 }

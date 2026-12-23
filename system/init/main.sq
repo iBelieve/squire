@@ -249,9 +249,11 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
 // `places`, or the first if they all were.
 fn System.present(self, names: List<Str>) -> Result<Int, Str> {
     for name in names {
-        let at = self.place(name)?
-        if !self.places[at].is_absent {
-            return Ok(at)
+        // One that could not be made has no place, but another can do.
+        if let Ok(at) = self.place(name) {
+            if !self.places[at].is_absent {
+                return Ok(at)
+            }
         }
     }
     match names.first() {
@@ -436,9 +438,11 @@ test "a link is to the first alternative that was not left out" {
         "instance here {{ component: \"a.wasm\" }}",
         "instance other {{ component: \"a.wasm\" }}",
         "instance user {{ component: \"a.wasm\", link device {{ from: .FirstOf([\"gone\", \"here\", \"other\"]) }} }}",
+        "instance lucky {{ component: \"a.wasm\", link device {{ from: .FirstOf([\"unmade\", \"here\"]) }} }}",
         "instance lost {{ component: \"a.wasm\", link device {{ from: .FirstOf([\"gone\", \"gone\"]) }} }}",
     ])?
     assert(asked.contains("start user = a.wasm, test:a/device <- here"), "not linked to the one that is there")
+    assert(asked.contains("start lucky = a.wasm, test:a/device <- here"), "not linked past one that is not there")
     assert(asked.contains("start lost = a.wasm, test:a/device <- gone"), "not linked to the first")
     assert_eq(Kernel.follow(["instance x {{ component: \"a.wasm\", link device {{ from: .FirstOf([]) }} }}"]), Err("1 step failed"))
 }

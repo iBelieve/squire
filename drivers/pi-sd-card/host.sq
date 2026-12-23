@@ -9,6 +9,7 @@
 // It could move sectors to and from memory by itself, but the kernel does
 // not let the driver tell it an address (kernel/src/devices.rs), so every
 // byte goes through the driver.
+use squire:clock/Clock
 use squire:hw/Device for "dt:brcm,bcm2711-emmc2"
 use @/card/Card
 use @/storage/example
@@ -78,6 +79,9 @@ pub let THEN_BUSY = 0x1b
 /// Simplified Specification, 4.10.1), but for the two that are about the
 /// command before.
 pub let CARD_ERRORS = u32(0xfd39_8008)
+
+/// The error when nothing answers a command.
+pub let NO_ANSWER = "the SD card does not answer"
 
 let US = 1_000
 pub let MS = 1_000_000
@@ -221,25 +225,24 @@ fn Host.send(self, index: Int, argument: U32, how: Int) -> Result<Nil, Str> {
 
 // Wait until `event` happened, and forget it: it can happen again.
 fn Host.wait_for(self, event: U32) -> Result<Nil, Str> {
-    if self.happened(event)? {
-        return Ok(nil)
-    }
-    // Twice, as an interrupt can be left from the time before.
-    for _ in 0..2 {
-        self.registers.write32(offset: INTERRUPTS, value: event | ERRORS)
-        let _ = self.interrupt.wait_up_to(u64(PATIENCE))
-        self.registers.write32(offset: INTERRUPTS, value: u32(0))
-        if self.happened(event)? {
-            return Ok(nil)
+    let deadline = now() + PATIENCE
+    while !self.happened(event)? {
+        let left = deadline - now()
+        if left <= 0 {
+            return Err("the SD card takes too long")
         }
+        // An interrupt can be another's: the board's Wi-Fi has the same line.
+        self.registers.write32(offset: INTERRUPTS, value: event | ERRORS)
+        let _ = self.interrupt.wait_up_to(u64(left))
+        self.registers.write32(offset: INTERRUPTS, value: u32(0))
     }
-    Err("the SD card takes too long")
+    Ok(nil)
 }
 
 fn Host.happened(self, event: U32) -> Result<Bool, Str> {
     let status = self.registers.read32(HAPPENED)
     if status & NO_ANSWER_CAME != 0 {
-        return Err("the SD card does not answer")
+        return Err(NO_ANSWER)
     }
     if status & ERRORS != 0 {
         return Err("the SD card failed (error {(status & ERRORS) >> 16})")
@@ -270,19 +273,36 @@ fn Host.set_clock(self, value: U32) {
 // Wait until any of `bits` are set in `register`, or none of them, or fail
 // with `otherwise`.
 fn Host.until(self, register: U32, bits: U32, set: Bool, otherwise: Str) -> Result<Nil, Str> {
-    for _ in 0..PATIENCE / MS {
-        if (self.registers.read32(register) & bits != 0) == set {
-            return Ok(nil)
+    let deadline = now() + PATIENCE
+    while (self.registers.read32(register) & bits != 0) != set {
+        if now() >= deadline {
+            return Err(otherwise)
         }
         self.pause(MS)
     }
-    Err(otherwise)
+    Ok(nil)
 }
 
 /// Wait for `ns`, in which other tasks run.
 pub fn Host.pause(self, ns: Int) {
-    // No interrupt is on, but one can be left from the time before.
-    while self.interrupt.wait_up_to(u64(ns)) {}
+    let end = now() + ns
+    var left = ns
+    // No interrupt of the controller's is on, but one can be left from the
+    // time before, or be another's.
+    while left > 0 {
+        let _ = self.interrupt.wait_up_to(u64(left))
+        left = end - now()
+    }
+}
+
+fn now() -> Int {
+    int(Clock.now())
+}
+
+fake Clock {
+    var time = 0
+
+    fn now() -> U64 { u64(time) }
 }
 
 /// A controller with a card in it, which does each command as it is sent.
@@ -302,6 +322,12 @@ fake Device {
     var fails = u32(0)
     /// The next command that moves data never gets anywhere.
     var stuck = false
+    /// The next command gets these errors.
+    var garbled = u32(0)
+    /// The controller says that a command is under way, for good.
+    var busy = false
+    /// Whether another device keeps the interrupt line raised.
+    var noisy = false
     /// What the card says of its state after a write.
     var status = u32(0x900)
     /// The commands it got.
@@ -326,7 +352,10 @@ fake Device {
 
     fn interrupt() -> Line { Line {} }
 
-    fn Line.wait_up_to(self, _timeout_ns: U64) -> Bool { false }
+    fn Line.wait_up_to(self, timeout_ns: U64) -> Bool {
+        time += if noisy { 1_000_000 } else { int(timeout_ns) }
+        noisy
+    }
 
     fn Registers.read32(self, offset: U32) -> U32 {
         if offset == ABILITIES {
@@ -334,7 +363,7 @@ fake Device {
         } else if offset == CLOCK {
             if clock & CLOCK_ON != 0 { clock | CLOCK_STEADY } else { clock }
         } else if offset == STATE {
-            u32(0)
+            if busy { BUSY } else { u32(0) }
         } else if offset == HAPPENED {
             happened
         } else {
@@ -392,6 +421,10 @@ fake Device {
         assert(clock & CARD_CLOCK_ON != 0 && control & POWER == POWER, "the card is off")
         assert(starts > 2 || clock >> 8 & 0xff == 125, "cards start at 400 kHz")
         commands.push(index)
+        if garbled != 0 {
+            happened = happened | replace(garbled, u32(0))
+            return nil
+        }
         if !present || (old && index == 8) {
             happened = happened | (if how >> 16 & 0b11 == 0 { ANSWERED } else { NO_ANSWER_CAME })
             return nil
@@ -483,6 +516,14 @@ test "without a card, it does not start" {
     }
 }
 
+test "an answer that got lost does not make a card an old one" {
+    garbled = u32(1) << 17
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the SD card failed (error 2)"),
+    }
+}
+
 test "a card for another voltage is not started" {
     fits = false
     commands = []
@@ -509,8 +550,16 @@ test "after a transfer that failed, the card is told to stop, and the next one w
 
 test "a card that never says it is through does not hang the driver" {
     let card = Card.start()?
-    stuck = true
-    assert_eq(card.read(sector: 7, count: 1), Err("the SD card takes too long"))
+    // Nor does an interrupt that is another device's.
+    for is_noisy in [false, true] {
+        stuck = true
+        noisy = is_noisy
+        let start = now()
+        assert_eq(card.read(sector: 7, count: 1), Err("the SD card takes too long"))
+        assert_eq((now() - start) / PATIENCE, 1)
+    }
+    busy = true
+    assert_eq(card.host.command(13, argument: u32(0), answer: SHORT), Err("the SD card stays busy"))
 }
 
 test "a write is over only once the card says it went well" {
