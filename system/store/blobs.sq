@@ -1,6 +1,6 @@
 // Blobs: the contents of files, each in a file named by its hash.
 use @/store/{PART, Store, TMP}
-use @/versions/{Saved, is_hash}
+use @/versions/{Hash, Saved}
 use ext4/{Disk, Inode, MAX_READ}
 use sha256/Hasher
 
@@ -8,9 +8,7 @@ use sha256/Hasher
 /// their hashes.
 let BLOBS = "/squire/blobs"
 
-fn folder_of(saved: Saved) -> Str
-    requires is_hash(saved.hash)
-{
+fn folder_of(saved: Saved) -> Str {
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
 }
 
@@ -87,7 +85,7 @@ pub class Draft {
 
 pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {
     // The disk may work again since these were discarded.
-    for name in replace(store.leftovers, []) {
+    for name in take(store.leftovers) {
         remove_draft(store, name)
     }
     store.drafts += 1
@@ -114,7 +112,7 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
 /// Make it, of which there is some, a blob, unless that is there already: a
 /// change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
-    let saved = Saved { hash: self.hasher.finish().hex(), size: self.size }
+    let saved = Saved { hash: Hash(self.hasher.finish().hex()), size: self.size }
     if store.find(path_of(saved))? is Some(_) {
         store.volume.remove(store.inode(TMP)?, self.name)?
     } else {

@@ -1,15 +1,17 @@
 // A SELECT, ready to run, and its rows.
 use @/aggregate/Tally
-use @/bind/{Aggregate, Binder, Bound}
-use @/btree/{Cursor, find_row}
+use @/bind/{Aggregate, Binder, Bound, Given}
+use @/btree/{Cell, Cursor, find_row}
 use @/code/{Code, Row}
-use @/file/{File, Pages}
+use @/file/File
+use @/pages/Pages
 use @/number/LEAST
-use @/parser/{Expr, Order, Output, Select}
+use @/parser/{Expr, Order as Sorting, Output, Select}
 use @/record/{Record, no_record}
 use @/room/{EACH, Room}
 use @/schema/{Table, no_table}
-use @/value/{Collation, Value, key_of, real, same_name}
+use @/tree/{Order, Tree, Wanted}
+use @/value/{Collation, Value, key_of, same_name}
 
 /// Something to sort by.
 record Term {
@@ -40,33 +42,11 @@ pub class Query {
     most: Int,
 }
 
-/// The query `select` on `table`, with its parameters' values.
-pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Result<Query, Str> {
-    if parameters.len() != select.parameters {
-        return Err("the statement has {select.parameters} parameters, and was given {parameters.len()} values")
-    }
-    // What is not a number is NULL in SQL.
-    let given = parameters.iter().map(fn(value) {
-        match value {
-            .Real(x) => real(x),
-            _ => value,
-        }
-    }).to_list()
-    let name = match select.table {
-        Some((_, name)) => Some(name),
-        None => None,
-    }
+/// The query `select` on `table`.
+pub fn Query.new(select: Select, table: Table, given: Given) -> Result<Query, Str> {
+    let name = select.table.map(fn(t) { t.1 })
     let outputs = outputs_of(select.outputs, table, name)?
-    let binder = Binder {
-        table: table,
-        name: name.unwrap_or(""),
-        parameters: list(given),
-        aliases: outputs.aliases,
-        with_aliases: false,
-        with_aggregates: true,
-        aggregates: [],
-        most: 0,
-    }
+    let binder = Binder { aliases: outputs.aliases, with_aggregates: true, ..Binder(table, name.unwrap_or(""), given) }
     var bounds = []
     for expr in outputs.exprs {
         bounds.push(binder.bind(expr)?)
@@ -97,13 +77,10 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
         distinct: select.distinct,
         filter: filter,
-        rowid: match filter {
-            Some(code) => rowid_in(code, table),
-            None => None,
-        },
+        rowid: filter.and_then(fn(code) { rowid_in(code, table) }),
         order: order,
         of_all: of_all,
-        aggregates: replace(binder.aggregates, []),
+        aggregates: binder.aggregates,
         limit: match limit {
             // Less than 0 is no limit.
             Some(n) if n < 0 => None,
@@ -144,8 +121,10 @@ fn outputs_of(outputs: List<Output>, table: Table, name: Option<Str>) -> Result<
         match output {
             .All(of) => {
                 let Some(called) = name else { return Err("there is no table for * to be the columns of") }
-                if !same_name(of.unwrap_or(called), called) {
-                    return Err("no such table: {of.unwrap_or("")}")
+                if let Some(other) = of {
+                    if !same_name(other, called) {
+                        return Err("no such table: {other}")
+                    }
                 }
                 for column in table.columns {
                     exprs.push(Expr.Name { table: name, name: column.name, quotes: .Other })
@@ -165,19 +144,11 @@ fn outputs_of(outputs: List<Output>, table: Table, name: Option<Str>) -> Result<
 }
 
 /// What an ORDER BY sorts by. `bounds` are the columns the query gives.
-fn terms_of(terms: List<Order>, binder: Binder, bounds: List<Bound>) -> Result<List<Term>, Str> {
+fn terms_of(terms: List<Sorting>, binder: Binder, bounds: List<Bound>) -> Result<List<Term>, Str> {
     var order = []
     for (i, term) in terms.iter().enumerate() {
         // What says how to compare them can come after the number.
-        var by = term.by
-        var explicit = None
-        while let .Collate { of, name: way } = by {
-            // The last one says it.
-            if explicit == None {
-                explicit = Some(Collation.named(way)?)
-            }
-            by = of
-        }
+        let (by, explicit) = term.by.without_collation()?
         let bound = match column_number(by) {
             // A number is one of the columns it gives.
             Some(n) => {
@@ -203,10 +174,7 @@ fn name_of(expr: Expr, table: Table) -> Option<Str> {
     match expr {
         .Name { name, .. } => match table.column(name) {
             Some(i) => Some(table.columns[i].name),
-            None if table.is_rowid(name) => Some(match table.rowid_column {
-                Some(i) => table.columns[i].name,
-                None => "rowid",
-            }),
+            None if table.is_rowid(name) => Some(table.rowid_column.map(fn(i) { table.columns[i].name }).unwrap_or("rowid")),
             None => None,
         },
         _ => None,
@@ -214,18 +182,9 @@ fn name_of(expr: Expr, table: Table) -> Option<Str> {
 }
 
 /// The integer that a LIMIT or an OFFSET is.
-fn count_of(expr: Expr, parameters: List<Value>) -> Result<Int, Str> {
-    let binder = Binder {
-        table: no_table(),
-        name: "",
-        parameters: list(parameters),
-        aliases: [],
-        with_aliases: false,
-        with_aggregates: false,
-        aggregates: [],
-        most: 0,
-    }
-    let row = Row { table: no_table(), record: no_record(), aggregates: [], exists: true }
+fn count_of(expr: Expr, given: Given) -> Result<Int, Str> {
+    let binder = Binder(no_table(), "", given)
+    let row = Row(no_table(), no_record())
     match binder.bind(expr)?.code.of(row)?.with_affinity(.Numeric) {
         .Integer(n) => Ok(n),
         _ => Err("LIMIT and OFFSET take an integer"),
@@ -270,6 +229,17 @@ enum Source<F: File> {
     All(Cursor<F>),
 }
 
+/// Whose turn it is to use a database: tasks can't do it at the same time.
+pub class Turn { var taken: Bool }
+
+pub fn Turn.take(self) -> Result<Nil, Str> {
+    if self.taken {
+        return Err("another task is using the database")
+    }
+    self.taken = true
+    Ok(nil)
+}
+
 /// The rows a query gives. `next` works each out when it is asked for it,
 /// unless they have to be sorted.
 pub class Rows<F: File> {
@@ -277,6 +247,11 @@ pub class Rows<F: File> {
     columns: List<Str>,
     query: Query,
     pages: Pages<F>,
+    turn: Turn,
+    /// What `pages` had for these when the last row was read, and that row.
+    var version: Int,
+    shape: Int,
+    var last: Option<Cell>,
     var source: Source<F>,
     /// How many rows to skip still, and how many to give, if there is a
     /// limit.
@@ -296,7 +271,7 @@ class Stack { var entries: List<Entry> }
 class Entry { var row: List<Value>, keys: List<Value>, size: Int }
 
 /// About how much memory `values` take.
-fn size_of(values: List<Value>) -> Int {
+pub fn size_of(values: List<Value>) -> Int {
     var size = EACH
     for value in values {
         size += EACH
@@ -312,7 +287,7 @@ fn size_of(values: List<Value>) -> Int {
 /// A limit that is more than can be sorted.
 let NO_LIMIT = 1_000_000
 
-pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
+pub fn Rows<F>.new(query: Query, pages: Pages<F>, turn: Turn) -> Result<Rows<F>, Str> {
     let table = query.table
     let source: Source<F> = if query.limit == Some(0) {
         .Nothing
@@ -328,9 +303,13 @@ pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
         }
     }
     Ok(Rows {
-        columns: list(query.names),
+        columns: query.names,
         query: query,
         pages: pages,
+        turn: turn,
+        version: pages.version,
+        shape: pages.shape,
+        last: None,
         source: source,
         skip: query.offset,
         left: query.limit,
@@ -342,6 +321,13 @@ pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
 
 /// The next row, or None after the last. After an error there are no more.
 pub fn Rows<F>.next(self) -> Result<Option<List<Value>>, Str> {
+    self.turn.take()?
+    let row = self.after_last()
+    self.turn.taken = false
+    row
+}
+
+fn Rows<F>.after_last(self) -> Result<Option<List<Value>>, Str> {
     if self.left == Some(0) {
         return Ok(None)
     }
@@ -380,10 +366,10 @@ fn Rows<F>.find_next(self) -> Result<Option<List<Value>>, Str> {
 }
 
 /// The next row of the table that the query is about.
-fn Rows<F>.matching(self) -> Result<Option<Row>, Str> {
+pub fn Rows<F>.matching(self) -> Result<Option<Row>, Str> {
     let query = self.query
     while let Some(here) = self.record()? {
-        let row = Row { table: query.table, record: here, aggregates: [], exists: true }
+        let row = Row(query.table, here)
         let fits = match query.filter {
             Some(code) => code.holds(row, false)?,
             None => true,
@@ -403,15 +389,55 @@ fn Rows<F>.record(self) -> Result<Option<Record>, Str> {
             return Ok(Some(no_record()))
         }
         .Rowid(n) => {
+            self.check_shape()?
             self.source = .Nothing
             find_row(self.pages, root: self.query.table.root, rowid: n)?
         }
-        .All(cursor) => cursor.next()?,
+        .All(cursor) => {
+            if self.version != self.pages.version || self.shape != self.pages.shape {
+                self.find_again(cursor)?
+            }
+            self.last = cursor.next()?
+            self.last
+        }
     }
     match cell {
         Some(found) => Ok(Some(Record.parse(found, most: self.query.most)?)),
         None => Ok(None),
     }
+}
+
+/// Fail if the table may be gone.
+fn Rows<F>.check_shape(self) -> Result<Nil, Str> {
+    if self.shape == self.pages.shape {
+        Ok(nil)
+    } else {
+        Err("the tables changed, or a transaction was taken back, before all rows were read")
+    }
+}
+
+/// The table changed since the last row: find where `cursor` was in it.
+fn Rows<F>.find_again(self, cursor: Cursor<F>) -> Result<Nil, Str> {
+    self.check_shape()?
+    self.version = self.pages.version
+    let table = self.query.table
+    let order = match table.key() {
+        Some(key) => Some(Order { collations: list(key.collations), descending: list(key.descending) }),
+        None => None,
+    }
+    let Some(cell) = self.last else { return cursor.restart(table.root) }
+    let wanted = match table.key() {
+        None => Wanted.Rowid(cell.rowid),
+        Some(key) => {
+            let row = Record.parse(cell, most: key.columns.len())?
+            var values = []
+            for i in 0..key.columns.len() {
+                values.push(row.value(i)?)
+            }
+            Wanted.Key(values)
+        }
+    }
+    Tree { pages: self.pages, root: table.root, order: order }.go_after(cursor, wanted)
 }
 
 /// What the query gives for `row`; None if DISTINCT leaves it out.
@@ -454,7 +480,7 @@ fn Rows<F>.of_all(self) -> Result<List<Value>, Str> {
     for tally in tallies {
         results.push(tally.result()?)
     }
-    let row = Row { table: self.query.table, record: shown, aggregates: results, exists: exists }
+    let row = Row { aggregates: results, exists: exists, ..Row(self.query.table, shown) }
     var values = []
     for code in self.query.outputs {
         values.push(code.of(row)?)
@@ -535,7 +561,7 @@ fn sorted(own entries: List<Entry>, terms: List<Term>) -> List<Entry> {
             var a = start
             var b = middle
             while a < middle || b < end {
-                if b == end || a < middle && order_of(all[a], all[b], terms) <= 0 {
+                if b == end || a < middle && order_of(a: all[a], b: all[b], terms) <= 0 {
                     merged.push(all[a])
                     a += 1
                 } else {
@@ -552,7 +578,7 @@ fn sorted(own entries: List<Entry>, terms: List<Term>) -> List<Entry> {
 }
 
 /// Less than 0 if `a` comes before `b`, 0 if either can, or else more.
-fn order_of(a: Entry, b: Entry, terms: List<Term>) -> Int symmetric(a, b) {
+fn order_of(a: Entry, b: Entry, terms: List<Term>) -> Int {
     for (i, term) in terms.iter().enumerate() {
         let (x, y) = (a.keys[i], b.keys[i])
         if x.is_null() != y.is_null() {

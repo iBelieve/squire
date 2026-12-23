@@ -47,9 +47,10 @@
 //! That is a label, not a choice: a reader that expects another record
 //! refuses the file ([`read`]).
 
-use crate::ast::{At, Block, Expr, Fields, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
+use crate::ast::{At, Block, Expr, Fields, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, Token, lex};
+use crate::rules::{self, Fixed};
 use crate::types::Width;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -125,6 +126,8 @@ pub struct Schema {
     name: String,
     root: Rc<str>,
     types: HashMap<Rc<str>, Rc<TypeDef>>,
+    /// The functions that check the rules of those that have some.
+    rules: HashMap<Rc<str>, Rc<FnDef>>,
 }
 
 impl Schema {
@@ -146,11 +149,21 @@ impl Schema {
                 _ => None,
             })
             .collect();
+        let rules = types.keys().filter_map(|ty| {
+            block.stmts.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) if def.source == types[ty].source && def.checks(ty) => {
+                    Some((ty.clone(), def.clone()))
+                }
+                _ => None,
+            })
+        });
+        let rules = rules.collect();
         match types.get(root) {
             Some(def) if matches!(def.body, TypeBody::Record(_)) => Ok(Schema {
                 name: name.into(),
                 root: root.into(),
                 types,
+                rules,
             }),
             Some(_) => Err(format!("{name} is not a record")),
             None => Err(format!("there is no record {name}")),
@@ -494,7 +507,8 @@ impl Reader<'_> {
                 format!("{own} has type parameters, so a data file cannot hold one"),
             );
         }
-        self.fields(own, fields, &def.defaults, pos, word, entries)
+        let value = self.fields(own, fields, &def.defaults, pos, word, entries)?;
+        self.keeps_rules(name, value)
     }
 
     /// The `fields` of a `own`, a record or a case, as [`Reader::record`]
@@ -584,7 +598,41 @@ impl Reader<'_> {
                 None => whole = false,
             }
         }
-        whole.then(|| At::new(pos, Value::Record(out)))
+        match whole {
+            true => Some(At::new(pos, Value::Record(out))),
+            false => None,
+        }
+    }
+
+    /// `value`, of the type `ty`, if it keeps the rules of that.
+    fn keeps_rules(&mut self, ty: &Rc<str>, value: At<Value>) -> Option<At<Value>> {
+        let schema = self.schema;
+        for rule in schema.rules.get(ty).into_iter().flat_map(|def| rules::rules(def)) {
+            let holds = fixed(&value.node).and_then(|value| rules::holds(&rule.condition, &value));
+            let why = match holds {
+                Some(true) => continue,
+                Some(false) => format!("this is not so: {}", rule.title),
+                None => format!(
+                    "a data file cannot hold a {}: whether {} takes running code to tell",
+                    crate::package::own_name(ty),
+                    rule.title
+                ),
+            };
+            return self.error(value.pos, why);
+        }
+        Some(value)
+    }
+
+    /// The type that `ty` is some of the values of, if it is made with a
+    /// `where`, and its name.
+    fn refined<'t>(&self, ty: &'t TypeExpr) -> Option<(&'t Rc<str>, TypeExpr)> {
+        let TypeExpr::Named(name, _) = ty else {
+            return None;
+        };
+        match &self.schema.types.get(name)?.body {
+            TypeBody::Refined(base) => Some((name, base.clone())),
+            _ => None,
+        }
     }
 
     /// The item an entry adds to a list of `ty`s.
@@ -611,6 +659,7 @@ impl Reader<'_> {
                 Some(At {
                     pos,
                     node: Raw::Name(text),
+                    ..
                 }),
                 TypeExpr::Named(ty, _),
             ) if &**ty == "Str" => Some(At::new(*pos, Value::Str(text.clone()))),
@@ -645,6 +694,10 @@ impl Reader<'_> {
     /// `raw` as a `ty`, for `field`.
     fn value(&mut self, raw: &At<Raw>, ty: &TypeExpr, field: &str) -> Option<At<Value>> {
         let pos = raw.pos;
+        if let Some((name, base)) = self.refined(ty) {
+            let value = self.value(raw, &base, field)?;
+            return self.keeps_rules(name, value);
+        }
         if let Some(name) = self.record_type(ty) {
             return match &raw.node {
                 Raw::Braces(entries) => self.record(&name, pos, None, entries),
@@ -736,6 +789,10 @@ impl Reader<'_> {
     /// The default `expr` of a field of type `ty`, as if it were written
     /// at `pos`.
     fn default(&mut self, expr: &Expr, ty: &TypeExpr, pos: Pos) -> Option<At<Value>> {
+        if let Some((name, base)) = self.refined(ty) {
+            let value = self.default(expr, &base, pos)?;
+            return self.keeps_rules(name, value);
+        }
         let held = match ty {
             TypeExpr::Named(_, args) => args.first(),
             _ => None,
@@ -802,12 +859,30 @@ impl Reader<'_> {
                     out.push((field.clone(), self.default(value, ty, pos)?));
                 }
                 self.nesting -= 1;
-                Value::Record(out)
+                return self.keeps_rules(name, At::new(pos, Value::Record(out)));
             }
             _ => return self.error(pos, "the schema's default for this is not data".into()),
         };
         Some(At::new(pos, value))
     }
+}
+
+/// `value`, for a rule to be checked of it.
+fn fixed(value: &Value) -> Option<Fixed> {
+    Some(match value {
+        Value::Bool(b) => Fixed::Bool(*b),
+        Value::Int(n) => Fixed::Int(*n),
+        Value::Float(x) => Fixed::Float(*x),
+        Value::Char(c) => Fixed::Char(*c),
+        Value::Str(text) => Fixed::Str(text.to_string()),
+        Value::Record(fields) => {
+            let known = fields
+                .iter()
+                .filter_map(|(f, v)| Some((f.clone(), fixed(&v.node)?)));
+            Fixed::Record(known.collect())
+        }
+        Value::Case(..) | Value::Option(_) | Value::List(_) => return None,
+    })
 }
 
 /// The integer type `name`.
@@ -986,6 +1061,29 @@ mod tests {
             read_as(types, "end: 'é'")
                 .unwrap_err()
                 .contains("not a character")
+        );
+    }
+
+    /// What is true of a type's values is true of those in a file.
+    #[test]
+    fn a_file_s_values_keep_their_types_rules() {
+        let types = "
+            type Port = U16 where self != 0
+            fn even(n: Int) -> Bool { n % 2 == 0 }
+            type Even = Int where even(self)
+            record Span { lo: Int, hi: Int = 9 } where lo <= hi
+            record Settings { port: Port = 80, more: List<Port> = [], span: Span = Span { lo: 1 }, even: Option<Even> = None }";
+        assert_eq!(
+            read_as(types, "more 1\nmore 2\nspan: { lo: 9 }").unwrap(),
+            "{port: 80, more: [1, 2], span: {lo: 9, hi: 9}, even: None}"
+        );
+        let wrong = "port: 0\nmore 0\nspan: { lo: 10 }\neven: 2";
+        assert_eq!(
+            read_as(types, wrong).unwrap_err(),
+            "1:7: this is not so: Port needs self != 0\n\
+             2:6: this is not so: Port needs self != 0\n\
+             3:7: this is not so: Span needs lo <= hi\n\
+             4:7: a data file cannot hold a Even: whether Even needs even(self) takes running code to tell"
         );
     }
 

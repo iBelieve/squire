@@ -92,7 +92,7 @@ pub fn mixed_in(condition: Expr) -> Option<Str> {
 pub fn shown_in(condition: Expr, own_names: List<Str>) -> List<FieldValue> {
     let shown = Shown { own_names: list(own_names), values: [] }
     shown.look(condition)
-    replace(shown.values, [])
+    shown.values
 }
 
 class Shown {

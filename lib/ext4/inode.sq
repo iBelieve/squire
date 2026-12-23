@@ -37,7 +37,7 @@ pub record Inode {
     /// What the checksums of its blocks go on from, on a disk that has them
     /// (checksum.sq).
     seed: U32,
-}
+} where number > 0 && size >= 0 && attribute_block >= 0
 
 pub fn Inode.is_folder(self) -> Bool {
     self.kind == .Folder
@@ -185,7 +185,7 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
         links: if folder { 2 } else { 1 },
         accessed: low_time(clamped(seconds: now, size)),
         flags: HAS_EXTENTS,
-        map: bytes(map),
+        map: map,
         ..Base.from_bytes(raw, 0)?
     }.write_to(raw, 0)
     if size >= BASE + EXTRA {

@@ -69,6 +69,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             Some(info) => match info.body {
                 Body::Record(_) => "record".into(),
                 Body::Enum(_) => "enum".into(),
+                Body::Refined(base) => unreachable!("code runs with {base:?}"),
             },
             None => format!("unknown type {name}"),
         },

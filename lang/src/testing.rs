@@ -63,6 +63,9 @@
 //! tests, and then with them. A package has one fake of an interface, in any
 //! of its files that use it, for the tests of them all.
 //!
+//! Functions with contracts are tried without tests of theirs
+//! ([`crate::property`]).
+//!
 //! Tests also have to reach enough of the code. `squire test` notes which
 //! ways they make it go, and a function that is both complex and little
 //! tested is an error ([`crate::risk`]). So is one that no test calls,
@@ -228,7 +231,11 @@ impl Suite {
         }
     }
 
-    fn file(&self) -> &Block {
+    pub fn checker(&self) -> &Checker {
+        &self.checker
+    }
+
+    pub fn file(&self) -> &Block {
         self.blocks.last().expect("the file")
     }
 
@@ -265,19 +272,8 @@ impl Suite {
     /// thread with a large stack.
     pub fn interpret(&self, i: usize) -> Ran {
         let (_, _, body) = self.bodies().nth(i).expect("a test");
-        let mut interp = Interp::default();
-        let missing = Rc::new(Cell::new(false));
-        let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
-        let host: Rc<dyn Host> = {
-            let missing = missing.clone();
-            Rc::new(move |import: u32, _: Vec<Value>| {
-                missing.set(true);
-                Err(errors[import as usize].clone())
-            })
-        };
-        interp.host = Some(host);
+        let (mut interp, missing) = self.with_host();
         interp.taken = Some(self.taken.clone());
-        interp.start();
         let mut unset = Vec::new();
         let result = self.run(&mut interp, body, &missing, &mut unset);
         let failure = result.err().map(|e| Failure {
@@ -292,6 +288,33 @@ impl Suite {
             printed: interp.output.take(),
             failure,
         }
+    }
+
+    /// An interpreter with no other components, and whether the code it ran
+    /// called one.
+    fn with_host(&self) -> (Interp, Rc<Cell<bool>>) {
+        let mut interp = Interp::default();
+        let missing = Rc::new(Cell::new(false));
+        let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
+        let host: Rc<dyn Host> = {
+            let missing = missing.clone();
+            Rc::new(move |import: u32, _: Vec<Value>| {
+                missing.set(true);
+                Err(errors[import as usize].clone())
+            })
+        };
+        interp.host = Some(host);
+        interp.start();
+        (interp, missing)
+    }
+
+    /// An interpreter with the globals set, but for those that call another
+    /// component.
+    pub fn interp(&self) -> Result<Interp, String> {
+        let (mut interp, missing) = self.with_host();
+        self.set_globals(&mut interp, &missing, &mut Vec::new())
+            .map_err(|e| e.message)?;
+        Ok(interp)
     }
 
     /// The functions of the file or package, in order: not its libraries',
@@ -313,7 +336,7 @@ impl Suite {
                 _ => {}
             }
         }
-        out.retain(|def| !def.layout && self.source.is_own(def.pos.line));
+        out.retain(|def| !def.layout && !def.is_check() && self.source.is_own(def.pos.line));
         out.sort_by_key(|def| def.pos);
         out
     }
@@ -355,7 +378,7 @@ impl Suite {
     /// The functions `frames` are in, but for those that say nothing of
     /// where the error is: `assert_eq`, and an import's, which only calls
     /// it.
-    fn within(&self, frames: &[Frame]) -> Vec<(String, Option<u32>)> {
+    pub fn within(&self, frames: &[Frame]) -> Vec<(String, Option<u32>)> {
         // The block that defines a function, unless it is inside another.
         let block_of = |frame: &Frame| {
             let is_it = |s: &Stmt| matches!(&s.kind, StmtKind::Fn(def) if Rc::ptr_eq(def, &frame.def));
@@ -371,13 +394,11 @@ impl Suite {
         frames.iter().filter_map(place).collect()
     }
 
-    /// Set the globals, run the test's `body`, and drop what the globals
-    /// hold. The globals whose `let` called an import go in `unset`, with
-    /// its error.
-    fn run(
+    /// Set the globals. Those whose `let` called an import go in `unset`,
+    /// with its error.
+    fn set_globals(
         &self,
         interp: &mut Interp,
-        body: &At<Expr>,
         missing: &Cell<bool>,
         unset: &mut Vec<(Rc<str>, String)>,
     ) -> Result<(), Box<interp::Error>> {
@@ -399,10 +420,24 @@ impl Suite {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Set the globals, run the test's `body`, and drop what the globals
+    /// hold.
+    fn run(
+        &self,
+        interp: &mut Interp,
+        body: &At<Expr>,
+        missing: &Cell<bool>,
+        unset: &mut Vec<(Rc<str>, String)>,
+    ) -> Result<(), Box<interp::Error>> {
+        self.set_globals(interp, missing, unset)?;
         interp.run_test(body)?;
         interp.end_program().map_err(|message| {
             Box::new(interp::Error {
                 message,
+                contract: false,
                 line: body.pos.line,
                 frames: Vec::new(),
             })

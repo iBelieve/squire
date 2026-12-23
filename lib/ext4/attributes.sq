@@ -181,7 +181,7 @@ fn block_area(all: List<Attribute>, size: Int) -> Bytes {
 /// `size` bytes with the entries of `all` from byte `first` on, and their
 /// values from the end down. They have to fit.
 fn area(all: List<Attribute>, first: Int, size: Int) -> Bytes
-    requires first + entries_size(all) + 4 <= size
+    requires first >= 0 && first + entries_size(all) + 4 <= size
 {
     var made = bytes(size)
     var at = first
@@ -240,27 +240,10 @@ fn entries_size(all: List<Attribute>) -> Int {
 fn sorted(all: List<Attribute>) -> List<Attribute>
     ensures result.len() == all.len()
 {
-    var left = all.iter().map(fn(one) {
+    all.sort_by(fn(one) {
         let (prefix, rest) = parted(one.name)
-        ((prefix, rest.byte_len(), rest), one)
-    }).to_list()
-    var out = []
-    while left.len() > 0 {
-        var first = 0
-        for i in 1..left.len() {
-            if comes_before(a: left[i].0, b: left[first].0) {
-                first = i
-            }
-        }
-        out.push(left[first].1)
-        left[first] = left[left.len() - 1]
-        let _ = left.pop()
-    }
-    out
-}
-
-fn comes_before(a: (Int, Int, Str), b: (Int, Int, Str)) -> Bool {
-    if a.0 != b.0 { a.0 < b.0 } else if a.1 != b.1 { a.1 < b.1 } else { a.2 < b.2 }
+        (prefix, rest.byte_len(), rest)
+    })
 }
 
 /// How many files use `block`, a block of attributes.

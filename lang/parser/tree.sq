@@ -22,7 +22,7 @@ pub record File {
     /// Its `provide` and `interface` blocks. What they define is among
     /// `stmts` too.
     contracts: List<Contract>,
-    /// The `///` comments in them.
+    /// The `///` comments in them, and on the types that others can use.
     docs: List<Doc>,
     mentions: List<Mention>,
     /// Whether its code, and not only that of its tests, calls `print`.
@@ -38,6 +38,7 @@ pub record Header {
     /// `package squire:todo@0.1.0`.
     package: Option<Package>,
     interfaces: List<InterfaceUse>,
+    /// Those in its blocks too.
     items: List<ItemUse>,
 }
 
@@ -61,6 +62,9 @@ pub record ItemUse {
     at: Pos,
     /// Whether others can use them from here: `pub use`.
     public: Bool,
+    /// Whether it is in a `provide` or `interface` block, whose contract then
+    /// has the types.
+    in_contract: Bool,
     /// Whether it is a module of the same package (`@/url`), not a library.
     inside: Bool,
     path: List<Str>,
@@ -78,6 +82,7 @@ pub record Contract {
     fns: List<Named>,
     /// The functions of its classes and resources.
     methods: List<Named>,
+    /// The types it defines, and those its `use` lines name.
     types: List<Named>,
     /// Which functions can wait, if the file does not have their code:
     /// `Todos.add`, or a method's name.
@@ -170,6 +175,8 @@ pub enum TypeBody {
     Class(List<FieldDef>),
     Resource(List<FieldDef>),
     Enum(List<CaseDef>),
+    /// `type Port = U16 where ...`: the type it is some of the values of.
+    Refined(Type),
 }
 
 pub record FieldDef { name: Str, ty: Type, mutable: Bool }

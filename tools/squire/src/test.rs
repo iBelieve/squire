@@ -6,6 +6,9 @@
 //! that runs into a limit of the interpreter's (steps, nesting, output)
 //! fails there, and does not run compiled, where it might never end.
 //!
+//! Functions with contracts are tried with made-up arguments too, in the
+//! interpreter ([`lang::property`]): only one that fails gets a line.
+//!
 //! It prints a line for each test, and for one that failed the error, the
 //! line it is on and what the test printed; with `--json`, one JSON object
 //! a line for each test. A file with errors shows them, as `check` does,
@@ -22,6 +25,7 @@
 use crate::{Options, checked_source, is_data};
 use lang::diag::{Diagnostic, json_str};
 use lang::package::{MANIFEST, Source, sources};
+use lang::property::{Property, Tried, Trier, properties};
 use lang::risk::Risk;
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
@@ -97,6 +101,10 @@ fn programs(files: &[String]) -> Result<Vec<PathBuf>, String> {
 struct Totals {
     passed: usize,
     failed: usize,
+    /// Functions whose contracts held for made-up arguments, and those that
+    /// no made-up arguments suit.
+    held: usize,
+    unsuited: Vec<String>,
     /// Files with errors: their tests could not run, or leave too much out.
     broken: usize,
 }
@@ -109,11 +117,20 @@ impl Totals {
                 n => format!(", {n} file(s) with errors"),
             };
             println!("{} passed, {} failed{broken}", self.passed, self.failed);
+            if self.held > 0 {
+                println!(
+                    "{} function(s) with contracts held for made-up arguments",
+                    self.held
+                );
+            }
+            for name in &self.unsuited {
+                println!("no made-up arguments suit {name}: only its tests try it");
+            }
         }
-        if self.passed + self.failed + self.broken == 0 {
+        if self.passed + self.held + self.failed + self.broken == 0 {
             eprintln!("there was no test to run");
         }
-        match self.passed > 0 && self.failed + self.broken == 0 {
+        match self.passed + self.held > 0 && self.failed + self.broken == 0 {
             true => ExitCode::SUCCESS,
             false => ExitCode::from(1),
         }
@@ -136,12 +153,7 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
         .filter(|(_, (name, _))| only.is_none_or(|text| name.contains(text)))
         .map(|(i, _)| i)
         .collect();
-    let compiled = match chosen.is_empty() {
-        true => None,
-        false => Some(Compiled::new(&suite).map_err(in_file)?),
-    };
-    for i in chosen {
-        let result = run_test(&suite, compiled.as_ref().expect("compiled"), i);
+    let mut report = |result: Outcome| {
         match result.why.is_empty() {
             true => totals.passed += 1,
             false => totals.failed += 1,
@@ -150,7 +162,17 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
             true => println!("{}", result.json()),
             false => println!("{}", result.text()),
         }
+    };
+    if !chosen.is_empty() {
+        let compiled = Compiled::new(&suite).map_err(in_file)?;
+        for i in chosen {
+            report(run_test(&suite, &compiled, i));
+        }
     }
+    let found = tried(&suite, only).map_err(in_file)?;
+    found.broken.into_iter().for_each(report);
+    totals.held += found.held;
+    totals.unsuited.extend(found.unsuited);
     // What the tests leave out says nothing if some did not run to the end.
     if only.is_none() && totals.failed == failed_before {
         let untested = suite.untested();
@@ -160,13 +182,69 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
     Ok(())
 }
 
-/// Print `errors`, in `source`, a line each.
-fn show(source: &Source, errors: &[Diagnostic], json: bool) {
+/// What came of trying functions with made-up arguments.
+#[derive(Default)]
+struct Found {
+    broken: Vec<Outcome>,
+    held: usize,
+    unsuited: Vec<String>,
+}
+
+/// Try the functions of `suite` that have contracts, those with `only` in
+/// their names.
+fn tried(suite: &Suite, only: Option<&str>) -> Result<Found, String> {
+    let mut found = Found::default();
+    let all: Vec<Property> = properties(suite)
+        .into_iter()
+        .filter(|property| only.is_none_or(|text| property.name().contains(text)))
+        .collect();
+    if all.is_empty() {
+        return Ok(found);
+    }
+    let trier = Trier::new(suite)?;
+    for property in &all {
+        let (file, line) = suite.source().place_line(property.def.pos.line);
+        match trier.run(property) {
+            Tried::Held(_) => found.held += 1,
+            Tried::NoCall => found
+                .unsuited
+                .push(format!("{} ({file}:{line})", property.name())),
+            Tried::Broken(broken) => {
+                let mut why = vec![broken.message];
+                why.extend(places(suite, &broken.within));
+                why.push(format!("to keep it as a test: {}", broken.test));
+                found.broken.push(Outcome {
+                    name: broken.call,
+                    file: file.into(),
+                    line,
+                    why,
+                    printed: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The functions an error happened in, a line each.
+fn places(suite: &Suite, within: &[(String, Option<u32>)]) -> Vec<String> {
+    let place = |(name, line): &(String, Option<u32>)| match line {
+        Some(line) => {
+            let (file, line) = suite.source().place_line(*line);
+            format!("in {name}, {file}:{line}")
+        }
+        None => format!("in {name}"),
+    };
+    within.iter().map(place).collect()
+}
+
+/// Print `errors`, in `source`, a line each (in JSON, with their fixes).
+pub fn show(source: &Source, errors: &[Diagnostic], json: bool) {
     for error in errors {
-        let (path, error) = source.place(error);
+        let (path, placed) = source.place(error);
         match json {
-            true => println!("{}", error.json(path)),
-            false => println!("{}", error.show(path)),
+            true => println!("{}", placed.json(path, source.fix(error).as_ref())),
+            false => println!("{}", placed.show(path)),
         }
     }
 }
@@ -230,13 +308,7 @@ fn run_test(suite: &Suite, compiled: &Compiled, i: usize) -> Outcome {
     if let Some(failure) = &interpreted.failure {
         at = failure.line;
         why.push(failure.message.clone());
-        why.extend(failure.within.iter().map(|(name, line)| match line {
-            Some(line) => {
-                let (file, line) = suite.source().place_line(*line);
-                format!("in {name}, {file}:{line}")
-            }
-            None => format!("in {name}"),
-        }));
+        why.extend(places(suite, &failure.within));
         why.extend(failure.note.clone());
     }
     if !interpreted.failure.as_ref().is_some_and(|f| f.limit) {
@@ -389,6 +461,30 @@ mod tests {
         ));
         assert_eq!(shown.len(), 1, "{shown:?}");
         shown[0].clone()
+    }
+
+    #[test]
+    fn functions_with_contracts_are_tried() {
+        let code = "fn next(n: Int) -> Int ensures result > n { n + 1 }\nfn half(n: Int) -> Int\n    requires n % 2 == 0\n    ensures result * 2 != 6\n{\n    n / 2\n}\nfn never(n: Int) -> Int requires n > 5 && n < 5 { n }\n";
+        let found = |only: Option<&'static str>| {
+            let run = move || {
+                let suite = suite(&Source::from(code), Path::new("wit")).unwrap();
+                let found = tried(&suite, only).unwrap();
+                let broken: Vec<String> = found.broken.iter().map(Outcome::text).collect();
+                (broken, found.held, found.unsuited)
+            };
+            let thread = std::thread::Builder::new().stack_size(STACK).spawn(run);
+            thread.unwrap().join().unwrap()
+        };
+        let (broken, held, unsuited) = found(None);
+        assert_eq!(
+            broken,
+            [
+                "FAIL  :2: half(6)\n      half ensures result * 2 != 6, but result is 3\n      in half, :4\n      to keep it as a test: test \"half\" { let _ = half(6) }"
+            ]
+        );
+        assert_eq!((held, unsuited), (1, vec!["never (:8)".to_string()]));
+        assert_eq!(found(Some("nex")), (vec![], 1, vec![]));
     }
 
     #[test]

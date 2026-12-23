@@ -16,12 +16,117 @@ use std::rc::Rc;
 pub struct At<T> {
     pub pos: Pos,
     pub node: T,
+    /// What the checker says of the list this expression gives, if it is
+    /// anything special (perhaps only once it finds another use of it).
+    pub uses: OnceCell<Uses>,
+}
+
+/// How code uses the list that an expression gives.
+pub type Uses = Rc<ListUses>;
+
+#[derive(Debug, Default)]
+pub struct ListUses {
+    /// Whether the expression is a second name for it.
+    pub share: Cell<Share>,
+    /// Whether an item of it changes where it is: `xs` in `xs[0].push(1)`.
+    pub changes: Cell<bool>,
+}
+
+/// How much of a second name for a list an expression is. Two names
+/// share the items until code changes one of them: that one gets items of
+/// its own first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Share {
+    /// None: whatever held the list is done with it.
+    #[default]
+    No,
+    /// One if the list comes out of a value that something else may hold
+    /// too, like `Some(xs)`. The list knows, when the code is compiled.
+    IfHeld,
+    /// One: the list goes on where it is.
+    Yes,
 }
 
 impl<T> At<T> {
     pub fn new(pos: Pos, node: T) -> At<T> {
-        At { pos, node }
+        At {
+            pos,
+            node,
+            uses: OnceCell::new(),
+        }
     }
+
+    /// How the expression shares the list it gives.
+    pub fn share(&self) -> Share {
+        self.uses.get().map_or(Share::No, |uses| uses.share.get())
+    }
+
+    /// Whether an item of the list changes where it is.
+    pub fn changes(&self) -> bool {
+        self.uses.get().is_some_and(|uses| uses.changes.get())
+    }
+
+    /// Where that is said, for the checker.
+    pub fn uses(&self) -> &Uses {
+        self.uses.get_or_init(Uses::default)
+    }
+
+    /// Say that the expression shares its list as `share` says, or more.
+    pub fn shares(&self, share: Share) -> Uses {
+        let uses = self.uses();
+        uses.share.set(uses.share.get().max(share));
+        uses.clone()
+    }
+}
+
+impl At<Expr> {
+    /// If this is the item of a list that is to change where it is, as
+    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
+    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
+        let mut indexes = Vec::new();
+        let mut at = self;
+        while let Expr::Index(base, index) = &at.node
+            && base.changes()
+        {
+            indexes.push(&**index);
+            at = base;
+        }
+        indexes.reverse();
+        (!indexes.is_empty()).then_some((at, indexes))
+    }
+
+    /// Whether evaluating this only reads: no code of the program runs,
+    /// and no list gets a second name.
+    pub fn only_reads(&self) -> bool {
+        self.share() == Share::No
+            && match &self.node {
+                Expr::Nil
+                | Expr::Bool(_)
+                | Expr::Int(..)
+                | Expr::Float(_)
+                | Expr::Char(..)
+                | Expr::Str(_)
+                | Expr::Var(_)
+                | Expr::Case(_) => true,
+                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
+                Expr::Field(base, _) => base.only_reads(),
+                _ => false,
+            }
+    }
+}
+
+/// Whether a list on the way to an item that changes, which `indexes` lead
+/// to ([`At::steps`]), may get a second name after its items became its own:
+/// as an index is worked out, or one of `args`. Then code finds the item
+/// once more, by the same indexes, just before the change.
+pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
+    !indexes.iter().chain(args).all(|expr| expr.only_reads())
+}
+
+/// Whether `arg`, one of `args`, is an item that changes, on such a way.
+pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
+    arg.steps()
+        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {
@@ -776,6 +881,9 @@ pub enum TypeBody {
     Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and what each holds.
     Enum(Vec<(Rc<str>, Holds<TypeExpr>)>),
+    /// `type Port = U16 where self != 0`: the type it is some of the values
+    /// of. Its `where` is in the functions that make one (`crate::rules`).
+    Refined(TypeExpr),
 }
 
 /// What an enum's case holds, by type.
@@ -967,6 +1075,9 @@ pub struct FnDef {
     /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
     /// when the type is defined again.
     pub layout: bool,
+    /// Whether it is a method that can change its object, whose class has
+    /// `invariant`s: they are checked when it returns. The checker says so.
+    pub keeps: Cell<bool>,
 }
 
 impl FnDef {
@@ -1020,6 +1131,21 @@ impl FnDef {
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");
         name.rsplit_once('.').map_or(name, |(_, m)| m)
+    }
+
+    /// Whether it is what the type `ty` comes with to check its rules
+    /// (`crate::rules`).
+    pub fn checks(&self, ty: &str) -> bool {
+        self.name
+            .as_deref()
+            .and_then(|name| name.split_once('.'))
+            .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
+    }
+
+    /// Whether it comes with a type, to check its rules: no one wrote it.
+    pub fn is_check(&self) -> bool {
+        let unwritten = |p: &Param| p.name.contains(' ');
+        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
     }
 
     /// Whether it is a static function, `fn Counter.new(name: Str)`: one
@@ -1079,10 +1205,10 @@ impl Pattern {
 
 /// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
 /// around it holds.
-pub fn loop_head(iter: &Expr) -> &Expr {
-    match iter {
+pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
+    match &iter.node {
         Expr::Await(inner) => inner,
-        iter => iter,
+        _ => iter,
     }
 }
 

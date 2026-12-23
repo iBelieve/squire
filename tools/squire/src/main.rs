@@ -2,8 +2,10 @@
 //!
 //! ```text
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
+//! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
+//! squire api [--json] [--wit DIR] FILE...     what each offers other code, as signatures
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -30,6 +32,14 @@
 //! (`duplicate-code`): a run of statements, 5 code lines or more, that
 //! repeats another.
 //!
+//! Some errors have a fix, the edits that do what the message asks: an unused
+//! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
+//! it is the error's `fix`, and `fix` makes them in the files. It
+//! checks again after each round of them, as fixing one error can show
+//! another, prints what it changed, and then the errors left, as `check`
+//! does. What the program does stays as it was. In a package it changes the
+//! package's own files, not its libraries'.
+//!
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
 //! with what differs between the copies; and its highest CRAP score
@@ -37,28 +47,42 @@
 //! runs the file's tests. (With `--json`, every function's.) It exits with
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
+//! `api` prints what a file or a package offers other code, with doc
+//! comments and without the functions' code: see [`lang::api`] for what
+//! that is. FILE can be a package's folder or, for what one module of it
+//! marks `pub`, that file. A comment after a function says whether it is
+//! pure and whether it suspends, which its code does not. Code with type
+//! errors has its signatures too, but not that. With `--json`, each FILE is
+//! one JSON object on a line. It exits with 1 if a file does not parse, or
+//! a package's modules do not fit together.
+//!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
 //! FILE can also be any folder, for every program in it.
 
+use lang::api::{self, Api};
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
+use lang::fix::Fix;
 use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
 mod test;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
+        Some("fix") => files(&args[1..]).map_or_else(|e| e, |o| fix(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
+        Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -67,7 +91,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `health` and `test` are asked.
+/// What `check`, `fix`, `health`, `test` and `api` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
@@ -167,7 +191,14 @@ fn check(options: &Options) -> ExitCode {
             };
             let (found, has_schema) = check_data(Path::new(file), &text);
             for d in &found {
-                println!("{}", if options.json { d.json(file) } else { d.show(file) });
+                println!(
+                    "{}",
+                    if options.json {
+                        d.json(file, None)
+                    } else {
+                        d.show(file)
+                    }
+                );
                 status = ExitCode::from(1);
             }
             if !has_schema && !options.json {
@@ -185,10 +216,7 @@ fn check(options: &Options) -> ExitCode {
             Ok(checked) => checked.diagnostics(),
             Err(errors) => errors,
         };
-        for d in &found {
-            let (path, d) = source.place(d);
-            println!("{}", if options.json { d.json(path) } else { d.show(path) });
-        }
+        test::show(&source, &found, options.json);
         // A todo() fails the check only in CI: see lang::diag::in_ci.
         if found.iter().any(|d| d.code != "todo" || ci) {
             status = ExitCode::from(1);
@@ -201,8 +229,96 @@ fn check(options: &Options) -> ExitCode {
         if !options.json && stopped {
             eprintln!("{file}: the checks over the whole file run once these are fixed, so more may follow");
         }
+        if !options.json {
+            let fixes = found.iter().filter(|d| source.fix(d).is_some()).count();
+            if fixes > 0 {
+                eprintln!("{file}: squire fix can fix {fixes} of these");
+            }
+        }
     }
     status
+}
+
+/// How often `fix` checks a file again. Each time leaves fewer errors, but
+/// a function shows only its first one, so there can be many.
+const ROUNDS: usize = 100;
+
+fn fix(options: &Options) -> ExitCode {
+    for file in &options.files {
+        // What the files held before each round, but for blank lines: two
+        // fixes that undo each other end up where they were.
+        let mut before = BTreeSet::new();
+        for _ in 0..ROUNDS {
+            let (source, checked) = match read(file, &options.wit) {
+                Ok(read) => read,
+                Err(code) => return code,
+            };
+            let found = match checked {
+                Ok(checked) => checked.diagnostics(),
+                Err(errors) => errors,
+            };
+            if !before.insert(code_lines(&source)) {
+                break;
+            }
+            let changed = match fix_files(&source, &found) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            for (path, d, title) in &changed {
+                match options.json {
+                    true => println!(
+                        "{{\"file\":{},\"line\":{},\"col\":{},\"code\":\"{}\",\"fixed\":{}}}",
+                        diag::json_str(path),
+                        d.line,
+                        d.col,
+                        d.code,
+                        diag::json_str(title)
+                    ),
+                    false => println!("{path}:{}:{}: fixed[{}]: {title}", d.line, d.col, d.code),
+                }
+            }
+            if changed.is_empty() {
+                break;
+            }
+        }
+    }
+    check(options)
+}
+
+/// The text of `source`'s files, less its blank lines.
+fn code_lines(source: &Source) -> String {
+    let texts = source.texts().flat_map(str::lines);
+    texts
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Fix those of the errors `found` in `source` that can be, in the files.
+/// Gives what was fixed: the file, the error in it, and what the fix did.
+fn fix_files(source: &Source, found: &[Diagnostic]) -> Result<Vec<(String, Diagnostic, String)>, String> {
+    let mut by_file: BTreeMap<String, Vec<(Diagnostic, Fix)>> = BTreeMap::new();
+    for d in found {
+        if let Some(fix) = source.fix(d) {
+            let (path, d) = source.place(d);
+            by_file.entry(path.into()).or_default().push((d, fix));
+        }
+    }
+    let mut changed = Vec::new();
+    for (path, found) in by_file {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
+        let (errors, fixes): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        let (text, made) = lang::fix::apply(&text, &fixes);
+        std::fs::write(&path, text).map_err(|e| format!("writing {path}: {e}"))?;
+        changed.extend(
+            made.into_iter()
+                .map(|i| (path.clone(), errors[i].clone(), fixes[i].title.clone())),
+        );
+    }
+    Ok(changed)
 }
 
 /// Repeats this long or longer are listed by `health`.
@@ -385,6 +501,63 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
     })
 }
 
+fn print_api(options: &Options) -> ExitCode {
+    let mut status = ExitCode::SUCCESS;
+    for (i, file) in options.files.iter().enumerate() {
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
+            Err(code) => return code,
+        };
+        let (found, errors) = api_of(file, &source, &checked);
+        match found {
+            Ok(api) if options.json => println!("{}", api.json(file, errors)),
+            Ok(api) => {
+                if errors > 0 {
+                    eprintln!(
+                        "{file}: {errors} error(s), so it is not known which functions are pure or suspend: squire check lists them"
+                    );
+                }
+                if i > 0 {
+                    println!();
+                }
+                print!("{}", api.text());
+            }
+            Err(errors) => {
+                for d in &errors {
+                    let (path, d) = source.place(d);
+                    println!(
+                        "{}",
+                        if options.json {
+                            d.json(path, None)
+                        } else {
+                            d.show(path)
+                        }
+                    );
+                }
+                status = ExitCode::from(1);
+            }
+        }
+    }
+    status
+}
+
+/// What `file`, read as `source`, offers, or why that cannot be told; and
+/// how many errors the check found.
+fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Diagnostic>>, usize) {
+    // A file in a package, but for its root, is asked about by itself.
+    let same = |a: &str, b: &str| match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let module = source.own_files().skip(1).find(|path| same(path, file));
+    let (checker, errors) = match checked {
+        Ok(checked) => (Some(&checked.checker), 0),
+        Err(errors) => (None, errors.len()),
+    };
+    let found = api::of(source, module, checker).map_err(|wrong| wrong.diagnostics());
+    (found, errors)
+}
+
 fn explain(name: Option<&str>) -> ExitCode {
     match name {
         None => {
@@ -516,7 +689,7 @@ mod tests {
         // A todo() in a package file: an error of its own, and the others
         // still show.
         let unfinished = todo.replace(
-            "    fn all() -> Result<List<Item>, Str> {\n        Ok(list(items))\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
             "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
         );
         assert_ne!(unfinished, todo);
@@ -550,6 +723,70 @@ mod tests {
             ("print(\"f\")", "duplicate-code"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn code_with_errors_still_has_its_signatures() {
+        let api = |text: &str| {
+            let source = Source::from(text);
+            let checked = checked_source(&source, &wit()).unwrap();
+            let (found, errors) = api_of("a.sq", &source, &checked);
+            (found.map(|api| api.text()), errors)
+        };
+        let (found, errors) = api("fn f() -> Int { nope }\nfn g() -> Int { 1 }\n");
+        assert_eq!(
+            (found.unwrap().as_str(), errors),
+            ("fn f() -> Int\n\nfn g() -> Int\n", 1)
+        );
+        let (found, _) = api("fn f( {");
+        assert_eq!(found.unwrap_err()[0].code, "syntax");
+    }
+
+    /// `fix` changes the files, a component's `provide` block and use lines
+    /// too, and leaves what has no fix.
+    #[test]
+    fn fixes_are_made_in_the_files() {
+        let path = std::env::temp_dir().join(format!("squire-fix-{}.sq", std::process::id()));
+        let todo =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
+                .unwrap();
+        let add = "    fn add(text: Str) -> Result<Item, Str> {\n";
+        let package = "package squire:todo@0.1.0\n";
+        let with = |lines: &str, uses: &str| {
+            let text = todo.replace(add, &format!("{add}{lines}"));
+            text.replace(package, &format!("{package}{uses}"))
+        };
+        std::fs::write(
+            &path,
+            with(
+                "        var n = 1; let left = 2; print(n)\n",
+                "\nuse squire:clock/{Clock, Timer}\n",
+            ),
+        )
+        .unwrap();
+        let options = Options {
+            json: false,
+            wit: wit(),
+            files: vec![path.display().to_string()],
+        };
+        assert_eq!(fix(&options), ExitCode::SUCCESS);
+        let fixed = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fixed, with("        let n = 1; let _left = 2; print(n)\n", "\n"));
+        let wrong = with("        var n = 1; print(n + nope)\n", "");
+        std::fs::write(&path, &wrong).unwrap();
+        assert_eq!(fix(&options), ExitCode::from(1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+        // The WIT made from it has the parameter's name; and the test needs
+        // the use line that the rest does not.
+        for wrong in [
+            todo.replace("fn all()", "fn all(limit: Int)"),
+            with("", "\nuse squire:clock/Clock\n") + "\ntest \"time\" { print(Clock.now()) }\n",
+        ] {
+            std::fs::write(&path, &wrong).unwrap();
+            assert_eq!(fix(&options), ExitCode::from(1));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The repository's own Squire files (not the test programs, which

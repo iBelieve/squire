@@ -34,13 +34,13 @@ pub fn Writer.new() -> Writer {
 
 /// The parts of the numbers, the texts and the floats.
 pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
-    self.parts.push(replace(self.numbers, []))
-    (replace(self.parts, []), replace(self.texts, []), replace(self.floats, []))
+    self.parts.push(take(self.numbers))
+    (self.parts, self.texts, self.floats)
 }
 
 fn Writer.put(self, n: U32) {
     if self.numbers.len() == PART {
-        self.parts.push(replace(self.numbers, []))
+        self.parts.push(take(self.numbers))
     }
     self.numbers.push(n)
 }
@@ -172,7 +172,7 @@ pub fn Writer.outline(self, program: Parsed, kind: Kind, uses: List<InterfaceUse
         }
     }
     self.interface_uses(uses)
-    self.blocks(root)
+    self.blocks(root, program.docs())
     self.flag(program.files.iter().any(fn(f) { f.prints }))
     self.count(program.files.len())
     for file in program.files {
@@ -245,16 +245,22 @@ pub fn Writer.program(self, program: Program) {
         self.flag(says_available)
     }
     self.flag(program.has_fakes)
+    self.count(program.passed_on.len())
+    for one in program.passed_on {
+        self.text(one.name)
+        self.text(one.global)
+    }
 }
 
-/// What the file's `provide` and `interface` blocks are.
-pub fn Writer.blocks(self, file: File) {
+/// What the file's `provide` and `interface` blocks are, and the comments on
+/// what they have (`docs`).
+pub fn Writer.blocks(self, file: File, docs: List<Doc>) {
     self.count(file.contracts.len())
     for contract in file.contracts {
         self.contract(contract)
     }
-    self.count(file.docs.len())
-    for Doc { of, text } in file.docs {
+    self.count(docs.len())
+    for Doc { of, text } in docs {
         self.text(of)
         self.text(text)
     }
@@ -444,6 +450,10 @@ fn Writer.type_def(self, def: TypeDef) {
         .Enum(cases) => {
             self.put(3)
             self.cases(cases)
+        }
+        .Refined(base) => {
+            self.put(4)
+            self.ty(base)
         }
     }
     self.values(def.defaults)
