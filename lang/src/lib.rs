@@ -67,6 +67,7 @@ pub mod diag;
 pub mod dupes;
 pub mod effects;
 pub mod export;
+pub mod fix;
 pub mod front;
 pub mod interp;
 pub mod layout;
