@@ -3750,7 +3750,6 @@ impl FnGen {
         Ok(())
     }
 
-    /// Whether the two values of type `ty` on the stack are equal, as an i32.
     /// Mix the value of `ty` on the stack into the hash under it.
     pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
@@ -3768,10 +3767,12 @@ impl FnGen {
         Ok(())
     }
 
-    /// Compare the two values of type `ty`, which has `Ord`, on the stack,
+    /// Compare the two values of type `ty`, which has `Ord` or is a Map's
+    /// key, on the stack,
     /// as `value::compare` does: -1, 0 or 1 as the first comes before, with
     /// or after the second, or 2 if a NaN has no place.
     pub(super) fn compare(&mut self, c: &mut Compiler, ty: &Ty, floats: Floats) -> Gen {
+        note(|| format!("compare {}", kind(c.checker, ty)));
         let val = c.val(ty);
         let (val, less, more) = match ty {
             Ty::Str => {
@@ -3780,7 +3781,7 @@ impl FnGen {
             }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
             Ty::Int | Ty::Sized(_) => (val, I::I64LtS, I::I64GtS),
-            Ty::Char => (val, I::I32LtU, I::I32GtU),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => (val, I::I32LtU, I::I32GtU),
             Ty::Float if floats == Floats::Numbers => (val, I::F64Lt, I::F64Gt),
             Ty::Float => (ValType::I64, I::I64LtS, I::I64GtS),
             ty => {
