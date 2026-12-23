@@ -21,6 +21,16 @@ pub enum Op {
     Flush,
 }
 
+impl Op {
+    /// Do it to `disk`.
+    pub fn apply(&self, disk: &mut Arc<Vec<u8>>) {
+        if let Op::Write(sector, data) = self {
+            let at = *sector as usize * SECTOR_SIZE;
+            Arc::make_mut(disk)[at..at + data.len()].copy_from_slice(data);
+        }
+    }
+}
+
 /// The disk the program runs on.
 #[derive(Default)]
 pub struct Machine {
@@ -58,8 +68,8 @@ impl Machine {
             assert!(data.len().is_multiple_of(SECTOR_SIZE), "a write of whole sectors");
             assert!((1..=128).contains(&(data.len() / SECTOR_SIZE)), "a write's size");
             assert!(at + data.len() <= self.data.len(), "a write past the disk's end");
-            Arc::make_mut(&mut self.data)[at..at + data.len()].copy_from_slice(data);
         }
+        op.apply(&mut self.data);
         self.log.push(op);
         Ok(())
     }
@@ -224,6 +234,40 @@ pub fn tool(command: &mut Command, codes: &[i32]) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The disks that a crash could leave of `disk` while `log` is done to it:
+/// for each flush, with none, all and some of the writes before it, and
+/// how much of the log was surely done.
+pub fn crashes(disk: &Arc<Vec<u8>>, log: &[Op], rng: &mut Rng) -> Vec<(Arc<Vec<u8>>, usize)> {
+    let mut all = Vec::new();
+    let mut now = disk.clone();
+    let mut start = 0;
+    while start < log.len() {
+        let len = log[start..]
+            .iter()
+            .take_while(|op| matches!(op, Op::Write(..)))
+            .count();
+        all.push((now.clone(), start));
+        // A disk may tear a write between its blocks.
+        let mut some = now.clone();
+        for op in &log[start..start + len] {
+            let Op::Write(sector, data) = op else { continue };
+            for (i, part) in data.chunks(4096).enumerate() {
+                let at = *sector as usize * SECTOR_SIZE + i * 4096;
+                Arc::make_mut(&mut now)[at..at + part.len()].copy_from_slice(part);
+                if rng.below(2) == 0 {
+                    Arc::make_mut(&mut some)[at..at + part.len()].copy_from_slice(part);
+                }
+            }
+        }
+        if len > 0 {
+            all.push((some, start));
+        }
+        start += len + 1;
+    }
+    all.push((now, log.len()));
+    all
 }
 
 /// Change up to 20 bytes of `disk`, in some of `sectors`.
