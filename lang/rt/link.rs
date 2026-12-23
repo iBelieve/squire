@@ -1,7 +1,7 @@
 //! Building the runtime of compiled programs, for `build.rs`: compile
 //! `fmt.rs` with `rustc`, assemble `rt.wat`, link the two into one core
 //! module, and write it out in pieces the compiler can add its own code to
-//! without parsing anything (`src/compile/module.rs`).
+//! without parsing anything (`lang/parser/module.sq`).
 //!
 //! The linked module's index spaces: the console's `print` is the only
 //! import (function 0); then `rt.wat`'s functions, then `fmt.rs`'s. Types
@@ -516,7 +516,7 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
 }
 
 /// What the compiler needs to leave out what a program never uses, and to
-/// number what it keeps (`ModuleBuilder::finish`): each function's type,
+/// number what it keeps (`lang/parser/module.sq`): each function's type,
 /// where its code is and where that names functions, the data segments it
 /// uses, and where each data segment is.
 fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
