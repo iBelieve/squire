@@ -17,9 +17,10 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, StmtKind,
+    Target, UnOp,
 };
-use crate::check::{built_in_case, map_types, type_key};
+use crate::check::{map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -103,6 +104,18 @@ struct Unbound {
 /// and its type.
 type Named = (Rc<str>, u32, Ty);
 
+/// A loop whose body is being compiled.
+#[derive(Clone, Copy)]
+struct Loop {
+    /// The labels `break` and `continue` branch to.
+    done: u32,
+    next: u32,
+    /// How many frames were open outside the loop, and outside this round
+    /// of it: over an Iter, that one's code has frames in between.
+    outside: usize,
+    round: usize,
+}
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -117,9 +130,8 @@ pub struct FnGen {
     ret: Ty,
     /// How many blocks are open: labels are numbered by this.
     depth: u32,
-    /// The innermost loops: the labels `break` and `continue` branch to,
-    /// and how many frames were open outside the loop.
-    loops: Vec<(u32, u32, usize)>,
+    /// The innermost loops.
+    loops: Vec<Loop>,
     /// What leaving code must drop, innermost last: for each block, the
     /// locals that own a resource (or a value holding one), and for each
     /// call whose arguments are running, what it has taken so far. Each
@@ -949,6 +961,18 @@ impl FnGen {
         Ok(())
     }
 
+    /// The code that follows is the body of a loop: `break` goes to `done`,
+    /// and `continue` to `next`.
+    fn enter_loop(&mut self, done: u32, next: u32) {
+        let frames = self.frames.len();
+        self.loops.push(Loop {
+            done,
+            next,
+            outside: frames,
+            round: frames,
+        });
+    }
+
     /// Drop what the frames from `from` up own, the innermost first, as
     /// code leaving them does (`return`, `break`, `continue`, `?`).
     fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
@@ -1525,14 +1549,14 @@ impl FnGen {
                 self.leave(c)?;
             }
             StmtKind::Break => {
-                let (label, _, frames) = *self.loops.last().ok_or("break outside a loop")?;
-                self.unwind(c, frames)?;
-                self.br(label);
+                let at = *self.loops.last().ok_or("break outside a loop")?;
+                self.unwind(c, at.outside)?;
+                self.br(at.done);
             }
             StmtKind::Continue => {
-                let (_, label, frames) = *self.loops.last().ok_or("continue outside a loop")?;
-                self.unwind(c, frames)?;
-                self.br(label);
+                let at = *self.loops.last().ok_or("continue outside a loop")?;
+                self.unwind(c, at.round)?;
+                self.br(at.next);
             }
         }
         Ok(())
@@ -1798,7 +1822,7 @@ impl FnGen {
                 self.expr(c, cond)?;
                 self.emit(I::I32Eqz);
                 self.br_if(done);
-                self.loops.push((done, top, self.frames.len()));
+                self.enter_loop(done, top);
                 let result = self.block(c, body);
                 self.loops.pop();
                 result?;
@@ -1818,7 +1842,7 @@ impl FnGen {
                 let lends = self.subject(c, value)?;
                 self.emit(I::LocalSet(s));
                 let misfit = self.open(I::Block(BlockType::Empty));
-                self.loops.push((done, top, self.frames.len()));
+                self.enter_loop(done, top);
                 self.scopes.push(Vec::new());
                 self.frames.push(Vec::new());
                 let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
@@ -1870,14 +1894,18 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
-            Expr::Record(name, fields, base, defaults) => {
+            Expr::Case(case) => {
+                let ty = self.ty(c, e);
+                self.case(c, &case.name, &ty, None)?;
+            }
+            Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
                 let (st, order, tag) = match c.lower(&ty) {
                     Lowered::Record { ty, fields } => (ty, fields, None),
                     Lowered::Enum { cases, .. } => {
                         note(|| "expr case with fields".into());
-                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        let (tag, st, fields) = case_fields(&ty, cases, name.own())?;
                         (st, fields, Some(tag))
                     }
                     _ => return Err(format!("{name} is not a record")),
@@ -1887,7 +1915,7 @@ impl FnGen {
                 let mut values = Vec::new();
                 self.frames.push(Vec::new());
                 let mut result = Ok(());
-                for (field, value) in fields.iter().chain(defaults.get().into_iter().flatten()) {
+                for (field, value) in fields.iter().chain(Filled::defaults(filled)) {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
                     result = self.take(c, value);
@@ -2195,9 +2223,6 @@ impl FnGen {
             self.emit(I::GlobalGet(global));
             return Ok(());
         }
-        if c.checker.case_type(name).is_some() {
-            return self.case(c, name, ty, None);
-        }
         let _ = self.top;
         Err(format!("{name} is not defined"))
     }
@@ -2372,6 +2397,10 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
+        if let Expr::Case(case) = callee {
+            let ty = self.ty(c, e);
+            return self.case(c, &case.name, &ty, args.first().map(|a| &a.node));
+        }
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2384,10 +2413,6 @@ impl FnGen {
             if !is_local && !is_global_var {
                 if c.fns.contains_key(name) {
                     return self.call_global(c, e, name, None, args);
-                }
-                if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
-                    let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first().map(|a| &a.node));
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2722,7 +2747,7 @@ impl FnGen {
                 };
                 let tag = cases
                     .iter()
-                    .position(|(n, _)| n == name)
+                    .position(|(n, _)| *n == name.name)
                     .ok_or_else(|| format!("{ty} has no case {name}"))?;
                 self.emit(I::LocalGet(s));
                 self.emit(I::StructGet {
@@ -2752,7 +2777,7 @@ impl FnGen {
                 }
                 Lowered::Enum { base, cases } => {
                     note(|| "pattern case with fields".into());
-                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    let (tag, st, fields) = case_fields(ty, cases, pattern.name.own())?;
                     self.emit(I::LocalGet(s));
                     self.emit(I::StructGet {
                         struct_type_index: base,
@@ -3083,7 +3108,7 @@ impl FnGen {
             Ok(())
         })?;
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((done, next, self.frames.len()));
+        self.enter_loop(done, next);
         let result = self.block(c, body);
         self.loops.pop();
         result?;
@@ -3382,11 +3407,11 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,
-        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, p.name.own())?.2,
         (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
             let held = cases
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| *n == name.name)
                 .and_then(|(_, body)| body.as_ref());
             let held = held
                 .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?

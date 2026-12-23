@@ -45,12 +45,12 @@ print(by_length(words))
 record Point { x: Int, y: Int }
 enum Shape { Dot(Point), Named(Str), Nothing }
 var seen = Map()
-seen[Dot(Point { x: 1, y: 2 })] = "dot"
-seen[Named("a")] = "named"
-seen[Nothing] = "nothing"
-seen[Dot(Point { x: 1, y: 2 })] = "same dot"
+seen[Shape.Dot(Point { x: 1, y: 2 })] = "dot"
+seen[Shape.Named("a")] = "named"
+seen[Shape.Nothing] = "nothing"
+seen[Shape.Dot(Point { x: 1, y: 2 })] = "same dot"
 print(seen)
-print(seen.get(Dot(Point { x: 2, y: 1 })), seen[Nothing])
+print(seen.get(Shape.Dot(Point { x: 2, y: 1 })), seen[.Nothing])
 var pairs = Map()
 pairs[(1, "a", 'b')] = true
 pairs[(1, "a", 'c')] = false
@@ -70,7 +70,7 @@ let big: U64 = 0xffff_ffff_ffff_fff0
 let low: S8 = -5
 print((0).hash(), (1).hash(), (-1).hash(), big.hash(), low.hash(), 'é'.hash(), true.hash(), nil.hash())
 print("".hash(), "a".hash(), "héllo".hash(), (1..4).hash(), (1, "a").hash())
-print(Point { x: 1, y: 2 }.hash(), Dot(Point { x: 1, y: 2 }).hash(), Named("a").hash(), Nothing.hash())
+print(Point { x: 1, y: 2 }.hash(), Shape.Dot(Point { x: 1, y: 2 }).hash(), Shape.Named("a").hash(), Shape.Nothing.hash())
 let ok: Result<Int, Str> = Ok(1)
 print(ok.hash(), u8(200).hash(), u16(200).hash(), u32(200).hash(), s16(-200).hash(), s32(-200).hash())
 print(Some(3).hash() == Some(3).hash(), Some(3).hash() == Some(4).hash())

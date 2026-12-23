@@ -63,8 +63,8 @@ provide squire:storage/Files {
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(IsFolder) => Ok(Folder { place }),
-            Some(IsFile { .. }) => Err("{path} is a file"),
+            Some(.Folder) => Ok(Folder { place }),
+            Some(.File { .. }) => Err("{path} is a file"),
             None => Err("there is no folder {path}"),
         }
     }
@@ -78,8 +78,8 @@ provide squire:storage/Files {
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(IsFile { .. }) => {}
-            Some(IsFolder) => { return Err("{path} is a folder") }
+            Some(.File { .. }) => {}
+            Some(.Folder) => { return Err("{path} is a folder") }
             None => {
                 if !create {
                     return Err("there is no file {path}")
@@ -145,22 +145,22 @@ provide squire:storage/Files {
 
 fn info(found: Found) -> Option<FileInfo> {
     match found {
-        IsFolder => None,
-        IsFile { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
+        .Folder => None,
+        .File { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
     }
 }
 
 provide squire:storage/Zones {
     fn system() -> Result<Folder, Str> {
-        zone(System)
+        zone(.System)
     }
 
     fn user() -> Result<Folder, Str> {
-        zone(User)
+        zone(.User)
     }
 
     fn app(name: Str) -> Result<Folder, Str> {
-        zone(App(name))
+        zone(.App(name))
     }
 }
 

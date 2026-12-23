@@ -90,10 +90,10 @@ fn reply_at(at: U32) -> Answer {
 
 fn body(at: U32) -> Stream<Bytes, Broke> {
     if at == u32(0) {
-        Err(Empty)?
+        Err(Broke.Empty)?
     }
     yield bytes("hello")
-    Err(At(at))?
+    Err(Broke.At(at))?
 }
 
 fn parts_of(n: Int) -> Stream<Bytes, Str> {

@@ -155,3 +155,12 @@ Some(Ok(2))
 ---
 in
 error: this Stream is being read
+---
+3
+drop 3
+2
+drop 2
+drop 1
+Ok(nil)
+end
+drop 4

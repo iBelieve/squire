@@ -16,7 +16,7 @@ fn describe(p: Point) -> Str {
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     print(describe(origin), Unit { n: 2 })
-    print(describe_shape(Square(3)), describe_shape(Round(Circle.new(2))), area(Square(4)))
+    print(describe_shape(.Square(3)), describe_shape(.Round(Circle.new(2))), area(.Square(4)))
     let next_one = next
     print(next(), next(), next_one())
     let tally = Tally.new()
@@ -25,17 +25,17 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(tally, tally.total(), limits)
     let p = Point { x: 1, y: 2 }
     print(p, p.norm(), p.plus(Point { x: 10, ..p }), p == origin, Point.parse("4,5"))
-    print(middle(p, Point.at(x: 5, y: 6)), Left(p), corner(Left(p)), corner(Right))
+    print(middle(p, Point.at(x: 5, y: 6)), Bend.Left(p), corner(.Left(p)), corner(.Right))
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
-    print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
-    print(shapes_of, name_of(Square(1)))
-    let wide = Oblong { width: 4, height: 2 }
-    print(wide, describe_shape(wide), wide == Oblong { width: 2, height: 4 }, width_of(wide), across(p))
+    print(Circle.new(9).name(), shapes_of([.Square(1), .Round(Circle.new(1))]))
+    print(shapes_of, name_of(Shape.Square(1)))
+    let wide = Shape.Oblong { width: 4, height: 2 }
+    print(wide, describe_shape(wide), wide == .Oblong { width: 2, height: 4 }, width_of(wide), across(p))
     let Point { x, y: up } = p
     for Point { x: across, .. } in [origin, p] { print(across, up + x) }
     var folded = wide
-    while let Oblong { width, height } = folded {
-        folded = if width > 1 { Oblong { width: width / 2, height } } else { Square(height) }
+    while let .Oblong { width, height } = folded {
+        folded = if width > 1 { .Oblong { width: width / 2, height } } else { .Square(height) }
     }
     print(folded)
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
@@ -52,9 +52,9 @@ fn name_of<T: Named>(x: T) -> Str { x.name() }
 
 fn width_of(shape: Shape) -> Int {
     match shape {
-        Oblong { width, .. } => width,
-        Square(side) => side,
-        Round(c) => c.name().char_len(),
+        .Oblong { width, .. } => width,
+        .Square(side) => side,
+        .Round(c) => c.name().char_len(),
     }
 }
 
@@ -68,8 +68,8 @@ fn across(p: Point) -> Int {
 
 fn corner(c: Bend) -> Str {
     match c {
-        Left(at) => "left at {at.x}",
-        Right => "right",
+        .Left(at) => "left at {at.x}",
+        .Right => "right",
     }
 }
 

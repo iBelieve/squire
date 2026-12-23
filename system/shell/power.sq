@@ -1,0 +1,46 @@
+// The commands `shutdown` and `reboot`. The kernel says on the console what
+// it waits for, and the shell carries on until then.
+use squire:power/Power
+
+/// Power the machine off.
+pub fn shutdown(args: List<Str>) -> Result<Nil, Str> {
+    no_arguments(args)?
+    Power.off()
+}
+
+/// Start the machine again.
+pub fn reboot(args: List<Str>) -> Result<Nil, Str> {
+    no_arguments(args)?
+    Power.restart()
+}
+
+// Someone who types `shutdown 10` does not want it now.
+fn no_arguments(args: List<Str>) -> Result<Nil, Str> {
+    if args.len() == 0 { Ok(nil) } else { Err("takes no arguments") }
+}
+
+fake Power {
+    var asked: List<Str> = []
+
+    fn off() -> Result<Nil, Str> {
+        asked.push("off")
+        Ok(nil)
+    }
+
+    fn restart() -> Result<Nil, Str> {
+        asked.push("restart")
+        Err("this machine cannot restart")
+    }
+}
+
+test "each command asks the kernel for its own change" {
+    assert_eq(shutdown([]), Ok(nil))
+    assert_eq(reboot([]), Err("this machine cannot restart"))
+    assert_eq(asked, ["off", "restart"])
+}
+
+test "with arguments they do nothing" {
+    assert_eq(shutdown(["10"]), Err("takes no arguments"))
+    assert_eq(reboot(["now"]), Err("takes no arguments"))
+    assert_eq(asked, [])
+}
