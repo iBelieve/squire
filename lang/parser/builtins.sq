@@ -57,6 +57,8 @@ let BUILTINS = [
     Builtin { name: "slice", is_method: true, usage: "xs.slice(start: a, end: b)", rule: .By(part_of) },
     Builtin { name: "assert", is_method: false, usage: "assert(ok: Bool, why: Str)", rule: .Fixed { takes: [("the condition", .Bool), ("the message", .Str)], gives: .Nil } },
     Builtin { name: "todo", is_method: false, usage: "todo()", rule: .By(not_written) },
+    Builtin { name: "embed_bytes", is_method: false, usage: "embed_bytes(path)", rule: .By(embeds_bytes) },
+    Builtin { name: "embed_text", is_method: false, usage: "embed_text(path)", rule: .By(embeds_text) },
     Builtin { name: "yield_now", is_method: false, usage: "yield_now()", rule: .By(yields_now) },
     Builtin { name: "at_once", is_method: false, usage: "at_once(fs)", rule: .By(runs_at_once) },
     Builtin { name: "__written", is_method: false, usage: "__written(w)", rule: .By(writer_runs) },
@@ -120,7 +122,7 @@ pub fn Builtin.item(self) -> Option<Int> { match self.name { "push" => Some(1), 
 pub fn Builtin.arity_as_value(self) -> Option<Int> {
     match self.name {
         _ if self.is_method || self.is_internal() => None,
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
         "min" | "max" => Some(2),
         _ => Some(1),
     }
@@ -295,6 +297,23 @@ fn part_of(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
         .Str => Err(STR_UNITS),
         _ => Err("takes a list or Bytes, not {checker.shown(known)}"),
     }
+}
+
+fn embeds_bytes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_bytes", made: .Bytes) }
+
+fn embeds_text(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_text", made: .Str) }
+
+/// The rule of `embed_bytes` and `embed_text`, named `name`, which give a `made`: a
+/// file is read as the program is built, so only a const can.
+fn embeds(checker: Checker, args: List<Ty>, name: Str, made: Ty) -> Result<Ty, Str> {
+    if !checker.in_const {
+        return Err("{name} reads a file as the program is built, so it goes in a const: const DATA = {name}(\"data.bin\")")
+    }
+    if args.len() != 1 {
+        return Err("takes the file's path, not {args.len()} arguments")
+    }
+    checker.want(found: args[0], expected: .Str, "the path")?
+    Ok(made)
 }
 
 fn not_written(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {

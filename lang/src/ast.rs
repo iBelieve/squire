@@ -818,6 +818,10 @@ pub struct Stmt {
     /// Whether it is marked `pub`: other files can use what it defines
     /// ([`crate::package`]).
     pub public: bool,
+    /// Whether it runs as the program is built: a `const`, which is a
+    /// [`StmtKind::Let`], or a `comptime assert`, a [`StmtKind::Expr`]
+    /// ([`crate::comptime`]).
+    pub comptime: bool,
     pub kind: StmtKind,
 }
 

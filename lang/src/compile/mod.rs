@@ -126,6 +126,9 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
         .code(source, 1, None)
         .map_err(|refusal| refusal.message())?
         .block;
+    let embed = crate::package::Source::from(source).embed();
+    crate::comptime::build(&mut checker, &[&prelude.block, &program], Some(embed))
+        .map_err(|e| format!("type error: {e}"))?;
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
@@ -662,7 +665,9 @@ impl<'a> Compiler<'a> {
     /// dropping what its globals hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         let is_test = |s: &&Stmt| matches!(s.kind, StmtKind::Test(..));
-        let stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        let mut stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        // The consts first: they have their values before any code runs.
+        stmts.sort_by_key(|s| !s.comptime);
         self.define_globals(&stmts);
         let mut parts = self.parts(&stmts, "main")?;
         // Then what the globals hold drops.
@@ -697,6 +702,12 @@ impl<'a> Compiler<'a> {
             }
         }
         self.consts = constants(self.checker, stmts);
+        // A const's number has its value before any code runs.
+        for (name, value) in self.checker.built.iter() {
+            if let Some((_, n)) = value.int() {
+                self.consts.insert(name.clone(), ints::repr(n));
+            }
+        }
         self.consts
             .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
     }

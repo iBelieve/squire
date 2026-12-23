@@ -115,6 +115,9 @@ pub record Stmt {
     /// The line it ends on.
     end: U32,
     public: Bool,
+    /// Whether it runs as the program is built: a `const`, which is a `let`, or a
+    /// `comptime assert`, which is an expression.
+    comptime: Bool = false,
     kind: StmtKind,
 }
 

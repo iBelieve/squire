@@ -223,7 +223,7 @@ fn nested() {
 }
 nested()
 print(xs.first(), xs.last())
-let none: List<Str> = []
+const none: List<Str> = []
 print(none.first())
 xs.insert(19, 1)
 ---

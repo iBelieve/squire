@@ -30,6 +30,7 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod constant;
 mod filled;
 mod iter;
 mod small;
@@ -565,6 +566,21 @@ impl FnGen {
                 let mut made = None;
                 match &stmt.kind {
                     StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    // The build checked it.
+                    StmtKind::Expr(_) if stmt.comptime => note(|| "stmt comptime assert".into()),
+                    // The build worked it out: its value goes in as it is.
+                    StmtKind::Let(name, ..) if stmt.comptime => {
+                        note(|| "stmt const".into());
+                        let value = c
+                            .checker
+                            .built
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("{name} has no value from the build"))?;
+                        let ty = c.globals[name].1.clone();
+                        f.constant_value(c, &value, &ty)?;
+                        f.set_global(c, name);
+                    }
                     // A resource it holds drops once the program is done:
                     // the next `_`, maybe of another type, retires it.
                     StmtKind::Let(name, _, value, _) if &**name == "_" => {
@@ -1785,7 +1801,14 @@ impl FnGen {
                     return Err("a list of a type that is not a list".into());
                 };
                 self.emit(I::I32Const(items.len() as i32));
-                if items.is_empty() {
+                let numbers = match &ty {
+                    Ty::List(item_ty) if items.len() > 1 => constant::literal_numbers(items, item_ty),
+                    _ => None,
+                };
+                if let Some(bytes) = numbers {
+                    note(|| "expr list of number literals".into());
+                    self.data(c, &bytes, array, items.len());
+                } else if items.is_empty() {
                     self.emit(I::I32Const(4));
                     self.emit(I::ArrayNewDefault(array));
                 } else {
