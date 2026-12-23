@@ -14,8 +14,7 @@ use crate::check::{Checker, TypeError};
 use crate::dupes;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::parser::prelude;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -176,7 +175,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
     let source = source.into();
     let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
     let program = read.block;
-    let prelude = parse(PRELUDE).expect("the prelude parses");
+    let prelude = prelude();
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
     checker.private = read.private;
@@ -918,16 +917,19 @@ static CODES: &[Code] = &[
         name: "undefined",
         title: "a name, type, field or method that does not exist",
         explain: "The name is not defined where it is used (or is spelled differently). Methods are looked\n\
-                  up by the receiver's type: fn Point.norm(self) defines p.norm().",
+                  up by the receiver's type: fn Point.norm(self) defines p.norm(). An enum's case has a dot\n\
+                  before it: .Red where its type is known, Color.Red where it is not.",
         patterns: &[
             "is a method of Iter",
-            "there is no case named",
+            "there is no record named",
             "has no part",
             "is not defined",
+            "nothing here says which enum",
             "no function named",
             "unknown type",
             "has no method",
             "has no field",
+            "has no case",
             "has no static function",
             "holds no value",
             "unknown",

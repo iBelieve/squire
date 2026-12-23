@@ -1,6 +1,13 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
+// A value that may be missing, and one that may be an error. Every file
+// knows the prelude's enums, so their cases need no dot: Some(1), not
+// .Some(1). (Each on one line, as the parser reads them first.)
+
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+
 // Tests.
 
 // In a test: stop with an error showing both unless got == want.

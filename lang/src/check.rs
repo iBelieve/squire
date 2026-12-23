@@ -30,15 +30,17 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, Filled, FnDef, Form, Holds,
-    ImplDef, MAX_RESOURCE_PARAMS, Owns, Pattern, Piece, Pos, RangePattern, Share, Stmt, StmtKind, Target,
-    TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, Uses, asks_about, same_constants,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, Filled, FnDef,
+    Form, Holds, ImplDef, MAX_RESOURCE_PARAMS, Maker, Owns, Pattern, Piece, Pos, RangePattern, Share, Stmt,
+    StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, Uses, asks_about,
+    same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
 use crate::package::own_name;
+use crate::parser::case_shown;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -180,6 +182,14 @@ pub enum Body {
 }
 
 impl Body {
+    /// What the case `name` holds, if this is an enum that has it.
+    pub fn case(&self, name: &str) -> Option<&Holds<Ty>> {
+        match self {
+            Body::Enum(cases) => Some(&cases.iter().find(|(c, _)| **c == *name)?.1),
+            Body::Record(_) => None,
+        }
+    }
+
     /// Whether a field or case holds the type `name`, anywhere in its type.
     fn mentions(&self, name: &str) -> bool {
         self.types().any(|ty| ty.mentions(name))
@@ -217,8 +227,8 @@ pub struct TypeInfo {
     pub vars: Rc<[Rc<str>]>,
     /// Its fields that can be left out, and what they are then.
     pub defaults: Rc<Fields>,
-    /// Its definition, for `:show`; none for built-in types.
-    pub source: Option<Rc<str>>,
+    /// Its definition, for `:show`.
+    pub source: Rc<str>,
 }
 
 /// A trait: the methods a type that has it has.
@@ -293,7 +303,9 @@ fn records_in(expr: &Expr, out: &mut Vec<Rc<str>>) {
         Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| records_in(e, out)),
         Expr::Call(_, args, _) => args.given.iter().for_each(|e| records_in(e, out)),
         Expr::Record(name, fields, ..) => {
-            out.push(name.clone());
+            if let Maker::Record(name) = name {
+                out.push(name.clone());
+            }
             fields.iter().for_each(|(_, e)| records_in(e, out));
         }
         _ => {}
@@ -378,47 +390,6 @@ pub fn collection(ty: &Ty) -> Option<Collection> {
 pub fn map_types(ty: &Ty) -> Option<(Ty, Ty)> {
     match (collection(ty), ty) {
         (Some(Collection::Map), Ty::Named(_, args)) => Some((args[0].clone(), args[1].clone())),
-        _ => None,
-    }
-}
-
-/// The built-in enums: `Option<T>` and `Result<T, E>`.
-fn built_in_type(name: &str) -> Option<TypeInfo> {
-    let case = |name: &str, holds: Option<u32>| {
-        let holds = holds.map_or(Holds::Nothing, |i| Holds::One(Ty::Param(i)));
-        (Rc::from(name), holds)
-    };
-    let body = match name {
-        "Option" => Body::Enum(vec![case("Some", Some(0)), case("None", None)]),
-        "Result" => Body::Enum(vec![case("Ok", Some(0)), case("Err", Some(1))]),
-        _ => return None,
-    };
-    Some(TypeInfo {
-        params: if name == "Option" { 1 } else { 2 },
-        generics: if name == "Option" {
-            Rc::new(["T".into()])
-        } else {
-            Rc::new(["T".into(), "E".into()])
-        },
-        bounds: if name == "Option" {
-            Rc::new([Rc::new([])])
-        } else {
-            Rc::new([Rc::new([]), Rc::new([])])
-        },
-        body,
-        class: false,
-        resource: false,
-        vars: Rc::new([]),
-        defaults: Rc::default(),
-        source: None,
-    })
-}
-
-/// The built-in enum a built-in case belongs to.
-pub fn built_in_case(name: &str) -> Option<&'static str> {
-    match name {
-        "Some" | "None" => Some("Option"),
-        "Ok" | "Err" => Some("Result"),
         _ => None,
     }
 }
@@ -879,8 +850,6 @@ pub struct Checker {
     globals: BTreeMap<Rc<str>, Global>,
     /// Records and enums defined so far (not the built-in ones).
     types: BTreeMap<Rc<str>, TypeInfo>,
-    /// Each case of a defined enum, and its enum.
-    cases: BTreeMap<Rc<str>, Rc<str>>,
     traits: BTreeMap<Rc<str>, TraitInfo>,
     /// Each impl, by its trait and its type's name.
     impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
@@ -970,6 +939,9 @@ pub struct Checker {
     /// The globals and types the code of the current top-level statement
     /// uses inside functions: code that reads them again later.
     uses: BTreeSet<Rc<str>>,
+    /// The type wanted of the expression to be checked next, as far as it
+    /// is known: which enum `.Red` in it is a case of.
+    wanted: Option<Ty>,
     /// Where the code being checked is: the innermost expression (or
     /// else statement), where an error found now points.
     pos: Pos,
@@ -1019,7 +991,6 @@ pub const MAX_TYPE_SIZE: usize = 200;
 pub struct Saved {
     globals: BTreeMap<Rc<str>, Global>,
     types: BTreeMap<Rc<str>, TypeInfo>,
-    cases: BTreeMap<Rc<str>, Rc<str>>,
     traits: BTreeMap<Rc<str>, TraitInfo>,
     impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
     owners: BTreeMap<Rc<str>, Rc<str>>,
@@ -1098,7 +1069,6 @@ impl Checker {
         Saved {
             globals: self.globals.clone(),
             types: self.types.clone(),
-            cases: self.cases.clone(),
             traits: self.traits.clone(),
             impls: self.impls.clone(),
             owners: self.owners.clone(),
@@ -1110,7 +1080,6 @@ impl Checker {
     pub fn restore(&mut self, saved: Saved) {
         self.globals = saved.globals;
         self.types = saved.types;
-        self.cases = saved.cases;
         self.traits = saved.traits;
         self.impls = saved.impls;
         self.owners = saved.owners;
@@ -1135,21 +1104,7 @@ impl Checker {
 
     /// The record or enum `name`, built in or defined.
     pub fn type_info(&self, name: &str) -> Option<TypeInfo> {
-        built_in_type(name).or_else(|| self.types.get(name).cloned())
-    }
-
-    /// The enum the case `name` belongs to.
-    pub fn case_type(&self, name: &str) -> Option<Rc<str>> {
-        built_in_case(name)
-            .map(Rc::from)
-            .or_else(|| self.cases.get(name).cloned())
-    }
-
-    /// The enum that has a case of the name of a new case or type; a
-    /// module's cannot have the name of a built-in one either.
-    fn case_owner(&self, name: &str) -> Option<Rc<str>> {
-        self.case_type(name)
-            .or_else(|| built_in_case(own_name(name)).map(Rc::from))
+        self.types.get(name).cloned()
     }
 
     /// Check a top-level `program`. On success its globals are defined;
@@ -2002,7 +1957,7 @@ impl Checker {
     /// Note that the code being checked uses the type `name`, if it is in a
     /// function: if the type changes, that code must change with it.
     fn use_type(&mut self, name: &Rc<str>) {
-        if !self.fns.is_empty() && built_in_type(name).is_none() {
+        if !self.fns.is_empty() && !BUILT_IN_TYPES.contains(&&**name) {
             self.uses.insert(name.clone());
         }
     }
@@ -3011,15 +2966,6 @@ impl Checker {
         if let Some(scheme) = self.scheme_of(name) {
             return Ok(scheme.ty);
         }
-        if let Some((ty, holds)) = self.case(name) {
-            return match holds {
-                Holds::Nothing => Ok(ty),
-                Holds::One(_) => Err(format!(
-                    "{name} holds a value: write {name}(x), or pass fn(x) {{ {name}(x) }}"
-                )),
-                Holds::Fields(fields) => Err(has_fields(name, &fields)),
-            };
-        }
         if let Some(builtin) = builtins::find(name) {
             return Err(match builtin.method {
                 true => {
@@ -3036,7 +2982,10 @@ impl Checker {
             }
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
-                Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
+                Body::Enum(_) => format!(
+                    "{name} is a type: make one with one of its cases, like {}",
+                    case_of(name, &info.body)
+                ),
             });
         }
         // Only a module's name has a path, and what it names is there.
@@ -3045,23 +2994,97 @@ impl Checker {
                 "{name} is not set yet when this reads it: define that first, or if two modules' lets need each other's, move one to a third module"
             ));
         }
-        Err(format!("{name} is not defined"))
+        Err(format!("{name} is not defined{}", self.as_a_case(name)))
     }
 
-    /// The case `name`: the type it makes (with fresh unknowns for its
-    /// enum's type parameters) and what it holds.
-    fn case(&mut self, name: &str) -> Option<(Ty, Holds<Ty>)> {
-        let owner = self.case_type(name)?;
-        let info = self.type_info(&owner)?;
-        let Body::Enum(cases) = &info.body else {
-            return None;
+    /// If an enum has a case named `name`, which is not defined, how to
+    /// write that.
+    fn as_a_case(&self, name: &str) -> String {
+        let has = |info: &TypeInfo| matches!(&info.body, Body::Enum(cases) if cases.iter().any(|(c, _)| **c == *name));
+        match self.types.iter().find(|(_, info)| has(info)) {
+            Some((owner, _)) => {
+                let owner = own_name(owner);
+                format!(": the case of {owner} is .{name}, or {owner}.{name} where nothing says its type")
+            }
+            None => String::new(),
+        }
+    }
+
+    /// The case `case`, where a `wanted` goes: the type it makes (with
+    /// fresh unknowns for its enum's type parameters) and what it holds,
+    /// each part with what is wanted of it.
+    fn case(&mut self, case: &CaseName, wanted: Option<&Ty>) -> Checked<(Ty, Holds<Part>)> {
+        let wanted = wanted.map(|ty| self.resolve(ty));
+        let owner = match (&case.owner, &wanted) {
+            (Some(owner), _) => owner.clone(),
+            (None, Some(Ty::Named(name, _))) => name.clone(),
+            (None, None | Some(Ty::Var(_))) => {
+                let has = |body: &Body| matches!(body, Body::Enum(cases) if cases.iter().any(|(c, _)| *c == case.name));
+                let owner = self.types.iter().find(|(_, info)| has(&info.body));
+                let owner = owner.map_or("Kind", |(name, _)| own_name(name));
+                return Err(format!(
+                    "nothing here says which enum {case} is a case of: write {owner}.{}",
+                    case.name
+                ));
+            }
+            (None, Some(ty)) => {
+                return Err(format!(
+                    "{case} is an enum's case, but this should be a {}",
+                    self.display(ty)
+                ));
+            }
         };
+        let Some(info) = self.type_info(&owner) else {
+            return Err(format!("unknown type {owner}"));
+        };
+        let Some(holds) = info.body.case(&case.name) else {
+            return Err(no_case(&owner, &case.name, &info));
+        };
+        case.note(&owner);
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
-        let (_, holds) = cases.iter().find(|(c, _)| **c == *name)?;
-        let holds = holds.map(|ty| replace_params(ty, &vars));
+        let hints = match wanted {
+            Some(Ty::Named(name, args)) if name == owner => args.to_vec(),
+            _ => vars.clone(),
+        };
+        let holds = holds.map(|ty| Part {
+            ty: replace_params(ty, &vars),
+            wanted: replace_params(ty, &hints),
+        });
         self.use_type(&owner);
         self.well_formed(&owner, &vars);
-        Some((Ty::Named(owner, vars.into()), holds))
+        Ok((Ty::Named(owner, vars.into()), holds))
+    }
+
+    /// `case` or `case(args)`, where a `wanted` goes.
+    fn case_made(&mut self, case: &CaseName, args: Option<&Args>, wanted: Option<&Ty>) -> Checked<Ty> {
+        let (ty, holds) = self.case(case, wanted)?;
+        let holds = match (holds, args) {
+            (Holds::Nothing, None) => return Ok(ty),
+            (Holds::Nothing, Some(_)) => {
+                return Err(format!("{case} holds no value: write just {case}"));
+            }
+            (Holds::One(_), None) => {
+                return Err(format!(
+                    "{case} holds a value: write {case}(x), or pass fn(x) {{ {case}(x) }}"
+                ));
+            }
+            (Holds::Fields(fields), _) => {
+                let fields: Vec<String> = fields.iter().map(|(f, _)| format!("{f}: ...")).collect();
+                return Err(format!(
+                    "{case} holds a value for each of its fields: make one with {case} {{ {} }}",
+                    fields.join(", ")
+                ));
+            }
+            (Holds::One(holds), Some(_)) => holds,
+        };
+        let args = args.expect("matched above");
+        self.arrange(&case.shown, &None, args)?;
+        let [arg] = &args.given[..] else {
+            return Err(format!("{case} holds one value, not {}", args.given.len()));
+        };
+        self.expect_part(arg, &holds, &format!("the value in {case}"))?;
+        self.consume(arg, &holds.ty)?;
+        Ok(ty)
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
@@ -3070,9 +3093,6 @@ impl Checker {
         }
         if let Some((key, method)) = name.split_once('.') {
             hides_built_in(key, method)?;
-        }
-        if let Some(owner) = self.case_type(name) {
-            return Err(format!("{name} is a case of {owner}: pick another name"));
         }
         if !self.scopes.is_empty() {
             self.not_shadowing(name, false)?;
@@ -3564,9 +3584,6 @@ impl Checker {
             if self.types.contains_key(name) {
                 return Err(format!("{name} is a type: pick another name for the trait"));
             }
-            if let Some(owner) = self.case_owner(name) {
-                return Err(format!("{name} is a case of {owner}: pick another name"));
-            }
             // Every name first, so methods can name any of them.
             self.traits.insert(
                 name.clone(),
@@ -4040,9 +4057,9 @@ impl Checker {
                 self.globals.remove(&global);
                 self.removed.insert(global);
             }
-            // (The prelude defines Map and Set, the first time.)
-            let in_use = COLLECTIONS.contains(&own_name(name)) && self.types.contains_key(own_name(name));
-            if BUILT_IN_TYPES.contains(&own_name(name)) || in_use {
+            // (The prelude defines some of them.)
+            let built_in = COLLECTIONS.contains(&own_name(name)) || BUILT_IN_TYPES.contains(&own_name(name));
+            if built_in && !self.in_prelude {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !capital(name) {
@@ -4050,9 +4067,6 @@ impl Checker {
                     "type names start with a capital letter, like {}",
                     capitalize(name)
                 ));
-            }
-            if let Some(owner) = self.case_owner(name) {
-                return Err(format!("{name} is a case of {owner}: pick another name"));
             }
             if own_name(name) == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
@@ -4095,13 +4109,10 @@ impl Checker {
                         _ => Rc::new([]),
                     },
                     defaults: Rc::default(),
-                    source: Some(def.source.clone()),
+                    source: def.source.clone(),
                 },
             );
         }
-        // An enum defined again loses its old cases.
-        self.cases
-            .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
             self.pos = stmt.pos;
             let fields: Vec<&Rc<str>> = match &def.body {
@@ -4250,7 +4261,7 @@ impl Checker {
             let mut defaults = Vec::new();
             for (field, value) in &def.defaults {
                 self.pos = value.pos;
-                let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
+                let Some(constant) = value.constant() else {
                     return Err(not_constant(field));
                 };
                 let (_, ty) = fields.iter().find(|(f, _)| f == field).expect("its own field");
@@ -4278,7 +4289,7 @@ impl Checker {
             let default = match &param.default {
                 Some(value) => {
                     let outer = std::mem::replace(&mut self.pos, value.pos);
-                    let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
+                    let Some(constant) = value.constant() else {
                         return Err(not_constant(&param.name));
                     };
                     self.expect(value, ty, &format!("the default of {}", param.name))?;
@@ -4405,7 +4416,7 @@ impl Checker {
             let Some(value) = &slots[at].default else {
                 return Err(format!("{f} needs its argument {} too", slots[at].name));
             };
-            let constant = value.constant(&|_| true).expect("checked where it is defined");
+            let constant = value.constant().expect("checked where it is defined");
             // An error about it is the call's.
             defaults.push((at, At::new(self.pos, constant)));
         }
@@ -4553,21 +4564,6 @@ impl Checker {
                             capitalize(case)
                         ));
                     }
-                    if let Some(owner) = self.case_owner(case) {
-                        return Err(format!("{case} is already a case of {owner}: pick another name"));
-                    }
-                    if self.globals.contains_key(case) || builtins::find(own_name(case)).is_some() {
-                        return Err(format!("{case} is already defined: pick another name"));
-                    }
-                    // `Name { ... }` makes, and matches, one thing.
-                    if matches!(holds, Holds::Fields(_))
-                        && (self.types.contains_key(case) || BUILT_IN_TYPES.contains(&own_name(case)))
-                    {
-                        return Err(format!(
-                            "{case} is a type, so a case with named fields cannot have its name: pick another name"
-                        ));
-                    }
-                    self.cases.insert(case.clone(), def.name.clone());
                     out.push((case.clone(), holds.try_map(|te| self.type_expr(te))?));
                 }
                 Body::Enum(out)
@@ -5022,7 +5018,6 @@ impl Checker {
                 effects: self.effects.clone(),
                 globals: std::mem::take(&mut self.globals),
                 types: std::mem::take(&mut self.types),
-                cases: std::mem::take(&mut self.cases),
                 traits: std::mem::take(&mut self.traits),
                 impls: std::mem::take(&mut self.impls),
                 owners: std::mem::take(&mut self.owners),
@@ -5037,7 +5032,6 @@ impl Checker {
             }
             self.globals = trial.globals;
             self.types = trial.types;
-            self.cases = trial.cases;
             self.traits = trial.traits;
             self.impls = trial.impls;
             self.owners = trial.owners;
@@ -5523,6 +5517,12 @@ impl Checker {
         ty
     }
 
+    /// [`Self::block`], where a `wanted` goes, as [`Self::expr_for`].
+    fn block_for(&mut self, block: &Block, wanted: Option<&Ty>) -> Checked<Ty> {
+        self.wanted = wanted.cloned();
+        self.block(block)
+    }
+
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
         let outer = std::mem::replace(&mut self.available_at_start, self.available.clone());
         let ty = self.statements(block);
@@ -5531,6 +5531,7 @@ impl Checker {
     }
 
     fn statements(&mut self, block: &Block) -> Checked<Ty> {
+        let wanted = self.wanted.take();
         self.hoist(block)?;
         let mut ty = Ty::Nil;
         let mut ended: Option<u32> = None;
@@ -5547,11 +5548,14 @@ impl Checker {
                 ));
             }
             self.diverges = false;
+            let last = i + 1 == block.stmts.len();
+            if last && matches!(stmt.kind, StmtKind::Expr(_)) {
+                self.wanted = wanted.clone();
+            }
             ty = self.stmt(&stmt.kind)?;
             if self.diverges {
                 ended = Some(stmt.pos.line);
             }
-            let last = i + 1 == block.stmts.len();
             if let StmtKind::Expr(expr) = &stmt.kind {
                 match last {
                     // The block's value moves out of it. A list is handed on
@@ -6315,7 +6319,7 @@ impl Checker {
         match op {
             None => self.expect(value, ty, what),
             Some(op) => {
-                let value_ty = self.expr(value)?;
+                let value_ty = self.expr_for(value, Some(ty))?;
                 let result = self.arithmetic(op, ty, &value_ty)?;
                 self.want(&result, ty, what)
             }
@@ -6418,6 +6422,7 @@ impl Checker {
         // checks a call while they walk).
         let walked = std::mem::take(&mut self.walked);
         self.in_map_at = self.in_prelude && name == "Map.at";
+        self.wanted = Some((*ret).clone());
         let body = self
             .block_in_scope(&def.body)
             .and_then(|ty| self.result_given(&def.body, &ty).map(|()| ty));
@@ -6492,11 +6497,35 @@ impl Checker {
             self.pos = outer;
             return Ok(());
         }
-        let ty = self.expr(expr)?;
+        let ty = self.expr_for(expr, Some(expected))?;
         let outer = std::mem::replace(&mut self.pos, expr.pos);
         self.want(&ty, expected, what)?;
         self.pos = outer;
         Ok(())
+    }
+
+    /// [`Self::expect`], for a part of a value that has unknowns in its
+    /// type, where what is wanted of the value may say more.
+    fn expect_part(&mut self, expr: &At<Expr>, part: &Part, what: &str) -> Checked<()> {
+        if matches!(expr.node, Expr::Fn(_)) || !self.resolve_deep(&part.ty).has_vars() {
+            return self.expect(expr, &part.ty, what);
+        }
+        let wanted = match self.resolve(&part.wanted) {
+            Ty::Var(_) => &part.ty,
+            _ => &part.wanted,
+        };
+        let ty = self.expr_for(expr, Some(wanted))?;
+        let outer = std::mem::replace(&mut self.pos, expr.pos);
+        self.want(&ty, &part.ty, what)?;
+        self.pos = outer;
+        Ok(())
+    }
+
+    /// The type of `expr`, where a `wanted` goes, if that is known: only a
+    /// case written `.Red` needs it. The caller checks that it is one.
+    fn expr_for(&mut self, expr: &At<Expr>, wanted: Option<&Ty>) -> Checked<Ty> {
+        self.wanted = wanted.cloned();
+        self.expr(expr)
     }
 
     /// The type of `expr`. An error in it is where the innermost
@@ -6592,6 +6621,8 @@ impl Checker {
     }
 
     fn expr_type(&mut self, expr: &Expr) -> Checked<Ty> {
+        let wanted = self.wanted.take();
+        let wanted = wanted.as_ref();
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,
@@ -6601,9 +6632,16 @@ impl Checker {
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
+                let part = Part {
+                    ty: item.clone(),
+                    wanted: match wanted.map(|ty| self.resolve(ty)) {
+                        Some(Ty::List(wanted)) => (*wanted).clone(),
+                        _ => item.clone(),
+                    },
+                };
                 // Each moved in as it comes, so a later item cannot use it.
                 for (i, expr) in items.iter().enumerate() {
-                    self.expect(expr, &item, &format!("item {i} of the list"))?;
+                    self.expect_part(expr, &part, &format!("item {i} of the list"))?;
                     self.consume_to(Dest::Change, expr, &item)?;
                 }
                 let ty = Ty::list(item);
@@ -6629,6 +6667,7 @@ impl Checker {
                     .for_each(|i| i.how = Use::Value);
                 ty
             }
+            Expr::Case(case) => self.case_made(case, None, wanted)?,
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
                 if self.is_int_var(&ty) {
@@ -6659,7 +6698,7 @@ impl Checker {
             }
             Expr::Binary(op, left, right) => {
                 let l = self.expr(left)?;
-                let r = self.expr(right)?;
+                let r = self.expr_for(right, Some(&l))?;
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
@@ -6707,11 +6746,13 @@ impl Checker {
                 self.expect(end, &Ty::Int, "the end of the range")?;
                 Ty::Range
             }
+            Expr::Call(callee, args, _) if let Expr::Case(case) = &callee.node => {
+                self.case_made(case, Some(args), wanted)?
+            }
             Expr::Call(callee, args, new) => {
                 // `Counter(args)`: `Counter.new(args)`.
                 if let Expr::Var(ty_name) = &callee.node
                     && !self.is_value_name(ty_name)
-                    && self.case_type(ty_name).is_none()
                     && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
                 {
                     if !self.globals.contains_key(&*format!("{ty_name}.new")) {
@@ -6776,20 +6817,20 @@ impl Checker {
                     ty => return Err(format!("cannot index a {}", self.display(&ty))),
                 }
             }
-            Expr::Block(block) => self.block(block)?,
+            Expr::Block(block) => self.block_for(block, wanted)?,
             Expr::If(cond, then, otherwise) => {
                 let known = self.condition(cond)?;
                 let mut leaves = [false; 2];
                 let mut tys = self.branches(2, |c, i| {
                     let ty = c.knowing(&known[i], |c| match (i, otherwise) {
-                        (0, Some(_)) => c.block(then),
+                        (0, Some(_)) => c.block_for(then, wanted),
                         // Without an else, nothing takes the value.
                         (0, None) => {
                             let ty = c.block(then)?;
                             c.block_value_unused(then, &ty)?;
                             Ok(ty)
                         }
-                        (_, Some(otherwise)) => c.expr(otherwise),
+                        (_, Some(otherwise)) => c.expr_for(otherwise, wanted),
                         (_, None) => Ok(Ty::Nil),
                     });
                     leaves[i] = c.diverges;
@@ -6978,14 +7019,19 @@ impl Checker {
                 }
                 Ty::Str
             }
-            Expr::Record(name, fields, base, defaults) => {
-                self.record(name, fields, base.as_deref(), defaults)?
-            }
+            Expr::Record(name, fields, base, defaults) => match name {
+                Maker::Record(name) => self.record(name, fields, base.as_deref(), defaults, wanted)?,
+                Maker::Case(case) => self.case_with_fields(case, fields, base.as_deref(), wanted)?,
+            },
             // Each part moved in as it comes, as a record's fields.
             Expr::Tuple(parts) => {
                 let mut tys = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let ty = self.expr(part)?;
+                let wanted = match wanted.map(|ty| self.resolve(ty)) {
+                    Some(Ty::Tuple(wanted)) => wanted,
+                    _ => Rc::from([]),
+                };
+                for (i, part) in parts.iter().enumerate() {
+                    let ty = self.expr_for(part, wanted.get(i))?;
                     self.consume(part, &ty)?;
                     tys.push(ty);
                 }
@@ -7011,7 +7057,7 @@ impl Checker {
                             c.available.extend(holds);
                             guards = c.moved.clone();
                         }
-                        let ty = c.expr(&arm.body)?;
+                        let ty = c.expr_for(&arm.body, wanted)?;
                         // Without an else, nothing takes the value.
                         if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
                             c.block_value_unused(body, &ty)?;
@@ -7061,7 +7107,7 @@ impl Checker {
             Expr::Await(inner) => {
                 self.under.push(self.awaits.len());
                 self.awaits.push(self.pos);
-                let ty = self.expr(inner);
+                let ty = self.expr_for(inner, wanted);
                 self.under.pop();
                 ty?
             }
@@ -7135,13 +7181,15 @@ impl Checker {
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
         filled: &OnceCell<Box<Filled>>,
+        wanted: Option<&Ty>,
     ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
-            return self.case_with_fields(name, fields, base);
+            return Err(format!("unknown type {name}{}", self.as_a_case(name)));
         };
         let Body::Record(def) = &info.body else {
             return Err(format!(
-                "{name} is an enum, not a record: make one with one of its cases"
+                "{name} is an enum, not a record: make one with one of its cases, like {}",
+                case_of(name, &info.body)
             ));
         };
         if def.iter().any(|(f, _)| f.starts_with("__")) {
@@ -7158,6 +7206,11 @@ impl Checker {
         // A generic record's type arguments: unknowns, found from its
         // fields (or from where it goes).
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+        let hints = match wanted.map(|ty| self.resolve(ty)) {
+            Some(Ty::Named(wanted, args)) if wanted == *name => args.to_vec(),
+            _ => vars.clone(),
+        };
+        let hinted = def;
         let def: Vec<(Rc<str>, Ty)> = def
             .iter()
             .map(|(f, t)| (f.clone(), replace_params(t, &vars)))
@@ -7176,7 +7229,12 @@ impl Checker {
             let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
                 return Err(no_field(name, field, &def));
             };
-            self.expect(value, field_ty, &format!("the field {field}"))?;
+            let (_, hint) = hinted.iter().find(|(f, _)| f == field).expect("the same fields");
+            let part = Part {
+                ty: field_ty.clone(),
+                wanted: replace_params(hint, &hints),
+            };
+            self.expect_part(value, &part, &format!("the field {field}"))?;
             // A class's var field can change the list it is given.
             if info.class && info.vars.contains(field) {
                 self.not_shared(field, value, field_ty, true)?;
@@ -7208,8 +7266,7 @@ impl Checker {
                     Box::new(Filled {
                         defaults: defaulted
                             .map(|(f, value)| {
-                                let constant =
-                                    value.constant(&|_| true).expect("checked where it is defined");
+                                let constant = value.constant().expect("checked where it is defined");
                                 (f.clone(), At::new(value.pos, constant))
                             })
                             .collect(),
@@ -7239,13 +7296,12 @@ impl Checker {
     /// `name { fields }`, making a case with named fields.
     fn case_with_fields(
         &mut self,
-        name: &Rc<str>,
+        name: &CaseName,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
+        wanted: Option<&Ty>,
     ) -> Checked<Ty> {
-        let Some((ty, holds)) = self.case(name) else {
-            return Err(format!("unknown type {name}"));
-        };
+        let (ty, holds) = self.case(name, wanted)?;
         let def = match holds {
             Holds::Fields(def) => def,
             Holds::One(_) => return Err(format!("{name} holds a value with no name: write {name}(x)")),
@@ -7257,11 +7313,11 @@ impl Checker {
             ));
         }
         for (field, value) in fields {
-            let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
-                return Err(no_field(name, field, &def));
+            let Some((_, part)) = def.iter().find(|(f, _)| f == field) else {
+                return Err(no_field(&name.shown, field, &def));
             };
-            self.expect(value, field_ty, &format!("the field {field}"))?;
-            self.consume(value, field_ty)?;
+            self.expect_part(value, part, &format!("the field {field}"))?;
+            self.consume(value, &part.ty)?;
         }
         match left_out(&def, fields) {
             Some(missing) => Err(format!("{name} needs {missing} too")),
@@ -7383,11 +7439,7 @@ impl Checker {
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
-                let Some((case_ty, holds)) = self.case(name) else {
-                    return Err(format!(
-                        "there is no case named {name} (in a pattern, a name with a capital letter is a case)"
-                    ));
-                };
+                let (case_ty, holds) = self.case(name, Some(ty))?;
                 if !self.unify(ty, &case_ty) {
                     return Err(format!(
                         "{name} is a case of {}, but this matches a {}",
@@ -7396,7 +7448,7 @@ impl Checker {
                     ));
                 }
                 match (holds, inner) {
-                    (Holds::One(holds), Some(inner)) => self.pattern(inner, &holds),
+                    (Holds::One(holds), Some(inner)) => self.pattern(inner, &holds.ty),
                     (Holds::One(_), None) => Err(format!(
                         "{name} holds a value: match it with {name}(x), or {name}(_) to ignore it"
                     )),
@@ -7541,11 +7593,9 @@ impl Checker {
         match pattern {
             Pattern::Tuple(parts) => parts.iter().try_for_each(|p| self.always_fits(p)),
             Pattern::Fields(FieldsPattern { name, fields, .. }) => {
-                if self.type_info(name).is_none()
-                    && let Some(owner) = self.case_type(name)
-                {
+                if let Maker::Case(case) = name {
                     return Err(format!(
-                        "{name} is a case, and let and for take apart only what always fits, a record or a tuple: match on the {owner}"
+                        "{case} is a case, and let and for take apart only what always fits, a record or a tuple: match on it"
                     ));
                 }
                 fields.iter().try_for_each(|(_, p)| self.always_fits(p))
@@ -7569,9 +7619,12 @@ impl Checker {
     /// Check `name { fields }` as [`Self::pattern`]: a record's, or a
     /// case's with named fields.
     fn fields_pattern(&mut self, pattern: &FieldsPattern, ty: &Ty) -> Checked<()> {
-        let name = &pattern.name;
-        let (of, def) = match self.type_info(name) {
-            Some(info) => {
+        let maker = &pattern.name;
+        let (of, def) = match maker {
+            Maker::Record(name) => {
+                let Some(info) = self.type_info(name) else {
+                    return Err(format!("there is no record named {name}{}", self.as_a_case(name)));
+                };
                 let Body::Record(def) = &info.body else {
                     return Err(format!("{name} is an enum, not a record: match its cases"));
                 };
@@ -7594,19 +7647,19 @@ impl Checker {
                 self.well_formed(name, &vars);
                 (Ty::Named(name.clone(), vars.into()), def)
             }
-            None => match self.case(name) {
-                Some((of, Holds::Fields(def))) => (of, def),
-                Some((_, Holds::One(_))) => {
+            Maker::Case(name) => match self.case(name, Some(ty))? {
+                (of, Holds::Fields(def)) => (of, def.into_iter().map(|(f, part)| (f, part.ty)).collect()),
+                (_, Holds::One(_)) => {
                     return Err(format!(
                         "{name} holds a value with no name: match it with {name}(x)"
                     ));
                 }
-                Some((_, Holds::Nothing)) => {
+                (_, Holds::Nothing) => {
                     return Err(format!("{name} holds no value: write just {name}"));
                 }
-                None => return Err(format!("there is no case named {name}, and no record")),
             },
         };
+        let name = &*maker.to_string();
         if !self.unify(ty, &of) {
             return Err(format!(
                 "a pattern of a {name} cannot match a {}",
@@ -7719,29 +7772,33 @@ impl Checker {
                     && !info.class =>
             {
                 // A record is as an enum with one case.
-                let cases = match info.body {
-                    Body::Enum(cases) => cases,
-                    Body::Record(fields) => vec![(name, Holds::Fields(fields))],
+                let (cases, an_enum) = match info.body {
+                    Body::Enum(cases) => (cases, true),
+                    Body::Record(fields) => (vec![(name.clone(), Holds::Fields(fields))], false),
                 };
                 cases.iter().find_map(|(case, holds)| {
                     let held = holds.types().map(|ty| replace_params(ty, &args));
                     let tys: Vec<Ty> = held.chain(rest.iter().cloned()).collect();
                     let n = tys.len() - rest.len();
                     let rows = specialize(n, &|p| match (p, holds) {
-                        (Pattern::Case(c, inner), _) if c == case => {
+                        (Pattern::Case(c, inner), _) if c.name == *case => {
                             Some(inner.iter().map(|p| &**p).collect())
                         }
-                        (Pattern::Fields(p), Holds::Fields(fields)) if p.name == *case => {
+                        (Pattern::Fields(p), Holds::Fields(fields)) if p.name.own() == case => {
                             Some(fields.iter().map(|(f, _)| p.field(f)).collect())
                         }
                         _ => None,
                     });
                     let mut found = self.missing_in(&rows, &tys)?;
                     let after = found.split_off(n);
+                    let shown = match an_enum {
+                        true => case_shown(&name, case),
+                        false => case.to_string(),
+                    };
                     let value = match holds {
-                        Holds::Nothing => case.to_string(),
-                        Holds::One(_) => format!("{case}({})", found[0]),
-                        Holds::Fields(fields) => missing_fields(case, fields, &found),
+                        Holds::Nothing => shown,
+                        Holds::One(_) => format!("{shown}({})", found[0]),
+                        Holds::Fields(fields) => missing_fields(&shown, fields, &found),
                     };
                     Some(with(value, after))
                 })
@@ -7975,7 +8032,6 @@ impl Checker {
         // `Counter.new(...)`: a type's name, not a value's.
         if let Expr::Var(ty_name) = &receiver.node
             && !self.is_value_name(ty_name)
-            && self.case_type(ty_name).is_none()
             && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
         {
             return self.static_call(call, ty_name, name, args, chosen);
@@ -8060,8 +8116,13 @@ impl Checker {
             let args = &args.given;
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
+            // What a list is given is likely one of its items.
+            let item = match self.resolve(&tys[0]) {
+                Ty::List(item) => Some(item),
+                _ => None,
+            };
             for arg in args {
-                tys.push(self.expr(arg)?);
+                tys.push(self.expr_for(arg, item.as_deref())?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
@@ -8287,28 +8348,13 @@ impl Checker {
             true => self.slots_of(name),
             false => builtins::slots(name),
         };
-        let known = defined
-            || self.case_type(name).is_some()
-            || builtins::find(name).is_some()
-            || builtins::is_place_form(name, args.given.len());
+        let known =
+            defined || builtins::find(name).is_some() || builtins::is_place_form(name, args.given.len());
         if known {
             self.arrange(name, &slots, args)?;
         }
         let given = args;
         let args = &args.all()[..];
-        if !defined && let Some((ty, holds)) = self.case(name) {
-            let holds = match holds {
-                Holds::One(holds) => holds,
-                Holds::Nothing => return Err(format!("{name} holds no value: write just {name}")),
-                Holds::Fields(fields) => return Err(has_fields(name, &fields)),
-            };
-            if args.len() != 1 {
-                return Err(format!("{name} holds one value, not {}", args.len()));
-            }
-            self.expect(args[0], &holds, &format!("the value in {name}"))?;
-            self.consume(args[0], &holds)?;
-            return Ok(ty);
-        }
         if !defined && self.host_lines.contains(&self.pos.line) && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
@@ -8393,7 +8439,7 @@ impl Checker {
         let first = self.instances.len();
         let ty = self.var(name).map_err(|e| {
             if self.kind_of(name).is_none() && builtins::find(name).is_none() {
-                format!("no function named {name}")
+                format!("no function named {name}{}", self.as_a_case(name))
             } else {
                 e
             }
@@ -8766,8 +8812,8 @@ fn argument(f: &str, i: usize, slots: &Slots) -> String {
 }
 
 /// Those of the fields `def` that are not in `given`, if any: `x, y`.
-fn left_out<'a, T: 'a>(
-    def: &[(Rc<str>, Ty)],
+fn left_out<'a, T: 'a, U>(
+    def: &[(Rc<str>, U)],
     given: impl IntoIterator<Item = &'a (Rc<str>, T), IntoIter: Clone>,
 ) -> Option<String> {
     let given = given.into_iter();
@@ -8797,17 +8843,34 @@ fn missing_fields(name: &str, fields: &[(Rc<str>, Ty)], found: &[String]) -> Str
     }
 }
 
-/// That the case `name` has named fields, for code that makes it another
-/// way.
-fn has_fields(name: &str, fields: &[(Rc<str>, Ty)]) -> String {
-    let fields: Vec<String> = fields.iter().map(|(f, _)| format!("{f}: ...")).collect();
-    format!(
-        "{name} holds a value for each of its fields: make one with {name} {{ {} }}",
-        fields.join(", ")
-    )
+/// A part of a value: what it is, and what is wanted of it, as far as that
+/// is known.
+#[derive(Clone)]
+struct Part {
+    ty: Ty,
+    wanted: Ty,
 }
 
-fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
+/// That the enum (or not one) `owner` has no case `case`.
+fn no_case(owner: &str, case: &str, info: &TypeInfo) -> String {
+    match &info.body {
+        Body::Enum(cases) => {
+            let cases: Vec<&str> = cases.iter().map(|(c, _)| &**c).collect();
+            format!("{owner} has no case {case} (its cases: {})", cases.join(", "))
+        }
+        Body::Record(_) => format!("{owner} is no enum, so it has no case {case}"),
+    }
+}
+
+/// How to write a case of the enum `name`, as an example.
+fn case_of(name: &str, body: &Body) -> String {
+    match body {
+        Body::Enum(cases) => format!("{}.{}", own_name(name), cases.first().map_or("Case", |(c, _)| c)),
+        Body::Record(_) => name.into(),
+    }
+}
+
+fn no_field<T>(name: &str, field: &str, fields: &[(Rc<str>, T)]) -> String {
     format!("{name} has no field {field} (its fields: {})", names_of(fields))
 }
 
@@ -8984,10 +9047,10 @@ fn overlap(a: &Pattern, b: &Pattern) -> bool {
         }
         (Pattern::Any | Pattern::Bind(_), _) | (_, Pattern::Any | Pattern::Bind(_)) => true,
         (Pattern::Tuple(a), Pattern::Tuple(b)) => a.iter().zip(b).all(|(a, b)| overlap(a, b)),
-        (Pattern::Case(a, None), Pattern::Case(b, None)) => a == b,
-        (Pattern::Case(a, Some(p)), Pattern::Case(b, Some(q))) => a == b && overlap(p, q),
+        (Pattern::Case(a, None), Pattern::Case(b, None)) => a.name == b.name,
+        (Pattern::Case(a, Some(p)), Pattern::Case(b, Some(q))) => a.name == b.name && overlap(p, q),
         (Pattern::Fields(a), Pattern::Fields(b)) => {
-            a.name == b.name && a.fields.iter().all(|(field, p)| overlap(p, b.field(field)))
+            a.name.own() == b.name.own() && a.fields.iter().all(|(field, p)| overlap(p, b.field(field)))
         }
         (Pattern::Str(a), Pattern::Str(b)) => a == b,
         (Pattern::Bool(a), Pattern::Bool(b)) => a == b,
@@ -9019,14 +9082,14 @@ fn adjacent(a: &Pattern, b: &Pattern, place: &str, f: &mut impl FnMut(String, Ra
                 }
             }
         }
-        (Pattern::Case(case, Some(a)), Pattern::Case(other, Some(b))) if case == other => {
-            adjacent(a, b, &format!("{place}.{case}"), f);
+        (Pattern::Case(case, Some(a)), Pattern::Case(other, Some(b))) if case.name == other.name => {
+            adjacent(a, b, &format!("{place}.{}", case.name), f);
         }
-        (Pattern::Fields(a), Pattern::Fields(b)) if a.name == b.name => {
+        (Pattern::Fields(a), Pattern::Fields(b)) if a.name.own() == b.name.own() => {
             for (field, p) in &a.fields {
                 let mut others = a.fields.iter().filter(|(other, _)| other != field);
                 if others.all(|(other, p)| overlap(p, b.field(other))) {
-                    adjacent(p, b.field(field), &format!("{place}.{}.{field}", a.name), f);
+                    adjacent(p, b.field(field), &format!("{place}.{}.{field}", a.name.own()), f);
                 }
             }
         }
@@ -9052,8 +9115,9 @@ fn taken(pattern: &Pattern, place: &str, any: bool, f: &mut impl FnMut(&str, Opt
                 taken(part, &format!("{place}.{i}"), any, f);
             }
         }
-        Pattern::Case(case, Some(inner)) => taken(inner, &format!("{place}.{case}"), any, f),
+        Pattern::Case(case, Some(inner)) => taken(inner, &format!("{place}.{}", case.name), any, f),
         Pattern::Fields(FieldsPattern { name, fields, rest }) => {
+            let name = name.own();
             for (field, inner) in fields {
                 taken(inner, &format!("{place}.{name}.{field}"), any, f);
             }

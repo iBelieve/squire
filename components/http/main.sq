@@ -18,7 +18,7 @@
 // `await`, and a call takes what it uses out first.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{ContentType, Header, Request as Sent, ResponseReader, Url}
+use http/{Header, Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body `send` reads (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
@@ -86,23 +86,23 @@ provide squire:net/Http {
     }
 
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Get, url: url, headers: headers, body: bytes(0) })
+        await Http.send(Request { method: .Get, url: url, headers: headers, body: bytes(0) })
     }
 
     fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Post, url: url, headers: headers, body: body })
+        await Http.send(Request { method: .Post, url: url, headers: headers, body: body })
     }
 
     fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Put, url: url, headers: headers, body: body })
+        await Http.send(Request { method: .Put, url: url, headers: headers, body: body })
     }
 
     fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Patch, url: url, headers: headers, body: body })
+        await Http.send(Request { method: .Patch, url: url, headers: headers, body: body })
     }
 
     fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
-        await Http.send(Request { method: Delete, url: url, headers: headers, body: bytes(0) })
+        await Http.send(Request { method: .Delete, url: url, headers: headers, body: bytes(0) })
     }
 }
 
@@ -117,13 +117,13 @@ fn sent(request: Request) -> Result<Sent, Str> {
 
 fn method_name(method: Method) -> Str {
     match method {
-        Get => "GET",
-        Head => "HEAD",
-        Post => "POST",
-        Put => "PUT",
-        Patch => "PATCH",
-        Delete => "DELETE",
-        Options => "OPTIONS",
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
     }
 }
 
@@ -494,7 +494,7 @@ test "each method's function sends that method, the body and the headers" {
 
 test "headers can come from the library" {
     answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
-    let response = await Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(Json), ("X-Two", "2")])?
+    let response = await Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
     assert_eq(response.status, u16(204))
     assert(requests.contains("Content-Type: application/json\r\nX-Two: 2\r\n"), requests)
 }
@@ -518,7 +518,7 @@ fn posted(size: Int) -> Request {
     var body = bytes(size)
     for i in 0..size { body[i] = u8(i % 127) }
     Request {
-        method: Post,
+        method: .Post,
         url: "https://example.com/",
         headers: [("X-Two", "2")],
         body: body,
@@ -574,7 +574,7 @@ test "a server that sends anything but the body is cut off too" {
 
 /// A GET, for `Http.stream`.
 fn page() -> Request {
-    Request { method: Get, url: "https://example.com/", headers: [], body: bytes(0) }
+    Request { method: .Get, url: "https://example.com/", headers: [], body: bytes(0) }
 }
 
 test "a stream gives the body as it comes, and then its connection back" {

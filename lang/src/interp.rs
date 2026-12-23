@@ -7,11 +7,10 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share, Stmt,
-    StmtKind, Target, TypeBody, UnOp, resource_args,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern, Piece, Share,
+    Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
-use crate::check::built_in_case;
 use crate::types::Width;
 use crate::value::{Closure, Held, IterCall, Object, Record, Value, copied, equal};
 use std::cell::{Cell, RefCell};
@@ -194,7 +193,8 @@ fn simple(expr: &At<Expr>) -> bool {
         | Expr::Float(_)
         | Expr::Char(..)
         | Expr::Str(_)
-        | Expr::Var(_) => true,
+        | Expr::Var(_)
+        | Expr::Case(_) => true,
         Expr::Binary(_, left, right) => simple(left) && simple(right),
         _ => false,
     }
@@ -218,8 +218,7 @@ impl Future for ExprFut<'_> {
 }
 
 /// What the interpreter needs of records, enums and traits: the order of
-/// each record's fields, the enum each case belongs to, and the traits'
-/// default methods.
+/// each record's and case's fields, and the traits' default methods.
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
@@ -227,8 +226,8 @@ pub struct Types {
     classes: HashSet<Rc<str>>,
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
-    cases: HashMap<Rc<str>, Rc<str>>,
-    /// The named fields of the cases that have them.
+    /// The named fields of the cases that have them, by the whole names of
+    /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
@@ -559,7 +558,6 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
-            self.types.case_fields.remove(&def.name);
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -579,11 +577,10 @@ impl Interp {
                 }
                 TypeBody::Enum(cases) => {
                     for (case, holds) in cases {
-                        self.types.cases.insert(case.clone(), def.name.clone());
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                            self.types.case_fields.insert(case.clone(), names);
-                            self.types.records.remove(case);
+                            let full = format!("{}.{case}", def.name);
+                            self.types.case_fields.insert(full.into(), names);
                         }
                     }
                 }
@@ -680,16 +677,9 @@ impl Interp {
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
-            Value::Case(case, _) => match built_in_case(case) {
-                Some(owner) => owner.into(),
-                None => self.types.cases.get(case)?.clone(),
-            },
+            Value::Case(case, _) => case.rsplit_once('.')?.0.into(),
             Value::Tuple(_) | Value::Fn(_) => return None,
         })
-    }
-
-    fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -717,7 +707,7 @@ impl Interp {
             Err(Flow::Error(e)) => Err(e),
             // A module's top-level `?` on an Err: its start fails. A
             // test's: it does.
-            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
+            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
             }
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
@@ -1297,9 +1287,9 @@ impl Interp {
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
-                None if self.is_case(name) => Value::Case(name.clone(), None),
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
+            Expr::Case(case) => Value::Case(case.full(), None),
             Expr::Binary(op, left, right) => {
                 let depth = self.depth.get();
                 self.depth.set(depth + 1);
@@ -1363,6 +1353,7 @@ impl Interp {
             | Expr::Char(..)
             | Expr::Str(_)
             | Expr::Var(_)
+            | Expr::Case(_)
             | Expr::Await(_) => {
                 unreachable!("Interp::expr evaluates these")
             }
@@ -1581,11 +1572,11 @@ impl Interp {
                 Value::str(&text)
             }
             Expr::Record(name, fields, base, filled) => {
-                let case_fields = self.types.case_fields.get(name);
-                let order = case_fields
-                    .or_else(|| self.types.records.get(name))
-                    .cloned()
-                    .unwrap_or_else(|| Rc::new([]));
+                let order = match name {
+                    Maker::Record(name) => self.types.records.get(name),
+                    Maker::Case(case) => self.types.case_fields.get(&case.full()),
+                };
+                let order = order.cloned().unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
                 for (field, expr) in fields.iter().chain(Filled::defaults(filled)) {
                     let value = match self.take(expr, env).await {
@@ -1619,19 +1610,19 @@ impl Interp {
                     };
                     out.push((field.clone(), value));
                 }
-                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
-                    Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
-                } else if self.types.classes.contains(name) {
-                    Value::Object(Rc::new(Object {
-                        name: name.clone(),
-                        fields: RefCell::new(out.into()),
-                        resource: self.types.resources.contains(name),
-                        resources: filled
-                            .get()
-                            .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
-                    }))
-                } else {
-                    Value::record(name.clone(), out.into())
+                match name {
+                    Maker::Case(case) => Value::Case(case.full(), Some(Held::with_fields(case, out.into()))),
+                    Maker::Record(name) if self.types.classes.contains(name) => {
+                        Value::Object(Rc::new(Object {
+                            name: name.clone(),
+                            fields: RefCell::new(out.into()),
+                            resource: self.types.resources.contains(name),
+                            resources: filled
+                                .get()
+                                .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
+                        }))
+                    }
+                    Maker::Record(name) => Value::record(name.clone(), out.into()),
                 }
             }
             Expr::Field(base, field) => match self.expr(base, env).await? {
@@ -1722,7 +1713,9 @@ impl Interp {
                 return self.fail(format!("no arm of this match fits {}", subject.repr()));
             }
             Expr::Try(inner) => match self.take(inner, env).await? {
-                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.value().clone(),
+                Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
+                    value.value().clone()
+                }
                 done @ Value::Case(..) => return Err(Flow::Return(done)),
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
@@ -1741,6 +1734,10 @@ impl Interp {
                 }
                 match &callee.node {
                     Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
+                    Expr::Case(case) => {
+                        let held = self.take(args[0], env).await?;
+                        Value::Case(case.full(), Some(Held::new(held)))
+                    }
                     _ => {
                         let f = self.expr(callee, env).await?;
                         self.call_value(&f, &args, 0, env).await?
@@ -1895,7 +1892,7 @@ impl Interp {
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
-                name == case
+                name.full() == *case
                     && match (inner, holds) {
                         (Some(inner), Some(holds)) => self.matches(inner, holds.value(), scope, unbound),
                         (None, _) => true,
@@ -1906,7 +1903,7 @@ impl Interp {
                 self.matches_fields(pattern, record, scope, unbound)
             }
             (Pattern::Fields(pattern), Value::Case(case, Some(held))) => {
-                pattern.name == *case
+                matches!(&pattern.name, Maker::Case(name) if name.full() == *case)
                     && held
                         .fields()
                         .is_some_and(|record| self.matches_fields(pattern, record, scope, unbound))
@@ -1961,7 +1958,7 @@ impl Interp {
         }
     }
 
-    /// Call `name`, which is no variable: a case, a place form, `drop` or
+    /// Call `name`, which is no variable: a place form, `drop` or
     /// a built-in. A future of its own, so that calling a function does not
     /// take the stack these need.
     fn call_unbound<'a>(
@@ -1971,13 +1968,7 @@ impl Interp {
         env: &'a Option<Env>,
     ) -> Fut<'a, Eval> {
         Box::pin(async move {
-            if self.is_case(name) {
-                let value = match args.first() {
-                    Some(arg) => Some(Held::new(self.take(arg, env).await?)),
-                    None => None,
-                };
-                Ok(Value::Case(name.into(), value))
-            } else if builtins::is_place_form(name, args.len()) {
+            if builtins::is_place_form(name, args.len()) {
                 // `take(x.f)`, `replace(x.f, new)`: change the place, for
                 // what it held.
                 // The place's object first, then the new value, as for an

@@ -17,9 +17,9 @@ use @/components/{Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
-use @/repl/{Conversation, Entered}
+use @/repl/Conversation
 use @/services/{fetch, random, todo_list}
-use terminal/{Edit, Editor, words}
+use terminal/{Editor, words}
 
 // The most bytes typed ahead that it keeps while a command runs.
 let MAX_AHEAD = 16384
@@ -108,7 +108,7 @@ provide squire:shells/Shells {
     }
 
     fn Shell.enter(self, line: Str) -> Result<Shown, Str> {
-        if self.doing() != Waiting {
+        if self.doing() != .Waiting {
             return Err("the shell is not waiting for a line")
         }
         self.entered = Some(line)
@@ -131,7 +131,7 @@ provide squire:shells/Shells {
             }
             None => self.push_lines(await self.program_lines(), out),
         }
-        if self.doing() == Waiting {
+        if self.doing() == .Waiting {
             out.push(self.prompt())
             self.take(bytes(0), out)
         }
@@ -159,9 +159,9 @@ fn new_shell(is_terminal: Bool) -> Shell {
 
 fn Shell.doing(self) -> Doing {
     if self.is_busy || self.has_line() || self.has_program() {
-        return Running
+        return .Running
     }
-    if self.has_exited || (self.is_ended && self.ahead.len() == 0) { Over } else { Waiting }
+    if self.has_exited || (self.is_ended && self.ahead.len() == 0) { .Over } else { .Waiting }
 }
 
 fn Shell.has_line(self) -> Bool {
@@ -204,12 +204,12 @@ fn Shell.push_lines(self, lines: List<Str>, out: StrBuilder) {
 // Take the bytes `typed`, up to the end of a line if there is one: the rest
 // waits for its command.
 fn Shell.take(self, typed: Bytes, out: StrBuilder) {
-    if self.doing() == Running && self.interrupted(typed, out) {
+    if self.doing() == .Running && self.interrupted(typed, out) {
         return nil
     }
     let all = take(self.ahead) + self.after_lost(typed)
     var at = 0
-    while at < all.len() && self.doing() == Waiting {
+    while at < all.len() && self.doing() == .Waiting {
         self.take_byte(all[at], out)
         at += 1
     }
@@ -269,9 +269,9 @@ fn Shell.interrupted(self, typed: Bytes, out: StrBuilder) -> Bool {
 
 fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
     match self.editor.feed(byte) {
-        Nothing => {}
-        Echo(text) => if self.is_terminal { out.push(text) },
-        Cancel => {
+        .Nothing => {}
+        .Echo(text) => if self.is_terminal { out.push(text) },
+        .Cancel => {
             match self.repl {
                 Some(repl) => repl.cancel(),
                 None => {}
@@ -280,7 +280,7 @@ fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
             out.push(self.prompt())
         }
         // As if the word to leave was typed.
-        End => {
+        .End => {
             let word = match self.repl {
                 Some(repl) => {
                     repl.cancel()
@@ -291,7 +291,7 @@ fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
             self.push_lines([word], out)
             self.entered = Some(word)
         }
-        Enter(line) => {
+        .Enter(line) => {
             // The line as typed shows before the command runs.
             if self.is_terminal {
                 out.push("\r\n")
@@ -340,8 +340,8 @@ fn Shell.run_line(self, line: Str) -> List<Str> {
         None => None,
     }
     match entered {
-        Some(Show(lines)) => lines,
-        Some(Quit(lines)) => {
+        Some(.Show(lines)) => lines,
+        Some(.Quit(lines)) => {
             self.repl = None
             lines
         }
@@ -455,7 +455,7 @@ test "what is typed shows, and Enter runs it" {
     let out = StrBuilder()
     shell.take(bytes("echo hi\recho"), out)
     assert_eq(out.to_str(), "echo hi\r\n")
-    assert_eq((shell.doing(), shell.entered, bytes(shell.ahead)), (Running, Some("echo hi"), bytes("echo")))
+    assert_eq((shell.doing(), shell.entered, bytes(shell.ahead)), (.Running, Some("echo hi"), bytes("echo")))
     // What was typed ahead shows after the command.
     shell.entered = None
     shell.take(bytes(" x"), out)
@@ -469,7 +469,7 @@ test "Ctrl-C forgets what was typed ahead" {
     shell.take(bytes([CTRL_C]), out)
     assert_eq(shell.ahead.len(), 0)
     // Nor does the command start, which had not yet.
-    assert_eq((shell.doing(), out.to_str()), (Waiting, "uptime\r\n^C\r\nsquire> "))
+    assert_eq((shell.doing(), out.to_str()), (.Waiting, "uptime\r\n^C\r\nsquire> "))
 }
 
 test "too much typed ahead loses whole lines" {
@@ -514,12 +514,12 @@ test "a shell is over after exit, or when its input ends" {
     let shell = new_shell(false)
     shell.take(bytes("uptime\n"), StrBuilder())
     shell.is_ended = true
-    assert_eq(shell.doing(), Running)
+    assert_eq(shell.doing(), .Running)
     shell.entered = None
-    assert_eq(shell.doing(), Over)
+    assert_eq(shell.doing(), .Over)
     let other = new_shell(true)
     assert_eq(await other.run_line("exit"), [])
-    assert_eq(other.doing(), Over)
+    assert_eq(other.doing(), .Over)
 }
 
 test "every command in STORAGE_COMMANDS is one" {

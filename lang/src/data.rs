@@ -43,7 +43,7 @@
 //! That is a label, not a choice: a reader that expects another record
 //! refuses the file ([`read`]).
 
-use crate::ast::{At, Block, Expr, Holds, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
+use crate::ast::{At, Block, Expr, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, Token, lex};
 use crate::types::Width;
@@ -239,6 +239,8 @@ enum Raw {
     Str(Rc<str>),
     /// A name without quotes.
     Name(Rc<str>),
+    /// An enum's case: `.Fast`.
+    Case(Rc<str>),
     List(Vec<At<Raw>>),
     Braces(Vec<Entry>),
 }
@@ -398,6 +400,10 @@ impl Parser<'_> {
                 }
                 self.nesting -= 1;
                 return Ok(At::new(pos, Raw::List(items)));
+            }
+            Tok::Dot if let Some(Tok::Ident(case)) = self.tokens.get(self.at + 1).map(|t| t.tok.clone()) => {
+                self.at += 1;
+                Raw::Case(case)
             }
             _ => match self.name() {
                 Some(name) => return Ok(At::new(pos, Raw::Name(name))),
@@ -616,9 +622,9 @@ impl Reader<'_> {
                     );
                 };
                 let plain = cases.iter().filter(|(_, held)| matches!(held, Holds::Nothing));
-                let names: Vec<&str> = plain.map(|(case, _)| crate::package::own_name(case)).collect();
+                let names: Vec<String> = plain.map(|(case, _)| format!(".{case}")).collect();
                 match &raw.node {
-                    Raw::Name(case) if names.contains(&&**case) => Value::Case(case.clone()),
+                    Raw::Case(case) if names.contains(&format!(".{case}")) => Value::Case(case.clone()),
                     _ => return self.wrong(raw, field, &format!("one of {}", names.join(", "))),
                 }
             }
@@ -634,6 +640,7 @@ impl Reader<'_> {
             Raw::Char(_) => "a character".into(),
             Raw::Str(_) => "a string".into(),
             Raw::Name(name) => name.to_string(),
+            Raw::Case(name) => format!(".{name}"),
             Raw::List(_) => "a list".into(),
             Raw::Braces(_) => "braces".into(),
         };
@@ -647,6 +654,7 @@ impl Reader<'_> {
             TypeExpr::Named(_, args) => args.first(),
             _ => None,
         };
+        let is_named = |wanted: &str| matches!(ty, TypeExpr::Named(name, _) if **name == *wanted);
         let value = match expr {
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Int(n, _) => Value::Int(*n),
@@ -661,15 +669,17 @@ impl Reader<'_> {
                 let items: Vec<_> = items.iter().map(|i| self.default(i, item, pos)).collect();
                 Value::List(items.into_iter().collect::<Option<_>>()?)
             }
-            Expr::Var(none) if &**none == "None" => Value::Option(None),
-            Expr::Var(case) => Value::Case(crate::package::own_name(case).into()),
+            Expr::Case(none) if is_named("Option") && &*none.name == "None" => Value::Option(None),
+            Expr::Case(case) => Value::Case(case.name.clone()),
             Expr::Call(some, args, _)
-                if let (Expr::Var(some), [arg], Some(held)) = (&some.node, args.given.as_slice(), held)
-                    && &**some == "Some" =>
+                if let (Expr::Case(some), [arg], Some(held)) = (&some.node, args.given.as_slice(), held)
+                    && &*some.name == "Some" =>
             {
                 Value::Option(Some(Box::new(self.default(arg, held, pos)?)))
             }
-            Expr::Record(name, fields, ..) if let Some(def) = self.schema.types.get(name).cloned() => {
+            Expr::Record(Maker::Record(name), fields, ..)
+                if let Some(def) = self.schema.types.get(name).cloned() =>
+            {
                 let TypeBody::Record(types) = &def.body else {
                     unreachable!("only a record is made with braces");
                 };
@@ -782,7 +792,7 @@ mod tests {
         record Rule { pattern: Str }
         record Settings {
             folder: Str
-            level: Level = Low
+            level: Level = .Low
             size: Size = Size { width: 1 }
             ratio: Float = -0.5
             letter: Char = 'x'
@@ -811,7 +821,7 @@ mod tests {
             Value::Float(x) => format!("{x:?}"),
             Value::Char(c) => format!("{c:?}"),
             Value::Str(text) => format!("{text:?}"),
-            Value::Case(name) => name.to_string(),
+            Value::Case(name) => format!(".{name}"),
             Value::Option(None) => "None".into(),
             Value::Option(Some(held)) => format!("Some({})", text(held)),
             Value::List(items) => format!("[{}]", list(items.iter().map(|i| text(i)).collect())),
@@ -836,11 +846,11 @@ mod tests {
     fn a_file_sets_its_schema_s_fields() {
         assert_eq!(
             read_as(TYPES, "folder: \"/a\"").unwrap(),
-            "{folder: \"/a\", level: Low, size: {width: 1, height: 2}, ratio: -0.5, letter: 'x', \
+            "{folder: \"/a\", level: .Low, size: {width: 1, height: 2}, ratio: -0.5, letter: 'x', \
              note: Some(\"none\"), ports: [[1]], skip: [], host: [], rule: []}"
         );
         let file = "// Backups.\n\nschema acme:backup/Settings // these\n\n\
-                    folder: \"/a {{b}}\"\nlevel: High\nsize: {\n    width: 3, height: 4\n}\n\
+                    folder: \"/a {{b}}\"\nlevel: .High\nsize: {\n    width: 3, height: 4\n}\n\
                     ratio: 1.5; letter: 'y'\n";
         // Squire has no `;`, and a data file has none either.
         assert!(read_as(TYPES, file).is_err());
@@ -848,7 +858,7 @@ mod tests {
             + "note: None\nskip \"*.tmp\"\nhost example\nskip \"*.o\" { deep: true }\nhost \"b.c\"\nrule { pattern: \"x\" }\n";
         assert_eq!(
             read_as(TYPES, &file).unwrap(),
-            "{folder: \"/a {b}\", level: High, size: {width: 3, height: 4}, ratio: 1.5, letter: 'y', \
+            "{folder: \"/a {b}\", level: .High, size: {width: 3, height: 4}, ratio: 1.5, letter: 'y', \
              note: None, ports: [[1]], skip: [{deep: false, name: \"*.tmp\"}, \
              {deep: true, name: \"*.o\"}], host: [\"example\", \"b.c\"], rule: [{pattern: \"x\"}]}"
         );
@@ -890,7 +900,7 @@ mod tests {
                     host: \"x\"\nfolder \"/a\"\nratio: 1\nratio: 2.0\nhost a { b: 1 }\nhost\nnote: hi\ncolor: 1";
         assert_eq!(
             read_as(TYPES, file).unwrap_err(),
-            "1:8: level should be one of Low, High, not Medium\n\
+            "1:8: level should be one of .Low, .High, not Medium\n\
              2:16: 256 does not fit in a U8\n\
              2:21: a Size has no field depth: it has width, height\n\
              3:1: this Skip needs the field name\n\

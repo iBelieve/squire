@@ -87,10 +87,10 @@ pub enum Source {
 /// The link as the graph writes it.
 pub fn Wire.text(self) -> Str {
     match self.source {
-        FromKernel => "{self.import_name} <- kernel",
-        FromDevice(device) => "{self.import_name} <- kernel {device}",
-        FromInstance(name) => "{self.import_name} <- {name}",
-        FromNothing => "{self.import_name} <- nothing",
+        .FromKernel => "{self.import_name} <- kernel",
+        .FromDevice(device) => "{self.import_name} <- kernel {device}",
+        .FromInstance(name) => "{self.import_name} <- {name}",
+        .FromNothing => "{self.import_name} <- nothing",
     }
 }
 
@@ -99,7 +99,7 @@ pub fn Wire.text(self) -> Str {
 pub fn Graph.starts(self, component: Str) -> Bool {
     self.steps.iter().any(fn(step) {
         match step.action {
-            Start { component: started, .. } => started == component,
+            .Start { component: started, .. } => started == component,
             _ => false,
         }
     })
@@ -148,12 +148,12 @@ fn Reader.read_link(self, words: List<Str>) -> Result<Nil, Str> {
     }
     let step = self.steps[last]
     match step.action {
-        Start { name, component, links, restart } => {
+        .Start { name, component, links, restart } => {
             let link = self.link(name, words)?
             if links.iter().any(fn(other) { other.import_name == link.import_name }) {
                 return Err("{link.import_name} is linked twice")
             }
-            let start = Start { name: name, component: component, links: links + [link], restart: restart }
+            let start = Action.Start { name: name, component: component, links: links + [link], restart: restart }
             self.steps[last] = Step { line: step.line, action: start }
             Ok(nil)
         }
@@ -171,13 +171,13 @@ fn Reader.link(self, name: Str, words: List<Str>) -> Result<Wire, Str> {
         return Err("{name} cannot be linked to itself")
     }
     let source = if to_device {
-        FromDevice(words[3])
+        Source.FromDevice(words[3])
     } else if words[2] == "kernel" {
-        FromKernel
+        Source.FromKernel
     } else if words[2] == "nothing" {
-        FromNothing
+        Source.FromNothing
     } else {
-        FromInstance(self.instance(words[2])?)
+        Source.FromInstance(self.instance(words[2])?)
     }
     Ok(Wire { import_name: words[0], source: source })
 }
@@ -190,22 +190,22 @@ fn Reader.read_action(self, words: List<Str>) -> Result<Action, Str> {
             return self.read_compose(words[1], words.slice(start: 4, end: n))
         } else if defines && n == 4 {
             self.define_component(words[1])?
-            return Ok(Load { name: words[1], path: words[3] })
+            return Ok(.Load { name: words[1], path: words[3] })
         },
         "instance" => if defines {
             return self.read_instance(name: words[1], component: words[3], words.slice(start: 4, end: n))
         },
         "run" => if n >= 2 {
-            return Ok(Run { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
+            return Ok(.Run { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
         },
         "spawn" => if n >= 2 {
-            return Ok(Spawn { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
+            return Ok(.Spawn { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
         },
         "spawn-with" => if n == 3 {
-            return Ok(SpawnWith { instance: self.instance(words[1])?, path: words[2] })
+            return Ok(.SpawnWith { instance: self.instance(words[1])?, path: words[2] })
         },
         "keep-compiled" => if n == 2 {
-            return Ok(KeepCompiled(self.instance(words[1])?))
+            return Ok(.KeepCompiled(self.instance(words[1])?))
         },
         _ => {}
     }
@@ -220,7 +220,7 @@ fn Reader.read_compose(self, name: Str, parts: List<Str>) -> Result<Action, Str>
         self.component(part)?
     }
     self.define_component(name)?
-    Ok(Compose { name: name, socket: parts[0], plugs: parts.slice(start: 1, end: parts.len()) })
+    Ok(.Compose { name: name, socket: parts[0], plugs: parts.slice(start: 1, end: parts.len()) })
 }
 
 fn Reader.read_instance(self, name: Str, component: Str, options: List<Str>) -> Result<Action, Str> {
@@ -236,7 +236,7 @@ fn Reader.read_instance(self, name: Str, component: Str, options: List<Str>) -> 
         return Err("there is already an instance called {name}")
     }
     self.instances.insert(name)
-    Ok(Start { name: name, component: component, links: [], restart: restart })
+    Ok(.Start { name: name, component: component, links: [], restart: restart })
 }
 
 // Fail unless the component `name` is defined above.
@@ -320,30 +320,30 @@ test "every kind of step" {
         "",
     ])?
     assert_eq(got, [
-        (2, Load { name: "pong", path: "apps/pong.wasm" }),
-        (3, Load { name: "ping", path: "apps/ping.wasm" }),
-        (4, Compose { name: "both", socket: "ping", plugs: ["pong"] }),
-        (6, Start { name: "pong", component: "pong", links: [], restart: false }),
-        (7, Start {
+        (2, .Load { name: "pong", path: "apps/pong.wasm" }),
+        (3, .Load { name: "ping", path: "apps/ping.wasm" }),
+        (4, .Compose { name: "both", socket: "ping", plugs: ["pong"] }),
+        (6, .Start { name: "pong", component: "pong", links: [], restart: false }),
+        (7, .Start {
             name: "ping",
             component: "ping",
             links: [
-                Wire { import_name: "console", source: FromKernel },
-                Wire { import_name: "squire:ping/pong@0.1.0", source: FromInstance("pong") },
-                Wire { import_name: "entropy", source: FromNothing },
+                Wire { import_name: "console", source: .FromKernel },
+                Wire { import_name: "squire:ping/pong@0.1.0", source: .FromInstance("pong") },
+                Wire { import_name: "entropy", source: .FromNothing },
             ],
             restart: false,
         }),
-        (13, Run { instance: "ping", args: ["10", "more"] }),
-        (14, Spawn { instance: "pong", args: ["forever"] }),
-        (15, Start {
+        (13, .Run { instance: "ping", args: ["10", "more"] }),
+        (14, .Spawn { instance: "pong", args: ["forever"] }),
+        (15, .Start {
             name: "uart",
             component: "pong",
-            links: [Wire { import_name: "device", source: FromDevice("uart0") }],
+            links: [Wire { import_name: "device", source: .FromDevice("uart0") }],
             restart: true,
         }),
-        (17, KeepCompiled("pong")),
-        (18, SpawnWith { instance: "pong", path: "system/keys" }),
+        (17, .KeepCompiled("pong")),
+        (18, .SpawnWith { instance: "pong", path: "system/keys" }),
     ])
 }
 
@@ -413,7 +413,7 @@ test "a graph knows which components it starts" {
 test "imports resolve by full or short name" {
     let pong = "squire:ping/pong@0.1.0"
     let imports = ["squire:console/console@0.1.0", pong, "other:ping/pong"]
-    let find = fn(written) { Wire { import_name: written, source: FromKernel }.find_import(imports) }
+    let find = fn(written) { Wire { import_name: written, source: .FromKernel }.find_import(imports) }
     assert_eq(find("console"), Ok(imports[0]))
     assert_eq(find(pong), Ok(pong))
     assert_eq(find("pong"), Err("pong could be {pong} or other:ping/pong: use the full name"))
@@ -421,7 +421,7 @@ test "imports resolve by full or short name" {
 }
 
 test "links show as written" {
-    let sources = [FromKernel, FromDevice("uart"), FromInstance("p"), FromNothing]
+    let sources = [Source.FromKernel, .FromDevice("uart"), .FromInstance("p"), .FromNothing]
     let shown = sources.iter().map(fn(source) { Wire { import_name: "x", source: source }.text() }).to_list()
     assert_eq(shown, ["x <- kernel", "x <- kernel uart", "x <- p", "x <- nothing"])
 }

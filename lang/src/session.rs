@@ -4,7 +4,7 @@ use crate::ast::{Block, StmtKind};
 use crate::builtins::BUILTINS;
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
-use crate::parser::parse;
+use crate::parser::{parse, prelude};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -38,7 +38,7 @@ impl Default for Session {
             prelude: BTreeSet::new(),
             last_error: None,
         };
-        let block = parse(PRELUDE).expect("the prelude parses");
+        let block = prelude();
         let out = session.run(&block, true);
         assert!(
             out.iter().all(|line| !line.contains("error")),
@@ -78,9 +78,10 @@ const HELP: &[&str] = &[
     "  var ys = list(xs); ys.push(1)   any name can read a list (or Bytes, Map, Set), and one that",
     "                                  changes it needs a list of its own: a copy, or take(x.f)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
-    "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  Shape.Circle(1.0)   .Circle(1.0)    a case; its enum can be left out where the type is known",
+    "  match s { .Circle(r) => r * r, .Empty => 0.0 }    must cover every case",
     "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
-    "  match e { Num(n) => n, Add { left, .. } => 0 }    a pattern names fields (records' too);",
+    "  match e { .Num(n) => n, .Add { left, .. } => 0 }    a pattern names fields (records' too);",
     "                                  x: 0 matches one's value, and .. ignores the rest",
     "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
@@ -301,13 +302,7 @@ impl Session {
                     return info.source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
-                    return match info.source {
-                        Some(source) => source.lines().map(String::from).collect(),
-                        None if arg == "Option" => {
-                            vec!["enum Option<T> { Some(T), None } (built in)".into()]
-                        }
-                        None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
-                    };
+                    return info.source.lines().map(String::from).collect();
                 }
                 match (
                     self.checker.globals().get(arg),

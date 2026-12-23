@@ -20,7 +20,7 @@ use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share,
     StmtKind, Target, UnOp,
 };
-use crate::check::{built_in_case, collection, map_types, type_key};
+use crate::check::{collection, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -1905,6 +1905,10 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
+            Expr::Case(case) => {
+                let ty = self.ty(c, e);
+                self.case(c, &case.name, &ty, None)?;
+            }
             Expr::Record(name, fields, base, filled) => {
                 let ty = self.ty(c, e);
                 // A case's fields come after its tag.
@@ -1912,7 +1916,7 @@ impl FnGen {
                     Lowered::Record { ty, fields } => (ty, fields, None),
                     Lowered::Enum { cases, .. } => {
                         note(|| "expr case with fields".into());
-                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        let (tag, st, fields) = case_fields(&ty, cases, name.own())?;
                         (st, fields, Some(tag))
                     }
                     _ => return Err(format!("{name} is not a record")),
@@ -2203,9 +2207,6 @@ impl FnGen {
             self.emit(I::GlobalGet(global));
             return Ok(());
         }
-        if c.checker.case_type(name).is_some() {
-            return self.case(c, name, ty, None);
-        }
         let _ = self.top;
         Err(format!("{name} is not defined"))
     }
@@ -2381,6 +2382,10 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &At<Expr>, args: &[&At<Expr>]) -> Gen {
+        if let Expr::Case(case) = &callee.node {
+            let ty = self.ty(c, e);
+            return self.case(c, &case.name, &ty, args.first().copied());
+        }
         if let Expr::Var(name) = &callee.node
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2393,10 +2398,6 @@ impl FnGen {
             if !is_local && !is_global_var {
                 if c.fns.contains_key(name) {
                     return self.call_global(c, e, name, None, args);
-                }
-                if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
-                    let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first().copied());
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2731,7 +2732,7 @@ impl FnGen {
                 };
                 let tag = cases
                     .iter()
-                    .position(|(n, _)| n == name)
+                    .position(|(n, _)| *n == name.name)
                     .ok_or_else(|| format!("{ty} has no case {name}"))?;
                 self.emit(I::LocalGet(s));
                 self.emit(I::StructGet {
@@ -2761,7 +2762,7 @@ impl FnGen {
                 }
                 Lowered::Enum { base, cases } => {
                     note(|| "pattern case with fields".into());
-                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    let (tag, st, fields) = case_fields(ty, cases, pattern.name.own())?;
                     self.emit(I::LocalGet(s));
                     self.emit(I::StructGet {
                         struct_type_index: base,
@@ -3398,11 +3399,11 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,
-        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, p.name.own())?.2,
         (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
             let held = cases
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| *n == name.name)
                 .and_then(|(_, body)| body.as_ref());
             let held = held
                 .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?

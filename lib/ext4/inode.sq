@@ -35,7 +35,7 @@ pub record Inode {
 }
 
 pub fn Inode.is_folder(self) -> Bool {
-    self.kind == Folder
+    self.kind == .Folder
 }
 
 /// The part of an inode on the disk that all of them have: the fields this
@@ -115,10 +115,10 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
     Ok(Inode {
         number: number,
         kind: match mode >> 12 {
-            0x8 => File,
-            0x4 => Folder,
-            0xa => Link,
-            _ => Special,
+            0x8 => .File,
+            0x4 => .Folder,
+            0xa => .Link,
+            _ => .Special,
         },
         mode: mode & 0xfff,
         owner: int(base.owner_low) | int(base.owner_high) << 16,
@@ -209,7 +209,7 @@ test "times go on after 2038, and before 1970" {
     let raw = new_inode(false, mode: 0x1a4, now: 5_000_000_000, size: 256, bytes(60))?
     let file = Inode.parse(12, raw, 4096)?
     assert_eq(file.modified, 5_000_000_000)
-    assert_eq(file.kind, File)
+    assert_eq(file.kind, .File)
     assert_eq(file.mode, 0x1a4)
     let older = Inode.parse(12, stamp(bytes(raw), -5, true)?, 4096)?
     assert_eq(older.modified, -5)

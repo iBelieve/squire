@@ -186,7 +186,7 @@ fn a_command_shows_its_output_and_how_it_ended() {
     assert_eq!(server.take_requests(), [(0, command("ls /", false))]);
     // More than fits in SSH's window at once.
     let text = "a line of what it shows\n".repeat(5000);
-    server.show(0, &text);
+    server.show(0, text.as_bytes());
     server.finish(0, 3);
     talk(&mut client, &mut server).unwrap();
     assert!(client.seen == text.as_bytes(), "{} bytes", client.seen.len());
@@ -199,7 +199,7 @@ fn a_command_shows_its_output_and_how_it_ended() {
 fn a_terminal_goes_both_ways() {
     let (mut client, mut server) = logged_in(Ask::Terminal);
     assert_eq!(server.take_requests(), [(0, Request::Terminal)]);
-    server.show(0, "Files> ");
+    server.show(0, b"Files> ");
     talk(&mut client, &mut server).unwrap();
     assert_eq!(client.seen, b"Files> ");
     client.type_(b"ls\r");
@@ -239,7 +239,7 @@ fn a_script_ends_with_its_input() {
     assert!(server.is_input_over(0));
     assert!(!server.is_closed(0));
     assert_eq!(server.take_input(0), b"ls\nps\n");
-    server.show(0, "nothing\n");
+    server.show(0, b"nothing\n");
     server.finish(0, 0);
     talk(&mut client, &mut server).unwrap();
     assert_eq!(
@@ -292,9 +292,31 @@ fn a_client_may_offer_only_so_many_keys() {
 }
 
 #[test]
-fn there_are_no_subsystems() {
+fn the_only_subsystem_is_sftp() {
     let (_, mut server) = logged_in(Ask::Subsystem("sftp"));
+    assert_eq!(server.take_requests(), [(0, Request::Files)]);
+    let (_, mut server) = logged_in(Ask::Subsystem("netconf"));
     assert_eq!(server.take_requests(), []);
+}
+
+#[test]
+fn files_can_come_faster_than_they_are_saved() {
+    for (ask, max) in [(Ask::Subsystem("sftp"), MAX_FILES_INPUT), (Ask::Shell, MAX_INPUT)] {
+        let (mut client, mut server) = logged_in(ask);
+        let mut sent = 0;
+        let error = loop {
+            let session = client.session.as_ref().unwrap();
+            match client.runner.write_channel(session, ChanData::Normal, &[0; 8192]) {
+                Ok(count) => sent += count,
+                Err(e) => assert!(is_busy(&e)),
+            }
+            if let Err(e) = talk(&mut client, &mut server) {
+                break e;
+            }
+        };
+        assert_eq!(error, "its input is too long");
+        assert!(sent > max && sent <= max + 8192, "{sent} bytes");
+    }
 }
 
 #[test]

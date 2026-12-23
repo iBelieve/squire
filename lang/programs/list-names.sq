@@ -155,8 +155,8 @@ enum Tree {
 }
 fn Tree.numbers(self) -> List<Int> {
     match self {
-        Leaf(xs) => xs,
-        Node(trees) => {
+        .Leaf(xs) => xs,
+        .Node(trees) => {
             var out = []
             for tree in trees {
                 for x in tree.numbers() {
@@ -167,8 +167,8 @@ fn Tree.numbers(self) -> List<Int> {
         },
     }
 }
-let leaf = Leaf([1, 2])
-let tree = Node([leaf, Leaf([3])])
+let leaf = Tree.Leaf([1, 2])
+let tree = Tree.Node([leaf, .Leaf([3])])
 var numbers = leaf.numbers()
 numbers.push(9)
 var all = tree.numbers()
