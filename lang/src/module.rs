@@ -504,15 +504,6 @@ impl std::fmt::Display for Package {
     }
 }
 
-/// A `package` line's text after `package `.
-fn package_line(text: &str, line: usize) -> Result<Package, String> {
-    parse_package(text, line).map_err(|why| {
-        format!(
-            "syntax error: line {line}: {why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"
-        )
-    })
-}
-
 /// A package's name and version, `squire:todo@0.1.0`, on line `line`; or
 /// why `text` is not that.
 pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
@@ -589,151 +580,10 @@ fn wit_word(s: &str) -> bool {
 }
 
 /// The WIT name of the interface Squire calls `name` (`WallClock`:
-/// `wall-clock`), if `name` is one Squire could call an interface.
-fn interface_wit_name(name: &str) -> Option<String> {
-    if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    let wit = crate::export::wit_name(name).ok()?;
-    let wit = wit.trim_start_matches('%').to_string();
-    (type_name(&wit) == name).then_some(wit)
-}
-
-/// The names between the braces of a `use` line. A comma can follow the
-/// last one.
-fn listed(names: &str) -> Vec<&str> {
-    let names = names.trim();
-    let names = names.strip_suffix(',').unwrap_or(names);
-    names.split(',').map(str::trim).collect()
-}
-
-/// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
-/// WallClock}`, with any `as Name` and `for "id"` after it: what `use`
-/// lines and `provide squire:hw/Rng { ... }` blocks name. `bad` makes the
-/// error for what is wrong.
-pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) -> Result<Use, String> {
-    let text = text.trim();
-    let Some((package, rest)) = text.split_once('/') else {
-        return Err(bad("no interface after the package"));
-    };
-    let package = package.trim();
-    match package.split_once(':') {
-        Some((ns, name)) if wit_word(ns) && wit_word(name) => {}
-        _ => return Err(bad(&format!("`{package}` is not a package name"))),
-    }
-    // The interfaces, then a version, an alias and an ID, in that order.
-    let (names, rest) = match rest.strip_prefix('{') {
-        Some(list) => {
-            let Some((names, rest)) = list.split_once('}') else {
-                return Err(bad("no } after the interfaces"));
-            };
-            (listed(names), rest)
-        }
-        None => {
-            let end = rest.find(['@', ' ']).unwrap_or(rest.len());
-            (vec![&rest[..end]], &rest[end..])
-        }
-    };
-    let mut rest = rest.trim_start();
-    let mut version = None;
-    if let Some(v) = rest.strip_prefix('@') {
-        let end = v.find(' ').unwrap_or(v.len());
-        let ver = &v[..end];
-        if ver.is_empty()
-            || !ver
-                .split('.')
-                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            || ver.split('.').count() > 3
-        {
-            return Err(bad(&format!("`{ver}` is not a version")));
-        }
-        version = Some(ver.to_string());
-        rest = v[end..].trim_start();
-    }
-    let mut alias = None;
-    if let Some(a) = rest.strip_prefix("as ") {
-        let a = a.trim_start();
-        let (a, after) = a.split_once(' ').unwrap_or((a, ""));
-        if !a.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            || !a.chars().all(|c| c.is_ascii_alphanumeric())
-        {
-            return Err(bad(&format!(
-                "`{a}` cannot name the interface: it is a type, so Capitalized"
-            )));
-        }
-        if names.len() != 1 {
-            return Err(bad("`as` names one interface, not a list"));
-        }
-        alias = Some(a.to_string());
-        rest = after.trim_start();
-    }
-    let mut external_id = None;
-    if let Some(id) = rest.strip_prefix("for ") {
-        let id = id.trim();
-        let Some(id) = id
-            .strip_prefix('"')
-            .and_then(|id| id.strip_suffix('"'))
-            .filter(|id| {
-                !id.is_empty()
-                    && id
-                        .chars()
-                        .all(|c| (c.is_ascii_graphic() || c == ' ') && !matches!(c, '"' | '\\'))
-            })
-        else {
-            return Err(bad(&format!(
-                "`for` takes an ID in quotes, like `for \"virtio:rng\"`, not `{id}`"
-            )));
-        };
-        if names.len() != 1 {
-            return Err(bad(
-                "`for` says what one interface is for, not a list: give that interface a use line of its own",
-            ));
-        }
-        external_id = Some(id.to_string());
-        rest = "";
-    }
-    if !rest.is_empty() {
-        return Err(bad(&format!("`{rest}` is not part of it")));
-    }
-    let mut interfaces = Vec::new();
-    for name in names {
-        let Some(wit) = interface_wit_name(name) else {
-            let hint = match wit_word(name) {
-                true => format!(
-                    "`{name}` is how WIT writes it: name the interface as Squire code calls it, {}",
-                    type_name(name)
-                ),
-                false => format!("`{name}` is not an interface's name"),
-            };
-            return Err(bad(&hint));
-        };
-        interfaces.push((wit, alias.clone()));
-    }
-    Ok(Use {
-        package: package.to_string(),
-        version,
-        interfaces,
-        external_id,
-        optional: false,
-        line,
-    })
-}
-
-/// One `use` line's text after `use `.
-fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    let bad = |why: &str| {
-        format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
-        )
-    };
-    let Some(path) = text.trim_start().strip_prefix("optional ") else {
-        return parse_path(text, line, &bad);
-    };
-    Ok(Use {
-        optional: true,
-        ..parse_path(path, line, &bad)?
-    })
+/// `wall-clock`).
+pub fn interface_name(name: &str) -> String {
+    let wit = crate::export::wit_name(name).expect("the parser refuses names WIT cannot have");
+    wit.trim_start_matches('%').to_string()
 }
 
 /// A `use` line that names items of a module or library (see
@@ -758,255 +608,6 @@ impl ModuleUse {
     /// The module or library, as the line writes it.
     pub fn from(&self) -> String {
         format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
-    }
-}
-
-/// Whether `s` can be an item's name: a word, capitalized or not.
-fn item_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_keyword(s)
-}
-
-/// The text after `use `, for a line that names items of a module.
-fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, String> {
-    let bad = |why: String| {
-        Err(format!(
-            "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
-        ))
-    };
-    if text.starts_with("optional ") {
-        return bad("only an interface of another component can be optional".into());
-    }
-    let (path, items) = match text.split_once('{') {
-        Some((path, list)) => {
-            let Some((items, rest)) = list.split_once('}') else {
-                return bad("no } after the items".into());
-            };
-            if !rest.trim().is_empty() {
-                return bad(format!("`{}` is not part of it", rest.trim()));
-            }
-            let Some(path) = path.strip_suffix('/') else {
-                return bad("no / before {".into());
-            };
-            (path, items)
-        }
-        None => {
-            let whole = text.split(' ').next().unwrap_or_default();
-            let Some((path, _)) = whole.rsplit_once('/') else {
-                return bad(format!("`{whole}` has no item, only a module"));
-            };
-            (path, &text[path.len() + 1..])
-        }
-    };
-    let (own, path) = match path.split_once('/') {
-        Some(("@", path)) => (true, path),
-        None if path == "@" => {
-            return bad(format!("`{text}` names no module"));
-        }
-        _ => (false, path),
-    };
-    let path: Vec<String> = path.split('/').map(String::from).collect();
-    if let Some(part) = path.iter().find(|p| !crate::package::module_name(p)) {
-        return bad(format!("`{part}` is not a module's name"));
-    }
-    let capital = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
-    let mut named = Vec::new();
-    for item in listed(items) {
-        let (name, alias) = match item.split_once(" as ") {
-            Some((name, alias)) => (name.trim(), Some(alias.trim())),
-            None => (item, None),
-        };
-        if let Some(wrong) = [Some(name), alias].into_iter().flatten().find(|n| !item_name(n)) {
-            return bad(format!("`{wrong}` is not an item's name"));
-        }
-        if let Some(alias) = alias
-            && capital(alias) != capital(name)
-        {
-            return bad(format!(
-                "{alias} cannot stand for {name}: a type is Capitalized, and nothing else is"
-            ));
-        }
-        if let Some(alias) = alias
-            && crate::builtins::find(alias).is_some()
-        {
-            return bad(format!("{alias} is built in: pick another name"));
-        }
-        named.push((name.to_string(), alias.map(String::from)));
-    }
-    Ok(ModuleUse {
-        own,
-        path,
-        items: named,
-        public,
-        line,
-    })
-}
-
-/// A file's header lines, read, and its code.
-pub struct FileHeader {
-    pub header: Header,
-    /// Its `use` lines that name items of modules.
-    pub modules: Vec<ModuleUse>,
-    /// The file with the header lines blanked, so that line numbers stay
-    /// the same.
-    pub code: String,
-}
-
-/// What a Squire file's first lines say it is ([`Header`]), and the file
-/// with those lines blanked, so that line numbers stay the same. Comments
-/// and blank lines may come before and between them.
-pub fn header(source: &str) -> Result<(Header, String), String> {
-    let source = Source::from(source);
-    let header = source.header()?;
-    Ok((header, source.root_code()?))
-}
-
-/// [`header`], for a file whose first line is number `base` + 1 in its
-/// package.
-pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
-    let mut modules = Vec::new();
-    let mut out = String::with_capacity(source.len());
-    let mut header = Header::Program;
-    let mut rest_at = source.len();
-    let mut offset = 0;
-    let mut next = base;
-    while offset < source.len() {
-        let index = next;
-        let first = source[offset..].split_inclusive('\n').next().unwrap_or_default();
-        // A `use` line's list can go on over more lines.
-        let list = use_list(&source[offset..]);
-        let line = match &list {
-            Some((_, len)) => &source[offset..offset + len],
-            None => first,
-        };
-        next += line.split_inclusive('\n').count();
-        let trimmed = list.as_ref().map_or(line, |(joined, _)| joined).trim();
-        let blank = |out: &mut String| out.extend(line.chars().filter(|&c| c == '\n'));
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            out.push_str(line);
-        } else if let Some(world) = trimmed
-            .strip_prefix("world ")
-            .map(str::trim)
-            .filter(|w| w.contains(':'))
-        {
-            match header {
-                Header::Program => header = Header::World(world.to_string()),
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names one world",
-                        index + 1
-                    ));
-                }
-                Header::Uses(_) | Header::Package(..) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
-                        index + 1
-                    ));
-                }
-            }
-            blank(&mut out);
-        } else if let Some(text) = trimmed.strip_prefix("package ") {
-            let package = package_line(text, index + 1)?;
-            header = match header {
-                Header::Program => Header::Package(package, Vec::new()),
-                Header::Uses(uses) => Header::Package(package, uses),
-                Header::Package(..) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file is in one package",
-                        index + 1
-                    ));
-                }
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or a package, not both",
-                        index + 1
-                    ));
-                }
-            };
-            blank(&mut out);
-        } else if let Some((public, text)) = module_use(trimmed) {
-            modules.push(parse_module_use(text, public, index + 1)?);
-            blank(&mut out);
-        } else if let Some(text) = trimmed.strip_prefix("use ") {
-            let one = parse_use(text, index + 1)?;
-            match &mut header {
-                Header::Program => header = Header::Uses(vec![one]),
-                Header::Uses(uses) | Header::Package(_, uses) => uses.push(one),
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
-                        index + 1
-                    ));
-                }
-            }
-            blank(&mut out);
-        } else {
-            rest_at = offset;
-            break;
-        }
-        offset += line.len();
-    }
-    out.push_str(&source[rest_at.min(source.len())..]);
-    Ok(FileHeader {
-        header,
-        modules,
-        code: out,
-    })
-}
-
-/// The `use` line that `source` starts with, if its list goes on over more
-/// lines, up to the line with the `}`: as one line without its comments,
-/// and how many bytes of `source` it takes.
-fn use_list(source: &str) -> Option<(String, usize)> {
-    let mut lines = source.split_inclusive('\n');
-    let code = |line: &str| line.split("//").next().unwrap_or_default().trim().to_string();
-    let first = lines.next()?;
-    let mut joined = code(first);
-    let start = joined.strip_prefix("pub ").unwrap_or(&joined).trim_start();
-    let (path, names) = start.strip_prefix("use ")?.split_once('{')?;
-    // An ID in quotes (`for "a{b"`) is no list.
-    if path.contains('"') || names.contains('}') {
-        return None;
-    }
-    let mut len = first.len();
-    for line in lines {
-        len += line.len();
-        let line = code(line);
-        let names = line.split('}').next().unwrap_or_default();
-        // Not a list of names: the list has no end, and this is code.
-        if names.contains(['{', '(', '=', ':', '"']) {
-            return None;
-        }
-        joined.push(' ');
-        joined.push_str(&line);
-        if line.contains('}') {
-            return Some((joined, len));
-        }
-    }
-    None
-}
-
-/// The path of a `use` line that names items of a module, and whether it
-/// is a `pub use`. (A WIT interface's path has a colon.)
-fn module_use(line: &str) -> Option<(bool, &str)> {
-    let (public, text) = match line.strip_prefix("pub ") {
-        Some(rest) => (true, rest.trim_start().strip_prefix("use ")?),
-        None => (false, line.strip_prefix("use ")?),
-    };
-    let text = text.split("//").next().unwrap_or_default().trim();
-    (!text.contains(':')).then_some((public, text))
-}
-
-/// The world a Squire file names on its first line (`world
-/// squire:console/app`), and the file with that line blanked, so that line
-/// numbers stay the same. Comments and blank lines may come first.
-pub fn world_of(source: &str) -> Result<(String, String), String> {
-    match header(source)? {
-        (Header::World(world), rest) => Ok((world, rest)),
-        _ => {
-            Err("a Squire module starts with the world it implements, like `world squire:console/app`".into())
-        }
     }
 }
 
@@ -1844,18 +1445,9 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
         .source
         .read(&desc.world_names())
         .map_err(Wrong::diagnostics)?;
-    let shifts = read.shifts;
     let mut checker = Checker::default();
     let checked = check_world_in(desc, &mut checker, true);
-    let todos = || -> Vec<Diagnostic> {
-        crate::diag::with_todos(Vec::new(), &checker)
-            .into_iter()
-            .map(|mut d| {
-                d.col = crate::export::unshift(&shifts, d.line, d.col);
-                d
-            })
-            .collect()
-    };
+    let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
         Ok(mut checked) => {
             let program = checked.blocks.pop().expect("the file's own code");
@@ -2229,7 +1821,6 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     let Read {
         header,
         block: mut file,
-        shifts,
         mut private,
         fakes,
         ..
@@ -2237,11 +1828,6 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         true => Found::All(wrong.diagnostics()),
         false => Found::Message(wrong.message()),
     })?;
-    // An error's place in the file, as the person sees it.
-    let placed = |mut d: Diagnostic| {
-        d.col = crate::export::unshift(&shifts, d.line, d.col);
-        d
-    };
     if header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
@@ -2250,7 +1836,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         wrong.sort_by_key(|(pos, _)| *pos);
         let found = wrong
             .into_iter()
-            .map(|(pos, message)| placed(Diagnostic::new(DiagKind::Type, pos, message)));
+            .map(|(pos, message)| Diagnostic::new(DiagKind::Type, pos, message));
         let found: Vec<Diagnostic> = found.collect();
         match all {
             _ if found.is_empty() => Ok(()),
@@ -2269,7 +1855,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         // The imports' code uses types the fakes define, and the fakes'
         // types those of the imports, so they are checked together. And a
         // stream can end with an error of a type the file defines.
-        let (imports, _) = crate::parser::parse_file(&preamble, IMPORTS_LINE, false).map_err(|e| {
+        let imports = crate::parser::parse_at(&preamble, IMPORTS_LINE).map_err(|e| {
             Found::Message(format!(
                 "syntax error in the code for the world's imports: {e}\n{preamble}"
             ))
@@ -2305,9 +1891,9 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         // Its `?` on an Err fails the start.
         checker.top_fails = what.is_empty();
         let checked = match what {
-            "" if all => checker.check_program_all(&block).map_err(|errors| {
-                Found::All(errors.iter().map(|e| placed(Diagnostic::type_error(e))).collect())
-            }),
+            "" if all => checker
+                .check_program_all(&block)
+                .map_err(|errors| Found::All(errors.iter().map(Diagnostic::type_error).collect())),
             "" => checker
                 .check_program(&block)
                 .map_err(|e| Found::Message(format!("type error: {e}"))),
@@ -2648,59 +2234,12 @@ fn all() -> List<Item> { swap(); list(items) }",
     }
 
     #[test]
-    fn a_use_line_s_list_can_go_on_over_more_lines() {
-        let names = |source: &str| {
-            let file = file_header(source, 0).unwrap();
-            let uses = file.header.uses().iter();
-            let interfaces = uses.map(|u| {
-                let names: Vec<&str> = u.interfaces.iter().map(|(name, _)| &**name).collect();
-                format!("{} {:?} {}", names.join(" "), u.version, u.line)
-            });
-            let items = file.modules.iter().map(|m| {
-                let names: Vec<&str> = m.items.iter().map(|(name, _)| &**name).collect();
-                format!("{} {}", names.join(" "), m.line)
-            });
-            (interfaces.chain(items).collect::<Vec<_>>(), file.code)
-        };
-        // Its other lines are blanked too, so that code keeps its line.
-        assert_eq!(
-            names(
-                "use a:b/{ // two\n    Timer, // {one}\n\n    // and\n    WallClock,\n}@0.1\npub use @/x/{\n    f,\n    g as h, T }\nuse @/y/{A, b,}\nlet x = 1\n"
-            ),
-            (
-                vec![
-                    "timer wall-clock Some(\"0.1\") 1".to_string(),
-                    "f g T 7".to_string(),
-                    "A b 10".to_string()
-                ],
-                "\n\n\n\n\n\n\n\n\n\nlet x = 1\n".to_string()
-            )
-        );
-        for (source, want) in [
-            ("use @/x/{\n    f,\n    g\nfn h() { }\n", "no } after the items"),
-            ("use a:b/{\n    C,\nlet x = 1\n", "no } after the interfaces"),
-            ("use @/x/{\n    f", "no } after the items"),
-            ("use @/x/{\n    f\n    g\n}\n", "`f g` is not an item's name"),
-            ("use @/x/{\n    f,,\n}\n", "`` is not an item's name"),
-            ("use @/x/{\n}\n", "`` is not an item's name"),
-        ] {
-            let got = file_header(source, 4).err().unwrap();
-            assert!(
-                got.starts_with("syntax error: line 5: ") && got.contains(want),
-                "{source}: {got}"
-            );
-        }
-        // An ID is no list.
-        assert_eq!(names("use a:b/C for \"x{\"\n}\n").1, "\n}\n");
-    }
-
-    #[test]
     fn use_lines_are_a_file_s_header() {
-        let (head, rest) = header(
+        let header = |source: &str| Source::from(source).header();
+        let head = header(
             "// An app.\nuse squire:todo/Todos\n\nuse squire:clock/{Timer, WallClock}@0.1\nuse a:b/C@1.2.3 as Thing\nfn run() {}\n",
         )
         .unwrap();
-        assert_eq!(rest, "// An app.\n\n\n\n\nfn run() {}\n");
         let Header::Uses(uses) = head else {
             panic!("{head:?}")
         };
@@ -2724,7 +2263,7 @@ fn all() -> List<Item> { swap(); list(items) }",
                 (s("a:b"), Some(s("1.2.3")), s("c"), Some(s("Thing")), 5),
             ]
         );
-        assert_eq!(header("let x = 1\n").unwrap().0, Header::Program);
+        assert_eq!(header("let x = 1\n").unwrap(), Header::Program);
         for bad in [
             "use squire:todo\n",
             "use squire:todo/Todos@x\n",
@@ -2751,7 +2290,7 @@ fn all() -> List<Item> { swap(); list(items) }",
             ("use a:b/C for \"virtio:rng\"\n", None),
             ("use a:b/C@0.1 as  D  for \"virtio:rng\"\n", Some("D")),
         ] {
-            let Header::Uses(uses) = header(line).unwrap().0 else {
+            let Header::Uses(uses) = header(line).unwrap() else {
                 panic!("{line:?}")
             };
             assert_eq!(uses[0].external_id.as_deref(), Some("virtio:rng"), "{line:?}");
@@ -2763,12 +2302,53 @@ fn all() -> List<Item> { swap(); list(items) }",
     }
 
     #[test]
+    fn a_use_line_s_list_can_go_on_over_more_lines() {
+        let source = "use a:b/{ // two\n    Timer, // {one}\n\n    // and\n    WallClock,\n}@0.1\nuse a:b/C\nfn f() {}\n";
+        let header = Source::from(source).header().unwrap();
+        let shown: Vec<String> = header
+            .uses()
+            .iter()
+            .map(|u| {
+                let names: Vec<&str> = u.interfaces.iter().map(|(name, _)| &**name).collect();
+                format!("{} {:?} {}", names.join(" "), u.version, u.line)
+            })
+            .collect();
+        assert_eq!(shown, ["timer wall-clock Some(\"0.1\") 1", "c None 7"]);
+        for bad in [
+            "use a:b/{\n    C,\nlet x = 1\n",
+            "use a:b/{\n    C,,\n}\n",
+            "use a:b/{\n}\n",
+        ] {
+            assert!(Source::from(bad).header().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_block_s_docs_and_resources_are_only_its_own() {
+        let exports = |code: &str| {
+            let source = Source::from(format!("package a:b@0.1.0\n{code}"));
+            source.read(&HashSet::new()).map_err(Wrong::message)
+        };
+        // What a class holds is its own, so what is said of it is too, also
+        // where a method has the name.
+        let read = exports(
+            "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        // A use line is no code that uses a contract's resource.
+        exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
+            .unwrap();
+    }
+
+    #[test]
     fn wit_names_become_squire_names() {
         assert_eq!(type_name("wall-clock"), "WallClock");
         assert_eq!(value_name("wait-for").unwrap(), "wait_for");
         assert!(value_name("match").is_err());
-        let (world, rest) = world_of("// hi\n\nworld a:b/c\nfn x() {}\n").unwrap();
-        assert_eq!(world, "a:b/c");
-        assert_eq!(rest, "// hi\n\n\nfn x() {}\n");
+        let world = Source::from("// hi\n\nworld a:b/c\nfn x() {}\n")
+            .header()
+            .unwrap();
+        assert_eq!(world, Header::World("a:b/c".into()));
     }
 }

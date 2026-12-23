@@ -3,7 +3,7 @@
 //! knows of tokens, which it needs where it reads what is no program yet (a
 //! package's `provide` blocks, a data file). The parser has them inside.
 
-use crate::front::{self, Encoded};
+use crate::front::{self, Reader};
 use std::fmt;
 use std::rc::Rc;
 
@@ -32,11 +32,10 @@ pub enum Tok {
     Impl,
     /// `pub`: before what a module lets others use (`crate::package`).
     Pub,
-    /// `use`: only in a file's first lines (`crate::module::header`),
-    /// which take it out before the parser sees the file.
+    /// `use`: only in a file's first lines.
     Use,
     /// `provide` and `interface`: a top-level block of a package file
-    /// (`crate::export`, which takes them out before the parser sees it).
+    /// (`crate::export`).
     Provide,
     Interface,
     Match,
@@ -100,6 +99,8 @@ pub enum Tok {
     Bang,
     AndAnd,
     OrOr,
+    /// Only in a file\'s first lines (`use @/url/Url`).
+    At,
     Newline,
     Eof,
 }
@@ -200,6 +201,7 @@ words! {
     "!" => Bang,
     "&&" => AndAnd,
     "||" => OrOr,
+    "@" => At,
 }
 
 impl fmt::Display for Tok {
@@ -306,12 +308,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
 
 /// [`lex`], with `source`'s first line being number `line`.
 pub fn lex_from(source: &str, line: u32) -> Result<Vec<Token>, SyntaxError> {
-    let mut given = front::lex(source, line)?;
+    let given = front::lex(source, line)?;
+    let mut given = given.reader(source);
     given.list(|given| token(given, source)).into_iter().collect()
 }
 
 /// The next token of those `given` for `source`.
-fn token(given: &mut Encoded, source: &str) -> Result<Token, SyntaxError> {
+fn token(given: &mut Reader, source: &str) -> Result<Token, SyntaxError> {
     let Pos { line, col } = given.pos();
     let (pos, end) = (given.number() as usize, given.number() as usize);
     let tok = match given.number() {
@@ -334,7 +337,7 @@ fn token(given: &mut Encoded, source: &str) -> Result<Token, SyntaxError> {
     Ok(Token { tok, pos, line, col })
 }
 
-fn piece(given: &mut Encoded) -> Piece {
+fn piece(given: &mut Reader) -> Piece {
     match given.flag() {
         false => Piece::Text(given.text()),
         true => {
