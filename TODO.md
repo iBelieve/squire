@@ -129,6 +129,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
 - Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
 - Correct a real-time clock that is wrong. A machine that has one never asks a time server.
+- Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
+- Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
