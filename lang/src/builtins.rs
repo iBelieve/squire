@@ -51,7 +51,7 @@ pub enum Does {
     Runs,
     /// It prints.
     Prints,
-    /// It lets other tasks run.
+    /// It lets other code run: other tasks, or what writes a Stream.
     Waits,
 }
 
@@ -806,6 +806,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__written",
         walks: false,
         method: false,
+        effect: Does::Waits,
         compile: stream::written,
         doc: "__written(w) -> Bool  run the Stream's writer w until it yields (true) or ends",
         check: |c, args| {
@@ -820,6 +821,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__item",
         walks: false,
         method: false,
+        effect: Does::Nothing,
         compile: stream::given,
         doc: "__item(w) -> T      what the writer w yielded",
         check: |c, args| {
@@ -833,6 +835,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__outcome",
         walks: false,
         method: false,
+        effect: Does::Nothing,
         compile: stream::given,
         doc: "__outcome(w) -> Result<Nil, E>  how the writer w, which ended, did",
         check: |c, args| {
@@ -846,6 +849,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__stop",
         walks: false,
         method: false,
+        effect: Does::Waits,
         compile: stream::stop,
         doc: "__stop(w)           end the writer w at the yield where it waits",
         check: |c, args| {
