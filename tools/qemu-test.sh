@@ -309,13 +309,13 @@ shell_typist() {
     printf 'fn fib(n: Int) -> Int {\r'
     printf '  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\r'
     printf '}\r'
-    wait_for_line "fib : fn(Int) -> Int" || return 0
+    wait_for_line "fib : fn(Int) -> Int, pure" || return 0
     printf '[1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()\r'
     wait_for_line "[89, 144, 233] : List<Int>" || return 0
     printf 'fib("x")\r'
     wait_for_line "type error: argument 1 of fib should be Int, not Str" || return 0
     printf 'fn deep(n: Int) -> Int { 1 + deep(n + 1) }\r'
-    wait_for_line "deep : fn(Int) -> Int" || return 0
+    wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
     # A small address book: a record, an Option instead of nil, a match.
@@ -330,7 +330,7 @@ shell_typist() {
     printf 'record Udp { src: U16, dst: U16, len: U16 }\r'
     wait_for_line "record Udp" || return 0
     printf 'fn udp(b: Bytes) -> Udp { Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4) } }\r'
-    wait_for_line "udp : fn(Bytes) -> Udp" || return 0
+    wait_for_line "udp : fn(Bytes) -> Udp, pure" || return 0
     printf 'udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08]))\r'
     wait_for_line "Udp { src: 12345, dst: 53, len: 8 } : Udp" || return 0
     printf 'u8(255) + 1\r'
@@ -341,20 +341,20 @@ shell_typist() {
     printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
     wait_for_line "impl Hi for P" || return 0
     printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.hi() }).to_list().join(", ") }\r'
-    wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are" || return 0
     printf 'his(ps)\r'
     wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf 'class C { var n: Int }\r'
     wait_for_line "class C" || return 0
     printf 'fn C.up(self) { self.n += 1 }\r'
-    wait_for_line "C.up : fn(C)" || return 0
+    wait_for_line "C.up : fn(C), not pure" || return 0
     printf 'let c = C { n: 1 }; c.up(); c.n\r'
     wait_for_line "2 : Int" || return 0
     # A resource: its drop method runs when its owner's block ends.
     printf 'resource R { n: Int }\r'
     wait_for_line "resource R" || return 0
     printf 'fn R.drop(self) { print("bye {self.n}") }\r'
-    wait_for_line "R.drop : fn(R)" || return 0
+    wait_for_line "R.drop : fn(R), not pure" || return 0
     printf '{ let r = R { n: 7 }; r.n + 1 }\r'
     wait_for_line "bye 7" || return 0
     wait_for_line "8 : Int" || return 0
@@ -612,7 +612,7 @@ expected_boot=(
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
-    "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress"
+    "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress, timer <- kernel"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
@@ -624,7 +624,7 @@ expected_boot=(
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
-    "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress"
+    "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
@@ -671,21 +671,21 @@ expected_shell=(
     "todo: there is no item 7"
     # the Squire language's REPL
     "Squire language. :help for help, :quit to go back to the shell."
-    "fib : fn(Int) -> Int"
+    "fib : fn(Int) -> Int, pure"
     "[89, 144, 233] : List<Int>"
     "type error: argument 1 of fib should be Int, not Str"
-    "deep : fn(Int) -> Int"
+    "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
     "record Udp"
-    "udp : fn(Bytes) -> Udp"
+    "udp : fn(Bytes) -> Udp, pure"
     "Udp { src: 12345, dst: 53, len: 8 } : Udp"
     "error: U8 overflow in +"
     "trait Hi"
     "impl Hi for P"
-    "his : fn<T: Hi>(List<T>) -> Str"
+    "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are"
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
@@ -809,7 +809,7 @@ expected_tests=(
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
-    "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress"
+    "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress, timer <- kernel"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, http <- test-http"
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
@@ -829,8 +829,8 @@ expected_tests=(
     "[fetch] https://squire.test:$https_port/hello: 200 OK (57 bytes)"
     "[fetch] https://squire.test:$https_port/slow: 200 OK (13 bytes)"
     # A certificate for another name, and a name never granted.
-    "[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 65: fetch failed: elsewhere.test is not granted"
+    "[init] line 62: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 66: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -1159,8 +1159,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 65: fetch failed: elsewhere.test is not granted
+[init] line 62: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 66: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed

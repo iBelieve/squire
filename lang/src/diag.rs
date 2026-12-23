@@ -367,7 +367,8 @@ static CODES: &[Code] = &[
         explain: "requires says what is true whenever a function is called, and ensures what is true\n\
                   whenever it returns: result is what it gives, and old(x) is what x was when it was\n\
                   called. Both are checked each time it runs. Their conditions only look at values: what\n\
-                  they call changes nothing, prints nothing and does not wait (:pure f tells). An\n\
+                  they call changes nothing, prints nothing and does not wait (the REPL shows whether\n\
+                  a function is pure: type its name). An\n\
                   ensures can be of one kind of result: ensures Some(i) => i < xs.len() says nothing of None. An\n\
                   old value is a plain one, not an object, which is the same one at the end. What anyone\n\
                   can call (an export, a trait's method) and what runs by itself (drop) cannot have\n\
