@@ -125,7 +125,15 @@ pub fn Stack.take(self, frame: Bytes, now: Int) -> Result<Nil, Str> {
         return Err("a frame for another card")
     }
     match ethernet.kind {
-        IS_ARP => self.take_arp(Arp.from_bytes(frame, Ethernet.size())?, now)
+        IS_ARP => {
+            let arp = Arp.from_bytes(frame, Ethernet.size())?
+            // A machine says where it is itself. Anything else would send
+            // what is for that address nowhere, or to someone else.
+            if arp.source_mac != ethernet.source {
+                return Err("an address from another machine")
+            }
+            self.take_arp(arp, now)
+        }
         IS_IP => self.take_packet(Packet.from_bytes(frame, Ethernet.size())?, is_mine, now)?
         _ => {}
     }

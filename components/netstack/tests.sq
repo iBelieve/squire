@@ -5,7 +5,7 @@ use @/dhcp/Settings
 use @/stack/{BACKLOG, MAX_ACCEPTED, MAX_SOCKETS, Received, Stack}
 use @/tcp/{BUFFER, Connection}
 use @/time/{MILLISECOND, NEVER, SECOND}
-use @/wire/{ACK, Datagram as Asked, FIN, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
+use @/wire/{ACK, ANSWERS, Arp, Datagram as Asked, FIN, IS_ARP, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
 
 /// The addresses of the two.
 const A = u32(0x0a00_0001)
@@ -660,4 +660,13 @@ test "a datagram as if from everyone gets no answer" {
     let all = Asked { source: 5, target: 9, data: bytes("x") }.packet(source: 0x0a00_00ff, target: B)
     let _ = net.b.take(framed(0x800, source: net.a.mac, target: net.b.mac, data: all.to_bytes(1)), net.now)
     assert_eq(net.b.take_frames(), [])
+}
+
+test "only a machine itself says where it is" {
+    let net = net()
+    let _ = net.a.neighbors.learn(B, net.b.mac, net.now, is_wanted: true)
+    let wrong = Arp { operation: ANSWERS, source_mac: bytes("wrong!"), source: B, target_mac: net.a.mac, target: A }
+    let frame = framed(IS_ARP, source: net.b.mac, target: net.a.mac, data: wrong.to_bytes())
+    assert_eq(net.a.take(frame, net.now), Err("an address from another machine"))
+    assert_eq(net.a.neighbors.find(B, net.now), Some(net.b.mac))
 }
