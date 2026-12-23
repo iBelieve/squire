@@ -1,8 +1,9 @@
 // Blobs: the contents of files, each in a file named by its hash. A blob has
 // a count of the versions that use it, of any file, and goes with the last.
-use @/store/Store
+use @/store/{PART, Store, TMP}
 use @/versions/Saved
 use ext4/{Disk, Inode, MAX_READ}
+use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
@@ -72,17 +73,116 @@ fn missing<T>() -> Result<T, Str> {
     Err("a version of the file is missing its contents")
 }
 
-/// The contents of the blob `saved`, checked against its hash.
-pub fn load<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
+/// The file with the blob `saved`.
+fn find<D: Disk>(store: Store<D>, saved: Saved) -> Result<Inode, Str> {
+    match store.find(path_of(saved))? {
+        Some(file) => if file.size == saved.size { Ok(file) } else { corrupt() },
+        None => missing(),
+    }
+}
+
+fn corrupt<T>() -> Result<T, Str> {
+    Err("a version of the file does not match its hash: the disk is corrupt")
+}
+
+/// The contents of the blob `saved`. Its last part comes only if all of them
+/// match its hash.
+pub fn load<D: Disk>(store: Store<D>, saved: Saved) -> Result<Stream<Bytes, Str>, Str> {
+    let _ = find(store, saved)?
+    Ok(parts(store, saved))
+}
+
+fn parts<D: Disk>(store: Store<D>, saved: Saved) -> Stream<Bytes, Str> {
+    let hasher = Hasher()
+    var at = 0
+    while at < saved.size {
+        // The store can change between two parts, so it is found each time.
+        let part = store.volume.read(find(store, saved)?, start: at, count: PART)?
+        hasher.add(part)
+        at += part.len()
+        if at == saved.size && hasher.finish().hex() != saved.hash {
+            corrupt()?
+        }
+        yield part
+    }
+}
+
+/// The contents of the blob `saved`, if they are at most `MAX_READ`.
+pub fn load_all<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
     if saved.size > MAX_READ {
-        return Err("that version has {saved.size} bytes, and at most 1 MiB can be read")
+        return Err("{saved.size} bytes are too many to read at once: more than 1 MiB has to be read as a stream")
     }
-    let data = match store.find(path_of(saved))? {
-        Some(file) => store.contents(file)?,
-        None => { return missing() }
+    let data = store.contents(find(store, saved)?)?
+    if Saved.of(data) != saved { corrupt() } else { Ok(data) }
+}
+
+/// A blob that is written in parts, each a change of its own: a file in
+/// `TMP`, from its first part on. It ends with `keep` or `discard`; after a
+/// crash, opening the store removes it.
+pub class Draft {
+    name: Str,
+    hasher: Hasher,
+    var size: Int,
+    /// Whether its file may be there: a change that failed can turn out to
+    /// have happened.
+    var begun: Bool,
+}
+
+pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {
+    // The disk may work again since these were discarded.
+    for name in replace(store.leftovers, []) {
+        remove_draft(store, name)
     }
-    if Saved.of(data) != saved {
-        return Err("a version of the file does not match its hash: the disk is corrupt")
+    store.drafts += 1
+    Draft { name: "draft-{store.drafts}", hasher: Hasher(), size: 0, begun: false }
+}
+
+/// Add `data` to its end.
+pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str> {
+    let path = "{TMP}/{self.name}"
+    self.begun = true
+    store.change(fn() {
+        let _ = if self.size == 0 {
+            store.make_file(path, data)?
+        } else {
+            store.volume.write(store.inode(path)?, self.size, data)?
+        }
+        Ok(nil)
+    })?
+    self.hasher.add(data)
+    self.size += data.len()
+    Ok(nil)
+}
+
+/// Make it, of which there is some, a blob, unless that is there already, and
+/// count one more use of that: a change.
+pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
+    let saved = Saved { hash: self.hasher.finish().hex(), size: self.size }
+    if store.find(path_of(saved))? != None {
+        store.volume.remove(store.inode(TMP)?, self.name)?
+        keep_again(store, saved)?
+    } else {
+        store.make_folders(folder_of(saved))?
+        store.volume.rename(store.inode(TMP)?, self.name, store.inode(folder_of(saved))?, saved.hash)?
+        set_uses(store, store.inode(path_of(saved))?, 1)?
     }
-    Ok(data)
+    Ok(saved)
+}
+
+/// Remove what there is of it.
+pub fn Draft.discard<D: Disk>(self, store: Store<D>) -> Nil {
+    if self.begun {
+        remove_draft(store, self.name)
+    }
+}
+
+/// Remove the draft `name`, if it is there, or note that it is left over if
+/// the disk fails.
+fn remove_draft<D: Disk>(store: Store<D>, name: Str) -> Nil {
+    let removed = store.change(fn() {
+        if store.find("{TMP}/{name}")? == None { Ok(nil) } else { store.volume.remove(store.inode(TMP)?, name) }
+    })
+    if removed.is_err() {
+        store.leftovers.push(name)
+    }
 }

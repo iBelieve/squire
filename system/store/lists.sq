@@ -10,6 +10,11 @@ pub fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Version>, St
     parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
 }
 
+/// The newest version of `file`, if it has one.
+pub fn newest<D: Disk>(store: Store<D>, file: Inode) -> Result<Option<Version>, Str> {
+    Ok(listed(store, file)?.last())
+}
+
 /// Make `saved`, whose use is counted, the newest version of `file`, and drop
 /// the old ones that need not stay. Gives the new version's number.
 pub fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {

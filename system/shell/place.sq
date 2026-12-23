@@ -118,6 +118,11 @@ pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str>
     self.steps[top].folder.rename(old_path: from, new_path: to, replace)
 }
 
+pub fn Place.copy(self, from: Str, to: Str) -> Result<U32, Str> {
+    let top = self.top()?
+    self.steps[top].folder.copy(path: from, copy_path: to)
+}
+
 // Which step is the folder the shell is in.
 fn Place.top(self) -> Result<Int, Str> {
     if self.steps.len() == 0 { Err("there is no storage") } else { Ok(self.steps.len() - 1) }
