@@ -1129,24 +1129,31 @@ instance shell {
         );
         assert_eq!(
             graph(&[storage, app("shell", &[FILES])], "start shell").unwrap(),
-            "
-component virtio-blk = services/storage/drivers/virtio-blk.wasm
-instance virtio-blk = virtio-blk restart
-    device <- kernel virtio-blk
+            r#"
+instance "virtio-blk" {
+    component: "services/storage/drivers/virtio-blk.wasm"
+    restart: true
+    link device { from: .Device("virtio-blk") }
+}
 
-component disks = services/storage/disks.wasm
-instance disks = disks restart
-    block-device <- virtio-blk
+instance disks {
+    component: "services/storage/disks.wasm"
+    restart: true
+    link "block-device" { from: .Instance("virtio-blk") }
+}
 
-component store = services/storage/store.wasm
-instance store = store restart
-    block-device <- disks
+instance store {
+    component: "services/storage/store.wasm"
+    restart: true
+    link "block-device" { from: .Instance("disks") }
+}
 
-component shell = services/shell/shell.wasm
-instance shell = shell
-    files <- store
-spawn shell
-"
+instance shell {
+    component: "services/shell/shell.wasm"
+    link files { from: .Instance("store") }
+    run { background: true }
+}
+"#
         );
     }
 
