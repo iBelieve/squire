@@ -79,10 +79,7 @@ pub fn find_number(text: Str) -> Found {
 
 /// The integer that is all of `text`, unless it is too big.
 pub fn whole_number(text: Str) -> Option<Int> {
-    match text.parse_int() {
-        Ok(n) => Some(n),
-        Err(_) => None,
-    }
+    text.parse_int().ok()
 }
 
 /// `x` as an Int if it is one exactly.

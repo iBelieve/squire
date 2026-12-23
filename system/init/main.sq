@@ -250,10 +250,7 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
 // Where the component called `name` is in `Components.all`. Missing only
 // if the step that made it failed.
 fn System.component(self, name: Str) -> Result<Int, Str> {
-    match self.named.get(name) {
-        Some(index) => Ok(index),
-        None => Err("the component {name} did not start"),
-    }
+    self.named.get(name).ok_or("the component {name} did not start")
 }
 
 // Where the instance called `name` is in `places`. Missing only if the
@@ -287,10 +284,7 @@ fake Kernel {
     resource Instance { name: Str }
 
     fn read(path: Str) -> Result<Str, Str> {
-        match files.get(path) {
-            Some(text) => Ok(text),
-            None => Err("the boot image has no {path}"),
-        }
+        files.get(path).ok_or("the boot image has no {path}")
     }
 
     fn keep_compiled(cache: Instance) -> Result<Nil, Str> {

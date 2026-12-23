@@ -64,7 +64,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give lists `sort_by`.
+- Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
+- Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.

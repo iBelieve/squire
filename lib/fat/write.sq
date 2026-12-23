@@ -181,7 +181,10 @@ fn NewFile<D>.send(self) -> Result<Nil, Str> {
 fn NewFile<D>.give_up(self, why: Str) -> Result<Nil, Str> {
     self.closed = Some(why)
     self.rest = bytes(0)
-    self.volume.free_unsaved(take(self.first).unwrap_or(0))
+    match take(self.first) {
+        Some(first) => self.volume.free_unsaved(first),
+        None => Ok(nil),
+    }
 }
 
 /// Free what it takes up, instead of saving it.
@@ -216,6 +219,7 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
     volume.table.write()?
     volume.disk.flush()?
 
+    // A file with nothing in it has cluster 0.
     let cluster = self.first.unwrap_or(0)
     let Some(old) = place.found else {
         let slot = new_slot(NO_NAME, .File, volume.now).with(cluster, size: self.size, now: volume.now)

@@ -143,7 +143,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
             stream = true
             continue
         }
-        let value = needed(args.get(at), "{word} needs a value: {usage}")?
+        let value = args.get(at).ok_or("{word} needs a value: {usage}")?
         at += 1
         match word {
             "--post" => {
@@ -151,7 +151,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
                 body = bytes(value)
             }
             "--header" => {
-                let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
+                let colon = value.byte_find(":").ok_or("{value} is no header: {usage}")?
                 let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
                 headers.push((value.byte_slice(start: 0, end: colon), rest.trim()))
             }
@@ -165,13 +165,6 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         Request { method: method, url: url, headers: list(headers), body: bytes(body) }
     }).to_list()
     Ok(Asked { requests: requests, stream: stream })
-}
-
-fn needed<T>(x: Option<T>, error: Str) -> Result<T, Str> {
-    match x {
-        Some(found) => Ok(found),
-        None => Err(error),
-    }
 }
 
 // A service that takes as many requests at once as the real one.

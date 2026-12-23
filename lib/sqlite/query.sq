@@ -65,8 +65,10 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
                 if select.table == None {
                     return Err("there is no table for * to be the columns of")
                 }
-                if !same_name(of.unwrap_or(name), name) {
-                    return Err("no such table: {of.unwrap_or("")}")
+                if let Some(other) = of {
+                    if !same_name(other, name) {
+                        return Err("no such table: {other}")
+                    }
                 }
                 for column in table.columns {
                     exprs.push(Expr.Name { table: Some(name), name: column.name, quotes: .Other })
@@ -151,10 +153,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
         distinct: select.distinct,
         filter: filter,
-        rowid: match filter {
-            Some(code) => rowid_in(code, table),
-            None => None,
-        },
+        rowid: filter.and_then(fn(code) { rowid_in(code, table) }),
         order: order,
         of_all: of_all,
         aggregates: replace(binder.aggregates, []),
@@ -186,10 +185,7 @@ fn name_of(expr: Expr, table: Table) -> Option<Str> {
     match expr {
         .Name { name, .. } => match table.column(name) {
             Some(i) => Some(table.columns[i].name),
-            None if table.is_rowid(name) => Some(match table.rowid_column {
-                Some(i) => table.columns[i].name,
-                None => "rowid",
-            }),
+            None if table.is_rowid(name) => Some(table.rowid_column.map(fn(i) { table.columns[i].name }).unwrap_or("rowid")),
             None => None,
         },
         _ => None,

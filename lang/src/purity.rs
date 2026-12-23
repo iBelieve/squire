@@ -2198,7 +2198,15 @@ Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
+Option.map is pure if its arguments are
+Option.and_then is pure if its arguments are
+Option.ok_or is pure if its arguments are
+Option.expect is pure if its arguments are
+Result.expect is pure if its arguments are
+Result.ok is pure if its arguments are
+Result.map is pure if its arguments are
 Result.map_err is pure if its arguments are
+Result.and_then is pure if its arguments are
 StrBuilder.push is not pure: it changes self
 StrBuilder.push_char is not pure: it changes self";
         assert_eq!(found.join("\n"), want);

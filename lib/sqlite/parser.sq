@@ -545,8 +545,10 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if parts == 2 && !same_name(table.unwrap_or(""), "main") {
-            return Err("no such database: {table.unwrap_or("")}")
+        if let Some(database) = table {
+            if !same_name(database, "main") {
+                return Err("no such database: {database}")
+            }
         }
         table = Some(name)
         quotes = self.quotes()

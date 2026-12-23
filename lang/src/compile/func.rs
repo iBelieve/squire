@@ -552,6 +552,23 @@ impl FnGen {
                 let mut made = None;
                 match &stmt.kind {
                     StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    // A resource it holds drops once the program is done:
+                    // the next `_`, maybe of another type, retires it.
+                    StmtKind::Let(name, _, value, _) if &**name == "_" => {
+                        note(|| coverage::stmt(&stmt.kind).into());
+                        f.take(c, value)?;
+                        let ty = f.ty(c, value);
+                        if let Some((_, held)) = c.globals.get(name).cloned() {
+                            f.retire_global(c, name, &held)?;
+                            c.globals.remove(name);
+                        }
+                        if c.checker.affine(&ty) {
+                            let global = c.define_global(name, ty);
+                            f.emit(I::GlobalSet(global));
+                        } else {
+                            f.emit(I::Drop);
+                        }
+                    }
                     StmtKind::Let(name, _, value, _) => {
                         note(|| coverage::stmt(&stmt.kind).into());
                         f.take(c, value)?;
