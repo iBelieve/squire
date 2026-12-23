@@ -792,6 +792,17 @@ fn big_copies_count_as_many_steps() {
         lines,
         ["error: stopped after 10000000 steps: is there an endless loop?"]
     );
+    // So does the copy a change makes of a list with two names.
+    let lines = eval(&[
+        "class K { var xs: List<Int> }",
+        "fn K.all(self) -> List<Int> { self.xs }",
+        "let k = K { xs: list(0..500000) }",
+        "while true { let _ = k.all(); k.xs[0] = 1 }",
+    ]);
+    assert_eq!(
+        lines[lines.len() - 1],
+        "error: stopped after 10000000 steps: is there an endless loop?"
+    );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
     let lines = eval(&["let s = (0..100000).iter().map(fn(_) { \"x\" }).to_list().join(\"\")"]);
@@ -5148,6 +5159,14 @@ fn only_one_name_can_change_a_list() {
         (
             "class K { var xs: List<Int> }\nfn f(k: K) -> List<Int> { var xs = k.xs; xs.push(1); xs }",
             "type error: line 2: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs), or take it, leaving none there: take(k.xs)",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn at(k: K) -> K { k }\nfn f(k: K) -> List<Int> { var xs = at(k).xs; xs.push(1); xs }",
+            "type error: line 3: the list in .xs stays in its object: keep a copy: list(...)",
+        ),
+        (
+            "class K { xs: List<Int> }\nfn at(k: K) -> K { k }\nfn f(k: K) { at(k).xs.push(1) }",
+            "type error: line 3: the field xs is not a var, so what it holds cannot change: declare it var xs",
         ),
         (
             "class K { var xs: List<Int> }\nfn f(k: K) -> List<Int> { list(k.xs) }",

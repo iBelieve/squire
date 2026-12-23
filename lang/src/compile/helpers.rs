@@ -135,7 +135,7 @@ fn set_shared(f: &mut FnGen, list: u32, local: u32) {
 }
 
 /// The kind of list a `ty` is, if it is one whose names share its items.
-fn list_like(c: &Compiler, ty: &Ty) -> Option<Collection> {
+pub fn list_like(c: &Compiler, ty: &Ty) -> Option<Collection> {
     collection(ty).filter(|_| !c.checker.affine(ty))
 }
 
@@ -195,68 +195,73 @@ fn hold(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
     }
     let val = c.val(ty);
     helper(c, "hold", ty, vec![val], Some(val), |c, f| {
-        hold_in(c, f, ty, 0, &mut Vec::new())?;
+        match c.lower(ty) {
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if !c.checker.has_lists(field) {
+                        continue;
+                    }
+                    f.get_field(0, st, i);
+                    hold_part(c, f, ty, field)?;
+                }
+            }
+            Lowered::Enum { base, cases } => {
+                for (k, (_, body)) in cases.iter().enumerate() {
+                    let Some(body) = body
+                        .as_ref()
+                        .filter(|b| b.fields().any(|(_, ty)| c.checker.has_lists(ty)))
+                    else {
+                        continue;
+                    };
+                    f.get_field(0, base, 0);
+                    f.emit(I::I32Const(k as i32));
+                    f.emit(I::I32Eq);
+                    f.open(I::If(BlockType::Empty));
+                    for (i, field) in body.fields() {
+                        if !c.checker.has_lists(field) {
+                            continue;
+                        }
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                        f.emit(I::StructGet {
+                            struct_type_index: body.ty,
+                            field_index: i,
+                        });
+                        hold_part(c, f, ty, field)?;
+                    }
+                    f.close();
+                }
+            }
+            Lowered::List { .. } | Lowered::Fn { .. } => {}
+        }
         f.emit(I::LocalGet(0));
         Ok(())
     })
     .map(Some)
 }
 
-/// Note it for the lists in the `ty` in `local`. Not for those in a value
-/// inside one of its own type (`around`), like a tree's: the checker has
-/// those shared as they come out, noted or not.
-fn hold_in(c: &mut Compiler, f: &mut FnGen, ty: &Ty, local: u32, around: &mut Vec<Ty>) -> Result<(), String> {
-    if *ty == Ty::Bytes {
-        f.emit(I::LocalGet(local));
+/// Note it for the lists in the `part` on the stack, of a value of type
+/// `whole`. Not for those in a part that can hold a `whole` in turn, like
+/// a tree's: the checker has those shared as they come out, noted or not.
+fn hold_part(c: &mut Compiler, f: &mut FnGen, whole: &Ty, part: &Ty) -> Result<(), String> {
+    if *part == Ty::Bytes {
         f.emit(I::Call(rt::func::buf_hold));
         return Ok(());
     }
-    let held = |c: &Compiler, part: &Ty| c.checker.has_lists(part);
-    if !held(c, ty) || around.contains(ty) {
+    if let Ty::List(_) = part
+        && let Lowered::List { list, .. } = c.lower(part)
+    {
+        let local = f.local(reference(list));
+        f.emit(I::LocalSet(local));
+        set_shared(f, list, local);
         return Ok(());
     }
-    around.push(ty.clone());
-    match c.lower(ty) {
-        Lowered::List { list, .. } => set_shared(f, list, local),
-        Lowered::Record { ty: st, fields } => {
-            for (i, (_, field)) in fields.iter().enumerate() {
-                if held(c, field) {
-                    f.get_field(local, st, i);
-                    let part = f.local(c.val(field));
-                    f.emit(I::LocalSet(part));
-                    hold_in(c, f, field, part, around)?;
-                }
-            }
-        }
-        Lowered::Enum { base, cases } => {
-            for (k, (_, body)) in cases.iter().enumerate() {
-                let Some(body) = body.as_ref().filter(|b| b.fields().any(|(_, ty)| held(c, ty))) else {
-                    continue;
-                };
-                f.get_field(local, base, 0);
-                f.emit(I::I32Const(k as i32));
-                f.emit(I::I32Eq);
-                f.open(I::If(BlockType::Empty));
-                for (i, field) in body.fields() {
-                    if !held(c, field) {
-                        continue;
-                    }
-                    f.emit(I::LocalGet(local));
-                    f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
-                    f.emit(I::StructGet {
-                        struct_type_index: body.ty,
-                        field_index: i,
-                    });
-                    let part = f.local(c.val(field));
-                    f.emit(I::LocalSet(part));
-                    hold_in(c, f, field, part, around)?;
-                }
-                f.close();
-            }
-        }
-        Lowered::Fn { .. } => {}
+    if !c.checker.holds(part, whole)
+        && let Some(hold) = hold(c, part)?
+    {
+        f.emit(I::Call(hold));
     }
-    around.pop();
+    f.emit(I::Drop);
     Ok(())
 }
 

@@ -426,17 +426,29 @@ impl Value {
         }
     }
 
-    /// Give a list, or a Map's values, items of its own, as code is to
-    /// change one where it is: `xs[0].push(1)`.
+    /// Give a list items of its own, as code is to change one where it is:
+    /// `xs[0].push(1)`.
     pub fn own_items(&self) {
+        if let Value::List(list) = self
+            && !list.owns
+        {
+            drop(list.change());
+        }
+    }
+
+    /// The length of a list or Bytes that shares its items, so that the
+    /// next change copies them.
+    pub fn shared_len(&self) -> Option<usize> {
         match self {
-            Value::List(list) if !list.owns => drop(list.change()),
-            Value::Object(object) if &*object.name == "Map" => {
-                if let Some(values) = object.get("values") {
-                    values.own_items();
-                }
+            Value::List(list) => {
+                let items = list.borrow();
+                (Rc::strong_count(&items) > 1).then(|| items.len())
             }
-            _ => {}
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                (Rc::strong_count(&bytes) > 1).then(|| bytes.len())
+            }
+            _ => None,
         }
     }
 

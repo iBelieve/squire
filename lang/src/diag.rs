@@ -579,6 +579,7 @@ static CODES: &[Code] = &[
             "so what it holds stays in it",
             "so it stays there: keep a copy",
             "stays in it: keep a copy",
+            "stays in its object: keep a copy",
             "which could still change it, so the",
             "never changes: give it a copy",
         ],

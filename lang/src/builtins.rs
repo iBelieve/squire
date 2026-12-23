@@ -46,6 +46,14 @@ pub fn owns(name: &str, i: usize) -> bool {
     item_of(name) == Some(i)
 }
 
+/// Whether the method `name` changes the list or Bytes it is called on.
+pub fn changes(name: &str) -> bool {
+    matches!(
+        name,
+        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+    )
+}
+
 /// Which argument of the built-in `name` is the item it puts in the list
 /// that is its first, if it does.
 pub fn item_of(name: &str) -> Option<usize> {

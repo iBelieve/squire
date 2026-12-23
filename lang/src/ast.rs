@@ -79,6 +79,49 @@ impl<T> At<T> {
     }
 }
 
+impl At<Expr> {
+    /// If this is the item of a list that is to change where it is, as
+    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
+    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
+        let mut indexes = Vec::new();
+        let mut at = self;
+        while let Expr::Index(base, index) = &at.node
+            && base.changes()
+        {
+            indexes.push(&**index);
+            at = base;
+        }
+        indexes.reverse();
+        (!indexes.is_empty()).then_some((at, indexes))
+    }
+
+    /// Whether evaluating this only reads: no code of the program runs,
+    /// and no list gets a second name.
+    pub fn only_reads(&self) -> bool {
+        self.share() == Share::No
+            && match &self.node {
+                Expr::Nil
+                | Expr::Bool(_)
+                | Expr::Int(..)
+                | Expr::Float(_)
+                | Expr::Char(..)
+                | Expr::Str(_)
+                | Expr::Var(_)
+                | Expr::Case(_) => true,
+                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
+                Expr::Field(base, _) => base.only_reads(),
+                _ => false,
+            }
+    }
+}
+
+/// Whether the list whose items change, on the way of [`At::steps`] to
+/// one of `args`, may get a second name after its items became its own:
+/// as an index is worked out, or another argument.
+pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
+    !indexes.iter().chain(args).all(|expr| expr.only_reads())
+}
+
 impl<T> Deref for At<T> {
     type Target = T;
 

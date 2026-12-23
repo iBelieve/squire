@@ -1083,7 +1083,7 @@ impl Interp {
                 return Ok(if slot.holds_resource() {
                     std::mem::replace(slot, Value::Nil)
                 } else {
-                    self.shared(expr, slot.clone())
+                    self.shared(expr, slot.clone())?
                 });
             }
             scope = s.parent.as_deref();
@@ -1104,11 +1104,22 @@ impl Interp {
         let mut temps = Vec::new();
         // What this call owns so far: moved in, or made for it.
         let mut taken = Vec::new();
+        // The items to change where they are.
+        let mut changing = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let own = owns(i);
-            let value = match own {
-                true => self.take(arg, env).await,
-                false => self.expr(arg, env).await,
+            let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, args);
+            let value = match arg.steps().filter(late) {
+                Some((root, indexes)) => {
+                    Box::pin(self.steps_to(root, &indexes, env))
+                        .await
+                        .map(|(value, steps)| {
+                            changing.push((i, steps));
+                            value
+                        })
+                }
+                None if own => self.take(arg, env).await,
+                None => self.expr(arg, env).await,
             };
             let value = match value {
                 Ok(value) => value,
@@ -1122,7 +1133,108 @@ impl Interp {
             }
             values.push(value);
         }
+        for (i, steps) in changing {
+            values[i] = match Box::pin(self.again(&steps)).await {
+                Ok(value) => value,
+                Err(flow) => return Err(self.abandon(flow, taken)),
+            };
+        }
         Ok((values, temps))
+    }
+
+    /// The item to change that `indexes` lead to from the list `root`
+    /// gives, and on the way each list and the index into it.
+    async fn steps_to(
+        &self,
+        root: &At<Expr>,
+        indexes: &[&At<Expr>],
+        env: &Option<Env>,
+    ) -> Result<(Value, Vec<(Value, Value)>), Flow> {
+        let mut value = self.expr(root, env).await?;
+        let mut steps = Vec::with_capacity(indexes.len());
+        for index in indexes {
+            if !steps.is_empty() {
+                self.own_items(&value)?;
+            }
+            let index = self.expr(index, env).await?;
+            let item = self.item(&value, &index).await?;
+            steps.push((std::mem::replace(&mut value, item), index));
+        }
+        Ok((value, steps))
+    }
+
+    /// The item that `steps` lead to, now that all that the change needs
+    /// is worked out: that may have given a list on the way a second name,
+    /// which is to keep its items as they are.
+    async fn again(&self, steps: &[(Value, Value)]) -> Eval {
+        let mut value = steps[0].0.clone();
+        for (_, index) in steps {
+            self.own_items(&value)?;
+            value = self.item(&value, index).await?;
+        }
+        Ok(value)
+    }
+
+    /// The item of `base` at `index`.
+    async fn item(&self, base: &Value, index: &Value) -> Eval {
+        match base {
+            Value::Object(_) => {
+                self.call_method("Map.at", vec![base.clone(), index.clone()])
+                    .await
+            }
+            _ => self.item_now(base, index),
+        }
+    }
+
+    /// [`Self::item`], of anything but a Map.
+    fn item_now(&self, base: &Value, index: &Value) -> Eval {
+        Ok(match base {
+            Value::List(items) => {
+                let items = items.borrow();
+                let i = self.index(index, items.len())?;
+                items[i].clone()
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                let i = self.index(index, bytes.len())?;
+                Value::of_bits(Width::U8, bytes[i].into())
+            }
+            Value::Range(start, end) => match index {
+                Value::Int(i) if (0..range_len(*start, *end)).contains(i) => Value::Int(start + i),
+                Value::Int(i) => {
+                    return self.fail(format!(
+                        "index {i} is out of range (the length is {})",
+                        range_len(*start, *end)
+                    ));
+                }
+                _ => return self.fail("indexes are Ints".into()),
+            },
+            _ => return self.fail("cannot index that".into()),
+        })
+    }
+
+    /// Give a list items of its own, or a Map's values.
+    fn own_items(&self, value: &Value) -> Result<(), Flow> {
+        match value {
+            Value::Object(map) => match map.get("values") {
+                Some(values) => self.own_items(&values),
+                None => Ok(()),
+            },
+            _ => {
+                self.charge_change(value)?;
+                value.own_items();
+                Ok(())
+            }
+        }
+    }
+
+    /// Charge for the copy that a change of `value` makes, if it is a list
+    /// or Bytes that shares its items.
+    fn charge_change(&self, value: &Value) -> Result<(), Flow> {
+        match value.shared_len() {
+            Some(len) => self.charge(len),
+            None => Ok(()),
+        }
     }
 
     async fn stmt(&self, stmt: &Stmt, env: Option<Env>) -> Eval {
@@ -1221,9 +1333,18 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
-                let list = self.expr(list, env).await?;
+                let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &[index, value]);
+                let (list, steps) = match list.steps().filter(late) {
+                    Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
+                    None => (self.expr(list, env).await?, Vec::new()),
+                };
                 let index = self.expr(index, env).await?;
                 let mut value = self.take(value, env).await?;
+                let list = match steps.is_empty() {
+                    true => list,
+                    false => Box::pin(self.again(&steps)).await?,
+                };
+                self.charge_change(&list)?;
                 if let Value::Bytes(bytes) = list {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -1429,14 +1550,14 @@ impl Interp {
     /// `value`, which `expr` gave, as the checker says code goes on with
     /// it: with a name of its own for a list something else has too, or
     /// with the items of the list its own, as one of them is to change.
-    fn shared(&self, expr: &At<Expr>, value: Value) -> Value {
+    fn shared(&self, expr: &At<Expr>, value: Value) -> Eval {
         if expr.changes() {
-            value.own_items();
+            self.own_items(&value)?;
         }
-        match expr.share() {
+        Ok(match expr.share() {
             Share::No => value,
             Share::IfHeld | Share::Yes => value.second_name(),
-        }
+        })
     }
 
     /// Evaluate a [`simple`] expression, counting its steps and nesting as
@@ -1476,7 +1597,7 @@ impl Interp {
             }
             _ => unreachable!("not a simple expression"),
         })
-        .map(|value| self.shared(expr, value))
+        .and_then(|value| self.shared(expr, value))
     }
 
     fn step(&self) -> Result<(), Flow> {
@@ -1522,7 +1643,7 @@ impl Interp {
             };
             self.depth.set(self.depth.get() - 1);
             match expr {
-                Some(expr) => Ok(self.shared(expr, value?)),
+                Some(expr) => self.shared(expr, value?),
                 None => value,
             }
         })
@@ -1595,28 +1716,8 @@ impl Interp {
                 let base = self.expr(base, env).await?;
                 let index = self.expr(index, env).await?;
                 match base {
-                    Value::List(items) => {
-                        let items = items.borrow();
-                        let i = self.index(&index, items.len())?;
-                        items[i].clone()
-                    }
-                    Value::Bytes(bytes) => {
-                        let bytes = bytes.borrow();
-                        let i = self.index(&index, bytes.len())?;
-                        Value::of_bits(Width::U8, bytes[i].into())
-                    }
-                    Value::Range(start, end) => match index {
-                        Value::Int(i) if (0..range_len(start, end)).contains(&i) => Value::Int(start + i),
-                        Value::Int(i) => {
-                            return self.fail(format!(
-                                "index {i} is out of range (the length is {})",
-                                range_len(start, end)
-                            ));
-                        }
-                        _ => return self.fail("indexes are Ints".into()),
-                    },
                     map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
-                    _ => return self.fail("cannot index that".into()),
+                    base => self.item_now(&base, &index)?,
                 }
             }
             Expr::Block(block) => self.block(block, env).await?,
@@ -1788,10 +1889,16 @@ impl Interp {
                 }
                 let base: Option<Vec<Value>> = match base {
                     Some(base) => match self.expr(base, env).await? {
-                        Value::Record(base) => Some(base.fields.iter().map(|(_, v)| v.clone()).collect()),
-                        Value::Object(base) => {
-                            Some(base.fields.borrow().iter().map(|(_, v)| v.clone()).collect())
+                        Value::Record(base) => {
+                            Some(base.fields.iter().map(|(_, v)| v.second_name()).collect())
                         }
+                        Value::Object(base) => Some(
+                            base.fields
+                                .borrow()
+                                .iter()
+                                .map(|(_, v)| v.second_name())
+                                .collect(),
+                        ),
                         _ => return self.fail("only a record or an object can follow ..".into()),
                     },
                     None => None,
@@ -2315,6 +2422,9 @@ impl Interp {
         };
         if builtin.walks {
             self.charge(args.iter().map(size).sum())?;
+        }
+        if builtins::changes(name) {
+            self.charge_change(&args[0])?;
         }
         match (builtin.run)(self, args) {
             Ok(value) => Ok(value),

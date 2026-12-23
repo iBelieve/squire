@@ -18,7 +18,7 @@ use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share,
-    StmtKind, Target, UnOp,
+    StmtKind, Target, UnOp, shares_late,
 };
 use crate::check::{collection, map_types, type_key};
 use crate::interp::is_place;
@@ -83,6 +83,14 @@ const NEVER_RETURN: [u32; 16] = [
     rt::func::fail_slice_in,
     rt::func::fail_byte_at,
 ];
+
+/// A step on the way to an item that changes where it is: the locals of
+/// the list (or Map) it goes into, of type `ty`, and of the index there.
+struct Step {
+    list: u32,
+    index: u32,
+    ty: Ty,
+}
 
 /// A list a loop walks: its local and struct type, and the local that is
 /// 1 until the walk ends.
@@ -1500,7 +1508,14 @@ impl FnGen {
                 let value_ty = self.ty(c, value);
                 let list_val = c.val(&list_ty);
                 let item_val = c.val(&item_ty);
-                self.expr(c, list)?;
+                let late = |(_, indexes): &(_, Vec<_>)| shares_late(indexes, &[index, value]);
+                let steps = match list.steps().filter(late) {
+                    Some(_) => self.steps_to(c, list)?,
+                    None => {
+                        self.expr(c, list)?;
+                        Vec::new()
+                    }
+                };
                 let l = self.local(list_val);
                 self.emit(I::LocalSet(l));
                 self.expr(c, index)?;
@@ -1509,6 +1524,10 @@ impl FnGen {
                 self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
+                if !steps.is_empty() {
+                    self.again(c, &steps)?;
+                    self.emit(I::LocalSet(l));
+                }
                 match &list_ty {
                     _ if map.is_some() => {}
                     Ty::Bytes => {
@@ -3107,6 +3126,7 @@ impl FnGen {
         let i = self.local(ValType::I64);
         let end = self.local(ValType::I64);
         let mut items = None;
+        let mut changing = None;
         // As it resumes, the loop is under way: what it walks is known.
         let sites = self.can_suspend() && self.has_sites(c, iter);
         self.resumable(c, sites, None, |f, c| {
@@ -3190,6 +3210,11 @@ impl FnGen {
                     walked = Some(Walk { l, list, on });
                 }
                 items = Some((a, array));
+                // An item that is a list may change where it is, and the
+                // array with it, if something else has that too.
+                if helpers::list_like(c, &item_ty).is_some() {
+                    changing = Some((l, list));
+                }
             }
             Ok(())
         })?;
@@ -3222,7 +3247,16 @@ impl FnGen {
             f.br_if(done);
             match items {
                 Some((a, array)) => {
-                    f.emit(I::LocalGet(a));
+                    match changing {
+                        Some((l, list)) => {
+                            f.emit(I::LocalGet(l));
+                            f.emit(I::StructGet {
+                                struct_type_index: list,
+                                field_index: 1,
+                            });
+                        }
+                        None => f.emit(I::LocalGet(a)),
+                    }
                     f.emit(I::LocalGet(i));
                     f.emit(I::I32WrapI64);
                     f.array_get(array, &item_ty);
@@ -3424,12 +3458,19 @@ impl FnGen {
     /// later argument leaves (with `?`, `return` or `break`).
     fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
-        if !tys.iter().any(|ty| c.checker.affine(ty)) {
+        let late = |arg: &At<Expr>| {
+            arg.steps()
+                .is_some_and(|(_, indexes)| shares_late(&indexes, args))
+        };
+        let late: Vec<bool> = args.iter().map(|arg| late(arg)).collect();
+        if !tys.iter().any(|ty| c.checker.affine(ty)) && !late.contains(&true) {
             for arg in args {
                 self.expr(c, arg)?;
             }
             return Ok(Vec::new());
         }
+        // The items to change where they are.
+        let mut changing = Vec::new();
         self.frames.push(Vec::new());
         let mut locals = Vec::new();
         let mut temps = Vec::new();
@@ -3437,6 +3478,7 @@ impl FnGen {
         for (i, (arg, ty)) in args.iter().zip(&tys).enumerate() {
             let own = own.get(i).copied().unwrap_or(false);
             result = match own {
+                _ if late[i] => self.steps_to(c, arg).map(|steps| changing.push((i, steps))),
                 true => self.take(c, arg),
                 false => self.expr(c, arg),
             };
@@ -3455,10 +3497,78 @@ impl FnGen {
         }
         self.frames.pop();
         result?;
+        for (i, steps) in changing {
+            self.again(c, &steps)?;
+            self.emit(I::LocalSet(locals[i]));
+        }
         for local in locals {
             self.emit(I::LocalGet(local));
         }
         Ok(temps)
+    }
+
+    /// Push the item `e` of a list, which is to change where it is. Gives
+    /// the lists on the way ([`At::steps`]), the outermost first.
+    fn steps_to(&mut self, c: &mut Compiler, e: &At<Expr>) -> Result<Vec<Step>, String> {
+        let Expr::Index(base, index) = &e.node else {
+            return Err("not an item".into());
+        };
+        note(|| coverage::expr(e).into());
+        let ty = self.ty(c, base);
+        note(|| format!("index {}", kind(c.checker, &ty)));
+        let index_ty = self.ty(c, index);
+        let val = c.val(&self.ty(c, e));
+        let sites = self.can_suspend() && self.has_sites(c, e);
+        let mut steps = Vec::new();
+        let step = Step {
+            list: self.local(c.val(&ty)),
+            index: self.local(c.val(&index_ty)),
+            ty,
+        };
+        self.resumable(c, sites, Some(val), |f, c| {
+            match base.steps() {
+                Some(_) => {
+                    steps = f.steps_to(c, base)?;
+                    let own = helpers::own_items(c, &step.ty)?;
+                    f.keep_calling(c, &step.ty, own);
+                }
+                None => f.expr(c, base)?,
+            }
+            f.emit(I::LocalSet(step.list));
+            f.expr(c, index)?;
+            f.emit(I::LocalSet(step.index));
+            f.step(c, &step)
+        })?;
+        steps.push(step);
+        Ok(steps)
+    }
+
+    /// Push the item that `steps` lead to, now that all that the change
+    /// needs is worked out: that may have given a list on the way a second
+    /// name, which is to keep its items as they are.
+    fn again(&mut self, c: &mut Compiler, steps: &[Step]) -> Gen {
+        for (n, step) in steps.iter().enumerate() {
+            if n > 0 {
+                self.emit(I::LocalSet(step.list));
+            }
+            if let Some(own) = helpers::own_items(c, &step.ty)? {
+                self.emit(I::LocalGet(step.list));
+                self.emit(I::Call(own));
+            }
+            self.step(c, step)?;
+        }
+        Ok(())
+    }
+
+    /// Push the item at `step`.
+    fn step(&mut self, c: &mut Compiler, step: &Step) -> Gen {
+        if let Ty::List(_) = step.ty {
+            let Lowered::List { list, .. } = c.lower(&step.ty) else {
+                return Err("not a list".into());
+            };
+            self.check_index(list, step.list, step.index);
+        }
+        self.item(c, &step.ty, step.list, step.index)
     }
 }
 
