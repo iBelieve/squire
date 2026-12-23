@@ -861,6 +861,8 @@ impl Interp {
             Value::Char(_) => "Char".into(),
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
+            Value::U8x16(_) => "U8x16".into(),
+            Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
@@ -1781,6 +1783,7 @@ impl Interp {
                 }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2769,6 +2772,9 @@ impl Interp {
             (BinOp::Same | BinOp::NotSame, Value::Object(a), Value::Object(b)) => {
                 Value::Bool(Rc::ptr_eq(&a, &b) == (op == BinOp::Same))
             }
+            (BinOp::BitAnd, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a & b),
+            (BinOp::BitOr, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a | b),
+            (BinOp::BitXor, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a ^ b),
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
             (BinOp::Mul, Float(a), Float(b)) => Float(a * b),

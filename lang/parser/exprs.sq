@@ -370,6 +370,8 @@ fn Checker.not_type(self, operand: Ty) -> Result<Ty, Str> {
         .Bool => Ok(.Bool),
         // On an integer, ! flips every bit.
         .Integer(width) => Ok(.Integer(width)),
+        // On a Mask16, it is each of the others.
+        .Mask16 => Ok(.Mask16),
         .Var(_) => Err("cannot tell the type of this operand: add a type"),
         ty => Err("! takes a Bool or an integer, not a {self.shown(ty)}"),
     }
@@ -476,6 +478,7 @@ pub fn Checker.arithmetic(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
     let ty = self.unknowns.concrete(l)
     match ty {
         .Var(_) => Err("cannot tell the type of the operands: add a type"),
+        .Mask16 if op is .BitAnd | .BitOr | .BitXor => Ok(ty),
         _ if op is .BitAnd | .BitOr | .BitXor | .ShiftLeft | .ShiftRight => Err("{op.shown()} works on integers, not {self.shown(ty)}"),
         .Float => Ok(ty),
         .List(_) if op == .Add && self.is_affine(ty) => Err("cannot use + on {self.shown(ty)}, which would copy its resources: push them one by one"),
