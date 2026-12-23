@@ -30,7 +30,7 @@
 use super::func::{FnGen, emit_zero};
 use super::helpers::helper;
 use super::{Compiler, Lowered, reference, rt};
-use crate::ast::{Block, Callee, Expr, Piece, StmtKind, Target};
+use crate::ast::{At, Block, Callee, Expr, Piece, StmtKind, Target};
 use crate::types::{Eff, Ty};
 use std::collections::HashMap;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
@@ -98,8 +98,8 @@ impl FnGen {
 
     /// Whether `e` holds a site (not counting the functions it makes,
     /// which are functions of their own).
-    pub(super) fn has_sites(&mut self, c: &mut Compiler, e: &Expr) -> bool {
-        let key = e as *const Expr;
+    pub(super) fn has_sites(&mut self, c: &mut Compiler, e: &At<Expr>) -> bool {
+        let key = &raw const e.node;
         if let Some(&known) = self.suspending.memo.get(&key) {
             return known;
         }
@@ -108,12 +108,12 @@ impl FnGen {
         found
     }
 
-    fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+    fn sites_in(&mut self, c: &mut Compiler, e: &At<Expr>) -> bool {
         // An Iter a function hands on runs the loop's body too.
-        if self.yield_sites() && matches!(c.rec.exprs.get(&(e as *const Expr)), Some(Ty::Iter(..))) {
+        if self.yield_sites() && matches!(e.known_ty(), Some(Ty::Iter(..))) {
             return true;
         }
-        match e {
+        match &e.node {
             Expr::Nil
             | Expr::Char(..)
             | Expr::Bool(_)
@@ -155,11 +155,9 @@ impl FnGen {
             }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
-            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
-                self.has_sites(c, iter) | self.has_sites(c, stream)
-            }
+            Expr::For(_, iter, _, Some(stream)) => self.has_sites(c, iter) | self.has_sites(c, stream),
             Expr::For(_, iter, body, _) => {
-                matches!(self.ty(c, iter), Ty::Iter(_, Eff::Suspends))
+                matches!(self.ty(iter), Ty::Iter(_, Eff::Suspends))
                     | self.has_sites(c, iter)
                     | self.block_has_sites(c, body)
             }
@@ -270,24 +268,21 @@ impl FnGen {
 
     /// Whether the call `e` (a `Call` or a `Method`) can suspend: by the
     /// type of what it calls, or for a built-in, by which it is.
-    pub(super) fn call_site(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+    pub(super) fn call_site(&mut self, c: &mut Compiler, e: &At<Expr>) -> bool {
         // A call making an Iter runs nothing yet.
-        if matches!(self.ty(c, e), Ty::Iter(..)) {
+        if matches!(self.ty(e), Ty::Iter(..)) {
             return false;
         }
-        if let Some(ty) = c.rec.callees.get(&(e as *const Expr)) {
+        if let Some(ty) = e.callee_ty() {
             return suspends(&self.concrete(ty));
         }
-        let (name, first) = match e {
+        let (name, first) = match &e.node {
             Expr::Call(callee, args, _) => match &callee.node {
                 Expr::Var(name) => (name.clone(), args.given.first()),
                 Expr::Case(_) => return false,
-                callee => return suspends(&self.ty(c, callee)),
+                _ => return suspends(&self.ty(callee)),
             },
-            Expr::Method(receiver, name, _, chosen) => match &*chosen.borrow() {
-                Callee::Builtin => (name.clone(), Some(&**receiver)),
-                _ => return false,
-            },
+            Expr::Method(receiver, name, _, Callee::Builtin) => (name.clone(), Some(&**receiver)),
             _ => return false,
         };
         match &*name {
@@ -296,7 +291,7 @@ impl FnGen {
                 Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
                 _ => false,
             },
-            "at_once" => match first.map(|fs| self.ty(c, fs)) {
+            "at_once" => match first.map(|fs| self.ty(fs)) {
                 Some(Ty::List(f)) => suspends(&f),
                 _ => false,
             },
@@ -460,7 +455,7 @@ impl FnGen {
     }
 
     /// After the call `e`: if it can suspend, and did, unwind.
-    pub(super) fn site(&mut self, c: &mut Compiler, e: &Expr) -> Result<(), String> {
+    pub(super) fn site(&mut self, c: &mut Compiler, e: &At<Expr>) -> Result<(), String> {
         if !self.call_site(c, e) {
             return Ok(());
         }
@@ -491,7 +486,7 @@ impl FnGen {
     pub(super) fn check_suspends(
         &mut self,
         c: &mut Compiler,
-        e: &Expr,
+        e: &At<Expr>,
         name: &str,
         args: &[Ty],
         effs: &[bool],

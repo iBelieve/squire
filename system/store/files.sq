@@ -1,10 +1,13 @@
 // Folders and files in the zones.
-use @/blobs/{Draft, keep, load, load_all, too_many}
-use @/unversioned/{is_unversioned, mark, parts}
+use @/blobs/{Draft, keep, keep_again, load, load_all, too_many}
+use @/history/MOST_DROPPED
+use @/lists/{add_version, erase, listed, newest}
 use @/place/Place
-use @/store/{PART, Store, TMP}
-use @/versions/{Saved, no_versions, parse}
-use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
+use @/store/{PART, Store, TMP, TRASH}
+use @/trash/{clean_up, set_aside}
+use @/unversioned/{is_unversioned, mark, parts}
+use @/versions/{Saved, Version, no_versions}
+use ext4/{Disk, FULL, Inode, MAX_READ, Memory, formatted}
 
 /// The extended attribute with a file's labels, one a line.
 let LABELS = "user.squire.labels"
@@ -12,8 +15,9 @@ let LABELS = "user.squire.labels"
 /// What a place can be.
 pub enum Found {
     Folder,
-    /// How many bytes its newest version has, and how many versions it has.
-    File { size: Int, versions: Int },
+    /// How many bytes its newest version has, and that version's number: both
+    /// 0 if it has none.
+    File { size: Int, version: Int },
     /// An unversioned file (unversioned.sq), with this many bytes.
     Unversioned(Int),
 }
@@ -41,14 +45,10 @@ fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if is_unversioned(store, inode)? {
         return Ok(.Unversioned(inode.size))
     }
-    let versions = listed(store, inode)?
-    let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
-    Ok(.File { size: size, versions: versions.len() })
-}
-
-/// The versions that `file` lists.
-fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Saved>, Str> {
-    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
+    Ok(match newest(store, inode)? {
+        Some(version) => .File { size: version.saved.size, version: version.number },
+        None => .File { size: 0, version: 0 },
+    })
 }
 
 /// What is in the folder `place`, by name.
@@ -133,7 +133,7 @@ pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> 
 }
 
 /// The versions of the file `place`, oldest first.
-pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, Str> {
+pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Version>, Str> {
     listed(store, file(store, place)?)
 }
 
@@ -146,8 +146,11 @@ pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Resu
     }
     let versions = versions(store, place)?
     match number {
-        Some(n) => load(store, version(versions, n)?),
-        None => if versions.len() == 0 { Ok(nothing()) } else { load(store, versions[versions.len() - 1]) },
+        Some(n) => load(store, version(versions, n)?.saved),
+        None => match versions.last() {
+            Some(version) => load(store, version.saved),
+            None => Ok(nothing()),
+        },
     }
 }
 
@@ -164,15 +167,26 @@ pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
     if is_unversioned(store, there)? {
         return if there.size > MAX_READ { too_many(there.size) } else { store.contents(there) }
     }
-    let versions = versions(store, place)?
-    if versions.len() == 0 { Ok(bytes(0)) } else { load_all(store, versions[versions.len() - 1]) }
+    match newest(store, there)? {
+        Some(version) => load_all(store, version.saved),
+        None => Ok(bytes(0)),
+    }
 }
 
-fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
-    if number < 1 || number > versions.len() {
-        return Err("the file has no version {number}")
+fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
+    for version in versions {
+        if version.number == number {
+            return Ok(version)
+        }
     }
-    Ok(versions[number - 1])
+    match versions.last() {
+        Some(last) => if number > 0 && number < last.number {
+            Err("version {number} of the file was not kept")
+        } else {
+            Err("the file has no version {number}")
+        },
+        None => Err("the file has no version {number}"),
+    }
 }
 
 /// Save `data` as the newest version of the file `place`, which is made if
@@ -211,6 +225,7 @@ pub class Saving {
 pub fn Saving.new<D: Disk>(store: Store<D>, place: Place, size: Int) -> Result<Saving, Str>
     requires size > 0
 {
+    clean_up(store)
     let before = store.find(place.path())?
     if before is Some(_) {
         // It fails before its contents came if it can't be saved.
@@ -289,6 +304,7 @@ pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<
     if data.len() > MAX_READ {
         return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
     }
+    clean_up(store)
     let saved = Saved.of(data)
     store.change(fn() {
         let there = file_or_new(store, place)?
@@ -306,7 +322,9 @@ fn file_or_new<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
 pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int, Str> {
     store.change(fn() {
         let there = file(store, place)?
-        add_version(store, there, version(listed(store, there)?, number)?)
+        let again = version(listed(store, there)?, number)?.saved
+        keep_again(store, again)?
+        add_version(store, there, again)
     })
 }
 
@@ -324,11 +342,15 @@ pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str
         result?
         return Ok(0)
     }
-    let versions = versions(store, from)?
-    if versions.len() == 0 {
+    let Some(version) = newest(store, file(store, from)?)? else {
         return Err("that file was never saved")
     }
-    store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
+    clean_up(store)
+    store.change(fn() {
+        let there = file_or_new(store, to)?
+        keep_again(store, version.saved)?
+        add_version(store, there, version.saved)
+    })
 }
 
 /// Copy the unversioned file `from` to `to`, through `draft`.
@@ -343,6 +365,9 @@ fn copy_unversioned<D: Disk>(store: Store<D>, from: Place, to: Place, draft: Dra
     store.change(fn() {
         // Something else can be there by now.
         check_target(store, to)?
+        if let Some(there) = store.find(to.path())? {
+            set_aside(store, to, there)?
+        }
         let made = draft.place(store, folder(store, to.folder)?, to.entry)?
         set_labels(store, made, to)?
         mark(store, made)
@@ -362,23 +387,34 @@ fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
     }
 }
 
-fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
-    let count = listed(store, file)?.len()
-    let _ = store.volume.write(file, file.size, bytes(saved.line()))?
-    Ok(count + 1)
-}
-
-/// Remove the file or empty folder `place`. A file's versions stay in their
-/// blobs.
+/// Remove the file or empty folder `place`. A file can be brought back for a
+/// while (trash.sq), unless the disk is full: moving it to the trash can take
+/// a block, so then it is erased.
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
-    store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
+    clean_up(store)
+    let moved = store.change(fn() {
+        if let Some(there) = store.find(place.path())? {
+            if !there.is_folder() {
+                return set_aside(store, place, there)
+            }
+        }
+        store.volume.remove(folder(store, place.folder)?, place.entry)
+    })
+    if moved == Err(FULL) { erase(store, folder: place.folder, name: place.entry, at_once: MOST_DROPPED) } else { moved }
 }
 
 /// Move the file or folder `from` to `to`, where nothing can be. Unless
 /// `replace`: then it takes the place of a file there, or of an empty folder
 /// if `from` is a folder.
 pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -> Result<Nil, Str> {
+    clean_up(store)
     store.change(fn() {
+        // A file that is replaced can be brought back, like a deleted one.
+        if let (true, Some(moving), Some(there)) = (replace, store.find(from.path())?, store.find(to.path())?) {
+            if !moving.is_folder() && !there.is_folder() && moving.number != there.number {
+                set_aside(store, to, there)?
+            }
+        }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })
 }
@@ -418,4 +454,19 @@ test "a file that the disk has no room for is not saved" {
     }
     assert_eq(look(store, place)?, None)
     assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
+}
+
+test "a file can be removed when the disk is full" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let _ = write_all(store, place, bytes("text"))?
+    let _ = store.change(fn() { store.make_file("{TMP}/filler", bytes(1)) })?
+    var at = 1
+    while store.change(fn() { store.volume.write(store.inode("{TMP}/filler")?, at, bytes(4096)) }) is Ok(_) {
+        at += 4096
+    }
+    assert_eq(write_all(store, Place.of(.User)?.join("other")?, bytes("more")), Err(FULL))
+    remove(store, place)?
+    assert_eq(store.find(place.path())?, None)
+    assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
 }

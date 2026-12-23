@@ -12,10 +12,11 @@
 //   SHA-256 of its contents (blobs.sq). Equal contents are there once.
 // - `zones/system`, `zones/user` and `zones/apps/NAME`: the zones, ordinary
 //   folders of folders and files. A file there is a list of versions, each
-//   the hash and size of a blob (versions.sq). Saving a file adds a blob and
-//   a line, so old versions stay.
-//   An unversioned one, for a database, is just what is in it
-//   (unversioned.sq).
+//   with the hash and size of a blob (versions.sq). Saving a file adds a blob
+//   and a line. It also drops the old versions that need not stay
+//   (history.sq), and a blob that no version uses is removed. An unversioned
+//   file, for a database, is just what is in it (unversioned.sq).
+// - `trash`: files that were deleted in the last 30 days (trash.sq).
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
 // - `tmp`: blobs and compile cache entries that are not all there yet.
@@ -24,7 +25,6 @@
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
-use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 use @/disk/Device
 use @/files/{
     Found, Saving, copy, create_file, create_folder, entries, labels, look, read,
@@ -32,6 +32,7 @@ use @/files/{
 }
 use @/place/{Place, Zone}
 use @/store/{PART, Store}
+use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None
@@ -179,8 +180,8 @@ provide squire:storage/Files {
     }
 
     fn File.versions(self) -> Result<List<Version>, Str> {
-        Ok(versions(store()?, self.place)?.iter().enumerate().map(fn(v) {
-            Version { number: u32(v.0 + 1), size: u64(v.1.size), hash: v.1.hash }
+        Ok(versions(store()?, self.place)?.iter().map(fn(v) {
+            Version { number: u32(v.number), size: u64(v.saved.size), hash: v.saved.hash, time: u64(v.time) }
         }).to_list())
     }
 
@@ -225,8 +226,8 @@ fn place_of(at: U64) -> Int { int(min(at, 1 << 62)) }
 fn info(found: Found) -> Option<FileInfo> {
     match found {
         .Folder => None,
-        .File { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions), unversioned: false }),
-        .Unversioned(size) => Some(FileInfo { size: u64(size), versions: u32(0), unversioned: true }),
+        .File { size, version } => Some(FileInfo { size: u64(size), version: u32(version), unversioned: false }),
+        .Unversioned(size) => Some(FileInfo { size: u64(size), version: 0, unversioned: true }),
     }
 }
 
@@ -275,7 +276,7 @@ test "folders and files are kept in their zone" {
     assert_eq(note.write_all(bytes("hello"))?, 1)
 
     let docs = user.open_folder("docs")?
-    let file = FileInfo { size: 5, versions: 1, unversioned: false }
+    let file = FileInfo { size: 5, version: 1, unversioned: false }
     assert_eq(docs.entries()?, [Entry { name: "note.txt", modified: Some(1_800_000_000), file: Some(file) }])
     assert_eq(user.entries()?, [Entry { name: "docs", modified: Some(1_800_000_000), file: None }])
     assert_eq(docs.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
@@ -348,7 +349,7 @@ test "an unversioned file changes in place" {
     let same = user.open_unversioned("db", create: false)?
     assert_eq((same.size()?, same.read(3999, 6)?), (5000, bytes("\0he!e\0")))
     assert_eq(same.read(4998, 10)?, bytes(2))
-    let info = FileInfo { size: 5000, versions: 0, unversioned: true }
+    let info = FileInfo { size: 5000, version: 0, unversioned: true }
     assert_eq(user.entries()?, [Entry { name: "db", modified: Some(1_800_000_000), file: Some(info) }])
     assert_eq(same.write(4999, bytes("no")), Err("the file has 5000 bytes, and not 2 from byte 4999"))
     assert(same.write(0xffff_ffff_ffff_ffff, bytes("no")) is Err(_), "no file is that long")

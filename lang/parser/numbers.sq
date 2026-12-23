@@ -1,0 +1,55 @@
+// Whole numbers in code, which can be outside what any one type holds.
+use @/tree/Integer
+
+pub fn Integer.negated(self) -> Integer { Integer { negative: !self.negative && self.size > 0, size: self.size } }
+
+pub fn Integer.is_less(self, than: Integer) -> Bool {
+    match (self.negative, than.negative) {
+        (true, true) => self.size > than.size,
+        (false, false) => self.size < than.size,
+        (negative, _) => negative,
+    }
+}
+
+/// The greatest size of a number in code.
+let MOST: U64 = 0xffff_ffff_ffff_ffff
+
+/// The number after it; itself for the greatest that code can write.
+pub fn Integer.next(self) -> Integer {
+    if self.negative {
+        Integer { negative: self.size > 1, size: self.size - 1 }
+    } else {
+        Integer { negative: false, size: if self.size == MOST { MOST } else { self.size + 1 } }
+    }
+}
+
+/// The number before it; itself for the least that code can write.
+pub fn Integer.previous(self) -> Integer {
+    if self.negative || self.size == 0 {
+        Integer { negative: true, size: if self.size == MOST { MOST } else { self.size + 1 } }
+    } else {
+        Integer { negative: false, size: self.size - 1 }
+    }
+}
+
+/// As it is written: a number, or a character if it is one's.
+pub fn Integer.shown(self, is_char: Bool = false) -> Str {
+    if is_char { "'{char(self.size)}'" } else if self.negative { "-{self.size}" } else { "{self.size}" }
+}
+
+/// `n` as code writes it.
+pub fn whole(n: Int) -> Integer { Integer { negative: n < 0, size: if n < 0 { u64(-(n + 1)) + 1 } else { u64(n) } } }
+
+test "numbers of any size" {
+    let shown = [whole(-2), whole(-1), whole(0), whole(1)].iter().map(fn(n) { "{n.previous().shown()} {n.shown()} {n.next().shown()}" })
+    assert_eq(shown.to_list(), ["-3 -2 -1", "-2 -1 0", "-1 0 1", "0 1 2"])
+    let most = Integer { negative: false, size: MOST }
+    assert_eq((most.next(), most.negated().previous(), most.previous().next()), (most, most.negated(), most))
+    assert_eq(whole(97).shown(is_char: true), "'a'")
+    let ordered = [whole(-2), whole(-1), whole(0), whole(1)]
+    for (i, n) in ordered.iter().enumerate() {
+        for (j, m) in ordered.iter().enumerate() {
+            assert_eq(n.is_less(m), i < j)
+        }
+    }
+}

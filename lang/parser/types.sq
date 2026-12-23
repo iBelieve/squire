@@ -1,0 +1,334 @@
+// Types, as the checker works with them.
+use @/tree/Integer
+
+/// A type.
+pub enum Ty {
+    Nil,
+    Bool,
+    /// An integer: `U8`, or `Int`, which is an S64.
+    Integer(Width),
+    Float,
+    /// A Unicode scalar value: `'a'`.
+    Char,
+    Str,
+    /// A buffer of bytes, which can change.
+    Bytes,
+    /// `start..end`: a range of Ints.
+    Range,
+    List(Ty),
+    /// `Iter<T>`: items made one at a time, as code asks for them, by a
+    /// function that yields them. It is used once, where it was made.
+    Iter { item: Ty, eff: Eff },
+    /// What writes a Stream, in the prelude's `Stream`: the call of the
+    /// function that yields its items, under way.
+    Writer,
+    /// `(Int, Str)`: two or more values, together.
+    Tuple(List<Ty>),
+    Fn { params: List<Ty>, ret: Ty, eff: Eff },
+    /// A record, a class or an enum, by name, with its type arguments:
+    /// `Option<Int>`, `Contact`.
+    Named { name: Str, args: List<Ty> },
+    /// An unknown the checker is solving for.
+    Var(Int),
+    /// A generic function's type parameter, by its index: inside the function
+    /// a type of its own, and at each call whatever fits.
+    Param(Int),
+}
+
+/// Whether calling a function can suspend: wait (for a timer, another
+/// component, another task) while other tasks run. Nothing in the source says
+/// so: the checker works it out (effects.sq), from what each function calls. A
+/// function that calls one it was passed suspends if that one does, so a
+/// function type in a top-level function's parameters is one of its effect
+/// parameters, chosen at each call like a type parameter: `List<T>.map` with a
+/// function that suspends suspends, and with one that does not, does not.
+pub enum Eff {
+    /// Not known yet: a node of the checker's effect graph.
+    Node(Int),
+    /// It can suspend.
+    Suspends,
+    /// It suspends if any of these effect parameters (of the function whose
+    /// type or code this is) does; never, if there are none.
+    Params(List<Int>),
+}
+
+pub let NEVER = Eff.Params([])
+
+/// The size of an integer type, and whether it is signed. S64 is `Int`.
+pub enum Width { U8, U16, U32, U64, S8, S16, S32, S64 }
+
+pub let WIDTHS = [Width.U8, Width.U16, Width.U32, Width.U64, Width.S8, Width.S16, Width.S32, Width.S64]
+
+/// Its type's name.
+pub fn Width.name(self) -> Str {
+    match self {
+        .U8 => "U8",
+        .U16 => "U16",
+        .U32 => "U32",
+        .U64 => "U64",
+        .S8 => "S8",
+        .S16 => "S16",
+        .S32 => "S32",
+        .S64 => "Int",
+    }
+}
+
+/// Its type's name with "a" or "an" before it: "a U8", "an S8".
+pub fn Width.a_name(self) -> Str { "{if self.signed() { "an" } else { "a" }} {self.name()}" }
+
+/// The width a type's name names: `U8`, or `Int`.
+pub fn width_named(name: Str) -> Option<Width> { WIDTHS.iter().find(fn(w) { w.name() == name }) }
+
+pub fn Width.bits(self) -> Int {
+    match self {
+        .U8 | .S8 => 8,
+        .U16 | .S16 => 16,
+        .U32 | .S32 => 32,
+        .U64 | .S64 => 64,
+    }
+}
+
+pub fn Width.signed(self) -> Bool { self is .S8 | .S16 | .S32 | .S64 }
+
+/// The one of the same size that is signed if this is not, or the other way
+/// round.
+pub fn Width.flip(self) -> Width {
+    match self {
+        .U8 => .S8,
+        .U16 => .S16,
+        .U32 => .S32,
+        .U64 => .S64,
+        .S8 => .U8,
+        .S16 => .U16,
+        .S32 => .U32,
+        .S64 => .U64,
+    }
+}
+
+/// Its least number.
+pub fn Width.min(self) -> Integer {
+    if self.signed() { Integer { negative: true, size: u64(1) << (self.bits() - 1) } } else { Integer { negative: false, size: 0 } }
+}
+
+/// Its greatest number.
+pub fn Width.max(self) -> Integer {
+    // How many bits below the sign's.
+    let below = if self.signed() { self.bits() - 1 } else { self.bits() }
+    let half = u64(1) << (below - 1)
+    Integer { negative: false, size: half - 1 + half }
+}
+
+pub fn Width.fits(self, n: Integer) -> Bool {
+    n.size <= (if n.negative { self.min() } else { self.max() }).size
+}
+
+pub let INT = Ty.Integer(.S64)
+
+/// A function type that never suspends.
+pub fn function(params: List<Ty>, ret: Ty) -> Ty { .Fn { params: list(params), ret, eff: NEVER } }
+
+pub fn option(item: Ty) -> Ty { .Named { name: "Option", args: [item] } }
+
+pub fn result(ok: Ty, err: Ty) -> Ty { .Named { name: "Result", args: [ok, err] } }
+
+/// The types it is made of: a function's result is the last.
+pub fn Ty.parts(self) -> List<Ty> {
+    match self {
+        .List(item) | .Iter { item, .. } => [item],
+        .Tuple(parts) | .Named { args: parts, .. } => parts,
+        .Fn { params, ret, .. } => {
+            var all = list(params)
+            all.push(ret)
+            all
+        }
+        _ => [],
+    }
+}
+
+/// Whether no other type is part of it. Most types that code has are like that, and there
+/// is nothing in one to replace or to look for.
+pub fn Ty.is_simple(self) -> Bool {
+    match self {
+        .List(_) | .Iter { .. } | .Tuple(_) | .Fn { .. } => false,
+        .Named { args, .. } => args.len() == 0,
+        _ => true,
+    }
+}
+
+/// The type with each of the types it is made of set to what `part` gives for
+/// it, and its own effect to what `effect` does.
+pub fn Ty.with(self, part: fn(Ty) -> Ty, effect: fn(Eff) -> Eff) -> Ty {
+    match self {
+        .List(item) => .List(await part(item)),
+        .Iter { item, eff } => .Iter { item: await part(item), eff: await effect(eff) },
+        .Tuple(parts) => .Tuple(await parts.iter().map(part).to_list()),
+        .Named { name, args } if args.len() > 0 => .Named { name, args: await args.iter().map(part).to_list() },
+        .Fn { params, ret, eff } => .Fn { params: await params.iter().map(part).to_list(), ret: await part(ret), eff: await effect(eff) },
+        _ => self,
+    }
+}
+
+/// Whether `fits` is true for it, or for a type anywhere in it.
+pub fn Ty.any(self, fits: fn(Ty) -> Bool) -> Bool {
+    if await fits(self) {
+        return true
+    }
+    match self {
+        .List(item) | .Iter { item, .. } => await item.any(fits),
+        .Tuple(parts) | .Named { args: parts, .. } => await parts.iter().any(fn(part) { await part.any(fits) }),
+        .Fn { params, ret, .. } => await params.iter().any(fn(part) { await part.any(fits) }) || await ret.any(fits),
+        _ => false,
+    }
+}
+
+/// The type with every function's effect taken out (as never): what it is as
+/// data, since a function value is the same whether it suspends or not.
+pub fn Ty.erased(self) -> Ty { self.with(fn(part) { part.erased() }, effect: fn(_) { NEVER }) }
+
+/// The type with each type parameter replaced by its type in `args`.
+pub fn Ty.with_params(self, args: List<Ty>) -> Ty {
+    match self {
+        .Param(i) => args[i],
+        _ => self.with(fn(part) { part.with_params(args) }, effect: fn(eff) { eff }),
+    }
+}
+
+/// Whether the type holds an unknown.
+pub fn Ty.has_vars(self) -> Bool { self.any(fn(ty) { ty is .Var(_) }) }
+
+/// Whether the type holds the type parameter `i`.
+pub fn Ty.has_param(self, i: Int) -> Bool { self.any(fn(ty) { ty == .Param(i) }) }
+
+/// Whether the type mentions the record, class or enum `wanted`.
+pub fn Ty.mentions(self, wanted: Str) -> Bool {
+    self.any(fn(ty) { match ty { .Named { name, .. } => name == wanted, _ => false } })
+}
+
+/// The name that its methods go under: `List` for `List<Int>`. Tuples, functions,
+/// unknowns and type parameters have none.
+pub fn Ty.key(self) -> Option<Str> {
+    match self {
+        .Tuple(_) | .Fn { .. } | .Var(_) | .Param(_) | .Writer => None,
+        .List(_) => Some("List"),
+        .Iter { .. } => Some("Iter"),
+        .Named { name, .. } => Some(name),
+        _ => Some(self.shown()),
+    }
+}
+
+/// The type as source text, with `names` for its type parameters.
+pub fn Ty.shown(self, names: List<Str> = []) -> Str {
+    let all = fn(types: List<Ty>) { types.iter().map(fn(ty) { ty.shown(names) }).to_list().join(", ") }
+    match self {
+        .Nil => "Nil",
+        .Bool => "Bool",
+        .Integer(width) => width.name(),
+        .Float => "Float",
+        .Char => "Char",
+        .Str => "Str",
+        .Bytes => "Bytes",
+        .Range => "Range",
+        .Writer => "Writer",
+        .List(item) => "List<{item.shown(names)}>",
+        .Iter { item, .. } => "Iter<{item.shown(names)}>",
+        .Tuple(parts) => "({all(parts)})",
+        .Fn { params, ret, .. } => "fn({all(params)}){if ret == .Nil { "" } else { " -> {ret.shown(names)}" }}",
+        .Named { name, args } => if args.len() == 0 { name } else { "{name}<{all(args)}>" },
+        .Var(_) => "_",
+        .Param(i) => names.get(i).unwrap_or("T{i}"),
+    }
+}
+
+/// A type that may be generic: `fn<T>(List<T>) -> T`.
+pub record Scheme {
+    /// The names of its type parameters, which `Param`s in it count.
+    params: List<Str>,
+    /// The traits each type parameter must have: `fn<T: Show>`.
+    bounds: List<List<Str>>,
+    ty: Ty,
+    /// How many effect parameters it has, which `Eff.Params` in it count.
+    effects: Int,
+}
+
+/// The type `ty`, which is not generic.
+pub fn mono(ty: Ty) -> Scheme { Scheme { params: [], bounds: [], ty, effects: 0 } }
+
+/// Whether calling it suspends whatever it is passed.
+pub fn Scheme.suspends(self) -> Bool { self.ty is .Fn { eff: .Suspends, .. } }
+
+/// Whether its type or its bounds mention the type or trait `name`.
+pub fn Scheme.mentions(self, name: Str) -> Bool {
+    self.ty.mentions(name) || self.bounds.iter().any(fn(traits) { traits.contains(name) })
+}
+
+/// Its type as source text, and whether calling it suspends.
+pub fn Scheme.shown(self) -> Str {
+    let suspends = match self.ty {
+        // Calling one making an Iter runs nothing: using the Iter does.
+        .Fn { ret: .Iter { .. }, eff: .Suspends, .. } => ", its items suspend",
+        .Fn { eff: .Suspends, .. } => ", suspends",
+        _ => "",
+    }
+    let text = self.ty.shown(names: self.params)
+    if self.params.len() == 0 {
+        return "{text}{suspends}"
+    }
+    let params = self.params.iter().enumerate().map(fn(p) {
+        let (i, name) = p
+        match self.bounds.get(i) {
+            Some(traits) if traits.len() > 0 => "{name}: {traits.join(" + ")}",
+            _ => name,
+        }
+    })
+    let rest = if text.starts_with("fn") { text.byte_slice(start: 2, end: text.byte_len()) } else { text }
+    "fn<{params.to_list().join(", ")}>{rest}{suspends}"
+}
+
+test "types print as source" {
+    let int_test = function([INT], ret: .Bool)
+    assert_eq(function([.List(INT), int_test], ret: .Nil).shown(), "fn(List<Int>, fn(Int) -> Bool)")
+    let first = Scheme { params: ["T"], bounds: [[]], ty: function([.List(.Param(0))], ret: .Param(0)), effects: 0 }
+    assert_eq(first.shown(), "fn<T>(List<T>) -> T")
+    let two = function([.Param(0), .Param(1)], ret: .Str)
+    assert_eq(Scheme { params: ["T", "U"], bounds: [["Show", "Eq"], []], ty: two, effects: 0 }.shown(), "fn<T: Show + Eq, U>(T, U) -> Str")
+    assert_eq(two.shown(), "fn(T0, T1) -> Str")
+    assert_eq(mono(.Fn { params: [INT], ret: .Nil, eff: .Suspends }).shown(), "fn(Int), suspends")
+    let items = Ty.Iter { item: .Range, eff: .Suspends }
+    assert_eq(mono(.Fn { params: [], ret: items, eff: .Suspends }).shown(), "fn() -> Iter<Range>, its items suspend")
+    assert_eq(result(ok: option(INT), err: .Str).shown(), "Result<Option<Int>, Str>")
+    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .Writer, .Var(3)])
+    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, Writer, _)")
+}
+
+test "widths hold their numbers" {
+    let ends = fn(w: Width) { (w.min().size, w.max().size) }
+    assert_eq(ends(.U8), (0, 255))
+    assert_eq(ends(.S8), (128, 127))
+    assert_eq(ends(.S64), (9_223_372_036_854_775_808, 9_223_372_036_854_775_807))
+    assert_eq(ends(.U64), (0, 18_446_744_073_709_551_615))
+    let fits = fn(n: U64, negative: Bool) { Width.U16.fits(Integer { negative, size: n }) }
+    assert_eq((fits(65535, false), fits(65536, false), fits(1, true)), (true, false, false))
+    assert(Width.S16.fits(Integer { negative: true, size: 32768 }), "the least S16")
+    for width in WIDTHS {
+        assert_eq(width_named(width.name()), Some(width))
+        assert_eq((width.flip().bits(), width.flip().signed()), (width.bits(), !width.signed()))
+        assert_eq(width.a_name(), "{if width.signed() { "an" } else { "a" }} {width.name()}")
+    }
+}
+
+test "what types hold" {
+    let of = function([.Named { name: "Box", args: [.Param(1)] }], ret: .Tuple([.Var(0), .Nil]))
+    assert_eq((of.has_vars(), of.has_param(1), of.has_param(0)), (true, true, false))
+    assert_eq((of.mentions("Box"), of.mentions("Int")), (true, false))
+    assert_eq(Ty.List(INT).has_vars(), false)
+    assert_eq((INT.is_simple(), Ty.List(INT).is_simple(), option(INT).is_simple()), (true, false, false))
+    assert(Ty.Named { name: "Box", args: [] }.is_simple(), "a record with no type parameters")
+    assert_eq((Ty.List(INT).key(), INT.key(), option(INT).key(), of.key()), (Some("List"), Some("Int"), Some("Option"), None))
+    assert_eq(Ty.Iter { item: INT, eff: NEVER }.key(), Some("Iter"))
+    let waits = Ty.List(.Iter { item: .Fn { params: [], ret: .Nil, eff: .Suspends }, eff: .Node(2) })
+    assert_eq(waits.erased(), .List(.Iter { item: function([], ret: .Nil), eff: NEVER }))
+    assert_eq(of.with_params([.Nil, .Str]).shown(), "fn(Box<Str>) -> (_, Nil)")
+    let scheme = Scheme { params: ["T"], bounds: [["Show"]], ty: of, effects: 0 }
+    assert_eq((scheme.mentions("Show"), scheme.mentions("Box"), scheme.mentions("T")), (true, true, false))
+    assert_eq((scheme.suspends(), mono(.Fn { params: [], ret: .Nil, eff: .Suspends }).suspends()), (false, true))
+}

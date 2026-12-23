@@ -93,7 +93,7 @@ fake Zones {
             path.starts_with(start) && !path.byte_slice(start: start.byte_len(), end: path.byte_len()).contains("/")
         })
         Ok(inside.map(fn(path) {
-            let file = kept[path].map(fn(parts) { FileInfo { size: Zones.size(parts), versions: 1, unversioned: false } })
+            let file = kept[path].map(fn(parts) { FileInfo { size: Zones.size(parts), version: 1, unversioned: false } })
             Entry { name: path.byte_slice(start: start.byte_len(), end: path.byte_len()), modified: dates.get(path), file: file }
         }).to_list())
     }
