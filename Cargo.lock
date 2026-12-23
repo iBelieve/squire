@@ -24,7 +24,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -33,9 +33,10 @@ version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -46,10 +47,11 @@ checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead",
  "aes",
- "cipher",
+ "cipher 0.5.2",
  "ctr",
  "ctutils",
  "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -71,15 +73,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "async-lock"
-version = "3.5.0"
+name = "ascii"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "pin-project-lite",
-]
+checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
 
 [[package]]
 name = "async-trait"
@@ -186,13 +183,25 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chacha20"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.5.2",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -202,9 +211,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
- "chacha20",
- "cipher",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
  "poly1305",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common 0.1.7",
+ "inout 0.1.4",
+ "zeroize",
 ]
 
 [[package]]
@@ -215,7 +235,8 @@ checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
  "block-buffer 0.12.2",
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -280,24 +301,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -305,8 +326,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "serde",
  "serde_derive",
@@ -315,8 +336,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -345,8 +366,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -357,21 +378,21 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 
 [[package]]
 name = "cranelift-control"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -381,8 +402,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
@@ -392,13 +413,13 @@ dependencies = [
 
 [[package]]
 name = "cranelift-isle"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 
 [[package]]
 name = "cranelift-native"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -408,23 +429,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
-
-[[package]]
-name = "crc"
-version = "3.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
-dependencies = [
- "crc-catalog",
-]
-
-[[package]]
-name = "crc-catalog"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+version = "0.139.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 
 [[package]]
 name = "crc32fast"
@@ -487,7 +493,7 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -511,6 +517,7 @@ dependencies = [
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
+ "rand_core",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -567,6 +574,15 @@ dependencies = [
  "const-oid",
  "pem-rfc7468",
  "zeroize",
+]
+
+[[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -635,7 +651,9 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core",
  "sha2 0.11.3",
+ "signature",
  "subtle",
  "zeroize",
 ]
@@ -727,40 +745,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "event-listener"
-version = "5.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
-dependencies = [
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener",
- "pin-project-lite",
-]
-
-[[package]]
-name = "ext4plus"
-version = "0.1.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c83a722564b63b6ed4265a3bff5888bc50ce66c2f7eccb33e716d384a884144"
-dependencies = [
- "async-lock",
- "async-trait",
- "bitflags 2.13.2",
- "crc",
- "maybe-async",
- "spin 0.10.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -841,6 +826,7 @@ checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
 dependencies = [
  "futures-channel",
  "futures-core",
+ "futures-executor",
  "futures-io",
  "futures-sink",
  "futures-task",
@@ -864,10 +850,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
+name = "futures-executor"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "futures-sink"
@@ -890,6 +898,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-io",
+ "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",
@@ -919,12 +928,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
+ "rand_core",
+]
+
+[[package]]
 name = "ghash"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -1016,6 +1038,7 @@ version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -1144,10 +1167,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "init"
-version = "0.1.0"
+name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "wit-bindgen",
+ "generic-array",
 ]
 
 [[package]]
@@ -1173,6 +1198,27 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "keccak"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "hybrid-array",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core",
+]
 
 [[package]]
 name = "lang"
@@ -1257,17 +1303,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
-name = "maybe-async"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "746873a384ad60adc5db74471dfaba74bd278afbdcfd81db93fafcdfc8b5ca0c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1290,6 +1325,51 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c"
+dependencies = [
+ "cpufeatures 0.3.2",
+ "hybrid-array",
+ "keccak",
+ "kem",
+ "module-lattice",
+ "rand_core",
+ "sha3",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -1420,6 +1500,7 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.2",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1431,6 +1512,7 @@ dependencies = [
  "cpubits",
  "cpufeatures 0.3.2",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1501,8 +1583,8 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-bitset",
  "pulley-macros",
@@ -1511,8 +1593,8 @@ dependencies = [
 
 [[package]]
 name = "pulley-macros"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1527,6 +1609,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand_core"
@@ -1567,7 +1655,7 @@ checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom",
+ "getrandom 0.2.17",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
@@ -1632,7 +1720,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1780,6 +1868,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1837,21 +1947,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "snafu"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e45cb604038abb7b926b679887b3226d8d0f23874b66623625a0454be425a4b7"
+dependencies = [
+ "snafu-derive",
+]
+
+[[package]]
+name = "snafu-derive"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "287f59010008f0d7cf5e3b03196d666c1acc46c8d3e9cf34c28a1a7157601e72"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "spdx"
 version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ee68a0bcb4ca2153e4ddaafe134777134e46913edbb2707e139ab5225959f6"
 dependencies = [
  "smallvec",
-]
-
-[[package]]
-name = "spin"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
-dependencies = [
- "lock_api",
 ]
 
 [[package]]
@@ -1877,6 +1999,15 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]
@@ -1923,7 +2054,7 @@ name = "squire-kernel"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
- "spin 0.12.3",
+ "spin",
  "squire-engine",
  "squire-runtime",
  "squire-sched",
@@ -1937,7 +2068,8 @@ name = "squire-link"
 version = "0.1.0"
 dependencies = [
  "futures",
- "spin 0.12.3",
+ "lang",
+ "spin",
  "squire-engine",
  "squire-sched",
  "wasmtime",
@@ -1973,7 +2105,7 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "sha2 0.11.3",
- "spin 0.12.3",
+ "spin",
  "squire-engine",
  "squire-link",
  "squire-optional",
@@ -1988,16 +2120,16 @@ dependencies = [
 name = "squire-sched"
 version = "0.1.0"
 dependencies = [
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
 name = "squire-store"
 version = "0.1.0"
 dependencies = [
- "ext4plus",
+ "futures",
  "lang",
- "sha2 0.11.3",
+ "rustix",
  "squire-engine",
  "wasmtime",
 ]
@@ -2014,25 +2146,119 @@ name = "squire-virtio"
 version = "0.1.0"
 
 [[package]]
+name = "ssh"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "futures",
+ "getrandom 0.4.4",
+ "sha2 0.11.3",
+ "sunset",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "ssh-cipher"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f7ada35b05fb4161cf275217828f28a54a3969e6b9abcac53a7d2c3c2a3e19"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
+ "des",
+ "poly1305",
+ "ssh-encoding",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f3ee6c86c2c0ca12fb0d6e0ab534b17fb477ea4a9c80444b5c029f801b925fe"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "ssh-encoding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3fce4dfaa4d4a2ea59d9d7deb463460fb8c0419acd0ca8614578c737fd219f"
+dependencies = [
+ "base64ct",
+ "ctutils",
+ "digest 0.11.3",
+ "pem-rfc7468",
+ "ssh-derive",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-key"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d3568b7d177c15e3bfe93292648d8178e02069367a4a59721a921e98b993260"
+dependencies = [
+ "ctutils",
+ "ml-dsa",
+ "signature",
+ "ssh-cipher",
+ "ssh-encoding",
+ "zeroize",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "store"
-version = "0.1.0"
-dependencies = [
- "squire-optional",
- "squire-store",
- "wit-bindgen",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "sunset"
+version = "0.6.0"
+source = "git+https://github.com/mkj/sunset?rev=2cf26e52791315844596adddbfc953e8c2030daf#2cf26e52791315844596adddbfc953e8c2030daf"
+dependencies = [
+ "aes",
+ "ascii",
+ "chacha20 0.9.1",
+ "cipher 0.5.2",
+ "ctr",
+ "digest 0.11.3",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "heapless",
+ "hmac",
+ "log",
+ "ml-kem",
+ "poly1305",
+ "rand_core",
+ "sha2 0.11.3",
+ "snafu",
+ "ssh-key",
+ "subtle",
+ "sunset-sshwire-derive",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "sunset-sshwire-derive"
+version = "0.3.0"
+source = "git+https://github.com/mkj/sunset?rev=2cf26e52791315844596adddbfc953e8c2030daf#2cf26e52791315844596adddbfc953e8c2030daf"
+dependencies = [
+ "virtue",
+]
 
 [[package]]
 name = "syn"
@@ -2223,6 +2449,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "virtue"
+version = "0.0.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7302ac74a033bf17b6e609ceec0f891ca9200d502d31f02dc7908d3d98767c9d"
+
+[[package]]
 name = "wac-graph"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2358,8 +2590,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -2402,8 +2634,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-environ"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -2431,8 +2663,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-macro"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -2445,13 +2677,13 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
@@ -2460,8 +2692,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cranelift"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -2484,8 +2716,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-fiber"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cc",
  "libc",
@@ -2497,8 +2729,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-debug"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cc",
  "wasmtime-internal-versioned-export-macros",
@@ -2506,8 +2738,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -2516,8 +2748,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-unwinder"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -2527,8 +2759,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2537,8 +2769,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-winch"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-codegen",
  "gimli",
@@ -2553,8 +2785,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -2611,13 +2843,13 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "winch-codegen"
-version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-6#55a7d3fe87bd401c609fa8240c8d30a1fc1438e3"
+version = "52.0.1"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.1#6a7ff0ea20a0bc88caf4349c48e668faed5e0ab9"
 dependencies = [
  "cranelift-assembler-x64",
  "cranelift-codegen",
@@ -2726,6 +2958,7 @@ version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e39ee55f27363e394170791f507cfad3e6168c0ac7bd14a243c08f410855b46"
 dependencies = [
+ "futures",
  "wit-bindgen-rust-macro",
 ]
 
@@ -2887,6 +3120,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

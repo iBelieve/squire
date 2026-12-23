@@ -1,3 +1,5 @@
+use @/checksum/{crc32c, file_seed}
+
 /// What a file is.
 pub enum Kind {
     File,
@@ -32,6 +34,13 @@ pub record Inode {
     /// with the others, or 0.
     attributes: Bytes,
     attribute_block: Int,
+    /// What the checksums of its blocks go on from, on a disk that has them
+    /// (checksum.sq).
+    seed: U32,
+} where number > 0 && size >= 0 && attribute_block >= 0
+
+pub fn Inode.is_folder(self) -> Bool {
+    self.kind == .Folder
 }
 
 /// The part of an inode on the disk that all of them have: the fields this
@@ -90,8 +99,38 @@ let IN_BLOCKS = u32(0x40000)
 let FILE = 0x8000
 let FOLDER = 0x4000
 
-/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`.
-pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, Str> {
+/// Where the low and the high half of an inode's checksum are, and what
+/// tells it from others that had its number.
+let SUM_LOW = 0x7c
+let SUM_HIGH = 0x82
+let GENERATION = 0x64
+
+/// What the checksums of the inode that `raw` holds, and of its blocks, go
+/// on from.
+fn seed_of(seed: U32, number: Int, raw: Bytes) -> U32 {
+    file_seed(seed, number, generation: raw.u32_le(GENERATION))
+}
+
+/// `raw`, inode `number`, with its checksum, on a file system whose checksums
+/// go on from `seed`.
+pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
+    // An inode has the high half only if its fields go that far.
+    let has_high = raw.len() > BASE && BASE + int(raw.u16_le(BASE)) >= SUM_HIGH + 2
+    raw.set_le(SUM_LOW, u16(0))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(0))
+    }
+    let sum = crc32c(seed_of(seed, number, raw), raw)
+    raw.set_le(SUM_LOW, u16(sum & 0xffff))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(sum >> 16))
+    }
+    raw
+}
+
+/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
+/// and, if it has them, checksums that go on from `seed`.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None) -> Result<Inode, Str> {
     let base = Base.from_bytes(raw, 0)?
     let mode = int(base.mode)
     if base.links == 0 || mode == 0 {
@@ -111,10 +150,10 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
     Ok(Inode {
         number: number,
         kind: match mode >> 12 {
-            0x8 => File,
-            0x4 => Folder,
-            0xa => Link,
-            _ => Special,
+            0x8 => .File,
+            0x4 => .Folder,
+            0xa => .Link,
+            _ => .Special,
         },
         mode: mode & 0xfff,
         owner: int(base.owner_low) | int(base.owner_high) << 16,
@@ -126,12 +165,19 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
         has_extents: base.flags & HAS_EXTENTS != 0,
         attributes: raw[attributes..raw.len()],
         attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
+        seed: match seed {
+            Some(start) => seed_of(start, number, raw),
+            None => 0,
+        },
     })
 }
 
 /// The bytes of a new, empty file or folder, `size` of them, made at `now`,
 /// with the extents `map`.
-pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str> {
+pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
+    requires size >= BASE && map.len() == 60
+    ensures Ok(raw) => raw.len() == size
+{
     var raw = bytes(size)
     Base {
         mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
@@ -139,7 +185,7 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
         links: if folder { 2 } else { 1 },
         accessed: low_time(clamped(seconds: now, size)),
         flags: HAS_EXTENTS,
-        map: bytes(map),
+        map: map,
         ..Base.from_bytes(raw, 0)?
     }.write_to(raw, 0)
     if size >= BASE + EXTRA {
@@ -154,7 +200,10 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
 
 /// `raw`, an inode, changed at `now`: its contents too, or only what else is
 /// known of it.
-pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str> {
+pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str>
+    requires raw.len() >= BASE
+    ensures Ok(new) => new.len() == old(raw.len())
+{
     if raw.len() >= BASE + EXTRA && raw.u16_le(BASE) == 0 {
         raw.set_bytes(BASE, bytes(EXTRA))
         raw.set_le(BASE, u16(EXTRA))
@@ -205,7 +254,7 @@ test "times go on after 2038, and before 1970" {
     let raw = new_inode(false, mode: 0x1a4, now: 5_000_000_000, size: 256, bytes(60))?
     let file = Inode.parse(12, raw, 4096)?
     assert_eq(file.modified, 5_000_000_000)
-    assert_eq(file.kind, File)
+    assert_eq(file.kind, .File)
     assert_eq(file.mode, 0x1a4)
     let older = Inode.parse(12, stamp(bytes(raw), -5, true)?, 4096)?
     assert_eq(older.modified, -5)

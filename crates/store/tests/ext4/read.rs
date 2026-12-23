@@ -2,23 +2,20 @@
 //! refuse disks it cannot read, and give errors, never trap, on damaged
 //! ones.
 
-use crate::common::{bytes, judges, sum};
+use crate::common::{DISK_MIB, bytes, judges, sum};
 use crate::{Machine, Rng, damage, read, run, tool, walk};
-use squire_store::layout::{MKE2FS_ARGS, Version, blob_path};
-use squire_store::{Disk, SECTOR_SIZE, Store, Zone};
-use std::cell::RefCell;
+use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Files of every kind the library reads, in the folder `dir`.
-fn make_tree(dir: &Path) {
+pub fn make_tree(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir.join("a/b/c")).unwrap();
     fs::write(dir.join("empty"), b"").unwrap();
@@ -54,15 +51,17 @@ fn make_tree(dir: &Path) {
     set_aside.write_all(&bytes(4096, 1)).unwrap();
     set_aside.set_len(1 << 20).unwrap();
 
-    // A folder of many blocks.
+    // A folder of many blocks: its index has two levels with blocks of 1 KiB.
     fs::create_dir(dir.join("many")).unwrap();
-    for i in 0..1500 {
-        fs::write(dir.join(format!("many/a file, number {i}")), format!("{i}")).unwrap();
+    for i in 0..5000 {
+        // Most have nothing in them, so that they fit on the disk.
+        let data = if i < 1000 { format!("{i}") } else { String::new() };
+        fs::write(dir.join(format!("many/a file, number {i}")), data).unwrap();
     }
 }
 
 /// The lines the reader should print for what is in `dir`, at `path`.
-fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: &mut Vec<String>) {
+pub fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: &mut Vec<String>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let name = format!("{path}/{}", entry.file_name().to_str().unwrap());
@@ -78,6 +77,8 @@ fn expected(dir: &Path, path: &str, attributes: &dyn Fn(&str) -> String, lines: 
         } else if meta.is_symlink() {
             let target = fs::read_link(entry.path()).unwrap();
             ("Link", meta.nlink(), format!("-> {}", target.display()))
+        } else if !meta.is_file() {
+            ("Special", meta.nlink(), String::new())
         } else {
             let data = fs::read(entry.path()).unwrap();
             (
@@ -128,7 +129,10 @@ fn it_reads_what_e2fsprogs_writes() {
             "small inodes, no groups",
             with(&["-b", "2048", "-I", "128", "-O", "^64bit,^metadata_csum,^flex_bg"]),
         ),
-        ("16 KiB blocks", with(&["-b", "16384", "-O", "^has_journal"])),
+        (
+            "16 KiB blocks",
+            with(&["-b", "16384", "-N", "8000", "-O", "^has_journal"]),
+        ),
     ] {
         let path = judges.disk_of(&tree, &args);
         judges.debugfs(&path, "ea_set /small.txt user.kind short");
@@ -192,75 +196,15 @@ fn it_reads_times_past_2038() {
     assert!(lines[0].contains(" 5000000000 "), "{lines:?}");
 }
 
-struct MemDisk(Rc<RefCell<Vec<u8>>>);
-
-impl Disk for MemDisk {
-    fn sectors(&self) -> u64 {
-        (self.0.borrow().len() / SECTOR_SIZE) as u64
-    }
-
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), String> {
-        let at = sector as usize * SECTOR_SIZE;
-        buf.copy_from_slice(&self.0.borrow()[at..at + buf.len()]);
-        Ok(())
-    }
-
-    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
-        let at = sector as usize * SECTOR_SIZE;
-        self.0.borrow_mut()[at..at + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// What today's store writes, in Rust: every blob, and a file's labels.
-#[test]
-fn it_reads_what_the_store_writes() {
-    let Some(judges) = judges("ext4-store") else {
-        return;
-    };
-    let data = Rc::new(RefCell::new(judges.mkfs()));
-    let mut store = Store::open(Box::new(MemDisk(data.clone()))).unwrap();
-    let user = store.zone(Zone::User).unwrap();
-    let mut blobs = Vec::new();
-    for i in 0..60 {
-        let contents = bytes(i * i * 200 + i, i as u8);
-        let folder = user.join(&format!("folder {}", i % 7)).unwrap();
-        if i < 7 {
-            store.create_folder(&folder).unwrap();
-        }
-        let file = folder.join(&format!("file {i}")).unwrap();
-        store.write(&file, &contents).unwrap();
-        blobs.push(contents);
-    }
-    drop(store);
-    let disk = Arc::new(data.take());
-    let lines = walk(&disk, "the store's disk");
-    for contents in blobs {
-        let (_, path) = blob_path(&Version::of(&contents).hash);
-        let about = format!(" {} {:016x}", contents.len(), sum(&contents));
-        let line = lines.iter().find(|l| l.starts_with(&format!("{path} File ")));
-        let line = line.unwrap_or_else(|| panic!("no {path}"));
-        assert!(line.ends_with(&about), "{line}");
-    }
-    let file = lines
-        .iter()
-        .find(|l| l.starts_with("/squire/zones/user/folder 3/file 59 "));
-    // "private", in hex.
-    let label = " user.squire.labels=70726976617465";
-    assert!(file.is_some_and(|f| f.contains(label)), "{file:?}");
-}
-
 /// Disks it cannot read, and why it says so.
 #[test]
 fn it_refuses_what_it_cannot_read() {
     let Some(judges) = judges("ext4-refuse") else {
         return;
     };
-    let good = judges.mkfs();
+    // Checksums would notice the changes first.
+    let plain = [&MKE2FS_ARGS[..], &["-O", "^metadata_csum"]].concat();
+    let good = judges.empty(&plain, DISK_MIB).to_vec();
     let refuse = |why: &str, change: &dyn Fn(&mut Vec<u8>)| {
         let mut disk = good.clone();
         change(&mut disk);
@@ -303,8 +247,10 @@ fn it_gives_errors_for_impossible_sizes() {
     let tree = judges.dir.join("tree");
     let _ = fs::remove_dir_all(&tree);
     fs::create_dir(&tree).unwrap();
-    // Squire's options give 32-byte group descriptors; these 64-byte ones.
-    let path = judges.disk_of(&tree, &["-q", "-F", "-t", "ext4", "-b", "4096"]);
+    // With 64-byte group descriptors, but no checksums: they would
+    // notice first.
+    let args = ["-q", "-F", "-t", "ext4", "-b", "4096", "-O", "^metadata_csum"];
+    let path = judges.disk_of(&tree, &args);
     let good = fs::read(&path).unwrap();
     let number = |at: usize| u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
     assert_eq!(good[1024 + 0xfe], 64, "the size of a descriptor");
@@ -345,7 +291,16 @@ fn damaged_disks_do_not_stop_it() {
     fs::remove_dir_all(tree.join("many")).unwrap();
     for args in [
         MKE2FS_ARGS.to_vec(),
-        vec!["-q", "-F", "-t", "ext4", "-b", "1024", "-O", "^has_journal"],
+        vec![
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "1024",
+            "-O",
+            "^has_journal,^metadata_csum",
+        ],
     ] {
         let path = judges.disk_of(&tree, &args);
         judges.debugfs(&path, "ea_set /small.txt user.kind short");
@@ -382,6 +337,69 @@ fn damaged_disks_do_not_stop_it() {
             "the damage was hardly noticed: {noticed} of {RUNS}"
         );
     }
+}
+
+/// With checksums, any damage is noticed, unless nothing is wrong with what
+/// was read.
+#[test]
+fn checksums_notice_damage() {
+    let Some(judges) = judges("ext4-checksums") else {
+        return;
+    };
+    let tree = judges.dir.join("tree");
+    make_tree(&tree);
+    // Where these lead is in blocks like a file's, which have no checksums.
+    for link in ["link-60", "a/link-800"] {
+        fs::remove_file(tree.join(link)).unwrap();
+    }
+    // Enough for an index.
+    for i in 1000..5000 {
+        fs::remove_file(tree.join(format!("many/a file, number {i}"))).unwrap();
+    }
+    let path = judges.disk_of(&tree, &["-q", "-F", "-t", "ext4", "-b", "1024"]);
+    let long = judges.dir.join("long");
+    fs::write(&long, "x".repeat(700)).unwrap();
+    judges.debugfs(
+        &path,
+        &format!("ea_set -f {} /small.txt user.long", long.display()),
+    );
+    tool(Command::new(&judges.e2fsck).arg("-fyD").arg(&path), &[0, 1]);
+    let good = fs::read(&path).unwrap();
+    let mut machine = Machine::on(&Arc::new(good.clone()));
+    let read_all = ["walk", "0"];
+    assert_eq!(run(&mut machine, &read_all, "undamaged"), Ok(()));
+    let whole = machine.printed();
+    let sectors: Vec<u64> = machine.reads.into_iter().collect();
+
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let noticed = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (good, sectors, noticed, whole) = (&good, &sectors, &noticed, &whole);
+            scope.spawn(move || {
+                for seed in (t..RUNS).step_by(threads) {
+                    // One bit.
+                    let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed as u64 + 1));
+                    let mut disk = good.clone();
+                    let at =
+                        sectors[rng.below(sectors.len())] as usize * SECTOR_SIZE + rng.below(SECTOR_SIZE);
+                    disk[at] ^= 1 << rng.below(8);
+                    let what = format!("a bit of byte {at} changed");
+                    let (lines, result) = read(&Arc::new(disk), &read_all, &what);
+                    if result.is_err() || lines.iter().any(|l| l.contains(" error: ")) {
+                        noticed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        assert_eq!(&lines, whole, "{what}, and nothing was said");
+                    }
+                }
+            });
+        }
+    });
+    let noticed = noticed.into_inner();
+    assert!(
+        noticed > RUNS / 4,
+        "the damage was hardly noticed: {noticed} of {RUNS}"
+    );
 }
 
 /// How many damaged disks to read, of each kind.

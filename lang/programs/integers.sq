@@ -1177,3 +1177,60 @@ print(s8(127))
 ---
 // A constant.
 print(u64(18446744073709551615))
+---
+// Shifts and sums of numbers known as the program is compiled, also by way
+// of a small function.
+fn turned(x: U32, by: Int) -> U32 { (x >> by) | (x << (32 - by)) }
+fn low(x: S8, by: U8) -> S8 { (x << by) >> by }
+let x = u32(0x8000_0001)
+print(turned(x, 1), turned(x, 31), turned(x, 16).hex(), low(s8(-1), 7), low(s8(127), 0))
+print(u8(255) << 7, s16(-32768) >> 15, u64(1) << 63, 1 << 63, -1 >> 63)
+print(turned(x, 0))
+---
+fn left(by: Int) -> Int { 1 << (by - 1) }
+print(left(1), left(64))
+print(left(0))
+---
+fn more(by: Int) -> Int { 9223372036854775807 + by }
+print(more(-1))
+print(more(1))
+---
+// Calculations on 32 bits, which stay in 32 bits from one operator to the
+// next when compiled: rotations, shifts by every kind of known number,
+// and values between them with the top bit set.
+fn turned(x: U32, by: Int) -> U32 {
+    (x >> by) | (x << (32 - by))
+}
+fn mixed(x: U32, y: U32) -> U32 {
+    ((x & y) ^ (!x & 0xdead_beef)).wrapping_mul(0x9e37_79b1) ^ turned(y, 13).wrapping_sub(x | 1)
+}
+fn squeezed(x: S32) -> S32 {
+    ((x >> 3) ^ !(x << 5)).wrapping_add(x & -8).wrapping_mul(-7) | (x >> 31)
+}
+fn slowly(xs: List<U32>) -> U32 {
+    var sum: U32 = 0xffff_fff0
+    for x in xs {
+        sum = (sum ^ turned(x, 7)).wrapping_add(await later(x) & 0xffff_ff00)
+    }
+    sum
+}
+fn later(x: U32) -> U32 {
+    await yield_now()
+    !x
+}
+let words: List<U32> = [0, 1, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
+for w in words {
+    print(w, turned(w, 1), turned(w, 31), w << 0, w >> 0, w << 31, w >> 31, mixed(x: w, y: 0x8765_4321))
+    print(w == !(!w), (w ^ 0xffff_ffff) > 5, int(w | 0x8000_0000), u64(w & 0xf000_0000) + 1, float(w ^ 1))
+}
+let numbers: List<S32> = [0, 1, -1, -2147483648, 2147483647, 305419896]
+for n in numbers {
+    print(n, squeezed(n), n << 31, n >> 31, n ^ -1, int(n & -2) - 1)
+}
+print(await slowly(words))
+---
+let x: U32 = 1
+print(x << 32)
+---
+let x: S32 = 1
+print(x >> 32)

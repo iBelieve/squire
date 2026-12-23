@@ -1,0 +1,2 @@
+// SQLite's databases, read from any file: see lib.sq.
+package: "squire:sqlite@0.1.0"

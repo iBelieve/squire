@@ -45,22 +45,39 @@ xs.push(4)
 xs[0] = 10
 print("after", xs, xs.pop(), words)
 ---
-// Another name for the list cannot change it either. (A list that can
-// change has one name, but a copy of a list of lists shares its lists.)
-var rows = [[1, 2, 3]]
-var copy = list(rows)
-for x in rows[0] {
+// Nor can a function the loop calls.
+class Row {
+    var items: List<Int>
+}
+fn Row.add(self, x: Int) {
+    self.items.push(x)
+}
+let row = Row { items: [1, 2, 3] }
+for x in row.items {
     if x == 2 {
-        copy[0].push(9)
+        row.add(9)
     }
 }
 ---
+class Row {
+    var items: List<Int>
+}
+fn Row.set_first(self, x: Int) {
+    self.items[0] = x
+}
+let row = Row { items: [1, 2, 3] }
+for x in row.items {
+    print(x)
+    row.set_first(5)
+}
+---
+// A copy of a list of lists has lists of its own, so it can change.
 var rows = [[1, 2, 3]]
 var copy = list(rows)
 for x in rows[0] {
-    print(x)
-    copy[0][0] = 5
+    copy[0].push(x)
 }
+print(rows, copy)
 ---
 // Nor can a function the loop calls.
 var xs = [1, 2]

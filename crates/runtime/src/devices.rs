@@ -19,6 +19,7 @@ use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
 use crate::{Guest, Platform};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -166,7 +167,9 @@ impl Device {
     fn io(&self) -> Result<&'static dyn DeviceIo> {
         match self.kind {
             Kind::Registers { io, .. } => Ok(io),
-            Kind::Virtio { .. } | Kind::Usb { .. } => bail!("{} has no registers for its driver", self.name),
+            Kind::Virtio { .. } | Kind::Usb { .. } => {
+                bail!("{} has no registers for its driver", self.name)
+            }
         }
     }
 
@@ -190,6 +193,31 @@ impl Device {
             self.interrupt.mask();
         }
         interrupted
+    }
+}
+
+/// A wait for a device's interrupt under way. When it ends, or the driver
+/// goes, the line is masked: nobody listens to it.
+pub(crate) struct Waiting {
+    device: &'static Device,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Waiting {
+    /// Fails if there is one for the device: two would mask the line for
+    /// each other.
+    pub(crate) fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
+        if waiting.swap(true, Ordering::AcqRel) {
+            bail!("a wait for {} is under way already", device.name);
+        }
+        Ok(Waiting { device, waiting })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.device.interrupt.mask();
+        self.waiting.store(false, Ordering::Release);
     }
 }
 
@@ -221,6 +249,8 @@ pub struct Claim {
     pub(crate) session: Option<Session>,
     /// The USB controller, likewise.
     pub(crate) controller: Option<Controller>,
+    /// Whether a wait for its interrupt is under way.
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Claim {
@@ -241,6 +271,7 @@ impl Claim {
             platform,
             session: None,
             controller: None,
+            waiting: Arc::default(),
         })
     }
 }
@@ -382,8 +413,8 @@ impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
     /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal, or for the time to pass. If the driver is gone meanwhile, the claim masks
-    /// the line again.
+    /// raise its signal, or for the time to pass. If the driver is gone
+    /// meanwhile, the claim masks the line again.
     async fn wait_up_to(&mut self, line: Resource<Line>, timeout_ns: u64) -> Result<bool> {
         let device = self.device(Slot(line.rep()))?;
         let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);

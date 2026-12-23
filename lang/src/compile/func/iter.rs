@@ -78,7 +78,7 @@ pub(super) struct Consumer {
 /// `continue` and `return` go.
 pub(super) struct Ctx {
     pub(super) scopes: Vec<Vec<(Rc<str>, Binding)>>,
-    pub(super) loops: Vec<(u32, u32, usize)>,
+    pub(super) loops: Vec<Loop>,
     pub(super) subst: Rc<[Ty]>,
     pub(super) effs: Rc<[bool]>,
     pub(super) ret: Ty,
@@ -143,7 +143,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
-        receiver: Option<&Expr>,
+        receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Result<Rc<IterCall>, String> {
         let CalleeDef {
@@ -152,8 +152,8 @@ impl FnGen {
             effs,
             params,
         } = self.callee(c, e, name)?;
-        let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args.iter().map(|a| &a.node));
+        let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
+        all.extend(args);
         let args = self.bind_args(c, &all, &params)?;
         Ok(Rc::new(IterCall {
             name: name.clone(),
@@ -194,14 +194,19 @@ impl FnGen {
 
     /// Evaluate `args`, for parameters of types `params`, in order: how
     /// the code they are passed to reaches each.
-    fn bind_args(&mut self, c: &mut Compiler, args: &[&Expr], params: &[Ty]) -> Result<Vec<Binding>, String> {
+    fn bind_args(
+        &mut self,
+        c: &mut Compiler,
+        args: &[&At<Expr>],
+        params: &[Ty],
+    ) -> Result<Vec<Binding>, String> {
         let mut out = Vec::new();
         for (arg, ty) in args.iter().zip(params) {
             if matches!(ty, Ty::Iter(..)) {
                 out.push(Binding::Iter(self.iter_of(c, arg)?));
                 continue;
             }
-            match arg {
+            match &arg.node {
                 Expr::Fn(def) => {
                     out.push(self.closure_arg(c, arg, def)?);
                     continue;
@@ -256,11 +261,15 @@ impl FnGen {
             return Err("not a function".into());
         };
         let ret = (**ret).clone();
+        // A function literal is lent what it is given: what was made just
+        // for that drops once it returns.
+        let nodes: Vec<&At<Expr>> = args.to_vec();
+        let temps = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
-        for ((param, ty), arg) in f.def.params.iter().zip(params.iter()).zip(args) {
-            self.take(c, arg)?;
+        for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
+            self.lent.insert(local);
             scope.push((param.name.clone(), Binding::Local(local)));
         }
         let _ = e;
@@ -285,6 +294,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.drop_all(c, &temps, true)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
@@ -420,7 +430,7 @@ impl FnGen {
 
     /// `yield value`: the loop's body, with its variable the value, in the
     /// loop's own code (its names, its `break` and `continue`).
-    pub(super) fn yield_item(&mut self, c: &mut Compiler, value: &Expr) -> Gen {
+    pub(super) fn yield_item(&mut self, c: &mut Compiler, value: &At<Expr>) -> Gen {
         let Some(expansion) = self.expansions.pop() else {
             return Err("yield outside an Iter's code".into());
         };
@@ -449,16 +459,16 @@ impl FnGen {
         let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((consumer.done, next, consumer.frames));
-        self.scopes.push(Vec::new());
-        self.emit(I::LocalGet(item));
-        let lending = std::mem::replace(&mut self.lending, true);
-        self.bind_value(c, &consumer.name, consumer.site, &consumer.item);
-        self.lending = lending;
-        let result = self.block(c, &consumer.body).and_then(|()| {
-            let ty = self.block_ty(c, &consumer.body);
-            self.discard(c, &ty)
+        self.loops.push(Loop {
+            done: consumer.done,
+            next,
+            outside: consumer.frames,
+            round: self.frames.len(),
         });
+        self.scopes.push(Vec::new());
+        // The round owns its item, unless it moves it on.
+        self.frames.push(Vec::new());
+        let result = self.round(c, &consumer, item);
         self.scopes.pop();
         self.loops.pop();
         self.close();
@@ -471,6 +481,20 @@ impl FnGen {
         Ok(())
     }
 
+    /// A round of the loop `consumer`, whose item is in the local `item`.
+    fn round(&mut self, c: &mut Compiler, consumer: &Consumer, item: u32) -> Gen {
+        // As it resumes, the round under way has its item, or moved it on.
+        self.resumable(c, false, None, |f, c| {
+            f.emit(I::LocalGet(item));
+            f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
+            Ok(())
+        })?;
+        self.block(c, &consumer.body)?;
+        let ty = self.block_ty(c, &consumer.body);
+        self.discard(c, &ty)?;
+        self.close_frame(c)
+    }
+
     /// The call `e` of `name` (with `receiver` as self if it is a method),
     /// a function taking an Iter: its code, compiled here.
     pub(super) fn inline_call(
@@ -478,7 +502,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
-        receiver: Option<&Expr>,
+        receiver: Option<&At<Expr>>,
         args: &[&At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
@@ -494,8 +518,9 @@ impl FnGen {
             effs,
             params,
         } = self.callee(c, e, name)?;
-        let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args.iter().map(|a| &a.node));
+        let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
+        all.extend(args);
+        let self_ty = params.first().cloned().unwrap_or(Ty::Nil);
         let bound = self.bind_args(c, &all, &params)?;
         if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             return Ok(());
@@ -517,7 +542,10 @@ impl FnGen {
             }),
         });
         let memo = self.begin_inlined();
-        let generated = self.block(c, &def.body);
+        let generated = match def.keeps.get() {
+            true => self.keeping(c, &def.body, &self_ty),
+            false => self.block(c, &def.body),
+        };
         self.end_inlined(memo);
         if generated.is_ok() {
             self.emit(I::LocalSet(result));

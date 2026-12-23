@@ -23,12 +23,12 @@
 use crate::Guest;
 use crate::capabilities::named_imports::squire::virtio::device;
 use crate::capabilities::squire::virtio::{dma, virtqueue};
-use crate::devices::{Device, Kind, Slot};
+use crate::devices::{Device, Kind, Slot, Waiting};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// The most DMA memory one driver's buffers can take, in flight or not:
@@ -258,6 +258,8 @@ impl virtqueue::HostQueue for Guest {
     async fn wait(&mut self, queue: Resource<QueueHandle>) -> Result<virtqueue::Used> {
         let (slot, index) = self.queue(&queue)?;
         let device = self.device(slot)?;
+        let waiting = self.devices[slot.0 as usize].waiting.clone();
+        let _waiting = Waiting::start(device, waiting)?;
         loop {
             self.session(slot)?.acknowledge_interrupt();
             if let Some(used) = self.pop_used(slot, index)? {
@@ -269,31 +271,40 @@ impl virtqueue::HostQueue for Guest {
         }
     }
 
-    /// `wait`, with the device's interrupt and the deadline racing: the
-    /// line is masked again if the deadline wins.
-    async fn wait_up_to(
-        &mut self,
-        queue: Resource<QueueHandle>,
-        timeout_ns: u64,
-    ) -> Result<Option<virtqueue::Used>> {
-        let (slot, index) = self.queue(&queue)?;
-        let device = self.device(slot)?;
-        let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
-        loop {
-            self.session(slot)?.acknowledge_interrupt();
-            if let Some(used) = self.pop_used(slot, index)? {
-                return Ok(Some(used));
-            }
-            if self.scheduler.now_ns() >= deadline {
-                return Ok(None);
-            }
-            device.interrupted_by(&self.scheduler, deadline).await;
-        }
-    }
-
     fn drop(&mut self, _: Resource<QueueHandle>) -> Result<()> {
         // The queue lives as long as the device is started: until the
         // driver goes.
         Ok(())
+    }
+}
+
+impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
+    /// `wait`, with the device's interrupt and the deadline racing: the
+    /// line is masked again if the deadline wins. The driver runs
+    /// meanwhile, so it holds none of the driver's state while it waits.
+    async fn wait_up_to(
+        accessor: &Accessor<T, Self>,
+        queue: Resource<QueueHandle>,
+        timeout_ns: u64,
+    ) -> Result<Option<virtqueue::Used>> {
+        let (slot, index, device, scheduler, waiting) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let (slot, index) = guest.queue(&queue)?;
+            let waiting = guest.devices[slot.0 as usize].waiting.clone();
+            Ok((slot, index, guest.device(slot)?, guest.scheduler.clone(), waiting))
+        })?;
+        let _waiting = Waiting::start(device, waiting)?;
+        let deadline = scheduler.now_ns().saturating_add(timeout_ns);
+        loop {
+            let used = accessor.with(|mut access| {
+                let guest = access.get();
+                guest.session(slot)?.acknowledge_interrupt();
+                guest.pop_used(slot, index)
+            })?;
+            if used.is_some() || scheduler.now_ns() >= deadline {
+                return Ok(used);
+            }
+            device.interrupted_by(&scheduler, deadline).await;
+        }
     }
 }

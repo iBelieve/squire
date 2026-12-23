@@ -45,7 +45,7 @@ provide Points {
     fn make(x: S32, y: S32) -> Point {
         made += 1
         print("made {made}")
-        Point { x: x, y: y, label: None, use: Warm }
+        Point { x: x, y: y, label: None, use: .Warm }
     }
 
     /// Move `p` right.
@@ -57,12 +57,22 @@ provide Points {
     fn apart(p: Point, q: Point) -> S32
     symmetric(p, q) {
         let moved = Points.shift(q, label: None)
-        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, Dot)}")
+        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, .Dot)}")
+        print("{Points.counted()} {Points.counted(xs: [])}")
         (p.x - q.x).abs()
     }
 
     fn names(xs: List<Str>) -> List<Str> {
         Host.echo_names(xs)
+    }
+
+    /// The sum of what `xs` have, and `hue`.
+    fn counted(xs: List<(Str, U32)> = [("a", 2)], hue: (Hue, Bool) = (.Cool, true)) -> (U32, (Hue, Bool)) {
+        var all = u32(0)
+        for (_, n) in xs {
+            all += n
+        }
+        (all, hue)
     }
 
     fn later(n: U32) -> U32 {
@@ -71,10 +81,10 @@ provide Points {
 
     fn form_of(i: U8) -> Form {
         match i {
-            0 => Blank,
-            1 => Tile(u32(3)),
-            2 => Framed { side: u32(4), title: Some("door") },
-            _ => Text("star"),
+            0 => .Blank,
+            1 => .Tile(u32(3)),
+            2 => .Framed { side: u32(4), title: Some("door") },
+            _ => .Text("star"),
         }
     }
 
@@ -87,9 +97,9 @@ provide Points {
 provide Shapes {
     fn area(f: Form) -> U32 {
         match f {
-            Tile(side) => side * side,
-            Framed { side, title: Some(_) } => side * side + u32(1),
-            Framed { side, title: None } => side * side,
+            .Tile(side) => side * side,
+            .Framed { side, title: Some(_) } => side * side + u32(1),
+            .Framed { side, title: None } => side * side,
             _ => u32(0),
         }
     }

@@ -2,10 +2,31 @@
 // restricted interfaces and the hosts a service gets. Every other link
 // follows from what the services provide (services/NAME/service.sqd) and
 // what their components import: tools/build-image.sh --wire works them all
-// out and writes them to system/boot.graph, which init follows. See
+// out and writes them to system/boot.sqd, which init follows. See
 // tools/mkimage/src/wiring.rs for the rules.
-start shell {
+
+// The shell on the serial port.
+start terminal {
+    give Shells
     give Launcher
+    give Power
+    give Zones
+
+    allow "example.com"
+    allow "*.example.com"
+    allow "wikipedia.org"
+    allow "*.wikipedia.org"
+}
+
+// The shell over SSH, for the keys that tools/build-image.sh put in the
+// image (SQUIRE_SSH_KEYS). It can do all that the one on the serial port can.
+start ssh {
+    config: "system/ssh.conf"
+
+    give Listen
+    give Shells
+    give Launcher
+    give Power
     give Zones
 
     allow "example.com"

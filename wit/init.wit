@@ -6,7 +6,7 @@ package squire:init@0.1.0;
 /// got through a link that init made.
 interface kernel {
   /// The text of the file `path` in the boot image, such as
-  /// `system/boot.graph`.
+  /// `system/boot.sqd`.
   read: func(path: string) -> result<string, string>;
 
   /// A component, compiled on the device.
@@ -23,20 +23,24 @@ interface kernel {
     /// that export (fused links). Calls across those links run no kernel
     /// code, but the parts share one fate: a trap in one ends all of them.
     /// Each instance of the result has its own plug instances.
-    compose: static func(socket: borrow<component>, plugs: list<borrow<component>>) -> result<component, string>;
+    compose: static func(socket: borrow<component>, plugs: list<component>) -> result<component, string>;
 
     /// Its imports, by name: an interface's full name, such as
     /// `squire:console/console@0.1.0`, or the name the component gave the
     /// import, such as `tablet`. This compiles it, if it was not
     /// yet: an error is the compiler's.
     imports: func() -> result<list<string>, string>;
+
+    /// Another handle to the same component, to hand to `compose`, which
+    /// takes its plugs' handles. An error if there are too many.
+    share: func() -> result<component, string>;
   }
 
   /// Who provides an import.
   variant provider {
     /// The kernel itself. It provides the interfaces in the `capabilities`
     /// world below, except the devices.
-    kernel,
+    built-in,
     /// The kernel, with the device of this name, such as `uart`: for a
     /// driver's `squire:hw/device` import, or its `squire:virtio/device`
     /// import for a virtio device such as `virtio-rng`, or its
@@ -48,8 +52,9 @@ interface kernel {
     device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
-    /// one, each through a kernel link of its own.
-    %instance(borrow<instance>),
+    /// one, each through a kernel link of its own. The new
+    /// instance takes the handle (see `instance.share`).
+    export-of(instance),
     /// Nothing: the component runs without it. Only for an import that is
     /// optional, which the component says in its `squire:optional` section.
     nothing,
@@ -122,6 +127,11 @@ interface kernel {
     /// instance that has callers linked to it cannot be spawned. An error
     /// then, if it is spawned already, or if it is not an app.
     spawn: func(args: list<string>) -> result<_, string>;
+
+    /// Another handle to the same instance, to link others to it. The
+    /// instance stops once every handle to it is gone and nothing is linked
+    /// to it, unless it was spawned. An error if there are too many.
+    share: func() -> result<instance, string>;
   }
 
   /// Keep compiled components in `cache`'s `squire:storage/compile-cache`
@@ -153,4 +163,5 @@ world capabilities {
   import squire:virtio/device@0.1.0;
   import squire:usb/host@0.1.0;
   import squire:launch/launcher@0.1.0;
+  import squire:power/power@0.1.0;
 }

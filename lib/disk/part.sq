@@ -1,0 +1,42 @@
+use @/disk/{Disk, SECTOR}
+use @/partitions/Partition
+
+/// The sectors of one partition of `disk`, as a disk of their own. It
+/// neither reads nor writes any others.
+pub class Part<D: Disk> {
+    disk: D,
+    start: Int,
+    count: Int,
+}
+
+pub fn Part<D>.new(disk: D, partition: Partition) -> Part<D> {
+    Part { disk: disk, start: partition.start, count: partition.sectors }
+}
+
+/// Fail unless the partition has all of the `count` sectors from `sector`.
+fn Part<D>.check(self, sector: Int, count: Int) -> Result<Nil, Str> {
+    if sector < 0 || count < 0 || sector > self.count - count {
+        return Err("the partition does not have {count} sectors from sector {sector}")
+    }
+    Ok(nil)
+}
+
+impl<D> Disk for Part<D> {
+    fn sectors(self) -> Result<Int, Str> {
+        Ok(self.count)
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        self.check(sector, count)?
+        self.disk.read(sector: self.start + sector, count)
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        self.check(sector, count: (data.len() + SECTOR - 1) / SECTOR)?
+        self.disk.write(self.start + sector, data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        self.disk.flush()
+    }
+}

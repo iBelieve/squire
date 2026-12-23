@@ -23,7 +23,7 @@ pub fn random(args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn random_count(args: List<Str>) -> Result<U32, Str> {
-    let count = number(args.get(0).unwrap_or("16")).unwrap_or(u32(0))
+    let count = number(args.first().unwrap_or("16")).unwrap_or(u32(0))
     if count < 1 || count > MAX_RANDOM {
         return Err("takes a count of 1 to {MAX_RANDOM}")
     }
@@ -40,7 +40,7 @@ pub fn fetch(url: Str) -> Result<List<Str>, Str> {
     if !available Http {
         return Err("no HTTP service: {Http.why_missing().message()}")
     }
-    Ok(page(Http.get(url)?))
+    Ok(page(await Http.get(url)?))
 }
 
 fn page(response: Response) -> List<Str> {
@@ -61,7 +61,7 @@ pub fn todo_list(args: List<Str>) -> Result<List<Str>, Str> {
     if available Todos { ask_todos(args) } else { Err("no to-do list: {Todos.why_missing().message()}") }
 }
 
-fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires Todos {
+fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires available Todos {
     if args.len() == 0 {
         let items = Todos.all()?
         return Ok(if items.len() == 0 { ["nothing to do"] } else { items.iter().map(fn(i) { item_line(i) }).to_list() })
@@ -121,12 +121,40 @@ test "todo shows what is done, and how it is used" {
 }
 
 test "a command says why its service is missing" {
-    // A test has none of them, as it has no fakes.
+    // They have no fakes, so a test has none of them.
     for (made, why) in [
         (random([]), "no random numbers: nothing provides it"),
-        (fetch("https://example.com/"), "no HTTP service: nothing provides it"),
-        (todo_list([]), "no to-do list: nothing provides it"),
+        (await fetch("https://example.com/"), "no HTTP service: nothing provides it"),
     ] {
         assert_eq(made, Err(why))
     }
+}
+
+fake Todos {
+    var items: List<Item> = []
+
+    fn add(text: Str) -> Result<Item, Str> {
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        Ok(item)
+    }
+
+    fn finish(id: U32) -> Result<Item, Str> {
+        if int(id) > items.len() {
+            return Err("no item {id}")
+        }
+        let item = Item { done: true, ..items[int(id) - 1] }
+        items[int(id) - 1] = item
+        Ok(item)
+    }
+
+    fn all() -> Result<List<Item>, Str> { Ok(list(items)) }
+}
+
+test "todo lists, adds and finishes" {
+    assert_eq(todo_list([])?, ["nothing to do"])
+    assert_eq(todo_list(["add", "buy", "milk"])?, ["[ ] 1 buy milk"])
+    assert_eq(todo_list(["done", "1"])?, ["[x] 1 buy milk"])
+    assert_eq(todo_list(["done", "2"]), Err("no item 2"))
+    assert_eq(todo_list([])?, ["[x] 1 buy milk"])
 }

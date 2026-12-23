@@ -1,0 +1,238 @@
+// Numbers in text, and integers next to Floats.
+
+/// Where a number is at the start of some text.
+pub record Found {
+    /// Its first byte, after any spaces, and the one after its last. They
+    /// are the same if the text does not start with a number.
+    start: Int,
+    end: Int,
+    /// Whether it has a point or an exponent.
+    real: Bool,
+    /// Whether only spaces are around it, before the text ends or has a NUL.
+    alone: Bool,
+    /// Whether it is so, and there is a NUL. SQLite counts with it as a Float
+    /// then, even if it is whole.
+    cut: Bool,
+}
+
+/// 2 to the 63rd, the first Float above every Int.
+pub let TOO_BIG = 9223372036854775808.0
+
+pub fn is_space(b: U8) -> Bool {
+    match b {
+        ' ' | 9..=13 => true,
+        _ => false,
+    }
+}
+
+fn digits_end(text: Str, from: Int) -> Int {
+    var at = from
+    while at < text.byte_len() && text.byte_at(at).is_ascii_digit() {
+        at += 1
+    }
+    at
+}
+
+/// The byte `at` of `text`, or 0 past its end.
+fn byte_or_zero(text: Str, at: Int) -> U8 {
+    if at < text.byte_len() { text.byte_at(at) } else { 0 }
+}
+
+/// The longest number that `text` starts with.
+pub fn find_number(text: Str) -> Found {
+    var start = 0
+    while start < text.byte_len() && is_space(text.byte_at(start)) {
+        start += 1
+    }
+    let sign = byte_or_zero(text, start)
+    let whole = if sign == '-' || sign == '+' { start + 1 } else { start }
+    var end = digits_end(text, whole)
+    var digits = end - whole
+    var real = false
+    if byte_or_zero(text, end) == '.' {
+        let after = digits_end(text, end + 1)
+        digits += after - end - 1
+        if digits > 0 {
+            end = after
+            real = true
+        }
+    }
+    if digits == 0 {
+        return Found { start: start, end: start, real: false, alone: false, cut: false }
+    }
+    if byte_or_zero(text, end) | 0x20 == 'e' {
+        let direction = byte_or_zero(text, end + 1)
+        let power = if direction == '-' || direction == '+' { end + 2 } else { end + 1 }
+        let after = digits_end(text, power)
+        if after > power {
+            end = after
+            real = true
+        }
+    }
+    var rest = end
+    while rest < text.byte_len() && is_space(text.byte_at(rest)) {
+        rest += 1
+    }
+    let cut = rest < text.byte_len() && text.byte_at(rest) == 0
+    Found { start: start, end: end, real: real, alone: cut || rest == text.byte_len(), cut: cut }
+}
+
+/// The integer that is all of `text`, unless it is too big.
+pub fn whole_number(text: Str) -> Option<Int> {
+    text.parse_int().ok()
+}
+
+/// `x` as an Int if it is one exactly.
+pub fn exact_int(x: Float) -> Option<Int> {
+    if x >= -TOO_BIG && x < TOO_BIG && float(int(x)) == x { Some(int(x)) } else { None }
+}
+
+/// `x` toward zero, or the Int nearest to it if it is too big.
+pub fn nearest_int(x: Float) -> Int {
+    if x >= TOO_BIG {
+        MOST
+    } else if x <= -TOO_BIG {
+        LEAST
+    } else {
+        int(x)
+    }
+}
+
+pub let MOST = 9223372036854775807
+
+/// The least Int.
+pub let LEAST = -9223372036854775807 - 1
+
+/// Less than 0 if `n` is less than `x`, 0 if they are equal, or else more.
+/// `x` is a number.
+pub fn compare_mixed(n: Int, x: Float) -> Int {
+    if x >= TOO_BIG {
+        return -1
+    }
+    if x < -TOO_BIG {
+        return 1
+    }
+    let near = int(x)
+    if n != near {
+        return if n < near { -1 } else { 1 }
+    }
+    // What `x` has after the point. It has none if it is so big that a
+    // Float cannot hold `near` exactly.
+    let rest = x - float(near)
+    if rest > 0.0 { -1 } else if rest < 0.0 { 1 } else { 0 }
+}
+
+/// 2 to the power of `n`, from -1074 to 1023.
+pub fn power_of_two(n: Int) -> Float {
+    var result = 1.0
+    var square = if n < 0 { 0.5 } else { 2.0 }
+    var left = n.abs()
+    while left > 0 {
+        if left & 1 == 1 {
+            result = result * square
+        }
+        left >>= 1
+        if left > 0 {
+            square = square * square
+        }
+    }
+    result
+}
+
+/// The Float with the bits `bits`; None if it is not a number.
+pub fn from_bits(bits: U64) -> Option<Float> {
+    let exponent = int(bits >> 52 & 0x7ff)
+    let fraction = int(bits & 0xf_ffff_ffff_ffff)
+    let size = if exponent == 0x7ff {
+        if fraction != 0 {
+            return None
+        }
+        1.0 / 0.0
+    } else if exponent == 0 {
+        float(fraction) * power_of_two(-1074)
+    } else {
+        float(fraction | 1 << 52) * power_of_two(exponent - 1075)
+    }
+    Some(if bits >> 63 == 1 { -size } else { size })
+}
+
+/// The bits of `x`, which is a number.
+pub fn bits_of(x: Float) -> U64 {
+    let sign = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 { u64(1) << 63 } else { 0 }
+    var size = if x < 0.0 { -x } else { x }
+    if size == 0.0 {
+        return sign
+    }
+    if size == 1.0 / 0.0 {
+        return sign | u64(0x7ff) << 52
+    }
+    if size < power_of_two(-1022) {
+        // By 2 to the power of 1074, which is no Float itself.
+        return sign | u64(int(size * power_of_two(537) * power_of_two(537)))
+    }
+    var exponent = 0
+    var step = 512
+    while step > 0 {
+        if size >= power_of_two(step) {
+            size = size * power_of_two(-step)
+            exponent += step
+        } else if size < power_of_two(1 - step) {
+            size = size * power_of_two(step)
+            exponent -= step
+        }
+        step /= 2
+    }
+    if size < 1.0 {
+        size = size * 2.0
+        exponent -= 1
+    }
+    let fraction = u64(int(size * power_of_two(52))) & 0xf_ffff_ffff_ffff
+    sign | u64(exponent + 1023) << 52 | fraction
+}
+
+test "the numbers that text starts with" {
+    for (text, number, real, alone) in [
+        ("12", "12", false, true),
+        (" -5 ", "-5", false, true),
+        ("+.5x", "+.5", true, false),
+        ("5.", "5.", true, true),
+        ("1e2", "1e2", true, true),
+        ("1e", "1", false, false),
+        ("1e+", "1", false, false),
+        ("0x10", "0", false, false),
+        ("- 5", "", false, false),
+        (".", "", false, false),
+        ("", "", false, false),
+    ] {
+        let found = find_number(text)
+        assert_eq(text.byte_slice(start: found.start, end: found.end), number)
+        assert_eq((found.real, found.alone), (real, alone))
+    }
+}
+
+test "Floats from their bits" {
+    for (bits, x) in [
+        (0x3ff0_0000_0000_0000, "1"),
+        (0xc004_0000_0000_0000, "-2.5"),
+        (0x3fb9_9999_9999_999a, "0.1"),
+        (0x7fef_ffff_ffff_ffff, "1.7976931348623157e308"),
+        (0x0010_0000_0000_0000, "2.2250738585072014e-308"),
+        (0x0000_0000_0000_0001, "5e-324"),
+        (0x7ff0_0000_0000_0000, "inf"),
+        (0, "0"),
+    ] {
+        assert_eq(from_bits(bits), Some(float(x)))
+        assert_eq(bits_of(float(x)), u64(bits))
+    }
+    assert_eq(from_bits(0x7ff8_0000_0000_0000), None)
+}
+
+test "integers next to Floats" {
+    assert_eq(compare_mixed(1, 1.0), 0)
+    assert_eq(compare_mixed(1, 1.5), -1)
+    assert_eq(compare_mixed(-1, -1.5), 1)
+    // Both are the same as Floats.
+    assert_eq(compare_mixed(9007199254740993, 9007199254740992.0), 1)
+    assert_eq(compare_mixed(9223372036854775807, TOO_BIG), -1)
+    assert_eq(compare_mixed(LEAST, -TOO_BIG), 0)
+}

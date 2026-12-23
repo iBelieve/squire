@@ -7,14 +7,16 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
-    Target, TypeBody, UnOp,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
+    Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
-use crate::check::built_in_case;
+use crate::check::is_self;
+use crate::risk::{self, Taken};
+use crate::rules::KEEPER;
 use crate::types::Width;
-use crate::value::{Closure, Held, IterCall, Object, Record, Value, equal};
-use std::cell::{Cell, RefCell};
+use crate::value::{Closure, Floats, Held, IterCall, Object, Record, Value, clip, compare, copied, equal};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -59,14 +61,25 @@ pub struct Scope {
     /// A function's parameters that borrow a resource for the call: the
     /// caller still owns them, so they are not dropped when it returns.
     lent: RefCell<Vec<Rc<str>>>,
+    /// The type parameters (as bits) of the function this is in that stand
+    /// for resources in this call of it.
+    resources: u64,
     parent: Option<Env>,
 }
 
 impl Scope {
     fn new(parent: Option<Env>) -> Env {
+        let resources = resources_in(&parent);
+        Scope::of_call(parent, resources)
+    }
+
+    /// The scope of a call where the type parameters `resources` stand for
+    /// resources.
+    fn of_call(parent: Option<Env>, resources: u64) -> Env {
         Rc::new(Scope {
             vars: RefCell::new(Vec::new()),
             lent: RefCell::new(Vec::new()),
+            resources,
             parent,
         })
     }
@@ -90,6 +103,8 @@ impl Scope {
 #[derive(Debug)]
 pub struct Error {
     pub message: String,
+    /// Whether a contract or a rule of a type is false.
+    pub contract: bool,
     /// The line it stopped on, in the source of the function it was in.
     pub line: u32,
     /// Where it was: the functions it was in, innermost first.
@@ -175,15 +190,16 @@ type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 /// Whether `expr` needs no future: a literal, a variable, or an operator on
 /// such. Most expressions are, and they cost no allocation. (The parser
 /// bounds how deeply expressions nest.)
-fn simple(expr: &Expr) -> bool {
-    match expr {
+fn simple(expr: &At<Expr>) -> bool {
+    match &expr.node {
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Int(..)
         | Expr::Float(_)
         | Expr::Char(..)
         | Expr::Str(_)
-        | Expr::Var(_) => true,
+        | Expr::Var(_)
+        | Expr::Case(_) => true,
         Expr::Binary(_, left, right) => simple(left) && simple(right),
         _ => false,
     }
@@ -207,8 +223,7 @@ impl Future for ExprFut<'_> {
 }
 
 /// What the interpreter needs of records, enums and traits: the order of
-/// each record's fields, the enum each case belongs to, and the traits'
-/// default methods.
+/// each record's and case's fields, and the traits' default methods.
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
@@ -216,8 +231,10 @@ pub struct Types {
     classes: HashSet<Rc<str>>,
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
-    cases: HashMap<Rc<str>, Rc<str>>,
-    /// The named fields of the cases that have them.
+    /// The methods that check the rules of the records above that have some.
+    keepers: HashMap<Rc<str>, Rc<str>>,
+    /// The named fields of the cases that have them, by the whole names of
+    /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
@@ -233,24 +250,46 @@ struct TraitDefaults {
     impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
+/// The interpreter. A clone runs the same program: they share its
+/// [`State`]. A Stream's writer keeps one, as it runs between the calls
+/// that read the Stream.
+#[derive(Clone)]
 pub struct Interp {
+    state: Rc<State>,
+    pub max_steps: u64,
+    /// Where a module's imports go (see [`crate::module`]).
+    pub host: Option<Rc<dyn Host>>,
+    /// Where printed lines go, if not to [`output`](State::output): a
+    /// module's console. Then there is no limit on output.
+    pub print_to: Option<Rc<PrintFn>>,
+    /// Where it notes the ways the code goes, if that is wanted.
+    pub taken: Option<Rc<Taken>>,
+}
+
+impl std::ops::Deref for Interp {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+/// What changes as a program runs.
+#[derive(Default)]
+pub struct State {
+    /// The types the program defines: a Stream's writer that runs across
+    /// inputs sees those defined since it started.
+    pub types: RefCell<Rc<Types>>,
     pub globals: RefCell<HashMap<Rc<str>, Value>>,
-    pub types: Types,
     /// What the program printed, a line each.
     pub output: RefCell<Vec<String>>,
     output_bytes: Cell<usize>,
     steps: Cell<u64>,
-    pub max_steps: u64,
     /// The running task's: see [`Saved`].
     depth: Cell<u32>,
     /// Whether a method that changes a Map runs ([`WHOLE`]).
     whole: Cell<bool>,
     line: Cell<u32>,
-    /// Where a module's imports go (see [`crate::module`]).
-    pub host: Option<Rc<dyn Host>>,
-    /// Where printed lines go, if not to [`output`](Self::output): a
-    /// module's console. Then there is no limit on output.
-    pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes; and fields a call of a module's export
     /// replaced while others waited. Each with how many calls had begun
@@ -326,6 +365,119 @@ impl<'a> Running<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// What writes a Stream: the call of a function that yields its items,
+/// which runs, in the task of who reads the Stream, as it is read.
+#[derive(Default)]
+pub struct Writer {
+    /// The function, its arguments, and which of its type parameters stand
+    /// for resources (as bits), until it starts.
+    call: RefCell<Option<(Value, Vec<Value>, u64)>>,
+    running: RefCell<Option<Running<'static>>>,
+    /// Whether a task reads it: from when it asks for an item until it has
+    /// it. Nobody else can meanwhile, not even the writer's own code.
+    reading: Cell<bool>,
+    /// What it has of the interpreter while it does not run: its depth
+    /// counts from its reader's.
+    saved: RefCell<Saved>,
+    /// What it gave last: an item, or as it ended, its Result.
+    given: RefCell<Option<Value>>,
+}
+
+impl Writer {
+    /// Run it until it yields an item, which is then in `given`, or ends,
+    /// with its Result there: whether it yielded one.
+    async fn read(&self, interp: &Interp) -> Result<bool, Flow> {
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
+        let call = self.call.take();
+        if let Some((f, args, resources)) = call {
+            let own = interp.clone();
+            *self.running.borrow_mut() = Some(Running {
+                run: Box::pin(async move { own.write(f, args, resources).await }),
+                slot: Rc::default(),
+                done: false,
+            });
+        }
+        if self.running.borrow().is_none() {
+            return interp.fail("this Stream's writer failed".into());
+        }
+        let reading = Reading::new(self);
+        let reader = interp.tasks.borrow().current;
+        let next = std::future::poll_fn(|cx| {
+            let mut running = self.running.borrow_mut();
+            let Some(running) = running.as_mut() else {
+                unreachable!("only its reader ends it");
+            };
+            // Another task may run here: one its code started.
+            if interp.tasks.borrow().current != reader {
+                return pin!(Step { running, interp }).poll(cx);
+            }
+            let depth = interp.depth.get();
+            interp.swap_kept(&mut self.saved.borrow_mut(), depth);
+            let next = pin!(Step { running, interp }).poll(cx);
+            interp.swap_kept(&mut self.saved.borrow_mut(), depth);
+            next
+        })
+        .await;
+        reading.done();
+        let (value, yielded) = match next {
+            Next::Item(item) => (item, true),
+            Next::Done(result) => {
+                self.running.take();
+                (result?, false)
+            }
+        };
+        *self.given.borrow_mut() = Some(value);
+        Ok(yielded)
+    }
+
+    /// Its reader left: end its code, as if it returned where it yielded.
+    /// That only drops things, so it cannot suspend.
+    fn stop(&self, interp: &Interp) -> Result<(), Flow> {
+        if let Some((_, args, _)) = self.call.take() {
+            // It keeps everything it was passed.
+            return interp.drop_all(args.into_iter().filter(Value::holds_resource).collect());
+        }
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
+        match &*self.running.borrow() {
+            Some(running) => running.slot.stop.set(true),
+            None => return Ok(()),
+        }
+        let mut ended = pin!(self.read(interp));
+        match ended.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.map(drop),
+            Poll::Pending => interp.fail("a Stream's writer suspended as it ended".into()),
+        }
+    }
+}
+
+/// A read of a Stream that is under way. If its task ends first, as another
+/// one failed, the writer fails too: what it waits for never comes.
+struct Reading<'w>(&'w Writer);
+
+impl<'w> Reading<'w> {
+    fn new(writer: &'w Writer) -> Self {
+        writer.reading.set(true);
+        Reading(writer)
+    }
+
+    /// It has what it asked for.
+    fn done(self) {
+        self.0.reading.set(false);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.reading.set(false);
+        self.0.running.take();
     }
 }
 
@@ -412,24 +564,14 @@ pub type PrintFn = dyn Fn(&str);
 
 impl Default for Interp {
     fn default() -> Interp {
+        let state = State::default();
+        state.line.set(1);
         Interp {
-            globals: RefCell::default(),
-            types: Types::default(),
-            output: RefCell::default(),
-            output_bytes: Cell::new(0),
-            steps: Cell::new(0),
+            state: Rc::new(state),
             max_steps: MAX_STEPS,
-            depth: Cell::new(0),
-            whole: Cell::new(false),
-            line: Cell::new(1),
             host: None,
             print_to: None,
-            retired: RefCell::default(),
-            opened: Cell::default(),
-            waiting: RefCell::default(),
-            deferred: RefCell::default(),
-            tasks: RefCell::default(),
-            yielding: RefCell::default(),
+            taken: None,
         }
     }
 }
@@ -538,7 +680,7 @@ impl Interp {
     }
 
     /// A global's value.
-    fn global(&self, name: &str) -> Option<Value> {
+    pub fn global(&self, name: &str) -> Option<Value> {
         self.globals.borrow().get(name).cloned()
     }
 
@@ -548,31 +690,59 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
-            self.types.case_fields.remove(&def.name);
+            // Its checks come with it.
+            let keeper: Rc<str> = format!("{}.{KEEPER}", def.name).into();
+            let ruled = program.stmts.iter().any(|stmt| match &stmt.kind {
+                StmtKind::Fn(f) => f.name.as_ref() == Some(&keeper) && f.source == def.source,
+                _ => false,
+            });
+            let mut types = self.types.borrow_mut();
+            let keepers = &mut Rc::make_mut(&mut types).keepers;
+            match ruled {
+                true => keepers.insert(def.name.clone(), keeper),
+                false => keepers.remove(&def.name),
+            };
+            drop(types);
             match &def.body {
+                TypeBody::Refined(_) => {}
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                    self.types.records.insert(def.name.clone(), names);
-                    self.types.classes.remove(&def.name);
-                    self.types.resources.remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .records
+                        .insert(def.name.clone(), names);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .resources
+                        .remove(&def.name);
                 }
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     let names = fields.iter().map(|(f, ..)| f.clone()).collect();
-                    self.types.records.insert(def.name.clone(), names);
-                    self.types.classes.insert(def.name.clone());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .records
+                        .insert(def.name.clone(), names);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .insert(def.name.clone());
                     if matches!(def.body, TypeBody::Resource(_)) {
-                        self.types.resources.insert(def.name.clone());
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .insert(def.name.clone());
                     } else {
-                        self.types.resources.remove(&def.name);
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .remove(&def.name);
                     }
                 }
                 TypeBody::Enum(cases) => {
                     for (case, holds) in cases {
-                        self.types.cases.insert(case.clone(), def.name.clone());
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                            self.types.case_fields.insert(case.clone(), names);
-                            self.types.records.remove(case);
+                            let full = format!("{}.{case}", def.name);
+                            Rc::make_mut(&mut self.types.borrow_mut())
+                                .case_fields
+                                .insert(full.into(), names);
                         }
                     }
                 }
@@ -582,7 +752,11 @@ impl Interp {
         // again gives its new defaults to the types that use them.
         for stmt in &program.stmts {
             if let StmtKind::Trait(def) = &stmt.kind {
-                let entry = self.types.traits.entry(def.name.clone()).or_default();
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.name.clone())
+                    .or_default();
                 entry.methods = def
                     .methods
                     .iter()
@@ -592,8 +766,9 @@ impl Interp {
                 for (key, methods) in &entry.users {
                     for method in methods {
                         if let Some(def) = entry.methods.get(method) {
-                            self.globals
-                                .get_mut()
+                            self.state
+                                .globals
+                                .borrow_mut()
                                 .insert(format!("{key}.{method}").into(), closure(def, None));
                         }
                     }
@@ -604,10 +779,15 @@ impl Interp {
         // its trait may have dropped some.
         for stmt in &program.stmts {
             if let StmtKind::Impl(def) = &stmt.kind {
-                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.trait_name.clone())
+                    .or_default();
                 for method in entry.impls.remove(&def.target).unwrap_or_default() {
-                    self.globals
-                        .get_mut()
+                    self.state
+                        .globals
+                        .borrow_mut()
                         .remove(&*format!("{}.{method}", def.target));
                 }
                 entry.impls.insert(
@@ -616,9 +796,15 @@ impl Interp {
                 );
                 for method in &def.methods {
                     let name = method.name.clone().expect("named");
-                    self.globals.borrow_mut().insert(name, closure(method, None));
+                    self.state
+                        .globals
+                        .borrow_mut()
+                        .insert(name, closure(method, None));
                 }
-                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.trait_name.clone())
+                    .or_default();
                 let inherited: Vec<Rc<str>> = entry
                     .methods
                     .keys()
@@ -627,7 +813,8 @@ impl Interp {
                     .collect();
                 for method in &inherited {
                     let name: Rc<str> = format!("{}.{method}", def.target).into();
-                    self.globals
+                    self.state
+                        .globals
                         .borrow_mut()
                         .insert(name, closure(&entry.methods[method], None));
                 }
@@ -643,7 +830,7 @@ impl Interp {
             if let StmtKind::Fn(def) = &stmt.kind {
                 let name = def.name.clone().expect("named");
                 // A function in place of a resource drops it.
-                if let Some(old) = self.globals.borrow_mut().insert(name, closure(def, None))
+                if let Some(old) = self.state.globals.borrow_mut().insert(name, closure(def, None))
                     && old.holds_resource()
                 {
                     self.retire(old);
@@ -666,19 +853,13 @@ impl Interp {
             Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
+            Value::Writer(_) => return None,
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
-            Value::Case(case, _) => match built_in_case(case) {
-                Some(owner) => owner.into(),
-                None => self.types.cases.get(case)?.clone(),
-            },
+            Value::Case(case, _) => case.rsplit_once('.')?.0.into(),
             Value::Tuple(_) | Value::Fn(_) => return None,
         })
-    }
-
-    fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -691,6 +872,17 @@ impl Interp {
         self.line.set(body.pos.line);
         self.settle_top(self.drive(async { self.expr(body, &None).await }))
             .map(|_| ())
+    }
+
+    /// Call the global function `name` by itself, with steps of its own.
+    pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value, Box<Error>> {
+        self.start();
+        self.settle_top(self.drive(self.call_method(name, args)))
+    }
+
+    /// How many steps the code run last took.
+    pub fn steps_taken(&self) -> u64 {
+        self.steps.get()
     }
 
     /// End a top-level statement that gave `result`.
@@ -706,7 +898,7 @@ impl Interp {
             Err(Flow::Error(e)) => Err(e),
             // A module's top-level `?` on an Err: its start fails. A
             // test's: it does.
-            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
+            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
             }
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
@@ -734,9 +926,24 @@ impl Interp {
     fn error(&self, message: String) -> Box<Error> {
         Box::new(Error {
             message,
+            contract: false,
             line: self.line.get(),
             frames: Vec::new(),
         })
+    }
+
+    /// The code goes `way` at `node`.
+    fn goes<T>(&self, node: &T, way: usize) {
+        if let Some(taken) = &self.taken {
+            taken.note(node, way);
+        }
+    }
+
+    /// The code goes in at `node`, a choice with two ways, or past it.
+    /// Gives `goes_in` back.
+    fn chooses<T>(&self, node: &T, goes_in: bool) -> bool {
+        self.goes(node, if goes_in { risk::IN } else { risk::PAST });
+        goes_in
     }
 
     fn fail<T>(&self, message: String) -> Result<T, Flow> {
@@ -849,7 +1056,8 @@ impl Interp {
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
-                        let dropped = self.call_once(&f, vec![Value::Object(object.clone())]);
+                        let this = vec![Value::Object(object.clone())];
+                        let dropped = self.call_once(&f, this, object.resources);
                         if first.is_ok() {
                             first = dropped.map(drop);
                         }
@@ -881,7 +1089,7 @@ impl Interp {
                 }
                 // Its items, the first first.
                 Value::List(list) if list.owns => {
-                    let items = std::mem::take(&mut *list.borrow_mut());
+                    let items = std::mem::take(&mut *list.change());
                     stack.extend(items.into_iter().rev().filter(Value::holds_resource));
                 }
                 _ => {}
@@ -906,8 +1114,8 @@ impl Interp {
     /// resource: the variable will not be read again (the checker made
     /// sure), and is not dropped when its scope ends. If it is a field of
     /// the variable, what else that holds still is.
-    async fn take(&self, expr: &Expr, env: &Option<Env>) -> Eval {
-        if let Expr::Field(..) = expr {
+    async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
+        if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
                 && let Some((name, path)) = field_path(expr)
@@ -916,7 +1124,7 @@ impl Interp {
             }
             return Ok(value);
         }
-        let Expr::Var(name) = expr else {
+        let Expr::Var(name) = &expr.node else {
             return self.expr(expr, env).await;
         };
         let mut scope = env.as_deref();
@@ -925,7 +1133,7 @@ impl Interp {
                 return Ok(if slot.holds_resource() {
                     std::mem::replace(slot, Value::Nil)
                 } else {
-                    slot.clone()
+                    self.shared(expr, slot.clone())?
                 });
             }
             scope = s.parent.as_deref();
@@ -938,7 +1146,7 @@ impl Interp {
     /// be lent, to drop after the call.
     async fn args_for(
         &self,
-        args: &[&Expr],
+        args: &[&At<Expr>],
         owns: impl Fn(usize) -> bool,
         env: &Option<Env>,
     ) -> Result<(Vec<Value>, Vec<Value>), Flow> {
@@ -946,11 +1154,22 @@ impl Interp {
         let mut temps = Vec::new();
         // What this call owns so far: moved in, or made for it.
         let mut taken = Vec::new();
+        // The items to change where they are.
+        let mut changing = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let own = owns(i);
-            let value = match own {
-                true => self.take(arg, env).await,
-                false => self.expr(arg, env).await,
+            let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, args);
+            let value = match arg.steps().filter(late) {
+                Some((root, indexes)) => {
+                    Box::pin(self.steps_to(root, &indexes, env))
+                        .await
+                        .map(|(value, steps)| {
+                            changing.push((i, steps));
+                            value
+                        })
+                }
+                None if own => self.take(arg, env).await,
+                None => self.expr(arg, env).await,
             };
             let value = match value {
                 Ok(value) => value,
@@ -964,7 +1183,108 @@ impl Interp {
             }
             values.push(value);
         }
+        for (i, steps) in changing {
+            values[i] = match Box::pin(self.again(&steps)).await {
+                Ok(value) => value,
+                Err(flow) => return Err(self.abandon(flow, taken)),
+            };
+        }
         Ok((values, temps))
+    }
+
+    /// The item to change that `indexes` lead to from the list `root`
+    /// gives, and on the way each list and the index into it.
+    async fn steps_to(
+        &self,
+        root: &At<Expr>,
+        indexes: &[&At<Expr>],
+        env: &Option<Env>,
+    ) -> Result<(Value, Vec<(Value, Value)>), Flow> {
+        let mut value = self.expr(root, env).await?;
+        let mut steps = Vec::with_capacity(indexes.len());
+        for index in indexes {
+            if !steps.is_empty() {
+                self.own_items(&value)?;
+            }
+            let index = self.expr(index, env).await?;
+            let item = self.item(&value, &index).await?;
+            steps.push((std::mem::replace(&mut value, item), index));
+        }
+        Ok((value, steps))
+    }
+
+    /// The item that `steps` lead to, now that all that the change needs
+    /// is worked out: that may have given a list on the way a second name,
+    /// which is to keep its items as they are.
+    async fn again(&self, steps: &[(Value, Value)]) -> Eval {
+        let mut value = steps[0].0.clone();
+        for (_, index) in steps {
+            self.own_items(&value)?;
+            value = self.item(&value, index).await?;
+        }
+        Ok(value)
+    }
+
+    /// The item of `base` at `index`.
+    async fn item(&self, base: &Value, index: &Value) -> Eval {
+        match base {
+            Value::Object(_) => {
+                self.call_method("Map.at", vec![base.clone(), index.clone()])
+                    .await
+            }
+            _ => self.item_now(base, index),
+        }
+    }
+
+    /// [`Self::item`], of anything but a Map.
+    fn item_now(&self, base: &Value, index: &Value) -> Eval {
+        Ok(match base {
+            Value::List(items) => {
+                let items = items.borrow();
+                let i = self.index(index, items.len())?;
+                items[i].clone()
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                let i = self.index(index, bytes.len())?;
+                Value::of_bits(Width::U8, bytes[i].into())
+            }
+            Value::Range(start, end) => match index {
+                Value::Int(i) if (0..range_len(*start, *end)).contains(i) => Value::Int(start + i),
+                Value::Int(i) => {
+                    return self.fail(format!(
+                        "index {i} is out of range (the length is {})",
+                        range_len(*start, *end)
+                    ));
+                }
+                _ => return self.fail("indexes are Ints".into()),
+            },
+            _ => return self.fail("cannot index that".into()),
+        })
+    }
+
+    /// Give a list items of its own, or a Map's values.
+    fn own_items(&self, value: &Value) -> Result<(), Flow> {
+        match value {
+            Value::Object(map) => match map.get("values") {
+                Some(values) => self.own_items(&values),
+                None => Ok(()),
+            },
+            _ => {
+                self.charge_change(value)?;
+                value.own_items();
+                Ok(())
+            }
+        }
+    }
+
+    /// Charge for the copy that a change of `value` makes, if it is a list
+    /// or Bytes that shares its items.
+    fn charge_change(&self, value: &Value) -> Result<(), Flow> {
+        match value.shared_len() {
+            Some(len) => self.charge(len),
+            None => Ok(()),
+        }
     }
 
     async fn stmt(&self, stmt: &Stmt, env: Option<Env>) -> Eval {
@@ -1025,9 +1345,11 @@ impl Interp {
                     if !lends {
                         self.drop_value(subject)?;
                     }
+                    self.goes(otherwise, risk::PAST);
                     Box::pin(self.block(otherwise, env)).await?;
                     return self.fail("the else of this let did not leave".into());
                 };
+                self.goes(otherwise, risk::IN);
                 drop(subject);
                 self.drop_all(unbound)?;
                 for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
@@ -1063,9 +1385,18 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
-                let list = self.expr(list, env).await?;
+                let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &[index, value]);
+                let (list, steps) = match list.steps().filter(late) {
+                    Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
+                    None => (self.expr(list, env).await?, Vec::new()),
+                };
                 let index = self.expr(index, env).await?;
                 let mut value = self.take(value, env).await?;
+                let list = match steps.is_empty() {
+                    true => list,
+                    false => Box::pin(self.again(&steps)).await?,
+                };
+                self.charge_change(&list)?;
                 if let Value::Bytes(bytes) = list {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -1075,7 +1406,7 @@ impl Interp {
                     let Value::Sized(Width::U8, byte) = value else {
                         return self.fail("only U8s go in Bytes".into());
                     };
-                    bytes.borrow_mut()[i] = byte as u8;
+                    Rc::make_mut(&mut bytes.borrow_mut())[i] = byte as u8;
                     return Ok(Value::Nil);
                 }
                 if let map @ Value::Object(_) = list {
@@ -1098,7 +1429,7 @@ impl Interp {
                     let old = items.borrow()[i].clone();
                     value = self.binary(*op, old, value)?;
                 }
-                let old = std::mem::replace(&mut items.borrow_mut()[i], value);
+                let old = std::mem::replace(&mut items.change()[i], value);
                 // As for a field: what it held may be lent to a caller,
                 // so it ends with the call (or the statement).
                 if old.holds_resource() {
@@ -1106,8 +1437,8 @@ impl Interp {
                 }
                 Ok(Value::Nil)
             }
-            StmtKind::Assign(Target::Field(base, field), op, value) => {
-                let base = self.expr(base, env).await?;
+            StmtKind::Assign(Target::Field(place, field), op, value) => {
+                let base = self.expr(place, env).await?;
                 let mut value = self.take(value, env).await?;
                 let Value::Object(object) = base else {
                     return self.fail(format!("only an object's fields can change, not .{field}"));
@@ -1123,6 +1454,11 @@ impl Interp {
                     Some(_) => {}
                     None => return self.fail(format!("{} has no field {field}", object.name)),
                 }
+                // A method's own object is checked when it returns.
+                if !is_self(place) {
+                    let name = object.name.clone();
+                    self.keep_rules(&name, &Value::Object(object)).await?;
+                }
                 Ok(Value::Nil)
             }
             StmtKind::Return(value) => {
@@ -1137,35 +1473,57 @@ impl Interp {
                 self.yield_item(value).await?;
                 Ok(Value::Nil)
             }
+            StmtKind::Contract(contract) => Box::pin(self.contract(contract, env)).await,
             StmtKind::Break => Err(Flow::Break),
             StmtKind::Continue => Err(Flow::Continue),
         }
     }
 
     /// `for name in it { body }`, over an Iter: its code runs between
-    /// rounds, and ends with the loop, however the loop ends.
-    async fn for_iter(&self, name: &Rc<str>, it: &IterCall, body: &Block, env: &Option<Env>) -> Eval {
+    /// rounds, and ends with the loop, however the loop ends. `expr` is the
+    /// whole loop.
+    async fn for_iter(
+        &self,
+        expr: &Expr,
+        name: &Rc<str>,
+        it: &IterCall,
+        body: &Block,
+        env: &Option<Env>,
+    ) -> Eval {
         let mut running = self.start_iter(it)?;
         while let Some(item) = running.next(self).await {
             let item = item?;
+            self.goes(expr, risk::IN);
+            // The round owns its item, unless it moves it on.
             let scope = Scope::new(env.clone());
-            scope.lent.borrow_mut().push(name.clone());
             scope.define(name, item);
+            let scope = Some(scope);
             self.steps.set(self.steps.get() + 1);
-            let ended = match self.block(body, &Some(scope)).await {
+            let mut ended = match self.block(body, &scope).await {
                 Ok(value) => self.drop_value(value),
-                Err(Flow::Continue) => Ok(()),
-                Err(Flow::Break) => {
-                    running.stop(self).await?;
-                    break;
-                }
                 Err(flow) => Err(flow),
             };
-            if let Err(flow) = ended {
-                running.stop(self).await?;
-                return Err(flow);
+            if !matches!(ended, Err(Flow::Error(_)))
+                && let Some(scope) = &scope
+                && let Err(e) = self.drop_scope(scope)
+            {
+                ended = Err(e);
+            }
+            match ended {
+                Ok(()) | Err(Flow::Continue) => {}
+                Err(Flow::Break) => {
+                    running.stop(self).await?;
+                    return Ok(Value::Nil);
+                }
+                // Nothing drops once the program failed.
+                Err(Flow::Error(e)) => return Err(Flow::Error(e)),
+                Err(flow) => {
+                    running.stop(self).await?;
+                    return Err(flow);
+                }
             }
         }
+        self.goes(expr, risk::PAST);
         Ok(Value::Nil)
     }
 
@@ -1189,9 +1547,9 @@ impl Interp {
         let Some(args) = it.args.borrow_mut().take() else {
             return self.fail("this Iter was used already".into());
         };
-        let f = it.f.clone();
+        let (f, resources) = (it.f.clone(), it.resources);
         Ok(Running {
-            run: Box::pin(async move { self.generate(f, args).await }),
+            run: Box::pin(async move { self.generate(f, args, resources).await }),
             slot: Rc::default(),
             done: false,
         })
@@ -1200,8 +1558,8 @@ impl Interp {
     /// Run the function `f` of an Iter: what it yields goes to the loop
     /// using the Iter. One that does not yield hands on the Iter it
     /// returns.
-    async fn generate(&self, f: Value, args: Vec<Value>) -> Eval {
-        let value = self.apply_now(&f, args).await?;
+    async fn generate(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
+        let value = self.apply_now(&f, args, resources).await?;
         if let Value::Iter(inner) = value {
             let mut inner = self.start_iter(&inner)?;
             while let Some(item) = inner.next(self).await {
@@ -1217,6 +1575,24 @@ impl Interp {
         Ok(Value::Nil)
     }
 
+    /// Run the function `f`, which writes a Stream, for the Result it ends
+    /// with: Ok, unless a `?` in it returned an Err.
+    async fn write(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
+        Ok(match self.apply_now(&f, args, resources).await? {
+            Value::Nil => Value::Case("Result.Ok".into(), Some(Held::new(Value::Nil))),
+            result => result,
+        })
+    }
+
+    /// Exchange what a Stream's writer keeps of the interpreter with what
+    /// its reader does, whose depth is `depth`.
+    fn swap_kept(&self, saved: &mut Saved, depth: u32) {
+        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut saved.deferred);
+        let theirs = self.depth.replace(depth + saved.depth);
+        saved.depth = theirs - depth;
+        saved.line = self.line.replace(saved.line);
+    }
+
     // Expressions.
 
     /// Evaluate `expr`, counting the step and the nesting. Calls and
@@ -1228,9 +1604,9 @@ impl Interp {
     ///
     /// [`simple`] expressions, the most common, need no future at all: they
     /// are ready at once.
-    fn expr<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> ExprFut<'a> {
+    fn expr<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> ExprFut<'a> {
         // `await` only marks the calls in it.
-        if let Expr::Await(inner) = expr {
+        if let Expr::Await(inner) = &expr.node {
             return self.expr(inner, env);
         }
         match simple(expr) {
@@ -1239,14 +1615,27 @@ impl Interp {
         }
     }
 
+    /// `value`, which `expr` gave, as the checker says code goes on with
+    /// it: with a name of its own for a list something else has too, or
+    /// with the items of the list its own, as one of them is to change.
+    fn shared(&self, expr: &At<Expr>, value: Value) -> Eval {
+        if expr.changes() {
+            self.own_items(&value)?;
+        }
+        Ok(match expr.share() {
+            Share::No => value,
+            Share::IfHeld | Share::Yes => value.second_name(),
+        })
+    }
+
     /// Evaluate a [`simple`] expression, counting its steps and nesting as
     /// [`Interp::counted`] does.
-    fn now(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+    fn now(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
         self.step()?;
         if self.depth.get() >= MAX_DEPTH {
             return self.fail("nested too deeply: is there endless recursion?".into());
         }
-        Ok(match expr {
+        Ok(match &expr.node {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
@@ -1261,9 +1650,9 @@ impl Interp {
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
-                None if self.is_case(name) => Value::Case(name.clone(), None),
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
+            Expr::Case(case) => Value::Case(case.full(), None),
             Expr::Binary(op, left, right) => {
                 let depth = self.depth.get();
                 self.depth.set(depth + 1);
@@ -1276,6 +1665,7 @@ impl Interp {
             }
             _ => unreachable!("not a simple expression"),
         })
+        .and_then(|value| self.shared(expr, value))
     }
 
     fn step(&self) -> Result<(), Flow> {
@@ -1290,20 +1680,33 @@ impl Interp {
     }
 
     /// Evaluate an expression that needs a future.
-    fn nested<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> Fut<'a, Eval> {
-        match expr {
-            Expr::Call(..) => self.counted(self.eval_call(expr, env)),
-            Expr::Method(..) => self.counted(self.eval_method(expr, env)),
-            Expr::Binary(op, left, right) => self.counted(async move {
+    fn nested<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> Fut<'a, Eval> {
+        match &expr.node {
+            Expr::Call(..) => self.counted(None, self.eval_call(expr, env)),
+            Expr::Method(..) => self.counted(None, self.eval_method(expr, env)),
+            Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) => {
+                self.counted(None, self.eval_loop(expr, env))
+            }
+            Expr::Record(name, fields, base, filled) => {
+                self.counted(None, self.eval_record(name, fields, base, filled, env))
+            }
+            Expr::Binary(op, left, right) => self.counted(None, async move {
                 let l = self.expr(left, env).await?;
                 let r = self.expr(right, env).await?;
                 self.binary(*op, l, r)
             }),
-            _ => self.counted(self.eval(expr, env)),
+            _ => self.counted(Some(expr), self.eval(expr, env)),
         }
     }
 
-    fn counted<'a>(&'a self, eval: impl Future<Output = Eval> + 'a) -> Fut<'a, Eval> {
+    /// `eval`, as one step, and one level of nesting. What it gives is
+    /// [`Interp::shared`] as `expr` says, if that is given. (Here, as a
+    /// future around `eval`'s would take more of the stack.)
+    fn counted<'a>(
+        &'a self,
+        expr: Option<&'a At<Expr>>,
+        eval: impl Future<Output = Eval> + 'a,
+    ) -> Fut<'a, Eval> {
         Box::pin(async move {
             self.step()?;
             self.depth.set(self.depth.get() + 1);
@@ -1313,12 +1716,15 @@ impl Interp {
                 eval.await
             };
             self.depth.set(self.depth.get() - 1);
-            value
+            match expr {
+                Some(expr) => self.shared(expr, value?),
+                None => value,
+            }
         })
     }
 
-    async fn eval(&self, expr: &Expr, env: &Option<Env>) -> Eval {
-        Ok(match expr {
+    async fn eval(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
+        Ok(match &expr.node {
             Expr::Nil
             | Expr::Bool(_)
             | Expr::Int(..)
@@ -1326,6 +1732,7 @@ impl Interp {
             | Expr::Char(..)
             | Expr::Str(_)
             | Expr::Var(_)
+            | Expr::Case(_)
             | Expr::Await(_) => {
                 unreachable!("Interp::expr evaluates these")
             }
@@ -1337,7 +1744,7 @@ impl Interp {
                         Err(flow) => return Err(self.abandon(flow, values)),
                     }
                 }
-                Value::list_of(values, owns.get())
+                Value::list_of(values, owns.get().given(resources_in(env)))
             }
             Expr::Tuple(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
@@ -1367,49 +1774,41 @@ impl Interp {
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
-                Value::Bool(self.truth(left, env).await? && self.truth(right, env).await?)
+                let asks = self.truth(left, env).await?;
+                Value::Bool(self.chooses(expr, asks) && self.truth(right, env).await?)
             }
             Expr::Or(left, right) => {
-                Value::Bool(self.truth(left, env).await? || self.truth(right, env).await?)
+                let asks = !self.truth(left, env).await?;
+                Value::Bool(!self.chooses(expr, asks) || self.truth(right, env).await?)
             }
             Expr::Range(start, end) => match (self.expr(start, env).await?, self.expr(end, env).await?) {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
                 _ => return self.fail("ranges are of Ints".into()),
             },
-            Expr::Call(..) | Expr::Method(..) | Expr::Binary(..) => {
-                unreachable!("Interp::expr evaluates these")
+            Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Binary(..)
+            | Expr::Record(..)
+            | Expr::While(..)
+            | Expr::WhileLet(..)
+            | Expr::For(..) => {
+                unreachable!("Interp::nested evaluates these apart, which keeps this one's stack small")
             }
             Expr::Index(base, index) => {
                 let base = self.expr(base, env).await?;
                 let index = self.expr(index, env).await?;
                 match base {
-                    Value::List(items) => {
-                        let items = items.borrow();
-                        let i = self.index(&index, items.len())?;
-                        items[i].clone()
-                    }
-                    Value::Bytes(bytes) => {
-                        let bytes = bytes.borrow();
-                        let i = self.index(&index, bytes.len())?;
-                        Value::of_bits(Width::U8, bytes[i].into())
-                    }
-                    Value::Range(start, end) => match index {
-                        Value::Int(i) if (0..range_len(start, end)).contains(&i) => Value::Int(start + i),
-                        Value::Int(i) => {
-                            return self.fail(format!(
-                                "index {i} is out of range (the length is {})",
-                                range_len(start, end)
-                            ));
-                        }
-                        _ => return self.fail("indexes are Ints".into()),
-                    },
                     map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
-                    _ => return self.fail("cannot index that".into()),
+                    base => self.item_now(&base, &index)?,
                 }
             }
-            Expr::Block(block) => self.block(block, env).await?,
+            Expr::Block(block) | Expr::Body(block) => match self.block(block, env).await {
+                Err(Flow::Return(value)) if matches!(expr.node, Expr::Body(_)) => value,
+                result => result?,
+            },
             Expr::If(cond, then, otherwise) => {
-                if self.truth(cond, env).await? {
+                let holds = self.truth(cond, env).await?;
+                if self.chooses(expr, holds) {
                     let value = self.block(then, env).await?;
                     match otherwise {
                         Some(_) => value,
@@ -1425,100 +1824,6 @@ impl Interp {
                 } else {
                     Value::Nil
                 }
-            }
-            Expr::While(cond, body) => {
-                while self.truth(cond, env).await? {
-                    match self.block(body, env).await {
-                        Ok(value) => self.drop_value(value)?,
-                        Err(Flow::Continue) => {}
-                        Err(Flow::Break) => break,
-                        Err(flow) => return Err(flow),
-                    }
-                }
-                Value::Nil
-            }
-            Expr::WhileLet(pattern, value_expr, body) => {
-                loop {
-                    let (subject, lends) = self.subject(value_expr, env).await?;
-                    let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
-                        // What does not fit ends here, and so does the loop.
-                        if !lends {
-                            self.drop_value(subject)?;
-                        }
-                        break;
-                    };
-                    drop(subject);
-                    self.drop_all(unbound)?;
-                    let scope = Some(scope);
-                    let mut ended = match self.block(body, &scope).await {
-                        Ok(value) => self.drop_value(value),
-                        Err(flow) => Err(flow),
-                    };
-                    if !matches!(ended, Err(Flow::Error(_)))
-                        && let Some(scope) = &scope
-                        && let Err(e) = self.drop_scope(scope)
-                    {
-                        ended = Err(e);
-                    }
-                    match ended {
-                        Ok(()) | Err(Flow::Continue) => {}
-                        Err(Flow::Break) => break,
-                        Err(flow) => return Err(flow),
-                    }
-                }
-                Value::Nil
-            }
-            Expr::For(name, iter, body) => {
-                let iterated = self.expr(iter, env).await?;
-                // A list of resources made just to loop over ends after
-                // the loop, however it ends; its items are lent to it.
-                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
-                    .then(|| iterated.clone());
-                // A list is walked where it is, and cannot change until
-                // the loop ends, however it ends.
-                let mut _walking = None;
-                let items: Box<dyn Iterator<Item = Value>> = match iterated {
-                    Value::List(list) => {
-                        let len = list.borrow().len();
-                        self.charge(len)?;
-                        _walking = Some(Walking::new(list.clone()));
-                        Box::new((0..len).map(move |i| list.borrow()[i].clone()))
-                    }
-                    Value::Bytes(bytes) => {
-                        self.charge(bytes.borrow().len())?;
-                        let bytes = bytes.borrow().clone();
-                        Box::new(bytes.into_iter().map(|b| Value::of_bits(Width::U8, b.into())))
-                    }
-                    Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
-                    Value::Str(s) => {
-                        self.charge(s.len())?;
-                        Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
-                    }
-                    Value::Iter(it) => return self.for_iter(name, &it, body, env).await,
-                    _ => return self.fail("cannot loop over that".into()),
-                };
-                for item in items {
-                    // A scope for each round, so closures keep their round's item.
-                    let scope = Scope::new(env.clone());
-                    // Lent its item: a match on it, or a let taking it
-                    // apart, only looks.
-                    scope.lent.borrow_mut().push(name.clone());
-                    scope.define(name, item);
-                    self.steps.set(self.steps.get() + 1);
-                    let ended = match self.block(body, &Some(scope)).await {
-                        Ok(value) => self.drop_value(value),
-                        Err(Flow::Continue) => Ok(()),
-                        Err(Flow::Break) => break,
-                        Err(flow) => Err(flow),
-                    };
-                    if let Err(flow) = ended {
-                        return Err(self.abandon(flow, temp.into_iter().collect()));
-                    }
-                }
-                if let Some(temp) = temp {
-                    self.drop_value(temp)?;
-                }
-                Value::Nil
             }
             Expr::Fn(def) => closure(def, env.clone()),
             Expr::Interp(pieces) => {
@@ -1542,57 +1847,6 @@ impl Interp {
                     }
                 }
                 Value::str(&text)
-            }
-            Expr::Record(name, fields, base, defaults) => {
-                let case_fields = self.types.case_fields.get(name);
-                let order = case_fields
-                    .or_else(|| self.types.records.get(name))
-                    .cloned()
-                    .unwrap_or_else(|| Rc::new([]));
-                let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
-                    let value = match self.take(expr, env).await {
-                        Ok(value) => value,
-                        Err(flow) => {
-                            let taken = values.into_iter().flatten().filter(Value::holds_resource);
-                            return Err(self.abandon(flow, taken.collect()));
-                        }
-                    };
-                    if let Some(i) = order.iter().position(|f| f == field) {
-                        values[i] = Some(value);
-                    }
-                }
-                let base: Option<Vec<Value>> = match base {
-                    Some(base) => match self.expr(base, env).await? {
-                        Value::Record(base) => Some(base.fields.iter().map(|(_, v)| v.clone()).collect()),
-                        Value::Object(base) => {
-                            Some(base.fields.borrow().iter().map(|(_, v)| v.clone()).collect())
-                        }
-                        _ => return self.fail("only a record or an object can follow ..".into()),
-                    },
-                    None => None,
-                };
-                self.charge(order.len())?;
-                let mut out = Vec::with_capacity(order.len());
-                for (i, (field, value)) in order.iter().zip(values).enumerate() {
-                    let value = match (value, &base) {
-                        (Some(value), _) => value,
-                        (None, Some(base)) if base.len() == order.len() => base[i].clone(),
-                        _ => return self.fail(format!("{name} has no value for {field}")),
-                    };
-                    out.push((field.clone(), value));
-                }
-                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
-                    Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
-                } else if self.types.classes.contains(name) {
-                    Value::Object(Rc::new(Object {
-                        name: name.clone(),
-                        fields: RefCell::new(out.into()),
-                        resource: self.types.resources.contains(name),
-                    }))
-                } else {
-                    Value::record(name.clone(), out.into())
-                }
             }
             Expr::Field(base, field) => match self.expr(base, env).await? {
                 Value::Record(record) => {
@@ -1634,9 +1888,13 @@ impl Interp {
                 }
             },
             Expr::Match(subject_expr, arms, form) => {
-                let (subject, lends) = self.subject(subject_expr, env).await?;
+                let (subject, lends) = match form {
+                    // It only looks at a variable too.
+                    Form::Is if is_place(subject_expr) => (self.expr(subject_expr, env).await?, true),
+                    _ => self.subject(subject_expr, env).await?,
+                };
                 let line = self.line.get();
-                for arm in arms {
+                for (i, arm) in arms.iter().enumerate() {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
                         if let Some(guard) = &arm.guard {
                             self.line.set(arm.pos.line);
@@ -1648,7 +1906,10 @@ impl Interp {
                             self.line.set(line);
                             match passes {
                                 Ok(true) => {}
-                                Ok(false) => continue,
+                                Ok(false) => {
+                                    self.goes(expr, risk::guard_fails(i));
+                                    continue;
+                                }
                                 // Leaving ends the value matched.
                                 Err(flow) => {
                                     return Err(match lends {
@@ -1658,6 +1919,7 @@ impl Interp {
                                 }
                             }
                         }
+                        self.goes(expr, risk::arm(i));
                         drop(subject);
                         self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
@@ -1682,10 +1944,142 @@ impl Interp {
                 return self.fail(format!("no arm of this match fits {}", subject.repr()));
             }
             Expr::Try(inner) => match self.take(inner, env).await? {
-                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.value().clone(),
-                done @ Value::Case(..) => return Err(Flow::Return(done)),
+                Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
+                    self.goes(expr, risk::IN);
+                    value.value().clone()
+                }
+                done @ Value::Case(..) => {
+                    self.goes(expr, risk::PAST);
+                    return Err(Flow::Return(done));
+                }
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
+        })
+    }
+
+    /// Evaluate a loop.
+    async fn eval_loop(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        Ok(match expr {
+            Expr::While(cond, body) => {
+                loop {
+                    let holds = self.truth(cond, env).await?;
+                    if !self.chooses(expr, holds) {
+                        break;
+                    }
+                    match self.block(body, env).await {
+                        Ok(value) => self.drop_value(value)?,
+                        Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
+            Expr::WhileLet(pattern, value_expr, body) => {
+                loop {
+                    let (subject, lends) = self.subject(value_expr, env).await?;
+                    let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                        // What does not fit ends here, and so does the loop.
+                        self.goes(expr, risk::PAST);
+                        if !lends {
+                            self.drop_value(subject)?;
+                        }
+                        break;
+                    };
+                    self.goes(expr, risk::IN);
+                    drop(subject);
+                    self.drop_all(unbound)?;
+                    let scope = Some(scope);
+                    let mut ended = match self.block(body, &scope).await {
+                        Ok(value) => self.drop_value(value),
+                        Err(flow) => Err(flow),
+                    };
+                    if !matches!(ended, Err(Flow::Error(_)))
+                        && let Some(scope) = &scope
+                        && let Err(e) = self.drop_scope(scope)
+                    {
+                        ended = Err(e);
+                    }
+                    match ended {
+                        Ok(()) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                let scope = Scope::new(env.clone());
+                let value = self.take(crate::ast::loop_head(iter), env).await?;
+                scope.define(&crate::ast::LOOP_STREAM.into(), value);
+                let result = self.expr(stream, &Some(scope.clone())).await;
+                // The Stream ends with the loop, unless the program failed.
+                if !matches!(result, Err(Flow::Error(_))) {
+                    self.drop_scope(&scope)?;
+                }
+                result?
+            }
+            Expr::For(name, iter, body, _) => {
+                let iterated = self.expr(iter, env).await?;
+                // A list of resources made just to loop over ends after
+                // the loop, however it ends; its items are lent to it.
+                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
+                    .then(|| iterated.clone());
+                // A list is walked where it is, and cannot change until
+                // the loop ends, however it ends.
+                let mut _walking = None;
+                let items: Box<dyn Iterator<Item = Value>> = match iterated {
+                    Value::List(list) => {
+                        let len = list.borrow().len();
+                        self.charge(len)?;
+                        _walking = Some(Walking::new(list.clone()));
+                        Box::new((0..len).map(move |i| list.borrow()[i].clone()))
+                    }
+                    Value::Bytes(bytes) => {
+                        self.charge(bytes.borrow().len())?;
+                        let bytes = bytes.borrow().clone();
+                        Box::new((0..bytes.len()).map(move |i| Value::of_bits(Width::U8, bytes[i].into())))
+                    }
+                    Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
+                    Value::Str(s) => {
+                        self.charge(s.len())?;
+                        Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
+                    }
+                    Value::Iter(it) => return self.for_iter(expr, name, &it, body, env).await,
+                    _ => return self.fail("cannot loop over that".into()),
+                };
+                let mut whole = true;
+                for item in items {
+                    self.goes(expr, risk::IN);
+                    // A scope for each round, so closures keep their round's item.
+                    let scope = Scope::new(env.clone());
+                    // Lent its item: a match on it, or a let taking it
+                    // apart, only looks.
+                    scope.lent.borrow_mut().push(name.clone());
+                    scope.define(name, item);
+                    self.steps.set(self.steps.get() + 1);
+                    let ended = match self.block(body, &Some(scope)).await {
+                        Ok(value) => self.drop_value(value),
+                        Err(Flow::Continue) => Ok(()),
+                        Err(Flow::Break) => {
+                            whole = false;
+                            break;
+                        }
+                        Err(flow) => Err(flow),
+                    };
+                    if let Err(flow) = ended {
+                        return Err(self.abandon(flow, temp.into_iter().collect()));
+                    }
+                }
+                if whole {
+                    self.goes(expr, risk::PAST);
+                }
+                if let Some(temp) = temp {
+                    self.drop_value(temp)?;
+                }
+                Value::Nil
+            }
+            _ => unreachable!("a loop"),
         })
     }
 
@@ -1693,16 +2087,21 @@ impl Interp {
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
-                let args: Vec<&Expr> = args.all().into_iter().map(|a| &a.node).collect();
+                let resources = args.resources(resources_in(env));
+                let args: Vec<&At<Expr>> = args.all();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
-                    return self.call_global(&f, &args, env).await;
+                    return self.call_global(&f, &args, resources, env).await;
                 }
                 match &callee.node {
-                    Expr::Var(name) => self.call_named(name, &args, env).await?,
-                    callee => {
+                    Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
+                    Expr::Case(case) => {
+                        let held = self.take(args[0], env).await?;
+                        Value::Case(case.full(), Some(Held::new(held)))
+                    }
+                    _ => {
                         let f = self.expr(callee, env).await?;
-                        self.call_value(&f, &args, env).await?
+                        self.call_value(&f, &args, 0, env).await?
                     }
                 }
             }
@@ -1717,14 +2116,17 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
+                let resources = args.resources(resources_in(env));
                 let args = args.all();
-                let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                let mut all: Vec<&At<Expr>> = Vec::with_capacity(args.len() + 1);
                 if !matches!(chosen, Callee::Static(_)) {
                     all.push(receiver);
                 }
-                all.extend(args.iter().map(|a| &a.node));
+                all.extend(args);
                 match chosen {
-                    Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env).await?,
+                    Callee::Method(f) | Callee::Static(f) => {
+                        self.call_global(&f, &all, resources, env).await?
+                    }
                     Callee::Builtin => {
                         let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
                         let value = self.call_builtin(name, values).await?;
@@ -1740,7 +2142,7 @@ impl Interp {
                             None => return self.fail(format!("a function has no method {name}")),
                         };
                         let value = match self.global(&method) {
-                            Some(f) => self.apply(&f, values).await?,
+                            Some(f) => self.apply(&f, values, 0).await?,
                             None => return self.fail(format!("no method {method}")),
                         };
                         self.drop_all(temps)?;
@@ -1851,7 +2253,7 @@ impl Interp {
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
-                name == case
+                name.full() == *case
                     && match (inner, holds) {
                         (Some(inner), Some(holds)) => self.matches(inner, holds.value(), scope, unbound),
                         (None, _) => true,
@@ -1862,7 +2264,7 @@ impl Interp {
                 self.matches_fields(pattern, record, scope, unbound)
             }
             (Pattern::Fields(pattern), Value::Case(case, Some(held))) => {
-                pattern.name == *case
+                matches!(&pattern.name, Maker::Case(name) if name.full() == *case)
                     && held
                         .fields()
                         .is_some_and(|record| self.matches_fields(pattern, record, scope, unbound))
@@ -1894,7 +2296,7 @@ impl Interp {
             .all(|(field, value)| self.matches(pattern.field(field), value, scope, unbound))
     }
 
-    async fn truth(&self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
+    async fn truth(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<bool, Flow> {
         match self.expr(expr, env).await? {
             Value::Bool(b) => Ok(b),
             _ => self.fail("conditions are Bools".into()),
@@ -1910,35 +2312,29 @@ impl Interp {
         }
     }
 
-    async fn call_named(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_named(&self, name: &str, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
-            Some(f) => self.call_value(&f, args, env).await,
+            Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.call_unbound(name, args, env).await,
         }
     }
 
-    /// Call `name`, which is no variable: a case, a place form, `drop` or
+    /// Call `name`, which is no variable: a place form, `drop` or
     /// a built-in. A future of its own, so that calling a function does not
     /// take the stack these need.
     fn call_unbound<'a>(
         &'a self,
         name: &'a str,
-        args: &'a [&'a Expr],
+        args: &'a [&'a At<Expr>],
         env: &'a Option<Env>,
     ) -> Fut<'a, Eval> {
         Box::pin(async move {
-            if self.is_case(name) {
-                let value = match args.first() {
-                    Some(arg) => Some(Held::new(self.take(arg, env).await?)),
-                    None => None,
-                };
-                Ok(Value::Case(name.into(), value))
-            } else if builtins::is_place_form(name, args.len()) {
+            if builtins::is_place_form(name, args.len()) {
                 // `take(x.f)`, `replace(x.f, new)`: change the place, for
                 // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
-                let object = match args[0] {
+                let object = match &args[0].node {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
                         _ => {
@@ -1948,20 +2344,21 @@ impl Interp {
                     _ => None,
                 };
                 let new = match args.get(1) {
-                    Some(value) => self.take(value, env).await?,
-                    None => Value::Case("None".into(), None),
+                    Some(value) => Some(self.take(value, env).await?),
+                    None => None,
                 };
-                match args[0] {
+                match &args[0].node {
                     Expr::Var(var) => {
                         let Some(old) = self.lookup(var, env) else {
                             return self.fail(format!("{var} has no value yet"));
                         };
-                        self.set(var, new, env);
+                        self.set(var, new.unwrap_or_else(|| old.emptied()), env);
                         Ok(old)
                     }
                     Expr::Field(_, field) => {
                         let object = object.expect("an object");
-                        match object.set(field, new) {
+                        let new = new.or_else(|| object.get(field).map(|old| old.emptied()));
+                        match new.and_then(|new| object.set(field, new)) {
                             Some(old) => Ok(old),
                             None => self.fail(format!("{} has no field {field}", object.name)),
                         }
@@ -1976,7 +2373,7 @@ impl Interp {
             } else {
                 // `__host(import, owns, args...)`: `owns` says which of the
                 // arguments the import takes for good.
-                let host_owns = match (name == crate::module::HOST, args.get(1)) {
+                let host_owns = match (name == crate::module::HOST, args.get(1).map(|a| &a.node)) {
                     (true, Some(Expr::Int(owns, _))) => Some(*owns as u64),
                     _ => None,
                 };
@@ -1992,25 +2389,126 @@ impl Interp {
         })
     }
 
+    /// Evaluate a record: what `name` makes, of its `fields`, a `base` and
+    /// defaults.
+    async fn eval_record(
+        &self,
+        name: &Maker,
+        fields: &[(Rc<str>, At<Expr>)],
+        base: &Option<Box<At<Expr>>>,
+        filled: &OnceCell<Box<Filled>>,
+        env: &Option<Env>,
+    ) -> Eval {
+        let types = self.types.borrow().clone();
+        let order = match name {
+            Maker::Record(name) => types.records.get(name),
+            Maker::Case(case) => types.case_fields.get(&case.full()),
+        };
+        let order = order.cloned().unwrap_or_else(|| Rc::new([]));
+        let mut values: Vec<Option<Value>> = vec![None; order.len()];
+        for (field, expr) in fields.iter().chain(Filled::defaults(filled)) {
+            let value = match self.take(expr, env).await {
+                Ok(value) => value,
+                Err(flow) => {
+                    let taken = values.into_iter().flatten().filter(Value::holds_resource);
+                    return Err(self.abandon(flow, taken.collect()));
+                }
+            };
+            if let Some(i) = order.iter().position(|f| f == field) {
+                values[i] = Some(value);
+            }
+        }
+        let base: Option<Vec<Value>> = match base {
+            Some(base) => match self.expr(base, env).await? {
+                Value::Record(base) => Some(base.fields.iter().map(|(_, v)| v.second_name()).collect()),
+                Value::Object(base) => Some(
+                    base.fields
+                        .borrow()
+                        .iter()
+                        .map(|(_, v)| v.second_name())
+                        .collect(),
+                ),
+                _ => return self.fail("only a record or an object can follow ..".into()),
+            },
+            None => None,
+        };
+        self.charge(order.len())?;
+        let mut out = Vec::with_capacity(order.len());
+        for (i, (field, value)) in order.iter().zip(values).enumerate() {
+            let value = match (value, &base) {
+                (Some(value), _) => value,
+                (None, Some(base)) if base.len() == order.len() => base[i].clone(),
+                _ => return self.fail(format!("{name} has no value for {field}")),
+            };
+            out.push((field.clone(), value));
+        }
+        let made = match name {
+            Maker::Case(case) => Value::Case(case.full(), Some(Held::with_fields(case, out.into()))),
+            Maker::Record(name) if types.classes.contains(name) => Value::Object(Rc::new(Object {
+                name: name.clone(),
+                fields: RefCell::new(out.into()),
+                resource: types.resources.contains(name),
+                resources: filled
+                    .get()
+                    .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
+            })),
+            Maker::Record(name) => Value::record(name.clone(), out.into()),
+        };
+        if let Maker::Record(name) = name {
+            self.keep_rules(name, &made).await?;
+        }
+        Ok(made)
+    }
+
+    /// Fail if `contract` does not hold. Apart from the other statements, as
+    /// what it needs of the stack would add to each call's.
+    async fn contract(&self, contract: &Contract, env: &Option<Env>) -> Eval {
+        if self.truth(&contract.condition, env).await? {
+            return Ok(Value::Nil);
+        }
+        let (before, after) = contract.failure();
+        let mut message = String::new();
+        for (i, text) in before.iter().enumerate() {
+            message.push_str(text);
+            if let Some((_, value)) = contract.shown.get(i) {
+                let shown = self.expr(value, env).await?.repr();
+                message.push_str(&clip(shown, MAX_SHOWN));
+            }
+        }
+        message.push_str(after);
+        let mut error = self.error(message);
+        error.contract = true;
+        Err(Flow::Error(error))
+    }
+
     /// Call the method `name`, which the syntax being run stands for.
     async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
         match self.global(name) {
-            Some(f) => Box::pin(self.apply(&f, args)).await,
+            Some(f) => Box::pin(self.apply(&f, args, 0)).await,
             None => self.fail(format!("no method {name}")),
         }
     }
 
+    /// Fail if `value`, of the type `name`, breaks one of its rules.
+    async fn keep_rules(&self, name: &str, value: &Value) -> Result<(), Flow> {
+        let keeper = self.types.borrow().keepers.get(name).cloned();
+        if let Some(keeper) = keeper {
+            self.call_method(&keeper, vec![value.clone()]).await?;
+        }
+        Ok(())
+    }
+
     /// Call the global function `name`.
-    async fn call_global(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_global(&self, name: &str, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         match self.global(name) {
-            Some(f) => self.call_value(&f, args, env).await,
+            Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.fail(format!("no function {name}")),
         }
     }
 
     /// Call the function `f` with `args`, moving them into its `own`
     /// parameters and lending them to the rest.
-    async fn call_value(&self, f: &Value, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_value(&self, f: &Value, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         let def = match f {
             Value::Fn(closure) => Some(closure.def.clone()),
             _ => None,
@@ -2019,7 +2517,7 @@ impl Interp {
         let (values, temps) = self
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
-        let value = self.apply(f, values).await?;
+        let value = self.apply(f, values, resources).await?;
         self.drop_all(temps)?;
         Ok(value)
     }
@@ -2056,10 +2554,23 @@ impl Interp {
             "yield_now" => return self.yield_now().await,
             "at_once" => {
                 let fs = match &args[0] {
-                    Value::List(fs) => fs.borrow().clone(),
+                    Value::List(fs) => fs.borrow().to_vec(),
                     _ => return self.fail("at_once: expected a list of functions".into()),
                 };
                 return self.at_once(fs).await;
+            }
+            "__written" | "__item" | "__outcome" | "__stop" => {
+                let Some(Value::Writer(writer)) = args.first().cloned() else {
+                    return self.fail(format!("{name}: expected a Stream's writer"));
+                };
+                return match name {
+                    "__written" => writer.read(self).await.map(Value::Bool),
+                    "__stop" => writer.stop(self).map(|()| Value::Nil),
+                    _ => match writer.given.take() {
+                        Some(value) => Ok(value),
+                        None => self.fail("a Stream's writer gave nothing".into()),
+                    },
+                };
             }
             _ => {}
         }
@@ -2069,6 +2580,9 @@ impl Interp {
         if builtin.walks {
             self.charge(args.iter().map(size).sum())?;
         }
+        if builtins::changes(name) {
+            self.charge_change(&args[0])?;
+        }
         match (builtin.run)(self, args) {
             Ok(value) => Ok(value),
             Err(message) => self.fail(format!("{name}: {message}")),
@@ -2077,8 +2591,8 @@ impl Interp {
 
     /// Call the function `f`, which cannot suspend (the checker made
     /// sure): a `drop` method.
-    fn call_once(&self, f: &Value, args: Vec<Value>) -> Eval {
-        let mut call = pin!(self.apply(f, args));
+    fn call_once(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
+        let mut call = pin!(self.apply(f, args, resources));
         match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(value) => value,
             Poll::Pending => self.fail("a drop method suspended".into()),
@@ -2086,21 +2600,44 @@ impl Interp {
     }
 
     /// Call the function `f`. One whose result is an Iter makes it, and
-    /// runs as it is used.
-    async fn apply(&self, f: &Value, args: Vec<Value>) -> Eval {
+    /// runs as it is used; so does one that writes a Stream.
+    ///
+    /// In this call, its type parameters `resources` (as bits) stand for
+    /// resources.
+    async fn apply(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
+        if let Value::Fn(closure) = f
+            && crate::ast::writes_stream(&closure.def).is_some()
+        {
+            let writer = Writer {
+                call: RefCell::new(Some((f.clone(), args, resources))),
+                ..Writer::default()
+            };
+            let fields = vec![
+                ("writer".into(), Value::Writer(Rc::new(writer))),
+                ("ended".into(), Value::Bool(false)),
+            ];
+            return Ok(Value::Object(Rc::new(Object {
+                name: crate::check::STREAM.into(),
+                fields: RefCell::new(fields.into()),
+                resource: true,
+                // Its drop has no items at hand.
+                resources: 0,
+            })));
+        }
         if let Value::Fn(closure) = f
             && makes_iter(&closure.def)
         {
             return Ok(Value::Iter(Rc::new(IterCall {
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
+                resources,
             })));
         }
-        self.apply_now(f, args).await
+        self.apply_now(f, args, resources).await
     }
 
     /// Run the function `f`'s code.
-    async fn apply_now(&self, f: &Value, args: Vec<Value>) -> Eval {
+    async fn apply_now(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
         let Value::Fn(f) = f else {
             return self.fail("only functions can be called".into());
         };
@@ -2112,7 +2649,11 @@ impl Interp {
                 args.len()
             ));
         }
-        let scope = Scope::new(f.env.clone());
+        self.goes(&**def, risk::IN);
+        // A function made in another's code is in that call still.
+        let resources = resources | resources_in(&f.env);
+        let scope = Scope::of_call(f.env.clone(), resources);
+        let changes = def.keeps.get().then(|| args[0].clone());
         for (param, arg) in def.params.iter().zip(args) {
             if !param.own {
                 scope.lent.borrow_mut().push(param.name.clone());
@@ -2131,7 +2672,14 @@ impl Interp {
         let mut result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
-            self.block_in(&def.body, &Some(scope)).await
+            let result = self.block_in(&def.body, &Some(scope)).await;
+            match changes {
+                Some(object) if matches!(result, Ok(_) | Err(Flow::Return(_))) => {
+                    let name = self.type_key(&object).unwrap_or_default();
+                    Box::pin(self.keep_rules(&name, &object)).await.and(result)
+                }
+                _ => result,
+            }
         };
         self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
@@ -2149,7 +2697,7 @@ impl Interp {
         match result {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Error(mut e)) => {
-                if e.frames.len() < 8 {
+                if e.frames.len() < 8 && !def.is_check() {
                     e.frames.push(Frame {
                         def: def.clone(),
                         line: e.line,
@@ -2163,7 +2711,7 @@ impl Interp {
     }
 
     pub fn binary(&self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
-        use Value::{Char, Float, Str};
+        use Value::{Float, Str};
         if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
             && !matches!(op, BinOp::Eq | BinOp::Ne)
         {
@@ -2198,23 +2746,17 @@ impl Interp {
             }
             (BinOp::Add, Value::List(a), Value::List(b)) => {
                 self.charge(a.borrow().len() + b.borrow().len())?;
-                let mut items = a.borrow().clone();
-                items.extend(b.borrow().iter().cloned());
+                let mut items = copied(&a.borrow());
+                items.extend(copied(&b.borrow()));
                 if items.len() > MAX_LEN {
                     return self.fail(format!("lists can hold at most {MAX_LEN} items"));
                 }
                 Value::list(items)
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
-                let ordering = match (&l, &r) {
-                    (Float(a), Float(b)) => a.partial_cmp(b),
-                    (Char(a), Char(b)) => a.partial_cmp(b),
-                    (Str(a), Str(b)) => {
-                        self.charge(a.len().min(b.len()))?;
-                        a.partial_cmp(b)
-                    }
-                    _ => return self.fail(format!("cannot order these with {op}")),
-                };
+                let mut work = 0;
+                let ordering = compare(&l, &r, Floats::Numbers, &mut work);
+                self.charge(work)?;
                 Value::Bool(match ordering {
                     None => false,
                     Some(o) => match op {
@@ -2367,6 +2909,12 @@ fn closure(def: &Rc<FnDef>, env: Option<Env>) -> Value {
         def: def.clone(),
         env,
     }))
+}
+
+/// The type parameters (as bits) that stand for resources in the code of
+/// `env`.
+fn resources_in(env: &Option<Env>) -> u64 {
+    env.as_ref().map_or(0, |scope| scope.resources)
 }
 
 /// Whether `name` is a local variable in `env` that owns its value: not
@@ -2585,7 +3133,7 @@ impl Interp {
             self.opened.set(self.opened.get() + 1);
             open.push(Some(Open {
                 number: self.opened.get(),
-                call: Box::pin(self.apply(f, args.clone())),
+                call: Box::pin(self.apply(f, args.clone(), 0)),
                 started: false,
                 tasks: Tasks::default(),
                 saved: Saved::default(),
@@ -2754,7 +3302,7 @@ impl Interp {
                 id
             };
             self.switch(id);
-            let mut call: Fut<'_, Eval> = Box::pin(async move { self.apply(&f, Vec::new()).await });
+            let mut call: Fut<'_, Eval> = Box::pin(async move { self.apply(&f, Vec::new(), 0).await });
             let mut kid = Kid {
                 id,
                 call: None,

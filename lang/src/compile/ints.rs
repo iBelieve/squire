@@ -36,6 +36,28 @@ pub fn normalize(f: &mut FnGen, width: Width) {
     }
 }
 
+/// The i32 on the stack, the bits of a 32-bit integer, as its value.
+fn extend(f: &mut FnGen, width: Width) {
+    f.emit(if width.signed() {
+        I::I64ExtendI32S
+    } else {
+        I::I64ExtendI32U
+    });
+}
+
+/// `a op b` (`&`, `|` or `^`) for two integers of the 32-bit type `width`,
+/// on the stack as i32s: leaves the i64. Calculations on 32 bits stay in
+/// i32s from one operator to the next (see [`FnGen::wrap`]). That is what
+/// lets Cranelift make a rotation, say, of two shifts and an `|`.
+pub fn bits_32(f: &mut FnGen, op: BinOp, width: Width) {
+    f.emit(match op {
+        BinOp::BitAnd => I::I32And,
+        BinOp::BitOr => I::I32Or,
+        _ => I::I32Xor,
+    });
+    extend(f, width);
+}
+
 /// The runtime function showing an integer of `width` as text.
 pub fn to_str(width: Width) -> u32 {
     match width {
@@ -86,6 +108,25 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
             f.emit(I::Call(func));
         }
         Shl | Shr => {
+            // By a number known to be in range, there is nothing to check.
+            if let Some(k) = f.take_constant() {
+                if width.bits() == 32 && (0..32).contains(&k) {
+                    f.wrap();
+                    f.emit(I::I32Const(k as i32));
+                    f.emit(match op {
+                        Shl => I::I32Shl,
+                        _ if width.signed() => I::I32ShrS,
+                        _ => I::I32ShrU,
+                    });
+                    extend(f, width);
+                    return Ok(());
+                }
+                f.emit(I::I64Const(k));
+                if (0..i64::from(width.bits())).contains(&k) {
+                    shift_bits(f, op, width);
+                    return Ok(());
+                }
+            }
             let func = shift(c, op, width, by)?;
             f.emit(I::Call(func));
         }
@@ -108,6 +149,17 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
         (BinOp::Add | BinOp::Sub, _) if let Some(k) = f.take_constant() => {
             if k == 0 {
                 return true;
+            }
+            // Two numbers, as code put in place of a call can have: one.
+            if let Some(a) = f.take_constant() {
+                let sum = match op {
+                    BinOp::Add => a.checked_add(k),
+                    _ => a.checked_sub(k),
+                };
+                f.emit(I::I64Const(sum.unwrap_or(a)));
+                if sum.is_some() {
+                    return true;
+                }
             }
             let (a, out) = (f.scratch(ValType::I64, 0), f.scratch(ValType::I64, 1));
             f.emit(I::LocalTee(a));
@@ -381,18 +433,23 @@ fn shift(c: &mut Compiler, op: BinOp, width: Width, by: Width) -> Result<u32, St
             f.close();
             f.emit(I::LocalGet(0));
             f.emit(I::LocalGet(1));
-            match op {
-                BinOp::Shl => {
-                    f.emit(I::I64Shl);
-                    normalize(f, width);
-                }
-                // A signed value is sign-extended: the sign fills in.
-                _ if width.signed() => f.emit(I::I64ShrS),
-                _ => f.emit(I::I64ShrU),
-            }
+            shift_bits(f, op, width);
             Ok(())
         },
     )
+}
+
+/// Shift by fewer bits than `width` has.
+fn shift_bits(f: &mut FnGen, op: BinOp, width: Width) {
+    match op {
+        BinOp::Shl => {
+            f.emit(I::I64Shl);
+            normalize(f, width);
+        }
+        // A signed value is sign-extended: the sign fills in.
+        _ if width.signed() => f.emit(I::I64ShrS),
+        _ => f.emit(I::I64ShrU),
+    }
 }
 
 /// `-a`: only on signed types.
@@ -413,6 +470,13 @@ pub fn negate(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
 
 /// `!a` on an integer: every bit flipped.
 pub fn not(f: &mut FnGen, width: Width) {
+    if width.bits() == 32 {
+        f.wrap();
+        f.emit(I::I32Const(-1));
+        f.emit(I::I32Xor);
+        extend(f, width);
+        return;
+    }
     f.emit(I::I64Const(-1));
     f.emit(I::I64Xor);
     normalize(f, width);
@@ -521,6 +585,21 @@ pub fn reinterpret(f: &mut FnGen, to: Width) {
 
 /// `a.wrapping_add(b)` and the like: `op` on the i64s, cut to `width`.
 pub fn wrapping(f: &mut FnGen, op: BinOp, width: Width) {
+    if width.bits() == 32 {
+        // The right operand is an i32 now; the left is under it.
+        let b = f.scratch(ValType::I32, 0);
+        f.wrap();
+        f.emit(I::LocalSet(b));
+        f.wrap();
+        f.emit(I::LocalGet(b));
+        f.emit(match op {
+            BinOp::Add => I::I32Add,
+            BinOp::Sub => I::I32Sub,
+            _ => I::I32Mul,
+        });
+        extend(f, width);
+        return;
+    }
     f.emit(match op {
         BinOp::Add => I::I64Add,
         BinOp::Sub => I::I64Sub,

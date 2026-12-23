@@ -1,0 +1,89 @@
+// The compile cache: compiled components, each a file named by its key.
+use @/store/{PART, Store, TMP}
+use @/versions/is_hash
+use ext4/Disk
+
+let CACHE = "/squire/compile-cache"
+
+fn check_key(key: Str) -> Result<Nil, Str> {
+    if is_hash(key) { Ok(nil) } else { Err("a compile cache key is 64 lowercase hex digits") }
+}
+
+/// The part of the entry for `key` from byte `offset` on.
+pub fn get_part<D: Disk>(store: Store<D>, key: Str, offset: Int) -> Result<Option<Bytes>, Str> {
+    check_key(key)?
+    match store.find("{CACHE}/{key}")? {
+        Some(file) => Ok(Some(store.volume.read(file, start: offset, count: PART)?)),
+        None => Ok(None),
+    }
+}
+
+/// Write `part` at byte `offset` of a new entry for `key`.
+pub fn put_part<D: Disk>(store: Store<D>, key: Str, offset: Int, part: Bytes) -> Result<Nil, Str> {
+    check_key(key)?
+    if part.len() > PART {
+        return Err("a part of a compile cache entry is at most 256 KiB")
+    }
+    let path = "{TMP}/{key}"
+    store.change(fn() {
+        let begun = store.find(path)?
+        if offset == 0 {
+            if begun is Some(_) {
+                store.volume.remove(store.inode(TMP)?, key)?
+            }
+            let _ = store.make_file(path, part)?
+            return Ok(nil)
+        }
+        match begun {
+            Some(file) => {
+                if file.size != offset {
+                    return Err("the parts of an entry come in order")
+                }
+                let _ = store.volume.write(file, offset, part)?
+                Ok(nil)
+            }
+            None => Err("that entry was not started"),
+        }
+    })
+}
+
+/// Keep the entry for `key` whose parts were put, `size` bytes, in place of
+/// the one it had.
+pub fn put_done<D: Disk>(store: Store<D>, key: Str, size: Int) -> Result<Nil, Str> {
+    check_key(key)?
+    store.change(fn() {
+        let there = match store.find("{TMP}/{key}")? {
+            Some(file) => file.size,
+            None => -1,
+        }
+        if there != size {
+            return Err("that entry is not all there")
+        }
+        store.volume.rename(store.inode(TMP)?, key, store.inode(CACHE)?, key, replace: true)
+    })?
+    prune(store, key)
+}
+
+/// Remove entries other than `keep` while they take more than a quarter of
+/// the disk. Their names are hashes, so which ones go is as good as random.
+/// Those of another boot image, which nothing will use again, go this way too.
+fn prune<D: Disk>(store: Store<D>, keep: Str) -> Result<Nil, Str> {
+    let most = store.disk.sectors()? * 512 / 4
+    var others: List<(Str, Int)> = []
+    var total = 0
+    for entry in store.volume.list(store.inode(CACHE)?)? {
+        let size = store.volume.inode(entry.inode)?.size
+        total += size
+        if entry.name != keep {
+            others.push((entry.name, size))
+        }
+    }
+    for (name, size) in others {
+        if total <= most {
+            break
+        }
+        store.change(fn() { store.volume.remove(store.inode(CACHE)?, name) })?
+        total -= size
+    }
+    Ok(nil)
+}

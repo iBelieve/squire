@@ -42,7 +42,7 @@
 
 use super::func::{FnGen, emit_zero};
 use super::{CaseBody, Compiler, Constant, Lowered, reference, rt};
-use crate::abi::{Abi, AbiType, Core, TypeDef};
+use crate::abi::{Abi, AbiType, Core, Parts, TypeDef};
 use crate::ast::Holds;
 use crate::module::{Descriptor, Func};
 use crate::types::Ty;
@@ -143,10 +143,12 @@ pub(super) struct Glue<'d> {
     /// types: the stand-ins for its `[resource-new]`, `[resource-rep]`
     /// and `[resource-drop]` imports.
     pub intrinsics: HashMap<u32, [u32; 3]>,
+    /// For each kind of stream it passes, what makes and takes one.
+    pub streams: Vec<super::wit_stream::Kind>,
 }
 
-/// A struct with a record's fields, in a local: a record, or a case with
-/// named fields, whose tag comes before them.
+/// A struct with a record's or tuple's parts, in a local: a record, a tuple,
+/// or a case with named fields, whose tag comes before them.
 #[derive(Clone, Copy)]
 struct Struct {
     ty: u32,
@@ -191,7 +193,7 @@ struct Table {
 }
 
 impl<'d> Glue<'d> {
-    fn abi(&self) -> Abi<'d> {
+    pub(super) fn abi(&self) -> Abi<'d> {
         Abi {
             defs: &self.desc.types,
         }
@@ -267,6 +269,11 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32WrapI64);
                 self.lift_handle(c, f, ty)?;
             }
+            Stream(k) => {
+                slot(f, 0);
+                slot(f, 1);
+                f.emit(I::Call(self.streams[*k as usize].lift));
+            }
             String | List(_) => {
                 slot(f, 0);
                 f.emit(I::I32WrapI64);
@@ -274,11 +281,11 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32WrapI64);
                 self.lift_buffer(c, f, ty)?;
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                self.lift_fields(c, f, fields, slots)?;
+                self.lift_fields(c, f, parts, slots)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -299,17 +306,12 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Push the value of each of a record's `fields`, which the slots hold.
-    fn lift_fields(
-        &self,
-        c: &mut Compiler,
-        f: &mut FnGen,
-        fields: &[(String, AbiType)],
-        slots: &[u32],
-    ) -> Gen {
+    /// Push the value of each of a record's or tuple's `parts`, which the
+    /// slots hold.
+    fn lift_fields(&self, c: &mut Compiler, f: &mut FnGen, parts: Parts, slots: &[u32]) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (_, t) in fields {
+        for t in parts.types() {
             let n = abi.flat(t).len();
             self.lift_flat(c, f, t, &slots[at..at + n])?;
             at += n;
@@ -317,12 +319,9 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// The fields of the record `ty`.
-    fn fields(&self, ty: &AbiType) -> &'d [(String, AbiType)] {
-        match ty {
-            AbiType::Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => fields,
-            _ => unreachable!("a record holds a case's named fields"),
-        }
+    /// The fields of the record `ty`, which holds a case's named fields.
+    fn fields<'t>(&'t self, ty: &'t AbiType) -> Parts<'t> {
+        self.abi().parts(ty).expect("a record")
     }
 
     /// Push the case of the variant `ty` whose ABI tag is in the local
@@ -493,7 +492,7 @@ impl<'d> Glue<'d> {
 
     /// Push the value of `ty` in memory at the address in the local `ptr`
     /// plus `offset`.
-    fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
+    pub(super) fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
         f.emit(I::LocalGet(ptr));
         match ty {
@@ -522,18 +521,24 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32Load(mem(offset, 2)));
                 self.lift_handle(c, f, ty)?;
             }
+            Stream(k) => {
+                f.emit(I::I64Load32U(mem(offset, 2)));
+                f.emit(I::LocalGet(ptr));
+                f.emit(I::I64Load32U(mem(offset + 4, 2)));
+                f.emit(I::Call(self.streams[*k as usize].lift));
+            }
             String | List(_) => {
                 f.emit(I::I32Load(mem(offset, 2)));
                 f.emit(I::LocalGet(ptr));
                 f.emit(I::I32Load(mem(offset + 4, 2)));
                 self.lift_buffer(c, f, ty)?;
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 f.emit(I::Drop);
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                self.load_fields(c, f, fields, ptr, offset)?;
+                self.load_fields(c, f, parts, ptr, offset)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -555,19 +560,12 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Push the value of each of a record's `fields`, in memory at the
-    /// address in the local `ptr` plus `offset`.
-    fn load_fields(
-        &self,
-        c: &mut Compiler,
-        f: &mut FnGen,
-        fields: &[(String, AbiType)],
-        ptr: u32,
-        offset: u32,
-    ) -> Gen {
+    /// Push the value of each of a record's or tuple's `parts`, in memory at
+    /// the address in the local `ptr` plus `offset`.
+    fn load_fields(&self, c: &mut Compiler, f: &mut FnGen, parts: Parts, ptr: u32, offset: u32) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (_, t) in fields {
+        for t in parts.types() {
             let (size, align) = abi.layout(t);
             at = align_to(at, align);
             self.load(c, f, t, ptr, offset + at)?;
@@ -614,18 +612,30 @@ impl<'d> Glue<'d> {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I64ExtendI32U);
             }
+            Stream(k) => {
+                f.emit(I::Call(self.streams[*k as usize].lower));
+                f.emit(I::LocalTee(slots[1]));
+                f.emit(I::I64Const(32));
+                f.emit(I::I64ShrU);
+                f.emit(I::LocalGet(slots[1]));
+                f.emit(I::I64Const(0xffff_ffff));
+                f.emit(I::I64And);
+                f.emit(I::LocalSet(slots[0]));
+                f.emit(I::LocalSet(slots[1]));
+                return Ok(());
+            }
             String | List(_) => {
                 self.lower_buffer(c, f, ty)?;
                 f.emit(I::I64ExtendI32U);
                 f.emit(I::LocalSet(slots[1]));
                 f.emit(I::I64ExtendI32U);
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 f.emit(I::Drop);
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                return self.lower_fields(c, f, fields, Struct::record(st, value), slots);
+                return self.lower_fields(c, f, parts, Struct::record(st, value), slots);
             }
             _ => {
                 f.emit(I::Drop);
@@ -650,19 +660,19 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Set the slots to the flat values of a record's `fields`, in the
-    /// struct `from`.
+    /// Set the slots to the flat values of a record's or tuple's `parts`, in
+    /// the struct `from`.
     fn lower_fields(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
-        fields: &[(String, AbiType)],
+        parts: Parts,
         from: Struct,
         slots: &[u32],
     ) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (index, (_, t)) in fields.iter().enumerate() {
+        for (index, t) in parts.types().enumerate() {
             let n = abi.flat(t).len();
             let field = f.local(c.val(&self.squire(t)));
             from.get(f, index);
@@ -859,14 +869,22 @@ impl<'d> Glue<'d> {
 
     /// Store the value of `ty` in the local `value` in memory at the
     /// address in the local `ptr` plus `offset`.
-    fn store(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, ptr: u32, offset: u32) -> Gen {
+    pub(super) fn store(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        ty: &AbiType,
+        value: u32,
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
         use AbiType::*;
         match ty {
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                return self.store_fields(c, f, fields, Struct::record(st, value), ptr, offset);
+                return self.store_fields(c, f, parts, Struct::record(st, value), ptr, offset);
             }
             Option(_) | Result(..) | Named(_) => {
                 let disc = discriminant_size(cases(self.desc, ty).len());
@@ -908,6 +926,11 @@ impl<'d> Glue<'d> {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I32Store(mem(offset, 2)));
             }
+            Stream(k) => {
+                // Both handles at once, the stream's first.
+                f.emit(I::Call(self.streams[*k as usize].lower));
+                f.emit(I::I64Store(mem(offset, 2)));
+            }
             String | List(_) => {
                 // Address and value pushed: the buffer's address, then
                 // its length.
@@ -924,20 +947,20 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Store a record's `fields`, in the struct `from`, in memory at the
-    /// address in the local `ptr` plus `offset`.
+    /// Store a record's or tuple's `parts`, in the struct `from`, in memory at
+    /// the address in the local `ptr` plus `offset`.
     fn store_fields(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
-        fields: &[(String, AbiType)],
+        parts: Parts,
         from: Struct,
         ptr: u32,
         offset: u32,
     ) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (index, (_, t)) in fields.iter().enumerate() {
+        for (index, t) in parts.types().enumerate() {
             let (size, align) = abi.layout(t);
             at = align_to(at, align);
             let field = f.local(c.val(&self.squire(t)));
@@ -1273,7 +1296,7 @@ impl<'d> Glue<'d> {
 
     /// Allocate room for a value of `layout` in the open region: a local
     /// holding its address.
-    fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
+    pub(super) fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
         let ptr = f.local(ValType::I32);
         f.emit(I::I32Const(size as i32));
         f.emit(I::Call(rt::func::alloc));
@@ -1662,6 +1685,30 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(0));
         f.emit(I::Return);
         f.close();
+        // The call ends once its result is given, and the streams it gave
+        // away are written (`wit_stream`).
+        let streams = !self.desc.streams.is_empty();
+        let close = |c: &mut Compiler, f: &mut FnGen| {
+            f.emit(I::Call(rt::func::close_call));
+            if let Some(settle) = settle_retired(c) {
+                f.emit(I::Call(settle));
+            }
+        };
+        if streams {
+            f.emit(I::GlobalGet(rt::global::call));
+            f.emit(I::StructGet {
+                struct_type_index: rt::ty::call,
+                field_index: CALL_DONE,
+            });
+            f.open(I::If(BlockType::Empty));
+            reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+                close(c, f);
+                Ok(())
+            })?;
+            f.emit(I::I32Const(0));
+            f.emit(I::Return);
+            f.close();
+        }
         let value = f.local(c.val(&self.ret(func)));
         f.emit(I::GlobalGet(task.result));
         f.emit(I::LocalSet(value));
@@ -1687,9 +1734,8 @@ impl<'d> Glue<'d> {
                 }
                 f.emit(I::Call(drop));
             }
-            f.emit(I::Call(rt::func::close_call));
-            if let Some(settle) = settle_retired(c) {
-                f.emit(I::Call(settle));
+            if !streams {
+                close(c, f);
             }
             Ok(())
         })?;
@@ -1716,7 +1762,21 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(region));
         f.emit(I::Call(rt::func::region_end));
         f.emit(I::Call(rt::func::region_free));
-        f.emit(I::I32Const(0));
+        if streams {
+            let next = f.local(ValType::I32);
+            reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+                f.emit(I::Call(rt::func::go_on_spawned));
+                f.emit(I::LocalTee(next));
+                f.emit(I::I32Eqz);
+                f.open(I::If(BlockType::Empty));
+                close(c, f);
+                f.close();
+                Ok(())
+            })?;
+            f.emit(I::LocalGet(next));
+        } else {
+            f.emit(I::I32Const(0));
+        }
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         Ok(index)
@@ -1732,6 +1792,8 @@ impl<'d> Glue<'d> {
 
 /// Where `rt.wat`'s `$call` keeps an export's arguments.
 const CALL_ARGS: u32 = 7;
+/// And whether its result is given.
+const CALL_DONE: u32 = 8;
 
 /// Run `code`; if it fails, [`report`] that, after `prefix`.
 fn reported(

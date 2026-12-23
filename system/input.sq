@@ -17,5 +17,5 @@ interface Keyboard {
 
     /// The keys that came since the last call, or if none has, those that
     /// come within `timeout_ns` nanoseconds: none if nothing came by then.
-    fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
+    async fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str>
 }

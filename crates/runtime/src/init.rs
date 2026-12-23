@@ -54,6 +54,7 @@ mod bindings {
             "../../wit/virtio.wit",
             "../../wit/usb.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",
@@ -69,11 +70,13 @@ mod bindings {
 
 use bindings::squire::init::kernel::{self, Link, OnTrap, Provider, Started};
 
-/// The most components init may hold at once.
-pub const MAX_COMPONENTS: usize = 64;
+/// The most handles to components init may hold at once: one to each of 64,
+/// and as many again for the plugs of the one it composes.
+const MAX_COMPONENT_HANDLES: usize = 2 * 64;
 
-/// The most instances init may hold handles to at once.
-const MAX_HANDLES: usize = crate::instances::MAX_INSTANCES;
+/// The most handles to instances init may hold at once: one to each, and as
+/// many again for the links of the one it starts.
+const MAX_INSTANCE_HANDLES: usize = 2 * crate::instances::MAX_INSTANCES;
 
 /// Init's store data: its own console, and what the kernel interface works
 /// with.
@@ -112,8 +115,8 @@ pub(crate) async fn run(
         guest: Guest::new(platform, &scheduler, "init", &budget),
         context: Context::new(platform, scheduler, budget, compiler),
         files,
-        components: Table::new(MAX_COMPONENTS),
-        instances: Table::new(MAX_HANDLES),
+        components: Table::new(MAX_COMPONENT_HANDLES),
+        instances: Table::new(MAX_INSTANCE_HANDLES),
     };
     let mut store = Store::new(&engine, init);
     store.limiter(|init| &mut init.guest.limits);
@@ -143,6 +146,18 @@ pub(crate) async fn run(
         stats.in_image
     );
     Ok(())
+}
+
+fn too_many_components<T>() -> Result<T, String> {
+    Err(format!(
+        "too many handles to components (at most {MAX_COMPONENT_HANDLES})"
+    ))
+}
+
+fn too_many_instances<T>() -> Result<T, String> {
+    Err(format!(
+        "too many handles to instances (at most {MAX_INSTANCE_HANDLES})"
+    ))
 }
 
 impl kernel::Host for Init {
@@ -176,7 +191,7 @@ impl kernel::HostComponent for Init {
         };
         let wasm = wasm.clone();
         if self.components.is_full() {
-            return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
+            return Ok(too_many_components());
         }
         let name = short_name(&path).to_string();
         self.components.insert(Loaded {
@@ -191,15 +206,19 @@ impl kernel::HostComponent for Init {
         socket: Resource<Loaded>,
         plugs: Vec<Resource<Loaded>>,
     ) -> Result<Result<Resource<Loaded>, String>> {
+        // The plugs' handles are taken, whatever becomes of the call.
+        let plugs = plugs
+            .iter()
+            .map(|plug| self.components.remove(plug))
+            .collect::<Result<Vec<_>>>()?;
         if self.components.is_full() {
-            return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
+            return Ok(too_many_components());
         }
         let socket = self.components.get(&socket)?;
         let (socket_name, socket_wasm) = (socket.name.clone(), socket.wasm.clone());
         let mut name = socket_name.clone();
         let mut plug_wasm = Vec::new();
         for plug in &plugs {
-            let plug = self.components.get(plug)?;
             name.push('+');
             name.push_str(&plug.name);
             plug_wasm.push(plug.wasm.to_vec());
@@ -230,6 +249,14 @@ impl kernel::HostComponent for Init {
         Ok(imports.map(|imports| imports.into_iter().map(|i| i.name).collect()))
     }
 
+    async fn share(&mut self, component: Resource<Loaded>) -> Result<Result<Resource<Loaded>, String>> {
+        let loaded = self.components.get(&component)?.clone();
+        if self.components.is_full() {
+            return Ok(too_many_components());
+        }
+        self.components.insert(loaded)
+    }
+
     async fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {
         self.components.remove(&component)?;
         Ok(())
@@ -244,13 +271,12 @@ impl kernel::HostInstance for Init {
         links: Vec<Link>,
         on_trap: OnTrap,
     ) -> Result<Result<(Resource<Running>, Started), String>> {
-        if self.instances.is_full() {
-            return Ok(Err(format!("too many instances (at most {MAX_HANDLES})")));
-        }
+        // The links' handles are taken, whatever becomes of the call.
+        let mut spawned = None;
         let mut providers = Vec::new();
         for link in links {
             let provider = match link.provider {
-                Provider::Kernel => Provided::Kernel,
+                Provider::BuiltIn => Provided::Kernel,
                 Provider::Device(device) => {
                     let found = self.context.platform.devices().iter().find(|d| d.name == device);
                     match found {
@@ -258,15 +284,12 @@ impl kernel::HostInstance for Init {
                         None => Provided::NoDevice(device),
                     }
                 }
-                Provider::Instance(instance) => {
-                    let provider = self.instances.get(&instance)?;
+                Provider::ExportOf(instance) => {
+                    let provider = self.instances.remove(&instance)?;
                     // Its store is busy for as long as its `run` runs, so
                     // calls to it would wait forever.
                     if provider.spawned.load(core::sync::atomic::Ordering::Relaxed) {
-                        return Ok(Err(format!(
-                            "{} runs in a task of its own, so nothing can link to it",
-                            provider.name
-                        )));
+                        spawned.get_or_insert_with(|| provider.name.clone());
                     }
                     provider.provided()
                 }
@@ -274,9 +297,21 @@ impl kernel::HostInstance for Init {
             };
             providers.push((link.name, provider));
         }
+        if let Some(name) = spawned {
+            return Ok(Err(format!(
+                "{name} runs in a task of its own, so nothing can link to it"
+            )));
+        }
+        if self.instances.is_full() {
+            return Ok(too_many_instances());
+        }
         let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
-        match self.context.start(name, loaded, providers, restart, 0).await? {
+        match self
+            .context
+            .start(name, loaded, providers, restart, false, 0)
+            .await?
+        {
             Ok((running, outcome)) => {
                 let started = match outcome {
                     Outcome::Running => Started::Running,
@@ -300,6 +335,14 @@ impl kernel::HostInstance for Init {
     async fn spawn(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
         let running = self.instances.get(&instance)?;
         Ok(self.context.spawn(running, args).await)
+    }
+
+    async fn share(&mut self, instance: Resource<Running>) -> Result<Result<Resource<Running>, String>> {
+        let running = self.instances.get(&instance)?.clone();
+        if self.instances.is_full() {
+            return Ok(too_many_instances());
+        }
+        self.instances.insert(running)
     }
 
     async fn drop(&mut self, instance: Resource<Running>) -> Result<()> {

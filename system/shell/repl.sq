@@ -43,19 +43,19 @@ pub fn Conversation.cancel(self) {
 pub fn Conversation.enter(self, line: Str) -> Entered {
     let command = line.trim()
     if self.pending == "" && (command == ":quit" || command == ":q") {
-        return Quit([])
+        return .Quit([])
     }
     if self.pending == "" && command == "" {
-        return Show([])
+        return .Show([])
     }
     let source = gathered(pending: self.pending, line)
     self.pending = ""
     match self.session.eval(source) {
-        Ok(Incomplete) => {
+        Ok(.Incomplete) => {
             self.pending = source
-            Show([])
+            .Show([])
         }
-        Ok(Done(lines)) => Show(lines),
+        Ok(.Done(lines)) => .Show(lines),
         Err(e) => self.start_again(e),
     }
 }
@@ -66,9 +66,9 @@ fn Conversation.start_again(self, why: Str) -> Entered {
     match new_session() {
         Ok(session) => {
             self.session = session
-            Show([gone, "started a new session"])
+            .Show([gone, "started a new session"])
         }
-        Err(e) => Quit([gone, "cannot start a new session: {e}"]),
+        Err(e) => .Quit([gone, "cannot start a new session: {e}"]),
     }
 }
 
@@ -82,4 +82,53 @@ test "lines gather with newlines" {
     assert_eq(gathered(pending: "[1,", line: "2]"), "[1,\n2]")
     // An empty line ends unfinished code: the source ends in a newline.
     assert_eq(gathered(pending: "[1,", line: ""), "[1,\n")
+}
+
+// A language whose code goes on after an open brace, and whose component
+// traps on `trap`.
+fake Repl {
+    var opened = 0
+    var is_gone = false
+
+    resource Session { number: Int }
+
+    fn open() -> Result<Session, Str> {
+        if is_gone {
+            return Err("gone")
+        }
+        opened += 1
+        Ok(Session { number: opened })
+    }
+
+    fn Session.eval(self, source: Str) -> Result<Outcome, Str> {
+        if source.ends_with("{{") {
+            Ok(.Incomplete)
+        } else if source == "trap" {
+            Err("trapped")
+        } else {
+            Ok(.Done(["{self.number}: {source}"]))
+        }
+    }
+}
+
+test "lines go to the session, whole" {
+    let repl = Conversation.open()?
+    assert_eq(repl.enter(""), .Show([]))
+    assert_eq(repl.enter("1 + 1"), .Show(["1: 1 + 1"]))
+    assert_eq(repl.enter("if x {{"), .Show([]))
+    assert_eq(repl.prompt(), "..> ")
+    assert_eq(repl.enter(":q"), .Show(["1: if x {{\n:q"]))
+    let _ = repl.enter("{{")
+    repl.cancel()
+    assert_eq(repl.prompt(), "sq> ")
+    assert_eq(repl.enter(":q"), .Quit([]))
+}
+
+test "a session that fails gives way to a new one" {
+    let repl = Conversation.open()?
+    let gone = "the language component failed (trapped); your definitions are gone"
+    assert_eq(repl.enter("trap"), .Show([gone, "started a new session"]))
+    assert_eq(repl.enter("x"), .Show(["2: x"]))
+    is_gone = true
+    assert_eq(repl.enter("trap"), .Quit([gone, "cannot start a new session: gone"]))
 }

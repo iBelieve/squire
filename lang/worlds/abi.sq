@@ -27,12 +27,15 @@ fn make_all() -> All {
         names: ["a", "", "ccc"],
         maybe: Some(s32(-7)),
         outcome: Err(u8(3)),
-        color: Green,
-        shapes: [Circle(0.5), Square(u64(1) << u64(40)), Named("tri"), Dot, Slab { wide: u32(9), tall: u8(2), note: None, area: 18.0 }, Small(ShapeSmall { side: u16(3) })],
+        color: .Green,
+        shapes: [.Circle(0.5), .Square(u64(1) << u64(40)), .Named("tri"), .Dot, .Slab { wide: u32(9), tall: u8(2), note: None, area: 18.0 }, .Small { side: u16(3) }],
         nested: [[s16(1), s16(-2)], [], [s16(3)]],
         smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
         deep: Some(None),
         unit: Ok(nil),
+        pair: (u8(250), -0.25),
+        pairs: [("a", Some(-1)), ("", None)],
+        either: Ok(('ß', Small { byte: u8(4), short: s16(-4) })),
     }
 }
 
@@ -42,7 +45,7 @@ fn take_all(x: All) -> All {
     let back = Host.echo_all(x)
     print("the host gave back {back}")
     print("the same: {back == x}")
-    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
+    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), either: Err((true, false)), ..back }
     print("another {Host.echo_all(other)}")
     // The compiled glue copies eight bytes at a time, then the rest.
     let letters = "abcdefghijklmnopqrs"
@@ -57,13 +60,13 @@ fn take_all(x: All) -> All {
 
 fn make_shape(i: U8) -> Shape {
     match int(i) {
-        0 => Circle(-1.5),
-        1 => Square(u64(0xffff_ffff_ffff_ffff)),
-        2 => Named("a name"),
-        4 => Slab { wide: u32(0xffff_ffff), tall: u8(255), note: Some("tall"), area: -0.5 },
-        5 => Small(ShapeSmall { side: u16(65535) }),
-        6 => List(ShapeList { sides: bytes([1, 2]) }),
-        _ => Dot,
+        0 => .Circle(-1.5),
+        1 => .Square(u64(0xffff_ffff_ffff_ffff)),
+        2 => .Named("a name"),
+        4 => .Slab { wide: u32(0xffff_ffff), tall: u8(255), note: Some("tall"), area: -0.5 },
+        5 => .Small { side: u16(65535) },
+        6 => .List { sides: bytes([1, 2]) },
+        _ => .Dot,
     }
 }
 
@@ -121,6 +124,13 @@ fn take_s8(x: S8) -> S8 {
     print("names {Host.echo_names([])} {Host.echo_names(["x", "yz"])}")
     print("maybe {Host.maybe(None)} {Host.maybe(Some(u16(65535)))}")
     back
+}
+
+fn take_pair(x: (U8, Str)) -> (Str, U8) {
+    let (n, text) = x
+    print("take_pair {x} -> {Host.echo_pair((s8(-1), (text, u16(n))))}")
+    print("pairs {Host.echo_pairs([])} {Host.echo_pairs([("one", text), ("", "two")])}")
+    (text, n)
 }
 
 fn calls() -> U32 {

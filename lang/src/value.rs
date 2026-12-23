@@ -1,16 +1,27 @@
 //! Values, and how they print.
 
-use crate::ast::FnDef;
-use crate::interp::Env;
-use crate::package::own_name;
+use crate::ast::{CaseName, FnDef};
+use crate::interp::{Env, Writer};
+use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 /// The longest text a value prints as; longer text ends in `...`.
 pub const MAX_TEXT: usize = 64 * 1024;
+
+/// `text`, cut after `most` bytes (on a character's edge) and ending in
+/// `...` if it is longer.
+pub fn clip(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most));
+        text.push_str("...");
+    }
+    text
+}
 
 /// How deep records and cases print and compare: a record can hold
 /// another of its type (a linked list), so they nest deeper than lists,
@@ -33,7 +44,7 @@ pub enum Value {
     Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
-    Bytes(Rc<RefCell<Vec<u8>>>),
+    Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -53,11 +64,15 @@ pub enum Value {
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
     Iter(Rc<IterCall>),
+    /// What writes a Stream: in the prelude's `Stream`, its only owner.
+    Writer(Rc<Writer>),
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
 /// its arguments until a loop takes them to run it.
 pub struct IterCall {
+    /// The type parameters (as bits) of `f` that stand for resources.
+    pub resources: u64,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
 }
@@ -94,7 +109,8 @@ impl Drop for Tuple {
 /// A list's items, and whether they are resources (known from its type,
 /// so even an empty list of them is moved rather than shared).
 pub struct List {
-    pub items: RefCell<Vec<Value>>,
+    /// Other lists can have the same items: the first to change copies them.
+    pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
     /// How many loops are walking the list: while any is, it cannot
     /// change, so loops need not copy it.
@@ -112,10 +128,25 @@ impl List {
             _ => Err(WALKED.into()),
         }
     }
+
+    /// The items, to change: this list's alone.
+    pub fn change(&self) -> RefMut<'_, Vec<Value>> {
+        let mut items = self.items.borrow_mut();
+        if Rc::get_mut(&mut items).is_none() {
+            *items = Rc::new(copied(&items));
+        }
+        RefMut::map(items, |items| Rc::get_mut(items).expect("just made"))
+    }
+}
+
+/// Copies of a list's items, for another list: an item that is a list
+/// then has two names.
+pub fn copied(items: &[Value]) -> Vec<Value> {
+    items.iter().map(Value::second_name).collect()
 }
 
 impl std::ops::Deref for List {
-    type Target = RefCell<Vec<Value>>;
+    type Target = RefCell<Rc<Vec<Value>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.items
@@ -141,6 +172,9 @@ pub struct Object {
     /// Whether it is a resource's: one owner, and a `drop` that runs when
     /// the owner is done with it.
     pub resource: bool,
+    /// For a generic resource, its type parameters (as bits) that stand
+    /// for resources, for its `drop`.
+    pub resources: u64,
 }
 
 impl Object {
@@ -198,8 +232,8 @@ impl Held {
 
     /// The `fields` of the case `case` of the enum `owner`: a record named
     /// as the one that stands for them in WIT (`ShapeRect`).
-    pub fn with_fields(owner: &str, case: &str, fields: Fields) -> Rc<Held> {
-        let value = Value::record(format!("{owner}{case}").into(), fields);
+    pub fn with_fields(case: &CaseName, fields: Fields) -> Rc<Held> {
+        let value = Value::record(case.full().replace('.', "").into(), fields);
         Held::named(value)
     }
 
@@ -270,8 +304,10 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                 }
             }
             Value::List(list) => {
-                if let Ok(list) = Rc::try_unwrap(list) {
-                    stack.extend(list.items.into_inner());
+                if let Ok(list) = Rc::try_unwrap(list)
+                    && let Ok(items) = Rc::try_unwrap(list.items.into_inner())
+                {
+                    stack.extend(items);
                 }
             }
             _ => {}
@@ -349,7 +385,82 @@ impl Value {
     }
 
     pub fn bytes(bytes: Vec<u8>) -> Value {
-        Value::Bytes(Rc::new(RefCell::new(bytes)))
+        Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
+    }
+
+    /// Another name for the value. For a list (or Bytes, a Map or a Set)
+    /// that is a list with the same items, and the first of the two to
+    /// change copies them.
+    pub fn second_name(&self) -> Value {
+        match self {
+            Value::List(list) if !list.owns => Value::List(Rc::new(List {
+                items: RefCell::new(list.borrow().clone()),
+                owns: false,
+                walkers: Default::default(),
+            })),
+            Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
+                let fields = object.fields.borrow();
+                Value::Object(Rc::new(Object {
+                    name: object.name.clone(),
+                    fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
+                    resource: object.resource,
+                    resources: object.resources,
+                }))
+            }
+            value => value.clone(),
+        }
+    }
+
+    /// What `take` leaves where it takes the value from: None, or an empty
+    /// list, Bytes, Map or Set.
+    pub fn emptied(&self) -> Value {
+        match self {
+            Value::List(list) => Value::list_of(Vec::new(), list.owns),
+            Value::Bytes(_) => Value::bytes(Vec::new()),
+            // A Map's lists and how many keys it has, or a Set's Map.
+            Value::Object(object) => Value::Object(Rc::new(Object {
+                name: object.name.clone(),
+                fields: RefCell::new(
+                    object
+                        .fields
+                        .borrow()
+                        .iter()
+                        .map(|(f, v)| (f.clone(), v.emptied()))
+                        .collect(),
+                ),
+                resource: false,
+                resources: 0,
+            })),
+            Value::Int(_) => Value::Int(0),
+            _ => Value::Case("Option.None".into(), None),
+        }
+    }
+
+    /// Give a list items of its own, as code is to change one where it is:
+    /// `xs[0].push(1)`.
+    pub fn own_items(&self) {
+        if let Value::List(list) = self
+            && !list.owns
+        {
+            drop(list.change());
+        }
+    }
+
+    /// The length of a list or Bytes that shares its items, so that the
+    /// next change copies them.
+    pub fn shared_len(&self) -> Option<usize> {
+        match self {
+            Value::List(list) => {
+                let items = list.borrow();
+                (Rc::strong_count(&items) > 1).then(|| items.len())
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                (Rc::strong_count(&bytes) > 1).then(|| bytes.len())
+            }
+            _ => None,
+        }
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -359,7 +470,7 @@ impl Value {
     /// A list, of resources if `owns`.
     pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
         Value::List(Rc::new(List {
-            items: RefCell::new(items),
+            items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
         }))
@@ -391,15 +502,7 @@ impl Value {
     pub fn repr(&self) -> String {
         let mut out = String::new();
         self.write_repr(&mut out, 0, 0);
-        if out.len() > MAX_TEXT {
-            let mut end = MAX_TEXT;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
-            out.push_str("...");
-        }
-        out
+        clip(out, MAX_TEXT)
     }
 
     /// `depth` counts every level, `lists` only lists and objects in
@@ -448,7 +551,7 @@ impl Value {
                 out.push(']');
             }
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
-            Value::Record(record) => write_fields(&record.name, record, out, depth, lists),
+            Value::Record(record) => write_fields(own_name(&record.name), record, out, depth, lists),
             Value::Tuple(tuple) => {
                 if depth > MAX_RECORD_DEPTH {
                     out.push_str("(...)");
@@ -506,12 +609,12 @@ impl Value {
                 }
                 out.push_str(" }");
             }
-            Value::Case(name, None) => out.push_str(own_name(name)),
+            Value::Case(name, None) => out.push_str(case_name(name)),
             Value::Case(name, Some(value)) => {
                 if let Some(record) = value.fields() {
-                    return write_fields(name, record, out, depth, lists);
+                    return write_fields(case_name(name), record, out, depth, lists);
                 }
-                let name = own_name(name);
+                let name = case_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
                     return;
@@ -521,6 +624,7 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
+            Value::Writer(_) => out.push_str("Writer"),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
@@ -529,7 +633,6 @@ impl Value {
 /// Write `name { field: value, ... }`: a record, or a case with named
 /// fields.
 fn write_fields(name: &str, record: &Record, out: &mut String, depth: u32, lists: u32) {
-    let name = own_name(name);
     if depth > MAX_RECORD_DEPTH {
         _ = write!(out, "{name} {{ ... }}");
         return;
@@ -726,9 +829,9 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
-        // A case's name stands for it.
+        // A case's own name stands for it.
         Value::Case(name, held) => {
-            let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
+            let hash = hash_mix(hash, hash_bytes(0, case_name(name).as_bytes()));
             match held.as_ref().and_then(|held| held.fields()) {
                 Some(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
                 None => each(&mut held.iter().map(|held| held.value()), hash)?,
@@ -738,11 +841,53 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Fn(_)
         | Value::Object(_)
         | Value::Iter(_)
+        | Value::Writer(_)
         | Value::List(_)
         | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());
         }
     })
+}
+
+/// How [`compare`] orders Floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Floats {
+    /// As numbers, like `<`: NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs
+    /// at the ends.
+    Placed,
+}
+
+/// Which of two values of one type that has `Ord` comes first: of records
+/// and tuples, by the first field or part that differs. None if that is a
+/// NaN, as [`Floats::Numbers`]. It adds the values and bytes it looked at
+/// to `work`.
+pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
+    *work += 1;
+    let mut first = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| {
+        for (a, b) in pairs {
+            match compare(a, b, floats, work) {
+                Some(Ordering::Equal) => {}
+                decided => return decided,
+            }
+        }
+        Some(Ordering::Equal)
+    };
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            *work += a.len().min(b.len());
+            Some(a.cmp(b))
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
+        (Value::Record(a), Value::Record(b)) => {
+            first(&mut a.fields.iter().zip(&b.fields).map(|((_, a), (_, b))| (a, b)))
+        }
+        _ => Some(a.int()?.1.cmp(&b.int()?.1)),
+    }
 }
 
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
@@ -874,12 +1019,12 @@ mod tests {
             name: "Point".into(),
             fields: Box::new([
                 ("x".into(), Value::Int(1)),
-                ("y".into(), Value::Case("None".into(), None)),
+                ("y".into(), Value::Case("Option.None".into(), None)),
             ]),
             owns: false,
         }));
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
-        let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
+        let some = Value::Case("Option.Some".into(), Some(Held::new(Value::str("a"))));
         assert_eq!(some.display(), r#"Some("a")"#);
         assert_eq!(Value::of_int(Width::S8, -1).unwrap().repr(), "-1");
         assert_eq!(
@@ -902,11 +1047,11 @@ mod tests {
     fn a_list_that_holds_itself_still_prints() {
         let list = Value::list(vec![]);
         let Value::List(items) = &list else { unreachable!() };
-        items.borrow_mut().push(list.clone());
+        items.change().push(list.clone());
         assert!(list.repr().contains("[...]"));
         assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
         // Break the cycle so the test does not leak.
-        items.borrow_mut().clear();
+        items.change().clear();
     }
 
     #[test]

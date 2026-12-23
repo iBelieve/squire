@@ -3,14 +3,14 @@
 # what is on it in QEMU's Raspberry Pi 4, with the device tree of the real
 # board. It is the same kernel and boot image that run in QEMU's `virt`
 # machine, but the Raspberry Pi has its RAM, UART and interrupt controller
-# elsewhere, no virtio devices, a screen, and firmware that cannot power it
-# off. (QEMU does not run the real firmware: it loads the files itself and
+# elsewhere, no virtio devices, a screen, and no PSCI: a power manager turns
+# it off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Init must follow
-# system/boot.graph to its end, and leave out what needs a device that is
+# system/boot.sqd to its end, and leave out what needs a device that is
 # not there: the disk, the network and entropy. Then the test types into the
 # shell on a USB keyboard, which is plugged into a hub, as everything is on
-# the real board; and the screen must show the same lines as the serial
-# console.
+# the real board, and shuts down with it. The screen must show the same lines
+# as the serial console.
 #
 #   tools/pi-test.sh
 #
@@ -46,7 +46,7 @@ mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dt
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
     -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img" \
     -device qemu-xhci,bus=pcie.1 -device usb-hub,port=1 -device usb-kbd,port=1.3 \
-    -serial "file:$log" \
+    -no-shutdown -serial "file:$log" \
     -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
 qemu=$!
 
@@ -67,6 +67,10 @@ wait_for "squire> "
 "$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nuptime\n'
 wait_for 'Typed on a "USB" keyboard!'
 wait_for "up 0:00:[0-9]{2}"
+# With -no-shutdown, QEMU stays when the machine is off, for the screen to be
+# read.
+"$root/tools/type-keys.py" "$work/qmp.sock" 'shutdown\n'
+wait_for "test run complete, powering off"
 for line in \
     "memory: 0x1000\.\.0x800000 \(7 MiB\)" \
     "memory: 0xa00000\.\.0x3c000000 \(950 MiB\)" \
@@ -86,8 +90,22 @@ done
 # give it a moment.)
 sleep 1
 tr -d '\r' <"$log" | sed -E ':again; s/[^\x08]\x08//; t again' | fold -w 120 | sed 's/ *$//' |
-    tail -n 33 >"$work/expected"
+    tail -n 32 >"$work/expected"
 echo >>"$work/expected"
 "$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
 diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
+python3 - "$work/qmp.sock" <<'PY' || fail "the kernel did not power the machine off"
+import json, socket, sys
+
+qmp = socket.socket(socket.AF_UNIX)
+qmp.connect(sys.argv[1])
+replies = qmp.makefile("rw")
+replies.readline()  # QEMU's greeting
+for command in ("qmp_capabilities", "query-status"):
+    replies.write(json.dumps({"execute": command}) + "\n")
+    replies.flush()
+    while "return" not in (reply := json.loads(replies.readline())):
+        pass
+sys.exit(reply["return"]["status"] != "shutdown")
+PY
 echo "PASS: booted and typed on an emulated Raspberry Pi 4 (serial log: $log)"

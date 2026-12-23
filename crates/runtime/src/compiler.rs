@@ -28,8 +28,8 @@ use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;
 use crate::shared::{self, Modules};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, BackgroundTask, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, limits,
-    log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, SaveTask, limits, log,
+    preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -184,7 +184,7 @@ struct Saving {
 }
 
 /// The most bytes of an entry one call to the store's `put-part` carries
-/// (`wit/storage.wit`).
+/// (`system/storage.sq`).
 const PUT_PART: usize = 256 * 1024;
 
 /// A store that keeps compiled code on disk: an instance exporting
@@ -638,11 +638,7 @@ impl Optimizer {
         if !background.working {
             background.working = true;
             let shared = self.shared.clone();
-            let task = BackgroundTask::start();
-            self.shared.scheduler.spawn(async move {
-                optimize(shared).await;
-                drop(task);
-            });
+            self.shared.scheduler.spawn(optimize(shared));
         }
     }
 
@@ -664,7 +660,7 @@ impl Optimizer {
         if self.shared.signing_key.is_none() {
             return Err("the boot image has no key to sign compiled code with".into());
         }
-        if !["get", "put-part", "put-done"]
+        if !["get-part", "put-part", "put-done"]
             .iter()
             .all(|f| callee.exports(COMPILE_CACHE, f))
         {
@@ -803,7 +799,7 @@ impl Shared {
         saving.busy = true;
         drop(saving);
         let shared = self.clone();
-        let task = BackgroundTask::start();
+        let task = SaveTask::start();
         self.scheduler.spawn(async move {
             let _task = task;
             loop {
@@ -834,16 +830,22 @@ impl Shared {
 }
 
 impl Disk {
-    /// Call the store's `get`.
+    /// The entry for `key`: the parts the store's `get-part` gives, each a
+    /// call of its own, as in [`Disk::put`].
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let mut live = self.callee.lock().await;
-        let Some((store, instance)) = live.running() else {
-            return Err(format!("it is stopped: {}", live.stopped()));
-        };
-        let func = typed_func::<(&str,), (Result<Option<Vec<u8>>, String>,)>(store, &instance, "get")?;
-        match func.call_async(&mut *store, (key,)).await {
-            Ok((result,)) => result,
-            Err(trap) => Err(live.trapped(trap).await),
+        let mut entry = Vec::new();
+        loop {
+            let offset = entry.len() as u64;
+            let part: Option<Vec<u8>> = self.call("get-part", (key, offset)).await?;
+            match part {
+                None => return Ok(None),
+                Some(part) if part.is_empty() => return Ok(Some(entry)),
+                Some(part) => entry.extend_from_slice(&part),
+            }
+            // It keeps no more than this (and what sealing adds) in one.
+            if entry.len() > 2 * cache::MAX_BYTES {
+                return Err("an entry has no end".into());
+            }
         }
     }
 
@@ -853,28 +855,27 @@ impl Disk {
     async fn put(&self, key: &str, entry: &[u8]) -> Result<(), String> {
         let mut offset = 0u64;
         for part in entry.chunks(PUT_PART) {
-            self.call::<(&str, u64, &[u8])>("put-part", (key, offset, part))
-                .await?;
+            self.call::<_, ()>("put-part", (key, offset, part)).await?;
             offset += part.len() as u64;
         }
         if entry.is_empty() {
-            self.call::<(&str, u64, &[u8])>("put-part", (key, 0, entry))
-                .await?;
+            self.call::<_, ()>("put-part", (key, 0, entry)).await?;
         }
-        self.call::<(&str, u64)>("put-done", (key, offset)).await
+        self.call("put-done", (key, offset)).await
     }
 
-    /// Call the store's function `name`, which returns `result<_, string>`,
+    /// Call the store's function `name`, which returns `result<T, string>`,
     /// with `params`.
-    async fn call<P>(&self, name: &str, params: P) -> Result<(), String>
+    async fn call<P, T>(&self, name: &str, params: P) -> Result<T, String>
     where
         P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
+        T: wasmtime::component::ComponentType + wasmtime::component::Lift + Send + Sync + 'static,
     {
         let mut live = self.callee.lock().await;
         let Some((store, instance)) = live.running() else {
             return Err(format!("it is stopped: {}", live.stopped()));
         };
-        let func = typed_func::<P, (Result<(), String>,)>(store, &instance, name)?;
+        let func = typed_func::<P, (Result<T, String>,)>(store, &instance, name)?;
         match func.call_async(&mut *store, params).await {
             Ok((result,)) => result,
             Err(trap) => Err(live.trapped(trap).await),

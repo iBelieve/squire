@@ -9,7 +9,7 @@ A small `no_std` Rust kernel for aarch64. It boots, sets up memory, interrupts a
 3. It turns on the MMU with an identity map. Kernel code is read-only, and no page is ever writable and executable at once. Unmapped guard pages below the stacks turn an overflow into a clean panic.
 4. It sets up the frame allocator, the heap, the interrupt controller and a timer that ticks 100 times a second.
 5. It creates two Wasmtime engines: one for code from Winch, which compiles fast, and one for code from Cranelift, which runs fast.
-6. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.graph`) to start everything else.
+6. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.sqd`) to start everything else.
 
 ## Running components
 
@@ -19,7 +19,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 - **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access, because there are no guard pages around component memory yet.
 - **Traps:** a component that traps is stopped, or restarted if the graph says so. Winch's code traps by faulting, and the exception handler passes those faults to Wasmtime.
 - **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)). The Raspberry Pi 4's USB controller works the same way: its driver asks USB devices by number ([`squire-usb`](../crates/usb)).
-- **Power:** pressing the power button turns the machine off once background work, such as saving compiled code, is done.
+- **Power:** pressing the power button turns the machine off once the code it has compiled is on disk. The shell's `shutdown` and `reboot` ask for the same through `squire:power`. A Raspberry Pi cannot cut its own power, so there `shutdown` leaves it halted until it is plugged in again.
 
 ## Layout
 
@@ -41,7 +41,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/rtc.rs` | Real-time clock |
-| `src/power_button.rs`, `src/psci.rs` | The power button, and power off through PSCI |
+| `src/power.rs`, `src/psci.rs`, `src/restart.rs`, `src/power_button.rs` | Power off and restart, through PSCI or a Raspberry Pi's power manager, and the power button |
 | `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, boot image tar reader), unit tested on the host |
 | `font/` | The font for the display: the ASCII part of Spleen, by Frederic Cambus (BSD 2-Clause) |
 | `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, where the `virt` machine loads it, as a position-independent executable; sections page aligned |
@@ -52,11 +52,11 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 cargo run              # debug build
 cargo run --release
 SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
-SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run   # words after -- are init's arguments: the graphs to follow
+SQUIRE_CMDLINE="-- system/demos.sqd system/boot.sqd" cargo run   # words after -- are init's arguments: the graphs to follow
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
 ```
 
-`cargo run` uses `tools/qemu-run.sh` as its runner: it turns the ELF into an `Image` with `llvm-objcopy` (rustup component `llvm-tools`), builds the boot image with `tools/build-image.sh` and boots both. Quit QEMU with Ctrl-A X.
+`cargo run` uses `tools/qemu-run.sh` as its runner: it turns the ELF into an `Image` with `llvm-objcopy` (rustup component `llvm-tools`), builds the boot image with `tools/build-image.sh` and boots both. Quit QEMU with the shell's `shutdown`, or Ctrl-A X.
 
 ### On a Raspberry Pi 4
 

@@ -9,7 +9,7 @@ pub record Head {
     reason: Str,
     /// Names in lower case, printable ASCII too.
     headers: List<(Str, Str)>,
-}
+} where 100 <= status && status <= 999
 
 /// The first header called `name` (lower case).
 pub fn Head.header(self, name: Str) -> Option<Str> {
@@ -17,14 +17,14 @@ pub fn Head.header(self, name: Str) -> Option<Str> {
 }
 
 fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
-    match headers.iter().find(fn(h) { h.0 == name }) {
-        Some((_, value)) => Some(value),
-        None => None,
-    }
+    headers.iter().find(fn(h) { h.0 == name }).map(fn(h) { h.1 })
 }
 
 /// The most bytes of headers a response may have.
 let MAX_HEADERS = 65536
+
+/// How many bytes are left.
+type Left = Int where self >= 0
 
 /// What a reader reads next.
 enum Next {
@@ -33,9 +33,9 @@ enum Next {
     /// The line with a chunk's size (RFC 9112, section 7.1).
     ChunkSize,
     /// This many more bytes of a chunk, and the end of its line.
-    Chunk(Int),
+    Chunk(Left),
     /// This many more bytes, which end the body.
-    Sized(Int),
+    Sized(Left),
     /// The lines after the last chunk, up to an empty one.
     Trailer,
     /// A body that ends where the connection does.
@@ -62,13 +62,15 @@ pub class ResponseReader {
     var body: Bytes,
     /// Whether the server leaves the connection open, as far as is known.
     var open: Bool,
+    invariant at >= 0 && at <= pending.len()
+    invariant next is .Status || status >= 100 && status <= 999
 }
 
 /// A reader of the response to a `method` request.
 pub fn ResponseReader.new(method: Str) -> ResponseReader {
     ResponseReader {
         method: method,
-        next: Status,
+        next: .Status,
         pending: bytes(0),
         at: 0,
         head_size: 0,
@@ -82,12 +84,12 @@ pub fn ResponseReader.new(method: Str) -> ResponseReader {
 
 /// Whether it needs no more bytes.
 pub fn ResponseReader.is_done(self) -> Bool {
-    self.next == Finished
+    self.next == .Finished
 }
 
 /// Whether any bytes came.
 pub fn ResponseReader.has_begun(self) -> Bool {
-    self.next != Status || self.pending.len() > 0
+    self.next != .Status || self.pending.len() > 0
 }
 
 /// Whether the connection can carry another request, once `is_done`: the
@@ -105,10 +107,7 @@ pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
     for part in said.split(",") {
         let words = part.split("=")
         if words.len() == 2 && words[0].trim() == "timeout" {
-            return match words[1].trim().parse_int() {
-                Ok(seconds) => Some(max(0, seconds)),
-                Err(_) => None,
-            }
+            return words[1].trim().parse_int().ok().map(fn(seconds) { max(0, seconds) })
         }
     }
     None
@@ -116,18 +115,19 @@ pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
 
 /// Whether the response's status and headers are all there.
 pub fn ResponseReader.has_head(self) -> Bool {
-    self.next != Status && self.next != Header
+    self.next != .Status && self.next != .Header
 }
 
 /// The response's status and headers, once `has_head`.
-pub fn ResponseReader.head(self) -> Head {
-    assert(self.has_head(), "the response's headers are not all there yet")
-    Head { status: self.status, reason: self.reason, headers: list(self.headers) }
+pub fn ResponseReader.head(self) -> Head
+    requires self.has_head()
+{
+    Head { status: self.status, reason: self.reason, headers: self.headers }
 }
 
 /// The part of the body that came since the last `take`.
 pub fn ResponseReader.take(self) -> Bytes {
-    replace(self.body, bytes(0))
+    take(self.body)
 }
 
 /// Take the next bytes of the connection, or None at its end. An error if
@@ -147,17 +147,17 @@ pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
 fn ResponseReader.end(self) -> Result<Nil, Str> {
     self.open = false
     match self.next {
-        Finished => Ok(nil),
-        ToEnd => {
-            self.next = Finished
+        .Finished => Ok(nil),
+        .ToEnd => {
+            self.next = .Finished
             Ok(nil)
         }
         // The body is all there (RFC 9112, section 8).
-        Trailer => {
-            self.next = Finished
+        .Trailer => {
+            self.next = .Finished
             Ok(nil)
         }
-        Status | Header => Err("the connection closed before the response's headers ended"),
+        .Status | .Header => Err("the connection closed before the response's headers ended"),
         _ => Err("the connection closed in the middle of the body"),
     }
 }
@@ -169,11 +169,7 @@ fn ResponseReader.waiting(self) -> Int {
 
 /// Whether what it reads next is a line.
 fn Next.is_line(self) -> Bool {
-    match self {
-        Status | Header | ChunkSize | Trailer => true,
-        Chunk(left) => left == 0,
-        _ => false,
-    }
+    self is .Status | .Header | .ChunkSize | .Trailer | .Chunk(0)
 }
 
 /// Read one more part of what is pending: whether there may be another.
@@ -188,21 +184,21 @@ fn ResponseReader.step(self) -> Result<Bool, Str> {
         }
     }
     match self.next {
-        Sized(0) => {
-            self.next = Finished
+        .Sized(0) => {
+            self.next = .Finished
             Ok(false)
         }
-        Chunk(left) => {
+        .Chunk(left) => {
             let n = min(left, self.waiting())
-            self.next = Chunk(left - n)
+            self.next = .Chunk(Left(left - n))
             Ok(self.keep(n))
         }
-        Sized(left) => {
+        .Sized(left) => {
             let n = min(left, self.waiting())
-            self.next = Sized(left - n)
+            self.next = .Sized(Left(left - n))
             Ok(self.keep(n))
         }
-        ToEnd => Ok(self.keep(self.waiting())),
+        .ToEnd => Ok(self.keep(self.waiting())),
         _ => Ok(false),
     }
 }
@@ -210,26 +206,28 @@ fn ResponseReader.step(self) -> Result<Bool, Str> {
 /// Read `line`, the next one.
 fn ResponseReader.read_line(self, line: Str) -> Result<Nil, Str> {
     match self.next {
-        Status => self.read_status(line),
-        Header => self.read_header(line),
-        ChunkSize => self.read_size(line),
-        Trailer => {
+        .Status => self.read_status(line),
+        .Header => self.read_header(line),
+        .ChunkSize => self.read_size(line),
+        .Trailer => {
             self.count(line)?
             if line == "" {
-                self.next = Finished
+                self.next = .Finished
             }
             Ok(nil)
         }
         // The end of a chunk's line.
         _ => {
-            self.next = ChunkSize
+            self.next = .ChunkSize
             if line == "" { Ok(nil) } else { Err("a chunk longer than its size") }
         }
     }
 }
 
 /// Move `n` pending bytes to the body: whether there were any.
-fn ResponseReader.keep(self, n: Int) -> Bool {
+fn ResponseReader.keep(self, n: Int) -> Bool
+    requires n >= 0 && n <= self.waiting()
+{
     // Added in place: a server picks how many parts the body comes in, so
     // a part must not cost a copy of all before it.
     for i in self.at..self.at + n {
@@ -265,7 +263,9 @@ fn line_end(data: Bytes, start: Int) -> Option<Int> {
     None
 }
 
-fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str>
+    requires self.next is .Status
+{
     self.count(sent)?
     let line = printable(sent)
     if !line.starts_with("HTTP/1.") {
@@ -279,11 +279,13 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     // An older server closes it, unless asked not to.
     self.open = parts[0] == "HTTP/1.1"
     self.reason = parts[2..max(2, parts.len())].join(" ")
-    self.next = Header
+    self.next = .Header
     Ok(nil)
 }
 
-fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str>
+    requires self.next is .Header
+{
     self.count(line)?
     if line == "" {
         return self.end_headers()
@@ -302,7 +304,9 @@ fn ResponseReader.count(self, line: Str) -> Result<Nil, Str> {
     if self.head_size > MAX_HEADERS { Err("the response's headers are too long") } else { Ok(nil) }
 }
 
-fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
+fn ResponseReader.end_headers(self) -> Result<Nil, Str>
+    requires self.next is .Header
+{
     if self.status == 101 {
         return Err("the server switched to another protocol")
     }
@@ -312,10 +316,10 @@ fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
     self.next = if self.status < 200 {
         // Not the response yet, only a word that it is coming.
         self.headers = []
-        Status
+        .Status
     } else if self.method == "HEAD" || self.status == 204 || self.status == 304 {
         // These have no body, whatever the headers say of one.
-        Finished
+        .Finished
     } else {
         self.body_kind()?
     }
@@ -335,23 +339,25 @@ fn ResponseReader.is_clear(self) -> Bool {
 /// How the body ends, as the headers say.
 fn ResponseReader.body_kind(self) -> Result<Next, Str> {
     if lower(find(self.headers, "transfer-encoding").unwrap_or("")).contains("chunked") {
-        return Ok(ChunkSize)
+        return Ok(.ChunkSize)
     }
     match find(self.headers, "content-length") {
         Some(length) => match length.parse_int() {
-            Ok(n) if n >= 0 => Ok(Sized(n)),
+            Ok(n) if n >= 0 => Ok(.Sized(Left(n))),
             Ok(_) | Err(_) => Err("a bad Content-Length: {length}"),
         },
         None => {
             self.open = false
-            Ok(ToEnd)
+            Ok(.ToEnd)
         }
     }
 }
 
-fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str> {
+fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
+    requires self.next is .ChunkSize
+{
     let size = parse_hex(line.split(";")[0].trim())?
-    self.next = if size == 0 { Trailer } else { Chunk(size) }
+    self.next = if size == 0 { .Trailer } else { .Chunk(Left(size)) }
     Ok(nil)
 }
 
@@ -371,7 +377,9 @@ fn parse_hex(text: Str) -> Result<Int, Str> {
     Ok(size)
 }
 
-fn digit(c: Char) -> Int {
+fn digit(c: Char) -> Int
+    requires c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
+{
     if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
 }
 

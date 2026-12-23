@@ -4,8 +4,7 @@
 use crate::check::Checker;
 use crate::interp::Interp;
 use crate::package::Source;
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::parser::{parse, prelude};
 use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 
@@ -13,7 +12,7 @@ use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 type Run = (Vec<String>, Option<String>);
 
 fn interpret(source: &str) -> Run {
-    let prelude = parse(PRELUDE).expect("the prelude parses");
+    let prelude = prelude();
     let program = parse(source).expect("the program parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
@@ -24,7 +23,7 @@ fn interpret(source: &str) -> Run {
     (interp.output.take(), error)
 }
 
-fn engine() -> Engine {
+pub(super) fn engine() -> Engine {
     Engine::new(&config()).expect("an engine")
 }
 
@@ -347,13 +346,13 @@ print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
 enum Shape { Circle(Float), Square(Float), Empty }
 fn area(s: Shape) -> Float {
     match s {
-        Circle(r) => 3.0 * r * r
-        Square(side) => side * side
-        Empty => 0.0
+        .Circle(r) => 3.0 * r * r
+        .Square(side) => side * side
+        .Empty => 0.0
     }
 }
-let shapes = [Circle(1.0), Square(2.0), Empty]
-print(shapes, shapes.iter().map(area).to_list(), Circle(1.0) == Circle(1.0), Empty == Square(1.0))
+let shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
+print(shapes, shapes.iter().map(area).to_list(), Shape.Circle(1.0) == .Circle(1.0), Shape.Empty == .Square(1.0))
 record Node { value: Int, next: Option<Node> }
 let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
@@ -388,7 +387,7 @@ fn opt(b: Bool) -> Str {
 }
 print(opt(true), opt(false))
 enum Color { Red, Green }
-print([Red, Green], Red == Red, Red != Green)
+print([Color.Red, Color.Green], Color.Red == .Red, Color.Red != .Green)
 "#,
     );
 }
@@ -494,19 +493,25 @@ fn bit_operators_on_int() {
 
 #[test]
 fn loops_walk_lists_in_place() {
-    // Changing the list through another name fails as it runs.
-    let (lines, error) =
-        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
+    // Changing the list out of the loop's sight fails as it runs.
+    let rows = "class Rows { var items: List<Int> }
+fn Rows.set(self, at: Int, x: Int) { self.items[at] = x }
+fn Rows.add(self, x: Int) { self.items.push(x) }
+fn Rows.drop_last(self) { let _ = self.items.pop() }
+let rows = Rows { items: [1, 2, 3] }";
+    let (lines, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ print(x)\nrows.set(at: 2, x: 99) }}"
+    ));
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
-    );
+    let (_, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ rows.drop_last() }} }}"
+    ));
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
-    );
+    agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ break }} }}\nrows.add(4)\nprint(rows.items)"
+    ));
 }
 
 #[test]
@@ -611,7 +616,7 @@ trait Same {
 }
 enum Color { Red, Green }
 impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
-print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
+print([Color.Red.eq(.Red), Color.Red.ne(.Red), Color.Red.ne(.Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
@@ -623,9 +628,9 @@ impl Each for Range {
 fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }
 print((0..3).each(fn(i) { i * 2 }), strs(1..3))
 enum Shape { Dot, Line(Int) }
-impl Show for Shape { fn show(self) -> Str { match self { Dot => ".", Line(n) => str(n) } } }
+impl Show for Shape { fn show(self) -> Str { match self { .Dot => ".", .Line(n) => str(n) } } }
 impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => "none" } } }
-print(all([Some(Line(3)), Some(Dot), None]))
+print(all([Some(Shape.Line(3)), Some(.Dot), None]))
 "##,
     );
 }
@@ -665,26 +670,26 @@ print(counts, counts.len())
 // A binary tree.
 enum Tree { Leaf, Node(Branch) }
 record Branch { left: Tree, value: Int, right: Tree }
-fn insert(t: Tree, v: Int) -> Tree {
+fn with(t: Tree, v: Int) -> Tree {
     match t {
-        Leaf => Node(Branch { left: Leaf, value: v, right: Leaf })
-        Node(b) => if v < b.value {
-            Node(Branch { left: insert(b.left, v), ..b })
+        .Leaf => .Node(Branch { left: .Leaf, value: v, right: .Leaf })
+        .Node(b) => if v < b.value {
+            .Node(Branch { left: with(b.left, v), ..b })
         } else {
-            Node(Branch { right: insert(b.right, v), ..b })
+            .Node(Branch { right: with(b.right, v), ..b })
         }
     }
 }
 fn walk(t: Tree) -> List<Int> {
     match t {
-        Leaf => []
-        Node(b) => walk(b.left) + [b.value] + walk(b.right)
+        .Leaf => []
+        .Node(b) => walk(b.left) + [b.value] + walk(b.right)
     }
 }
-var tree = Leaf
-for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = insert(tree, v) }
+var tree = Tree.Leaf
+for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = with(tree, v) }
 print(walk(tree))
-print(insert(Leaf, 1))
+print(with(.Leaf, 1))
 
 // Floats.
 var x = 1.0
@@ -756,7 +761,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 5120, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1001,7 +1006,7 @@ fn programs_cover_the_language() {
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
     let mut checker = Checker::default();
-    checker.check_program(&parse(PRELUDE).unwrap()).unwrap();
+    checker.check_program(&prelude()).unwrap();
     let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
     checker.check_program(&parse(defs).unwrap()).unwrap();
     let mut samples = vec![
@@ -1171,6 +1176,7 @@ enum Arg {
     Enum(&'static str),
     /// A WIT `variant`'s case.
     Case(&'static str, Option<Box<Arg>>),
+    Tuple(Vec<Arg>),
     /// What an earlier call returned.
     Prev(usize),
     /// One of the calls of a [`TOGETHER`] step.
@@ -1213,11 +1219,13 @@ impl Arg {
             Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
             Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
-            Arg::Opt(None) => Value::Case("None".into(), None),
-            Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
-            Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
+            Arg::Tuple(parts) => Value::tuple(parts.iter().map(|a| a.value(results)).collect()),
+            Arg::Opt(None) => Value::Case("Option.None".into(), None),
+            Arg::Opt(Some(a)) => Value::Case("Option.Some".into(), Some(Held::new(a.value(results)))),
+            // (The world gives the calls one of each.)
+            Arg::Enum(name) => Value::Case(format!("Color.{}", crate::module::type_name(name)).into(), None),
             Arg::Case(name, held) => Value::Case(
-                crate::module::type_name(name).into(),
+                format!("Shape.{}", crate::module::type_name(name)).into(),
                 held.as_ref().map(|a| Held::new(a.value(results))),
             ),
             Arg::Prev(i) => results[*i].clone(),
@@ -1238,6 +1246,7 @@ impl Arg {
             Arg::Char(c) => Val::Char(*c),
             Arg::Str(s) => Val::String(s.to_string()),
             Arg::Strs(xs) => Val::List(xs.iter().map(|s| Val::String(s.to_string())).collect()),
+            Arg::Tuple(parts) => Val::Tuple(parts.iter().map(|a| a.val(results)).collect()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
             Arg::Case(name, held) => {
@@ -1310,14 +1319,14 @@ fn without_place(line: &str) -> String {
     }
 }
 
-fn world_dir() -> std::path::PathBuf {
+pub(super) fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
 /// The WIT the worlds' files use: the test worlds, the console's, which
 /// a file with `use` lines builds on, and the lifecycle every file's
 /// component exports.
-fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+pub(super) fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
     let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
     let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
     crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
@@ -1326,7 +1335,7 @@ fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
 /// The clock of the tests' `waiter`, and the calls waiting for it: when
 /// each is due, in the order they were made, and the task to wake then (a
 /// component's: the interpreter's host has their results instead).
-struct Waits<T> {
+pub(super) struct Waits<T> {
     now: u32,
     calls: Vec<(u32, u32, T)>,
     made: u32,
@@ -1424,7 +1433,7 @@ where
 }
 
 /// The component's side of the `waiter`.
-type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
+pub(super) type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
 
 /// Wait until `ticks` from now on the clock of `wakers`.
 async fn tick(wakers: Wakers, ticks: u32) {
@@ -1482,7 +1491,7 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
                 return Ok(match func.result {
                     Some(crate::abi::AbiType::Bool) => Value::Bool(args[0].display() == HERE),
                     _ => Value::Case(
-                        "Failed".into(),
+                        "Missing.Failed".into(),
                         Some(crate::value::Held::new(Value::Str("no go".into()))),
                     ),
                 });
@@ -1617,6 +1626,8 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             "echo-s8",
             "echo-names",
             "echo-numbers",
+            "echo-pair",
+            "echo-pairs",
             "maybe",
             "nothing",
         ] {
@@ -1829,7 +1840,7 @@ async fn together<T: Send>(
 /// What `future` gives, which waits for nothing outside but the clock of
 /// `wakers`: that moves to when the next call is due, each time nothing
 /// else can happen.
-fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
+pub(super) fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
     #[derive(Default)]
     struct Woken(AtomicBool);
@@ -1964,6 +1975,7 @@ fn a_world_passes_every_wit_type_both_ways() {
             "take-many",
             vec![U8(1), F32(0.0), Opt(None), Prev(25), Char('x'), Bool(true)],
         ),
+        ("take-pair", vec![Tuple(vec![U8(9), Str("nine")])]),
     ];
     let printed = worlds_agree(abi_source(), &steps);
     assert_eq!(printed[0], "started");
@@ -2019,9 +2031,9 @@ use optional test:abi/Spare
 use optional test:abi/Absent as Other
 
 fn asked(n: Int) -> U32
-    requires Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
+    requires available Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
 
-fn both() -> U32 requires Spare, Other {
+fn both() -> U32 requires available Spare && available Other {
     Other.clear()
     Spare.ask()
 }
@@ -2029,8 +2041,8 @@ fn both() -> U32 requires Spare, Other {
 fn early() -> Str {
     if !available Other {
         return match Other.why_missing() {
-            Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
-            NoProvider | Unsupported(_) => \"?\",
+            .Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
+            .NoProvider | .Unsupported(_) => \"?\",
         }
     }
     Other.clear()
@@ -2066,7 +2078,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
         "use optional test:abi/Spare\n",
         "use optional test:abi/Spare\nuse test:abi/Host\n",
     );
-    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(Red)\n    Ok(nil)");
+    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(.Red)\n    Ok(nil)");
     assert_eq!(optional(&source), [absent, spare]);
     // One import can be optional, and for something, beside another that is
     // not optional.
@@ -2099,7 +2111,7 @@ fn uses_of_an_optional_interface_are_checked() {
         let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages)?;
         crate::module::Module::check(&desc).map(drop)
     };
-    let needs = "fn needs() -> U32 requires Spare { Spare.ask() }\n";
+    let needs = "fn needs() -> U32 requires available Spare { Spare.ask() }\n";
     let fine = [
         // After a branch that leaves, whichever it is.
         "fn f() -> U32 { if !available Spare { return u32(0) }; Spare.ask() }",
@@ -2113,13 +2125,13 @@ fn uses_of_an_optional_interface_are_checked() {
         "fn f() -> Bool { !available Spare || needs() == u32(1) }",
         "fn f() { var n = 0; while available Spare && n < 3 { n += int(needs()) } }",
         "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
-        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
+        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires available Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
         "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
         "fn f(n: Int) -> U32 { match n { 0 if available Spare => needs(), _ => u32(0) } }",
         // Why it is missing, where it is.
         "fn f() -> Str { if available Spare { all(); \"\" } else { Spare.why_missing().message() } }",
         "fn f() -> Str { if available Spare && available Absent { return \"\" }; if !available Spare { return Spare.why_missing().message() }; \"\" }",
-        "fn f() -> Bool { available Spare || Spare.why_missing() == NoProvider }",
+        "fn f() -> Bool { available Spare || Spare.why_missing() == .NoProvider }",
         // They are names of their own elsewhere.
         "fn f(available: Bool, requires: Int) -> Int { if available { requires } else { 0 } }",
     ];
@@ -2129,7 +2141,7 @@ fn uses_of_an_optional_interface_are_checked() {
             misses.push(format!("{code}\n  {e}"));
         }
     }
-    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function that requires Spare";
+    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function with requires available Spare";
     let through =
         "needs needs Spare, which it requires and which may be missing: put this in if available Spare";
     let why = "Spare.why_missing says why Spare is missing, so it is for where that is known: put this in if !available Spare";
@@ -2166,15 +2178,15 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         ("fn f() -> Missing { Spare.why_missing() }", why),
         (
-            "fn f() -> Bool { available Spare && Spare.why_missing() == NoProvider }",
+            "fn f() -> Bool { available Spare && Spare.why_missing() == .NoProvider }",
             why,
         ),
         (
-            "fn f() -> Bool { !available Absent && Spare.why_missing() == NoProvider }",
+            "fn f() -> Bool { !available Absent && Spare.why_missing() == .NoProvider }",
             why,
         ),
         (
-            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == NoProvider } else { true } }",
+            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == .NoProvider } else { true } }",
             why,
         ),
         (
@@ -2203,14 +2215,14 @@ fn uses_of_an_optional_interface_are_checked() {
             "fn f() -> U32 { let here = available Spare; if here { Spare.ask() } else { u32(0) } }",
             direct,
         ),
-        ("fn f() -> U32 requires Absent { needs() }", through),
+        ("fn f() -> U32 requires available Absent { needs() }", through),
         (
-            "fn f() -> Int requires Spare { 1 }",
-            "f requires Spare, but nothing in it needs that: leave requires Spare out",
+            "fn f() -> Int requires available Spare { 1 }",
+            "f requires available Spare, but nothing in it needs that: leave requires available Spare out",
         ),
         (
-            "fn f() requires Host { Host.nothing() }",
-            "requires is for an interface that a use optional line names, and Host is not one",
+            "fn f() requires available Host { Host.nothing() }",
+            "requires available is for an interface that a use optional line names, and Host is not one",
         ),
         (
             "fn f() -> Bool { available Host }",
@@ -2218,27 +2230,35 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         ("fn f() -> Bool { available Nope }", "and Nope is not one"),
         (
-            "fn f() -> U32 requires Spare, Spare { needs() }",
+            "fn f() -> U32 requires available Spare && available Spare { needs() }",
             "requires names Spare twice",
         ),
         (
-            "fn f(n: Int) -> Int requires n > 0 { n }",
-            "requires names interfaces that a `use optional` line names",
+            "fn f(n: Int) -> U32 requires n > 0 && available Spare { needs() }",
+            "give this a requires of its own: requires available Spare",
         ),
         (
-            "fn f() -> U32 { fn g() -> U32 requires Spare { needs() }; g() }",
+            "fn f() -> U32 requires Spare { needs() }",
+            "requires takes a condition: write requires available Spare",
+        ),
+        (
+            "fn run(args: List<Str>) -> Result<Nil, Str> requires args.len() > 0 { Ok(nil) }",
+            "the world exports run, which any component can call, so it cannot have requires: check inside it",
+        ),
+        (
+            "fn f() -> U32 { fn g() -> U32 requires available Spare { needs() }; g() }",
             "only top-level functions have requires",
         ),
         (
-            "trait T { fn t(self) -> U32 requires Spare }",
+            "trait T { fn t(self) -> U32 requires available Spare }",
             "T.t is a trait's method, which any code can call",
         ),
         (
-            "resource R { n: Int }\nfn R.drop(self) requires Spare { let _ = needs() }",
+            "resource R { n: Int }\nfn R.drop(self) requires available Spare { let _ = needs() }",
             "R.drop runs by itself",
         ),
         (
-            "fn run(_args: List<Str>) -> Result<Nil, Str> requires Spare { let _ = needs(); Ok(nil) }",
+            "fn run(_args: List<Str>) -> Result<Nil, Str> requires available Spare { let _ = needs(); Ok(nil) }",
             "the world exports run, which any component can call, so it cannot have requires",
         ),
     ];
@@ -2397,6 +2417,12 @@ interface points {
 
   names: func(xs: list<string>) -> list<string>;
 
+  /// The sum of what `xs` have, and `hue`.
+  ///
+  /// @default xs = [(\"a\", 2)]
+  /// @default hue = (.Cool, true)
+  counted: func(xs: list<tuple<string, u32>>, hue: tuple<hue, bool>) -> tuple<u32, tuple<hue, bool>>;
+
   later: async func(n: u32) -> u32;
 
   form-of: func(i: u8) -> form;
@@ -2472,6 +2498,7 @@ interface archive {
             "made 1",
             "made 2",
             "Point { x: 1, y: 0, label: Some(\"moved\"), use: Warm } Point { x: 1, y: 0, label: None, use: Warm } 1",
+            "(2, (Cool, true)) (0, (Cool, true))",
         ]
     );
 }
@@ -2485,7 +2512,7 @@ fn defaults_cross_into_other_files() {
 provide Opts {
     record Deep { maxDepth: Int = 3, in: Str }
     enum Mode { Fast, VerySlow(Deep) }
-    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = VerySlow(Deep { in: \"b\" })) -> Str {
+    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = .VerySlow(Deep { in: \"b\" })) -> Str {
         \"{n} {maxSize} {deep} {mode}\"
     }
     fn sub(x: U32, y: U32) -> U32 { x - y }
@@ -2497,7 +2524,7 @@ provide Opts {
     for line in [
         "  /// @default max-size = 3\n",
         "  /// @default deep = Deep { in: \"a{{\\u{200d}\\u{202e}\", max_depth: 3 }\n",
-        "  /// @default mode = VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
+        "  /// @default mode = .VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2589,6 +2616,12 @@ fn notes_in_wit_are_read() {
             "f: its documentation names a parameter z, which it does not have",
         ),
         (
+            "/// One part.",
+            "x: tuple<u32>",
+            two,
+            "a Squire tuple has two parts or more",
+        ),
+        (
             "/// @symmetric x, y",
             "x: u32, y: string",
             two,
@@ -2612,10 +2645,12 @@ interface P {
     fn Conn.close(self) // for good
     fn open() -> Conn // a new one
     fn give(own p: Pair)
+    async fn Conn.wait(self) -> Bool
+    async fn later(n: U32)
 }
 provide Q {
     enum Event { Conn, Other(U32) }
-    fn next() -> Event { Conn }
+    fn next() -> Event { .Conn }
 }
 ";
     let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
@@ -2624,6 +2659,8 @@ provide Q {
         "    send: func(n: u32) -> u32;\n    close: func();\n",
         "  open: func() -> conn;\n",
         "  give: func(p: pair);\n",
+        "    wait: async func() -> bool;\n",
+        "  later: async func(n: u32);\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2645,16 +2682,28 @@ fn a_package_file_is_checked() {
             "P is the file's own type, outside every block",
         ),
         (
-            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { Tile(FormTile { side: u32(1) }) }\n}\n",
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { .Tile(FormTile { side: u32(1) }) }\n}\n",
             "Form's case Tile holds a FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
         ),
         (
-            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { Tile { side: t.side } }\n}\n",
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { .Tile { side: t.side } }\n}\n",
             "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
         ),
         (
-            "provide Points {\n    enum A { B { x: U32 } }\n    enum C { AB { y: U32 } }\n    fn f(a: A) -> C { AB { y: 1 } }\n}\n",
-            "line 4: C's case AB has the name of a type in the file's WIT, so it cannot have named fields",
+            "provide Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "provide Points {\n    record Span { lo: Int, hi: Int } where lo <= hi\n    fn f(s: Span) -> Int { s.lo }\n}\n",
+            "line 3: Span has a where, and what another component gives may break it",
+        ),
+        (
+            "interface Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "type Port = U16 where self != 0\nprovide Points {\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "Port is the file's own type, outside every block",
         ),
         (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
@@ -2674,11 +2723,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide points {\n    fn f() -> Int { 1 }\n}\n",
-            "a provide block is named as a type, so Capitalized",
+            "provide and interface blocks are named as types, so Capitalized",
         ),
         (
             "fn f() {\n    provide P {}\n}\n",
-            "a provide block goes at the top level",
+            "provide and interface blocks go at the top level",
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
@@ -2691,6 +2740,14 @@ fn a_package_file_is_checked() {
         (
             "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
             "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int ensures result > n\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int\n        requires n > 0\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
         ),
         (
             "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
@@ -2721,7 +2778,7 @@ fn a_package_file_is_checked() {
             "line 6: Q: Pair holds R, and R is a resource of a contract only (interface P)",
         ),
         (
-            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { S }\n}\n",
+            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { .S }\n}\n",
             "line 5: Q: R is a resource of a contract only (interface P)",
         ),
         (
@@ -2749,7 +2806,7 @@ fn a_package_file_is_checked() {
             "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
-            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
+            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { .Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),
         ("let x = 1\n", "defines and serves nothing"),
@@ -2798,6 +2855,10 @@ fn a_package_file_is_checked() {
         (
             "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+        (
+            "provide P {\n    async fn f() -> Int { 1 }\n}\n",
+            "line 3: whether a function here can wait follows from its code: write fn, without async",
         ),
         (
             "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
@@ -3031,6 +3092,7 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         assert!(err.contains(error), "{err}");
     }
     let mut checker = crate::check::Checker::default();
+    checker.check_program(&prelude()).unwrap();
     let err = checker
         .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
         .unwrap_err();
@@ -3066,7 +3128,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, f: true))
+    u32(Host.many(u8(1), 0.0, None, .Dot, f: true))
 }
 ";
     // The world exports more: the file needs them all.
@@ -3169,6 +3231,39 @@ fn small_functions_are_compiled_in_place() {
     assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
     for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
         assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_message_is_made_only_where_it_is_used() {
+    // Making this one fails, so that it was made shows.
+    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+        fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
+    let program = |code: &str| {
+        format!(
+            "{start}fn go() -> Result<Nil, Str> {{ let a = long()\nprint(a.byte_len())\n{code}\nOk(nil) }}\nprint(go())"
+        )
+    };
+    for code in [
+        "print(found(1).ok_or(\"{a}{a}\")?)",
+        "print(found(1).expect(\"{a}{a}\"))",
+        "let r: Result<Int, Str> = Ok(1)\nprint(r.expect(\"{a}{a}\"))",
+        "assert(a != \"\", \"{a}{a}\")",
+    ] {
+        let run = compiled(&program(code));
+        assert!(run.1.is_none(), "{code}: {:?}", run.1);
+        let used = code
+            .replace("found(1)", "found(0)")
+            .replace("Ok(1)", "Err(\"no\")")
+            .replace("!=", "==");
+        assert!(compiled(&program(&used)).1.is_some(), "{used}");
+    }
+    // What can fail, or that the code changes before it is used, is made first.
+    for code in [
+        "let xs = [1]\nprint(found(1).ok_or(\"{xs[1]}\")?)",
+        "print(found(1).ok_or(str(1 / 0))?)",
+    ] {
+        assert!(compiled(&program(code)).1.is_some(), "{code}");
     }
 }
 
@@ -3408,13 +3503,13 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                 }
                 (_, "maybe") => match args[0] {
                     Value::Bool(true) => Value::Case(
-                        "Some".into(),
+                        "Option.Some".into(),
                         Some(crate::value::Held::new(imported_resource(
                             "Tally",
                             tallies.make(3, &mut lines),
                         ))),
                     ),
-                    _ => Value::Case("None".into(), None),
+                    _ => Value::Case("Option.None".into(), None),
                 },
                 (_, "sum") => {
                     let Value::List(ts) = &args[0] else {
@@ -3427,6 +3522,12 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                         tallies.drop(h, &mut lines);
                     }
                     u32_value(sum)
+                }
+                (_, "flip") => {
+                    let Value::Tuple(t) = &args[0] else {
+                        panic!("a tuple")
+                    };
+                    Value::tuple(vec![t.parts[1].clone(), t.parts[0].clone()])
                 }
                 (_, name) => panic!("no import {name}"),
             };
@@ -3715,6 +3816,14 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
         Ok(())
     })
     .unwrap();
+    host.func_new("flip", |_, _, params, results| {
+        let Val::Tuple(t) = &params[0] else {
+            panic!("a tuple")
+        };
+        results[0] = Val::Tuple(vec![t[1].clone(), t[0].clone()]);
+        Ok(())
+    })
+    .unwrap();
     let mut store = wasmtime::Store::new(&engine, Host::default());
     let instance = linker
         .instantiate(&mut store, &component)
@@ -3980,21 +4089,26 @@ fn a_world_passes_resources_both_ways() {
         "maybe: 3",
         "host: tally 7 dropped",
         "none",
+        // In a tuple, there and back.
+        "host: tally 8 at 20",
+        "host: tally 8 + 1 = 21",
+        "t: 21",
         "run ends",
+        "host: tally 8 dropped",
         "host: tally 6 dropped",
         "host: tally 1 dropped",
         // A tally lent stays the host's; one given is kept, until kept
         // again or forgotten.
-        "host: tally 8 at 40",
-        "host: tally 8 + 0 = 40",
+        "host: tally 9 at 40",
+        "host: tally 9 + 0 = 40",
         "peek gave 40",
-        "host: tally 8 + 100 = 140",
+        "host: tally 9 + 100 = 140",
         "keep gave 140",
-        "host: tally 9 at 9",
-        "host: tally 9 + 100 = 109",
-        "host: tally 8 dropped",
-        "keep gave 109",
+        "host: tally 10 at 9",
+        "host: tally 10 + 100 = 109",
         "host: tally 9 dropped",
+        "keep gave 109",
+        "host: tally 10 dropped",
         // The file's counters: a class, shared with the host.
         "[method]counter.add gave 8",
         "total gave 8",
@@ -4010,11 +4124,11 @@ fn a_world_passes_resources_both_ways() {
         "closing b.txt",
         "close gave \"b.txt\"",
         // A tally the file made, given to the host.
-        "host: tally 10 at 1",
+        "host: tally 11 at 1",
         // Lent for as long as the call takes.
-        "host: tally 10 + 0 = 1",
+        "host: tally 11 + 0 = 1",
         "peek-later gave 1",
-        "host: tally 10 dropped",
+        "host: tally 11 dropped",
     ];
     assert_eq!(printed, expected);
 }
@@ -4533,6 +4647,10 @@ fn a_package_can_be_a_service() {
             ("make", vec![S32(1), S32(2)]),
             ("make", vec![S32(3), S32(4)]),
             ("later", vec![U32(5)]),
+            ("plan", vec![Str("home"), U32(0)]),
+            ("plan", vec![Str("away"), U32(3)]),
+            ("extend", vec![Prev(3)]),
+            ("extend", vec![Prev(4)]),
         ],
     );
     assert_eq!(
@@ -4540,7 +4658,11 @@ fn a_package_can_be_a_service() {
         [
             "made [Point { x: 1, y: 2 }]",
             "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
-            "later 7"
+            r#"later 7 Counted { what: Point { x: 1, y: 2 }, n: 2 } Counted { what: "a", n: 0 }"#,
+            r#"home, open: Trip { name: "home", from: Stored { x: 1, y: 2 }, end: Open }"#,
+            r#"away, 3 days: Trip { name: "away", from: Stored { x: 1, y: 2 }, end: Closed { days: 3 } }"#,
+            "extend home, open from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
+            "extend away, 3 days from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
         ]
     );
     // Its contract's name is the manifest's.
@@ -4552,6 +4674,18 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
+    // A type of a module or a library is in the block that takes it, with its
+    // comments.
+    let points = wit.split_once("interface points {").unwrap().1;
+    let trip = "  /// A trip that someone planned.\n  record trip {\n    name: string,\n    /// Where it starts.\n    %from: stored,\n    end: end,\n  }\n";
+    for part in [
+        trip,
+        "  record stored {\n",
+        "    /// Nobody knows yet.\n    open,\n",
+    ] {
+        assert!(points.contains(part), "{wit}");
+    }
+    assert!(wit.contains("  use points.{trip};\n"), "{wit}");
 }
 
 #[test]

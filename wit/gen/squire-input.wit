@@ -19,5 +19,5 @@ interface keyboard {
 
   /// The keys that came since the last call, or if none has, those that
   /// come within `timeout_ns` nanoseconds: none if nothing came by then.
-  read: func(timeout-ns: u64) -> result<list<key-event>, string>;
+  read: async func(timeout-ns: u64) -> result<list<key-event>, string>;
 }
