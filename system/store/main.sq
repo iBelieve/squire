@@ -326,14 +326,10 @@ test "deleted files are listed, and come back" {
     user.remove("docs/note")?
     user.remove("docs")?
     let time = Some(1_800_000_000)
-    let gone = user.deleted()?
-    assert_eq(gone.len(), 2)
-    for file in [
+    assert_eq(user.deleted()?, [
         Deleted { path: "docs/note", time, file: FileInfo { size: 5, version: 2, unversioned: false } },
         Deleted { path: "docs/db", time, file: FileInfo { size: 9, version: 0, unversioned: true } },
-    ] {
-        assert(gone.contains(file), "{file.path} is not listed")
-    }
+    ])
     // The other zones do not see them.
     assert_eq(Zones.app("notes")?.deleted()?, [])
 
