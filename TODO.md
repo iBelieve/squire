@@ -34,7 +34,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The store (`system/store`)
 
-- Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
+- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Give files the time they changed. The disk says 1970 for all of them.
@@ -72,6 +74,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
+- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Keep the times and permissions of copied files (`scp -p`). The store has neither.
 - Compile a program that one login runs without holding up the shells of the others.

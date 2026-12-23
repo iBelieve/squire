@@ -101,8 +101,9 @@ impl Judges {
         std::fs::read(&path).unwrap()
     }
 
-    /// Run the debugfs command `command`, which may write, on `disk`.
-    pub fn debugfs(&self, disk: &Path, command: &str) {
+    /// Run the debugfs command `command`, which may write, on `disk`:
+    /// what it said.
+    pub fn debugfs(&self, disk: &Path, command: &str) -> String {
         let out = Command::new(&self.debugfs)
             .args(["-w", "-R", command])
             .arg(disk)
@@ -111,6 +112,7 @@ impl Judges {
         // It exits with 0 whatever happens, and says its version on stderr.
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(said.lines().count(), 1, "debugfs {command}: {said}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// Run `e2fsck -fn` on `image`, and fail with its output unless it
