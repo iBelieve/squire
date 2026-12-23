@@ -1,6 +1,6 @@
 // JSON text as a value.
 use @/value/{Finite, Json}
-use @/writer/needs_escape
+use @/writer/escape_from
 
 /// How deep lists and objects may nest, the outer one included. Each level
 /// takes stack, so without a limit a short text could stop the program.
@@ -240,13 +240,7 @@ fn Reader.string(self) -> Result<Str, Str> {
 
 /// Go to the next quote or backslash.
 fn Reader.plain(self) -> Result<Nil, Str> {
-    // Most of a text is in its strings, so this keeps its place in a local.
-    let text = self.text
-    var at = self.at
-    while at < self.end && !needs_escape(text.byte_at(at)) {
-        at += 1
-    }
-    self.at = at
+    self.at = escape_from(self.text, self.at)
     if self.peek() is '"' | '\\' { Ok(nil) } else { Err(self.unended()) }
 }
 

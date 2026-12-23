@@ -30,7 +30,7 @@ pub fn ExprKind.literal(self) -> Option<Fixed> {
 }
 
 /// Whether the condition is true of `value`, its `self`. None if telling takes running
-/// code: a call of a function, or a sum, which can be too big.
+/// code: a call of a function, or a sum of whole numbers, which can be too big.
 pub fn Expr.holds_for(self, value: Fixed) -> Option<Bool> { match self.worked_out(value)? { .Bool(b) => Some(b), _ => None } }
 
 fn Expr.worked_out(self, value: Fixed) -> Option<Fixed> {
@@ -56,6 +56,16 @@ fn Expr.worked_out(self, value: Fixed) -> Option<Fixed> {
 
 /// `left op right`, of two values that are not `&&` or `||`'s.
 fn Op.of(self, left: Fixed, right: Fixed) -> Option<Fixed> {
+    // Floats have room for any: infinity is a Float too.
+    if let (.Float(a), .Float(b)) = (left, right) {
+        match self {
+            .Add => return Some(.Float(a + b)),
+            .Sub => return Some(.Float(a - b)),
+            .Mul => return Some(.Float(a * b)),
+            .Div => return Some(.Float(a / b)),
+            _ => {}
+        }
+    }
     let order = left.order(right)?
     match self {
         .Equal => Some(.Bool(order == 0)),
@@ -69,11 +79,11 @@ fn Op.of(self, left: Fixed, right: Fixed) -> Option<Fixed> {
 }
 
 /// How the value comes before (-1) or after (1) another of its type; 0 if it is equal.
-/// None if they are of two types, or have no order.
+/// None if they are of two types, or have no order, as what is not a number.
 fn Fixed.order(self, other: Fixed) -> Option<Int> {
     match (self, other) {
         (.Int(a), .Int(b)) => Some(ordered(is_before: a.is_less(b), is_after: b.is_less(a))),
-        (.Float(a), .Float(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
+        (.Float(a), .Float(b)) if a == a && b == b => Some(ordered(is_before: a < b, is_after: b < a)),
         (.Char(a), .Char(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
         (.Str(a), .Str(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
         _ => None,

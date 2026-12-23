@@ -84,20 +84,40 @@ fn Writer.string(self, text: Str) {
     self.out.push("\"")
     // Where what is not written yet starts.
     var start = 0
-    for at in 0..text.byte_len() {
-        let b = text.byte_at(at)
-        if needs_escape(b) {
-            self.out.push(text.byte_slice(start, end: at))
-            self.out.push(escaped(b))
-            start = at + 1
-        }
+    var at = escape_from(text, 0)
+    while at < text.byte_len() {
+        self.out.push(text.byte_slice(start, end: at))
+        self.out.push(escaped(text.byte_at(at)))
+        start = at + 1
+        at = escape_from(text, start)
     }
     self.out.push(if start == 0 { text } else { text.byte_slice(start, end: text.byte_len()) })
     self.out.push("\"")
 }
 
+/// The place of the first byte from `start` on that a string cannot have as
+/// it is, or the text's end. Most of a text is in its strings, so this looks
+/// at 16 bytes at once.
+pub fn escape_from(text: Str, start: Int) -> Int {
+    let end = text.byte_len()
+    var at = start
+    while at + 16 <= end {
+        let part = text.u8x16_at(at)
+        let found = part.less_than(' ') | part.equals('"') | part.equals('\\')
+        let n = found.before_first()
+        if n < 16 {
+            return at + n
+        }
+        at += 16
+    }
+    while at < end && !needs_escape(text.byte_at(at)) {
+        at += 1
+    }
+    at
+}
+
 /// Whether a string cannot have this byte as it is.
-pub fn needs_escape(b: U8) -> Bool {
+fn needs_escape(b: U8) -> Bool {
     b < ' ' || b == '"' || b == '\\'
 }
 
@@ -168,5 +188,22 @@ test "numbers are read back as they were" {
         let value = Json.parse(text)?
         assert_eq(Json.parse(value.to_str()), Ok(value))
         assert((value is .Int(_)) == (text == "-12"), text)
+    }
+}
+
+test "the first byte to escape, wherever it is" {
+    // Bytes above 127, and those next to the ones that need an escape, are fine.
+    let fine = [" !#[]é~"].repeat(6).join("")
+    for bad in ["\"", "\\", "\n", "{char(0)}", "{char(31)}"] {
+        for before in 0..40 {
+            for after in [0, 1, 15, 16, 20] {
+                let first = fine.substring(start: 0, end: before)
+                let text = "{first}{bad}{fine.substring(start: 0, end: after)}"
+                let at = first.byte_len()
+                assert_eq(escape_from(text, 0), at)
+                assert_eq(escape_from(text, at), at)
+                assert_eq(escape_from(text, at + 1), text.byte_len())
+            }
+        }
     }
 }
