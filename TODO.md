@@ -76,6 +76,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
 - Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
+- Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that the store component compiles in.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
