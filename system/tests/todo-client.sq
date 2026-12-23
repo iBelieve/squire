@@ -1,6 +1,6 @@
 // A console app written in Squire that uses the to-do service, also
 // written in Squire: tools/qemu-test.sh runs it from
-// system/tests/squire.graph and checks what it prints. It covers both
+// system/tests/squire.sqd and checks what it prints. It covers both
 // ways across a component boundary: its `run` export takes a list and
 // returns a result, and its imports pass records, results and lists.
 //

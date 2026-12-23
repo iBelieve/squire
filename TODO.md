@@ -67,6 +67,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
+- Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
 - Let records with a byte layout have a `where`, which `from_bytes` checks and gives an error for.
 - Know before a program runs whether a literal fits a `where` that calls a function: `let l: Even = 4` has to be `Even(4)` for now. The same for `Port(0)`, which only fails when it runs.
 - Let a pattern say which values of a `where` type it leaves out: `match port { 0 => ...` is an arm that never runs, and no error.
@@ -89,7 +90,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
-- Hold the prelude to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Read data files with `from_sqd` in the REPL, too. Only files and packages can.
+- Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
 - Keep functions that only tests use apart from the program's own. They are part of the component's code now.
 - Add `example` lines, and count one as the test that an export needs.

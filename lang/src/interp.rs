@@ -12,8 +12,8 @@ use crate::ast::{
 };
 use crate::builtins;
 use crate::check::is_self;
-use crate::rules::KEEPER;
 use crate::risk::{self, Taken};
+use crate::rules::KEEPER;
 use crate::types::Width;
 use crate::value::{Closure, Held, IterCall, Object, Record, Value, clip, equal};
 use std::cell::{Cell, OnceCell, RefCell};

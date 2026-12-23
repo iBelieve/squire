@@ -6549,7 +6549,7 @@ impl Checker {
             // The whole of self is all of its fields, but for where it is
             // only what one field is of.
             let mut whole = 0;
-            crate::ast::walk_expr(&rule.condition, true, &mut |node| match node {
+            crate::ast::walk_expr(&rule.condition, true, &mut |node, _| match node {
                 Node::Expr(Expr::Field(base, field)) if is_self(base) => {
                     whole -= 1;
                     read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
