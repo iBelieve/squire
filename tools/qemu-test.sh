@@ -1232,7 +1232,7 @@ tests_machine() {
     testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
-    check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client alarm alarm-client hello spinner"
+    check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client drive drive-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1246,6 +1246,7 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 [init] gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
+wasm: red-drive trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
