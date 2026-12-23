@@ -1,0 +1,484 @@
+// Code that may or may not run, or runs more than once: ifs, matches and loops, and
+// what they move and know of interfaces.
+use @/checker/{Checker, LOOP_ITER}
+use @/define/STREAM
+use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
+use @/notes/Note
+use @/own/{LoopMoves, collection}
+use @/places/{ITEM, Place}
+use @/scope/{Local, Moves}
+use @/tree/{Arm, CaseName, Expr, ExprKind, Form, Name, Pattern, Stmt}
+use @/types/{INT, Ty}
+use @/lexer/Pos
+
+// What is known of interfaces.
+
+/// What is known of interfaces if a condition holds, and if it does not: that one is
+/// there (true), or that it is missing.
+pub record KnownAfter { holds: List<(Str, Bool)>, fails: List<(Str, Bool)> }
+
+/// Which interfaces are there (true), and which are missing.
+pub record Interfaces { known: List<(Str, Bool)> }
+
+pub let NOTHING_KNOWN = Interfaces { known: [] }
+
+fn in_both(first: List<(Str, Bool)>, second: List<(Str, Bool)>) -> List<(Str, Bool)> {
+    first.iter().filter(fn(one) { second.contains(one) }).to_list()
+}
+
+pub fn known_after(cond: Expr) -> KnownAfter {
+    match cond.kind {
+        .Available(asked) => KnownAfter { holds: [(asked.name.means, true)], fails: [(asked.name.means, false)] },
+        .Not(inner) => {
+            let after = known_after(inner)
+            KnownAfter { holds: after.fails, fails: after.holds }
+        }
+        // Both hold, or it is not known which failed; and the reverse.
+        .Binary { op: .And, left, right } => {
+            let (l, r) = (known_after(left), known_after(right))
+            KnownAfter { holds: l.holds + r.holds, fails: in_both(first: l.fails, second: r.fails) }
+        }
+        .Binary { op: .Or, left, right } => {
+            let (l, r) = (known_after(left), known_after(right))
+            KnownAfter { holds: in_both(first: l.holds, second: r.holds), fails: l.fails + r.fails }
+        }
+        _ => KnownAfter { holds: [], fails: [] },
+    }
+}
+
+/// Note that `more` is known too, until `available` is what this gives again.
+pub fn Checker.know(self, more: List<(Str, Bool)>) -> Interfaces {
+    let before = self.available
+    if more.len() > 0 {
+        self.available = Interfaces { known: before.known + more }
+    }
+    before
+}
+
+/// Check a condition.
+pub fn Checker.condition(self, cond: Expr) -> Result<KnownAfter, Str> {
+    self.expect(cond, .Bool, "the condition")?
+    Ok(known_after(cond))
+}
+
+// Branches.
+
+/// What the branches of an if or a match moved, and whether each leaves.
+pub class Branches {
+    /// What was moved before them.
+    before: Moves,
+    /// What those that go on moved.
+    after: Moves,
+    available: Interfaces,
+    /// The names for lists there were before them, and those of the ones that go on.
+    names: Snapshots,
+    var names_after: Snapshots,
+    var goes_on: Bool,
+}
+
+/// Start to check branches: each starts from what was moved before them.
+pub fn Checker.branches(self) -> Branches { Branches { before: self.moved, after: Moves.new(), available: self.available, names: self.snapshots, names_after: NO_SNAPSHOTS, goes_on: false } }
+
+/// Start the next one.
+pub fn Checker.start_branch(self, all: Branches) {
+    self.moved = all.before.copy()
+    self.snapshots = all.names
+    self.available = all.available
+    self.diverges = false
+}
+
+/// End it: whether it leaves.
+pub fn Checker.end_branch(self, all: Branches) -> Bool {
+    if !self.diverges {
+        all.goes_on = true
+        for ((depth, name), moved) in self.moved.all.iter() {
+            all.after.add(depth, name, moved)
+        }
+        all.names_after = all.names_after.with(self.snapshots)
+    }
+    self.diverges
+}
+
+/// After them, what any branch that goes on moved counts as moved.
+pub fn Checker.end_branches(self, all: Branches) {
+    self.moved = if all.goes_on { all.after } else { all.before }
+    self.snapshots = if all.goes_on { all.names_after } else { all.names }
+    self.available = all.available
+    self.diverges = !all.goes_on
+}
+
+/// `if cond { then } else otherwise`, where a `wanted` goes.
+pub fn Checker.if_type(self, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let known = self.condition(cond)?
+    let all = self.branches()
+    self.start_branch(all)
+    let _ = self.know(known.holds)
+    let then_type = self.block_for(then, wanted)?
+    if otherwise is None {
+        // Nothing takes the value.
+        self.value_unused(then, then_type)?
+    }
+    let then_leaves = self.end_branch(all)
+    self.start_branch(all)
+    let _ = self.know(known.fails)
+    let else_type = match otherwise { Some(other) => self.expr_for(other, wanted)?, None => Ty.Nil }
+    let else_leaves = self.end_branch(all)
+    self.end_branches(all)
+    // `if !available Clock { return }`: what follows ran the other branch.
+    if then_leaves {
+        let _ = self.know(known.fails)
+    }
+    if else_leaves {
+        let _ = self.know(known.holds)
+    }
+    if otherwise is None {
+        return Ok(.Nil)
+    }
+    let both = self.alike([then_type, else_type])
+    if !self.unify(both[0], both[1]) {
+        return Err("the branches of this if give different types, {self.shown(both[0])} and {self.shown(both[1])}: end both with the same type")
+    }
+    Ok(both[0])
+}
+
+/// `left && right`, or `||`. The right may not run: if it leaves, what follows ran only
+/// the left.
+pub fn Checker.both_or_either(self, left: Expr, right: Expr, is_and: Bool) -> Result<Ty, Str> {
+    let op = if is_and { "&&" } else { "||" }
+    self.expect(left, .Bool, "the left of {op}")?
+    let (diverges, moved, names) = (self.diverges, self.moved.copy(), self.snapshots)
+    self.diverges = false
+    let known = known_after(left)
+    let before = self.know(if is_and { known.holds } else { known.fails })
+    self.expect(right, .Bool, "the right of {op}")?
+    self.available = before
+    if self.diverges {
+        self.moved = moved
+    }
+    self.snapshots = self.snapshots.with(names)
+    self.diverges = diverges
+    Ok(.Bool)
+}
+
+/// How errors name what a match lends its subject to.
+fn Form.lends_to(self) -> Str {
+    match self {
+        .Match => "this match's arm",
+        .IfLet | .IfLetElse => "this if let",
+        .Ensures => "this ensures",
+        .Is => "this is",
+    }
+}
+
+/// Why an `if let` or a `let ... else` may not have a pattern that always fits.
+pub let NO_ELSE = "there is no else to go to: use a plain let"
+
+/// `match subject { arms }`, where a `wanted` goes.
+pub fn Checker.match_type(self, subject: Expr, arms: List<Arm>, form: Form, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let looked = if form == .Is { self.looked_at(subject)? } else { self.subject(subject)? }
+    let all = self.branches()
+    // What the guards so far moved: they ran before a later arm.
+    var guards = Moves.new()
+    var types: List<Ty> = []
+    for arm in arms {
+        self.start_branch(all)
+        for ((depth, name), moved) in guards.all.iter() {
+            self.moved.add(depth, name, moved)
+        }
+        let lent = self.start_match(arm.pattern, arm.at, subject, looked, form.lends_to())?
+        if let Some(guard) = arm.guard {
+            self.guard(guard, looked.is_lent)?
+            let _ = self.know(known_after(guard).holds)
+            guards = self.moved.copy()
+        }
+        types.push(self.arm_type(arm.body, form, wanted)?)
+        self.end_match(lent)
+        let _ = self.end_branch(all)
+    }
+    self.end_branches(all)
+    let result = self.same_arms(arms, types, form)?
+    self.fits_all(arms, looked.ty, form)?
+    Ok(result)
+}
+
+fn Checker.arm_type(self, body: Expr, form: Form, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let ty = self.expr_for(body, wanted)?
+    // Without an else, nothing takes the value.
+    if let (.IfLet, .Block(stmts)) = (form, body.kind) {
+        self.value_unused(stmts, ty)?
+        return Ok(.Nil)
+    }
+    self.consume_to(.Through, body, ty)?
+    Ok(ty)
+}
+
+/// The one type that all the arms give.
+fn Checker.same_arms(self, arms: List<Arm>, types: List<Ty>, form: Form) -> Result<Ty, Str> {
+    let result = self.unknowns.fresh()
+    for (arm, ty) in arms.iter().zip(self.alike(types)) {
+        self.at = arm.at
+        if self.unify(ty, result) {
+            continue
+        }
+        let (first, second) = (self.shown(result), self.shown(ty))
+        return Err(match form {
+            .Match | .Is => "the arms of this match give different types, {first} and {second}: end them all with the same type",
+            .IfLet | .IfLetElse => "the branches of this if give different types, {first} and {second}: end both with the same type",
+            .Ensures => "a contract's condition should be {second}, not {first}",
+        })
+    }
+    Ok(result)
+}
+
+/// Fail if a value of type `ty` can fit none of the arms, or a pattern that asks something
+/// always fits.
+fn Checker.fits_all(self, arms: List<Arm>, ty: Ty, form: Form) -> Result<Nil, Str> {
+    let otherwise = match form {
+        .Match | .Ensures => None,
+        .IfLet | .IfLetElse => Some(NO_ELSE),
+        .Is => Some("this is always true: leave it out"),
+    }
+    if let Some(so) = otherwise {
+        self.at = arms[0].at
+        self.may_not_fit(arms[0].pattern, ty, so)?
+    }
+    let patterns = arms.iter().filter(fn(arm) { arm.guard is None }).map(fn(arm) { arm.pattern }).to_list()
+    match self.missing(patterns, ty) {
+        None => self.no_gaps(arms),
+        Some("_") => Err("this match does not cover every {self.shown(ty)}: add an arm _ => ..."),
+        Some(missing) => Err("this match does not cover {missing}: add an arm for it"),
+    }
+}
+
+// Loops.
+
+/// A loop whose head is checked next: it must not move what was defined outside it, which it
+/// would move again the next time round.
+fn Checker.new_loop(self) -> LoopMoves {
+    LoopMoves {
+        outside: self.scopes.len(),
+        before: self.moved.copy(),
+        at_breaks: Moves.new(),
+        can_end: false,
+        changed: Set(),
+        names: self.snapshots,
+        handed_on: self.handed_on.len(),
+    }
+}
+
+fn Checker.end_loop(self) -> Result<Nil, Str> {
+    let this = self.loops.pop()
+    // A body that always leaves does not go round again.
+    if !self.diverges {
+        self.not_moved_again(this)?
+        self.not_changed_again(this)?
+    }
+    // The next time round uses what this one handed on.
+    for one in self.handed_on.iter().skip(this.handed_on).filter(fn(h) { h.depth < this.outside }) {
+        one.note.shares(.Yes)
+    }
+    // What follows runs from where the loop ended. After one that does not end, only code
+    // that did not run it (what comes after a closure holding it, say): what was moved
+    // before it still is.
+    self.moved = if this.can_end { this.at_breaks } else { this.before }
+    // The body may not run at all.
+    self.snapshots = self.snapshots.with(this.names)
+    self.diverges = !this.can_end
+    Ok(nil)
+}
+
+/// Check the block of a loop.
+fn Checker.loop_block(self, body: List<Stmt>) -> Result<Nil, Str> {
+    self.count_loop(1)
+    let ty = self.block(body)?
+    self.count_loop(-1)
+    self.value_unused(body, ty)
+}
+
+fn Checker.count_loop(self, more: Int) {
+    match self.functions.last() {
+        Some(f) => { f.loops += more }
+        None => { self.top_loops += more }
+    }
+}
+
+/// `while cond { body }`, whose note is `note`.
+pub fn Checker.while_type(self, cond: Expr, body: List<Stmt>, note: Note) -> Result<Ty, Str> {
+    // The condition runs again each time round, like the body; but a break or continue in
+    // it is the loop's around this one.
+    let this = self.new_loop()
+    let known = self.condition(cond)?
+    self.loops.push(this)
+    if !(cond.kind is .Bool(true)) {
+        self.loop_can_end()
+    }
+    let available = self.know(known.holds)
+    self.loop_block(body)?
+    self.available = available
+    self.end_loop()?
+    if self.diverges {
+        // Nothing after it runs: it fits any type.
+        note.is_endless = true
+        return Ok(self.unknowns.fresh())
+    }
+    Ok(.Nil)
+}
+
+/// `while let pattern = value { body }`, whose pattern is at `at`.
+pub fn Checker.while_let_type(self, pattern: Pattern, at: Pos, value: Expr, body: List<Stmt>) -> Result<Ty, Str> {
+    let this = self.new_loop()
+    let looked = self.subject(value)?
+    self.loops.push(this)
+    self.loop_can_end()
+    let lent = self.start_match(pattern, at, value, looked, "this while let")?
+    self.loop_block(body)?
+    self.end_match(lent)
+    if self.missing([pattern], looked.ty) == None {
+        self.at = at
+        return Err("this pattern fits every {self.shown(looked.ty)}, so the while let would never end: use while true, with a let in it")
+    }
+    self.end_loop()?
+    Ok(.Nil)
+}
+
+/// `for name in items { body }`, whose note is `note`.
+pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: Note) -> Result<Ty, Str> {
+    let ty = self.base(self.loop_head(items)?)
+    if (self.resolve(ty) is .Named { name: "Stream", .. }) {
+        return self.for_stream(name, items, ty, body, note)
+    }
+    // `for await x in ...`: what the loop walks is inside.
+    let walks = match items.kind { .Await(inner) => inner, _ => items }
+    let item = self.item_of_loop(ty)?
+    let is_list = self.resolve(ty) is .List(_)
+    // A list of resources lends each to the body, and stays put while it does; a list made
+    // just for the loop ends after it. An Iter gives the body each item, for good.
+    let is_lent = is_list && self.is_affine(item)
+    let place = if is_lent { walks.place() } else { None }
+    // Any other list is walked where it is: the body cannot change it (a list of resources
+    // cannot change while lent).
+    let walked = if is_list { if is_lent { None } else { self.walked_place(walks) } } else { self.walked_by_iter(walks, ty) }
+    // An item that is itself a list, of a list that can change (or is lent), is lent to the
+    // body: it could change after.
+    let lender = if is_list && !is_lent && collection(self.resolve(item)) is Some(_) { self.item_lender(walks)? } else { None }
+    // The body may change an item where it is, and the loop goes on with the items the list had
+    // as it started.
+    if lender is Some(_) {
+        items.note.item_changes = true
+    }
+    self.not_shadowing(name, is_fresh: true)?
+    let local = Local.new(item, .Let, self.at)
+    local.is_lent = is_lent
+    local.lender = lender
+    if is_list {
+        local.has = .Some
+    }
+    self.loops.push(self.new_loop())
+    self.loop_can_end()
+    if let Some(of) = place {
+        self.lent_places.push((of.under(ITEM), "this loop"))
+    }
+    if let Some(one) = walked {
+        self.walked.push(one)
+    }
+    self.open_scope()
+    self.scopes[self.scopes.len() - 1].insert(name, local)
+    self.loop_block(body)?
+    self.close_scope(is_checked: true)
+    if walked is Some(_) {
+        let _ = self.walked.pop()
+    }
+    if place is Some(_) {
+        let _ = self.lent_places.pop()
+    }
+    self.end_loop()?
+    Ok(.Nil)
+}
+
+/// The list that the Iter that `items` makes walks, if that is known.
+fn Checker.walked_by_iter(self, items: Expr, ty: Ty) -> Option<(Place, Option<Int>)> {
+    if !(self.resolve(ty) is .Iter { .. }) {
+        return None
+    }
+    self.walked_place(items.iter_source()?)
+}
+
+/// The list, Map or Set that the chain of calls walks: `m` in `m.keys().filter(f)`.
+fn Expr.iter_source(self) -> Option<Expr> {
+    let (.Method { base, .. }, Some(.Method(method))) = (self.kind, self.note.callee) else { return None }
+    match method {
+        "List.iter" | "List.rev" | "Map.iter" | "Map.keys" | "Map.values" | "Set.iter" => Some(base),
+        _ if method.starts_with("Iter.") => base.iter_source(),
+        _ => None,
+    }
+}
+
+/// The type of what a loop over a `ty` gives its body.
+fn Checker.item_of_loop(self, ty: Ty) -> Result<Ty, Str> {
+    let known = self.unknowns.concrete(ty)
+    match known {
+        .List(item) | .Iter { item, .. } => Ok(item),
+        .Bytes => Ok(.Integer(.U8)),
+        .Range => Ok(INT),
+        .Str => Ok(.Char),
+        .Var(_) => Err("cannot tell what this loops over: add a type"),
+        _ => {
+            let hint = match collection(known) {
+                Some(.Map) => ": say what to loop over, like for (key, value) in m.iter(), or for key in m.keys()",
+                Some(_) => ": loop over its items, like for x in s.iter()",
+                None => "",
+            }
+            Err("cannot loop over a {self.shown(known)}{hint}")
+        }
+    }
+}
+
+/// The type of what a `for` loop walks; with `for await`, an `Await` around it, which covers
+/// both the code making it and the loop asking an Iter for items.
+fn Checker.loop_head(self, items: Expr) -> Result<Ty, Str> {
+    let .Await(inner) = items.kind else {
+        let ty = self.expr(items)?
+        self.pulls(ty)
+        return Ok(ty)
+    }
+    self.under.push(self.awaits.len())
+    self.awaits.push(self.at)
+    let ty = self.expr(inner)?
+    self.pulls(ty)
+    let _ = self.under.pop()
+    self.note_type(items, ty)
+    Ok(ty)
+}
+
+/// A loop over something of type `ty` asks it for items: an Iter's code runs then, and may
+/// suspend.
+fn Checker.pulls(self, ty: Ty) {
+    match self.resolve(ty) {
+        .Iter { eff, .. } => self.reaches(eff, LOOP_ITER),
+        // Its loop calls Stream.next, which suspends.
+        .Named { name, .. } if name == STREAM => self.site(.Suspends, "a loop's Stream"),
+        _ => {}
+    }
+}
+
+/// The variable that a loop over a Stream keeps it in: no name in the source is like it.
+let LOOP_STREAM = "(stream)"
+
+/// A loop over `items`, a Stream of type `ty`: it takes the Stream, which ends with it, and
+/// is `while let Some(name) = await (stream).next() { body }`.
+fn Checker.for_stream(self, name: Str, items: Expr, ty: Ty, body: List<Stmt>, note: Note) -> Result<Ty, Str> {
+    let .Await(stream) = items.kind else { return Err("this loop waits for its Stream's parts, so it needs `await`: for await part in ...") }
+    let at = self.at
+    self.consume(stream, ty)?
+    let new = fn(kind: ExprKind) { Expr.of(at, kind) }
+    let next = new(.Method { base: new(.Var(Name.of(LOOP_STREAM))), name: "next", args: [] })
+    let item: Pattern = if name == "_" { .Any } else { .Bind(Name.of(name)) }
+    let pattern = Pattern.Case { case: CaseName { name: "Some", owner: Name.of("Option"), bare: true }, inner: Some(item) }
+    let longer = match note.means { Some(known) => known, None => new(.WhileLet { at, pattern, value: new(.Await(next)), body: list(body) }) }
+    note.means = Some(longer)
+    self.open_scope()
+    self.scopes[self.scopes.len() - 1].insert(LOOP_STREAM, Local.new(ty, .Let, at))
+    let _ = self.expr(longer)?
+    self.close_scope(is_checked: true)
+    Ok(.Nil)
+}

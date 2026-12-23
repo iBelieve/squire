@@ -46,6 +46,13 @@ pub fn Volume<D>.label(self) -> Result<Str, Str> {
     Ok(if label == "NO NAME" { "" } else { label })
 }
 
+/// How many bytes are free: whole clusters, so that small files take more
+/// than their size. The first call reads the whole table, as what the volume
+/// says of it can be wrong. New files that are not saved yet take up room.
+pub fn Volume<D>.free_bytes(self) -> Result<Int, Str> {
+    Ok(self.table.count_free()? * self.layout.cluster_size())
+}
+
 /// Its root folder.
 pub fn Volume<D>.root(self) -> Entry {
     Entry {

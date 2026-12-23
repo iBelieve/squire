@@ -23,6 +23,8 @@
 //     kernel.add(part)?
 //     kernel.save("/kernel8.img")?
 //
+// `free_bytes` says how much room is left.
+//
 // Each change is on the disk for good when its function returns. FAT has no
 // journal, so write.sq says what a crash in the middle of one can leave.
 //

@@ -1,0 +1,215 @@
+// Tests of the checker: matches, conditions and loops.
+use @/checks/{all_answer, all_follow}
+
+test "matches, conditions and loops" {
+    all_answer([
+        ("type Even = Int where self & 1 == 0 && self & -4 != 4\nlet a: Even = -2\nlet b: Even = -3\nlet c: Even = 6", "3:15: -3 is not a value of Even: Even needs self & 1 == 0 && self & -4 != 4; 4:15: 6 is not a value of Even: Even needs self & 1 == 0 && self & -4 != 4"),
+        ("type High = Int where self & -8 == -16\nlet a: High = -9\nlet b: High = -8", "3:15: -8 is not a value of High: High needs self & -8 == -16"),
+        ("type A = Int where self is 1 | 3 | 5..9\nlet a: List<A> = [1, 2, 3, 4, 5, 8, 9]", "2:22: 2 is not a value of A: A needs self is 1 | 3 | 5..9"),
+        ("match (1, Some(5)) {{ (_, Some(0..9)) => 1, (2, Some(10..)) => 2, _ => 3 }}", "1:22: 0..9 leaves out 9, and no arm has it, though one starts at 10: write 0..=9, or give 9 an arm"),
+        ("fn pick<T>(given: T, other: fn() -> T) -> T {{ let _ = other; given }}\nfn f() -> Int {{ let n = pick(0, fn() {{ while true {{ print(1) }} }}); n }}", "pick: fn<T>(T, fn() -> T) -> T; f: fn() -> Int"),
+        ("fn f() -> Int {{ while true {{ while true {{ break }} }} }}", "f: fn() -> Int"),
+        ("{{ let f = fn(n) {{ match n {{ ..0 => 1, 0.. => 2 }} }}; f(u64(0xffff_ffff_ffff_ffff)) }}", "Int"),
+        ("while let true | false = true {{ }}", "1:11: this pattern fits every Bool, so the while let would never end: use while true, with a let in it"),
+        ("let Point {{ x, y }} = (1, 2)", "1:1: there is no record named Point"),
+        ("fn f(n: Int) -> Int {{ match n {{ 0..9 => 0, m if m == 9 => 1, 10..=20 => 3, _ => 2 }} }}", "f: fn(Int) -> Int"),
+        ("type Digit = Char where self is '0'..='9' | '_'; let _ = ['1' == Digit('1')]; let _d: Digit = 'a'", "1:95: 'a' is not a value of Digit: Digit needs self is '0'..='9' | '_'"),
+        ("match true {{ .Rect {{ .. }} => 1, _ => 2 }}", "1:14: .Rect is an enum's case, but this should be a Bool"),
+        ("fn f(t: (Int, Bool)) -> Int {{ match t {{ (1, true) => 1, (_, false) => 2 }} }}", "1:57: this match does not cover (_, true): add an arm for it"),
+        ("{{ var m = Map(); m[1] = 1; for k in m.keys() {{ m[k + 1] = 1 }} }}", "1:48: m cannot change inside a loop that walks it"),
+        ("type L = Int where self", "1:20: a contract's condition should be Bool, not Int"),
+        ("for x in rows.items {{ rows.add(x) }}", "1:10: rows is not defined"),
+        ("fn f(b: Bool) -> Int {{ let _ = b && match b {{ true => return 1, false => return 2 }}; 2 }}", "f: fn(Bool) -> Int"),
+        ("fn f(n: Char) -> Int {{ match n {{ 1..=3 => 0, _ => 1 }} }}", "1:34: the pattern 1 is an Int, but this matches a Char"),
+        ("match p() {{ Point {{ x }} => x }}", "1:7: no function named p"),
+        ("fn f(n: U8) -> Int {{ match n {{ 0..100 => 0, 120..=255 => 1 }} }}", "1:45: this match does not cover 100..=119: add an arm for it"),
+        ("fn f(x: Option<Int>) -> Int {{ if let y = x {{ 1 }} else {{ 0 }} }}", "1:38: this pattern fits every Option<Int>, so there is no else to go to: use a plain let"),
+        ("{{ var m = Map(); m[1] = 1; for x in m {{ print(x) }} }}", "1:28: cannot loop over a Map<Int, Int>: say what to loop over, like for (key, value) in m.iter(), or for key in m.keys()"),
+        ("fn f(p: (Int, Option<Bool>)) -> Int {{ match p {{ (0..9, Some(true)) => 1, (10..20, Some(false) | None) => 2, _ => 0 }} }}", "f: fn((Int, Option<Bool>)) -> Int"),
+        ("{{ var t = 0; for x in (0..100).iter() {{ if x == 5 {{ break }}; t += x }}; t }}", "Int"),
+        ("match (1, 2) {{ (x, 1 | x) => x, _ => 0 }}", "1:16: x is already defined on line 1: pick another name for this one"),
+        ("fn f(o: Option<Int>) -> Int {{ match o {{ Some(n) if n > 3 => n, None => 0 }} }}", "1:64: this match does not cover Some(_): add an arm for it"),
+        ("let (q, r) = (7 / 2, 7 % 2)", "q: Int, r: Int"),
+        ("match \"b\" {{ \"a\" => 1, \"b\" => 2, _ => 3 }}", "Int"),
+        ("while let Some(x) = next(3) {{ }}", "1:21: no function named next"),
+        ("fn f(n: Int) -> Bool {{ !n & 1 is 0 && (!n) is 1 }}", "f: fn(Int) -> Bool"),
+        ("let (a, b) = (1, 2, 3)", "1:1: a pattern of a tuple of 2 parts cannot match a (Int, Int, Int)"),
+        ("fn f(x: Option<Int>) {{ if let Some(n) = x {{ print(n) }} }}", "f: fn(Option<Int>)"),
+        ("match 3 {{ 1 => \"one\", 2 => \"two\" }}", "1:23: this match does not cover every Int: add an arm _ => ..."),
+        ("fn f(b: Bool) {{ if b {{ 1 }} }}", "1:24: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+        ("fn f(n: Int) -> Int {{ match n {{ ..10 => 0, 11.. => 1 }} }}", "1:44: this match does not cover 10: add an arm for it"),
+        ("fn f(x: Int) -> Int {{ for x in 0..3 {{ print(x) }}; x }}", "1:23: x is already defined on line 1: pick another name for this one"),
+        ("match Map.new() {{ Map {{ .. }} => 1 }}", "1:19: a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()"),
+        ("match Some(1) {{ Some(x) => x, None => \"none\" }}", "1:31: the arms of this match give different types, Int and Str: end them all with the same type"),
+        ("fn total() -> Int {{ var t = 0; for await x in rows(4) {{ t += x }}; t }}\nprint(await total())", "1:47: no function named rows"),
+        ("fn f(x: (Int, Int)) -> Int {{ let (a, b) = x else {{ return 0 }}; a + b }}", "1:34: this pattern fits every (Int, Int), so there is no else to go to: use a plain let"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x {{ n }} else {{ \"none\" }} }}", "1:61: the branches of this if give different types, Int and Str: end both with the same type"),
+        ("fn f(t: (Option<Int>, Option<Int>)) -> Int {{ match t {{ (Some(a), Some(b)) => a + b, (None, _) => 0 }} }}", "1:85: this match does not cover (Some(_), None): add an arm for it"),
+        ("fn fill() {{ var n = 0; while n < 0 {{ n += 1 }}; var i = 0; while true {{ m[i % 50] = i; if i % 70 == 0 {{ m.clear() }}; if i % 3 == 0 {{ let _ = m.remove(i % 7) }}; i += 1 }} }}", "1:72: m is not defined"),
+    ])
+}
+
+test "matches, conditions and loops, more" {
+    all_answer([
+        ("fn f(s: Stream<Int, Str>) {{ for x in s {{ print(x) }} }}", "1:29: this loop waits for its Stream's parts, so it needs `await`: for await part in ..."),
+        ("fn f(own s: Stream<Int, Str>) {{ for await x in s {{ let _ = x }} }}", "f: fn(Stream<Int, Str>), suspends"),
+        ("fn count(n: Int) -> Stream<Int, Str> {{ for i in 0..n {{ yield i }} }}\nfn f() -> Int {{ var n = 0; for await _ in count(3) {{ n += 1 }}; n }}", "count: fn(Int) -> Stream<Int, Str>; f: fn() -> Int, suspends"),
+        ("fn f(own s: Stream<Int, Str>) {{ for await Ok(x) in s {{ print(x) }} }}", "1:49: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts"),
+        ("fn f(s: Stream<Int, Str>) {{ for await x in s {{ let _ = x }} }}", "1:29: s is lent to this function, which cannot keep it or give it away: take it with own s"),
+        ("fn f(s: Stream<Int, Str>) -> Nil {{ while let Some(_) = await s.next() {{ }} }}", "f: fn(Stream<Int, Str>), suspends"),
+    ])
+}
+
+test "matches, conditions and loops, one input after another" {
+    all_follow([
+        [
+            ("enum Color {{ Red, Blue(Int), Rgb {{ r: Int }} }}", "enum Color"),
+            ("fn f(c: Color) {{ if (c is .Rgb {{ r: 1 }}) {{ print(1) }} }}", "f: fn(Color)"),
+        ],
+        [
+            ("enum Shape {{ Dot, Circle(Int), Square(Int), Named(Str) }}", "enum Shape"),
+            ("fn f(s: Shape) -> Int {{ match s {{ .Circle(n) | .Square(n) => 1, .Dot | .Named(_) => 0 }} }}", "1:35: n is never used: use it, delete it, or name it _n"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}", "record Point"),
+            ("record Line {{ from: Point, to: Point }}", "record Line"),
+            ("class Dial {{ at: Int }}", "class Dial"),
+            ("enum Shape {{ Rect {{ w: Int, h: Int }}, Dot }}", "enum Shape"),
+            ("let p = Point {{ x: 1, y: 2 }}", "p: Point"),
+            ("let Point {{ x, z }} = p", "1:1: Point has no field z (its fields: x, y)"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match p() {{ Point {{ x: 0, y }} => y, Point {{ x, y: 0 }} => x }}", "1:37: this match does not cover Point {{ .. }}: add an arm for it"),
+        ],
+        [
+            ("fn next(n: Int) -> Option<Int> {{ if n < 3 {{ Some(n) }} else {{ None }} }}", "next: fn(Int) -> Option<Int>"),
+            ("while let Ok(x) = next(0) {{ print(x) }}", "1:11: Ok is a case of Result<_, _>, but this matches a Option<Int>"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn eat(own f: File) -> Bool {{ f.name == \"\" }}", "eat: fn(File) -> Bool"),
+            ("fn f(own a: File) -> Int {{ match a {{ b if eat(b) => 1, _ => 2 }} }}", "1:43: b is lent to this function, which cannot keep it or give it away: take it with own b"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn eat(own f: File) -> Bool {{ f.name == \"\" }}", "eat: fn(File) -> Bool"),
+            ("fn f(n: Int, own a: File) -> Bool {{ match n {{ 1 if eat(a) => true, _ => eat(a) }} }}", "1:77: a was moved on line 1, so it cannot be used after that"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn f(own a: Option<File>) -> Bool {{ drop(a); a is Some(_) }}", "1:46: a was moved on line 1, so it cannot be used after that"),
+        ],
+        [
+            ("fn next(n: Int) -> Option<Int> {{ if n < 3 {{ Some(n) }} else {{ None }} }}", "next: fn(Int) -> Option<Int>"),
+            ("{{ while let Some(x) = next(3) {{ print(x) }}; x }}", "1:45: x is not defined"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("let g = (File {{ name: \"a\" }}, 1)", "g: (File, Int)"),
+            ("fn f() -> Int {{ let (h, n) = g; n }}", "1:17: this would lend the resources in a global for the rest of the block: match on it to look at its parts"),
+        ],
+        [
+            ("fn evens(n: Int) -> Iter<Int> {{ for i in 0..n {{ if i % 2 == 0 {{ yield i }} }} }}", "evens: fn(Int) -> Iter<Int>"),
+            ("if true {{ evens(2) }} else {{ evens(4) }}", "1:29: only a call makes an Iter: if, match and blocks cannot choose one (not yet)"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match p() {{ Point {{ x, _y }} => x }}", "1:13: Point has no field _y: to ignore y, write y: _"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}", "record Point"),
+            ("record Line {{ from: Point, to: Point }}", "record Line"),
+            ("class Dial {{ at: Int }}", "class Dial"),
+            ("enum Shape {{ Rect {{ w: Int, h: Int }}, Dot }}", "enum Shape"),
+            ("let p = Point {{ x: 1, y: 2 }}", "p: Point"),
+            ("let Dial {{ at }} = Dial {{ at: 1 }}", "1:1: a pattern looks into records and cases, and Dial is a class: name it, and use its fields, like x.at"),
+        ],
+        [
+            ("fn evens(n: Int) -> Iter<Int> {{ for i in 0..n {{ if i % 2 == 0 {{ yield i }} }} }}", "evens: fn(Int) -> Iter<Int>"),
+            ("{{ let it = evens(4); for i in 0..2 {{ print(it.sum()) }} }}", "1:22: i is never used: use it, delete it, or name it _i; 1:44: it is an Iter, used once, so a loop cannot use it: make it inside the loop"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}", "record Point"),
+            ("record Line {{ from: Point, to: Point }}", "record Line"),
+            ("class Dial {{ at: Int }}", "class Dial"),
+            ("enum Shape {{ Rect {{ w: Int, h: Int }}, Dot }}", "enum Shape"),
+            ("let p = Point {{ x: 1, y: 2 }}", "p: Point"),
+            ("for (i, .Rect {{ w, .. }}) in [Shape.Dot].iter().enumerate() {{ print(i, w) }}", "1:1: .Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on it"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match p() {{ Point {{ x: true, .. }} => 1, _ => 2 }}", "1:13: the pattern true is a Bool, but this matches a Int"),
+        ],
+        [
+            ("enum Shape {{ Circle(Float), Square(Float), Empty }}", "enum Shape"),
+            ("match Shape.Circle(1.0) {{ .Circle => 1, _ => 0 }}", "1:27: .Circle holds a value: match it with .Circle(x), or .Circle(_) to ignore it"),
+        ],
+        [
+            ("enum Color {{ Red, Blue(Int), Rgb {{ r: Int }} }}", "enum Color"),
+            ("fn f(c: Color) {{ if c is Color.Rgb {{ print(1) }} }}", "1:26: Color.Rgb holds a value for each of its fields: match it with Color.Rgb {{ r }}, or Color.Rgb {{ .. }} to ignore them"),
+        ],
+        [
+            ("enum Shape {{ Dot, Circle(Int), Square(Int), Named(Str) }}", "enum Shape"),
+            ("fn f(s: Shape) -> Int {{ match s {{ .Circle(n) | .Square(m) => n, .Dot | .Named(_) => 0 }} }}", "1:35: only some of the patterns between | name n: name it in each, or write _ for it"),
+        ],
+        [
+            ("enum Shape {{ Dot, Circle(Int), Square(Int), Named(Str) }}", "enum Shape"),
+            ("fn f(s: Shape) -> Int {{ match s {{ .Circle(n) | .Square(n) | .Named(n) => 1, .Dot => 0 }} }}", "1:35: n is a different type in the patterns between |, Int and Str: use another name in an arm of its own"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn g(b: Bool) {{ let f = File {{ name: \"x\" }}; if b {{ drop(f) }} else {{ return }}; print(\"end\") }}", "g: fn(Bool)"),
+            ("g(false)", ""),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("let g = (File {{ name: \"a\" }}, 1)", "g: (File, Int)"),
+            ("let (h, n) = g", "1:1: g is a global, which the session keeps: lend it to functions, or define it again to drop it"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn next(own f: File) -> Option<Int> {{ None }}", "next: fn(File) -> Option<Int>"),
+            ("fn f() {{ let f = File {{ name: \"x\" }}; while let Some(n) = next(f) {{ print(n) }} }}", "1:58: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}", "record Point"),
+            ("record Line {{ from: Point, to: Point }}", "record Line"),
+            ("class Dial {{ at: Int }}", "class Dial"),
+            ("enum Shape {{ Rect {{ w: Int, h: Int }}, Dot }}", "enum Shape"),
+            ("let p = Point {{ x: 1, y: 2 }}", "p: Point"),
+            ("let Point {{ x, y }} = (1, 2)", "1:1: a pattern of a Point cannot match a (Int, Int)"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}", "record Point"),
+            ("record Line {{ from: Point, to: Point }}", "record Line"),
+            ("class Dial {{ at: Int }}", "class Dial"),
+            ("enum Shape {{ Rect {{ w: Int, h: Int }}, Dot }}", "enum Shape"),
+            ("let p = Point {{ x: 1, y: 2 }}", "p: Point"),
+            ("let Point {{ x }} = p", "1:1: this pattern leaves out y of Point: match every field, or end it with .. to ignore the rest"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match s() {{ Shape {{ .. }} => 1 }}", "1:13: Shape is an enum, not a record: match its cases"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match s() {{ .Empty {{ .. }} => 1, _ => 2 }}", "1:13: .Empty holds no value: write just .Empty"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match s() {{ .Circle {{ .. }} => 1, _ => 2 }}", "1:13: .Circle holds a value with no name: match it with .Circle(x)"),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match p() {{ Point {{ x, y, .. }} => x + y }}", "1:13: this pattern has every field of Point, so its .. ignores nothing: leave out the .."),
+        ],
+        [
+            ("record Point {{ x: Int, y: Int }}; class Log {{ n: Int }}; resource File {{ n: Int }}; enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}; fn p() -> Point {{ Point {{ x: 1, y: 2 }} }}; fn s() -> Shape {{ .Empty }}", "record Point; class Log; resource File; enum Shape; p: fn() -> Point; s: fn() -> Shape"),
+            ("match (File {{ n: 1 }}) {{ File {{ n }} => n }}", "1:25: a pattern looks into records and cases, and File is a resource: name it, and use its fields, like x.n"),
+        ],
+    ])
+}

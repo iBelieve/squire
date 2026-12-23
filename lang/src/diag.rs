@@ -10,12 +10,11 @@
 //! must have a code of its own: `tests.rs` fails on [`OTHER`].
 
 use crate::ast::Block;
-use crate::check::{Checker, TypeError};
+use crate::check::Checker;
 use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::parser::prelude;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -102,10 +101,6 @@ impl Diagnostic {
 
     pub fn syntax(error: &SyntaxError) -> Diagnostic {
         Diagnostic::new(Kind::Syntax, error.at(), error.message.clone())
-    }
-
-    pub fn type_error(error: &TypeError) -> Diagnostic {
-        Diagnostic::new(Kind::Type, error.at(), error.message.clone())
     }
 
     /// As text, without a file: `type error: line 3: ...`.
@@ -197,24 +192,19 @@ pub fn check_program(source: impl Into<Source>) -> Vec<Diagnostic> {
 /// error alone, or every type error and `todo()`, in line order).
 pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnostic>> {
     let source = source.into();
-    let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
-    let program = read.block;
-    let prelude = prelude();
-    let mut checker = Checker::default();
-    checker.check_program(&prelude).expect("the prelude checks");
-    checker.private = read.private;
-    let found = match checker.check_program_all(&program) {
-        Ok(_) => Vec::new(),
-        Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
+    let (mut checker, _) = Checker::new();
+    let read = (source.read_for(&mut checker, &HashSet::new())).map_err(Wrong::diagnostics)?;
+    let program = match source.check(&mut checker, None, true) {
+        Ok(checked) => checked.block,
+        Err(refusal) => {
+            let found = refusal.problems.into_iter().map(Diagnostic::from);
+            return Err(with_todos(found.collect(), &checker));
+        }
     };
-    let found = with_todos(found, &checker);
-    if found.iter().any(|d| d.code != "todo") {
-        return Err(found);
-    }
     Ok(Checked {
         source: read.text,
         program: source.own_code(program),
-        todos: found,
+        todos: with_todos(Vec::new(), &checker),
         checker,
     })
 }
@@ -1158,7 +1148,10 @@ mod tests {
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
-            (crate::check::UNNAMED, "undefined"),
+            (
+                "_ is no name: it drops a value on purpose, so give the value a name to use it",
+                "undefined",
+            ),
             (
                 "List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)",
                 "undefined",

@@ -7,9 +7,10 @@ package squire:storage@0.1.0
 /// its parent. It knows its name for people, never a path. Handing someone a
 /// Folder or a File is granting them that folder or file.
 ///
-/// A file keeps every version saved to it: saving adds a version, and an old
-/// one can be read or made the newest again. Contents are checked against
-/// their hash when they are read.
+/// A file keeps the versions saved to it: saving adds a version, and an old
+/// one can be read or made the newest again. The newest 20 stay, and the last
+/// one of each day (UTC) before those. Contents are checked against their
+/// hash when they are read.
 ///
 /// A file can be of any size, so its contents come and go as streams. For
 /// small ones, `read_all` and `write_all` are less work.
@@ -24,7 +25,8 @@ interface Files {
         name: Str,
         /// When it last changed, in seconds since 1970: a file when a version
         /// was saved, a folder when a name in it came or went. None if the
-        /// clock did not know the time then.
+        /// clock did not know the time then. That of an unversioned file can
+        /// be up to a minute before its last change.
         modified: Option<U64>,
         /// What the file is like; None for a folder.
         file: Option<FileInfo>,
@@ -33,18 +35,35 @@ interface Files {
     record FileInfo {
         /// Its size in bytes.
         size: U64,
-        /// How many versions it has.
-        versions: U32,
+        /// The number of its newest version; 0 if nothing was saved yet, or it
+        /// is unversioned.
+        version: U32,
+        /// Whether it has no versions, and changes in place:
+        /// `open_unversioned` opens it to change it.
+        unversioned: Bool,
     }
 
     /// One version of a file.
     record Version {
-        /// From 1, oldest first.
+        /// The first is 1. A number stays with its version, so there are gaps
+        /// where old ones were not kept.
         number: U32,
         /// Its size in bytes.
         size: U64,
         /// SHA-256 of its contents, in hex.
         hash: Str,
+        /// When it was saved, in seconds since 1970.
+        time: U64,
+    }
+
+    /// A file that was deleted, or replaced by one that moved.
+    record Deleted {
+        /// Where it was, from the folder that was asked.
+        path: Str,
+        /// When it was deleted, in seconds since 1970; None if the clock did
+        /// not know.
+        time: Option<U64>,
+        file: FileInfo,
     }
 
     resource Folder
@@ -63,15 +82,20 @@ interface Files {
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str>
 
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`.
+    /// `create`. An unversioned one can only be read as a File.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
 
-    /// Remove the file, or empty folder, `path`.
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str>
+
+    /// Remove the file, or empty folder, `path`. A file and its versions stay
+    /// on the disk for 30 days, for `restore`, unless the disk is full.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
     /// Move the file or folder `old_path` to `new_path`, both inside it.
     /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
-    /// file replaces a file there, which goes with its versions, and a folder
+    /// file replaces a file there, as if that were removed, and a folder
     /// replaces an empty one.
     fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
 
@@ -84,7 +108,22 @@ interface Files {
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
-    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+    ///
+    /// The copy of an unversioned file is one too. It takes the place
+    /// of `copy_path` in one step, which can't be a file with versions, and
+    /// the number returned is 0. What it replaces is kept as `remove` does.
+    /// The file is copied a part at a time: what is written to it meanwhile
+    /// can be in the copy or not.
+    async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
+    /// The files deleted from inside it that can be restored, the last one
+    /// deleted first.
+    fn Folder.deleted(self) -> Result<List<Deleted>, Str>
+
+    /// Bring back the file that was deleted from `path` last, with its
+    /// versions, where nothing can be now. The folders it was in are made
+    /// again if they are gone.
+    fn Folder.restore(self, path: Str) -> Result<File, Str>
 
     resource File
 
@@ -93,7 +132,9 @@ interface Files {
 
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong.
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
 
     /// Its newest version's contents, which can be at most 1 MiB.
@@ -108,7 +149,7 @@ interface Files {
     /// number.
     fn File.write_all(self, data: Bytes) -> Result<U32, Str>
 
-    /// Its versions, oldest first.
+    /// The versions that were kept, oldest first.
     fn File.versions(self) -> Result<List<Version>, Str>
 
     /// The contents of version `number`, as `read` gives them.
@@ -120,6 +161,31 @@ interface Files {
 
     /// Its labels, such as "private" for the user's content.
     fn File.labels(self) -> Result<List<Str>, Str>
+
+    /// A file without versions, which changes in place, for a database: one
+    /// that reads and writes small parts of a large file, and that has its
+    /// own way to keep it whole. Nothing checks what is read. As a
+    /// File it can be read and copied, and not saved over.
+    resource UnversionedFile
+
+    /// Its size in bytes.
+    fn UnversionedFile.size(self) -> Result<U64, Str>
+
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str>
+
+    /// Return once all that was written will survive a loss of power.
+    fn UnversionedFile.flush(self) -> Result<Nil, Str>
 }
 
 /// The zones: the system's storage, the user's content, and one private

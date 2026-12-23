@@ -111,6 +111,23 @@ printf 'put %s ssh-tree/large\nget ssh-tree/large %s\n' "$work/large" "$work/lar
     sftp -q -B 131072 -R 256 "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" ||
     fail "sftp failed with large parts"
 cmp "$work/large" "$work/large-back" || fail "the large file changed on the way with large parts"
+# With -p a copy from Squire keeps its date, to the second: two copies have the
+# same one. sftp shows it as the shell and ls do, all in UTC. A machine
+# without a clock has no dates.
+squire "$host" ls ssh-tree </dev/null
+date=$(sed -n 's/^\(....-..-.. ..:..\)  large .*/\1/p' <<<"$output")
+if [[ -n "$date" ]]; then
+    copy -p "$host:ssh-tree/large" "$work/dated-1"
+    printf 'get -p ssh-tree/large %s\nls -l ssh-tree\n' "$work/dated-2" |
+        sftp -q "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" || fail "sftp failed with dates"
+    [[ ! "$work/dated-1" -nt "$work/dated-2" && ! "$work/dated-1" -ot "$work/dated-2" ]] ||
+        fail "two copies of a file have different dates"
+    # shellcheck disable=SC2012 # the name is the test's own
+    kept=$(LC_ALL=C TZ=UTC ls -l "$work/dated-1" | awk '{ print $6, $7, $8 }')
+    listed=$(awk '$NF ~ /large$/ && /^-/ { print $6, $7, $8 }' "$work/output")
+    [[ -n "$listed" && "$listed" == "$kept" && "$date" == *" ${kept##* }" ]] ||
+        fail "expected the date $date, got \"$listed\" from sftp and \"$kept\" on the copy"
+fi
 # One that breaks off leaves the file as it was. At this speed (2 Mbit/s) it
 # takes 12 seconds, and is past the first 1 MiB when it stops.
 copy "$work/tree/inside/small" "$host:ssh-tree/inside/small"
