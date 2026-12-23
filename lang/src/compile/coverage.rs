@@ -222,6 +222,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Match(_, _, Form::Match) => "expr match",
         Expr::Match(_, _, Form::IfLet) => "expr if let",
         Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
+        Expr::Match(_, _, Form::Is) => "expr is",
         Expr::Try(_) => "expr ?",
     }
 }

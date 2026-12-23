@@ -1,4 +1,4 @@
-use @/disk/{Disk, SECTOR, read_bytes}
+use disk/{Disk, SECTOR, read_bytes}
 
 /// What the superblock says of how the file system is laid out.
 pub record Superblock {

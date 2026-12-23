@@ -11,6 +11,25 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
 - Test with disks that the Linux kernel's own driver wrote. The tests only use e2fsprogs.
 
+## FAT in Squire (`lib/fat`)
+
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
+- Rename in one step. A crash in the middle of it can leave a file with both names.
+- Change part of a file, or add to its end. Files are written whole now.
+- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
+- Read exFAT, which SD cards and USB sticks larger than 32 GB have.
+- Say how much room is free.
+- Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
+
+## Partitions (`lib/disk`)
+
+- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
+- Use the second copy of a GPT when the first is damaged. It is an error now.
+- Make and change partition tables. They can only be read.
+- Use disks with sectors other than 512 bytes.
+
 ## The store (`system/store`)
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
@@ -30,6 +49,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
+- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.

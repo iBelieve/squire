@@ -1,0 +1,17 @@
+// Disks, for the libraries that read file systems on them, and the
+// partitions they are cut into.
+//
+// A library cannot reach a disk, so the program hands it one, as a type of
+// its own with a `Disk` impl. A `Part` is a disk too, of only the sectors of
+// one partition: what has one cannot reach the rest of the disk.
+//
+//     for partition in partitions(disk)? {
+//         if partition.kind == Gpt(SQUIRE) {
+//             let part = Part(disk, partition)
+//             ..
+//         }
+//     }
+pub use @/crc32/crc32
+pub use @/disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
+pub use @/part/Part
+pub use @/partitions/{Partition, PartitionKind, SQUIRE, partitions}

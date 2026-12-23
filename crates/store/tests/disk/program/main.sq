@@ -1,0 +1,60 @@
+// Uses lib/disk as the tests in ../main.rs tell it to:
+//
+//     program list                   prints every partition
+//     program read NUMBER SECTOR COUNT    prints the first byte of each sector
+//                                    read from a partition
+//     program write NUMBER SECTOR COUNT   writes sectors of `!` in a partition
+use disk/{Disk, Part, SECTOR, SQUIRE, partitions}
+use squire:block/BlockDevice
+
+record Device {}
+
+impl Disk for Device {
+    fn sectors(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.sectors()?))
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        BlockDevice.read(u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        BlockDevice.write(u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        BlockDevice.flush()
+    }
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let all = partitions(Device {})?
+    if args[1] == "list" {
+        for one in all {
+            let kind = match one.kind {
+                .Mbr(number) => number.hex(),
+                .Gpt(guid) => if guid == SQUIRE { "Squire" } else { guid },
+            }
+            print("{one.number} {one.start} {one.sectors} {kind} {one.name}")
+        }
+        return Ok(nil)
+    }
+    let number = args[2].parse_int()?
+    let Some(partition) = all.iter().find(fn(one) { one.number == number }) else {
+        return Err("no partition {number}")
+    }
+    let part = Part(Device {}, partition)
+    let sector = args[3].parse_int()?
+    let count = args[4].parse_int()?
+    if args[1] == "write" {
+        var data = bytes(0)
+        for _ in 0..count * SECTOR {
+            data.push(u8('!'))
+        }
+        part.write(sector, data)?
+        return part.flush()
+    }
+    let data = part.read(sector, count)?
+    print(part.sectors()?, data.chunks(SECTOR).map(fn(one) { str(one[0]) }).to_list().join(" "))
+    Ok(nil)
+}
