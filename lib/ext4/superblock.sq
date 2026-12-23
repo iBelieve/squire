@@ -1,4 +1,5 @@
 use @/checksum/{NOTHING, crc32c}
+use @/orphans/PRESENT
 use disk/{Disk, SECTOR, read_bytes}
 
 /// What the superblock says of how the file system is laid out.
@@ -16,8 +17,16 @@ pub record Superblock {
     descriptor_size: Int,
     uuid: Bytes,
     label: Str,
-    /// The journal's inode: 0 if there is none on this disk.
+    /// The journal's inode: 0 if there is none on this disk. And whether it may
+    /// have changes to replay.
     journal: Int,
+    recovers: Bool,
+    /// Whether it was found to have errors.
+    has_errors: Bool,
+    /// The first inode on the list of those to remove or cut (orphans.sq), or
+    /// 0; and the file that lists others, if it has any.
+    orphans: Int,
+    orphan_file: Option<Int>,
     /// Whether files can have 2 TiB or more on the disk.
     huge_files: Bool,
     /// What the checksums go on from (checksum.sq), if it has any.
@@ -68,7 +77,7 @@ record OnDisk le {
     label: Bytes at 0x78..0x88
     spare_blocks: U16 at 0xce
     journal: U32 at 0xe0
-    /// The first of the files that were removed while they were open.
+    /// The first of the files to remove or cut (orphans.sq).
     orphans: U32 at 0xe8
     /// These two count only with the feature WIDE.
     descriptor_size: U16 at 0xfe
@@ -81,6 +90,8 @@ record OnDisk le {
     copy_b: U32 at 0x250
     /// Counts only with the feature CHECKSUM_SEED.
     seed: U32 at 0x270
+    /// Counts only with the feature PRESENT.
+    orphan_file: U32 at 0x280
     checksum: U32 at 0x3fc
 }
 
@@ -123,13 +134,14 @@ const TWO_COPIES = u32(0x200)
 
 /// Features one has to know to write to the disk ("ro_compat"): copies of
 /// the superblock in some groups only, files of 2 GiB and more, files of
-/// 2 TiB and more, folders of any number of folders, larger inodes, and
-/// checksums (checksum.sq).
+/// 2 TiB and more, folders of any number of folders, larger inodes,
+/// checksums (checksum.sq), and a file with something in it that lists files
+/// to remove (orphans.sq).
 const FEW_COPIES = u32(0x1)
 const LARGE_FILES = u32(0x2)
 const HUGE_FILES = u32(0x8)
 const CHECKSUMS = u32(0x400)
-const WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS
+const WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS | PRESENT
 
 /// The state of a file system found to have errors.
 const ERRORS = u16(0x2)
@@ -184,6 +196,10 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         uuid: raw.uuid,
         label: label(raw.label),
         journal: int(raw.journal),
+        recovers: raw.incompat & RECOVER != 0,
+        has_errors: raw.state & ERRORS != 0,
+        orphans: int(raw.orphans),
+        orphan_file: raw.orphan_list(),
         huge_files: raw.read_only & HUGE_FILES != 0,
         seed: if !has_checksums {
             None
@@ -195,16 +211,25 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         sound: sound,
         groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
         spare_blocks: int(raw.spare_blocks),
-        copies: if raw.compat & TWO_COPIES != 0 {
-            .InTwo { a: int(raw.copy_a), b: int(raw.copy_b) }
-        } else if raw.read_only & FEW_COPIES != 0 {
-            .InPowers
-        } else {
-            .InAll
-        },
+        copies: raw.copies(),
     }
     superblock.check(size)?
     Ok(superblock)
+}
+
+/// The orphan file, if there can be something in it.
+fn OnDisk.orphan_list(self) -> Option<Int> {
+    if self.read_only & PRESENT != 0 { Some(int(self.orphan_file)) } else { None }
+}
+
+fn OnDisk.copies(self) -> Copies {
+    if self.compat & TWO_COPIES != 0 {
+        .InTwo { a: int(self.copy_a), b: int(self.copy_b) }
+    } else if self.read_only & FEW_COPIES != 0 {
+        .InPowers
+    } else {
+        .InAll
+    }
 }
 
 fn OnDisk.check_writable(self) -> Result<Nil, Str> {
@@ -218,9 +243,9 @@ fn OnDisk.check_writable(self) -> Result<Nil, Str> {
     if self.read_only & LARGE_FILES == 0 {
         return Err("the file system is not made for files of 2 GiB, so it cannot be written to")
     }
-    // What the journal has to replay can still change these two.
-    if self.incompat & RECOVER == 0 && (self.state & ERRORS != 0 || self.orphans != 0) {
-        return Err("the file system has errors to repair, with e2fsck, before it can be written to")
+    // What the journal has to replay can still change this.
+    if self.incompat & RECOVER == 0 && self.state & ERRORS != 0 {
+        return has_errors()
     }
     Ok(nil)
 }
@@ -288,6 +313,10 @@ fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
         return damaged_superblock()
     }
     Ok(nil)
+}
+
+pub fn has_errors<T>() -> Result<T, Str> {
+    Err("the file system has errors to repair, with e2fsck, before it can be written to")
 }
 
 pub fn damaged_superblock<T>() -> Result<T, Str> {
@@ -366,6 +395,10 @@ fn small() -> Superblock {
         uuid: bytes(16),
         label: "",
         journal: 8,
+        recovers: false,
+        has_errors: false,
+        orphans: 0,
+        orphan_file: None,
         huge_files: true,
         seed: None,
         sound: true,
@@ -411,14 +444,13 @@ test "a label ends at its first zero" {
 }
 
 test "features that have to be known to write are refused" {
-    let good = OnDisk { compat: JOURNAL, journal: 8, read_only: LARGE_FILES, incompat: 0, state: 1, orphans: 0, ..OnDisk.from_bytes(bytes(SIZE), 0)? }
+    let good = OnDisk { compat: JOURNAL, journal: 8, read_only: LARGE_FILES, incompat: 0, state: 1, ..OnDisk.from_bytes(bytes(SIZE), 0)? }
     assert_eq(good.check_writable(), Ok(nil))
     for bad in [
         OnDisk { journal: 0, ..good },
         OnDisk { read_only: LARGE_FILES | 0x4, ..good },
         OnDisk { read_only: 0, ..good },
         OnDisk { state: ERRORS, ..good },
-        OnDisk { orphans: 11, ..good },
     ] {
         assert(bad.check_writable() is Err(_), "it could be written to")
     }

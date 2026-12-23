@@ -223,12 +223,23 @@ fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str> {
     }
     self.blocks.put(block, raw)
 
-    let (home, start) = self.superblock.place()
-    var superblock = self.blocks.superblock()?
+    let (blocks, inodes) = self.counted_free()?
+    self.put_free(blocks: blocks + group.free_blocks - before.free_blocks, inodes: inodes + group.free_inodes - before.free_inodes)
+}
+
+/// How many blocks and inodes are free, as the superblock counts them.
+fn Volume<D>.counted_free(self) -> Result<(Int, Int), Str> {
+    let (_, start) = self.superblock.place()
+    let superblock = self.blocks.superblock()?
     let free = Free.from_bytes(superblock, start)?
     let high = if self.is_wide() { int(superblock.u32_le(start + FREE_BLOCKS_HIGH)) << 32 } else { 0 }
-    let blocks = (high | int(free.blocks_low)) + group.free_blocks - before.free_blocks
-    let inodes = int(free.inodes) + group.free_inodes - before.free_inodes
+    Ok((high | int(free.blocks_low), int(free.inodes)))
+}
+
+/// Make these the superblock's counts of what is free.
+fn Volume<D>.put_free(self, blocks: Int, inodes: Int) -> Result<Nil, Str> {
+    let (home, start) = self.superblock.place()
+    var superblock = self.blocks.superblock()?
     if blocks < 0 || inodes < 0 || inodes > self.superblock.inodes || blocks > self.superblock.blocks {
         return damaged()
     }
@@ -238,6 +249,19 @@ fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str> {
     }
     self.blocks.put(home, superblock)
     Ok(nil)
+}
+
+/// Make the superblock's counts of what is free the sum of the groups', if they
+/// are not.
+pub fn Volume<D>.recount(self) -> Result<Nil, Str> {
+    var blocks = 0
+    var inodes = 0
+    for number in 0..self.superblock.groups() {
+        let group = self.group(number)?
+        blocks += group.free_blocks
+        inodes += group.free_inodes
+    }
+    if self.counted_free()? == (blocks, inodes) { Ok(nil) } else { self.put_free(blocks: blocks, inodes: inodes) }
 }
 
 /// Fail unless a group can have the counts of `group`.

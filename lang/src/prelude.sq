@@ -8,6 +8,13 @@
 enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
 
+// a == b, for objects of a class: a class has Eq when an impl says when two
+// are equal. An object always equals itself, so eq only gets two different
+// ones, and it only looks at them. Every other type has Eq when all that it
+// holds does. a === b asks whether both are the same object of a class.
+
+trait Eq { fn eq(self, other: Self) -> Bool }
+
 // Tests.
 
 // In a test: stop with an error showing both unless got == want.

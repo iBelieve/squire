@@ -875,6 +875,8 @@ fn number_of(op: Op) -> U32 {
         .Or => 17,
         .To => 18,
         .Through => 19,
+        .Same => 20,
+        .NotSame => 21,
     }
 }
 

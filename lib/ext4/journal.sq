@@ -133,7 +133,7 @@ pub class Journal {
 
 /// The journal in the blocks `places`, after finishing what a crash left in
 /// it. If the superblock on the disk is not `sound`, that has to give it a new
-/// one.
+/// one. It still says that there may be something to replay, until `rest`.
 pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>, sound: Bool) -> Result<Journal, Str> {
     if places.len() < 2 {
         return damaged()
@@ -343,6 +343,12 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, 
     if log.start != 0 {
         self.write_empty(blocks)?
     }
+    Ok(nil)
+}
+
+/// Say on the disk that the journal has nothing to replay, if it does not say
+/// so.
+pub fn Journal.rest<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
     if recovering(bytes(superblock), 0, false) != superblock {
         write_superblock(blocks, bytes(superblock), false)?

@@ -10,12 +10,15 @@ use crate::ast::{
     At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
     Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
+use crate::auto_traits::EQ;
 use crate::builtins;
 use crate::check::is_self;
 use crate::risk::{self, Taken};
 use crate::rules::KEEPER;
 use crate::types::Width;
-use crate::value::{Closure, Floats, Held, IterCall, Object, Record, Value, clip, compare, copied, equal};
+use crate::value::{
+    Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
+};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -2645,12 +2648,12 @@ impl Interp {
     }
 
     /// Call the function `f`, which cannot suspend (the checker made
-    /// sure): a `drop` method.
+    /// sure): a `drop` or an `eq`.
     fn call_once(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
         let mut call = pin!(self.apply(f, args, resources));
         match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(value) => value,
-            Poll::Pending => self.fail("a drop method suspended".into()),
+            Poll::Pending => self.fail("a method that cannot suspend did".into()),
         }
     }
 
@@ -2775,9 +2778,18 @@ impl Interp {
         Ok(match (op, l, r) {
             (BinOp::Eq | BinOp::Ne, l, r) => {
                 let mut work = 0;
-                let eq = equal(&l, &r, &mut work);
+                let eq = equal(&l, &r, &mut work, &mut |a, b, depth| {
+                    self.equal_objects(a, b, depth)
+                });
                 self.charge(size(&l) + work)?;
-                Value::Bool(eq.or_else(|e| self.fail(e))? == (op == BinOp::Eq))
+                let eq = eq.or_else(|e| match e {
+                    Stopped::TooMuch(why) => self.fail(why.into()),
+                    Stopped::Eq(flow) => Err(flow),
+                })?;
+                Value::Bool(eq == (op == BinOp::Eq))
+            }
+            (BinOp::Same | BinOp::NotSame, Value::Object(a), Value::Object(b)) => {
+                Value::Bool(Rc::ptr_eq(&a, &b) == (op == BinOp::Same))
             }
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
@@ -2826,6 +2838,21 @@ impl Interp {
         })
     }
 
+    /// Whether two objects of a class are equal, as its `impl Eq` says. They
+    /// are `depth` deep in the values that are compared, which counts as
+    /// nesting: comparing those took the stack too.
+    fn equal_objects(&self, a: &Rc<Object>, b: &Rc<Object>, depth: u32) -> Result<bool, Flow> {
+        let Some(eq) = self.global(&format!("{}.{EQ}", a.name)) else {
+            return self.fail(format!("{} has no {EQ}", a.name));
+        };
+        let nested = self.depth.get();
+        self.depth.set(nested + depth + 1);
+        let args = vec![Value::Object(a.clone()), Value::Object(b.clone())];
+        let equal = self.call_once(&eq, args, 0);
+        self.depth.set(nested);
+        Ok(matches!(equal?, Value::Bool(true)))
+    }
+
     /// `a op b`, on integers: `a` is of the type `width`, and so is `b`,
     /// except for how far a shift goes. Overflow is an error; shifts drop
     /// the bits shifted out.
@@ -2864,6 +2891,7 @@ impl Interp {
             BinOp::Gt => Value::Bool(a > b),
             BinOp::Ge => Value::Bool(a >= b),
             BinOp::Eq | BinOp::Ne => Value::Bool((a == b) == (op == BinOp::Eq)),
+            BinOp::Same | BinOp::NotSame => return Err(format!("bad operands for {op}")),
         })
     }
 

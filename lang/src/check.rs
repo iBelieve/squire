@@ -35,13 +35,13 @@ use crate::ast::{
     Pattern, Piece, Pos, RangePattern, Share, Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef,
     TypeExpr, UnOp, Uses, asks_about, over_stream, same_constants, walk,
 };
-use crate::auto_traits::Auto;
+use crate::auto_traits::{Auto, EQ, Looked};
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
 use crate::package::own_name;
 use crate::parser::case_shown;
-use crate::purity::{Defs, Pass};
+use crate::purity::{Defs, Pass, Purity};
 use crate::rules::{self, Fixed};
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -323,9 +323,26 @@ struct Obligation {
     pos: Pos,
     /// The code it is for: which impls it relies on are noted there.
     user: User,
+    /// The top-level `let` it is in, by its place in the program.
+    let_at: Option<usize>,
     /// The type parameters of the function it is in, and their bounds.
     generics: Rc<[Rc<str>]>,
     bounds: Bounds,
+}
+
+impl Obligation {
+    fn needs(&self) -> Needs<'_> {
+        Needs {
+            generics: &self.generics,
+            bounds: &self.bounds,
+        }
+    }
+}
+
+/// The type parameters of the function that needs a trait, and their bounds.
+pub struct Needs<'a> {
+    pub generics: &'a [Rc<str>],
+    pub bounds: &'a Bounds,
 }
 
 /// Whose code is being checked: what it relies on is noted there, so
@@ -344,7 +361,7 @@ enum User {
 }
 
 /// How code that relies on an impl notes it in its uses.
-fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
+pub fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
     format!("impl {trait_name} for {key}").into()
 }
 
@@ -884,7 +901,7 @@ pub struct Checker {
     /// not: a module's.
     pub top_never: Option<String>,
     /// What each top-level `let` of the program reads or calls as it is
-    /// set, by its place in the program.
+    /// set, and the impls it relies on, by its place in the program.
     set_from: BTreeMap<usize, BTreeSet<Rc<str>>>,
     /// The globals the code outside functions reads or calls, in the
     /// top-level statement being checked.
@@ -1390,6 +1407,7 @@ impl Checker {
                         message
                     })
                 })
+                .and_then(|()| self.eqs_are_pure(program))
                 .map(|()| shown),
             Err(e) => Err(e),
         };
@@ -1450,6 +1468,15 @@ impl Checker {
                 places.extend(defined_names(&stmt.kind).into_iter().map(|name| (name, i)));
             }
         }
+        // What a call through a trait, or `==`, may run: the impl's methods.
+        let mut run: BTreeMap<Rc<str>, Vec<Rc<str>>> = BTreeMap::new();
+        for (of, key) in self.impls.keys() {
+            let methods = self.traits.get(of).into_iter().flat_map(|t| &t.methods);
+            run.insert(
+                impl_tag(of, key),
+                methods.map(|m| format!("{key}.{}", m.name).into()).collect(),
+            );
+        }
         for (&i, from) in &self.set_from {
             // A module's: only their functions can use a let further down.
             if !defined_names(&program.stmts[i].kind)
@@ -1476,6 +1503,10 @@ impl Checker {
                     None if seen.insert(name.clone()) => {
                         let uses = self.globals.get(&name).into_iter().flat_map(|g| &g.uses);
                         next.extend(uses.map(|u| (u.clone(), through.clone())));
+                        for method in run.get(&name).into_iter().flatten() {
+                            let called = if through == name { method } else { &through };
+                            next.push((method.clone(), called.clone()));
+                        }
                     }
                     None => {}
                 }
@@ -1511,7 +1542,11 @@ impl Checker {
                 if let Some(info) = self.type_info(name) {
                     for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
                         for which in bounds.iter().filter_map(|b| Auto::named(b)) {
-                            which.check(self, arg, &holder.generics, &holder.bounds, &mut BTreeSet::new())?;
+                            let needs = Needs {
+                                generics: &holder.generics,
+                                bounds: &holder.bounds,
+                            };
+                            which.check(self, arg, &needs, &mut Looked::default())?;
                         }
                     }
                 }
@@ -1536,6 +1571,7 @@ impl Checker {
         if let (true, StmtKind::Let(name, ..)) = (stmt.comptime, &stmt.kind) {
             self.consts.insert(name.clone());
         }
+        let obliged = self.obligations.len();
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
         // anywhere (an expression or an assignment).
@@ -1624,6 +1660,9 @@ impl Checker {
                 from.extend(self.globals.get(name).into_iter().flat_map(|g| g.uses.clone()));
             }
             self.set_from.insert(i, from);
+            for o in &mut self.obligations[obliged..] {
+                o.let_at = Some(i);
+            }
         }
         match users {
             Some(users) => {
@@ -3024,6 +3063,7 @@ impl Checker {
             trait_name: trait_name.clone(),
             pos: self.pos,
             user: self.user_now(),
+            let_at: None,
             generics: self.generics.clone(),
             bounds: self.bounds.clone(),
         });
@@ -3034,7 +3074,11 @@ impl Checker {
     pub fn require(&mut self, ty: &Ty, which: Auto) -> Checked<()> {
         let known = self.zonk(ty);
         if !known.has_vars() {
-            which.check(self, &known, &self.generics, &self.bounds, &mut BTreeSet::new())?;
+            let needs = Needs {
+                generics: &self.generics,
+                bounds: &self.bounds,
+            };
+            which.check(self, &known, &needs, &mut Looked::default())?;
         }
         self.oblige(ty, &which.name().into());
         Ok(())
@@ -3054,8 +3098,11 @@ impl Checker {
     fn check_obligations(&mut self) -> Checked<()> {
         for o in std::mem::take(&mut self.obligations) {
             self.pos = o.pos;
-            let mut impls = Vec::new();
-            self.satisfies(&o.ty, &o.trait_name, &o, &mut impls)?;
+            let mut looked = Looked::default();
+            self.satisfies(&o.ty, &o.trait_name, &o.needs(), &mut looked)?;
+            if let Some(from) = o.let_at.and_then(|i| self.set_from.get_mut(&i)) {
+                from.extend(looked.uses.iter().cloned());
+            }
             let uses = match &o.user {
                 User::Now => continue,
                 User::Global(name) => match self.globals.get_mut(name) {
@@ -3068,27 +3115,54 @@ impl Checker {
                 },
                 User::Stored => &mut self.pinned,
             };
-            uses.extend(impls);
+            uses.extend(looked.uses);
         }
         Ok(())
     }
 
-    /// Whether `ty` implements `trait_name`, inside the function `o` is in,
-    /// adding the impls that says so to `impls`.
-    fn satisfies(
-        &self,
-        ty: &Ty,
-        trait_name: &Rc<str>,
-        o: &Obligation,
-        impls: &mut Vec<Rc<str>>,
-    ) -> Checked<()> {
+    /// Fail if a class's `eq` is not pure, or one from before is not any
+    /// more, now that `program` is defined: `==` looks at its values, however
+    /// often it calls `eq` for that.
+    fn eqs_are_pure(&mut self, program: &Block) -> Checked<()> {
+        let eq = Auto::Eq.name();
+        let classes: Vec<Rc<str>> = self
+            .impls
+            .keys()
+            .filter(|(of, _)| **of == *eq)
+            .map(|(_, class)| class.clone())
+            .collect();
+        for class in classes {
+            let why = match Pass::new(self).function(&format!("{class}.{EQ}").into()) {
+                Purity::Pure => continue,
+                Purity::IfPassed => "calls a function that a value holds".into(),
+                Purity::Not(why) => why.to_string(),
+            };
+            let here = program.stmts.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::Impl(def) if *def.trait_name == *eq && def.target == class => {
+                    def.methods.first().map(|method| method.pos)
+                }
+                _ => None,
+            });
+            self.pos = here.unwrap_or(self.pos);
+            return Err(format!(
+                "{class}.{EQ} says whether two values are equal, so it can only look at them, but it {why}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The impl of `trait_name` for the type `key`.
+    pub fn impl_of(&self, trait_name: &Rc<str>, key: &Rc<str>) -> Option<&Rc<ImplInfo>> {
+        self.impls.get(&(trait_name.clone(), key.clone()))
+    }
+
+    /// Whether `ty` implements `trait_name`, inside the function `o` is of,
+    /// adding the impls that say so to `looked`.
+    pub fn satisfies(&self, ty: &Ty, trait_name: &Rc<str>, o: &Needs, looked: &mut Looked) -> Checked<()> {
         let ty = self.zonk(ty);
         let ty = self.refined(&ty).cloned().unwrap_or(ty);
         if let Some(which) = Auto::named(trait_name) {
-            let mut looked = BTreeSet::new();
-            which.check(self, &ty, &o.generics, &o.bounds, &mut looked)?;
-            impls.extend(looked);
-            return Ok(());
+            return which.check(self, &ty, o, looked);
         }
         match &ty {
             Ty::Var(_) => Err(format!(
@@ -3098,13 +3172,13 @@ impl Checker {
                 if o.bounds.get(*i as usize).is_some_and(|b| b.contains(trait_name)) {
                     return Ok(());
                 }
-                let name = ty.show(&o.generics);
+                let name = ty.show(o.generics);
                 Err(format!(
                     "{name} does not implement {trait_name}: require it, like <{name}: {trait_name}>"
                 ))
             }
             _ => {
-                let shown = ty.show(&o.generics);
+                let shown = ty.show(o.generics);
                 let Some(key) = type_key(&ty) else {
                     return Err(format!("a {shown} cannot implement {trait_name}"));
                 };
@@ -3113,7 +3187,7 @@ impl Checker {
                         "{shown} does not implement {trait_name}: impl {trait_name} for {key} {{ ... }} adds it"
                     ));
                 };
-                impls.push(impl_tag(trait_name, key));
+                looked.uses.insert(impl_tag(trait_name, key));
                 self.impl_takes_no_resource(&ty, trait_name)?;
                 let args: Vec<Ty> = match &ty {
                     Ty::List(item) => vec![(**item).clone()],
@@ -3122,7 +3196,7 @@ impl Checker {
                 };
                 for (arg, needs) in args.iter().zip(&info.arg_bounds) {
                     for need in needs.iter() {
-                        self.satisfies(arg, need, o, impls)
+                        self.satisfies(arg, need, o, looked)
                             .map_err(|e| format!("{e} (impl {} needs it, for {shown})", info.title))?;
                     }
                 }
@@ -3873,7 +3947,7 @@ impl Checker {
             }
             let name = &def.name;
             if BUILT_IN_TYPES.contains(&own_name(name))
-                || Auto::named(own_name(name)).is_some()
+                || (Auto::named(own_name(name)).is_some() && !self.in_prelude)
                 || own_name(name) == "Self"
             {
                 return Err(format!("{name} is built in: pick another name"));
@@ -4047,19 +4121,45 @@ impl Checker {
         }
     }
 
+    /// Fail unless an impl can give `target` the built-in trait `which`: only
+    /// `Eq`, and only for a class.
+    fn can_implement(&self, which: Auto, target: &Rc<str>) -> Checked<()> {
+        let name = which.name();
+        if which != Auto::Eq {
+            return Err(format!(
+                "{name} is not implemented by hand: {}",
+                match which {
+                    Auto::Ord => "only integers, Floats, Chars and Strs have an order",
+                    _ => "a type has it when everything it holds does",
+                }
+            ));
+        }
+        let info = self.type_info(target);
+        if info.as_ref().is_some_and(|info| info.resource) {
+            return Err(format!(
+                "{target} is a resource, and resources cannot be compared"
+            ));
+        }
+        // The prelude's Map and Set are classes that count as values.
+        if !info.is_some_and(|info| info.class) || matches!(&**target, "Map" | "Set") {
+            return Err(format!(
+                "impl {name} is only for a class: any other type has {name} when everything it holds does"
+            ));
+        }
+        Ok(())
+    }
+
     /// Define an impl's methods, from their signatures, and the methods
     /// its type gets from the trait's defaults. `names` are the block's
     /// other definitions.
     fn define_impl(&mut self, def: &ImplDef, names: &BTreeSet<Rc<str>>) -> Checked<()> {
         let trait_name = &def.trait_name;
+        if let Some(which) = Auto::named(trait_name) {
+            self.can_implement(which, &def.target)?;
+        }
         let Some(info) = self.traits.get(trait_name).cloned() else {
             if self.type_info(trait_name).is_some() {
                 return Err(format!("{trait_name} is a type, not a trait"));
-            }
-            if Auto::named(trait_name).is_some() {
-                return Err(format!(
-                    "{trait_name} is not implemented by hand: a type has it when everything it holds does"
-                ));
             }
             return Err(format!("unknown trait {trait_name}"));
         };
@@ -7775,6 +7875,11 @@ impl Checker {
                         self.require(&l, Auto::Eq)?;
                         Ty::Bool
                     }
+                    BinOp::Same | BinOp::NotSame => {
+                        self.same(*op, &l, &r)?;
+                        self.has_identity(*op, &l)?;
+                        Ty::Bool
+                    }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
                         self.require_order(&l, "the type of the operands")?;
@@ -8214,6 +8319,9 @@ impl Checker {
                             Ok(args[0].clone())
                         }
                         Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
+                        Ty::Named(name, _) if &*name == "Option" && self.in_test => {
+                            Err("? in a test needs to say why it fails, which a None does not: write .ok_or(\"why\")? on this Option".into())
+                        }
                         ty => {
                             let (place, fails) = match self.in_test {
                                 true => ("a test", "test"),
@@ -9126,6 +9234,29 @@ impl Checker {
         ))
     }
 
+    /// `===` and `!==` ask whether two values are one object, so `ty` must be
+    /// a class.
+    fn has_identity(&mut self, op: BinOp, ty: &Ty) -> Checked<()> {
+        let ty = self.concrete(ty);
+        if matches!(ty, Ty::Var(_)) {
+            return Err("cannot tell the type of the operands: add a type".into());
+        }
+        if self.affine(&ty) {
+            return Err(format!("resources cannot be compared ({})", self.display(&ty)));
+        }
+        if let Ty::Named(name, _) = &ty
+            && collection(&ty).is_none()
+            && self.type_info(name).is_some_and(|info| info.class)
+        {
+            return Ok(());
+        }
+        let instead = if op == BinOp::Same { "==" } else { "!=" };
+        Err(format!(
+            "{op} asks whether two values are the same object of a class, and {} is not a class: write {instead}",
+            self.display(&ty)
+        ))
+    }
+
     fn arithmetic(&mut self, op: BinOp, l: &Ty, r: &Ty) -> Checked<Ty> {
         let bits = matches!(
             op,
@@ -9235,6 +9366,7 @@ impl Checker {
                 .unwrap_or_else(|| Rc::from([]));
             let found: Vec<(Rc<str>, Scheme, Slots)> = traits
                 .iter()
+                .filter(|t| Auto::named(t).is_none())
                 .filter_map(|t| {
                     let m = self.traits.get(t)?.methods.iter().find(|m| m.name == *name)?;
                     Some((t.clone(), m.scheme.clone(), m.slots.clone()))

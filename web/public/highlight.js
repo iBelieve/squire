@@ -76,7 +76,7 @@ function lexSquire(source, at, tokens, nested) {
       } else if (nested && c === "}") {
         depth -= 1;
       }
-      m = /^(->|=>|\.\.|==|!=|<=|>=|&&|\|\||[-+*\/%=<>!?])/.exec(rest);
+      m = /^(->|=>|\.\.|===?|!==?|<=|>=|&&|\|\||[-+*\/%=<>!?])/.exec(rest);
       if (m) {
         push("operator", m[0]);
       } else {

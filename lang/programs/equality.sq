@@ -1,0 +1,85 @@
+// == on objects of classes, with impl Eq, and === for the same object.
+
+class Name { text: Str, var means: Str }
+impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }
+
+let a = Name { text: "a", means: "one" }
+let b = Name { text: "a", means: "two" }
+let c = Name { text: "c", means: "one" }
+let again = a
+
+print("==", a == b, a == c, a == a, a == again)
+print("!=", a != b, a != c, a != a, a != again)
+print("===", a === b, a === c, a === a, a === again)
+print("!==", a !== b, a !== c, a !== a, a !== again)
+print(".eq", a.eq(b), a.eq(c))
+
+// Whatever holds one follows.
+record Typed { name: Name, size: Int }
+enum Part { Named(Name), Pair { left: Name, right: Name }, Empty }
+print("record", Typed { name: a, size: 1 } == Typed { name: b, size: 1 }, Typed { name: a, size: 1 } == Typed { name: b, size: 2 }, Typed { name: a, size: 1 } == Typed { name: c, size: 1 })
+print("enum", Part.Named(a) == .Named(b), Part.Named(a) == .Named(c), Part.Pair { left: a, right: c } == .Pair { left: b, right: c }, Part.Pair { left: a, right: c } == .Pair { left: c, right: b }, Part.Named(a) == .Empty)
+print("list", [a, c] == [b, c], [a, c] == [c, a], [a] == [b, c])
+print("tuple", (a, 1) == (b, 1), (a, 1) == (b, 2))
+print("option", Some(a) == Some(b), Some(a) == Some(c), Some(a) == None)
+print("map", Map.from([(1, a)].iter()) == Map.from([(1, b)].iter()), Map.from([(1, a)].iter()) == Map.from([(1, c)].iter()))
+print("contains", [c, b].contains(a), [c].contains(a))
+assert_eq(a, b)
+
+// In generic code.
+fn count<T: Eq>(xs: List<T>, wanted: T) -> Int { xs.iter().filter(fn(x) { x == wanted }).count() }
+print("generic", count([a, b, c], a), count([1, 2, 1], 1), count([[a], [c], [b]], [b]))
+
+// A class with type parameters needs Eq of what it compares.
+class Cell<T> { var value: T, var reads: Int }
+impl<T: Eq> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { self.value == other.value } }
+fn cell<T>(value: T) -> Cell<T> { Cell { value, reads: 0 } }
+print("cell", cell(1) == cell(1), cell(1) == cell(2), cell(a) == cell(b), cell(cell("x")) == cell(cell("x")), cell([a]) == cell([c]))
+let one = cell(1)
+print("cell ===", one === one, one === cell(1))
+
+// It compares what it holds now.
+let changing = cell(1)
+let before = changing == one
+changing.value = 2
+print("changed", before, changing == one)
+
+// eq can use other methods, loops and what it makes itself.
+class Words { var words: List<Str> }
+fn Words.key(self) -> Str {
+    let out = StrBuilder()
+    for word in self.words {
+        out.push(word.trim())
+        out.push(" ")
+    }
+    out.to_str()
+}
+impl Eq for Words { fn eq(self, other: Words) -> Bool { self.key() == other.key() } }
+print("words", Words { words: ["a ", "b"] } == Words { words: ["a", " b"] }, Words { words: ["a"] } == Words { words: ["b"] })
+
+// Objects that hold objects.
+class Node { value: Int, var next: Option<Node> }
+impl Eq for Node { fn eq(self, other: Node) -> Bool { self.value == other.value && self.next == other.next } }
+fn chain(n: Int) -> Node {
+    var node = Node { value: 0, next: None }
+    for value in 1..n {
+        node = Node { value, next: Some(node) }
+    }
+    node
+}
+print("chain", chain(20) == chain(20), chain(20) == chain(21))
+
+// An object equals itself, so a ring is compared no further than that.
+let ring = Node { value: 1, next: None }
+ring.next = Some(ring)
+print("ring", ring == ring, Some(ring) == Some(ring), Node { value: 1, next: Some(ring) } == ring)
+
+// === in an if, a loop and a closure, and of what a match gives.
+fn place(nodes: List<Name>, wanted: Name) -> Option<Int> {
+    for i in 0..nodes.len() {
+        if nodes[i] === wanted { return Some(i) }
+    }
+    None
+}
+print("place", place([a, b, c], b), place([a], b), [a, b].iter().filter(fn(x) { x !== b }).count())
+print("levels", (a === a) == true, a !== b && b === b, !(a === b))

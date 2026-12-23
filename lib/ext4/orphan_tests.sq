@@ -1,0 +1,228 @@
+// Tests of what happens to the files that Linux was removing or cutting
+// (orphans.sq), on a small disk in memory. crates/store/tests/ext4 has those
+// on disks that Linux left.
+use @/checksum/{NOTHING, crc32c}
+use @/inode/sealed
+use @/memory/{BLOCK, Format, INODE, Memory, ROOT_AT, formatted, inode_at}
+use @/superblock/{START, recovering}
+use @/volume/Volume
+
+/// Where the superblock has the first of the list, the features that only
+/// matter for writing, and the orphan file.
+const FIRST = START + 0xe8
+const FEATURES = START + 0x64
+const LIST = START + 0x280
+
+/// What the checksums of a disk in memory go on from.
+fn disk_seed() -> U32 { crc32c(NOTHING, bytes(16)) }
+
+/// `count` bytes that are not zero.
+fn filled(count: Int) -> Bytes {
+    bytes((0..count).iter().map(fn(_) { u8(7) }).to_list())
+}
+
+/// Change the fields of inode `number` on `disk`: what is next on the list, how
+/// many names it has, and its size, if it is to have another.
+fn change_inode(disk: Memory, number: Int, next: Int, links: Int, size: Option<Int>) -> Nil {
+    let at = inode_at(number)
+    var raw = disk.data[at..at + INODE]
+    raw.set_le(0x14, u32(next))
+    raw.set_le(0x1a, u16(links))
+    if let Some(end) = size {
+        raw.set_le(4, u32(end))
+    }
+    let has_sums = disk.data.u32_le(FEATURES) & 0x400 != 0
+    disk.data.set_bytes(at, if has_sums { sealed(raw, number, disk_seed()) } else { raw })
+}
+
+fn change_superblock(disk: Memory, at: Int, value: Int) -> Nil {
+    disk.data.set_le(at, u32(value))
+    disk.data = recovering(take(disk.data), START, false)
+}
+
+/// A disk that lost power while `/gone` was open, but had no name any more,
+/// and `/cut` was being cut to 1500 bytes. Nothing says so yet but the files'
+/// inodes, whose numbers these are.
+record Left {
+    disk: Memory,
+    gone: Int,
+    cut: Int,
+}
+
+fn left(format: Format) -> Result<Left, Str> {
+    let disk = formatted(format)?
+    let volume = Volume.open_to_write(disk)?
+    volume.set_time(1000)
+    let root = volume.root()?
+    var made = []
+    for name in ["gone", "cut"] {
+        let file = volume.write(volume.create(root, name)?, 0, filled(5 * BLOCK + 1))?
+        volume.set_attribute(file, "user.long", bytes(300))?
+        made.push(file.number)
+    }
+    volume.commit()?
+    // Only the folder is as it is once the name is gone.
+    let before = bytes(disk.data)
+    volume.remove(root, "gone")?
+    volume.commit()?
+    let folder = disk.data[ROOT_AT * BLOCK..(ROOT_AT + 1) * BLOCK]
+    disk.data = bytes(before)
+    disk.data.set_bytes(ROOT_AT * BLOCK, folder)
+    let (gone, cut) = (made[0], made[1])
+    change_inode(disk, number: gone, next: 0, links: 0, size: None)
+    change_inode(disk, number: cut, next: 0, links: 1, size: Some(1500))
+    Ok(Left { disk: disk, gone: gone, cut: cut })
+}
+
+/// Give the disk an orphan file that lists `numbers`, one in each block.
+fn list_in_file(disk: Memory, numbers: List<Int>) -> Result<Nil, Str> {
+    let volume = Volume.open_to_write(disk)?
+    var file = volume.create(volume.root()?, "list")?
+    for (i, number) in numbers.iter().enumerate() {
+        var block = bytes(BLOCK)
+        block.set_le(i * 8, u32(number))
+        block.set_le(BLOCK - 8, u32(0x0b10ca04))
+        // A hole before it.
+        file = volume.write(file, (2 * i + 1) * BLOCK, block)?
+    }
+    volume.commit()?
+    for i in 0..numbers.len() {
+        let at = volume.run(file, 2 * i + 1)?.start.ok_or("the list has a hole")?
+        var place = bytes(8)
+        place.set_le(0, u64(at))
+        let sum = crc32c(crc32c(file.seed, place), disk.data[at * BLOCK..at * BLOCK + BLOCK - 8])
+        disk.data.set_le((at + 1) * BLOCK - 4, sum)
+    }
+    change_superblock(disk, at: LIST, value: file.number)
+    change_superblock(disk, at: FEATURES, value: int(disk.data.u32_le(FEATURES)) | 0x10000)
+    Ok(nil)
+}
+
+/// Fail unless the disk is as it is once both files' changes are finished,
+/// when it had `free` blocks and inodes before.
+fn check_finished(disk: Memory, free: (U32, U32)) -> Result<Nil, Str> {
+    let volume = Volume.open_to_write(disk)?
+    let cut = volume.find("/cut")?.ok_or("there is no /cut")?
+    assert_eq((cut.size, cut.modified), (1500, 1000))
+    assert_eq(volume.find("/gone")?, None)
+    // 6 blocks and one of attributes, and 4 of the 6 of the other.
+    assert_eq((disk.data.u32_le(START + 0xc), disk.data.u32_le(START + 0x10)), (free.0 + 7 + 4, free.1 + 1))
+    assert_eq((disk.data.u32_le(FIRST), disk.data.u32_le(FEATURES) & 0x10000), (0, 0))
+    // What was after its end does not come back.
+    let longer = volume.truncate(cut, 3 * BLOCK)?
+    assert_eq(volume.read(longer, start: 0, count: 3 * BLOCK)?, filled(1500) + bytes(3 * BLOCK - 1500))
+    volume.abort()
+    Ok(nil)
+}
+
+fn free_on(disk: Memory) -> (U32, U32) {
+    (disk.data.u32_le(START + 0xc), disk.data.u32_le(START + 0x10))
+}
+
+test "files on the list are removed, or cut" {
+    for format in [Format.Plain, .Checked] {
+        let left = left(format)?
+        change_inode(left.disk, number: left.cut, next: left.gone, links: 1, size: Some(1500))
+        change_superblock(left.disk, at: FIRST, value: left.cut)
+        let free = free_on(left.disk)
+        check_finished(left.disk, free)?
+    }
+}
+
+test "files in the orphan file are removed, or cut" {
+    for format in [Format.Plain, .Checked] {
+        let left = left(format)?
+        list_in_file(left.disk, [left.gone, left.cut])?
+        let free = free_on(left.disk)
+        check_finished(left.disk, free)?
+        // The orphan file stays, with nothing in it.
+        let volume = Volume.open(left.disk)?
+        let file = volume.find("/list")?.ok_or("there is no /list")?
+        assert_eq(volume.read(file, start: BLOCK, count: 100)?, bytes(100))
+    }
+}
+
+test "a list that goes in a circle ends" {
+    let left = left(.Plain)?
+    change_inode(left.disk, number: left.cut, next: left.cut, links: 1, size: Some(1500))
+    change_superblock(left.disk, at: FIRST, value: left.cut)
+    let _ = Volume.open_to_write(left.disk)?
+    assert_eq(left.disk.data.u32_le(FIRST), 0)
+}
+
+test "a crash while they are removed leaves the rest for the next time" {
+    for writes in [3, 14, 25, 36, 47, 58] {
+        let left = left(.Plain)?
+        change_inode(left.disk, number: left.gone, next: left.cut, links: 0, size: None)
+        change_superblock(left.disk, at: FIRST, value: left.gone)
+        let free = free_on(left.disk)
+        left.disk.left = writes
+        let _ = Volume.open_to_write(left.disk)
+        left.disk.left = -1
+        check_finished(left.disk, free)?
+    }
+}
+
+test "files that may not change, or that are very large, are cut too" {
+    let left = left(.Plain)?
+    // It may only be added to, and its sectors are counted in blocks.
+    let flags = inode_at(left.cut) + 0x20
+    left.disk.data.set_le(flags, left.disk.data.u32_le(flags) | 0x20 | 0x40000)
+    change_inode(left.disk, number: left.cut, next: left.gone, links: 1, size: Some(1500))
+    change_superblock(left.disk, at: FIRST, value: left.cut)
+    let _ = Volume.open_to_write(left.disk)?
+    // Two blocks, and one of attributes.
+    assert_eq(left.disk.data.u32_le(inode_at(left.cut) + 0x1c), 3)
+}
+
+test "files without extents are left to e2fsck" {
+    let left = left(.Plain)?
+    for number in [left.gone, left.cut] {
+        let flags = inode_at(number) + 0x20
+        left.disk.data.set_le(flags, u32(0))
+        change_superblock(left.disk, at: FIRST, value: number)
+        let why = "the file system was removing a file of ext2 or ext3, inode {number}: let e2fsck finish that"
+        match Volume.open_to_write(left.disk) {
+            Ok(_) => assert(false, "it was opened"),
+            Err(refused) => assert_eq(refused, why),
+        }
+    }
+}
+
+test "files that cannot be on a list are damage" {
+    let damaged = "the file system is damaged: the files it was removing make no sense. Let e2fsck repair it"
+    let refused = fn(disk: Memory) {
+        match Volume.open_to_write(disk) {
+            Ok(_) => "it was opened",
+            Err(why) => why,
+        }
+    }
+    // The root folder, the journal, and one that the disk does not have.
+    for number in [2, 8, 1000] {
+        let left = left(.Plain)?
+        change_superblock(left.disk, at: FIRST, value: number)
+        assert_eq(refused(left.disk), damaged)
+        let other = formatted(.Checked)?
+        list_in_file(other, [number])?
+        assert_eq(refused(other), damaged)
+    }
+    // One that is free already.
+    let free = formatted(.Plain)?
+    change_superblock(free, at: FIRST, value: 20)
+    assert_eq(refused(free), "the file system is damaged: inode 20 is used, but is free")
+    // An orphan file that is a folder, and one whose blocks are not its own.
+    let folder = formatted(.Plain)?
+    change_superblock(folder, at: LIST, value: 2)
+    change_superblock(folder, at: FEATURES, value: int(folder.data.u32_le(FEATURES)) | 0x10000)
+    assert_eq(refused(folder), damaged)
+    for (format, at) in [(Format.Plain, BLOCK - 8), (.Checked, 0)] {
+        let left = left(format)?
+        list_in_file(left.disk, [left.gone])?
+        let volume = Volume.open(left.disk)?
+        let file = volume.find("/list")?.ok_or("there is no /list")?
+        let block = volume.run(file, 1)?.start.ok_or("the list has a hole")?
+        left.disk.data[block * BLOCK + at] ^= 1
+        let why = if format == .Plain { damaged } else { "the file system is damaged: block {block} is not as it was written" }
+        assert_eq(refused(left.disk), why)
+    }
+}

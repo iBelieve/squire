@@ -15,6 +15,12 @@ pub class Order {
     descending: List<Bool>,
 }
 
+impl Eq for Order {
+    fn eq(self, other: Order) -> Bool {
+        self.collations == other.collations && self.descending == other.descending
+    }
+}
+
 /// Less than 0 if the record in `cell` comes before one that starts with
 /// `key`, 0 if it starts with it too, or else more.
 pub fn Order.compare(self, cell: Cell, key: List<Value>) -> Result<Int, Str> {

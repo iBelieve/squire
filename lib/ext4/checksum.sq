@@ -6,6 +6,7 @@
 use @/attributes/{SUM_AT, block_sum}
 use @/directory/is_sound_folder
 use @/extents/is_sound_node
+use @/orphans/is_sound_list
 
 /// The checksum of nothing. (Unlike elsewhere, a finished one is not
 /// inverted, so another can go on from it.)
@@ -71,6 +72,9 @@ pub enum Holds {
     Entries { seed: U32 },
     /// Attributes.
     Attributes,
+    /// Files to remove, in the orphan file, whose blocks' checksums go on from
+    /// `seed`.
+    Orphans { seed: U32 },
 }
 
 /// Whether block `number`, which has `data`, is as it was written, on a file
@@ -82,6 +86,7 @@ pub fn Holds.is_sound(self, start: U32, number: Int, data: Bytes) -> Bool {
         .Extents { seed } => is_sound_node(data, seed),
         .Entries { seed } => is_sound_folder(data, seed),
         .Attributes => data.u32_le(SUM_AT) == block_sum(start, number, data),
+        .Orphans { seed } => is_sound_list(seed, number, data),
     }
 }
 
