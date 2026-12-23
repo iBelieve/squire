@@ -12,9 +12,11 @@ use crate::ast::{
     Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
     TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::front::{self, Encoded};
+use crate::export::{Carried, Exports, Interface, Kind};
+use crate::front::{self, Reader};
 use crate::layout::{self, Order};
 use crate::lexer::{Pos, SyntaxError};
+use crate::module::{Header, ModuleUse, Package, Use, interface_name};
 use crate::session::PRELUDE;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -53,47 +55,86 @@ pub fn case_shown(owner: &str, case: &str) -> String {
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
-    let (block, fakes) = parse_file(source, 1, false)?;
-    match fakes.first() {
-        Some(fake) => Err(SyntaxError {
-            line: fake.pos.line,
-            col: fake.pos.col,
-            message: NO_FAKES.into(),
+    let given = front::parse(source, 1, false)?;
+    let mut given = given.reader(source);
+    let head = given.head();
+    let wrong = |at: Pos, message: &str| {
+        Err(SyntaxError {
+            line: at.line,
+            col: at.col,
+            message: message.into(),
             incomplete: false,
-        }),
+        })
+    };
+    if let Some(line) = head.line {
+        return wrong(
+            Pos::line(line as u32),
+            "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)",
+        );
+    }
+    if let Some(block) = head.exports.interfaces.first() {
+        return wrong(Pos::line(block.line), NO_BLOCKS);
+    }
+    let (block, fakes) = given.code()?;
+    match fakes.first() {
+        Some(fake) => wrong(fake.pos, NO_FAKES),
         None => Ok(block),
     }
+}
+
+/// Parse code that this compiler wrote, from line `line` on.
+pub fn parse_at(source: &str, line: u32) -> Result<Block, SyntaxError> {
+    let given = front::parse(source, line, false)?;
+    let mut given = given.reader(source);
+    given.head();
+    Ok(given.code()?.0)
 }
 
 /// Why a program has no fakes.
 pub const NO_FAKES: &str = "a fake stands in for an interface the file uses, and this code uses none";
 
-/// Parse a file of a package, its first line being number `line` in the
-/// whole program. If others can use what it defines (`shared`), it marks
-/// that `pub`. Its `fake`s come apart from the rest of it.
-pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<Fake>), SyntaxError> {
-    let mut given = front::parse(source, line, shared)?;
-    let block = given.block();
-    let fakes = given.list(|given| Fake {
-        name: given.text(),
-        pos: given.pos(),
-        end: given.number(),
-        stmts: given.block().stmts,
-    });
-    match given.failed {
-        Some(e) => Err(e),
-        None => Ok((block, fakes)),
-    }
+/// Why a file that is no package's root has no `provide` or `interface`
+/// blocks.
+pub const NO_BLOCKS: &str = "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`";
+
+/// What a file is, uses and serves, apart from its code.
+pub struct Head {
+    pub header: Header,
+    /// The first line that says so.
+    pub line: Option<usize>,
+    /// Its `use` lines that name items of modules.
+    pub modules: Vec<ModuleUse>,
+    /// Its `provide` and `interface` blocks.
+    pub exports: Exports,
+    /// What its code asks interfaces for (and types, which look the same).
+    pub mentions: Vec<Mention>,
+    /// Whether its code, and not only that of its tests, calls `print`.
+    pub prints: bool,
+}
+
+/// `Clock.now`, `available Clock` or `requires Clock` in a file's code.
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub line: u32,
+    /// `Clock`.
+    pub of: Rc<str>,
+    /// `now`, `available` or `requires`.
+    pub name: Rc<str>,
+    /// Whether it is in a test or a fake, which are not in what the file
+    /// builds to.
+    pub tested: bool,
 }
 
 /// The functions in `source`, which [`layout::functions`] wrote for a record
 /// on line `line`.
 fn layout_functions(source: &str, line: u32) -> Result<Vec<Rc<FnDef>>, SyntaxError> {
-    let (block, _) = parse_file(source, line, false)?;
-    let functions = block.stmts.into_iter().filter_map(|stmt| match stmt.kind {
-        StmtKind::Fn(def) => Some(def),
-        _ => None,
-    });
+    let functions = parse_at(source, line)?
+        .stmts
+        .into_iter()
+        .filter_map(|stmt| match stmt.kind {
+            StmtKind::Fn(def) => Some(def),
+            _ => None,
+        });
     Ok(functions
         .map(|mut def| {
             let made = Rc::get_mut(&mut def).expect("just made");
@@ -110,7 +151,133 @@ fn layout_functions(source: &str, line: u32) -> Result<Vec<Rc<FnDef>>, SyntaxErr
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
 /// them.
-impl Encoded<'_> {
+impl Reader<'_> {
+    /// What a file is, which comes before [`Reader::code`].
+    pub fn head(&mut self) -> Head {
+        let world = self.optional(Self::named);
+        let package = self.optional(|p| Package {
+            line: p.line(),
+            name: p.string(),
+            version: p.string(),
+        });
+        let uses = self.list(Self::interface_use);
+        let modules = self.list(|p| ModuleUse {
+            line: p.line(),
+            public: p.flag(),
+            own: p.flag(),
+            path: p.list(Self::string),
+            items: p.used(),
+        });
+        let line = (world.iter().map(|w| w.pos.line as usize))
+            .chain(package.iter().map(|p| p.line))
+            .chain(uses.iter().map(|u| u.line))
+            .chain(modules.iter().map(|m| m.line))
+            .min();
+        let header = match (world, package) {
+            (Some(world), _) => Header::World(world.node.to_string()),
+            (None, Some(package)) => Header::Package(package, uses),
+            (None, None) if uses.is_empty() => Header::Program,
+            (None, None) => Header::Uses(uses),
+        };
+        Head {
+            header,
+            line,
+            modules,
+            exports: Exports {
+                interfaces: self.list(Self::interface),
+                docs: self.list(|p| (p.string(), p.string())).into_iter().collect(),
+            },
+            mentions: self.list(|p| Mention {
+                line: p.pos().line,
+                of: p.text(),
+                name: p.text(),
+                tested: p.flag(),
+            }),
+            prints: self.flag(),
+        }
+    }
+
+    /// The file's code, and its `fake`s apart from the rest of it.
+    pub fn code(&mut self) -> Result<(Block, Vec<Fake>), SyntaxError> {
+        let block = self.block();
+        let fakes = self.list(|given| Fake {
+            name: given.text(),
+            pos: given.pos(),
+            end: given.number(),
+            stmts: given.block().stmts,
+        });
+        match self.failed.take() {
+            Some(e) => Err(e),
+            None => Ok((block, fakes)),
+        }
+    }
+
+    fn string(&mut self) -> String {
+        self.text().to_string()
+    }
+
+    fn line(&mut self) -> usize {
+        self.pos().line as usize
+    }
+
+    /// Names, and what each goes by here if not itself.
+    fn used(&mut self) -> Vec<(String, Option<String>)> {
+        self.list(|p| (p.string(), p.optional(Self::string)))
+    }
+
+    fn interface_use(&mut self) -> Use {
+        Use {
+            line: self.line(),
+            optional: self.flag(),
+            package: self.string(),
+            version: self.optional(Self::string),
+            interfaces: self
+                .used()
+                .into_iter()
+                .map(|(name, alias)| (interface_name(&name), alias))
+                .collect(),
+            external_id: self.optional(Self::string),
+        }
+    }
+
+    fn interface(&mut self) -> Interface {
+        let named = |p: &mut Self| {
+            let At { pos, node } = p.named();
+            (node.to_string(), pos.line)
+        };
+        Interface {
+            line: self.pos().line,
+            name: self.string(),
+            kind: match self.number() {
+                0 => Kind::Contract,
+                1 => Kind::Provide,
+                2 => Kind::Serves(self.interface_use()),
+                kind => unknown("block", kind),
+            },
+            fns: self.list(named),
+            methods: self
+                .list(named)
+                .into_iter()
+                .map(|(full, line)| {
+                    let (of, name) = full.split_once('.').expect("a type's function");
+                    (of.to_string(), name.to_string(), line)
+                })
+                .collect(),
+            code: self.list(|p| {
+                let (full, line) = named(p);
+                let (ty, name) = full.split_once('.').expect("a type's function");
+                Carried {
+                    ty: ty.to_string(),
+                    name: name.to_string(),
+                    line,
+                    source: p.string(),
+                }
+            }),
+            types: self.list(named),
+            waits: self.list(Self::string),
+        }
+    }
+
     fn block(&mut self) -> Block {
         let mut stmts = Vec::new();
         for _ in 0..self.number() {
