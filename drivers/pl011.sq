@@ -124,7 +124,7 @@ fake Device {
         sent = sent + values
     }
 
-    fn Line.wait(self) { arrived = replace(later, []) }
+    fn Line.wait(self) { arrived = take(later) }
 }
 
 test "a read gives what is there, without the bytes that came with an error" {

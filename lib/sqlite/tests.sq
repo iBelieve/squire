@@ -152,7 +152,7 @@ fn Builder.root_of(self, rows: List<List<Value>>, start: Int) -> Bytes {
     for (i, row) in rows.iter().enumerate() {
         cells.push(self.cell(Some(i + 1), row))
         if cells.len() == 3 || i + 1 == rows.len() {
-            last = self.add(node(13, replace(cells, []), None, start: 0))
+            last = self.add(node(13, take(cells), None, start: 0))
             children.push(above(last, number(i + 1)))
         }
     }
@@ -168,7 +168,7 @@ fn Builder.index(self, rows: List<List<Value>>) -> Int {
     for (i, row) in rows.iter().enumerate() {
         let cell = self.cell(None, row)
         if i % 4 == 3 {
-            children.push(above(self.add(node(10, replace(cells, []), None, start: 0)), cell))
+            children.push(above(self.add(node(10, take(cells), None, start: 0)), cell))
         } else {
             cells.push(cell)
         }

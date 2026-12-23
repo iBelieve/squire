@@ -89,7 +89,7 @@ fake Device {
     }
 
     fn Queue.wait(self) -> Used {
-        var chain = replace(self.chain, [])
+        var chain = take(self.chain)
         let part = chain.pop()
         assert(part.device_writes, "the device fills the buffer")
         let written = min(part.len, u32(100))

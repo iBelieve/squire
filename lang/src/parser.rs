@@ -241,7 +241,7 @@ impl<'a> Reader<'a> {
 
     fn interface(&mut self) -> Interface {
         let named = |p: &mut Self| {
-            let At { pos, node } = p.named();
+            let At { pos, node, .. } = p.named();
             (node.to_string(), pos.line)
         };
         Interface {
@@ -519,7 +519,7 @@ impl<'a> Reader<'a> {
             27 => Expr::Tuple(self.list(Self::expr)),
             28 => Expr::Case(self.case()),
             29 => {
-                let At { pos, node } = self.named();
+                let At { pos, node, .. } = self.named();
                 let interface = Box::new(At::new(pos, Expr::Var(node)));
                 Expr::Method(
                     interface,

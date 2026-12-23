@@ -86,7 +86,7 @@ pub fn Query.new(select: Select, table: Table, given: Given) -> Result<Query, St
         },
         order: order,
         of_all: of_all,
-        aggregates: replace(binder.aggregates, []),
+        aggregates: binder.aggregates,
         limit: match limit {
             // Less than 0 is no limit.
             Some(n) if n < 0 => None,
@@ -310,7 +310,7 @@ pub fn Rows<F>.new(query: Query, pages: Pages<F>, turn: Turn) -> Result<Rows<F>,
         }
     }
     Ok(Rows {
-        columns: list(query.names),
+        columns: query.names,
         query: query,
         pages: pages,
         turn: turn,

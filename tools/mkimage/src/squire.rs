@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(todos(&"print(1)\n".into(), None), Vec::<u32>::new());
         let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
         assert_eq!(todos(&todo.as_str().into(), Some(&wit)), Vec::<u32>::new());
-        let unfinished = todo.replace("        Ok(list(items))\n", "        todo()\n");
+        let unfinished = todo.replace("        Ok(items)\n", "        todo()\n");
         assert_ne!(unfinished, todo);
         assert_eq!(todos(&unfinished.into(), Some(&wit)).len(), 1);
     }

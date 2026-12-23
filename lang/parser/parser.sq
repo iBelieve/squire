@@ -114,12 +114,12 @@ pub fn parse(source: Str, line: U32, shared: Bool) -> Result<File, SyntaxError> 
     parser.uses_no_contract(stmts, start)?
     Ok(File {
         header,
-        contracts: replace(parser.contracts, []),
-        docs: replace(parser.docs, []),
-        mentions: replace(parser.mentions, []),
+        contracts: parser.contracts,
+        docs: parser.docs,
+        mentions: parser.mentions,
         prints: parser.prints,
         stmts,
-        fakes: replace(parser.fakes, []),
+        fakes: parser.fakes,
     })
 }
 
@@ -690,7 +690,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         let made = self.contract_item(holds)?
         let stmt = Stmt { at: place, end: self.tokens[self.at - 1].at.line, public: false, kind: made }
         stmts.push(stmt)
-        for def in replace(self.made, []) {
+        for def in take(self.made) {
             stmts.push(Stmt { kind: .Fn(def), ..stmt })
         }
         match self.peek() {
@@ -701,10 +701,10 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
     self.in_contract = false
     let contract = Contract {
         at, name, kind,
-        fns: replace(holds.fns, []),
-        methods: replace(holds.methods, []),
-        types: replace(holds.types, []),
-        waits: replace(holds.waits, []),
+        fns: holds.fns,
+        methods: holds.methods,
+        types: holds.types,
+        waits: holds.waits,
     }
     self.contracts.push(contract)
     if word == "interface" {
@@ -959,7 +959,7 @@ fn Parser.stmts(self, end: Tok) -> Result<List<Stmt>, SyntaxError> {
         } else {
             let stmt = self.stmt()?
             stmts.push(stmt)
-            for def in replace(self.made, []) {
+            for def in take(self.made) {
                 stmts.push(Stmt { kind: .Fn(def), ..stmt })
             }
         }
@@ -1674,7 +1674,7 @@ fn Parser.claims(self, owner: Option<Str>, params: List<Param>) -> Result<Claims
     var requires: List<Stmt> = []
     var ensures: List<Stmt> = []
     // A function in a contract's condition may have its own.
-    let outer_olds = replace(self.olds, [])
+    let outer_olds = take(self.olds)
     while true {
         let ends = self.eat_word("ensures")
         if !ends && !self.eat_word("requires") {
