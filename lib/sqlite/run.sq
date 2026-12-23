@@ -1,0 +1,757 @@
+// Running a query (plan.sq): its rows, one by one.
+use @/aggregate/Tally
+use @/code/{Around, Code, Row}
+use @/file/File
+use @/pages/Pages
+use @/plan/{By, Direction, Query, Recursion, Single, Term}
+use @/room/{EACH, Room}
+use @/scan/{Level, size_of}
+use @/schema/no_table
+use @/select/Compound
+use @/value/{Value, key_of}
+use @/value/Affinity
+
+/// What a statement runs its queries with.
+pub class Run<F: File> {
+    pages: Pages<F>,
+    /// The memory left for the rows that have to be kept.
+    room: Room,
+}
+
+pub fn Run<F>.new(pages: Pages<F>) -> Run<F> {
+    Run { pages: pages, room: Room() }
+}
+
+/// What is around the expressions of a query in the one with the row `outer`.
+pub fn Run<F>.around(self, outer: Option<Row>) -> Around {
+    Around {
+        outer: outer,
+        start: fn(query, row) {
+            let feed = Feed(query, self, Some(row))?
+            Ok(fn() { feed.next() })
+        },
+        room: self.room,
+    }
+}
+
+/// A row to work out expressions for that are about no table.
+pub fn Run<F>.nowhere(self) -> Row {
+    Row { around: Some(self.around(None)), ..Row.missing(no_table()) }
+}
+
+/// Whether each of `filters` is true for `row`.
+fn all_hold(filters: List<Code>, row: Row) -> Result<Bool, Str> {
+    for code in filters {
+        if !code.holds(row, false)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Goes through the rows that a FROM and a WHERE give.
+pub class Walk<F: File> {
+    single: Single,
+    levels: List<Level<F>>,
+    /// The rows of all tables, if there is more than one. It changes with
+    /// each step.
+    row: Row,
+    /// The table whose next row is wanted; -1 at the end.
+    var at: Int,
+    var begun: Bool,
+    /// The table whose rows without a partner come now, once the others are
+    /// done.
+    var alone: Option<Int>,
+}
+
+pub fn Walk<F>.new(single: Single, run: Run<F>, outer: Option<Row>) -> Walk<F> {
+    let around = run.around(outer)
+    let levels = single.sources.iter().enumerate().map(fn(numbered) { Level(numbered.1, run, around, once: numbered.0 == 0) }).to_list()
+    let joined = if levels.len() > 1 { levels.iter().map(fn(level) { level.nothing() }).to_list() } else { [] }
+    let row = Row { joined: list(joined), around: Some(around), ..Row.missing(no_table()) }
+    Walk { single: single, levels: levels, row: row, at: 0, begun: false, alone: None }
+}
+
+/// The next row. If it is of more than one table, it is only good until the
+/// one after it: `Row.kept` is for longer.
+pub fn Walk<F>.next(self) -> Result<Option<Row>, Str> {
+    let count = self.levels.len()
+    if !self.begun {
+        self.begun = true
+        if !all_hold(self.single.once, self.row)? {
+            self.at = -1
+            return Ok(None)
+        }
+        if count == 0 {
+            self.at = -1
+            return Ok(Some(self.row))
+        }
+        self.levels[0].begin(self.row)?
+    }
+    while true {
+        if self.at < 0 && !self.next_alone()? {
+            return Ok(None)
+        }
+        let Some(row) = self.step()? else { continue }
+        if self.at == count - 1 {
+            return Ok(Some(if count == 1 { row } else { self.row }))
+        }
+        self.at += 1
+        self.levels[self.at].begin(self.row)?
+    }
+}
+
+/// The next row of the table it is at that fits; None if it went to the one
+/// before that, or if the row does not.
+fn Walk<F>.step(self) -> Result<Option<Row>, Str> {
+    let level = self.levels[self.at]
+    let source = level.source
+    let is_alone = self.alone == Some(self.at)
+    var next = level.next()?
+    if next is None {
+        // Without any that fits, there is a row without one.
+        let is_last = !is_alone && source.named.join.left && !level.fitted
+        if !is_last {
+            self.at = if is_alone { -1 } else { self.before() }
+            return Ok(None)
+        }
+        level.fitted = true
+        next = Some(level.nothing())
+        self.put(level.nothing())
+    } else if let Some(row) = next {
+        self.put(row)
+        if is_alone {
+            if !level.is_alone() {
+                return Ok(None)
+            }
+        } else {
+            let here = self.row_at(row)
+            if !all_hold(source.on, here)? {
+                return Ok(None)
+            }
+            level.note()?
+        }
+    }
+    let Some(row) = next else { return Ok(None) }
+    Ok(if all_hold(source.filters, self.row_at(row))? { Some(row) } else { None })
+}
+
+fn Walk<F>.put(self, row: Row) -> Nil {
+    if self.levels.len() > 1 {
+        self.row.joined[self.at] = row
+    }
+}
+
+fn Walk<F>.row_at(self, row: Row) -> Row {
+    if self.levels.len() > 1 { self.row } else { row }
+}
+
+/// The table to go back to when the one it is at has no more rows.
+fn Walk<F>.before(self) -> Int {
+    match self.alone {
+        // Those before that have none now.
+        Some(i) if self.at <= i => -1,
+        _ => self.at - 1,
+    }
+}
+
+/// Go on with the rows without a partner of the next table that wants them.
+/// Gives whether there is one.
+fn Walk<F>.next_alone(self) -> Result<Bool, Str> {
+    let first = match self.alone {
+        Some(i) => i + 1,
+        None => 0,
+    }
+    for i in first..self.levels.len() {
+        if self.levels[i].source.named.join.right {
+            self.alone = Some(i)
+            self.at = i
+            for k in 0..i {
+                self.row.joined[k] = self.levels[k].nothing()
+            }
+            self.levels[i].restart()?
+            return Ok(true)
+        }
+    }
+    self.alone = Some(self.levels.len())
+    Ok(false)
+}
+
+/// The row, to keep while others come.
+fn Row.kept(self) -> Row {
+    if self.joined.len() == 0 { self } else { Row { joined: list(self.joined), ..self } }
+}
+
+/// About how much memory the row takes.
+fn Row.size(self) -> Int {
+    var size = EACH * 4 + self.record.size()
+    if let Some(values) = self.values {
+        size += size_of(values)
+    }
+    for row in self.joined {
+        size += row.size()
+    }
+    size
+}
+
+/// Rows that have the same in what the query groups by.
+class Group {
+    tallies: List<Tally>,
+    /// The one that columns outside aggregates are of: the first, or the one
+    /// that the last max() or min() has chosen.
+    var shown: Row,
+    /// Whether the last row was chosen.
+    var chosen: Bool,
+    var exists: Bool,
+}
+
+/// Add what `row` has. `always` is whether some max() or min() chooses for
+/// every row, which only matters without GROUP BY.
+fn Group.add(self, row: Row, always: Bool) -> Result<Nil, Str> {
+    var chooses = false
+    for tally in self.tallies {
+        let step = tally.add(row)?
+        if !tally.of.chooses() {
+            continue
+        }
+        chooses = true
+        match step {
+            .Best => { self.chosen = true }
+            .Worse => { self.chosen = false }
+            // As in SQLite, it is as the row before it then.
+            .Again => {}
+            .Filtered => if !always { self.chosen = !self.exists },
+        }
+    }
+    if !chooses {
+        self.chosen = !self.exists
+    }
+    Ok(nil)
+}
+
+/// What one SELECT gives, before it is sorted.
+class Lines<F: File> {
+    single: Single,
+    walk: Walk<F>,
+    room: Room,
+    /// The rows there were, for DISTINCT.
+    var seen: Set<Str>,
+    /// The rows of its groups, the last first, once they were found.
+    var groups: Option<Stack<Row>>,
+}
+
+/// What is taken from its end.
+class Stack<T> { var items: List<T> }
+
+fn Lines<F>.new(single: Single, run: Run<F>, outer: Option<Row>) -> Lines<F> {
+    Lines { single: single, walk: Walk(single, run, outer), room: run.room, seen: Set(), groups: None }
+}
+
+/// The next row that it gives something for, and that.
+fn Lines<F>.next(self) -> Result<Option<(Row, List<Value>)>, Str> {
+    while let Some(row) = self.next_row()? {
+        var values = []
+        for code in self.single.outputs {
+            values.push(code.of(row)?)
+        }
+        if self.single.distinct {
+            let key = key_of(values, self.single.collations)?
+            if self.seen.contains(key) {
+                continue
+            }
+            self.room.take(key.byte_len() + EACH * 2)?
+            self.seen.insert(key)
+        }
+        return Ok(Some((row, values)))
+    }
+    Ok(None)
+}
+
+/// The next row of the FROM, or the next group's.
+fn Lines<F>.next_row(self) -> Result<Option<Row>, Str> {
+    let Some(terms) = self.single.groups else { return self.walk.next() }
+    let groups = match self.groups {
+        Some(groups) => groups,
+        None => {
+            let found = Stack { items: self.find_groups(terms)?.reverse() }
+            self.groups = Some(found)
+            found
+        }
+    }
+    while groups.items.len() > 0 {
+        let row = groups.items.pop()
+        let fits = match self.single.having {
+            Some(code) => code.holds(row, false)?,
+            None => true,
+        }
+        if fits {
+            return Ok(Some(row))
+        }
+    }
+    Ok(None)
+}
+
+/// A row for each group, in the order of `terms`.
+fn Lines<F>.find_groups(self, terms: List<Term>) -> Result<List<Row>, Str> {
+    var groups: List<Group> = []
+    var numbers: Map<Str, Int> = Map()
+    var entries: List<Entry> = []
+    let collations = terms.iter().map(fn(term) { term.how.collation }).to_list()
+    let single = self.single
+    if terms.len() == 0 {
+        // There is always one, even without rows.
+        groups.push(self.group(self.walk.row))
+        numbers.insert("", 0)
+        entries.push(Entry { row: [.Integer(0)], keys: [], size: 0 })
+    }
+    let always = terms.len() == 0 && single.aggregates.iter().any(fn(a) { a.chooses() && a.filter is None })
+    while let Some(row) = self.walk.next()? {
+        var keys = []
+        for term in terms {
+            keys.push(term.code.of(row)?)
+        }
+        let key = key_of(keys, collations)?
+        let number = match numbers.get(key) {
+            Some(n) => n,
+            None => {
+                self.room.take(key.byte_len() + size_of(keys) + EACH * (6 + 6 * single.aggregates.len()))?
+                numbers.insert(key, groups.len())
+                entries.push(Entry { row: [.Integer(groups.len())], keys, size: 0 })
+                groups.push(self.group(row))
+                groups.len() - 1
+            }
+        }
+        let group = groups[number]
+        group.add(row, always)?
+        if group.chosen {
+            self.room.give_back(if group.exists { group.shown.size() } else { 0 })
+            group.shown = row.kept()
+            self.room.take(group.shown.size())?
+        }
+        group.exists = true
+    }
+    var rows = []
+    for entry in sorted(entries, terms.iter().map(fn(term) { term.how }).to_list()) {
+        let group = groups[entry.row[0].as_int()]
+        var results = []
+        for tally in group.tallies {
+            results.push(tally.result()?)
+        }
+        rows.push(if group.exists { Row { aggregates: results, ..group.shown } } else { self.walk.without(results) })
+    }
+    Ok(rows)
+}
+
+fn Lines<F>.group(self, row: Row) -> Group {
+    let tallies = self.single.aggregates.iter().map(fn(a) { Tally(a, self.room) }).to_list()
+    Group { tallies: tallies, shown: row, chosen: false, exists: false }
+}
+
+/// The row of a query of a whole table without rows, where the aggregates
+/// gave `results`.
+fn Walk<F>.without(self, results: List<Value>) -> Row {
+    let nothing = self.levels.iter().map(fn(level) { level.nothing() }).to_list()
+    let row = if nothing.len() == 1 { nothing[0] } else { self.row }
+    Row { aggregates: results, joined: if nothing.len() > 1 { list(nothing) } else { [] }, ..row }
+}
+
+/// A row, and what it is sorted by.
+class Entry { row: List<Value>, keys: List<Value>, size: Int }
+
+/// A limit that is more than can be sorted.
+let NO_LIMIT = 1_000_000
+
+/// The first `needed` rows of `lines` by `terms`, or all if that is not less
+/// than twice `NO_LIMIT`.
+fn Lines<F>.sort(self, terms: List<Term>, needed: Int) -> Result<List<Entry>, Str> {
+    let order = terms.iter().map(fn(term) { term.how }).to_list()
+    let room = self.room
+    let all = room.left
+    var entries = []
+    while let Some((row, values)) = self.next()? {
+        var keys = []
+        for term in terms {
+            keys.push(term.code.of(row)?)
+        }
+        let size = size_of(values) + size_of(keys)
+        // Leave out those that a limit does, if there are many or they are
+        // big. Unless that makes much room, it would be too often.
+        if entries.len() > needed && (entries.len() >= needed * 2 + 1000 || size > room.left) {
+            entries = sorted(entries, order)[0..needed]
+            let kept = entries.iter().map(fn(entry) { entry.size }).sum()
+            room.give_back(all - room.left - kept)
+            if kept > all / 2 {
+                room.take(all)?
+            }
+        }
+        room.take(size)?
+        entries.push(Entry { row: values, keys: keys, size: size })
+    }
+    Ok(sorted(entries, order))
+}
+
+/// Where the rows of a query come from.
+enum Spring<F: File> {
+    /// They were all worked out: the last is the first.
+    Ready(Stack<List<Value>>),
+    /// The rows of the part `at`, and those of the parts after it.
+    Parts { lines: Lines<F>, at: Int },
+    Loop(Loop<F>),
+}
+
+/// The rows that a query gives. `next` works each out when it is asked for
+/// it, unless they have to be sorted.
+pub class Feed<F: File> {
+    query: Query,
+    run: Run<F>,
+    outer: Option<Row>,
+    var spring: Spring<F>,
+    /// Whether there is one to come: sorting only starts when one is asked for.
+    var begun: Bool,
+    /// How many rows to skip still, and how many to give, if there is a
+    /// limit.
+    var skip: Int,
+    var left: Option<Int>,
+}
+
+/// The rows of `query` in a query with the row `outer`, if it is in one.
+pub fn Feed<F>.new(query: Query, run: Run<F>, outer: Option<Row>) -> Result<Feed<F>, Str> {
+    let nowhere = run.nowhere()
+    let left = match query.limit {
+        // Less than 0 is no limit.
+        Some(code) => Some(count_of(code, nowhere)?).and_then(fn(n) { if n < 0 { None } else { Some(n) } }),
+        None => None,
+    }
+    let skip = match query.offset {
+        Some(code) => max(0, count_of(code, nowhere)?),
+        None => 0,
+    }
+    let spring: Spring<F> = match query.recursion {
+        Some(recursion) => .Loop(Loop(query, recursion, run, outer)?),
+        None => .Parts { lines: Lines(query.parts[0].1, run, outer), at: 0 },
+    }
+    Ok(Feed { query: query, run: run, outer: outer, spring: spring, begun: false, skip: skip, left: left })
+}
+
+/// The integer that a LIMIT or an OFFSET is.
+fn count_of(code: Code, nowhere: Row) -> Result<Int, Str> {
+    match code.of(nowhere)?.with_affinity(.Numeric) {
+        .Integer(n) => Ok(n),
+        _ => Err("LIMIT and OFFSET take an integer"),
+    }
+}
+
+/// The next row, or None after the last. After an error there are no more.
+pub fn Feed<F>.next(self) -> Result<Option<List<Value>>, Str> {
+    if self.left == Some(0) {
+        return Ok(None)
+    }
+    match self.after_skipped() {
+        Ok(Some(row)) => {
+            if let Some(n) = self.left {
+                self.left = Some(n - 1)
+            }
+            Ok(Some(row))
+        }
+        other => {
+            self.left = Some(0)
+            other
+        }
+    }
+}
+
+/// All rows that are left, which stay in memory.
+pub fn Feed<F>.rest(self) -> Result<List<List<Value>>, Str> {
+    var all = []
+    while let Some(values) = self.next()? {
+        self.run.room.take(size_of(values))?
+        all.push(values)
+    }
+    Ok(all)
+}
+
+fn Feed<F>.after_skipped(self) -> Result<Option<List<Value>>, Str> {
+    if !self.begun {
+        self.begun = true
+        self.prepare()?
+    }
+    while let Some(row) = self.any_next()? {
+        if self.skip == 0 {
+            return Ok(Some(row))
+        }
+        self.skip -= 1
+    }
+    Ok(None)
+}
+
+fn Feed<F>.any_next(self) -> Result<Option<List<Value>>, Str> {
+    match self.spring {
+        .Ready(rows) => Ok(if rows.items.len() == 0 { None } else { Some(rows.items.pop()) }),
+        .Loop(loop) => loop.next(),
+        .Parts { lines: first, at: start } => {
+            var lines = first
+            var i = start
+            while true {
+                if let Some((_, values)) = lines.next()? {
+                    return Ok(Some(values))
+                }
+                i += 1
+                if i == self.query.parts.len() {
+                    return Ok(None)
+                }
+                lines = Lines(self.query.parts[i].1, self.run, self.outer)
+                self.spring = .Parts { lines, at: i }
+            }
+        }
+    }
+}
+
+/// How many rows of those to be sorted can be needed: with a limit, only so
+/// many are ever given.
+fn Feed<F>.needed(self) -> Int {
+    match self.left {
+        Some(n) if n < NO_LIMIT && self.skip < NO_LIMIT => n + self.skip,
+        _ => NO_LIMIT * 2,
+    }
+}
+
+/// Sort the rows, if they have to be.
+fn Feed<F>.prepare(self) -> Result<Nil, Str> {
+    let query = self.query
+    let .Parts { lines, .. } = self.spring else { return Ok(nil) }
+    let entries = if query.parts.len() == 1 {
+        let terms = query.parts[0].1.order
+        if terms.len() == 0 {
+            return Ok(nil)
+        }
+        lines.sort(terms, self.needed())?
+    } else {
+        let is_all = query.parts.iter().skip(1).all(fn(part) { part.0 == .All })
+        if query.order.len() == 0 && (is_all || query.is_first_of_union()) {
+            return Ok(nil)
+        }
+        let sorts_again = !is_all && query.order.iter().any(fn(by) { by.explicit })
+        var order = if sorts_again { [] } else { list(query.order) }
+        if !is_all {
+            // Then it is sorted by every column, with those that are left last.
+            for (i, collation) in query.collations.iter().enumerate() {
+                if !order.iter().any(fn(by) { by.column == i }) {
+                    let how = Direction { collation, descending: false, nulls_first: true }
+                    order.push(By { column: i, how, explicit: false })
+                }
+            }
+        }
+        let all = self.combined(order)?
+        if sorts_again { sorted(all.iter().map(fn(entry) { entry.read_from(query).by(query.order) }).to_list(), directions(query.order)) } else { all }
+    }
+    self.spring = .Ready(Stack { items: entries.iter().map(fn(entry) { entry.row }).to_list().reverse() })
+    Ok(nil)
+}
+
+/// Whether only the first row of a UNION is wanted, which SQLite takes as it
+/// comes.
+fn Query.is_first_of_union(self) -> Bool {
+    if self.limit != Some(.Constant(.Integer(1))) || self.offset is Some(_) {
+        return false
+    }
+    var unions = false
+    for (how, _) in self.parts.iter().skip(1) {
+        match how {
+            .Union => { unions = true }
+            .All if !unions => {}
+            _ => { return false }
+        }
+    }
+    true
+}
+
+fn directions(order: List<By>) -> List<Direction> {
+    order.iter().map(fn(by) { by.how }).to_list()
+}
+
+/// The same row, read from `query` as from a table: that is how SQLite sorts
+/// it again.
+fn Entry.read_from(self, query: Query) -> Entry {
+    let row = self.row.iter().enumerate().map(fn(numbered) {
+        match numbered.1 {
+            .Integer(n) if query.bounds[numbered.0].affinity == Some(Affinity.Real) => Value.Real(float(n)),
+            other => other,
+        }
+    }).to_list()
+    Entry { row, ..self }
+}
+
+/// The same row, to be sorted by `order`.
+fn Entry.by(self, order: List<By>) -> Entry {
+    Entry { keys: order.iter().map(fn(by) { self.row[by.column] }).to_list(), ..self }
+}
+
+/// The rows of a compound by `order`.
+fn Feed<F>.combined(self, order: List<By>) -> Result<List<Entry>, Str> {
+    let how_all = directions(order)
+    var all: List<Entry> = []
+    for (i, (how, single)) in self.query.parts.iter().enumerate() {
+        let lines = Lines(single, self.run, self.outer)
+        var entries = []
+        while let Some((_, values)) = lines.next()? {
+            let entry = Entry { row: values, keys: [], size: size_of(values) * 2 }
+            self.run.room.take(entry.size)?
+            entries.push(entry.by(order))
+        }
+        entries = sorted(entries, how_all)
+        all = if i == 0 { entries } else { merge(a: all, b: entries, how, how_all) }
+    }
+    Ok(all)
+}
+
+/// What `how` makes of the rows `a` and `b`, which are both in `order`.
+fn merge(a: List<Entry>, b: List<Entry>, how: Compound, order: List<Direction>) -> List<Entry> {
+    var all: List<Entry> = []
+    let add = fn(entry: Entry) {
+        // Only UNION ALL has the same twice.
+        how == .All || all.len() == 0 || order_of(a: all[all.len() - 1], b: entry, order) != 0
+    }
+    var i = 0
+    var j = 0
+    while i < a.len() || j < b.len() {
+        let side = if i == a.len() { 1 } else if j == b.len() { -1 } else { order_of(a: a[i], b: b[j], order) }
+        let _is_left = side < 0 || side == 0 && (how == .All || how == .Intersect)
+        let is_given = match how {
+            .All => true,
+            .Union => side != 0,
+            .Except => side < 0,
+            .Intersect => side == 0,
+        }
+        let entry = if side <= 0 { a[i] } else { b[j] }
+        if is_given && add(entry) {
+            all.push(entry)
+        }
+        if side <= 0 { i += 1 } else { j += 1 }
+    }
+    all
+}
+
+/// The rows of a recursive query.
+class Loop<F: File> {
+    recursion: Recursion,
+    run: Run<F>,
+    outer: Option<Row>,
+    order: List<By>,
+    /// Those that wait to be looked at, from `head` on.
+    var queue: List<Entry>,
+    var head: Int,
+    var seen: Set<Str>,
+    /// Whether the last one was not yet looked for more.
+    var is_open: Bool,
+}
+
+fn Loop<F>.new(query: Query, recursion: Recursion, run: Run<F>, outer: Option<Row>) -> Result<Loop<F>, Str> {
+    let loop = Loop { recursion: recursion, run: run, outer: outer, order: query.order, queue: [], head: 0, seen: Set(), is_open: false }
+    let first = Feed(recursion.setup, run, outer)?
+    while let Some(values) = first.next()? {
+        loop.add(values)?
+    }
+    Ok(loop)
+}
+
+fn Loop<F>.add(self, values: List<Value>) -> Result<Nil, Str> {
+    let room = self.run.room
+    if self.recursion.distinct {
+        let key = key_of(values, self.recursion.bounds.iter().map(fn(b) { b.collation() }).to_list())?
+        if self.seen.contains(key) {
+            return Ok(nil)
+        }
+        room.take(key.byte_len() + EACH * 2)?
+        self.seen.insert(key)
+    }
+    let size = size_of(values)
+    room.take(size)?
+    let entry = Entry { row: values, keys: [], size }.by(self.order)
+    if self.order.len() == 0 {
+        self.queue.push(entry)
+        return Ok(nil)
+    }
+    // After those that are not after it.
+    var low = self.head
+    var high = self.queue.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if order_of(a: self.queue[middle], b: entry, directions(self.order)) <= 0 {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    self.queue.insert(low, entry)
+    Ok(nil)
+}
+
+fn Loop<F>.next(self) -> Result<Option<List<Value>>, Str> {
+    if self.is_open {
+        self.is_open = false
+        for step in self.recursion.steps {
+            let lines = Lines(step, self.run, self.outer)
+            while let Some((_, values)) = lines.next()? {
+                self.add(values)?
+            }
+        }
+    }
+    if self.head == self.queue.len() {
+        return Ok(None)
+    }
+    let entry = self.queue[self.head]
+    self.head += 1
+    self.run.room.give_back(entry.size)
+    if self.head > 1000 && self.head * 2 > self.queue.len() {
+        self.queue = self.queue[self.head..self.queue.len()]
+        self.head = 0
+    }
+    self.is_open = true
+    self.recursion.row = list(entry.row)
+    Ok(Some(entry.row))
+}
+
+/// `entries` in the order of `order`. Those that are equal stay as they are.
+fn sorted(own entries: List<Entry>, order: List<Direction>) -> List<Entry> {
+    var all = entries
+    var width = 1
+    // Runs of `width` are in order: two at a time become one.
+    while width < all.len() {
+        var merged = []
+        var start = 0
+        while start < all.len() {
+            let middle = min(start + width, all.len())
+            let end = min(middle + width, all.len())
+            var a = start
+            var b = middle
+            while a < middle || b < end {
+                if b == end || a < middle && order_of(a: all[a], b: all[b], order) <= 0 {
+                    merged.push(all[a])
+                    a += 1
+                } else {
+                    merged.push(all[b])
+                    b += 1
+                }
+            }
+            start = end
+        }
+        all = merged
+        width *= 2
+    }
+    all
+}
+
+/// Less than 0 if `a` comes before `b`, 0 if either can, or else more.
+fn order_of(a: Entry, b: Entry, order: List<Direction>) -> Int {
+    for (i, term) in order.iter().enumerate() {
+        let (x, y) = (a.keys[i], b.keys[i])
+        if x.is_null() != y.is_null() {
+            return if x.is_null() == term.nulls_first { -1 } else { 1 }
+        }
+        let sign = x.compare(y, term.collation)
+        if sign != 0 {
+            return if term.descending { -sign } else { sign }
+        }
+    }
+    0
+}

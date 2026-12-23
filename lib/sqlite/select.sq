@@ -1,0 +1,366 @@
+// The grammar of SELECT.
+use @/number/is_space
+use @/parser/{Expr, MAX_HEIGHT, Parser, too_deep}
+use @/value/same_name
+
+/// What a SELECT gives.
+pub enum Output {
+    /// `*`, or `table.*`.
+    All(Option<Str>),
+    /// An expression, the name it is given, and how it is written.
+    One { expr: Expr, name: Option<Str>, text: Str },
+}
+
+pub record Order {
+    by: Expr,
+    descending: Bool,
+    nulls_first: Bool,
+}
+
+/// What is done with the rows of two SELECTs.
+pub enum Compound { All, Union, Except, Intersect }
+
+/// A SELECT with all that is part of it.
+pub record Select {
+    with: List<Common>,
+    /// Each with what is done with its rows and those of all before it. That
+    /// means nothing for the first.
+    parts: List<(Compound, Core)>,
+    order: List<Order>,
+    limit: Option<Expr>,
+    offset: Option<Expr>,
+}
+
+/// A table of a WITH.
+pub record Common {
+    name: Str,
+    /// The names of its columns, if they are not those that it gives.
+    columns: Option<List<Str>>,
+    select: Select,
+    /// Whether it says MATERIALIZED.
+    kept: Bool,
+}
+
+/// One SELECT, or one row of VALUES.
+pub record Core {
+    distinct: Bool,
+    outputs: List<Output>,
+    from: List<From>,
+    filter: Option<Expr>,
+    group: List<Expr>,
+    having: Option<Expr>,
+}
+
+/// Something in FROM, and how it is joined to all before it.
+pub record From {
+    of: Of,
+    /// The name the query has for it.
+    alias: Option<Str>,
+    join: Join,
+    on: Option<Expr>,
+    using: Option<List<Str>>,
+}
+
+pub enum Of {
+    /// `main` is whether it says that it is of the database: then it is none
+    /// of a WITH.
+    Table { name: Str, main: Bool },
+    Select(Select),
+    /// What is in parentheses.
+    Group(List<From>),
+}
+
+/// Whether rows without a partner are kept, of all before it (`left`) and of
+/// the new one (`right`).
+pub record Join { left: Bool, right: Bool, natural: Bool }
+
+let INNER = Join { left: false, right: false, natural: false }
+
+/// All of `table`.
+pub fn Select.of_table(table: Of) -> Select {
+    Select.of_parts([], [(.All, Core.whole(table))])
+}
+
+fn Select.of_parts(with: List<Common>, parts: List<(Compound, Core)>) -> Select {
+    Select { with, parts, order: [], limit: None, offset: None }
+}
+
+/// SELECT * FROM `of`.
+fn Core.whole(of: Of) -> Core {
+    let from = From { of, alias: None, join: INNER, on: None, using: None }
+    Core { distinct: false, outputs: [.All(None)], from: [from], filter: None, group: [], having: None }
+}
+
+/// The only table it reads, if it gives that as it is.
+pub fn Select.whole_table(self) -> Option<Str> {
+    if self.parts.len() > 1 || self.with.len() > 0 || self.order.len() > 0 || self.limit is Some(_) {
+        return None
+    }
+    let core = self.parts[0].1
+    let is_all = core.outputs.len() == 1 && (core.outputs[0] is .All(None))
+    if !is_all || core.distinct || core.filter is Some(_) || core.group.len() > 0 || core.having is Some(_) || core.from.len() != 1 {
+        return None
+    }
+    match core.from[0].of {
+        .Table { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether what comes after it can be taken for a part of its FROM.
+pub fn Select.is_open(self) -> Bool {
+    let core = self.parts[self.parts.len() - 1].1
+    let ended = core.filter is Some(_) || core.group.len() > 0 || core.having is Some(_) || self.order.len() > 0 || self.limit is Some(_)
+    core.from.len() > 0 && !ended
+}
+
+/// The tables of a WITH, if one comes next.
+pub fn Parser.with(self) -> Result<List<Common>, Str> {
+    var all: List<Common> = []
+    if !self.word("WITH") {
+        return Ok(all)
+    }
+    // Any can be, if it reads itself.
+    let _ = self.word("RECURSIVE")
+    while true {
+        let name = self.name()?
+        let columns = if self.sign("(") { Some(self.names()?) } else { None }
+        self.expect_word("AS")?
+        let negated = self.word("NOT")
+        let kept = self.word("MATERIALIZED")
+        if negated && !kept {
+            return self.wrong()
+        }
+        self.expect_sign("(")?
+        self.depth += 1
+        if self.depth > MAX_HEIGHT {
+            return too_deep()
+        }
+        let select = self.select()?
+        self.depth -= 1
+        self.expect_sign(")")?
+        if all.iter().any(fn(c) { same_name(c.name, name) }) {
+            return Err("duplicate WITH table name: {name}")
+        }
+        all.push(Common { name, columns, select, kept: kept && !negated })
+        if !self.sign(",") {
+            return Ok(all)
+        }
+    }
+}
+
+pub fn Parser.select(self) -> Result<Select, Str> {
+    let with = self.with()?
+    self.select_after(with)
+}
+
+/// A SELECT after its WITH.
+pub fn Parser.select_after(self, with: List<Common>) -> Result<Select, Str> {
+    self.depth += 1
+    if self.depth > MAX_HEIGHT {
+        return too_deep()
+    }
+    var parts = []
+    var how: Compound = .All
+    var is_values = false
+    while true {
+        is_values = self.word("VALUES")
+        if is_values {
+            let rows: List<(Compound, Core)> = self.values()?.iter().map(fn(row) { (Compound.All, core_of(row)) }).to_list()
+            if parts.len() == 0 {
+                parts = list(rows)
+            } else {
+                // All of them are one part.
+                parts.push((how, Core.whole(.Select(Select.of_parts([], rows)))))
+            }
+        } else {
+            parts.push((how, self.core()?))
+        }
+        how = if self.word("UNION") {
+            if self.word("ALL") { .All } else { .Union }
+        } else if self.word("EXCEPT") {
+            .Except
+        } else if self.word("INTERSECT") {
+            .Intersect
+        } else {
+            break
+        }
+    }
+    // After VALUES, SQLite has no ORDER BY and no LIMIT.
+    if is_values {
+        self.depth -= 1
+        return Ok(Select.of_parts(with, parts))
+    }
+    var order = []
+    if self.word("ORDER") {
+        self.expect_word("BY")?
+        order.push(self.order()?)
+        while self.sign(",") {
+            order.push(self.order()?)
+        }
+    }
+    var limit = None
+    var offset = None
+    if self.word("LIMIT") {
+        limit = Some(self.expr()?)
+        if self.word("OFFSET") {
+            offset = Some(self.expr()?)
+        } else if self.sign(",") {
+            // LIMIT 5, 10 has the offset first.
+            offset = replace(limit, Some(self.expr()?))
+        }
+    }
+    self.depth -= 1
+    Ok(Select { with, parts, order, limit, offset })
+}
+
+/// A row of VALUES.
+fn core_of(row: List<Expr>) -> Core {
+    let outputs = row.iter().enumerate().map(fn(numbered) {
+        Output.One { expr: numbered.1, name: Some("column{numbered.0 + 1}"), text: "" }
+    }).to_list()
+    Core { distinct: false, outputs, from: [], filter: None, group: [], having: None }
+}
+
+fn Parser.core(self) -> Result<Core, Str> {
+    self.expect_word("SELECT")?
+    let distinct = self.word("DISTINCT")
+    if !distinct {
+        let _ = self.word("ALL")
+    }
+    var outputs = [self.output()?]
+    while self.sign(",") {
+        outputs.push(self.output()?)
+    }
+    let from = if self.word("FROM") { self.from()? } else { [] }
+    let filter = if self.word("WHERE") { Some(self.expr()?) } else { None }
+    var group = []
+    if self.word("GROUP") {
+        self.expect_word("BY")?
+        group.push(self.expr()?)
+        while self.sign(",") {
+            group.push(self.expr()?)
+        }
+    }
+    let having = if self.word("HAVING") { Some(self.expr()?) } else { None }
+    Ok(Core { distinct, outputs, from, filter, group, having })
+}
+
+fn Parser.output(self) -> Result<Output, Str> {
+    if self.sign("*") {
+        return Ok(.All(None))
+    }
+    if self.ahead(1) == .Sign(".") && self.ahead(2) == .Sign("*") {
+        let table = self.name()?
+        self.at += 2
+        return Ok(.All(Some(table)))
+    }
+    let start = self.tokens[self.at].start
+    let expr = self.expr()?
+    // With any comments before the next token, but no spaces.
+    var end = self.tokens[self.at].start
+    while is_space(self.sql.byte_at(end - 1)) {
+        end -= 1
+    }
+    let text = self.sql.byte_slice(start: start, end: end)
+    Ok(.One { expr, name: self.alias()?, text })
+}
+
+/// All that is after FROM.
+fn Parser.from(self) -> Result<List<From>, Str> {
+    var all: List<From> = []
+    var how = INNER
+    while true {
+        let first = all.len() == 0
+        let of = self.from_one()?
+        let alias = self.alias()?
+        if (of is .Table { .. }) {
+            self.not_indexed()?
+        }
+        let on = if self.word("ON") { Some(self.expr()?) } else { None }
+        let using = if on is None && self.word("USING") {
+            self.expect_sign("(")?
+            Some(self.names()?)
+        } else {
+            None
+        }
+        if first && (on is Some(_) || using is Some(_)) {
+            return Err("a JOIN clause is required before ON or USING")
+        }
+        match of {
+            // These parentheses mean nothing.
+            .Group(inside) if first && alias is None => { all = list(inside) }
+            _ => all.push(From { of, alias, join: how, on, using }),
+        }
+        let Some(next) = self.join()? else { break }
+        how = next
+    }
+    Ok(all)
+}
+
+/// The name of a table to read.
+pub fn Parser.table(self) -> Result<Of, Str> {
+    let main = self.ahead(1) == .Sign(".")
+    let name = self.name_in_main()?
+    if self.peek() == .Sign("(") {
+        return Err("{name}(..) as a table is not supported yet")
+    }
+    Ok(.Table { name, main })
+}
+
+/// A table, or what stands for one.
+fn Parser.from_one(self) -> Result<Of, Str> {
+    if !self.sign("(") {
+        return self.table()
+    }
+    self.depth += 1
+    if self.depth > MAX_HEIGHT {
+        return too_deep()
+    }
+    let of: Of = if self.is_select() { .Select(self.select()?) } else { .Group(self.from()?) }
+    self.depth -= 1
+    self.expect_sign(")")?
+    Ok(of)
+}
+
+/// The comma or the words of a join, if there is one.
+fn Parser.join(self) -> Result<Option<Join>, Str> {
+    if self.sign(",") || self.word("JOIN") {
+        return Ok(Some(INNER))
+    }
+    var words = []
+    while let .Word(word) = self.peek() {
+        if !["NATURAL", "LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS"].contains(word) {
+            break
+        }
+        words.push(word)
+        self.advance()
+    }
+    if words.len() == 0 {
+        return Ok(None)
+    }
+    self.expect_word("JOIN")?
+    let has = fn(word: Str) { words.contains(word) }
+    let left = has("LEFT") || has("FULL")
+    let right = has("RIGHT") || has("FULL")
+    let inner = has("INNER") || has("CROSS")
+    let outer = left || right
+    if words.len() > 3 || inner && (outer || has("OUTER")) || has("OUTER") && !outer {
+        return Err("unknown join type: {words.join(" ")}")
+    }
+    Ok(Some(Join { left, right, natural: has("NATURAL") }))
+}
+
+fn Parser.order(self) -> Result<Order, Str> {
+    let by = self.expr()?
+    let descending = self.descending()
+    // NULL is before all else.
+    var nulls_first = !descending
+    if self.word("NULLS") {
+        nulls_first = self.word("FIRST")
+        if !nulls_first {
+            self.expect_word("LAST")?
+        }
+    }
+    Ok(Order { by, descending, nulls_first })
+}

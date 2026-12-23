@@ -1,7 +1,8 @@
 // The grammar of the statements that change a database, and of
 // transactions.
-use @/parser/{Expr, Parser, Select, in_main}
-use @/schema/{Conflict, Index, Part, Table, read_index, read_table}
+use @/parser/{Expr, Parser, in_main}
+use @/schema/{Conflict, Index, Part, Table, read_index, read_table, read_view}
+use @/select/{Common, Select}
 use @/value/same_name
 
 pub enum Statement {
@@ -13,10 +14,11 @@ pub enum Statement {
     /// `refused` is why it can't be made, if there is not one like it yet.
     CreateTable { table: Table, unless_exists: Bool, sql: Str, refused: Option<Str> },
     CreateIndex { index: Index, on: Str, unless_exists: Bool, sql: Str, refused: Option<Str> },
-    /// Whether it is a table, and not an index.
+    CreateView { name: Str, unless_exists: Bool, sql: Str },
+    /// `kind` is `table`, `index` or `view`.
     /// There is no name if it is of a database that isn't there, which is
     /// fine with IF EXISTS.
-    Drop { table: Bool, name: Option<Str>, if_exists: Bool },
+    Drop { kind: Str, name: Option<Str>, if_exists: Bool },
     Begin,
     Commit,
     Rollback,
@@ -71,23 +73,27 @@ pub record Delete {
     filter: Option<Expr>,
 }
 
-/// The statement that comes next, up to a semicolon or the end.
-pub fn Parser.statement(self) -> Result<Statement, Str> {
+/// The statement that comes next, up to a semicolon or the end, and the
+/// tables of the WITH before it if it changes rows.
+pub fn Parser.statement(self) -> Result<(Statement, List<Common>), Str> {
     self.parameters = 0
-    self.timed = false
     self.refused = None
-    let read = self.any_statement()?
+    let with = self.with()?
+    let read = if self.is_select() {
+        Statement.Select(self.select_after(with)?)
+    } else if with.len() == 0 || self.peek() is .Word("INSERT" | "REPLACE" | "UPDATE" | "DELETE") {
+        self.any_statement()?
+    } else {
+        return self.wrong()
+    }
     match (read, self.refused) {
-        (.CreateTable { .. } | .CreateIndex { .. }, _) | (_, None) => Ok(read),
+        (.CreateTable { .. } | .CreateIndex { .. }, _) | (_, None) => Ok((read, with)),
         (_, Some(why)) => Err(why),
     }
 }
 
 fn Parser.any_statement(self) -> Result<Statement, Str> {
     let start = self.peek()
-    if start == .Word("SELECT") {
-        return Ok(.Select(self.select()?))
-    }
     self.advance()
     match start {
         .Word("INSERT") => {
@@ -130,8 +136,8 @@ fn Parser.any_statement(self) -> Result<Statement, Str> {
 }
 
 fn Parser.drop(self) -> Result<Statement, Str> {
-    let table = self.word("TABLE")
-    if !table {
+    let kind = if self.word("TABLE") { "table" } else if self.word("VIEW") { "view" } else { "index" }
+    if kind == "index" {
         self.expect_word("INDEX")?
     }
     let if_exists = self.word("IF")
@@ -140,9 +146,9 @@ fn Parser.drop(self) -> Result<Statement, Str> {
     }
     let (database, name) = self.qualified()?
     if if_exists && !same_name(database, "main") {
-        return Ok(.Drop { table, name: None, if_exists })
+        return Ok(.Drop { kind, name: None, if_exists })
     }
-    Ok(.Drop { table, name: Some(in_main(database, name)?), if_exists })
+    Ok(.Drop { kind, name: Some(in_main(database, name)?), if_exists })
 }
 
 /// Read TRANSACTION, which means nothing, and a name after it.
@@ -178,16 +184,23 @@ fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
     let rows: Rows = if self.word("DEFAULT") {
         self.expect_word("VALUES")?
         .Default
-    } else if self.word("VALUES") {
-        .Values(self.values()?)
     } else {
-        let select = self.select()?
-        // SQLite takes this for a join.
-        let is_open = select.table != None && select.filter is None && select.order.len() == 0 && select.limit is None
-        if is_open && self.peek() == .Word("ON") {
-            return self.wrong()
+        let start = self.at
+        let parameters = self.parameters
+        let values = if self.word("VALUES") { self.values()? } else { [] }
+        // They can be the first part of a query.
+        if values.len() > 0 && !(self.peek() is .Word("UNION" | "EXCEPT" | "INTERSECT" | "ORDER" | "LIMIT")) {
+            .Values(values)
+        } else {
+            self.at = start
+            self.parameters = parameters
+            let select = self.select()?
+            // SQLite takes this for a join.
+            if select.is_open() && self.peek() == .Word("ON") {
+                return self.wrong()
+            }
+            .Select(select)
         }
-        .Select(select)
     }
     var upserts: List<Upsert> = []
     while !(rows is .Default) && self.word("ON") {
@@ -201,7 +214,7 @@ fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
 }
 
 /// Read the rows after VALUES.
-fn Parser.values(self) -> Result<List<List<Expr>>, Str> {
+pub fn Parser.values(self) -> Result<List<List<Expr>>, Str> {
     var all: List<List<Expr>> = []
     while true {
         self.expect_sign("(")?
@@ -225,7 +238,7 @@ fn Parser.no_returning(self) -> Result<Nil, Str> {
 }
 
 /// Names of columns, up to the parenthesis after them.
-fn Parser.names(self) -> Result<List<Str>, Str> {
+pub fn Parser.names(self) -> Result<List<Str>, Str> {
     var names = [self.name()?]
     while self.sign(",") {
         names.push(self.name()?)
@@ -280,7 +293,7 @@ fn Parser.several(self) -> Result<List<(Str, Expr)>, Str> {
         return Ok([(names[0], self.expr()?)])
     }
     self.expect_sign("(")?
-    if self.peek() == .Word("SELECT") {
+    if self.is_select() {
         return Err("SET to what a SELECT gives is not supported yet")
     }
     let exprs = self.list()?
@@ -317,7 +330,8 @@ fn Parser.delete(self) -> Result<Delete, Str> {
 fn Parser.create(self) -> Result<Statement, Str> {
     let unique = self.word("UNIQUE")
     let table = !unique && self.word("TABLE")
-    if !table && !self.word("INDEX") {
+    let view = !unique && !table && self.word("VIEW")
+    if !table && !view && !self.word("INDEX") {
         return match self.peek() {
             .Word(word) if !unique => Err("CREATE {word} is not supported yet"),
             _ => self.wrong(),
@@ -341,6 +355,13 @@ fn Parser.create(self) -> Result<Statement, Str> {
         let read = read_table(self, name, root: 0, new: true)?
         let sql = "CREATE TABLE {self.text_between(first: first, end: self.at)}"
         return Ok(.CreateTable { table: read, unless_exists, sql, refused: self.refused })
+    }
+    if view {
+        let _ = read_view(self, name)?
+        if self.parameters > 0 {
+            return Err("parameters are not allowed in views")
+        }
+        return Ok(.CreateView { name, unless_exists, sql: "CREATE VIEW {self.text_to_next(first)}" })
     }
     let (on, index) = read_index(self, name, root: 0, unique)?
     let sql = "CREATE{if unique { " UNIQUE" } else { "" }} INDEX {self.text_to_next(first)}"

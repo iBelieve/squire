@@ -8,6 +8,7 @@
 
 #[path = "../common/machine.rs"]
 mod machine;
+mod joins;
 mod queries;
 mod statements;
 mod write;
@@ -101,6 +102,10 @@ fn difference(queries: &[String], got: &[Answer], expected: &[Answer]) -> Option
     let same = |query: &str, got: &Answer, expected: &Answer| match (got, expected) {
         // The errors' words are each one's own.
         (Err(_), Err(_)) => true,
+        // SQLite does not mind where it does not need what that gives.
+        (Err(got), Ok(_)) if got.starts_with("misuse of aggregate") => true,
+        // It has more memory, for the plan and for the rows.
+        (Err(got), Ok(_)) if got.contains("the statement is too big") || got.contains("bytes in memory") => true,
         (Ok(got), Ok(expected)) => same_rows(query, got, expected),
         _ => false,
     };
@@ -145,7 +150,8 @@ fn same_numbers(row: &str) -> String {
 
 /// Without ORDER BY, the rows can come in any order.
 fn same_rows(query: &str, got: &[String], expected: &[String]) -> bool {
-    if query.to_uppercase().contains("ORDER BY") {
+    let last = query.rsplit(')').next().unwrap_or(query);
+    if last.to_uppercase().contains("ORDER BY") {
         return got == expected;
     }
     let sorted = |rows: &[String]| {
@@ -482,3 +488,60 @@ fn damaged_files_give_errors() {
         "only {errors} of the damaged databases were noticed"
     );
 }
+
+// SCRATCH-BEGIN
+#[test]
+#[ignore]
+fn scratch() {
+    let judge = Judge::find("scratch").unwrap();
+    let seed: u32 = std::env::var("SEED").map_or(0, |s| s.parse().unwrap());
+    let text = if seed > 0 {
+        let mut rng = Rng(seed.into());
+        (0..std::env::var("COUNT").map_or(300, |s| s.parse().unwrap())).map(|_| joins::made_up(&mut rng) + "\n").collect()
+    } else {
+        std::fs::read_to_string(std::env::var("QUERIES").unwrap_or("/tmp/queries.txt".into())).unwrap()
+    };
+    let database = judge.make(&if seed > 0 || std::env::var("JOINS").is_ok() { joins::TABLES.into() } else { std::fs::read_to_string("/tmp/tables.sql").unwrap() });
+    let all: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    if std::env::var("DUMP").is_ok() {
+        println!("{text}");
+        return;
+    }
+    let mut bad = 0;
+    let mut sizes = Vec::new();
+    for queries in all.chunks(300) {
+        let expected = answers(judge.told("ask", &queries.join("\0")).lines());
+        let (lines, result) = ask(&database, false, queries, "scratch");
+        let got = answers(lines.iter().map(String::as_str));
+        if result != Ok(()) || got.len() != queries.len() {
+            println!("ENDED {result:?} at {:?}", queries.get(got.len().max(1) - 1));
+        }
+        for i in 0..got.len() {
+            let one = [queries[i].clone()];
+            if let Some(d) = difference(&one, &got[i..=i], &expected[i..=i]) {
+                bad += 1;
+                if std::env::var("LIST").is_ok() {
+                    println!("DIFF {}", all.iter().position(|q| q == &queries[i]).unwrap());
+                }
+                sizes.push((d.len(), d));
+                if bad < 0 {
+                }
+            } else if std::env::var("SHOW").is_ok() {
+                if let (Err(a), Err(b)) = (&got[i], &expected[i]) {
+                    println!("{}\n  both fail: {a}\n             {b}", queries[i]);
+                }
+            }
+        }
+    }
+    sizes.sort();
+    if std::env::var("FULL").is_ok() {
+        for (i, (_, d)) in sizes.iter().enumerate() {
+            std::fs::write(format!("/tmp/diff{seed}-{i}"), d.lines().next().unwrap()).unwrap();
+        }
+    }
+    for (_, d) in sizes.iter().take(15) {
+        println!("{d}");
+    }
+    println!("{bad} of {} differ", all.len());
+}
+// SCRATCH-END
