@@ -80,6 +80,7 @@ pub mod package;
 pub mod parser;
 pub mod purity;
 pub mod risk;
+pub mod rules;
 pub mod session;
 pub mod sqd;
 pub mod testing;

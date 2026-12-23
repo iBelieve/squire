@@ -2690,6 +2690,22 @@ fn a_package_file_is_checked() {
             "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
         ),
         (
+            "provide Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "provide Points {\n    record Span { lo: Int, hi: Int } where lo <= hi\n    fn f(s: Span) -> Int { s.lo }\n}\n",
+            "line 3: Span has a where, and what another component gives may break it",
+        ),
+        (
+            "interface Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "type Port = U16 where self != 0\nprovide Points {\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "Port is the file's own type, outside every block",
+        ),
+        (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
             "an exported function cannot be generic",
         ),

@@ -295,10 +295,37 @@ test "what is wrong with a let" {
         ("pub var x = 5", "1:5: a var is its module's to change: give others a pub function that reads or changes it"),
         ("pub let (a, b) = c", "1:5: pub goes with one name: pub let x = ..."),
         ("pub impl A for B {{}}", "1:5: an impl's methods can be called wherever the type is: it takes no pub"),
-        ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum or trait, found 5"),
+        ("pub 5", "1:5: expected what pub marks: fn, let, record, class, resource, enum, trait or type, found 5"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
         ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
     ])
+}
+
+test "types with rules" {
+    check([
+        ("record Span {{ lo: Int, hi: Int }}\n where lo <= hi && self.hi > 0", "Span lo Int hi Span.(rules) self Nil Span needs lo <= hi && self.hi > 0"),
+        ("record Pair<T> {{ a: T, b: T }} where a.len() == b.len()", "Pair T a b Pair.(rules) self Nil Pair needs a.len() == b.len() len a.len() b.len()"),
+        ("type Port = U16 where self != 0 && \"{{self}}\" != \"7\"", "Port U16 Port.new the value self Port needs self != 0 && \"{{self}}\" != \"7\" 7 Port.from Option the checked value Some None"),
+        ("class Count {{\n var n: Int = 1\n invariant n > 0,\n invariant n < 9 }}", "Count n Int Count.(rules) self Nil Count needs n > 0 Count needs n < 9"),
+        ("resource File {{ invariant: Int, invariant invariant > 0 }}", "File invariant Int File.(rules) self Nil File needs invariant > 0"),
+        ("provide T {{ class C {{ var n: Int, invariant n > 0 }}\n fn f() -> Int {{ 1 }} }}", "T f C n Int C.(rules) self Nil C needs n > 0 T.f"),
+        ("let type = 1\ntype + where", "type where"),
+    ], shared: false)
+}
+
+test "what is wrong with a type's rules" {
+    let crosses = "and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+    check_wrong([
+        ("type port = U16 where self > 0", "1:1: type names start with a capital letter: port does not"),
+        ("type Port<T> = U16 where self > 0", "1:10: a type with a where takes no type parameters"),
+        ("type Port = U16", "1:16: expected where, and what is true of every Port, like where self != 0, found the end of the input..."),
+        ("record P le {{ x: U8 at 0 }} where x > 0", "1:34: a record with a byte layout takes no where: check what P.decode gives"),
+        ("record P {{ x: Int }} where available Clock", "1:27: what is true of every P cannot depend on whether Clock is there"),
+        ("class C {{ invariant n > 0, n: Int }}", "1:28: an invariant goes after all the fields of C"),
+        ("class C {{ n: Int, invariant n > 0", "1:34: expected , or }}, found the end of the input..."),
+        ("provide T {{ record P {{ x: Int }} where x > 0 }}", "1:13: P has a where, {crosses}"),
+        ("interface T {{ type P = Int where self > 0 }}", "1:15: P has a where, {crosses}"),
+    ], shared: false)
 }
 
 test "what is wrong with a type" {

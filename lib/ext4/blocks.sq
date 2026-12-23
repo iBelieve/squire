@@ -24,6 +24,7 @@ pub class Blocks<D: Disk> {
     /// more than the bytes in it, so writes next to each other are one.
     var queued: Bytes,
     var queued_at: Int,
+    invariant queued.len() <= MAX_SECTORS * SECTOR
 }
 
 pub fn Blocks<D>.new(disk: D, size: Int, count: Int, seed: Option<U32> = None) -> Blocks<D>
@@ -139,7 +140,6 @@ pub fn Blocks<D>.forget_all(self) -> Nil {
 pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str>
     requires start >= 0 && start % SECTOR == 0
     requires data.len() % SECTOR == 0 && data.len() <= MAX_SECTORS * SECTOR
-    ensures self.queued.len() <= MAX_SECTORS * SECTOR
 {
     let full = self.queued.len() + data.len() > MAX_SECTORS * SECTOR
     if full || start != self.queued_at + self.queued.len() {

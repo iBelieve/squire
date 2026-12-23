@@ -313,7 +313,7 @@ impl Suite {
                 _ => {}
             }
         }
-        out.retain(|def| !def.layout && self.source.is_own(def.pos.line));
+        out.retain(|def| !def.layout && !def.is_check() && self.source.is_own(def.pos.line));
         out.sort_by_key(|def| def.pos);
         out
     }

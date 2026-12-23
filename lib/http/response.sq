@@ -9,7 +9,7 @@ pub record Head {
     reason: Str,
     /// Names in lower case, printable ASCII too.
     headers: List<(Str, Str)>,
-}
+} where 100 <= status && status <= 999
 
 /// The first header called `name` (lower case).
 pub fn Head.header(self, name: Str) -> Option<Str> {
@@ -59,6 +59,7 @@ pub class ResponseReader {
     var body: Bytes,
     /// Whether the server leaves the connection open, as far as is known.
     var open: Bool,
+    invariant at <= pending.len()
 }
 
 /// A reader of the response to a `method` request.

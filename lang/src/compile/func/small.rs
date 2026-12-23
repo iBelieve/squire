@@ -96,7 +96,7 @@ impl FnGen {
             return None;
         }
         let scheme = &c.checker.globals()[name].scheme;
-        let Ty::Fn(params, _, eff) = concrete_in(&scheme.ty, type_args, effs) else {
+        let Ty::Fn(params, _, eff) = concrete_in(&c.checker.plain(&scheme.ty), type_args, effs) else {
             return None;
         };
         let subst = c.body_types(name, type_args);
@@ -252,6 +252,9 @@ struct Size {
 impl Size {
     /// `def`, if it is small and holds nothing that keeps it a call.
     fn of(def: &FnDef) -> Option<Small> {
+        if def.keeps.get() {
+            return None;
+        }
         let mut s = Size::default();
         s.block(&def.body)?;
         let mut quiet = Quiet {

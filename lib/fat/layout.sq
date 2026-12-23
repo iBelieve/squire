@@ -33,7 +33,7 @@ pub record Layout {
     /// Whether the first sector says that the volume was not closed, as some
     /// systems do there and not in the table.
     unclosed: Bool,
-}
+} where bits is 12 | 16 | 32
 
 /// The first sector, up to where FAT32 differs from the others.
 record Boot le {

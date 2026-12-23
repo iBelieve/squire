@@ -98,6 +98,7 @@ pub class Slots {
     /// Only the last piece can be shorter than the others.
     places: List<Int>,
     pieces: List<Bytes>,
+    invariant places.len() == pieces.len()
 }
 
 pub fn Slots.count(self) -> Int {
