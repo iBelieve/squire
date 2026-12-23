@@ -23,6 +23,7 @@ use crate::ast::{
 use crate::check::{map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
+use crate::value::Floats;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
@@ -3346,7 +3347,18 @@ impl FnGen {
                         _ => I::I32GeS,
                     });
                 }
-                ty => return Err(format!("cannot use {op} on {ty}")),
+                ty => {
+                    self.compare(c, ty, Floats::Numbers)?;
+                    // -1, 0 or 1; or 2, for which all four are false.
+                    let (than, test) = match op {
+                        Lt => (-1, I::I32Eq),
+                        Le => (0, I::I32LeS),
+                        Gt => (1, I::I32Eq),
+                        _ => (2, I::I32LtU),
+                    };
+                    self.emit(I::I32Const(than));
+                    self.emit(test);
+                }
             },
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
@@ -3367,6 +3379,54 @@ impl FnGen {
                 let hash = helpers::hash(c, ty)?;
                 self.emit(I::Call(hash));
             }
+        }
+        Ok(())
+    }
+
+    /// Compare the two values of type `ty`, which has `Ord`, on the stack,
+    /// as `value::compare` does: -1, 0 or 1 as the first comes before, with
+    /// or after the second, or 2 if a NaN has no place.
+    pub(super) fn compare(&mut self, c: &mut Compiler, ty: &Ty, floats: Floats) -> Gen {
+        let val = c.val(ty);
+        let (val, less, more) = match ty {
+            Ty::Str => {
+                self.emit(I::Call(rt::func::str_cmp));
+                return Ok(());
+            }
+            Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
+            Ty::Int | Ty::Sized(_) => (val, I::I64LtS, I::I64GtS),
+            Ty::Char => (val, I::I32LtU, I::I32GtU),
+            Ty::Float if floats == Floats::Numbers => (val, I::F64Lt, I::F64Gt),
+            Ty::Float => (ValType::I64, I::I64LtS, I::I64GtS),
+            ty => {
+                let compare = helpers::compare(c, ty, floats)?;
+                self.emit(I::Call(compare));
+                return Ok(());
+            }
+        };
+        let (a, b) = (self.local(val), self.local(val));
+        for side in [b, a] {
+            if *ty == Ty::Float && floats == Floats::Placed {
+                self.emit(I::Call(rt::func::total_key));
+            }
+            self.emit(I::LocalSet(side));
+        }
+        for test in [more, less] {
+            self.emit(I::LocalGet(a));
+            self.emit(I::LocalGet(b));
+            self.emit(test);
+        }
+        self.emit(I::I32Sub);
+        if *ty == Ty::Float && floats == Floats::Numbers {
+            for side in [a, b] {
+                self.emit(I::LocalGet(side));
+                self.emit(I::LocalGet(side));
+                self.emit(I::F64Ne);
+            }
+            self.emit(I::I32Or);
+            self.emit(I::I32Const(1));
+            self.emit(I::I32Shl);
+            self.emit(I::I32Add);
         }
         Ok(())
     }

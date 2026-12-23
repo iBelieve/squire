@@ -10,7 +10,8 @@ use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value, float_plain, hash, quote};
+use crate::value::{Floats, Held, Value, compare, float_plain, hash, quote};
+use std::cmp::Ordering;
 
 /// A built-in function.
 ///
@@ -659,7 +660,7 @@ pub const BUILTINS: &[Builtin] = &[
         method: false,
         effect: Does::Nothing,
         compile: compiled::min,
-        doc: "min(a, b)           the smaller of two integers, Floats, Chars or Strs",
+        doc: "min(a, b)           the smaller of two ordered values, like integers, Strs or tuples of them",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
@@ -669,7 +670,7 @@ pub const BUILTINS: &[Builtin] = &[
         method: false,
         effect: Does::Nothing,
         compile: compiled::max,
-        doc: "max(a, b)           the larger of two integers, Floats, Chars or Strs",
+        doc: "max(a, b)           the larger of two ordered values, like integers, Strs or tuples of them",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
@@ -696,32 +697,22 @@ pub const BUILTINS: &[Builtin] = &[
         method: true,
         effect: Does::Nothing,
         compile: compiled::sort,
-        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats, Chars or Strs",
+        doc: "xs.sort() -> List   a sorted copy of a list of ordered values, like integers, Strs or tuples of them",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
-            match c.resolve(&item) {
-                _ if c.is_integer(&item) => Ok(args[0].clone()),
-                ty if c.is_ordered(&ty) => Ok(args[0].clone()),
-                ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| args[0].clone()),
-                Ty::Var(_) => Err("cannot tell what the list holds: add a type".into()),
-                ty => Err(format!("cannot sort {}s", c.display(&ty))),
-            }
+            c.require_order(&item, "what the list holds")?;
+            Ok(args[0].clone())
         },
-        run: |_, args| {
+        run: |interp, args| {
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
             let mut items = items.borrow().clone();
-            items.sort_by(|a, b| match (a, b) {
-                (Value::Int(a), Value::Int(b)) => a.cmp(b),
-                (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1).cmp(&b.int().map(|i| i.1)),
-                (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
-                (Value::Str(a), Value::Str(b)) => a.cmp(b),
-                (Value::Char(a), Value::Char(b)) => a.cmp(b),
-                _ => std::cmp::Ordering::Equal,
-            });
+            let mut work = 0;
+            items.sort_by(|a, b| compare(a, b, Floats::Placed, &mut work).unwrap_or(Ordering::Equal));
+            interp.charge_builtin(work)?;
             Ok(Value::list(items))
         },
     },
@@ -1488,29 +1479,15 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
 fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
     arity(args, 2)?;
     c.want(&args[1], &args[0], "the second argument")?;
-    match c.resolve(&args[0]) {
-        _ if c.is_integer(&args[0]) => Ok(args[0].clone()),
-        ty if c.is_ordered(&ty) => Ok(ty),
-        ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| ty),
-        ty => Err(format!(
-            "takes integers, Floats, Chars or Strs, not {}",
-            c.display(&ty)
-        )),
-    }
+    c.require_order(&args[0], "the type of the arguments")?;
+    Ok(args[0].clone())
 }
 
 /// The smaller (or larger) of two values of one ordered type.
 fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
     let b = args.pop().expect("two arguments");
     let a = args.pop().expect("two arguments");
-    let less = match (&a, &b) {
-        (Value::Int(x), Value::Int(y)) => x <= y,
-        (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1) <= b.int().map(|i| i.1),
-        (Value::Float(x), Value::Float(y)) => x <= y,
-        (Value::Str(x), Value::Str(y)) => x <= y,
-        (Value::Char(x), Value::Char(y)) => x <= y,
-        _ => true,
-    };
+    let less = compare(&a, &b, Floats::Numbers, &mut 0).is_some_and(Ordering::is_le);
     if less == smaller { a } else { b }
 }
 

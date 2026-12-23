@@ -6,6 +6,7 @@ use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -753,6 +754,47 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
             return Err("this value cannot be hashed".into());
         }
     })
+}
+
+/// How [`compare`] orders Floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Floats {
+    /// As numbers, like `<`: NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs
+    /// at the ends.
+    Placed,
+}
+
+/// Which of two values of one type that has `Ord` comes first: of records
+/// and tuples, by the first field or part that differs. None if that is a
+/// NaN, as [`Floats::Numbers`]. It adds the values and bytes it looked at
+/// to `work`.
+pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
+    *work += 1;
+    let mut first = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| {
+        for (a, b) in pairs {
+            match compare(a, b, floats, work) {
+                Some(Ordering::Equal) => {}
+                decided => return decided,
+            }
+        }
+        Some(Ordering::Equal)
+    };
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            *work += a.len().min(b.len());
+            Some(a.cmp(b))
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
+        (Value::Record(a), Value::Record(b)) => {
+            first(&mut a.fields.iter().zip(&b.fields).map(|((_, a), (_, b))| (a, b)))
+        }
+        _ => Some(a.int()?.1.cmp(&b.int()?.1)),
+    }
 }
 
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
