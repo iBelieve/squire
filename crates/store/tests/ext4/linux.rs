@@ -103,6 +103,11 @@ impl Judges {
     /// `work` gets. Gives the disk after it.
     fn mounted<T>(&self, disk: &[u8], options: &str, work: impl FnOnce(&Path) -> T) -> (T, Arc<Vec<u8>>) {
         let (path, at) = (self.dir.join("mounted.img"), self.dir.join("mounted"));
+        // A new file each time. Other programs, such as udev, can keep the last
+        // mount's loop device open for a moment after it: a mount of the same
+        // file would get that device, and with it what it still knows of the
+        // last disk.
+        let _ = fs::remove_file(&path);
         write_sparse(&path, disk);
         fs::create_dir_all(&at).unwrap();
         let options = format!("loop,errors=remount-ro{options}");
