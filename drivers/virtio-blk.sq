@@ -232,15 +232,14 @@ fake Device {
         let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(Header.size()))
         let at = int(head.u64_le(8)) * SECTOR
         let kind = int(head.u32_le(0))
-        if kind == READ {
-            buffers[1].write(u32(0), stored[at..at + size])
-        } else if kind == WRITE {
-            let data = buffers[1].bytes[0..size]
-            stored = stored[0..at] + data + stored[at + size..stored.len()]
-        } else if kind == FLUSH {
-            flushes += 1
-        } else {
-            return 2
+        match kind {
+            READ => buffers[1].write(u32(0), stored[at..at + size]),
+            WRITE => {
+                let data = buffers[1].bytes[0..size]
+                stored = stored[0..at] + data + stored[at + size..stored.len()]
+            }
+            FLUSH => { flushes += 1 }
+            _ => return 2,
         }
         0
     }

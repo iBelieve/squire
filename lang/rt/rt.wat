@@ -207,6 +207,7 @@
   (data $d_make "cannot make ")
   (data $d_bytes " bytes")
   (data $d_bytes_empty "pop: the Bytes are empty")
+  (data $d_pop_first "pop_first")
   (data $d_bytes_long "Bytes can hold at most 1 MiB")
   (data $d_bytes_at " bytes at ")
   (data $d_not_within " are not within the ")
@@ -487,6 +488,11 @@
 
   (func $fail_pop
     (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
+
+  ;; "{who}: the list is empty".
+  (func $fail_empty_in (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat (local.get $who) (array.new_data $bytes $d_pop (i32.const 3) (i32.const 19)))))
 
   ;; A list or string grew too long: 0 for push, 1 for joining lists, 2
   ;; for joining strings.
@@ -1475,6 +1481,24 @@
     (local.set $len (i32.sub (local.get $len) (i32.const 1)))
     (struct.set $buf $len (local.get $b) (local.get $len))
     (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $len))))
+
+  ;; `b.pop_first()`: in place, moving the other bytes down by one.
+  (func $bytes_pop_first (param $b (ref null $buf)) (result i64)
+    (local $len i32) (local $items (ref null $bytes)) (local $first i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (if (i32.eqz (local.get $len))
+      (then (throw $fail
+        (call $concat
+          (array.new_data $bytes $d_pop_first (i32.const 0) (i32.const 9))
+          (array.new_data $bytes $d_bytes_empty (i32.const 3) (i32.const 21))))))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
+    (local.set $items (struct.get $buf $items (local.get $b)))
+    (local.set $first (array.get_u $bytes (local.get $items) (i32.const 0)))
+    (local.set $len (i32.sub (local.get $len) (i32.const 1)))
+    (array.copy $bytes $bytes (local.get $items) (i32.const 0)
+      (local.get $items) (i32.const 1) (local.get $len))
+    (struct.set $buf $len (local.get $b) (local.get $len))
+    (i64.extend_i32_u (local.get $first)))
 
   ;; `b.slice(start, end)`.
   (func $bytes_slice (param $b (ref null $buf)) (param $start i64) (param $end i64) (result (ref null $buf))

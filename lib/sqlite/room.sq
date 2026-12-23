@@ -9,10 +9,17 @@ pub const EACH = 64
 
 /// The memory that is left for the rows of a query to be sorted, those that
 /// DISTINCT saw, and text that is put together.
-pub class Room { var left: Int }
+pub class Room {
+    var left: Int,
+    /// What was taken for good, in all.
+    var kept: Int,
+}
+
+/// How a room was before a query.
+pub record Mark { left: Int, kept: Int }
 
 pub fn Room.new() -> Room {
-    Room { left: ROOM }
+    Room { left: ROOM, kept: 0 }
 }
 
 pub fn Room.take(self, size: Int) -> Result<Nil, Str> {
@@ -27,6 +34,18 @@ pub fn Room.give_back(self, size: Int) {
     self.left += size
 }
 
+pub fn Room.mark(self) -> Mark { Mark { left: self.left, kept: self.kept } }
+
+/// All that was taken since `mark` stays.
+pub fn Room.keep(self, since: Mark) -> Nil {
+    self.kept = since.kept + since.left - self.left
+}
+
+/// A query is done that began at `mark`: give back what it did not keep.
+pub fn Room.leave(self, since: Mark) -> Nil {
+    self.left = since.left - (self.kept - since.kept)
+}
+
 test "there is only so much room" {
     let room = Room()
     room.take(ROOM - 1)?
@@ -34,4 +53,12 @@ test "there is only so much room" {
     room.give_back(1)
     room.take(2)?
     assert_eq(room.left, 0)
+    let other = Room()
+    let first = other.mark()
+    other.take(5)?
+    let second = other.mark()
+    other.take(10)?
+    other.keep(second)
+    other.leave(first)
+    assert_eq(other.left, ROOM - 10)
 }
