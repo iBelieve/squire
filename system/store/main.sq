@@ -28,11 +28,15 @@ use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
 use @/files/{
     Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
-    remove, rename, revert, versions, write, write_all,
+    remove, rename, revert, versions, what, write, write_all,
 }
 use @/place/{Place, Zone}
 use @/store/Store
+use @/trash/{deleted_from, restore}
 use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
+
+/// What a file is like that nothing was saved to.
+let NOTHING = FileInfo { size: 0, version: 0, unversioned: false }
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None
@@ -120,6 +124,28 @@ provide squire:storage/Files {
 
     fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
         rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
+    }
+
+    fn Folder.deleted(self) -> Result<List<Deleted>, Str> {
+        var all = []
+        for gone in deleted_from(store()?, self.place)? {
+            all.push(Deleted {
+                path: gone.path,
+                time: if gone.time == 0 { None } else { Some(u64(gone.time)) },
+                // One with a damaged list does not hide the others.
+                file: match what(store()?, gone.file) {
+                    Ok(found) => info(found).unwrap_or(NOTHING),
+                    Err(_) => NOTHING,
+                },
+            })
+        }
+        Ok(all)
+    }
+
+    fn Folder.restore(self, path: Str) -> Result<File, Str> {
+        let place = self.place.join(path)?
+        restore(store()?, place)?
+        Ok(File { place })
     }
 
     fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
@@ -287,6 +313,38 @@ test "files move, and go" {
     user.remove("papers/b")?
     user.remove("papers")?
     assert_eq(user.entries()?, [])
+}
+
+test "deleted files are listed, and come back" {
+    let user = Zones.user()?
+    drop(user.create_folder("docs")?)
+    let note = user.open_file("docs/note", create: true)?
+    let _ = note.write_all(bytes("one"))?
+    let _ = note.write_all(bytes("three"))?
+    user.open_unversioned("docs/db", create: true)?.set_size(9)?
+    user.remove("docs/db")?
+    user.remove("docs/note")?
+    user.remove("docs")?
+    let time = Some(1_800_000_000)
+    let gone = user.deleted()?
+    assert_eq(gone.len(), 2)
+    for file in [
+        Deleted { path: "docs/note", time, file: FileInfo { size: 5, version: 2, unversioned: false } },
+        Deleted { path: "docs/db", time, file: FileInfo { size: 9, version: 0, unversioned: true } },
+    ] {
+        assert(gone.contains(file), "{file.path} is not listed")
+    }
+    // The other zones do not see them.
+    assert_eq(Zones.app("notes")?.deleted()?, [])
+
+    // Its folder comes back too, and its versions.
+    let back = user.restore("docs/note")?
+    assert_eq((back.name()?, back.read_all()?, back.versions()?.len()), ("note", bytes("three"), 2))
+    assert_eq(user.open_folder("docs")?.deleted()?.iter().map(fn(file) { file.path }).to_list(), ["db"])
+    assert_eq(why(user.restore("docs/note")), "there is something named 'note' already: move it away first")
+    assert_eq(user.restore("docs/db")?.read_all()?, bytes(9))
+    assert_eq(user.open_unversioned("docs/db", create: false)?.size()?, 9)
+    assert_eq(why(user.restore("docs/other")), "no file was deleted there in the last 30 days")
 }
 
 /// The error of `result`, or "" if it is none.
