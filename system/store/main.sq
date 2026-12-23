@@ -56,7 +56,8 @@ provide squire:storage/Files {
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
         Ok(entries(store()?, self.place)?.iter().map(fn(entry) {
-            Entry { name: entry.0, file: info(entry.1) }
+            let modified = if entry.modified > 0 { Some(u64(entry.modified)) } else { None }
+            Entry { name: entry.name, modified: modified, file: info(entry.found) }
         }).to_list())
     }
 
@@ -94,8 +95,8 @@ provide squire:storage/Files {
         remove(store()?, self.place.join(path)?)
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
-        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
     }
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {

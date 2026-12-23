@@ -5,8 +5,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## ext4 in Squire (`lib/ext4`)
 
 - Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
-- Move a folder into another folder.
-- Rename over a name that exists, replacing it in one step.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
@@ -39,7 +37,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
-- Give files the time they changed. The disk says 1970 for all of them.
+- Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
+- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
 ## Language
 
@@ -67,6 +66,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
@@ -78,6 +79,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Restart the SSH server if it traps. It stays stopped now.
 - Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
-- Keep the times and permissions of copied files (`scp -p`). The store has neither.
+- Show when files changed over `sftp`, which the store knows.
+- Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
