@@ -1118,7 +1118,7 @@ pub const BUILTINS: &[Builtin] = &[
             let from = from.borrow().clone();
             let mut bytes = bytes.borrow_mut();
             let bytes = Rc::make_mut(&mut bytes);
-            let at = place(&bytes, &args[1], from.len())?;
+            let at = place(bytes, &args[1], from.len())?;
             bytes[at].copy_from_slice(&from);
             Ok(Value::Nil)
         },
@@ -1301,7 +1301,7 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
     let mut bytes = bytes.borrow_mut();
     let bytes = Rc::make_mut(&mut bytes);
     let size = width.bits() as usize / 8;
-    let at = place(&bytes, &args[1], size)?;
+    let at = place(bytes, &args[1], size)?;
     if big {
         bytes[at].copy_from_slice(&bits.to_be_bytes()[8 - size..]);
     } else {
