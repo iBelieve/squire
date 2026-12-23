@@ -83,7 +83,7 @@ use @/header/{as_interface, is_id, is_interface_name, is_item_name, is_module_na
 use @/layout/{Held, Place, functions}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
 use @/tree/{FieldValue, File, Form, Function, Generic, Header, Holds, ImplDef, Integer, InterfaceUse, ItemUse}
-use @/tree/{Maker, Mention, Method, Name, Named, Op, Package, Param, Part, Pattern, Stmt, StmtKind, TraitDef}
+use @/tree/{Maker, Mention, Method, Name, Named, Needed, Op, Package, Param, Part, Pattern, Stmt, StmtKind, TraitDef}
 use @/tree/{Type, TypeBody, TypeDef, Used}
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -673,7 +673,11 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         }
         let place = self.pos()
         let made = self.contract_item(holds)?
-        stmts.push(Stmt { at: place, end: self.tokens[self.at - 1].at.line, public: false, kind: made })
+        let stmt = Stmt { at: place, end: self.tokens[self.at - 1].at.line, public: false, kind: made }
+        stmts.push(stmt)
+        for def in replace(self.made, []) {
+            stmts.push(Stmt { kind: .Fn(def), ..stmt })
+        }
         match self.peek() {
             .Newline | .Semi | .RBrace => {}
             _ => return Err(self.unexpected("the end of the line or ;")),
@@ -1610,8 +1614,8 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
 
 /// `requires Clock, Rng`, if there: the interfaces that have to be there to
 /// call the function.
-fn Parser.requires(self) -> Result<List<Named>, SyntaxError> {
-    var needed: List<Named> = []
+fn Parser.requires(self) -> Result<List<Needed>, SyntaxError> {
+    var needed: List<Needed> = []
     if !self.eat_word("requires") {
         return Ok(needed)
     }
@@ -1621,12 +1625,12 @@ fn Parser.requires(self) -> Result<List<Named>, SyntaxError> {
             .Name(name) if is_capital(name) => name,
             _ => return Err(self.wrong("requires names interfaces that a `use optional` line names, like requires Clock")),
         }
-        if needed.iter().any(fn(n) { n.name == name }) {
+        if needed.iter().any(fn(n) { n.name.text == name }) {
             return Err(self.wrong("requires names {name} twice"))
         }
         self.at += 1
         self.mention(at, of: name, name: "requires")
-        needed.push(Named { at, name })
+        needed.push(Needed { at, name: Name.of(name) })
         if !self.eat(.Comma) {
             break
         }
@@ -1735,7 +1739,7 @@ fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_bo
     let symmetric = self.symmetric(params)?
     let requires = self.requires()?
     if requires.len() > 0 {
-        return Err(self.wrong("{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {requires[0].name} {{ ... }}"))
+        return Err(self.wrong("{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {requires[0].name.text} {{ ... }}"))
     }
     let has_body = need_body || self.is(.LBrace)
     let body = if has_body { self.block_with(params.iter().map(fn(p) { p.name }).to_list())? } else { [] }
@@ -1892,7 +1896,7 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
         .Name("available") => match self.ahead(1) {
             .Name(name) if is_capital(name) => {
                 self.at += 1
-                let interface_name = Named { at: self.pos(), name }
+                let interface_name = Needed { at: self.pos(), name: Name.of(name) }
                 self.mention(self.pos(), of: name, name: "available")
                 self.at += 1
                 return Ok(Expr { at, kind: .Available(interface_name) })

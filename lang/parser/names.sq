@@ -720,7 +720,7 @@ fn Names.function(self, def: Function, place: Place) {
     for needed in def.requires {
         // An interface, whose name is the program's; one of the file's own is
         // the checker's to refuse.
-        let _ = self.meaning(needed.name)
+        self.global(needed.name)
     }
     self.block(def.body)
     self.leave()
@@ -813,7 +813,7 @@ fn Names.expr(self, expr: Expr) {
         .Var(name) | .Argument(name) => self.value(name),
         .Available(asked) => {
             self.at = asked.at
-            let _ = self.meaning(asked.name)
+            self.global(asked.name)
         }
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),

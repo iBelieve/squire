@@ -13,7 +13,7 @@
 use @/lexer/{Token, Piece, Pos}
 use @/package/{Faked, Kind, Parsed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
-use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Op, Package, Param, Pattern}
+use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
 /// How many numbers a part of them has: fewer than the most a list holds.
@@ -507,7 +507,7 @@ fn Writer.function(self, def: Function) {
     self.names(def.symmetric)
     self.count(def.requires.len())
     for needed in def.requires {
-        self.named(needed)
+        self.needed(needed)
     }
     self.stmts(def.body)
 }
@@ -605,6 +605,11 @@ fn Writer.optional_name(self, name: Option<Named>) {
             self.named(given)
         }
     }
+}
+
+fn Writer.needed(self, given: Needed) {
+    self.pos(given.at)
+    self.name(given.name)
 }
 
 fn Writer.named(self, given: Named) {
@@ -774,7 +779,7 @@ fn Writer.expr(self, expr: Expr) {
         }
         .Available(asked) => {
             self.put(29)
-            self.named(asked)
+            self.needed(asked)
         }
     }
 }

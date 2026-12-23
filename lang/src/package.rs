@@ -1224,6 +1224,12 @@ mod tests {
             one("print(g())", a),
             "p/main.sq:1:7: no function named g; to use a module's, add `use @/a/g`"
         );
+        // Its own type is no interface, though another file's code may use one
+        // with that name.
+        let clock = "record Clock { n: Int }\npub fn go() { if available Clock { print(1) } }\npub fn tick() requires Clock { print(1) }\n";
+        let refused = errors(&[("p/main.sq", "use @/a/go\ngo()\n"), ("p/a.sq", clock)]);
+        assert!(refused[0].contains("a/Clock is not one"), "{refused:?}");
+        assert!(refused[1].contains("a/Clock is not one"), "{refused:?}");
         // A private method.
         let point = "pub record P { x: Int }\npub fn P.of(x: Int) -> P { P { x: x } }\nfn P.sq(self) -> Int { self.x * self.x }\npub fn P.norm(self) -> Int { self.sq() }\nfn P.zero() -> P { P { x: 0 } }\n";
         assert_eq!(

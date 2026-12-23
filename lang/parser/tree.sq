@@ -193,7 +193,7 @@ pub record Function {
     ret: Option<Type>,
     symmetric: List<Str>,
     /// The interfaces that have to be there to call it.
-    requires: List<Named>,
+    requires: List<Needed>,
     body: List<Stmt>,
     /// Whether its type's byte layout gives it (layout.sq).
     of_layout: Bool,
@@ -234,7 +234,7 @@ pub enum ExprKind {
     Negative(Expr),
     Await(Expr),
     /// `available Clock`: whether the interface is there.
-    Available(Named),
+    Available(Needed),
     Binary { op: Op, left: Expr, right: Expr },
     Call { callee: Expr, args: List<Arg> },
     Method { base: Expr, name: Str, args: List<Arg> },
@@ -304,6 +304,9 @@ pub record Arg { name: Option<Named>, value: Expr }
 
 /// A name in the code, and where it is.
 pub record Named { at: Pos, name: Str }
+
+/// An interface that code asks for.
+pub record Needed { at: Pos, name: Name }
 
 pub record FieldValue { name: Str, value: Expr }
 
