@@ -84,11 +84,13 @@ impl Tier {
     /// The engine configuration for code of this tier: native code for
     /// `target`, or for the host if `None`.
     ///
-    /// Winch's code reports traps by faulting (an undefined instruction
-    /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
-    /// the kernel hands such faults to Wasmtime. Cranelift's code checks
-    /// for traps and calls into Wasmtime instead, and needs nothing from
-    /// the kernel.
+    /// Native code reports traps by faulting (signals-based traps): on an
+    /// undefined instruction where a trap is, or, in Cranelift's code, by
+    /// reading through null. The kernel hands such faults to Wasmtime, and
+    /// keeps the page at address 0 unmapped. Winch cannot do without.
+    /// Cranelift could call into Wasmtime for each trap instead, but that
+    /// takes 24 bytes of code for every check, up to a third of a
+    /// component's code.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
         // Loads and stores of many of a GC array's bytes at once: what a
@@ -101,7 +103,6 @@ impl Tier {
             config.target(target)?;
         }
         if self == Tier::Baseline {
-            config.signals_based_traps(true);
             // An engine with a compiler says it compiles with Winch; one
             // without (the kernel's) says it loads Winch's code. The
             // second needs Squire's Wasmtime fork (see the root Cargo.toml).
@@ -136,6 +137,21 @@ impl Tier {
     }
 }
 
+/// Bytes of addresses for each store's GC heap: all that its references, of
+/// 32 bits, can name.
+pub const GC_HEAP_RESERVATION: u64 = 4 << 30;
+
+/// Bytes of addresses after those that stay unmapped too. An access to a
+/// field adds the field's place in its object to the reference, so it can go
+/// past the reservation; this is far more than any object's fields take.
+/// (An array's elements are checked against its end, which is a 32-bit
+/// address itself.)
+pub const GC_HEAP_GUARD: u64 = 32 << 20;
+
+/// Bytes to allocate beyond what a new linear memory needs, so that it can
+/// grow a little without moving.
+pub const LINEAR_MEMORY_SPARE: u64 = 1 << 20;
+
 /// The settings every tier shares.
 fn shared() -> Config {
     let mut config = Config::new();
@@ -169,28 +185,27 @@ fn shared() -> Config {
     // without this refuses such a component.
     config.wasm_component_model_implements(true);
 
-    // The kernel gives Wasmtime no virtual memory tricks yet, so linear
-    // memories are plain heap allocations: no address space reservation, no
-    // guard pages, explicit bounds checks, and memories that move when they
-    // grow. Without signals, Cranelift's native code raises traps by
-    // calling into Wasmtime rather than by faulting (Winch's cannot: see
-    // `Tier::config`).
-    config.signals_based_traps(false);
+    // Linear memories are plain heap allocations: no address space
+    // reservation, no guard pages, explicit bounds checks, and memories that
+    // move when they grow.
+    config.signals_based_traps(true);
     config.memory_reservation(0);
     config.memory_guard_size(0);
-    config.memory_reservation_for_growth(1 << 20);
+    config.memory_reservation_for_growth(LINEAR_MEMORY_SPARE);
     config.memory_may_move(true);
     config.memory_init_cow(false);
 
-    // A store's GC heap, the same way: a heap allocation that moves when it
-    // grows, with explicit bounds checks. (Wasmtime would copy the settings
-    // above if none of these were set, but only then.) Like a linear memory,
-    // it grows through the store's resource limiter: the limit on each
-    // memory and the shared budget apply to it too.
+    // A store's GC heap has addresses of its own: as many as its 32-bit
+    // references can name, and a guard after them, of which only what the
+    // heap has grown to is mapped (in the kernel, `gc_heap.rs`). So
+    // compiled code does not check each access against the heap's size: one
+    // past it faults. Those checks took about a third of the time of programs
+    // written in Squire. Like a linear memory, a GC heap grows through the
+    // store's resource limiter: the limit on each memory and the shared
+    // budget apply to it too.
     config.collector(COLLECTOR);
-    config.gc_heap_reservation(0);
-    config.gc_heap_guard_size(0);
-    config.gc_heap_reservation_for_growth(1 << 20);
-    config.gc_heap_may_move(true);
+    config.gc_heap_reservation(GC_HEAP_RESERVATION);
+    config.gc_heap_guard_size(GC_HEAP_GUARD);
+    config.gc_heap_may_move(false);
     config
 }

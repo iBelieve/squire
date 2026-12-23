@@ -33,10 +33,12 @@ pub struct Judges {
 /// on a CI runner, rather than one).
 pub fn write_sparse(path: &Path, image: &[u8]) {
     const BLOCK: usize = 4096;
+    // Comparing whole blocks is much quicker than looking at each byte.
+    const ZEROS: [u8; BLOCK] = [0; BLOCK];
     let mut file = std::fs::File::create(path).unwrap();
     file.set_len(image.len() as u64).unwrap();
     for (i, block) in image.chunks(BLOCK).enumerate() {
-        if block.iter().any(|&b| b != 0) {
+        if *block != ZEROS[..block.len()] {
             file.seek(SeekFrom::Start((i * BLOCK) as u64)).unwrap();
             file.write_all(block).unwrap();
         }
@@ -131,7 +133,12 @@ impl Judges {
         let mut used = BTreeMap::new();
         for folder in ["zones", "trash"] {
             for file in files_in(&out.join(folder)) {
-                for line in std::fs::read_to_string(file).unwrap().lines().skip(1) {
+                let text = std::fs::read(file).unwrap();
+                // Unversioned files use no blobs.
+                if !text.starts_with(b"squire-file ") {
+                    continue;
+                }
+                for line in String::from_utf8(text).unwrap().lines().skip(1) {
                     let hash = line.split(' ').nth(1).unwrap().to_string();
                     *used.entry(hash).or_insert(0) += 1;
                 }

@@ -901,6 +901,7 @@ mod tests {
         fn unix_time(&self) -> u64 {
             0
         }
+        fn set_unix_time(&self, _: u64) {}
     }
 
     impl Interrupt for Nothing {

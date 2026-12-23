@@ -3,7 +3,7 @@
 //! has to leave each file as it was or as it should be.
 
 use crate::common::{bytes, sum};
-use crate::{FAT12, FAT16, FAT32, KINDS, Kind, Machine, Op, Rng, Tools, fat_tools, run, tool, walk};
+use crate::{FAT12, FAT16, FAT32, KINDS, Kind, Machine, Op, Rng, Tools, fat_tools, read, run, tool, walk};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -61,6 +61,7 @@ impl Model {
                     })
                     .collect();
             }
+            "free" => {}
             other => panic!("{other}"),
         }
     }
@@ -252,6 +253,45 @@ fn it_writes_what_it_is_told() {
     }
 }
 
+/// It counts what is free once, and keeps that right through what it changes,
+/// whatever the volume says.
+#[test]
+fn it_knows_how_much_room_is_free() {
+    let Some(tools) = fat_tools("fat-free") else {
+        return;
+    };
+    for (i, kind) in KINDS.iter().enumerate() {
+        let what = kind.name;
+        let mut empty = tools.empty(kind).to_vec();
+        let wide = kind.args.contains(&"32");
+        // Where FAT32 says how many are free.
+        let info = usize::from(u16::from_le_bytes([empty[11], empty[12]])) + 488;
+        if wide {
+            assert_eq!(empty[info - 4..info], *b"rrAa", "{what}");
+            empty[info..info + 4].copy_from_slice(&7u32.to_le_bytes());
+        }
+        let mut lines = script(100 + i as u64, 60);
+        // Before the first change, in between, and after the last.
+        for at in [60, 30, 0] {
+            lines.insert(at, "free|".into());
+        }
+        let empty = Arc::new(empty);
+        let machine = change(&empty, &lines, what);
+        let printed: Vec<String> = machine
+            .printed()
+            .into_iter()
+            .filter(|line| line != "done")
+            .collect();
+        let half = change(&empty, &lines[..31], what);
+        let by_fsck = [&empty, &half.data, &machine.data].map(|disk| tools.free(disk, what));
+        assert_eq!(printed, by_fsck.map(|free| free.to_string()), "{what}");
+        let again = read(&machine.data, &["free"], what);
+        assert_eq!(again, (vec![by_fsck[2].to_string()], Ok(())), "{what}");
+        // The volume says it right now.
+        tools.check(&machine.data, what);
+    }
+}
+
 /// What it puts on a disk that others wrote, and what it leaves alone.
 #[test]
 fn it_changes_what_mtools_wrote() {
@@ -396,6 +436,51 @@ fn a_crash_leaves_a_folder_that_grows_whole() {
     crash("fat-crash-folder", &FAT16, &lines, 8);
 }
 
+/// A root folder that is full to its last slot, but for gaps that cross
+/// sectors of 16 slots. The first slot has the volume's name.
+fn full_root(name: &'static str, test: &str, bits: &'static str) {
+    let kind = Kind {
+        name,
+        kib: if bits == "12" { 1 << 10 } else { 5 << 10 },
+        args: match bits {
+            "12" => &["-F", "12", "-s", "1", "-r", "64"],
+            _ => &["-F", "16", "-s", "1", "-r", "64"],
+        },
+    };
+    let remove = |slots: std::ops::Range<u32>| slots.map(|slot| format!("remove|/F{slot}"));
+    // Names of so many slots, one of which is the file's own.
+    let name = |slots: usize| {
+        let mut name = "thirteen char".repeat(slots - 1);
+        name.truncate(255);
+        name
+    };
+    let long = |slots, seed: u32| format!("save|/{}|900|{seed}", name(slots));
+    let mut lines = vec!["time|1000000000".to_string()];
+    lines.extend((1..45).map(|slot| format!("save|/F{slot}|{}|{slot}", slot % 3 * 300)));
+    // Gaps for what the checks add, each too small for the names below.
+    for slot in [2, 5, 8, 11] {
+        lines.extend(remove(slot..slot + 2));
+    }
+    lines.extend(remove(43..45).chain(remove(14..18)).chain(remove(19..35)));
+    let made = lines.len();
+    // From before the end, slot 45, to the last slot.
+    lines.push(long(21, 1));
+    // In the middle.
+    lines.push(format!("folder|/{}", name(16)));
+    lines.push(long(4, 2));
+    crash_after(test, &kind, &lines, made, 32);
+}
+
+#[test]
+fn a_crash_leaves_a_full_root_folder_whole_on_fat12() {
+    full_root("FAT12 with a small root folder", "fat-crash-root-12", "12");
+}
+
+#[test]
+fn a_crash_leaves_a_full_root_folder_whole_on_fat16() {
+    full_root("FAT16 with a small root folder", "fat-crash-root-16", "16");
+}
+
 /// On FAT12 the entry of a folder's last cluster can be in two sectors: that
 /// of cluster 341 has 4 bits in the first one, and that of 682 has 8.
 #[test]
@@ -426,7 +511,7 @@ fn it_does_not_write_to_what_is_not_in_order() {
     for (kind, at) in [(&FAT12, 37), (&FAT16, 37), (&FAT32, 65), (&FAT16, 1027)] {
         let mut disk = tools.empty(kind).to_vec();
         disk[at] ^= if at < 512 { 1 } else { 0x80 };
-        let (_, said, _) = tools.fsck(&disk, "-n");
+        let (_, said) = tools.fsck(&disk, "-n");
         assert!(said.contains("Dirty bit is set"), "{}: {said}", kind.name);
         let mut machine = Machine::on(&Arc::new(disk));
         let result = run(&mut machine, &["change", "save|/a|0|0"], kind.name);
@@ -450,36 +535,58 @@ fn torn(disk: &mut [u8], ops: &[Op], rng: &mut Rng) {
 }
 
 /// Cut some changes short after each flush, `times` times, with any of the
-/// sectors after it written: there is what was there before the change, or after it.
+/// sectors after it written: there is what was there before the change, or
+/// after it.
 fn crash(test: &str, kind: &Kind, lines: &[String], times: usize) {
+    crash_after(test, kind, lines, 0, times);
+}
+
+/// The same for the changes from `lines[first]` on.
+fn crash_after(test: &str, kind: &Kind, lines: &[String], first: usize, times: usize) {
     let Some(tools) = fat_tools(test) else { return };
     let empty = tools.empty(kind);
     let states = states(lines);
     let machine = change(&empty, lines, kind.name);
     // How long the log was after each change.
     let done: Vec<usize> = machine.lines.iter().map(|(_, at)| *at).collect();
-    let mut rng = Rng(77);
-    let mut disk = empty.to_vec();
-    let mut from = 0;
-    while from < machine.log.len() {
-        let flush = machine.log[from..].iter().position(|op| matches!(op, Op::Flush));
-        let end = from + flush.expect("a flush at the end");
-        let now = done.iter().filter(|&&at| at <= from).count();
-        let what = format!("{}, a crash at {from} in {}", kind.name, lines[now]);
-        for _ in 0..times {
-            let mut torn_disk = disk.clone();
-            torn(&mut torn_disk, &machine.log[from..end], &mut rng);
-            tools.check_crashed(torn_disk, &states[now], &states[now + 1], &lines[now], &what);
-        }
-        for op in &machine.log[from..end] {
-            if let Op::Write(sector, data) = op {
-                let at = *sector as usize * SECTOR;
-                disk[at..at + data.len()].copy_from_slice(data);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Each thread goes through the whole log, and checks its share.
+    let share = |thread: usize| {
+        let tools = fat_tools(&format!("{test}-{thread}")).unwrap();
+        let mut disk = empty.to_vec();
+        let mut from = 0;
+        let mut crashes = 0;
+        while from < machine.log.len() {
+            let flush = machine.log[from..].iter().position(|op| matches!(op, Op::Flush));
+            let end = from + flush.expect("a flush at the end");
+            let now = done.iter().filter(|&&at| at <= from).count();
+            let what = format!("{}, a crash at {from} in {}", kind.name, lines[now]);
+            for _ in 0..if now < first { 0 } else { times } {
+                crashes += 1;
+                if crashes % threads != thread {
+                    continue;
+                }
+                let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(crashes as u64));
+                let mut torn_disk = disk.clone();
+                torn(&mut torn_disk, &machine.log[from..end], &mut rng);
+                tools.check_crashed(torn_disk, &states[now], &states[now + 1], &lines[now], &what);
             }
+            for op in &machine.log[from..end] {
+                if let Op::Write(sector, data) = op {
+                    let at = *sector as usize * SECTOR;
+                    disk[at..at + data.len()].copy_from_slice(data);
+                }
+            }
+            from = end + 1;
         }
-        from = end + 1;
-    }
-    assert!(disk == *machine.data);
+        assert!(disk == *machine.data);
+    };
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let share = &share;
+            scope.spawn(move || share(thread));
+        }
+    });
 }
 
 impl Tools {
@@ -501,8 +608,7 @@ impl Tools {
         // What there is to repair is no harm to any file, unless one has two
         // names.
         if !both {
-            let (code, said, repaired) = self.fsck(&disk, "-a");
-            assert!(code <= 1, "{what}: {said}");
+            let repaired = self.repaired(&disk, what);
             self.check(&repaired, what);
             let mut left = walk(&Arc::new(repaired), what);
             // Clusters that nothing uses become files.
@@ -518,7 +624,7 @@ impl Tools {
             assert!(!both || result.is_err(), "{what}");
         } else {
             assert_eq!(result, Ok(()), "{what}");
-            let (_, _, repaired) = self.fsck(&machine.data, "-a");
+            let repaired = self.repaired(&machine.data, what);
             let left = walk(&Arc::new(repaired), what);
             assert!(found.iter().all(|line| left.contains(line)), "{what}");
         }

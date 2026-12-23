@@ -30,6 +30,8 @@ use lang::risk::Risk;
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::mpsc::channel;
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store};
 
 /// How much a compiled test may do, in WebAssembly instructions, and
@@ -42,17 +44,73 @@ const MAX_PRINTED: usize = 16 << 20;
 const STACK: usize = 256 << 20;
 
 pub fn run(options: Options, only: Option<String>) -> ExitCode {
-    let tests = move || {
-        let mut totals = Totals::default();
-        for file in programs(&options.files)? {
-            test_file(&file, &options, only.as_deref(), &mut totals)?;
+    let tests = programs(&options.files)
+        .and_then(|files| test_files(&files, &options, only.as_deref(), |line| println!("{line}")));
+    match tests {
+        Ok(totals) => totals.finish(options.json),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
         }
-        Ok(totals.finish(options.json))
-    };
-    on_large_stack(tests).unwrap_or_else(|e: String| {
-        eprintln!("{e}");
-        ExitCode::from(2)
+    }
+}
+
+/// Test `files`, as many at once as there are processors. `show` gets the
+/// lines to print in the files' order, each as soon as those before it are
+/// there. Stops at the first file whose tests cannot run.
+fn test_files(
+    files: &[PathBuf],
+    options: &Options,
+    only: Option<&str>,
+    mut show: impl FnMut(String),
+) -> Result<Totals, String> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (lines, shown): (Vec<_>, Vec<_>) = files.iter().map(|_| channel()).unzip();
+    let work = Mutex::new(files.iter().zip(lines));
+    let next = || work.lock().expect("no panic").next();
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 0..workers.min(files.len()) {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let tests = || {
+                while let Some((file, lines)) = next() {
+                    let mut totals = Totals::default();
+                    let result = test_file(file, options, only, &mut totals, &|line| {
+                        // Nobody listens once a file before it could not run.
+                        let _ = lines.send(Shown::Line(line));
+                    });
+                    let _ = lines.send(Shown::End(result.map(|()| totals)));
+                }
+            };
+            threads.push(thread.spawn_scoped(scope, tests).expect("a thread"));
+        }
+        let mut totals = Totals::default();
+        for file in shown {
+            for part in file {
+                match part {
+                    Shown::Line(line) => show(line),
+                    Shown::End(Ok(more)) => totals.add(more),
+                    Shown::End(Err(e)) => {
+                        // Start no more files.
+                        work.lock().expect("no panic").by_ref().for_each(drop);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        for thread in threads {
+            thread.join().expect("no panic");
+        }
+        Ok(totals)
     })
+}
+
+/// What a file's tests give while they run.
+enum Shown {
+    /// A line to print.
+    Line(String),
+    /// They are done, or could not run.
+    End(Result<Totals, String>),
 }
 
 /// Run `f` where the interpreter can.
@@ -110,6 +168,14 @@ struct Totals {
 }
 
 impl Totals {
+    fn add(&mut self, more: Totals) {
+        self.passed += more.passed;
+        self.failed += more.failed;
+        self.held += more.held;
+        self.unsuited.extend(more.unsuited);
+        self.broken += more.broken;
+    }
+
     fn finish(&self, json: bool) -> ExitCode {
         if !json {
             let broken = match self.broken {
@@ -137,16 +203,22 @@ impl Totals {
     }
 }
 
-fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut Totals) -> Result<(), String> {
+/// Test one file, with `show` for each line to print.
+fn test_file(
+    path: &Path,
+    options: &Options,
+    only: Option<&str>,
+    totals: &mut Totals,
+    show: &dyn Fn(String),
+) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
     if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
         totals.broken += 1;
-        show(&source, &errors, options.json);
+        shown(&source, &errors, options.json).for_each(show);
         return Ok(());
     }
     let suite = suite(&source, &options.wit).map_err(in_file)?;
-    let failed_before = totals.failed;
     let chosen: Vec<usize> = suite
         .tests()
         .enumerate()
@@ -159,8 +231,8 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
             false => totals.failed += 1,
         }
         match options.json {
-            true => println!("{}", result.json()),
-            false => println!("{}", result.text()),
+            true => show(result.json()),
+            false => show(result.text()),
         }
     };
     if !chosen.is_empty() {
@@ -174,10 +246,10 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
     totals.held += found.held;
     totals.unsuited.extend(found.unsuited);
     // What the tests leave out says nothing if some did not run to the end.
-    if only.is_none() && totals.failed == failed_before {
+    if only.is_none() && totals.failed == 0 {
         let untested = suite.untested();
         totals.broken += usize::from(!untested.is_empty());
-        show(&source, &untested, options.json);
+        shown(&source, &untested, options.json).for_each(show);
     }
     Ok(())
 }
@@ -238,15 +310,15 @@ fn places(suite: &Suite, within: &[(String, Option<u32>)]) -> Vec<String> {
     within.iter().map(place).collect()
 }
 
-/// Print `errors`, in `source`, a line each (in JSON, with their fixes).
-pub fn show(source: &Source, errors: &[Diagnostic], json: bool) {
-    for error in errors {
+/// `errors`, in `source`, a line each to print (in JSON, with their fixes).
+pub fn shown(source: &Source, errors: &[Diagnostic], json: bool) -> impl Iterator<Item = String> {
+    errors.iter().map(move |error| {
         let (path, placed) = source.place(error);
         match json {
-            true => println!("{}", placed.json(path, source.fix(error).as_ref())),
-            false => println!("{}", placed.show(path)),
+            true => placed.json(path, source.fix(error).as_ref()),
+            false => placed.show(path),
         }
-    }
+    })
 }
 
 fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
@@ -461,6 +533,43 @@ mod tests {
         ));
         assert_eq!(shown.len(), 1, "{shown:?}");
         shown[0].clone()
+    }
+
+    /// Files run at once, but what they print comes in their order.
+    #[test]
+    fn files_are_shown_in_order() {
+        let dir = std::env::temp_dir().join(format!("squire-test-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, code: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, code).unwrap();
+            path
+        };
+        // The first takes the longest.
+        let slow = "var n = 0\nwhile n < 100000 { n += 1 }\nassert_eq(n, 1)";
+        let mut files = vec![file("slow.sq", &format!("test \"slow\" {{\n{slow}\n}}\n"))];
+        files.extend((0..9).map(|i| file(&format!("{i}.sq"), "test \"a\" { }\ntest \"b\" { }\n")));
+        let options = Options {
+            files: Vec::new(),
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let run = |files: &[PathBuf]| {
+            let mut lines = Vec::new();
+            let totals = test_files(files, &options, None, |line| lines.push(line));
+            (lines, totals.map(|t| (t.passed, t.failed, t.broken)))
+        };
+        let (lines, totals) = run(&files);
+        let missing = run(&[files[1].clone(), dir.join("missing.sq"), files[2].clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(totals, Ok((18, 1, 0)));
+        assert!(lines[0].starts_with("FAIL"), "{lines:#?}");
+        let ok = |i: usize, name| format!("ok    {}: {name}", files[i].display());
+        let rest: Vec<String> = (1..10).flat_map(|i| [ok(i, "a"), ok(i, "b")]).collect();
+        assert_eq!(lines[1..], rest);
+        // What comes before a file that cannot be read is shown.
+        assert_eq!(missing.0, [ok(1, "a"), ok(1, "b")]);
+        assert!(missing.1.is_err());
     }
 
     #[test]
