@@ -396,3 +396,10 @@ fn pick(n: Int) -> Option<Option<Color>> {
 print(pick(0), pick(1), pick(2), pick(3), pick(3) == Some(Some(.Green)), pick(2) == pick(3))
 fn yes(b: Bool) -> Result<Bool, Char> { if b { Ok(true) } else { Err('n') } }
 print(yes(true), yes(false), yes(true) == Ok(true), Some(false), Some(nil), Some('é'))
+// A loop that takes its items apart, in another.
+record Spot { x: Int, y: Int }
+for Spot { x, y } in [Spot { x: 1, y: 2 }, Spot { x: 3, y: 4 }] {
+    for (word, n) in [("a", 1), ("b", 2)] {
+        print("{word}: {x * n + y}")
+    }
+}

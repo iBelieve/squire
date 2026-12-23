@@ -1,0 +1,615 @@
+// Many names may read a list, and one may change it: what each sees.
+record Page {
+    title: Str
+    lines: List<Int>
+}
+class Book {
+    var lines: List<Int>
+    var pages: List<Page>
+}
+fn Book.all(self) -> List<Int> {
+    self.lines
+}
+fn Book.page(self, title: Str) -> Page {
+    Page { title, lines: self.lines }
+}
+let book = Book { lines: [1, 2], pages: [] }
+let before = book.all()
+let page = book.page("first")
+book.lines.push(3)
+book.lines[0] = 9
+print(before, page.lines, book.lines)
+book.pages.push(page)
+book.pages.push(Page { title: "second", ..page })
+let kept = book.pages
+book.pages.push(book.page("third"))
+print(kept.len(), book.pages.len(), book.pages[2].lines)
+var more = list(book.lines)
+more.push(4)
+print(more, book.lines)
+let taken = take(book.lines)
+book.lines.push(7)
+print(taken, book.lines)
+---
+// A list of lists: changing one of them changes no other name's.
+class Grid {
+    var rows: List<List<Int>>
+}
+fn Grid.copy(self) -> Grid {
+    Grid { rows: list(self.rows) }
+}
+fn Grid.row(self, y: Int) -> List<Int> {
+    self.rows[y]
+}
+fn Grid.all(self) -> List<List<Int>> {
+    self.rows
+}
+let grid = Grid { rows: [[1], [2]] }
+let first = grid.row(0)
+let all = grid.all()
+grid.rows[0].push(10)
+grid.rows[1][0] = 20
+print(first, all, grid.rows)
+let copy = grid.copy()
+copy.rows[0].push(11)
+grid.rows[0][0] = 0
+print(copy.rows, grid.rows)
+var row = list(grid.rows[0])
+row.push(5)
+grid.rows.push(list(row))
+grid.rows[2].push(6)
+print(grid.rows)
+---
+// Lists inside options, results, tuples and records come out as they were.
+class Cache {
+    var last: Option<List<Int>>
+    var pair: (List<Int>, Bytes)
+    var read: Result<List<Int>, Str>
+}
+fn Cache.last_or_fail(self) -> Option<List<Int>> {
+    Some(self.last?)
+}
+fn Cache.add(self) -> Result<List<Int>, Str> {
+    var xs = list(self.read?)
+    xs.push(3)
+    Ok(xs)
+}
+let cache = Cache { last: Some([1]), pair: ([2], bytes("ab")), read: Ok([4]) }
+let was = cache.last
+if let Some(xs) = cache.last {
+    var more = list(xs)
+    more.push(2)
+    cache.last = Some(more)
+}
+print(was, cache.last, cache.last_or_fail())
+print(cache.add(), cache.read)
+let (numbers, letters) = cache.pair
+var upper = bytes(letters)
+upper[0] = 65
+var grown = list(numbers)
+grown.push(3)
+print(cache.pair, upper, grown)
+var slot = Some([1, 2])
+let old = slot
+match take(slot) {
+    Some(xs) => {
+        var mine = list(xs)
+        mine.push(3)
+        slot = Some(mine)
+    },
+    None => print("none"),
+}
+print(old, slot)
+---
+// An own parameter has a list of its own, whoever else has the items.
+fn sorted_with(own xs: List<Int>, x: Int) -> List<Int> {
+    xs.push(x)
+    xs.sort()
+}
+var xs = [3, 1]
+let shown = xs
+print(shown)
+let sorted = sorted_with(list(xs), x: 2)
+xs.push(0)
+print(sorted, xs)
+fn both(xs: List<Int>) -> (List<Int>, List<Int>) {
+    var ys = list(xs)
+    ys.push(100)
+    (xs, ys)
+}
+let (a, b) = both(xs)
+let _ = xs.pop()
+print(a, b, xs)
+---
+// Maps and sets too.
+class Index {
+    var by_name: Map<Str, List<Int>>
+    var seen: Set<Int>
+}
+fn Index.names(self) -> Map<Str, List<Int>> {
+    self.by_name
+}
+let index = Index { by_name: Map(), seen: Set() }
+index.by_name["a"] = [1]
+index.seen.insert(1)
+let names = index.names()
+let seen = index.seen
+index.by_name["a"].push(2)
+index.by_name["b"] = [3]
+index.seen.insert(2)
+print(names, seen)
+print(index.by_name, index.seen)
+let found = index.by_name.get("a")
+index.by_name["a"].push(5)
+print(found, index.by_name.get("a"))
+let copy = index.by_name.copy()
+index.by_name["b"].push(6)
+print(copy, index.by_name)
+let emptied = take(index.by_name)
+print(emptied.len(), index.by_name.len())
+---
+// A tree's lists, taken out by a pattern.
+enum Tree {
+    Leaf(List<Int>)
+    Node(List<Tree>)
+}
+fn Tree.numbers(self) -> List<Int> {
+    match self {
+        .Leaf(xs) => xs,
+        .Node(trees) => {
+            var out = []
+            for tree in trees {
+                for x in tree.numbers() {
+                    out.push(x)
+                }
+            }
+            out
+        },
+    }
+}
+let leaf = Tree.Leaf([1, 2])
+let tree = Tree.Node([leaf, .Leaf([3])])
+var numbers = leaf.numbers()
+numbers.push(9)
+var all = tree.numbers()
+all[0] = 5
+print(numbers, all, tree)
+---
+// Generic functions and types pass lists on as they are.
+record Box<T> {
+    value: T
+}
+class Cell<T> {
+    var value: T
+}
+fn same<T>(x: T) -> T {
+    x
+}
+fn Cell<T>.get(self) -> T {
+    self.value
+}
+fn twice<T>(x: T) -> List<T> {
+    [x, x]
+}
+let cell = Cell { value: [1] }
+let got = cell.get()
+let box = Box { value: cell.get() }
+cell.value.push(2)
+print(got, box, cell.value)
+var pair = twice(cell.value)
+pair[0].push(3)
+print(pair, cell.value)
+var again = same(pair)
+again[1].push(4)
+print(pair, again)
+---
+// Functions that keep a list, and change it.
+fn counter() -> (fn(Int), fn() -> List<Int>) {
+    var xs = []
+    (fn(x: Int) { xs.push(x) }, fn() -> List<Int> { xs })
+}
+let (add, get) = counter()
+add(1)
+let one = get()
+add(2)
+print(one, get())
+---
+// A name in a loop keeps what the list was.
+fn run() {
+    var row = [0]
+    var rows = []
+    var seen = []
+    for i in 0..3 {
+        row.push(i)
+        rows.push(list(row))
+        let now = rows[i]
+        seen.push(now.len())
+        rows[i].push(-1)
+    }
+    print(row, rows, seen)
+    var line = []
+    var lines = []
+    for x in 0..5 {
+        line.push(x)
+        if line.len() == 2 {
+            lines.push(line)
+            line = []
+        }
+    }
+    lines.push(line)
+    print(lines)
+}
+run()
+---
+// Bytes, and what goes on being changed after a copy was read.
+class Buffer {
+    var raw: Bytes
+}
+fn Buffer.view(self) -> Bytes {
+    self.raw
+}
+fn Buffer.fill(self, x: U8) {
+    for i in 0..self.raw.len() {
+        self.raw[i] = x
+    }
+}
+let buffer = Buffer { raw: bytes(3) }
+let zeros = buffer.view()
+buffer.fill(1)
+let ones = buffer.view()
+buffer.raw.set_be(0, u16(515))
+buffer.raw.push(4)
+print(zeros, ones, buffer.raw)
+print(take(buffer.raw), buffer.raw)
+---
+// A Stream's items, and a list it goes on changing.
+fn growing() -> Stream<List<Int>, Str> {
+    var xs = []
+    for i in 0..3 {
+        xs.push(i)
+        yield list(xs)
+    }
+    let last = xs
+    yield last
+    yield last
+}
+class Kept {
+    var items: List<List<Int>>
+}
+fn read(kept: Kept) -> Result<Nil, Str> {
+    for await xs in growing() {
+        var more = list(xs?)
+        more.push(9)
+        kept.items.push(more)
+        kept.items[0].push(7)
+    }
+    Ok(nil)
+}
+let kept = Kept { items: [] }
+print(await read(kept), kept.items)
+---
+// insert, set_bytes and x[i] op= leave another name's list as it was.
+class Both {
+    var xs: List<Int>
+    var raw: Bytes
+}
+let both = Both { xs: [1, 2], raw: bytes("abcd") }
+let (xs, raw) = (both.xs, both.raw)
+both.xs.insert(1, 7)
+both.raw.set_bytes(1, bytes("XY"))
+print(xs, both.xs, raw.utf8(), both.raw.utf8())
+let (more, rest) = (both.xs, both.raw)
+both.xs[0] += 5
+both.raw[0] += 1
+both.xs.insert(3, 9)
+print(more, both.xs, rest.utf8(), both.raw.utf8())
+---
+// A name for a part of a value, and the value taken apart after it.
+class Holder {
+    var pair: (List<Int>, Int)
+    var opt: Option<List<Int>>
+    var pairs: List<(List<Int>, Int)>
+}
+record Named { items: List<Int>, n: Int }
+fn main() {
+    var out = []
+    let t = ([1], 1)
+    let a = t.0
+    let (b, n) = t
+    out.push(b)
+    out[0].push(9)
+    print(a, out, n)
+    let named = Named { items: [2], n: 2 }
+    let c = named.items
+    match named { Named { items, .. } => out.push(items) }
+    out[1].push(9)
+    print(c, out)
+    let h = Holder { pair: ([3], 3), opt: Some([4]), pairs: [([5], 5)] }
+    let d = h.pair.0
+    let (e, _) = replace(h.pair, ([], 0))
+    out.push(e)
+    out[2].push(9)
+    print(d, out)
+    match h.opt {
+        Some(xs) => {
+            match take(h.opt) {
+                Some(ys) => out.push(ys)
+                None => {}
+            }
+            out[3].push(9)
+            print(xs, out, h.opt)
+        }
+        None => {}
+    }
+    match h.pairs[0] {
+        (xs, _) => {
+            let (ys, _) = h.pairs.pop()
+            out.push(ys)
+            out[4].push(9)
+            print(xs, out)
+        }
+    }
+    let u = (([6], 6), 6)
+    match u.0 {
+        (xs, _) => {
+            let ((ys, _), _) = u
+            out.push(ys)
+            out[5].push(9)
+            print(xs, out)
+        }
+    }
+}
+main()
+---
+// What the change needs keeps the outer list as it was before it.
+class Grid { var rows: List<List<Int>>, var by_name: Map<Str, List<Int>> }
+record Shown { all: List<List<Int>>, names: Map<Str, List<Int>> }
+class Seen { var last: Option<Shown> }
+fn Seen.see(self, grid: Grid) -> Int {
+    self.last = Some(Shown { all: grid.rows, names: grid.by_name })
+    0
+}
+let grid = Grid { rows: [[1], [2]], by_name: Map.from([("a", [1])].iter()) }
+let seen = Seen { last: None }
+grid.rows[0].push(seen.see(grid))
+print(seen.last, grid.rows)
+grid.rows[0].insert(0, seen.see(grid))
+print(seen.last, grid.rows)
+grid.rows[0][0] = 5 + seen.see(grid)
+print(seen.last, grid.rows)
+grid.rows[0][0] += 1 + seen.see(grid)
+print(seen.last, grid.rows)
+grid.rows[seen.see(grid)].push(7)
+print(seen.last, grid.rows)
+grid.rows[1][seen.see(grid)] = 8
+print(seen.last, grid.rows)
+grid.by_name["a"].push(seen.see(grid))
+print(seen.last, grid.by_name)
+print(grid.rows[seen.see(grid)].pop(), seen.last, grid.rows)
+var deep = [[[1]]]
+var old: List<List<List<Int>>> = []
+fn index_of(i: Int) -> Int { i }
+deep[index_of(0)][index_of(0)][index_of(0)] = 3
+deep[index_of(0)][index_of(0)].push(index_of(4))
+print(deep, old)
+---
+// While another task changes the same list.
+class Grid { var rows: List<List<Int>> }
+record Shown { all: List<List<Int>> }
+class Seen { var last: Option<Shown> }
+fn see(seen: Seen, grid: Grid) -> Int {
+    seen.last = Some(Shown { all: grid.rows })
+    await yield_now()
+    0
+}
+fn add(seen: Seen, grid: Grid) {
+    grid.rows[await see(seen, grid)].push(await see(seen, grid))
+    print(seen.last, grid.rows)
+}
+let grid = Grid { rows: [[1], [2]] }
+let seen = Seen { last: None }
+await at_once([fn() { await add(seen, grid) }, fn() { await add(seen, grid) }])
+print(grid.rows)
+---
+// An object made from another has lists of its own.
+class Lines { var lines: List<Int>, var raw: Bytes, var n: Int }
+let first = Lines { lines: [1], raw: bytes("a"), n: 1 }
+let second = Lines { n: 2, ..first }
+second.lines.push(5)
+second.raw.push(98)
+print(first.lines, second.lines, first.raw, second.raw)
+---
+// A loop sees an item as it is when its round begins.
+class Grid { var rows: List<List<Int>> }
+fn Grid.all(self) -> List<List<Int>> { self.rows }
+fn Grid.grow(self) { self.rows[2].push(10) }
+let grid = Grid { rows: [[1], [2], [3]] }
+for row in grid.rows {
+    let all = grid.all()
+    grid.grow()
+    print(row, all)
+}
+for row in grid.rows.iter() {
+    let all = grid.all()
+    grid.grow()
+    print(row, all)
+}
+for row in grid.rows {
+    grid.grow()
+    print(row)
+}
+---
+// A list in an object a call gives changes there.
+class Shelf { var items: List<Int>, var rows: List<List<Int>>, var by_name: Map<Str, Int> }
+fn pick(shelf: Shelf) -> Shelf { shelf }
+let shelf = Shelf { items: [1], rows: [[1]], by_name: Map() }
+pick(shelf).items.push(2)
+pick(shelf).items[0] = 7
+pick(shelf).rows[0].push(3)
+pick(shelf).by_name["a"] = 1
+pick(shelf).by_name.insert("b", 2)
+print(shelf.items, shelf.rows, shelf.by_name)
+---
+// A new list in the same place: the old name still has the old one.
+class Shelf { var items: List<Int> }
+record Row { items: List<Int> }
+fn Shelf.swap(self) -> List<Int> {
+    let old = self.items
+    self.items = []
+    self.items.push(1)
+    old
+}
+fn main() {
+    var line = [1]
+    line.push(2)
+    let first = line
+    line = []
+    line.push(3)
+    print(first, line)
+    let row = Row { items: line }
+    print(take(line))
+    line.push(4)
+    print(row, line)
+    let shelf = Shelf { items: [5] }
+    print(shelf.swap(), shelf.items)
+    let kept = shelf.items
+    let was = replace(shelf.items, [6])
+    shelf.items.push(7)
+    print(kept, was, shelf.items)
+}
+main()
+---
+// A name for a lent list has it as it was then.
+class Shelf { var items: List<Int>, var rows: List<List<Int>> }
+fn after(xs: List<Int>, rows: List<List<Int>>, shelf: Shelf) {
+    let kept = xs
+    let row = rows[0]
+    shelf.items.push(9)
+    shelf.rows[0].push(9)
+    print(kept, row)
+}
+let shelf = Shelf { items: [1], rows: [[1]] }
+after(shelf.items, shelf.rows, shelf)
+print(shelf.items, shelf.rows)
+---
+// Types that hold each other in many ways, with lists in all.
+enum A { Items(List<Int>), B(B), C(C), D(D), E(E), F(F), G(G), H(H) }
+enum B { Items(List<Int>), A(A), C(C), D(D), E(E), F(F), G(G), H(H) }
+enum C { Items(List<Int>), A(A), B(B), D(D), E(E), F(F), G(G), H(H) }
+enum D { Items(List<Int>), A(A), B(B), C(C), E(E), F(F), G(G), H(H) }
+enum E { Items(List<Int>), A(A), B(B), C(C), D(D), F(F), G(G), H(H) }
+enum F { Items(List<Int>), A(A), B(B), C(C), D(D), E(E), G(G), H(H) }
+enum G { Items(List<Int>), A(A), B(B), C(C), D(D), E(E), F(F), H(H) }
+enum H { Items(List<Int>), A(A), B(B), C(C), D(D), E(E), F(F), G(G) }
+class Holder { var a: Option<A> }
+fn Holder.get(self) -> Option<A> { self.a }
+let holder = Holder { a: Some(A.B(B.Items([1]))) }
+var out = []
+if let Some(A.B(B.Items(xs))) = holder.get() { out.push(list(xs)) }
+match holder.get() {
+    Some(A.B(b)) => match b { B.Items(xs) => out.push(xs), _ => {} }
+    _ => {}
+}
+out[1].push(2)
+print(holder.a, out)
+---
+// A change finds its item after all that it needs is worked out.
+class Grid { var rows: List<List<Int>>, var sets: List<Set<Int>> }
+record Shown { sets: List<Set<Int>> }
+class Seen { var last: Option<Shown> }
+fn Seen.see(self, grid: Grid) -> Int {
+    self.last = Some(Shown { sets: grid.sets })
+    0
+}
+fn Grid.add(self) -> Int {
+    self.rows.insert(0, [])
+    5
+}
+let grid = Grid { rows: [[1]], sets: [Set.from([8].iter())] }
+let seen = Seen { last: None }
+grid.rows[0].push(grid.add())
+print(grid.rows)
+grid.sets[0].insert(seen.see(grid))
+print(seen.last, grid.sets)
+grid.sets[seen.see(grid)].clear()
+print(seen.last, grid.sets)
+---
+// A type that holds itself only for some types put in it.
+record Wrap<T> { items: List<Int>, val: Option<T> }
+record Rec { kids: Option<Wrap<Rec>>, n: Int }
+class Keeper<T> { var wrap: Option<Wrap<T>> }
+fn Keeper<T>.get(self) -> Option<Wrap<T>> { self.wrap }
+fn taken<T>(k: Keeper<T>) -> List<List<Int>> {
+    var out = []
+    match k.get() {
+        Some(Wrap { items, .. }) => out.push(items)
+        None => {}
+    }
+    out
+}
+fn tried<T>(k: Keeper<T>) -> Option<List<Int>> {
+    let wrap = k.get()?
+    match wrap {
+        Wrap { items, .. } => Some(items)
+    }
+}
+let k = Keeper { wrap: Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) }) }
+var out = taken(k)
+out[0].push(2)
+print(out, k.wrap)
+var more = tried(k).unwrap_or([])
+more.push(3)
+print(more, k.wrap)
+---
+// What a list was when the function was called, and the result as a list.
+class Shelf { var items: List<Int>, var rows: List<List<Int>> }
+fn Shelf.add(self, x: Int) -> List<Int>
+    ensures self.items.len() == old(self.items).len() + 1
+    ensures old(self.items) == self.items.slice(start: 0, end: self.items.len() - 1)
+    ensures old(self.rows)[0].len() + 1 == self.rows[0].len()
+    ensures result.len() == self.items.len()
+{
+    self.items.push(x)
+    self.rows[0].push(x)
+    if x > 5 { return self.items }
+    self.items
+}
+fn grown(own xs: List<Int>) -> List<Int>
+    ensures result.len() == old(xs.len()) + 1
+    ensures xs == result
+{
+    xs.push(1)
+    xs
+}
+let shelf = Shelf { items: [1], rows: [[1]] }
+let first = shelf.add(2)
+let second = shelf.add(6)
+var third = grown(list(first))
+third.push(9)
+print(first, second, third, shelf.items, shelf.rows)
+---
+// A method that takes an Option apart gives its list a second name.
+fn Option<T>.or_else_take(own self, other: T) -> T {
+    match self { Some(x) => x, None => other }
+}
+fn Option<T>.or_error<E>(own self, e: E) -> Result<T, E> {
+    match self { Some(x) => Ok(x), None => Err(e) }
+}
+let o = Some([1])
+var a = o.or_else_take([])
+a.push(2)
+var b = o.unwrap_or([])
+b.push(3)
+var c = match o.or_error("none") { Ok(xs) => xs, Err(_) => [] }
+c.push(4)
+print(o, a, b, c)
+---
+// Sorting gives the items' lists second names.
+let rows = [[2, 1], [1, 2]]
+var sorted = rows.sort_by(fn(r) { r[0] })
+sorted[0].push(9)
+print(rows, sorted)
+let pairs = [(2, "b"), (1, "a")]
+var again = pairs.sort()
+again.push((0, "z"))
+print(pairs, again)

@@ -162,7 +162,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         return Err(usage)
     }
     let requests = urls.iter().map(fn(url) {
-        Request { method: method, url: url, headers: list(headers), body: bytes(body) }
+        Request { method: method, url: url, headers: headers, body: body }
     }).to_list()
     Ok(Asked { requests: requests, stream: stream })
 }

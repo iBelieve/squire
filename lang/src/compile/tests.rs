@@ -493,19 +493,25 @@ fn bit_operators_on_int() {
 
 #[test]
 fn loops_walk_lists_in_place() {
-    // Changing the list through another name fails as it runs.
-    let (lines, error) =
-        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
+    // Changing the list out of the loop's sight fails as it runs.
+    let rows = "class Rows { var items: List<Int> }
+fn Rows.set(self, at: Int, x: Int) { self.items[at] = x }
+fn Rows.add(self, x: Int) { self.items.push(x) }
+fn Rows.drop_last(self) { let _ = self.items.pop() }
+let rows = Rows { items: [1, 2, 3] }";
+    let (lines, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ print(x)\nrows.set(at: 2, x: 99) }}"
+    ));
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
-    );
+    let (_, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ rows.drop_last() }} }}"
+    ));
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
-    );
+    agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ break }} }}\nrows.add(4)\nprint(rows.items)"
+    ));
 }
 
 #[test]
@@ -4608,6 +4614,10 @@ fn a_package_can_be_a_service() {
             ("make", vec![S32(1), S32(2)]),
             ("make", vec![S32(3), S32(4)]),
             ("later", vec![U32(5)]),
+            ("plan", vec![Str("home"), U32(0)]),
+            ("plan", vec![Str("away"), U32(3)]),
+            ("extend", vec![Prev(3)]),
+            ("extend", vec![Prev(4)]),
         ],
     );
     assert_eq!(
@@ -4615,7 +4625,11 @@ fn a_package_can_be_a_service() {
         [
             "made [Point { x: 1, y: 2 }]",
             "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
-            "later 7"
+            r#"later 7 Counted { what: Point { x: 1, y: 2 }, n: 2 } Counted { what: "a", n: 0 }"#,
+            r#"home, open: Trip { name: "home", from: Stored { x: 1, y: 2 }, end: Open }"#,
+            r#"away, 3 days: Trip { name: "away", from: Stored { x: 1, y: 2 }, end: Closed { days: 3 } }"#,
+            "extend home, open from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
+            "extend away, 3 days from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
         ]
     );
     // Its contract's name is the manifest's.
@@ -4627,6 +4641,18 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
+    // A type of a module or a library is in the block that takes it, with its
+    // comments.
+    let points = wit.split_once("interface points {").unwrap().1;
+    let trip = "  /// A trip that someone planned.\n  record trip {\n    name: string,\n    /// Where it starts.\n    %from: stored,\n    end: end,\n  }\n";
+    for part in [
+        trip,
+        "  record stored {\n",
+        "    /// Nobody knows yet.\n    open,\n",
+    ] {
+        assert!(points.contains(part), "{wit}");
+    }
+    assert!(wit.contains("  use points.{trip};\n"), "{wit}");
 }
 
 #[test]

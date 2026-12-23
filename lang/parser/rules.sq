@@ -25,7 +25,7 @@
 // its end. Only these functions make a Port of a U16.
 use @/claims/shown_in
 use @/lexer/Pos
-use @/tree/{Arg, CaseName, Claim, Expr, ExprKind, FieldValue, Function, Generic, Param, Stmt, StmtKind}
+use @/tree/{Arg, CaseName, Claim, Expr, ExprKind, FieldValue, Function, Generic, Name, Param, Stmt, StmtKind}
 use @/tree/Type
 
 /// The method that fails if an object of the type breaks its rules.
@@ -34,6 +34,17 @@ let KEEPER = "(rules)"
 /// What a type's value is given as, and is called once it is known to be one.
 let GIVEN = "the value"
 let KNOWN = "the checked value"
+
+/// Why the type `ty` cannot be in a `provide` or `interface` block.
+pub fn crossing(ty: Str) -> Str {
+    "{ty} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+}
+
+/// The type whose rules `def` checks, if that is what it is for.
+pub fn kept_by(def: Function) -> Option<Str> {
+    let parts = def.name?.text.split(".")
+    if parts.len() == 2 && parts[1] == KEEPER { Some(parts[0]) } else { None }
+}
 
 pub record Rule {
     at: Pos,
@@ -46,7 +57,7 @@ pub record Rule {
 
 /// The field `name` of the value that a rule is about.
 pub fn own_field(name: Str, at: Pos) -> Expr {
-    Expr { at, kind: .Field { base: Expr { at, kind: .Var("self") }, name } }
+    Expr { at, kind: .Field { base: Expr { at, kind: .Var(Name.of("self")) }, name } }
 }
 
 /// The statement that fails if the rule is broken. What it shows is by the
@@ -63,7 +74,7 @@ fn Rule.stmt(self) -> Stmt {
 pub fn keeper(owner: Str, generics: List<Generic>, rules: List<Rule>, at: Pos, start: U32, end: U32) -> Function {
     var args = generics.iter().map(fn(g) { named_type(g.name, []) }).to_list()
     Function {
-        name: Some("{owner}.{KEEPER}"),
+        name: Some(Name.of("{owner}.{KEEPER}")),
         receiver: Some(named_type(owner, args)),
         generics: list(generics),
         params: [Param { name: "self", ty: None, owned: false, default: None }],
@@ -71,6 +82,7 @@ pub fn keeper(owner: Str, generics: List<Generic>, rules: List<Rule>, at: Pos, s
         symmetric: [],
         requires: [],
         body: rules.iter().map(fn(rule) { rule.stmt() }).to_list(),
+        of_layout: false,
         at,
         start,
         end,
@@ -81,11 +93,11 @@ pub fn keeper(owner: Str, generics: List<Generic>, rules: List<Rule>, at: Pos, s
 /// `rule` is true of.
 pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U32) -> List<Function> {
     let made = named_type(name, [])
-    let given = rule.expr(.Var(GIVEN))
-    let its_self = rule.around(.Let { name: "self", ty: None, value: given, mutable: false })
-    let known = rule.around(.Let { name: KNOWN, ty: Some(made), value: given, mutable: false })
+    let given = rule.expr(.Var(Name.of(GIVEN)))
+    let its_self = rule.around(.Let { name: Name.of("self"), ty: None, value: given, mutable: false })
+    let known = rule.around(.Let { name: Name.of(KNOWN), ty: Some(made), value: given, mutable: false })
     let some = rule.expr(.Case(prelude_case("Some")))
-    let holds = rule.expr(.Call { callee: some, args: [Arg { name: None, value: rule.expr(.Var(KNOWN)) }] })
+    let holds = rule.expr(.Call { callee: some, args: [Arg { name: None, value: rule.expr(.Var(Name.of(KNOWN))) }] })
     let none = rule.expr(.Block([rule.around(.Expr(rule.expr(.Case(prelude_case("None")))))]))
     let choice = rule.expr(.If { cond: rule.condition, then: [rule.around(.Expr(holds))], otherwise: Some(none) })
     let converter = Function {
@@ -97,19 +109,20 @@ pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U
         symmetric: [],
         requires: [],
         body: [],
+        of_layout: false,
         at,
         start,
         end,
     }
     [
         Function {
-            name: Some("{name}.new"),
+            name: Some(Name.of("{name}.new")),
             ret: Some(made),
             body: [its_self, rule.stmt(), rule.around(.Expr(given))],
             ..converter
         },
         Function {
-            name: Some("{name}.from"),
+            name: Some(Name.of("{name}.from")),
             ret: Some(named_type("Option", [made])),
             body: [its_self, known, rule.around(.Expr(choice))],
             ..converter
@@ -123,7 +136,7 @@ fn Rule.expr(self, kind: ExprKind) -> Expr { Expr { at: self.at, kind } }
 /// A statement that is where the rule is.
 fn Rule.around(self, kind: StmtKind) -> Stmt { Stmt { at: self.at, end: self.end, public: false, kind } }
 
-fn named_type(name: Str, own args: List<Type>) -> Type { .Named { name, args } }
+fn named_type(name: Str, own args: List<Type>) -> Type { .Named { name: Name.of(name), args } }
 
 /// A case of the prelude's Option.
-fn prelude_case(name: Str) -> CaseName { CaseName { name, owner: Some("Option"), bare: true } }
+fn prelude_case(name: Str) -> CaseName { CaseName { name, owner: Some(Name.of("Option")), bare: true } }

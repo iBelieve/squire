@@ -238,13 +238,13 @@ fn places(suite: &Suite, within: &[(String, Option<u32>)]) -> Vec<String> {
     within.iter().map(place).collect()
 }
 
-/// Print `errors`, in `source`, a line each.
-fn show(source: &Source, errors: &[Diagnostic], json: bool) {
+/// Print `errors`, in `source`, a line each (in JSON, with their fixes).
+pub fn show(source: &Source, errors: &[Diagnostic], json: bool) {
     for error in errors {
-        let (path, error) = source.place(error);
+        let (path, placed) = source.place(error);
         match json {
-            true => println!("{}", error.json(path)),
-            false => println!("{}", error.show(path)),
+            true => println!("{}", placed.json(path, source.fix(error).as_ref())),
+            false => println!("{}", placed.show(path)),
         }
     }
 }

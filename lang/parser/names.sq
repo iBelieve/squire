@@ -1,0 +1,981 @@
+// What each name in a package's files means: a local's or a built-in thing's
+// is as it is written, and that of anything a file defines is one of its own
+// in the whole program (`url/Url`, `squire:http/get`; the root's keep
+// theirs). lang/src/package.rs says which names a file has.
+use @/lexer/Pos
+use @/package/{Faked, Placed, Problem, Sources}
+use @/rules/{crossing, kept_by}
+use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
+use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
+
+/// Something a file defines at its top level: a function, a variable, a trait
+/// or a type.
+class Item {
+    /// Its name in the whole program.
+    var global: Str,
+    public: Bool,
+    /// Whether it is a record or an enum, which a contract can take.
+    is_data: Bool,
+    /// Whether it is a record or a type made from another, with a `where`.
+    var has_where: Bool,
+    /// An enum's cases.
+    cases: List<Str>,
+}
+
+/// What a name in a file means.
+record Meaning {
+    global: Str,
+    /// Whether a `use` line gives it.
+    imported: Bool,
+}
+
+/// A method not marked `pub`, by its name in the whole program, and the file it
+/// is in, which is all that can call it.
+pub record Private { name: Str, file: Int }
+
+/// The names of all the files.
+pub class Modules {
+    sources: Sources,
+    files: List<File>,
+    world: Set<Str>,
+    /// What each file defines.
+    items: List<Map<Str, Item>>,
+    /// The types that the root's blocks take from other files, which are then
+    /// the program's, as the root's own are; and the path of the file of each.
+    var taken: Map<Str, Str>,
+    /// What each file's names mean: its own items and its `use` lines'.
+    var scopes: List<Map<Str, Meaning>>,
+    /// The WIT interfaces some file uses, by the name it goes by, and the path
+    /// of each.
+    interfaces: Map<Str, Str>,
+    /// Those that each file uses.
+    used: List<Set<Str>>,
+    /// The files, each after those it uses.
+    var order: List<Int>,
+    /// Those that are in it, or will be once those they use are.
+    var seen: Set<Int>,
+    var private: List<Private>,
+    /// The names in the program that its fakes stand in for: the interfaces
+    /// and their types, which are no file's own.
+    faked: Set<Str>,
+    /// Whether the files' tests and fakes were left out, which may be all that
+    /// uses a name.
+    left_out: Bool,
+    var problems: List<Problem>,
+}
+
+/// The names in `files`, whose code is `codes` with `fakes` in it.
+pub fn Modules.new(sources: Sources, files: List<File>, codes: List<List<Placed>>, own world: Set<Str>, fakes: List<Faked>, left_out: Bool) -> Modules {
+    var interfaces: Map<Str, Str> = Map()
+    var used: List<Set<Str>> = []
+    for file in files {
+        var here: Set<Str> = Set()
+        for one in file.header.interfaces {
+            for name in one.names {
+                let known = name.alias.unwrap_or(name.name)
+                interfaces.insert(known, one.path(name))
+                here.insert(known)
+            }
+        }
+        used.push(here)
+    }
+    var faked: Set<Str> = Set()
+    // Where the fakes define the types they stand in for.
+    var types: Set<Pos> = Set()
+    for fake in fakes {
+        faked.insert(fake.name)
+        for ty in fake.types {
+            faked.insert(ty.name)
+            types.insert(ty.at)
+        }
+    }
+    Modules {
+        sources, files: list(files), world,
+        items: codes.iter().enumerate().map(fn(code) { defined(sources, code.0, code.1, types) }).to_list(),
+        taken: Map(),
+        scopes: files.iter().map(fn(_) { Map() }).to_list(),
+        interfaces, used, order: [], seen: Set(), private: [], faked, left_out, problems: [],
+    }
+}
+
+/// What `code`, that of the file `file`, defines, but for the types at
+/// `faked`.
+fn defined(sources: Sources, file: Int, code: List<Placed>, faked: Set<Pos>) -> Map<Str, Item> {
+    var items: Map<Str, Item> = Map()
+    for Placed { stmt, .. } in code {
+        match stmt.kind {
+            .Let { name, .. } if name.text == "_" => {}
+            .Unpack { pattern, .. } => {
+                for name in pattern.texts() {
+                    items.insert(name, Item { global: sources.global(file, name), public: false, is_data: false, has_where: false, cases: [] })
+                }
+            }
+            .Type(TypeDef { name, body: .Enum(cases), .. }) if !faked.contains(stmt.at) => {
+                let own_cases = cases.iter().map(fn(c) { c.name }).to_list()
+                items.insert(name.text, Item { global: sources.global(file, name.text), public: stmt.public, is_data: true, has_where: false, cases: own_cases })
+            }
+            .Type(_) if faked.contains(stmt.at) => {}
+            // It goes after its type.
+            .Fn(def) if kept_by(def) is Some(_) => {
+                if let Some(item) = items.get(kept_by(def).unwrap_or("")) {
+                    item.has_where = item.is_data
+                }
+            }
+            kind => {
+                if let Some(name) = kind.defines() {
+                    let is_data = kind is .Type(TypeDef { body: .Record(_), .. })
+                    items.insert(name, Item { global: sources.global(file, name), public: stmt.public, is_data, has_where: kind is .Type(TypeDef { body: .Refined(_), .. }), cases: [] })
+                }
+            }
+        }
+    }
+    items
+}
+
+/// The name of the item `name` of `file` in the whole program: the root's keep
+/// theirs, for the world to find.
+fn Sources.global(self, file: Int, name: Str) -> Str {
+    let source = self.files[file]
+    let package = if source.package > 0 { "{self.packages[source.package].name}/" } else { "" }
+    let module = if source.module != "" { "{source.module}/" } else { "" }
+    "{package}{module}{name}"
+}
+
+/// A name's own part, without the module it is in: `Url` for
+/// `squire:http/Url`.
+fn own_name(name: Str) -> Str {
+    var start = name.byte_len()
+    while start > 0 && name.byte_at(start - 1) != '/' {
+        start -= 1
+    }
+    name.byte_slice(start, end: name.byte_len())
+}
+
+pub fn Modules.order(self) -> List<Int> { list(self.order) }
+
+pub fn Modules.private_methods(self) -> List<Private> { list(self.private) }
+
+/// Everything wrong with the names, once each, in order.
+pub fn Modules.problems(self) -> List<Problem> {
+    var known: Set<Problem> = Set()
+    var by_place: Map<U64, List<Problem>> = Map()
+    for problem in self.problems {
+        if !known.contains(problem) {
+            known.insert(problem)
+            let place = u64(problem.at.line) << 32 | u64(problem.at.col)
+            var there = by_place.get(place).unwrap_or([])
+            there.push(problem)
+            by_place.insert(place, there)
+        }
+    }
+    var all: List<Problem> = []
+    for place in by_place.keys().to_list().sort() {
+        for problem in by_place[place] {
+            all.push(problem)
+        }
+    }
+    all
+}
+
+fn Modules.wrong(self, at: Pos, message: Str) {
+    self.problems.push(Problem { at, message, is_syntax: false })
+}
+
+/// The file that the `use` line `one` of `file` names a module of, or why not.
+fn Modules.target(self, file: Int, one: ItemUse) -> Result<Int, Str> {
+    let package = self.sources.files[file].package
+    let path = one.path.join("/")
+    let files = self.sources.files.iter().enumerate().filter(fn(f) { f.1.package == package }).to_list()
+    let found = files.iter().find(fn(f) { f.1.module == path })
+    if !one.inside {
+        return self.library(package, one, found != None)
+    }
+    match found {
+        Some((i, _)) if i == file => Err("this file is that module: its names need no use line"),
+        Some((i, _)) => Ok(i),
+        None if path == "main" || path == "lib" =>
+            Err("no file can use {path}.sq: it is the root, which uses the others, so move what they share to a module"),
+        None => {
+            let has = files.iter().filter(fn(f) { f.1.module != "" }).map(fn(f) { "@/{f.1.module}" }).to_list().sort()
+            let others = if has.len() == 0 { "the package has no others" } else { "there is {has.join(", ")}" }
+            Err("there is no module @/{path} (a use line gives the whole path from the package's folder, then an item); {others}")
+        }
+    }
+}
+
+/// The root of the library of `package` that `one` names. `is_module` is
+/// whether the package has a module of that path.
+fn Modules.library(self, package: Int, one: ItemUse, is_module: Bool) -> Result<Int, Str> {
+    let (name, item) = (one.path[0], one.names[0].name)
+    let known = self.sources.packages[package].libraries
+    let Some(library) = known.iter().find(fn(l) { l.name == name }) else {
+        let path = one.path.join("/")
+        let hint = if is_module {
+            "the package's own module is @/{path}, like `use @/{path}/{item}`"
+        } else if known.len() == 0 {
+            "the manifest names none, and the package's own modules start with @/"
+        } else {
+            "the manifest names {known.iter().map(fn(l) { l.name }).to_list().join(", ")}, and the package's own modules start with @/"
+        }
+        return Err("there is no library {name}; {hint}")
+    }
+    if one.path.len() > 1 {
+        return Err("{name} is a library, and only what its lib.sq offers can be used, like `use {name}/{item}`")
+    }
+    let roots = self.sources.files.iter().enumerate()
+    match roots.find(fn(f) { f.1.package == library.package && f.1.module == "" }) {
+        Some((i, _)) => Ok(i),
+        None => Err("the library {name} has no lib.sq"),
+    }
+}
+
+/// The item `name` that `file`, a module or a library's root, offers to
+/// others.
+fn Modules.offered(self, file: Int, name: Str) -> Result<Item, Str> {
+    // A library's root passes on what its `pub use` lines name.
+    for one in self.files[file].header.items {
+        if one.public {
+            if let Some(passed) = one.names.iter().find(fn(n) { n.alias.unwrap_or(n.name) == name }) {
+                return self.offered(self.target(file, one)?, passed.name)
+            }
+        }
+    }
+    let path = self.sources.files[file].path
+    let items = self.items[file]
+    if let Some(item) = items.get(name) {
+        return if item.public { Ok(item) } else { Err("{name} is private to {path}: mark it pub there to use it here") }
+    }
+    let names = items.keys().to_list().sort()
+    if let Some(owner) = names.iter().find(fn(n) { items[n].cases.contains(name) }) {
+        return Err("{name} is a case of {owner}: use {owner}, which brings its cases along, as {owner}.{name}")
+    }
+    let offers = names.iter().filter(fn(n) { items[n].public }).to_list()
+    Err("{path} has no item {name}{if offers.len() == 0 { ": nothing in it is pub" } else { "; it offers {offers.join(", ")}" }}")
+}
+
+/// Make each type that the root's blocks take from another file the program's,
+/// for the world to find. What is wrong with their `use` lines, `import` says.
+fn Modules.take(self) {
+    for one in self.files[0].header.items {
+        if !one.in_contract {
+            continue
+        }
+        if let Ok(target) = self.target(0, one) {
+            for used in one.names {
+                if let Ok(item) = self.offered(target, used.name) {
+                    let name = own_name(item.global)
+                    if let (Some(file), true) = (self.file_of(item.global), item.is_data && name == used.name) {
+                        item.global = name
+                        self.taken.insert(name, self.sources.files[file].path)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The comments on the types that the root's blocks take from other files.
+pub fn Modules.taken_docs(self) -> List<Doc> {
+    self.take()
+    var docs: List<Doc> = []
+    for name in self.taken.keys() {
+        if let Some(file) = self.file_of(name) {
+            for doc in self.files[file].docs {
+                if doc.of == name || doc.of.starts_with("{name}.") {
+                    docs.push(doc)
+                }
+            }
+        }
+    }
+    docs
+}
+
+/// Work out what each file's names mean, and which files it uses.
+pub fn Modules.imports(self) {
+    self.take()
+    var edges: List<List<Int>> = []
+    for (i, file) in self.files.iter().enumerate() {
+        let items = self.items[i]
+        for name in items.keys() {
+            self.scopes[i].insert(name, Meaning { global: items[name].global, imported: false })
+        }
+        var uses: List<Int> = []
+        for one in file.header.items {
+            match self.target(i, one) {
+                Ok(target) => {
+                    uses.push(target)
+                    self.import(file: i, target, one)
+                }
+                Err(why) => self.wrong(one.at, why),
+            }
+        }
+        edges.push(uses)
+    }
+    // Every file, after those it uses; the root last.
+    self.seen.insert(0)
+    for used in edges[0] {
+        self.visit(used, edges)
+    }
+    for i in 0..edges.len() {
+        self.visit(i, edges)
+    }
+    self.order.push(0)
+}
+
+/// Give `file` the names that its `use` line `one` takes from `target`.
+fn Modules.import(self, file: Int, target: Int, one: ItemUse) {
+    for used in one.names {
+        let here = used.alias.unwrap_or(used.name)
+        match self.offered(target, used.name) {
+            Ok(item) => {
+                if one.in_contract && item.has_where {
+                    self.wrong(used.at, crossing(here))
+                } else if one.in_contract && !item.is_data {
+                    self.wrong(used.at, "a block takes only records and enums from other files, and {here} is neither: define a class or a resource in the block, and call the rest from its functions")
+                } else if one.in_contract && own_name(item.global) != here {
+                    self.wrong(used.at, "{here} is another name of {own_name(item.global)}, and a contract's types go by their own")
+                }
+                if self.scopes[file].contains_key(here) && one.in_contract {
+                    self.wrong(used.at, "{here} is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
+                } else if self.scopes[file].contains_key(here) {
+                    let other = if is_type_name(here) { "Other{here}" } else { "other_{here}" }
+                    self.wrong(used.at, "{here} is already a name in this file: give this one another, like `use {one.from()}/{used.name} as {other}`")
+                }
+                self.scopes[file].insert(here, Meaning { global: item.global, imported: true })
+            }
+            Err(why) => self.wrong(used.at, why),
+        }
+    }
+}
+
+fn is_type_name(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
+
+/// The module or the library, as the line names it: `@/commands/ls`.
+fn ItemUse.from(self) -> Str { "{if self.inside { "@/" } else { "" }}{self.path.join("/")}" }
+
+/// Put `file` in the order, after those it uses.
+fn Modules.visit(self, file: Int, edges: List<List<Int>>) {
+    if self.seen.contains(file) {
+        return
+    }
+    self.seen.insert(file)
+    for used in edges[file] {
+        self.visit(used, edges)
+    }
+    self.order.push(file)
+}
+
+/// Give each name in `code`, that of `file`, its meaning.
+pub fn Modules.file(self, file: Int, code: List<Placed>) {
+    let source = self.sources.files[file]
+    let names = Names {
+        modules: self, file, package: source.package, scopes: [], generics: [], used: Set(),
+        at: Pos { line: source.line, col: 1 },
+    }
+    for Placed { stmt, .. } in code {
+        names.top(stmt)
+        if let .Fn(Function { receiver: Some(_), name: Some(name), .. }) = stmt.kind {
+            if !stmt.public && !self.faked.contains(name.means.split(".")[0]) {
+                self.private.push(Private { name: name.means, file })
+            }
+        }
+    }
+    if self.left_out {
+        return
+    }
+    for one in self.files[file].header.items {
+        for used in one.names {
+            let here = used.alias.unwrap_or(used.name)
+            // One with an error of its own has no meaning.
+            let known = match self.scopes[file].get(here) { Some(meaning) => meaning.imported, None => false }
+            if known && !one.public && !one.in_contract && !names.used.contains(here) {
+                self.wrong(used.at, "the file takes {here} from {one.from()} but never uses it: take it out of the use line")
+            }
+        }
+    }
+}
+
+/// Which package the global name `name` is from; None if it is built in (or
+/// the world's).
+fn Modules.owner(self, name: Str) -> Option<Int> {
+    match self.file_of(name) { Some(file) => Some(self.sources.files[file].package), None => None }
+}
+
+/// Which file defines the global name `name`.
+fn Modules.file_of(self, name: Str) -> Option<Int> {
+    let short = own_name(name)
+    let found = self.items.iter().enumerate().find(fn(file) {
+        match file.1.get(short) { Some(item) => item.global == name, None => false }
+    })
+    match found { Some((file, _)) => Some(file), None => None }
+}
+
+/// Where a function is defined, for whose its name is.
+enum Place {
+    /// At the top level: the program's.
+    Top,
+    /// In a trait or an impl: the program's too, after its type's.
+    Member,
+    /// In a block, or a function value: its own.
+    Local,
+}
+
+/// A file's names, as `Modules.file` walks its code.
+class Names {
+    modules: Modules,
+    file: Int,
+    package: Int,
+    /// The local names around the code, innermost last.
+    var scopes: List<Set<Str>>,
+    /// The type parameters around it.
+    var generics: List<Str>,
+    /// The names of `use` lines it has used.
+    var used: Set<Str>,
+    /// Where the code is.
+    var at: Pos,
+}
+
+fn Names.wrong(self, message: Str) { self.modules.wrong(self.at, message) }
+
+/// What `name`, which no local is, means.
+fn Names.meaning(self, name: Str) -> Str {
+    if let Some(Meaning { global, imported }) = self.modules.scopes[self.file].get(name) {
+        if imported {
+            self.used.insert(name)
+        }
+        return global
+    }
+    let modules = self.modules
+    // The root's names are the program's, so one must not reach here as if it
+    // were built in.
+    if self.file != 0 && modules.items[0].contains_key(name) {
+        self.wrong("{name} is in {modules.sources.files[0].path}, the root, which no other file can use: move it to a module")
+        return name
+    }
+    if let Some(file) = modules.taken.get(name) {
+        self.wrong("{name} is in {file}, and this file does not use it: add a use line for it at the top of this file")
+        return name
+    }
+    let path = modules.interfaces.get(name)
+    if self.package > 0 {
+        if modules.world.contains(name) || path != None {
+            self.wrong("{name} is the program's, not this library's: a library cannot name what its caller imports")
+        }
+    } else if let Some(needed) = path {
+        if !modules.used[self.file].contains(name) {
+            self.wrong("{name} is an interface this file does not use, though another one does: add `use {needed}` at the top of this file")
+        }
+    }
+    name
+}
+
+/// Set what `name`, which no local is, means.
+fn Names.global(self, name: Name) { name.means = self.meaning(name.text) }
+
+/// Set what the name of a value means: a local, a function or variable, or a
+/// type (`Type(args)`, `Type.f(args)`).
+fn Names.value(self, name: Name) {
+    if !self.scopes.iter().any(fn(s) { s.contains(name.text) }) {
+        self.global(name)
+    }
+}
+
+/// The enum's name in `case`, if it says one.
+fn Names.case(self, case: CaseName) {
+    if let Some(owner) = case.owner {
+        self.global(owner)
+    }
+}
+
+/// The `Name` of `Name { ... }`, in code or a pattern.
+fn Names.maker(self, maker: Maker) {
+    match maker {
+        .Record(name) => self.global(name),
+        .Case(case) => self.case(case),
+    }
+}
+
+fn Names.define(self, name: Str) {
+    if self.scopes.len() > 0 {
+        self.scopes[self.scopes.len() - 1].insert(name)
+    }
+}
+
+/// Go into a scope of its own, until `leave`.
+fn Names.enter(self) { self.scopes.push(Set()) }
+
+fn Names.leave(self) { let _ = self.scopes.pop() }
+
+/// Go into code with these type parameters, whose bounds this sets. What it
+/// gives is for `leave_generics`.
+fn Names.enter_generics(self, generics: List<Generic>) -> Int {
+    let outer = self.generics.len()
+    for generic in generics {
+        self.generics.push(generic.name)
+    }
+    for generic in generics {
+        for bound in generic.traits {
+            self.global(bound)
+        }
+    }
+    outer
+}
+
+fn Names.leave_generics(self, outer: Int) {
+    while self.generics.len() > outer {
+        let _ = self.generics.pop()
+    }
+}
+
+fn Names.ty(self, ty: Type) {
+    match ty {
+        .Named { name, args } => {
+            if !self.generics.contains(name.text) {
+                self.global(name)
+            }
+            self.types(args)
+        }
+        .Fn { params, ret } => {
+            self.types(params)
+            self.optional_type(ret)
+        }
+        .Tuple(parts) => self.types(parts),
+    }
+}
+
+fn Names.types(self, types: List<Type>) {
+    for ty in types {
+        self.ty(ty)
+    }
+}
+
+fn Names.optional_type(self, ty: Option<Type>) {
+    if let Some(given) = ty {
+        self.ty(given)
+    }
+}
+
+/// Fail if what others see of `what`, a `pub` item, names a type they cannot:
+/// one of this file's that is not `pub`.
+fn Names.exposes(self, what: Str, ty: Type, generics: List<Generic>) {
+    match ty {
+        .Named { name, args } => {
+            self.exposes_name(what, name: name.text, generics)
+            for arg in args {
+                self.exposes(what, arg, generics)
+            }
+        }
+        .Fn { params, ret } => {
+            for param in params {
+                self.exposes(what, param, generics)
+            }
+            if let Some(given) = ret {
+                self.exposes(what, given, generics)
+            }
+        }
+        .Tuple(parts) => {
+            for part in parts {
+                self.exposes(what, part, generics)
+            }
+        }
+    }
+}
+
+fn Names.exposes_name(self, what: Str, name: Str, generics: List<Generic>) {
+    if let Some(item) = self.modules.items[self.file].get(name) {
+        if !item.public && !generics.iter().any(fn(g) { g.name == name }) {
+            self.wrong("{what} is pub, but {name} in it is private to this file: mark {name} pub too")
+        }
+    }
+}
+
+fn Names.exposes_bounds(self, what: Str, generics: List<Generic>) {
+    for generic in generics {
+        for bound in generic.traits {
+            self.exposes_name(what, name: bound.text, generics)
+        }
+    }
+}
+
+/// What a `pub` statement shows others: only their types.
+fn Names.exposed(self, kind: StmtKind) {
+    match kind {
+        .Let { name, ty: Some(ty), .. } => self.exposes(name.text, ty, []),
+        .Fn(def) => {
+            let what = match def.name { Some(name) => name.text, None => "" }
+            self.exposes_types(what, def)
+            if let Some(receiver) = def.receiver {
+                self.exposes(what, receiver, def.generics)
+            }
+            self.exposes_bounds(what, def.generics)
+        }
+        .Type(def) => {
+            for ty in def.held() {
+                self.exposes(def.name.text, ty, def.generics)
+            }
+            self.exposes_bounds(def.name.text, def.generics)
+        }
+        .Trait(def) => {
+            for method in def.methods {
+                self.exposes_types(match method.def.name { Some(name) => name.text, None => "" }, method.def)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The types of the parameters and the result of `def`.
+fn Names.exposes_types(self, what: Str, def: Function) {
+    for param in def.params {
+        if let Some(ty) = param.ty {
+            self.exposes(what, ty, def.generics)
+        }
+    }
+    if let Some(ret) = def.ret {
+        self.exposes(what, ret, def.generics)
+    }
+}
+
+/// The types that others see in it. A class's fields are its own code's
+/// business: others may hold what is in one, not name its type.
+fn TypeDef.held(self) -> List<Type> {
+    match self.body {
+        .Record(fields) => fields.iter().map(fn(f) { f.ty }).to_list(),
+        .Class(_) | .Resource(_) => [],
+        .Refined(base) => [base],
+        .Enum(cases) => {
+            var types: List<Type> = []
+            for case in cases {
+                match case.holds {
+                    .Nothing => {}
+                    .One(ty) => types.push(ty),
+                    .Fields(fields) => {
+                        for field in fields {
+                            types.push(field.ty)
+                        }
+                    }
+                }
+            }
+            types
+        }
+    }
+}
+
+/// A statement of the file's top level.
+fn Names.top(self, stmt: Stmt) {
+    self.at = stmt.at
+    if stmt.public {
+        self.exposed(stmt.kind)
+    }
+    match stmt.kind {
+        .Let { name, ty, value, .. } => {
+            self.optional_type(ty)
+            self.expr(value)
+            if name.text != "_" {
+                self.global(name)
+            }
+        }
+        .Unpack { pattern, value } => {
+            self.expr(value)
+            self.unpacked(pattern)
+        }
+        .Fn(def) => self.function(def, .Top),
+        .Type(def) => self.type_def(def),
+        .Trait(def) => self.trait_def(def),
+        .Impl(def) => self.impl_def(def),
+        .Test { at, body, .. } => {
+            self.at = at
+            self.block(body)
+        }
+        kind if self.file == 0 && !self.modules.sources.library => self.stmt(kind),
+        _ => self.wrong("a module's top level only defines things: nothing in it runs by itself, so put this in a function that main.sq calls"),
+    }
+}
+
+/// The globals that a top-level `let (a, b) = ...` defines, and the records it
+/// names.
+fn Names.unpacked(self, pattern: Pattern) {
+    match pattern {
+        .Bind(name) => self.global(name),
+        .Tuple(parts) => {
+            for part in parts {
+                self.unpacked(part)
+            }
+        }
+        .Fields { maker, fields, .. } => {
+            self.maker(maker)
+            for field in fields {
+                self.unpacked(field.pattern)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Names.type_def(self, def: TypeDef) {
+    let outer = self.enter_generics(def.generics)
+    match def.body {
+        .Record(fields) | .Class(fields) | .Resource(fields) => self.fields(fields),
+        .Refined(base) => self.ty(base),
+        .Enum(cases) => {
+            for case in cases {
+                match case.holds {
+                    .Nothing => {}
+                    .One(ty) => self.ty(ty),
+                    .Fields(fields) => self.fields(fields),
+                }
+            }
+        }
+    }
+    self.leave_generics(outer)
+    self.values(def.defaults)
+    self.global(def.name)
+}
+
+fn Names.fields(self, fields: List<FieldDef>) {
+    for field in fields {
+        self.ty(field.ty)
+    }
+}
+
+fn Names.trait_def(self, def: TraitDef) {
+    for method in def.methods {
+        self.function(method.def, .Member)
+    }
+    self.global(def.name)
+}
+
+fn Names.impl_def(self, def: ImplDef) {
+    for generic in def.generics {
+        for bound in generic.traits {
+            self.global(bound)
+        }
+    }
+    self.global(def.trait_name)
+    self.global(def.target)
+    for method in def.methods {
+        self.function(method, .Member)
+    }
+    // One of the two is this package's, so no two packages can give a type the
+    // same trait; the program's own may do it for what is built in.
+    let (of, to) = (self.modules.owner(def.trait_name.means), self.modules.owner(def.target.means))
+    let here = Some(self.package)
+    if of != here && to != here && !(self.package == 0 && of == None && to == None) {
+        self.wrong("impl {def.trait_name.means} for {def.target.means}: neither is this package's, so another package could do the same: define a type of your own that holds one")
+    }
+}
+
+/// A function, defined at `place`.
+fn Names.function(self, def: Function, place: Place) {
+    let outer = self.enter_generics(def.generics)
+    if let (.Top | .Member, Some(name)) = (place, def.name) {
+        let parts = name.text.split(".")
+        let owner = self.meaning(parts[0])
+        name.means = if parts.len() > 1 { "{owner}.{parts[1]}" } else { owner }
+        if let Some(.Named { name: receiver, args }) = def.receiver {
+            self.types(args)
+            if receiver.text != "Self" {
+                self.global(receiver)
+            }
+            if place == .Top {
+                self.may_have_methods(owner)
+            }
+        }
+    }
+    self.enter()
+    for param in def.params {
+        self.optional_type(param.ty)
+        if let Some(default) = param.default {
+            self.expr(default)
+        }
+        self.define(param.name)
+    }
+    self.optional_type(def.ret)
+    for needed in def.requires {
+        // An interface, whose name is the program's; one of the file's own is
+        // the checker's to refuse.
+        self.global(needed.name)
+    }
+    self.block(def.body)
+    self.leave()
+    self.leave_generics(outer)
+}
+
+/// Fail if this package cannot give the type `owner` methods: another
+/// package's, or for a library, a built-in one, whose methods every package
+/// would share.
+fn Names.may_have_methods(self, owner: Str) {
+    let is_library = self.modules.sources.library || self.package > 0
+    let allowed = match self.modules.owner(owner) { Some(package) => package == self.package, None => !is_library }
+    if !allowed {
+        self.wrong("{owner} is not this package's, so it cannot give it methods: write a function that takes one")
+    }
+}
+
+fn Names.block(self, stmts: List<Stmt>) {
+    self.enter()
+    // Its named functions can call each other in any order.
+    for stmt in stmts {
+        if let .Fn(Function { name: Some(name), .. }) = stmt.kind {
+            self.define(name.text)
+        }
+    }
+    for stmt in stmts {
+        self.at = stmt.at
+        self.stmt(stmt.kind)
+    }
+    self.leave()
+}
+
+fn Names.stmt(self, kind: StmtKind) {
+    match kind {
+        .Let { name, ty, value, .. } => {
+            self.optional_type(ty)
+            self.expr(value)
+            self.define(name.text)
+        }
+        .Unpack { pattern, value } => {
+            self.expr(value)
+            self.pattern(pattern)
+        }
+        .LetElse { at, pattern, value, otherwise } => {
+            self.expr(value)
+            self.block(otherwise)
+            self.at = at
+            self.pattern(pattern)
+        }
+        .Fn(def) => self.function(def, .Local),
+        .Assign { target, value, .. } => {
+            self.expr(target)
+            self.expr(value)
+        }
+        .Return(Some(value)) | .Yield(value) | .Expr(value) => self.expr(value),
+        .Contract(claim) => {
+            self.expr(claim.condition)
+            self.values(claim.shown)
+        }
+        .Return(None) | .Break | .Continue => {}
+        // Errors inside a block, which the checker reports.
+        .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
+    }
+}
+
+fn Names.exprs(self, exprs: List<Expr>) {
+    for expr in exprs {
+        self.expr(expr)
+    }
+}
+
+fn Names.args(self, args: List<Arg>) {
+    for arg in args {
+        self.expr(arg.value)
+    }
+}
+
+fn Names.values(self, fields: List<FieldValue>) {
+    for field in fields {
+        self.expr(field.value)
+    }
+}
+
+fn Names.optional_expr(self, expr: Option<Expr>) {
+    if let Some(given) = expr {
+        self.expr(given)
+    }
+}
+
+fn Names.expr(self, expr: Expr) {
+    self.at = expr.at
+    match expr.kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) => {}
+        .Var(name) | .Argument(name) => self.value(name),
+        .Available(asked) => {
+            self.at = asked.at
+            self.global(asked.name)
+        }
+        .Case(case) => self.case(case),
+        .List(items) | .Tuple(items) => self.exprs(items),
+        .Not(value) | .Negative(value) | .Await(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
+        .Binary { left, right, .. } | .Index { base: left, index: right } => {
+            self.expr(left)
+            self.expr(right)
+        }
+        .Call { callee: base, args } | .Method { base, args, .. } => {
+            self.expr(base)
+            self.args(args)
+        }
+        .Block(stmts) | .Body(stmts) => self.block(stmts),
+        .If { cond, then, otherwise } => {
+            self.expr(cond)
+            self.block(then)
+            self.optional_expr(otherwise)
+        }
+        .While { cond, body } => {
+            self.expr(cond)
+            self.block(body)
+        }
+        .WhileLet { at, pattern, value, body } => {
+            self.expr(value)
+            self.at = at
+            self.enter()
+            self.pattern(pattern)
+            self.block(body)
+            self.leave()
+        }
+        .For { name, items, body } => {
+            self.expr(items)
+            self.enter()
+            self.define(name)
+            self.block(body)
+            self.leave()
+        }
+        .Fn(def) => self.function(def, .Local),
+        .Interp(parts) => {
+            for part in parts {
+                if let .Code(code) = part {
+                    self.expr(code)
+                }
+            }
+        }
+        .Record { maker, fields, base } => {
+            self.maker(maker)
+            self.values(fields)
+            self.optional_expr(base)
+        }
+        .Match { subject, arms, .. } => {
+            self.expr(subject)
+            for arm in arms {
+                self.at = arm.at
+                self.enter()
+                self.pattern(arm.pattern)
+                self.optional_expr(arm.guard)
+                self.expr(arm.body)
+                self.leave()
+            }
+        }
+    }
+}
+
+fn Names.pattern(self, pattern: Pattern) {
+    match pattern {
+        .Case { case, inner } => {
+            self.case(case)
+            if let Some(within) = inner {
+                self.pattern(within)
+            }
+        }
+        .Fields { maker, fields, .. } => {
+            self.maker(maker)
+            for field in fields {
+                self.pattern(field.pattern)
+            }
+        }
+        .Bind(name) => self.define(name.text),
+        .Tuple(parts) | .Or(parts) => {
+            for part in parts {
+                self.pattern(part)
+            }
+        }
+        .Any | .Int(_) | .Char(_) | .Range { .. } | .Str(_) | .Bool(_) => {}
+    }
+}

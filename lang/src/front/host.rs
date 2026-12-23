@@ -8,7 +8,7 @@
 //! write what they give (`lang/parser/wire.sq`) changes. `tools/seed.sh`
 //! makes one.
 
-use super::Encoded;
+use super::{Encoded, Problem, Sources};
 use crate::lexer::SyntaxError;
 use crate::package::Source;
 use std::cell::{Cell, RefCell};
@@ -39,9 +39,13 @@ const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 const FILES: &[(&str, &str)] = &[
     ("claims.sq", include_str!("../../parser/claims.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
+    ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
+    ("names.sq", include_str!("../../parser/names.sq")),
+    ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
+    ("package_tests.sq", include_str!("../../parser/package_tests.sq")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
     ("tests.sq", include_str!("../../parser/tests.sq")),
@@ -241,10 +245,8 @@ fn start(parser: &Component) -> Running {
     Running { store, front }
 }
 
-type Given = Result<wire::Encoded, wire::SyntaxError>;
-
 /// What `call` gives, called with this thread's lexer and parser.
-fn run(call: impl FnOnce(&wire::Guest, &mut Store<()>) -> wasmtime::Result<Given>) -> Given {
+fn run<T>(call: impl FnOnce(&wire::Guest, &mut Store<()>) -> wasmtime::Result<T>) -> T {
     RUNNING.with_borrow_mut(|slot| {
         let running = slot.get_or_insert_with(|| start(if SEEDING.get() { seed() } else { current() }));
         call(running.front.squire_parser_syntax(), &mut running.store).unwrap_or_else(|e| {
@@ -259,10 +261,23 @@ pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
     from_wire(run(|syntax, store| syntax.call_lex(store, source, line)))
 }
 
-pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded, SyntaxError> {
-    from_wire(run(|syntax, store| {
-        syntax.call_parse(store, source, line, shared)
-    }))
+pub fn parse(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
+    from_wire(run(|syntax, store| syntax.call_parse(store, source, line)))
+}
+
+pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
+    let sources = to_wire(sources);
+    run(|syntax, store| syntax.call_outline(store, &sources))
+        .map(encoded)
+        .map_err(problem)
+}
+
+pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded, Vec<Problem>> {
+    let sources = to_wire(sources);
+    let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
+    run(|syntax, store| syntax.call_program(store, &sources, &world, tests))
+        .map(encoded)
+        .map_err(|all| all.into_iter().map(problem).collect())
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
+use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
 use crate::parser::prelude;
@@ -124,10 +125,33 @@ impl Diagnostic {
         )
     }
 
-    /// As one JSON object, for tools.
-    pub fn json(&self, file: &str) -> String {
+    /// As one JSON object, for tools, with the edits of its fix if it has
+    /// one: each says what to write instead of the text from `line` and `col`
+    /// to `end_line` and `end_col`.
+    pub fn json(&self, file: &str, fix: Option<&Fix>) -> String {
+        let fix = fix.map_or(String::new(), |fix| {
+            let edits: Vec<String> = fix
+                .edits
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"text\":{}}}",
+                        e.start.line,
+                        e.start.col,
+                        e.end.line,
+                        e.end.col,
+                        json_str(&e.text)
+                    )
+                })
+                .collect();
+            format!(
+                ",\"fix\":{{\"title\":{},\"edits\":[{}]}}",
+                json_str(&fix.title),
+                edits.join(",")
+            )
+        });
         format!(
-            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}}}",
+            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}{fix}}}",
             json_str(file),
             self.line,
             self.col,
@@ -509,6 +533,24 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "contract-types",
+        title: "a type that a provide or interface block does not have",
+        explain: "What others can call says all of its types, so each one is in a provide or interface block.\n\
+                  In a package, a block can take a record or an enum from a module or a library, with a use\n\
+                  line at its top; the rest of the file then knows the type too. What the type holds is in a\n\
+                  block as well. A class or a resource is defined in its block.\n\n\
+                  provide Syntax {\n\
+                  \u{20}   use @/package/{Problem, Sources}\n\
+                  \u{20}   fn check(sources: Sources) -> List<Problem> { ... }\n\
+                  }",
+        patterns: &[
+            "a contract's types",
+            "a type a contract uses",
+            "a block takes only records and enums",
+            "types come with its contract",
+        ],
+    },
+    Code {
         name: "package-rules",
         title: "something a package's file cannot do",
         explain: "Only main.sq has code that runs by itself: the other files define things. A library's files\n\
@@ -626,51 +668,72 @@ static CODES: &[Code] = &[
         patterns: &["in it cannot change", "so neither does the"],
     },
     Code {
-        name: "shared-list",
-        title: "a frozen list given a name that could change it",
-        explain: "A list is one object: two names for it see each other's changes. A list held by let never\n\
-                  changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
-                  let xs = [1]\n\
-                  var ys = list(xs)   // not: var ys = xs",
-        patterns: &["so changing one would change both"],
-    },
-    Code {
         name: "list-moved",
-        title: "a list used after it moved to a new name",
-        explain: "A list (or Bytes) that can change has one name at a time. Giving the list in a var or an\n\
-                  own parameter a second name (let, a field, a push, an own argument, a return) moves it:\n\
-                  the old name cannot be used until it is assigned again. Move a copy to keep using it.\n\n\
-                  out.push(Chunk { items: row })\n\
-                  row = []            // a new list for row\n\
-                  let r = Foo { items: list(out) }   // out stays usable",
+        title: "a list used after it moved to a name that can change it",
+        explain: "Any number of names can read a list (or Bytes, a Map, a Set), but only one can change it.\n\
+                  Giving the list in a var or an own parameter to another name that can change it (a var, a\n\
+                  push, an own argument, a class's var field) moves it: the old name cannot be used until\n\
+                  it is assigned again. Move a copy to keep using it.\n\n\
+                  out.push(row)\n\
+                  row = []                 // a new list for row\n\
+                  out.push(list(row))      // row stays usable",
         patterns: &["move a copy there"],
     },
     Code {
         name: "list-stays",
-        title: "a list moved out of a place that keeps it",
-        explain: "A list (or Bytes) in a global var, a class's var field, an item of a list that can change,\n\
-                  or a var a function uses can still change there, so it cannot get a second name: keep a\n\
-                  copy.\n\n\
-                  fn all() -> List<Item> { list(items) }   // items is a global var",
+        title: "a list given a second name that could change it",
+        explain: "A second name for a list (or Bytes, a Map, a Set) that only reads it is free: a let, a\n\
+                  result, a record's field. One that can change it (a var, a push, an own argument, a\n\
+                  class's var field) would change a list of its own, not the one where it is. So write the\n\
+                  copy, change the list in place, or take it, which leaves an empty one. A list in a let\n\
+                  never changes, so it can be pushed without one, but a var or a field needs the copy.\n\n\
+                  let row = grid[0]           // reads it\n\
+                  grid[0].push(1)             // changes it in grid\n\
+                  var row = list(grid[0])     // a copy, to change on its own\n\
+                  var items = take(self.items)",
         patterns: &[
             "so what it holds stays in it",
             "so it stays there: keep a copy",
+            "stays in it: keep a copy",
+            "stays in its object: keep a copy",
             "which could still change it, so the",
+            "never changes: give it a copy",
         ],
     },
     Code {
         name: "list-lent",
-        title: "a lent list kept or given a second name",
-        explain: "A plain parameter's list (or Bytes) is lent for the call: the caller may change it after.\n\
-                  So is an item of a list of lists that can change, in a loop over it. The function can\n\
-                  read it and lend it on, but not keep it: take it with own, or keep a copy.\n\n\
-                  fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
-                  fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
+        title: "a lent list given to something that could change it",
+        explain: "A plain parameter's list (or Bytes, a Map, a Set) is lent for the call, and so is an item\n\
+                  in a loop over a list of lists. The code can read it, keep it (in a record, say) and give\n\
+                  it back, but not hand it to a name that could change it (a var, a push, an own argument):\n\
+                  take it with own, or give a copy.\n\n\
+                  fn wrap(xs: List<Int>) -> Foo { Foo { items: xs } }\n\
+                  fn add(own xs: List<Int>) -> List<Int> { xs.push(1); xs }\n\
+                  fn add(xs: List<Int>) -> List<Int> { var out = list(xs); out.push(1); out }",
         patterns: &[
-            "or give it a second name",
-            "so it cannot be kept or given a second name",
+            "cannot go where it could change",
             "a list lent to the function around it",
         ],
+    },
+    Code {
+        name: "list-outdated",
+        title: "a second name for a list that changed since",
+        explain: "A second name that reads a list (or Bytes, a Map, a Set) has it as it was then: it does not\n\
+                  follow later changes. Code that changes the list and then expects the second name to\n\
+                  follow is an error. Use the list where it is, or write a copy if the old one is wanted.\n\n\
+                  let old = list(k.items)     // not: let old = k.items\n\
+                  k.items.push(1)\n\
+                  print(old, k.items)",
+        patterns: &["has the old one: use", "would not change with it"],
+    },
+    Code {
+        name: "change-lost",
+        title: "a change to a list that nothing reads",
+        explain: "This changes a list (or Bytes, a Map, a Set) that only this code has, and that it never\n\
+                  reads, so the change does nothing. A function gives back a list of its own: change the\n\
+                  list where it is kept.\n\n\
+                  k.items.push(1)             // not: k.all_items().push(1)",
+        patterns: &["so the change is lost", "so its changes are lost"],
     },
     Code {
         name: "loop-walk",
@@ -751,6 +814,7 @@ static CODES: &[Code] = &[
                   let body = await fetch(url)",
         patterns: &[
             "the loop needs `await`",
+            "so it needs `await`",
             "needs `await` before it",
             "nothing after this `await` can suspend",
         ],
@@ -900,8 +964,10 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
                   implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
-                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
-                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
+                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+                  Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
+                  that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
         patterns: &[
             "does not implement Eq",
@@ -1026,7 +1092,6 @@ static CODES: &[Code] = &[
         patterns: &[
             "cannot index a",
             "cannot match",
-            "cannot order",
             "cannot loop over",
             "but this function returns",
             "give different types",
@@ -1077,8 +1142,8 @@ mod tests {
                 "frozen-list",
             ),
             (
-                "ys would share its list with xs, so changing one would change both",
-                "shared-list",
+                "ys could change the list it is given, but xs never changes: give it a copy: list(xs)",
+                "list-stays",
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
@@ -1104,11 +1169,11 @@ mod tests {
                 "list-stays",
             ),
             (
-                "xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+                "xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)",
                 "list-lent",
             ),
             (
-                "row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+                "row is an item of a list, so it cannot go where it could change: give a copy: list(row)",
                 "list-lent",
             ),
             (
@@ -1178,8 +1243,14 @@ mod tests {
         assert_eq!(d.code, "type");
         assert_eq!(d.show("a.sq"), "a.sq:3:7: type error[type]: say \"hi\"\n\tand go");
         assert_eq!(
-            d.json("a.sq"),
+            d.json("a.sq", None),
             r#"{"file":"a.sq","line":3,"col":7,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
+        );
+        let source = Source::from("fn f() -> Int { var x = 1; x }");
+        let found = check_program(&source);
+        assert_eq!(
+            found[0].json("a.sq", source.fix(&found[0]).as_ref()),
+            r#"{"file":"a.sq","line":1,"col":17,"kind":"type","code":"var-never-changes","message":"x never changes: define it with let x = ...","fix":{"title":"make it a let","edits":[{"line":1,"col":17,"end_line":1,"end_col":20,"text":"let"}]}}"#
         );
         assert_eq!(json_str("\u{1}é"), "\"\\u0001é\"");
         let d = Diagnostic::from_message("type error: line 4: x is never used: use it");
