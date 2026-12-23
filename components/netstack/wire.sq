@@ -5,11 +5,11 @@
 // An IPv4 address is a U32 here, and a hardware address 6 Bytes.
 
 /// What an Ethernet frame holds.
-pub let IS_IP = u16(0x800)
-pub let IS_ARP = u16(0x806)
+pub const IS_IP = u16(0x800)
+pub const IS_ARP = u16(0x806)
 
 /// The hardware address of everyone on the network.
-pub let EVERYONE = bytes([u8(255), 255, 255, 255, 255, 255])
+pub const EVERYONE = bytes([u8(255), 255, 255, 255, 255, 255])
 
 pub record Ethernet be {
     target: Bytes at 0..6,
@@ -18,8 +18,8 @@ pub record Ethernet be {
 }
 
 /// The most an Ethernet frame holds after its header, and that size.
-pub let MTU = 1500
-pub let ETHERNET = 14
+pub const MTU = 1500
+pub const ETHERNET = 14
 
 /// A question for the hardware address of an IPv4 address, or its answer.
 pub record Arp be {
@@ -34,8 +34,8 @@ pub record Arp be {
     target: U32 at 24,
 }
 
-pub let ASKS = u16(1)
-pub let ANSWERS = u16(2)
+pub const ASKS = u16(1)
+pub const ANSWERS = u16(2)
 
 record Ip be {
     /// The version, 4, and the header's size in words.
@@ -51,15 +51,15 @@ record Ip be {
     target: U32 at 16,
 }
 
-let IP = 20
+const IP = 20
 
 /// The bits of `fragment` that say this is not a whole datagram: more come,
 /// or it does not start at 0.
-let IN_FRAGMENTS = u16(0x3fff)
+const IN_FRAGMENTS = u16(0x3fff)
 
-pub let ICMP = u8(1)
-pub let TCP = u8(6)
-pub let UDP = u8(17)
+pub const ICMP = u8(1)
+pub const TCP = u8(6)
+pub const UDP = u8(17)
 
 record Icmp be { kind: U8 at 0, code: U8 at 1, checksum: U16 at 2 = 0, rest: U32 at 4 }
 
@@ -78,16 +78,16 @@ record Tcp be {
 }
 
 /// What a TCP segment's flags say.
-pub let FIN = u8(1)
-pub let SYN = u8(2)
-pub let RST = u8(4)
-pub let PSH = u8(8)
-pub let ACK = u8(16)
+pub const FIN = u8(1)
+pub const SYN = u8(2)
+pub const RST = u8(4)
+pub const PSH = u8(8)
+pub const ACK = u8(16)
 
-let TCP_SIZE = 20
+const TCP_SIZE = 20
 
 /// The most data in a TCP segment that needs no options.
-pub let MAX_SEGMENT = MTU - IP - TCP_SIZE
+pub const MAX_SEGMENT = MTU - IP - TCP_SIZE
 
 /// A packet from or to the network, without its headers.
 pub record Packet {
@@ -238,11 +238,11 @@ pub fn Datagram.from_packet(packet: Packet) -> Result<Datagram, Str> {
 }
 
 /// The kinds of TCP options.
-let END = u8(0)
-let NOTHING = u8(1)
-let MSS = u8(2)
-let MAY_SACK = u8(4)
-let SACK = u8(5)
+const END = u8(0)
+const NOTHING = u8(1)
+const MSS = u8(2)
+const MAY_SACK = u8(4)
+const SACK = u8(5)
 
 fn Segment.options(self) -> Bytes {
     var options = bytes(0)
@@ -326,21 +326,20 @@ fn read_options(raw: Bytes) -> Options {
         if size < 2 || at + size > raw.len() {
             break
         }
-        if raw[at] == MSS && size == 4 {
-            mss = Some(int(raw.u16_be(at + 2)))
-        }
-        if raw[at] == MAY_SACK {
-            may_sack = true
+        match raw[at] {
+            MSS => if size == 4 { mss = Some(int(raw.u16_be(at + 2))) }
+            MAY_SACK => { may_sack = true }
+            _ => {}
         }
         at += size
     }
     Options { mss, may_sack }
 }
 
-let ECHO = u8(8)
-let ECHO_ANSWER = u8(0)
-let UNREACHABLE = u8(3)
-let NO_PORT = u8(3)
+const ECHO = u8(8)
+const ECHO_ANSWER = u8(0)
+const UNREACHABLE = u8(3)
+const NO_PORT = u8(3)
 
 fn icmp(kind: U8, code: U8, rest: U32, data: Bytes) -> Bytes {
     var raw = Icmp { kind, code, rest }.to_bytes()

@@ -13,31 +13,31 @@ use sha256/sha256
 
 /// The most frames that may wait for room on the link: connections send no
 /// more then, and replies are dropped.
-let MAX_WAITING = 32
+const MAX_WAITING = 32
 
 /// The most connections and UDP sockets at once, for all callers together.
-pub let MAX_SOCKETS = 32
+pub const MAX_SOCKETS = 32
 
 /// The most connections from outside at once: the rest of the sockets are for
 /// the connections that callers make.
-pub let MAX_ACCEPTED = 16
+pub const MAX_ACCEPTED = 16
 
 /// How many connections a listener takes in before its caller accepts them.
-pub let BACKLOG = 4
+pub const BACKLOG = 4
 
 /// The most connections that close after their caller left them.
-let MAX_LEFT = 16
+const MAX_LEFT = 16
 
 /// How many datagrams a socket keeps until its caller reads them.
-let MAX_DATAGRAMS = 16
+const MAX_DATAGRAMS = 16
 
 /// The most data in a datagram that is sent whole.
-let MAX_DATAGRAM = 1472
+const MAX_DATAGRAM = 1472
 
 /// Local ports for connections and sockets: from the first of them on (RFC
 /// 6335's dynamic ports).
-pub let FIRST_DYNAMIC = u16(49152)
-let DYNAMIC = 65536 - 49152
+pub const FIRST_DYNAMIC = u16(49152)
+const DYNAMIC = 65536 - 49152
 
 /// A datagram that arrived.
 pub record Received { address: U32, port: U16, data: Bytes }
@@ -122,10 +122,10 @@ pub fn Stack.take(self, frame: Bytes, now: Int) -> Result<Nil, Str> {
     if !is_mine && ethernet.target != EVERYONE {
         return Err("a frame for another card")
     }
-    if ethernet.kind == IS_ARP {
-        self.take_arp(Arp.from_bytes(frame, Ethernet.size())?, now)
-    } else if ethernet.kind == IS_IP {
-        self.take_packet(Packet.from_bytes(frame, Ethernet.size())?, is_mine, now)?
+    match ethernet.kind {
+        IS_ARP => self.take_arp(Arp.from_bytes(frame, Ethernet.size())?, now)
+        IS_IP => self.take_packet(Packet.from_bytes(frame, Ethernet.size())?, is_mine, now)?
+        _ => {}
     }
     Ok(nil)
 }
@@ -172,10 +172,10 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
     if !is_mine || packet.target != settings.address || !is_machine(packet.source) || settings.is_for_all(packet.source) {
         return Err("a packet for another machine")
     }
-    if packet.protocol == ICMP {
-        self.send(pong(packet)?, now)
-    } else if packet.protocol == TCP {
-        self.take_segment(Segment.from_packet(packet)?, packet.source, now)
+    match packet.protocol {
+        ICMP => self.send(pong(packet)?, now)
+        TCP => self.take_segment(Segment.from_packet(packet)?, packet.source, now)
+        _ => {}
     }
     Ok(nil)
 }
@@ -484,9 +484,7 @@ pub fn Stack.send_to(self, socket: Socket, address: U32, port: U16, data: Bytes,
 
 /// The next datagram that `socket` received.
 pub fn Socket.next(self) -> Option<Received> {
-    let first = self.received.first()?
-    self.received = self.received.iter().skip(1).to_list()
-    Some(first)
+    if self.received.len() > 0 { Some(self.received.pop_first()) } else { None }
 }
 
 /// The caller is done with `socket`.

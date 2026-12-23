@@ -4,9 +4,9 @@ use @/time/{MILLISECOND, SECOND}
 
 /// The shortest and the longest wait, and the one before any answer. The
 /// shortest is longer than peers wait before they acknowledge.
-let MIN_WAIT = 200 * MILLISECOND
-let MAX_WAIT = 60 * SECOND
-let FIRST_WAIT = SECOND
+const MIN_WAIT = 200 * MILLISECOND
+const MAX_WAIT = 60 * SECOND
+const FIRST_WAIT = SECOND
 
 /// How long to wait for an acknowledgement before sending again.
 pub class Patience {
@@ -43,7 +43,7 @@ pub fn Patience.learn(self, time: Int)
 }
 
 /// The most to have under way, whatever the network takes.
-let MAX_FLIGHT = 1 << 20
+const MAX_FLIGHT = 1 << 20
 
 /// How much to have under way at most, so as not to swamp the network: more
 /// as acknowledgements come, and less when something gets lost.

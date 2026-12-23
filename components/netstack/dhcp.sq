@@ -4,8 +4,8 @@ use @/time/SECOND
 use @/wire/dotted
 
 /// The ports of a server and a client.
-pub let SERVER = u16(67)
-pub let CLIENT = u16(68)
+pub const SERVER = u16(67)
+pub const CLIENT = u16(68)
 
 /// What the server gave: this machine's address, how many of its bits are
 /// the network's, and what else is there.
@@ -67,16 +67,16 @@ pub class Dhcp {
 
 /// How long to wait for an answer the first time. Each wait is twice as long
 /// as the last, up to `MAX_WAIT`.
-let WAIT = 2 * SECOND
-let MAX_WAIT = 64 * SECOND
+const WAIT = 2 * SECOND
+const MAX_WAIT = 64 * SECOND
 
 /// How often to ask for what was offered before looking for a server again.
-let TRIES = 4
+const TRIES = 4
 
 /// The shortest time between two tries to keep an address, and the shortest
 /// time that an address is taken to be good for.
-let KEEP_WAIT = 60 * SECOND
-let MIN_LEASE = 120
+const KEEP_WAIT = 60 * SECOND
+const MIN_LEASE = 120
 
 /// `id` is random.
 pub fn Dhcp.new(mac: Bytes, id: U32, now: Int) -> Dhcp
@@ -160,28 +160,28 @@ record Header be {
     magic: U32 at 236 = 0x6382_5363,
 }
 
-let TO_SERVER = u8(1)
-let TO_CLIENT = u8(2)
+const TO_SERVER = u8(1)
+const TO_CLIENT = u8(2)
 
 /// The options this uses, by their numbers.
-let MASK = 1
-let ROUTER = 3
-let DNS = 6
-let WANTED = 50
-let LEASE = 51
-let KIND = 53
-let SERVER_IS = 54
-let WISHES = 55
-let RENEW = 58
-let REBIND = 59
-let END = 255
+const MASK = 1
+const ROUTER = 3
+const DNS = 6
+const WANTED = 50
+const LEASE = 51
+const KIND = 53
+const SERVER_IS = 54
+const WISHES = 55
+const RENEW = 58
+const REBIND = 59
+const END = 255
 
 /// What a message is.
-pub let DISCOVER = 1
-pub let OFFER = 2
-let REQUEST = 3
-pub let GIVEN = 5
-let REFUSED = 6
+pub const DISCOVER = 1
+pub const OFFER = 2
+const REQUEST = 3
+pub const GIVEN = 5
+const REFUSED = 6
 
 fn number_option(number: Int, value: U32) -> Bytes {
     var raw = bytes([u8(number), 4, 0, 0, 0, 0])
@@ -213,21 +213,26 @@ pub fn Dhcp.take(self, raw: Bytes, now: Int) -> Result<Nil, Str> {
         return Err("a message for another client")
     }
     let options = read_options(raw[Header.size()..raw.len()])
-    let kind = options.get(KIND).ok_or("a message of no kind")?
-    let is_kind = fn(number: Int) { kind == bytes([u8(number)]) }
+    let raw_kind = options.get(KIND).ok_or("a message of no kind")?
+    if raw_kind.len() != 1 {
+        return Err("a message of no kind")
+    }
+    let kind = int(raw_kind[0])
     match self.phase {
-        .Asking => if is_kind(OFFER) {
+        .Asking => if kind == OFFER {
             self.phase = .Taking(lease_in(header.yours, options, now)?)
             self.tries = 0
             self.next = now
         }
-        .Taking(_) | .Has(_) => if is_kind(GIVEN) {
-            let lease = lease_in(header.yours, options, now)?
-            self.phase = .Has(lease)
-            self.tries = 0
-            self.next = lease.renew
-        } else if is_kind(REFUSED) {
-            self.start_over(now)
+        .Taking(_) | .Has(_) => match kind {
+            GIVEN => {
+                let lease = lease_in(header.yours, options, now)?
+                self.phase = .Has(lease)
+                self.tries = 0
+                self.next = lease.renew
+            }
+            REFUSED => self.start_over(now)
+            _ => {}
         }
     }
     Ok(nil)
@@ -302,7 +307,7 @@ pub fn said(client: Dhcp, kind: Int, time: Int) -> Bytes {
     raw
 }
 
-let MAC = bytes("client")
+const MAC = bytes("client")
 
 /// A client that has an address for 1000 seconds since 0.
 fn with_lease() -> Result<Dhcp, Str> {

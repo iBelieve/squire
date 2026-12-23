@@ -32,20 +32,20 @@ use @/tests/stack as stack_of
 use @/wire/{Datagram as Asked, Packet, framed}
 
 /// The longest a call waits before it returns empty-handed.
-let WAIT = SECOND
+const WAIT = SECOND
 
 /// The longest to wait for frames at a time: what other calls send meanwhile
 /// can be due again sooner than what the wait was for.
-let NAP = 100 * MILLISECOND
+const NAP = 100 * MILLISECOND
 
 /// How long to wait for the link to have room again.
-let ROOM = MILLISECOND
+const ROOM = MILLISECOND
 
 /// How many frames the driver had given when the stack last took some in.
 var seen = u64(0)
 
 /// The most sockets that callers may hold, with those that are over.
-let MAX_HANDLES = 256
+const MAX_HANDLES = 256
 
 /// The stack, which the first call starts.
 var started: Option<Stack> = None
@@ -96,12 +96,13 @@ fn turn(stack: Stack) -> Result<Bool, Str> {
     for line in stack.take_news() {
         print(line)
     }
-    let waiting = stack.take_frames()
-    for (i, frame) in waiting.iter().enumerate() {
-        if !Link.send(frame).map_err(driver_failed)? {
-            stack.put_back(waiting.iter().skip(i).map(fn(left) { bytes(left) }).to_list())
+    var waiting = stack.take_frames()
+    while waiting.len() > 0 {
+        if !Link.send(waiting[0]).map_err(driver_failed)? {
+            stack.put_back(waiting)
             break
         }
+        let _ = waiting.pop_first()
     }
     Ok(received.frames.len() > 0)
 }
@@ -328,9 +329,9 @@ provide squire:net/Listen {
 // A card on a network with a DHCP server, and a machine that repeats what
 // comes to its port 7. That is a stack of its own.
 fake Link {
-    let FAR = u32(0x0a00_0202)
-    var far_stack: Option<Stack> = None
-    var far_port: Option<Port> = None
+    const FAR = u32(0x0a00_0202)
+    var far = stack_of(FAR, name: 9)
+    var far_port = far.listen(7).ok()
     var echoing: List<Tcp> = []
     // What the DHCP server says next, if there is one.
     var has_dhcp = true
@@ -342,22 +343,13 @@ fake Link {
     // Whether frames for nobody keep coming.
     var is_noisy = false
 
-    fn far() -> Stack {
-        if let Some(stack) = far_stack { return stack }
-        // Not before the test runs, when what it uses is set.
-        let new = stack_of(FAR, name: 9)
-        far_port = new.listen(7).ok()
-        far_stack = Some(new)
-        new
-    }
-
     fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
 
     fn send(frame: Bytes) -> Result<Bool, Str> {
         if is_broken { return Err("it is broken") }
         if room == 0 { return Ok(false) }
         room -= 1
-        let _ = Link.far().take(frame, now())
+        let _ = far.take(frame, now())
         if has_dhcp { Link.give(frame) }
         Ok(true)
     }
@@ -370,7 +362,7 @@ fake Link {
                 let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
                 let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
                 let packet = answer.packet(source: FAR, target: 0xffff_ffff)
-                given.push(framed(0x800, source: Link.far().mac, target: near.mac, data: packet.to_bytes(1)))
+                given.push(framed(0x800, source: far.mac, target: near.mac, data: packet.to_bytes(1)))
             }
         }
     }
@@ -378,7 +370,7 @@ fake Link {
     fn receive() -> Result<Received, Str> {
         if is_broken { return Err("it is broken") }
         if let Some(port) = far_port {
-            if let Some(called) = Link.far().accept(port) { echoing.push(called) }
+            if let Some(called) = far.accept(port) { echoing.push(called) }
         }
         for tcp in echoing {
             match tcp.receive(1000) {
@@ -386,12 +378,12 @@ fake Link {
                 _ => tcp.close(),
             }
         }
-        Link.far().work(now())
+        far.work(now())
         if is_noisy {
             time += 1_000_000
             given.push(bytes(60))
         }
-        let frames = take(given) + Link.far().take_frames()
+        let frames = take(given) + far.take_frames()
         so_far += u64(frames.len())
         Ok(Received { frames, so_far })
     }
@@ -466,7 +458,7 @@ test "a connection from outside is accepted, and answers" {
     let _ = await Sockets.current_settings()?
     let listener = Listen.tcp_listen(22)?
     assert(await listener.accept()? is None, "nobody called")
-    let caller = Link.far().connect(0x0a00_020f, 22, now())?
+    let caller = far.connect(0x0a00_020f, 22, now())?
     let accepted = await listener.accept()?.ok_or("nobody called")?
     assert_eq(accepted.peer()?, "10.0.2.2:{caller.local_port}")
     assert(await accepted.has_room()?, "it is empty")
@@ -487,11 +479,11 @@ test "a connection from outside is accepted, and answers" {
 test "datagrams arrive one at a time" {
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
-    let theirs = Link.far().bind()?
+    let theirs = far.bind()?
     socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
     let _ = await socket.receive_from()?
     let got = theirs.next().ok_or("nothing came")?
-    for text in ["b", "c"] { Link.far().send_to(theirs, got.address, got.port, bytes(text), now())? }
+    for text in ["b", "c"] { far.send_to(theirs, got.address, got.port, bytes(text), now())? }
     for text in ["b", "c"] {
         assert_eq(await socket.receive_from()?.map(fn(one) { (one.address, one.port, one.data) }), Some((to_address(FAR), theirs.port, bytes(text))))
     }

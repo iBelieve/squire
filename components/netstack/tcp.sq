@@ -17,33 +17,33 @@ use @/wire/{ACK, FIN, MAX_SEGMENT, PSH, RST, SYN, Segment, dotted}
 
 /// How many bytes wait in a connection each way: the largest window that TCP
 /// can say without scaling.
-pub let BUFFER = 65535
+pub const BUFFER = 65535
 
 /// The least that is worth telling the peer: that much more room.
-let MORE_ROOM = BUFFER / 4
+const MORE_ROOM = BUFFER / 4
 
 /// The smallest segments to send, however small ones the peer asks for, and
 /// those for a peer that does not say.
-let MIN_MSS = 64
-let DEFAULT_MSS = 536
+const MIN_MSS = 64
+const DEFAULT_MSS = 536
 
 /// How long the connection may leave a peer that is quiet alone, before it
 /// asks whether that is still there, and how long that may take to answer
 /// this or anything else.
-let QUIET = 10 * SECOND
-let SILENCE = 30 * SECOND
+const QUIET = 10 * SECOND
+const SILENCE = 30 * SECOND
 
 /// The same for a connection from outside that nobody accepted yet. Short,
 /// because one whose peer does not answer keeps others out.
-let CALL_QUIET = SECOND
-let CALL_SILENCE = 3 * SECOND
+const CALL_QUIET = SECOND
+const CALL_SILENCE = 3 * SECOND
 
 /// How long a connection that its caller left may take to close.
-let LINGER = 10 * SECOND
+const LINGER = 10 * SECOND
 
 /// How long a closed one still answers a peer that did not hear the last
 /// acknowledgement.
-let REST = 10 * SECOND
+const REST = 10 * SECOND
 
 pub enum Phase {
     /// It asked for a connection.

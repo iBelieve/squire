@@ -3,17 +3,17 @@
 use @/time/{NEVER, SECOND}
 
 /// How long an answer counts, and how many are kept.
-let KNOWN_FOR = 60 * SECOND
-let MAX_KNOWN = 64
+const KNOWN_FOR = 60 * SECOND
+const MAX_KNOWN = 64
 
 /// How often to ask for an address before its packets are dropped, and how
 /// long to wait for each answer.
-let TRIES = 3
-let WAIT = SECOND
+const TRIES = 3
+const WAIT = SECOND
 
 /// The most addresses to ask for at once, and packets to keep for each.
-let MAX_ASKED = 16
-let MAX_HELD = 8
+const MAX_ASKED = 16
+const MAX_HELD = 8
 
 record Known { mac: Bytes, until: Int }
 

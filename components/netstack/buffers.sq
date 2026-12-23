@@ -79,7 +79,7 @@ pub fn Outgoing.free(self, place: Int)
 pub record Span { from: Int, to: Int } where from < to
 
 /// The most gaps it remembers. A peer that makes more sends the bytes again.
-let MAX_SPANS = 32
+const MAX_SPANS = 32
 
 /// The bytes to read, and those that came after a gap.
 pub class Incoming {

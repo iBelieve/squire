@@ -8,8 +8,8 @@ use @/time/{MILLISECOND, NEVER, SECOND}
 use @/wire/{ACK, FIN, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
 
 /// The addresses of the two.
-let A = u32(0x0a00_0001)
-let B = u32(0x0a00_0002)
+const A = u32(0x0a00_0001)
+const B = u32(0x0a00_0002)
 
 /// A frame on its way.
 record Flying { at: Int, to_a: Bool, frame: Bytes }
@@ -180,9 +180,10 @@ test "one lost segment costs no time-out" {
     let net = net()
     let (ours, theirs) = net.connect()?
     let _ = ours.send(text(BUFFER))?
-    net.step(NEVER)
-    // The first of ten segments is on its way.
-    net.flying = net.flying.iter().skip(1).to_list()
+    net.step(net.now + 1)
+    // Ten segments are on their way, and the first gets lost.
+    assert_eq(net.flying.len(), 10)
+    let _ = net.flying.pop_first()
     let start = net.now
     var come = 0
     net.until(fn() {
