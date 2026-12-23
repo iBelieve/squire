@@ -220,7 +220,7 @@ test "a long response is cut" {
 test "a response is printed while it comes" {
     assert_eq(await run(["fetch", "--stream", "--post", "one\ntwo and three\n", "https://a.test/"]), Ok(nil))
     // A line too long to wait for the end of.
-    assert_eq(await run(["fetch", "--stream", "--post", (0..5000).iter().map(fn(_) { "long" }).to_list().join(""), "https://a.test/"]), Ok(nil))
+    assert_eq(await run(["fetch", "--stream", "--post", ["long"].repeat(5000).join(""), "https://a.test/"]), Ok(nil))
     assert_eq(asked, 2)
 }
 
