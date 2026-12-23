@@ -230,6 +230,30 @@ impl Default for Source {
     }
 }
 
+/// The code of a file of the compiler's own that is added to programs, which
+/// starts at the line `first`. What it defines has names as if it were in a
+/// module `module`: `module/name`.
+pub(crate) fn added(module: &str, text: &str, first: u32) -> Block {
+    let sources = front::Sources {
+        files: vec![front::SourceFile {
+            path: module,
+            package: 0,
+            module,
+            line: first,
+            text,
+        }],
+        packages: vec![front::SourcePackage {
+            name: "",
+            libraries: Vec::new(),
+        }],
+        library: false,
+    };
+    match front::program(&sources, &[], false) {
+        Ok(given) => given.reader("").program(&[text]).block,
+        Err(problems) => panic!("{module}: {problems:?}"),
+    }
+}
+
 impl From<&str> for Source {
     /// A file on its own.
     fn from(text: &str) -> Source {
@@ -493,10 +517,16 @@ impl Source {
         };
         let exports = std::mem::take(&mut outline.exports);
         let header = self.header_of(outline);
+        let mut block = program.block;
+        let package = self.packages.first().map(|p| p.manifest.package.name.as_str());
+        crate::sqd::add(&mut block, package).map_err(|errors| {
+            let placed = |(pos, message)| Diagnostic::new(Kind::Type, pos, message);
+            Wrong(errors.into_iter().map(placed).collect())
+        })?;
         Ok(Read {
             exports: matches!(header, Header::Package(..)).then_some(exports),
             header,
-            block: program.block,
+            block,
             text,
             private: (program.private.into_iter())
                 .map(|(name, file)| (name, lines(file)))
@@ -515,10 +545,13 @@ impl Source {
         block
     }
 
-    /// Whether a line is in the program's own package, not a library's.
+    /// Whether a line is in the program's own package, not a library's, nor
+    /// in what [`crate::sqd`] adds.
     pub fn is_own(&self, line: u32) -> bool {
-        self.line(line)
-            .is_some_and(|(file, _)| self.files[file].package == 0)
+        line < crate::sqd::LINE
+            && self
+                .line(line)
+                .is_some_and(|(file, _)| self.files[file].package == 0)
     }
 
     /// Where a line is, as the person knows it: a file and a line of it.
