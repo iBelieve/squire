@@ -228,7 +228,7 @@ fn sample() -> Bytes {
 
 /// `count` of the character `s`.
 fn many(s: Str, count: Int) -> Str {
-    (0..count).iter().map(fn(_) { s }).to_list().join("")
+    [s].repeat(count).join("")
 }
 
 fn shown(value: Value) -> Str {

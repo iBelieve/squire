@@ -507,7 +507,7 @@ fn Key.once(self) -> Key {
 /// Where a table without rowids has each column: those of the primary key
 /// come first.
 fn Reader.places(self, key: Key) -> List<Int> {
-    var places = self.columns.iter().map(fn(_) { -1 }).to_list()
+    var places = [-1].repeat(self.columns.len())
     for (place, column) in key.columns.iter().enumerate() {
         if places[column] < 0 {
             places[column] = place
