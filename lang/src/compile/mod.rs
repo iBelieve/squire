@@ -95,12 +95,13 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// A `todo()` in it compiles (and fails when it runs), except in CI
 /// ([`crate::diag::in_ci`]), which refuses it.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
-    build(source, crate::diag::in_ci())
+    build(source, crate::diag::in_ci(), true)
 }
 
 /// Compile `source` as [`module`] does; with `refuse_todo`, a `todo()`
-/// in it is an error.
-pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
+/// in it is an error, and with `refuse_mistakes`, a contract that is never
+/// true somewhere, which the tests make on purpose to see it fail.
+pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`), which squire-mkimage compiles.
     // Here, a program is its top-level code.
@@ -137,6 +138,9 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     }
     let rec = checker.recorded();
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program], &[], &[]);
+    if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
     c.program(&program)?;
     c.m.finish()
 }
@@ -161,8 +165,10 @@ pub fn world_module(
     }
     let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let exports: Vec<Rc<str>> = desc.exports.iter().map(|f| desc.export_name(f).into()).collect();
-    let mut c = Compiler::new(&checker, rec, &blocks, &[], &exports);
+    let mut c = Compiler::new(&checker, rec, &blocks, &[], &desc.called_by_glue());
+    if let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
     // The imports first: the file's top-level code may call them.
     let mut stubs = Vec::new();
     // Each exported resource's intrinsics, imported after the world's

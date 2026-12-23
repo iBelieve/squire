@@ -78,19 +78,22 @@ pub record Group {
     /// are not wide.
     block_map_sum: U32,
     inode_map_sum: U32,
-}
+} where inode_table >= 0
 
 /// The block with group `number`'s descriptor, and where in it. They come
 /// right after the superblock's block.
 fn Volume<D>.descriptor(self, number: Int) -> (Int, Int)
     requires number >= 0 && number < self.superblock.groups()
+    ensures result.0 >= 0
 {
     let layout = self.superblock
     let per_block = layout.block_size / layout.descriptor_size
     (layout.first_block + 1 + number / per_block, number % per_block * layout.descriptor_size)
 }
 
-pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
+pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str>
+    requires number >= 0 && number < self.superblock.groups()
+{
     let (block, at) = self.descriptor(number)
     let raw = self.blocks.block(block, .Several)?
     if self.superblock.seed != None && raw.u16_le(at + SUM_AT) != self.descriptor_sum(number, raw, at) {
@@ -98,10 +101,14 @@ pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
     }
     let low = Narrow.from_bytes(raw, at)?
     let high = if self.is_wide() { Wide.from_bytes(raw, at)? } else { NO_WIDE }
-    let group = Group {
+    let inode_table = int(low.inode_table) | int(high.inode_table) << 32
+    if !self.blocks.has(start: inode_table, count: 1) {
+        return Err("the file system is damaged: a block group's inodes are not on the disk")
+    }
+    Ok(Group {
         block_map: int(low.block_map) | int(high.block_map) << 32,
         inode_map: int(low.inode_map) | int(high.inode_map) << 32,
-        inode_table: int(low.inode_table) | int(high.inode_table) << 32,
+        inode_table: inode_table,
         free_blocks: int(low.free_blocks) | int(high.free_blocks) << 16,
         free_inodes: int(low.free_inodes) | int(high.free_inodes) << 16,
         folders: int(low.folders) | int(high.folders) << 16,
@@ -109,11 +116,7 @@ pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
         unused_inodes: int(low.unused_inodes) | int(high.unused_inodes) << 16,
         block_map_sum: u32(low.block_map_sum) | u32(high.block_map_sum) << 16,
         inode_map_sum: u32(low.inode_map_sum) | u32(high.inode_map_sum) << 16,
-    }
-    if !self.blocks.has(start: group.inode_table, count: 1) {
-        return Err("the file system is damaged: a block group's inodes are not on the disk")
-    }
-    Ok(group)
+    })
 }
 
 fn Volume<D>.is_wide(self) -> Bool {
@@ -144,7 +147,10 @@ fn Volume<D>.map_mask(self) -> U32 {
 }
 
 /// Group `number`'s map of its blocks, and that of its inodes.
-fn Volume<D>.block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
+fn Volume<D>.block_map(self, number: Int, group: Group) -> Result<Bytes, Str>
+    requires number >= 0 && number < self.superblock.groups()
+    ensures Ok(map) => map.len() == self.superblock.block_size
+{
     if group.flags & NO_BLOCK_MAP != 0 {
         return self.new_block_map(number, group)
     }
@@ -152,7 +158,9 @@ fn Volume<D>.block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
     self.blocks.block(group.block_map, .InUse { sum: group.block_map_sum, size: size, mask: self.map_mask() })
 }
 
-fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str> {
+fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str>
+    ensures Ok(map) => map.len() == self.superblock.block_size
+{
     let count = self.superblock.inodes_per_group
     if group.flags & NO_INODE_MAP != 0 {
         let size = self.superblock.block_size
@@ -163,7 +171,10 @@ fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str> {
 
 /// The map of the blocks of group `number`, which has none yet: only the file
 /// system's own structures are in use there.
-fn Volume<D>.new_block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
+fn Volume<D>.new_block_map(self, number: Int, group: Group) -> Result<Bytes, Str>
+    requires number >= 0 && number < self.superblock.groups()
+    ensures Ok(map) => map.len() == self.superblock.block_size
+{
     let layout = self.superblock
     let size = layout.block_size
     let first = layout.first_block + number * layout.blocks_per_group
@@ -191,7 +202,9 @@ fn Volume<D>.new_block_map(self, number: Int, group: Group) -> Result<Bytes, Str
 
 /// Change group `number` to `group`, and the superblock's counts by as much as
 /// the group's.
-fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str> {
+fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str>
+    requires number >= 0 && number < self.superblock.groups()
+{
     let before = self.group(number)?
     self.check_counts(before)?
     self.check_counts(group)?
@@ -261,7 +274,7 @@ fn damaged<T>() -> Result<T, Str> {
 /// the first, and how many.
 pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), Str>
     requires most > 0
-    ensures Ok((_, count)) => count >= 1 && count <= most
+    ensures Ok((first, count)) => first >= 0 && count >= 1 && count <= most
 {
     let layout = self.superblock
     let wanted = if goal >= layout.first_block && goal < layout.blocks { goal - layout.first_block } else { 0 }
@@ -292,7 +305,7 @@ pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), S
                     block_map_sum: self.map_sum(map, layout.blocks_per_group),
                     ..group
                 })?
-                self.blocks.put(group.block_map, map)
+                self.put_map(group.block_map, map)?
                 return Ok((first + at, count))
             }
             None => {}
@@ -329,18 +342,21 @@ pub fn Volume<D>.give_blocks(self, start: Int, count: Int) -> Result<Nil, Str> {
             block_map_sum: self.map_sum(map, layout.blocks_per_group),
             ..group
         })?
-        self.blocks.put(group.block_map, map)
+        self.put_map(group.block_map, map)?
         next += here
     }
     Ok(nil)
 }
 
 /// The group inode `number` is in, and which of its inodes it is.
-pub fn Volume<D>.group_of(self, number: Int) -> (Int, Int)
-    requires number >= 1
+pub fn Volume<D>.group_of(self, number: Int) -> Result<(Int, Int), Str>
+    ensures Ok((group, index)) => number > 0 && group >= 0 && group < self.superblock.groups() && index >= 0
 {
+    if number < 1 || number > self.superblock.inodes {
+        return Err("the file system is damaged: it has no inode {number}")
+    }
     let per_group = self.superblock.inodes_per_group
-    ((number - 1) / per_group, (number - 1) % per_group)
+    Ok(((number - 1) / per_group, (number - 1) % per_group))
 }
 
 /// Take a free inode, in group `home` or one after it.
@@ -369,7 +385,7 @@ pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str>
                     inode_map_sum: self.map_sum(map, per_group),
                     ..group
                 })?
-                self.blocks.put(group.inode_map, map)
+                self.put_map(group.inode_map, map)?
                 return Ok(number * per_group + at + 1)
             }
             None => { return damaged() }
@@ -380,7 +396,7 @@ pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str>
 
 /// Give back inode `number`.
 pub fn Volume<D>.give_inode(self, inode: Int, folder: Bool) -> Result<Nil, Str> {
-    let (number, at) = self.group_of(inode)
+    let (number, at) = self.group_of(inode)?
     let group = self.group(number)?
     var map = self.inode_map(group)?
     let folders = group.folders - if folder { 1 } else { 0 }
@@ -394,7 +410,18 @@ pub fn Volume<D>.give_inode(self, inode: Int, folder: Bool) -> Result<Nil, Str> 
         inode_map_sum: self.map_sum(map, self.superblock.inodes_per_group),
         ..group
     })?
-    self.blocks.put(group.inode_map, map)
+    self.put_map(group.inode_map, map)?
+    Ok(nil)
+}
+
+/// Put `map` in block `place`, where its group says that it is.
+fn Volume<D>.put_map(self, place: Int, own map: Bytes) -> Result<Nil, Str>
+    requires map.len() == self.superblock.block_size
+{
+    if !self.blocks.has(start: place, count: 1) {
+        return damaged()
+    }
+    self.blocks.put(place, map)
     Ok(nil)
 }
 
@@ -403,7 +430,10 @@ fn bit_of(bit: Int) -> U8 {
 }
 
 /// `map` with the bits from `from` on and before `end` set, if any.
-fn with_bits(own map: Bytes, from: Int, end: Int) -> Bytes {
+fn with_bits(own map: Bytes, from: Int, end: Int) -> Bytes
+    requires from >= 0 && end <= map.len() * 8
+    ensures result.len() == old(map.len())
+{
     for bit in from..end {
         map[bit / 8] |= bit_of(bit)
     }

@@ -1,4 +1,5 @@
 use @/checksum/{crc32c, file_seed}
+use @/extents/ROOT_SIZE
 
 /// What a file is.
 pub enum Kind {
@@ -37,7 +38,7 @@ pub record Inode {
     /// What the checksums of its blocks go on from, on a disk that has them
     /// (checksum.sq).
     seed: U32,
-} where number > 0 && size >= 0 && attribute_block >= 0
+} where number > 0 && size >= 0 && size <= MAX_SIZE && attribute_block >= 0
 
 pub fn Inode.is_folder(self) -> Bool {
     self.kind == .Folder
@@ -87,6 +88,9 @@ let EXTRA = 32
 /// The most blocks a file can have: extents count them in 32 bits.
 let MAX_BLOCKS = 1 << 32
 
+/// The largest a file can be: with blocks of 32 KiB.
+let MAX_SIZE = MAX_BLOCKS * 32768
+
 let HAS_EXTENTS = u32(0x80000)
 
 /// Flags of a file nobody may change, or only add to; of a folder with an
@@ -113,9 +117,12 @@ fn seed_of(seed: U32, number: Int, raw: Bytes) -> U32 {
 
 /// `raw`, inode `number`, with its checksum, on a file system whose checksums
 /// go on from `seed`.
-pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
+pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes
+    requires raw.len() >= BASE
+    ensures result.len() == old(raw.len())
+{
     // An inode has the high half only if its fields go that far.
-    let has_high = raw.len() > BASE && BASE + int(raw.u16_le(BASE)) >= SUM_HIGH + 2
+    let has_high = raw.len() >= SUM_HIGH + 2 && BASE + int(raw.u16_le(BASE)) >= SUM_HIGH + 2
     raw.set_le(SUM_LOW, u16(0))
     if has_high {
         raw.set_le(SUM_HIGH, u16(0))
@@ -130,7 +137,10 @@ pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
 
 /// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
 /// and, if it has them, checksums that go on from `seed`.
-pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None) -> Result<Inode, Str> {
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None) -> Result<Inode, Str>
+    requires number > 0 && block_size > 0 && block_size <= 32768 && raw.len() >= BASE
+    ensures Ok(inode) => inode.number == number
+{
     let base = Base.from_bytes(raw, 0)?
     let mode = int(base.mode)
     if base.links == 0 || mode == 0 {
@@ -138,7 +148,7 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> =
     }
     let size = u64(base.size_low) | u64(base.size_high) << 32
     // Inodes larger than the base say how much of the rest is fields.
-    let fields = if raw.len() > BASE { BASE + int(raw.u16_le(BASE)) } else { BASE }
+    let fields = if raw.len() >= BASE + 2 { BASE + int(raw.u16_le(BASE)) } else { BASE }
     if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
         return Err("the file system is damaged: inode {number} makes no sense")
     }
@@ -175,7 +185,7 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> =
 /// The bytes of a new, empty file or folder, `size` of them, made at `now`,
 /// with the extents `map`.
 pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
-    requires size >= BASE && map.len() == 60
+    requires size >= BASE && map.len() == ROOT_SIZE
     ensures Ok(raw) => raw.len() == size
 {
     var raw = bytes(size)

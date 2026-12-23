@@ -151,7 +151,8 @@ fn files(args: &[String]) -> Result<Options, ExitCode> {
 
 /// `file`, read, parsed and checked against the WIT files in `wit`; an
 /// error of its own (exit with 2) if it cannot be read or its world found.
-fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
+/// `prove` is as for [`diag::checked_program`].
+fn read(file: &str, wit: &Path, prove: bool) -> Result<(Source, Checked), ExitCode> {
     let failed = |e: String| {
         eprintln!("{e}");
         ExitCode::from(2)
@@ -160,7 +161,7 @@ fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
         return Err(failed(format!("{file} is a data file, with no code in it")));
     }
     let source = Source::load(Path::new(file)).map_err(failed)?;
-    let checked = checked_source(&source, wit).map_err(|e| failed(format!("{file}: {e}")))?;
+    let checked = checked_source(&source, wit, prove).map_err(|e| failed(format!("{file}: {e}")))?;
     Ok((source, checked))
 }
 
@@ -214,7 +215,7 @@ fn check(options: &Options) -> ExitCode {
             }
             continue;
         }
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, true) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -255,7 +256,7 @@ fn fix(options: &Options) -> ExitCode {
         // fixes that undo each other end up where they were.
         let mut before = BTreeSet::new();
         for _ in 0..ROUNDS {
-            let (source, checked) = match read(file, &options.wit) {
+            let (source, checked) = match read(file, &options.wit, false) {
                 Ok(read) => read,
                 Err(code) => return code,
             };
@@ -337,7 +338,7 @@ fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
     for file in &options.files {
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -491,17 +492,18 @@ type Checked = Result<diag::Checked, Vec<Diagnostic>>;
 
 /// `source`, parsed and checked, as a program or as a component whose
 /// world is in `wit`; an error of its own if its world cannot be found.
-fn checked_source(source: &Source, wit: &Path) -> Result<Checked, String> {
+/// `prove` is as for [`diag::checked_program`].
+fn checked_source(source: &Source, wit: &Path, prove: bool) -> Result<Checked, String> {
     if matches!(source.header(), Ok(lang::module::Header::Program)) {
-        return Ok(diag::checked_program(source));
+        return Ok(diag::checked_program(source, prove));
     }
-    lang::wit::checked_file(source, wit)
+    lang::wit::checked_file(source, wit, prove)
 }
 
 /// Every error in `source`, as `check` finds them.
 #[cfg(test)]
 fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>, String> {
-    Ok(match checked_source(&source.into(), wit)? {
+    Ok(match checked_source(&source.into(), wit, true)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -510,7 +512,7 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
 fn print_api(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for (i, file) in options.files.iter().enumerate() {
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -735,7 +737,7 @@ mod tests {
     fn code_with_errors_still_has_its_signatures() {
         let api = |text: &str| {
             let source = Source::from(text);
-            let checked = checked_source(&source, &wit()).unwrap();
+            let checked = checked_source(&source, &wit(), false).unwrap();
             let (found, errors) = api_of("a.sq", &source, &checked);
             (found.map(|api| api.text()), errors)
         };
@@ -823,7 +825,7 @@ mod tests {
     fn health_lists_repeats_below_the_limit() {
         let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
         let source = Source::from(source);
-        let Ok(Ok(checked)) = checked_source(&source, &wit()) else {
+        let Ok(Ok(checked)) = checked_source(&source, &wit(), false) else {
             panic!("it checks")
         };
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);

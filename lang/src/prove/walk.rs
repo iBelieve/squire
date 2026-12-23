@@ -19,8 +19,8 @@
 //! `ensures` say.
 
 use super::changes::{Changes, Doing, Program, is_counted, is_list};
-use super::linear::{Fact, HashMap, HashSet, Sum, Unknown, Unknowns};
-use super::{Check, Found, Seen, before_code, generic};
+use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
+use super::{Check, Found, Seen, Spot, before_code, generic};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Pattern,
     Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit,
@@ -38,6 +38,23 @@ fn is_plain(ty: &Ty) -> bool {
 }
 
 /// The type of the items of a `ty`, a list or Bytes or a range.
+/// The numbers that `sum`, an unknown, is known to be one of, if there are
+/// few.
+fn one_of(s: &State, sum: &Sum) -> Vec<i128> {
+    let number = |side: &Rc<Fact>| match &**side {
+        Fact::Zero(zero) => sum
+            .minus(zero)
+            .and_then(|n| n.known())
+            .or(zero.plus(1, sum)?.known()),
+        _ => None,
+    };
+    let each = s.facts.iter().filter_map(|fact| match &**fact {
+        Fact::Any(sides) if sides.len() <= 4 => sides.iter().map(number).collect::<Option<Vec<_>>>(),
+        _ => None,
+    });
+    each.take(1).flatten().collect()
+}
+
 fn item_of(ty: &Ty) -> Ty {
     match ty {
         Ty::List(item) => (**item).clone(),
@@ -129,7 +146,7 @@ struct Called {
 /// What is known at one place.
 #[derive(Debug, Clone, Default)]
 struct State {
-    facts: Vec<Rc<Fact>>,
+    facts: Facts,
     vars: HashMap<Rc<str>, Var>,
     /// The `var` fields of objects: by object and name, with the class.
     fields: HashMap<(u32, Rc<str>), (Rc<str>, Val)>,
@@ -154,12 +171,7 @@ struct State {
 
 impl State {
     fn assume(&mut self, fact: Fact) {
-        match fact {
-            Fact::True => {}
-            Fact::False => self.dead = true,
-            Fact::All(facts) => self.facts.extend(facts),
-            fact => self.facts.push(Rc::new(fact)),
-        }
+        self.dead |= !self.facts.add(&fact);
     }
 
     /// Assume it if it can be told.
@@ -234,6 +246,10 @@ pub struct Walk<'p, 'a> {
     found: Found,
     /// Where the statement being followed is.
     at: Pos,
+    /// Whether the last condition asked about is sure to be false.
+    never: bool,
+    /// What the last contract asked about says.
+    asked: Rc<str>,
     /// Whether what is found counts. It does not in a round of a loop that
     /// is only to see what it changes, nor in a call that is followed.
     counts: bool,
@@ -261,6 +277,8 @@ pub struct Walk<'p, 'a> {
     quotients: HashMap<(Sum, Sum), (Sum, Sum)>,
     fuel: usize,
     tries: usize,
+    /// How hard to look for the next proof.
+    work: usize,
 }
 
 /// Follow the function `name`.
@@ -277,24 +295,26 @@ pub fn function(
     let ty = program.checker.globals().get(name).map(|g| g.scheme.ty.clone());
     walk.inside = program.is_prelude(def);
     walk.ends = program.ends_in(def, ty.as_ref(), true);
-    let done = walk.whole_function(def, ty.as_ref(), State::default());
+    let start = walk.start();
+    let done = walk.whole_function(def, ty.as_ref(), start);
     walk.finish(done, name)
 }
 
 /// Follow a statement at the top level, the one at the place `at`.
 pub fn top(program: &Program<'_>, unreliable: &BTreeSet<Rc<str>>, at: usize, stmt: &Stmt) -> Found {
     let mut walk = Walk::new(program, unreliable, at);
+    let mut start = walk.start();
     let done = match &stmt.kind {
         StmtKind::Test(_, body) => {
             if let Expr::Block(block) = &body.node {
                 walk.assigned.extend(program.assigned(block, false));
             }
-            walk.expr(&mut State::default(), body).map(drop)
+            walk.expr(&mut start, body).map(drop)
         }
         StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {
             return Found::default();
         }
-        _ => walk.stmt(&mut State::default(), stmt).map(drop),
+        _ => walk.stmt(&mut start, stmt).map(drop),
     };
     walk.finish(done, "")
 }
@@ -317,6 +337,8 @@ impl<'p, 'a> Walk<'p, 'a> {
             lets: HashMap::default(),
             found: Found::default(),
             at: Pos::default(),
+            never: false,
+            asked: "".into(),
             counts: true,
             trial: false,
             fails: None,
@@ -332,6 +354,15 @@ impl<'p, 'a> Walk<'p, 'a> {
             quotients: HashMap::default(),
             fuel: FUEL,
             tries: TRIES,
+            work: WORK,
+        }
+    }
+
+    /// What is known where code starts.
+    fn start(&self) -> State {
+        State {
+            facts: self.unknowns.nothing(),
+            ..State::default()
         }
     }
 
@@ -545,7 +576,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             return false;
         }
         self.tries -= 1;
-        self.unknowns.follows(&s.facts, fact)
+        self.unknowns.follows(&s.facts, fact, self.work)
     }
 
     /// The code fails here unless `fact` is true (or cannot be told), so it
@@ -645,10 +676,21 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// Take `condition` to be true: it was worked out, and was.
     fn learn_condition(&mut self, s: &mut State, condition: &At<Expr>) -> Go<()> {
-        let fails = self.fails.take();
         let counts = std::mem::replace(&mut self.counts, false);
-        let val = self.expr(s, condition);
+        let learned = self.work_out(s, condition);
         self.counts = counts;
+        learned
+    }
+
+    /// The same where the code works `condition` out, so that what it calls
+    /// is called from here.
+    fn work_out(&mut self, s: &mut State, condition: &At<Expr>) -> Go<()> {
+        if let Expr::And(a, b) = &condition.node {
+            self.work_out(s, a)?;
+            return self.work_out(s, b);
+        }
+        let fails = self.fails.take();
+        let val = self.expr(s, condition);
         self.fails = fails;
         let fact = self.truth(&val?);
         s.assume(fact);
@@ -657,18 +699,33 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// Whether `condition` is sure to be true here, and working it out sure
     /// not to fail.
+    ///
+    /// Where that counts, `never` then says whether it is sure to be false.
     fn holds_here(&mut self, s: &State, condition: &At<Expr>) -> Go<bool> {
+        self.never = false;
         if s.dead {
             return Ok(true);
         }
         let mut here = s.clone();
+        if let Expr::And(a, b) = &condition.node {
+            let first = self.holds_here(s, a)?;
+            if !first && (self.never || !self.counts) {
+                return Ok(false);
+            }
+            self.learn_condition(&mut here, a)?;
+            return Ok(self.holds_here(&here, b)? && first);
+        }
         let fails = self.fails.replace(false);
         let counts = std::mem::replace(&mut self.counts, false);
         let val = self.expr(&mut here, condition);
         self.counts = counts;
         let failed = std::mem::replace(&mut self.fails, fails);
         let fact = self.truth(&val?);
-        Ok(failed == Some(false) && self.follows(&here, Some(&fact)))
+        self.work = HARD_WORK;
+        let yes = failed == Some(false) && self.follows(&here, Some(&fact));
+        self.work = WORK;
+        self.never = !yes && counts && self.follows(&here, Some(&fact.not()));
+        Ok(yes)
     }
 
     /// Whether the rules of `val` are sure to be true here.
@@ -690,6 +747,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             },
         )]);
         for contract in crate::rules::rules(&rules) {
+            self.asked = contract.title.clone();
             if !self.holds_here(&here, &contract.condition)? {
                 return Ok(false);
             }
@@ -701,6 +759,14 @@ impl<'p, 'a> Walk<'p, 'a> {
     /// Note whether the check `check`, of the rules of `of`, is right here.
     fn note(&mut self, check: Check, right: bool, of: &str) {
         if self.counts {
+            if !right && self.never {
+                let place = match check {
+                    Check::Made(e) | Check::Set(e) => Spot::Expr(e),
+                    Check::Contract(_) | Check::Kept(_) => Spot::At(self.at),
+                };
+                let what = self.asked.clone();
+                self.found.never.push((place, what));
+            }
             let at = self.at;
             let new = || Seen {
                 right: true,
@@ -1023,7 +1089,8 @@ impl<'p, 'a> Walk<'p, 'a> {
                 }
             }
         }
-        let mut new: Vec<Vec<Rc<Fact>>> = states.iter_mut().map(|s| s.facts.split_off(before)).collect();
+        let mut new: Vec<Vec<Rc<Fact>>> = states.iter().map(|s| s.facts[before..].to_vec()).collect();
+        states[0].facts.truncate(before);
         let mut out = State {
             facts: std::mem::take(&mut states[0].facts),
             epoch: states[0].epoch,
@@ -1139,10 +1206,14 @@ impl<'p, 'a> Walk<'p, 'a> {
         if each.iter().all(|sum| *sum == each[0]) {
             return each[0].clone();
         }
-        let x = Sum::unknown(
-            self.unknowns
-                .new_between(within.map(|(least, _)| least), within.map(|(_, most)| most)),
-        );
+        let bounds: Vec<_> = each.iter().map(|sum| self.unknowns.bounds(sum)).collect();
+        let least = bounds.iter().map(|b| b[0]).min().flatten();
+        let most = bounds.iter().map(|b| b[1]).collect::<Option<Vec<_>>>();
+        let most = most.and_then(|all| all.into_iter().max());
+        let x = Sum::unknown(self.unknowns.new_between(
+            least.max(within.map(|(least, _)| least)),
+            most.into_iter().chain(within.map(|(_, most)| most)).min(),
+        ));
         for (sum, facts) in each.iter().zip(new) {
             facts.extend(Fact::same(&x, sum).map(Rc::new));
         }
@@ -1170,23 +1241,26 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             return Val::Bool(Rc::new(so));
         }
-        if let Val::Tuple(parts) = &each[0] {
-            let count = parts.len();
-            let all: Option<Vec<&Rc<Vec<Val>>>> = each
+        let count = each.iter().find_map(|val| match val {
+            Val::Tuple(parts) => Some(parts.len()),
+            _ => None,
+        });
+        let types = each.iter().find_map(|val| match val {
+            Val::Thing(_, Ty::Tuple(types)) => Some(types.clone()),
+            _ => None,
+        });
+        if let Some(count) = count
+            && each
                 .iter()
-                .map(|val| match val {
-                    Val::Tuple(parts) if parts.len() == count => Some(parts),
-                    _ => None,
-                })
-                .collect();
-            if let Some(all) = all {
-                let parts = (0..count).map(|i| {
-                    let each: Vec<Val> = all.iter().map(|parts| parts[i].clone()).collect();
-                    let ty = self.type_of(&each[0]);
-                    self.one(&each, &ty, new)
-                });
-                return Val::Tuple(Rc::new(parts.collect()));
-            }
+                .all(|val| matches!(val, Val::Tuple(_) | Val::Thing(_, Ty::Tuple(_))))
+        {
+            let parts = (0..count).map(|i| {
+                let ty = types.as_ref().map_or(Ty::Nil, |types| types[i].clone());
+                let each: Vec<Val> = each.iter().map(|val| self.tuple_part(val, i, &ty)).collect();
+                let ty = self.type_of(&each[0]);
+                self.one(&each, &ty, new)
+            });
+            return Val::Tuple(Rc::new(parts.collect()));
         }
         let Some(ty) = each.iter().find_map(|val| match val {
             Val::Thing(_, ty) | Val::Case(_, _, ty) | Val::Record(_, ty) => Some(ty.clone()),
@@ -1195,6 +1269,11 @@ impl<'p, 'a> Walk<'p, 'a> {
             return self.any(ty);
         };
         match &ty {
+            list if is_counted(list) => {
+                let lens: Vec<Sum> = each.iter().map(|val| self.len(val)).collect();
+                let len = self.one_sum(&lens, new, Some((0, LONGEST)));
+                return self.new_list(&ty, Some(len));
+            }
             Ty::Named(name, args) => match self.info(name).map(|info| (info.class, &info.body)) {
                 Some((_, Body::Enum(cases))) => {
                     let sums: Vec<Sum> = each.iter().map(|val| self.case_of(val)).collect();
@@ -1244,11 +1323,6 @@ impl<'p, 'a> Walk<'p, 'a> {
                 }
                 _ => {}
             },
-            list if is_counted(list) => {
-                let lens: Vec<Sum> = each.iter().map(|val| self.len(val)).collect();
-                let len = self.one_sum(&lens, new, Some((0, LONGEST)));
-                return self.new_list(&ty, Some(len));
-            }
             Ty::Str => {
                 let whole = self.thing(&ty);
                 let Val::Thing(t, _) = &whole else { return whole };
@@ -1306,6 +1380,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             let object = def.params.first().map(|p| p.name.clone());
             for (s, _) in self.few(before, exits)? {
                 let Some(var) = object.as_ref().and_then(|name| s.vars.get(name).cloned()) else {
+                    self.never = false;
                     self.note(Check::Kept(def), false, def.name.as_deref().unwrap_or_default());
                     continue;
                 };
@@ -1456,10 +1531,11 @@ impl<'p, 'a> Walk<'p, 'a> {
             StmtKind::Expr(e) => return self.expr(s, e),
             StmtKind::Contract(contract) => {
                 if contract.ensures && self.counts {
+                    self.asked = contract.title.clone();
                     let right = self.holds_here(s, &contract.condition)?;
                     self.note(Check::Contract(&raw const **contract), right, &contract.title);
                 }
-                self.learn_condition(s, &contract.condition)?;
+                self.work_out(s, &contract.condition)?;
             }
         }
         Ok(Val::Nil)
@@ -1910,7 +1986,7 @@ impl Walk<'_, '_> {
             }
             Expr::For(name, iter, body, _) => {
                 let items = self.expr(s, iter)?;
-                let over = match (self.ty(loop_head(iter)), &items) {
+                let over = match (self.real(&items, &self.ty(loop_head(iter))), &items) {
                     (_, Val::Range(start, end)) => Over::Numbers(name, start.clone(), end.clone()),
                     (Ty::List(item), _) => Over::Items(name, self.len(&items), (*item).clone()),
                     (Ty::Bytes, _) => Over::Items(name, self.len(&items), Ty::Sized(Width::U8)),
@@ -2023,7 +2099,7 @@ impl Walk<'_, '_> {
         }
         // What it learned is so if it ran; the names it gave to what was
         // there are good either way.
-        let learned = Fact::all(there.facts.split_off(after).iter().map(|f| (**f).clone()));
+        let learned = Fact::all(there.facts[after..].iter().map(|f| (**f).clone()));
         if learned != Fact::True {
             s.assume(Fact::either(cond.not(), learned));
         }
@@ -2184,7 +2260,8 @@ impl Walk<'_, '_> {
         {
             return Ok(Val::Int(item));
         }
-        let item = item_of(&ty);
+        // The type it was declared with can have items with rules.
+        let item = item_of(&self.real(list, &ty));
         let val = match list {
             Val::Thing(t, _) => self.part(*t, Part::At(i), &item),
             _ => self.any(&item),
@@ -2459,6 +2536,15 @@ impl Walk<'_, '_> {
                     }
                     let facts = [below(&a, 0), below(&b, 0), Fact::at_least(product, &zero)];
                     s.learn(facts.into_iter().collect::<Option<Vec<_>>>().map(Fact::any));
+                    // One that is one of a few numbers: this is so many times
+                    // the other.
+                    for (a, b) in [(&a, &b), (&b, &a)] {
+                        for n in one_of(s, b) {
+                            let is = Fact::same(b, &Sum::number(n));
+                            let so = a.times(n).and_then(|times| Fact::same(product, &times));
+                            s.learn(is.zip(so).map(|(is, so)| Fact::either(is.not(), so)));
+                        }
+                    }
                 }
                 self.fit(s, product, width)
             }
@@ -2475,6 +2561,7 @@ impl Walk<'_, '_> {
                         self.may_fail();
                     }
                 }
+                self.learn_multiples(s, &a, &b);
                 match self.divide(&a, &b) {
                     Some((quotient, rest)) => {
                         // What is known of these says something about a.
@@ -2534,6 +2621,18 @@ impl Walk<'_, '_> {
             // gives nothing, which is not looked into.
             BinOp::Shr | BinOp::Shl => {
                 self.may_fail();
+                if let (BinOp::Shl, Some(one), None) = (op, a.known().filter(|a| *a > 0), b.known()) {
+                    // 1024 << n, with n of 0 to 5, is one of six numbers.
+                    let most = |n: i128| Fact::at_least(&Sum::number(n), b);
+                    let is_least = not_negative(b);
+                    if self.follows(s, is_least.as_ref())
+                        && let Some(n) = (0..32).find(|n| self.follows(s, most(*n).as_ref()))
+                        && one << n <= width.max()
+                    {
+                        let times = Sum::unknown(self.unknowns.new_between(Some(1), Some(1 << n)));
+                        s.learn(times.times(one).and_then(|whole| Fact::same(out, &whole)));
+                    }
+                }
                 let Some(by) = b.known().filter(|n| (0..i128::from(width.bits())).contains(n)) else {
                     return val;
                 };
@@ -2585,16 +2684,92 @@ impl Walk<'_, '_> {
 
     fn define_product(&mut self, xy: Unknown, x: Unknown, y: Unknown) {
         let zero = Sum::default();
+        let key = (x, y);
         let (xy_sum, x, y) = (Sum::unknown(xy), Sum::unknown(x), Sum::unknown(y));
         let below = |a: &Sum, n: i128| Fact::more(&Sum::number(n), a);
+        let bounds = [&x, &y].map(|x| self.unknowns.bounds(x));
         let mut say = |facts: [Option<Fact>; 3]| {
             if let Some(facts) = facts.into_iter().collect::<Option<Vec<_>>>() {
                 self.unknowns.define(xy, Fact::any(facts));
             }
         };
         say([below(&x, 0), below(&y, 0), Fact::at_least(&xy_sum, &zero)]);
+        say([
+            Fact::more(&x, &zero),
+            below(&y, 0),
+            Fact::at_least(&zero, &xy_sum),
+        ]);
+        say([
+            Fact::more(&y, &zero),
+            below(&x, 0),
+            Fact::at_least(&zero, &xy_sum),
+        ]);
         say([below(&x, 0), below(&y, 1), Fact::at_least(&xy_sum, &x)]);
         say([below(&y, 0), below(&x, 1), Fact::at_least(&xy_sum, &y)]);
+        // As much as with the least y there is, and the most.
+        for (x, [least, most]) in [(&x, bounds[1]), (&y, bounds[0])] {
+            let least = least.and_then(|n| Fact::at_least(&xy_sum, &x.times(n)?));
+            let most = most.and_then(|n| Fact::at_least(&x.times(n)?, &xy_sum));
+            for fact in [least, most].into_iter().flatten() {
+                say([below(x, 0), Some(fact), Some(Fact::False)]);
+            }
+        }
+        // Of x * z and y * z, with z more than 0, the one with the larger
+        // factor is larger, by z or more.
+        let others: Vec<((Unknown, Unknown), Unknown)> =
+            self.products.iter().map(|(key, xy)| (*key, *xy)).collect();
+        let mut others: Vec<_> = others.into_iter().filter(|(_, other)| *other != xy).collect();
+        others.sort_unstable_by_key(|(_, other)| std::cmp::Reverse(*other));
+        let mut left = 12;
+        for ((a, b), other) in others {
+            for (x, z) in [(key.0, key.1), (key.1, key.0)] {
+                let y = match (a == z, b == z) {
+                    (true, _) => b,
+                    (_, true) => a,
+                    _ => continue,
+                };
+                if y == x || left == 0 {
+                    continue;
+                }
+                left -= 1;
+                let [xz, yz, x, y, z] = [xy, other, x, y, z].map(Sum::unknown);
+                for (x, xz, y, yz) in [(&x, &xz, &y, &yz), (&y, &yz, &x, &xz)] {
+                    let more = xz.minus(yz).and_then(|by| Fact::at_least(&by, &z));
+                    say([below(&z, 1), Fact::at_least(y, x), more]);
+                    say([below(&z, 1), Fact::more(y, x), Fact::at_least(xz, yz)]);
+                }
+            }
+        }
+    }
+
+    /// Of the products in `a`, which is divided by the number `b`: one of a
+    /// multiple of `b` is a multiple too.
+    fn learn_multiples(&mut self, s: &mut State, a: &Sum, b: &Sum) {
+        let Some(by) = b.known().filter(|by| *by > 1) else {
+            return;
+        };
+        for (xy, n) in &a.terms {
+            if n % by == 0 {
+                continue;
+            }
+            let of = self.products.iter().find(|(_, product)| *product == xy);
+            let Some(((x, y), _)) = of else { continue };
+            for factor in [*x, *y] {
+                let Some((_, rest)) = self.divide(&Sum::unknown(factor), b) else {
+                    continue;
+                };
+                let whole = Fact::same(&rest, &Sum::default());
+                if self.follows(s, whole.as_ref()) {
+                    let times = Sum::unknown(self.unknowns.new_between(None, None));
+                    s.learn(
+                        times
+                            .times(by)
+                            .and_then(|whole| Fact::same(&Sum::unknown(*xy), &whole)),
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     /// `a / b` and `a % b`, which round toward zero.
@@ -2978,6 +3153,10 @@ impl Walk<'_, '_> {
             if self.counts {
                 let call = (std::ptr::from_ref(e), &raw const **contract);
                 *self.found.calls.entry(call).or_insert(true) &= right;
+                if self.never {
+                    let place = Spot::Expr(std::ptr::from_ref(e));
+                    self.found.never.push((place, contract.title.clone()));
+                }
             }
             if !right {
                 self.may_fail();
@@ -3589,7 +3768,8 @@ impl Walk<'_, '_> {
         self.shows(s, &changes)?;
         let before = s.facts.len();
         let old = (self.unknowns.count(), self.things.len() as u32);
-        let (mut head, numbers) = self.any_round(s, &does, &changes);
+        let (whole, numbers) = self.any_round(s, &does, &changes);
+        let mut head = whole.clone();
         // A round may start with what the one before left broken.
         visit(body, false, &mut |node, _| match node {
             Node::Stmt(StmtKind::Assign(Target::Field(base, field), ..)) if is_self(base) => {
@@ -3615,7 +3795,21 @@ impl Walk<'_, '_> {
         let count = Sum::unknown(self.unknowns.new_between(Some(0), None));
         let (counts, trial) = (self.counts, self.trial);
         (self.counts, self.trial) = (false, true);
-        let guesses = self.guesses(s, &head, over, body, &numbers, &count, old);
+        // Or leave whole, if its invariants are true again after each round.
+        let mut guesses = None;
+        if head.broken != whole.broken {
+            let mut from = whole.clone();
+            let known = self.guesses(s, &whole, over, body, &numbers, &count, old)?;
+            known.0.iter().for_each(|guess| from.assume(guess.clone()));
+            if self.round_heals(&from, over, body, &count)? {
+                head = whole;
+                guesses = Some(known);
+            }
+        }
+        let guesses = match guesses {
+            Some(guesses) => Ok(guesses),
+            None => self.guesses(s, &head, over, body, &numbers, &count, old),
+        };
         (self.counts, self.trial) = (counts, trial);
         let (guesses, grown) = guesses?;
         for guess in guesses {
@@ -3805,6 +3999,27 @@ impl Walk<'_, '_> {
         Ok((next, done))
     }
 
+    /// Whether the objects that a round from `head` changes have their
+    /// invariants again at its end.
+    fn round_heals(&mut self, head: &State, over: &Over<'_>, body: &Rc<Block>, count: &Sum) -> Go<bool> {
+        let (exits, loops) = (self.exits.len(), self.loops.len());
+        let (ends, _) = self.round(head, over, body, count)?;
+        self.exits.truncate(exits);
+        self.loops.truncate(loops);
+        for end in &ends {
+            for (class, object) in &end.broken {
+                if head.broken.iter().any(|(_, known)| known == object) {
+                    continue;
+                }
+                let ty = self.type_of(object);
+                if self.unreliable.contains(class) || !self.rules_hold(end, object, &ty)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Facts that are true at the start of every round, and how numbers grow
     /// in each. What there was before the loop has numbers below `unknowns` and
     /// `things`.
@@ -3864,11 +4079,36 @@ impl Walk<'_, '_> {
                     .filter_map(|sum| sum.and(1).map(Fact::NotNegative)),
             );
         }
-        // By how much each number grows in a round.
+        // By how much each number grows in a round, told by what there was
+        // before it if it can be.
+        let told = |end: &State, sum: Sum| {
+            let mut sum = sum;
+            for _ in 0..4 {
+                let is_known = |x: Unknown| is_old(self, x) || numbers.iter().any(|(_, new)| *new == x);
+                let Some((x, _)) = sum.terms.iter().find(|(x, _)| !is_known(*x)).copied() else {
+                    break;
+                };
+                let is = end.facts[head.facts.len()..]
+                    .iter()
+                    .find_map(|fact| match &**fact {
+                        Fact::Zero(zero) => zero.gives(x),
+                        _ => None,
+                    });
+                let Some(is) = is else { break };
+                match sum.replace(&HashMap::from_iter([(x, is)])) {
+                    Some(told) => sum = told,
+                    None => break,
+                }
+            }
+            sum
+        };
         let ends = ends
             .iter()
-            .map(|end| self.ends_of(head, end, numbers))
-            .collect::<Vec<_>>();
+            .map(|end| {
+                let each = self.ends_of(head, end, numbers).into_iter();
+                each.map(|sum| sum.map(|sum| told(end, sum))).collect()
+            })
+            .collect::<Vec<Vec<_>>>();
         let mut grown: Vec<Grows> = Vec::new();
         for (i, (old, new)) in numbers.iter().enumerate() {
             let by = |end: &Vec<Option<Sum>>| {
@@ -3907,6 +4147,23 @@ impl Walk<'_, '_> {
                 guesses.extend([one(least, true), one(most, false)].into_iter().flatten());
             }
         }
+        // What it is a multiple of, of the numbers the code divides by.
+        let divided: BTreeSet<i128> = self.quotients.keys().filter_map(|(_, by)| by.known()).collect();
+        let mut multiples: Vec<(Unknown, i128)> = Vec::new();
+        for (old, new) in numbers {
+            // Or of what it is one of at the start.
+            let by_terms = old.terms.iter().fold(old.constant, |by, (_, n)| divisor(by, *n));
+            let mut each: BTreeSet<i128> = divided.iter().copied().filter(|by| *by > 1).take(6).collect();
+            each.extend(Some(by_terms).filter(|by| *by > 1 && !old.terms.is_empty()));
+            for by in each {
+                let by_known = |x: Unknown| self.quotients.contains_key(&(Sum::unknown(x), Sum::number(by)));
+                let can =
+                    old.constant % by == 0 && old.terms.iter().all(|(x, n)| n % by == 0 || by_known(*x));
+                if can && self.is_multiple(s, old, by) {
+                    multiples.push((*new, by));
+                }
+            }
+        }
         // Those that are so at the start.
         let first_round = count.terms.first().map(|(x, _)| (*x, Sum::default()));
         let each = numbers.iter().map(|(old, new)| (*new, old.clone()));
@@ -3924,7 +4181,8 @@ impl Walk<'_, '_> {
         // And those of them that a round keeps.
         let mut all = usize::MAX;
         for _ in 0..8 {
-            if kept.is_empty() && grown.is_empty() || kept.len() + grown.len() == all {
+            let left = kept.len() + grown.len() + multiples.len();
+            if left == 0 || left == all {
                 break;
             }
             let mut from = head.clone();
@@ -3933,8 +4191,11 @@ impl Walk<'_, '_> {
                 let fact = guess.after(self, count);
                 from.learn(fact);
             }
+            multiples
+                .iter()
+                .for_each(|(now, by)| from.learn(self.multiple(*now, *by)));
             let (ends, _) = self.round(&from, over, body, count)?;
-            all = kept.len() + grown.len();
+            all = left;
             for end in &ends {
                 let mut next: HashMap<Unknown, Sum> = HashMap::default();
                 for ((_, new), sum) in numbers.iter().zip(self.ends_of(head, end, numbers)) {
@@ -3966,17 +4227,34 @@ impl Walk<'_, '_> {
                     }
                 }
                 grown = still;
+                multiples.retain(|(now, by)| self.is_multiple(end, &next[now], *by));
             }
         }
         self.exits.truncate(exits);
         self.loops.truncate(loops);
-        if kept.len() + grown.len() != all {
+        if kept.len() + grown.len() + multiples.len() != all {
             return Ok((Vec::new(), Vec::new()));
         }
         for guess in &grown {
             kept.extend(guess.after(self, count));
         }
+        for (now, by) in multiples {
+            kept.extend(self.multiple(now, by));
+        }
         Ok((kept, grown))
+    }
+
+    /// That `x` is a multiple of `by`.
+    fn multiple(&mut self, x: Unknown, by: i128) -> Option<Fact> {
+        let times = Sum::unknown(self.unknowns.new_between(None, None));
+        Fact::same(&Sum::unknown(x), &times.times(by)?)
+    }
+
+    /// Whether `sum` is sure to be a multiple of `by`.
+    fn is_multiple(&mut self, s: &State, sum: &Sum, by: i128) -> bool {
+        let rest = self.divide(sum, &Sum::number(by)).map(|(_, rest)| rest);
+        let whole = rest.and_then(|rest| Fact::same(&rest, &Sum::default()));
+        self.follows(s, whole.as_ref())
     }
 
     /// What each of `numbers` is in `end`, where a round from `head` ends.

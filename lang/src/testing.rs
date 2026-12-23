@@ -176,22 +176,22 @@ fn program(source: &Source) -> Result<(Checker, Vec<Block>), String> {
 /// `pub`; tests are left out.
 pub fn proofs(source: &Source) -> Result<Proofs, String> {
     let (checker, blocks) = program(source)?;
-    let public = blocks[1].stmts.iter().filter(|stmt| stmt.public);
-    let roots: Vec<Rc<str>> = public
-        .filter_map(|stmt| match &stmt.kind {
-            StmtKind::Fn(def) => def.name.clone(),
-            _ => None,
-        })
-        .collect();
-    Ok(crate::compile::proofs(&checker, &blocks, &roots))
+    Ok(crate::compile::proofs(
+        &checker,
+        &blocks,
+        &crate::diag::public(&blocks[1]),
+    ))
 }
 
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
     let mut checker = Checker::default();
     let checked = crate::module::check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
-    let roots: Vec<Rc<str>> = desc.exports.iter().map(|f| desc.export_name(f).into()).collect();
-    Ok(crate::compile::proofs(&checker, &checked.blocks, &roots))
+    Ok(crate::compile::proofs(
+        &checker,
+        &checked.blocks,
+        &desc.called_by_glue(),
+    ))
 }
 
 impl Suite {

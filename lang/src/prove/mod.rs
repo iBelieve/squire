@@ -69,6 +69,8 @@ pub struct Proofs {
     proved: HashSet<Check>,
     /// Each check there is.
     all: Vec<Shown>,
+    /// The contracts that are never true somewhere, and where.
+    never: Vec<(Pos, String)>,
     /// The functions looked at: none if there is nothing to prove.
     seen: Option<HashSet<*const FnDef>>,
 }
@@ -113,6 +115,12 @@ impl Proofs {
         &self.all
     }
 
+    /// The mistakes found: each contract that is not true whenever the
+    /// program comes to a place, in the order of the code.
+    pub fn never(&self) -> &[(Pos, String)] {
+        &self.never
+    }
+
     fn note(&mut self, check: Check, at: Pos, what: String, outcome: Outcome) {
         if outcome != Outcome::Checked {
             self.proved.insert(check);
@@ -139,8 +147,18 @@ struct Found {
     checks: HashMap<Check, Seen>,
     /// Each call, for each `requires` of what it calls.
     calls: HashMap<Call, bool>,
+    /// Each contract that is sure to be false if the program comes to a
+    /// place in some way.
+    never: Vec<(Spot, Rc<str>)>,
     /// Classes whose objects are seen while an invariant may be broken.
     seen_broken: BTreeSet<Rc<str>>,
+}
+
+/// Where a contract is never true.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spot {
+    At(Pos),
+    Expr(*const Expr),
 }
 
 /// A check that the walk came by.
@@ -162,6 +180,7 @@ impl Found {
         for (call, right) in other.calls {
             *self.calls.entry(call).or_insert(true) &= right;
         }
+        self.never.extend(other.never);
         self.seen_broken.extend(other.seen_broken);
     }
 }
@@ -217,9 +236,21 @@ pub fn prove(
     let mut unknown: HashSet<*const FnDef> = HashSet::new();
     let mut note =
         |nodes: &[Node<'_>], inside: bool| calls_in(&program, nodes, inside, &mut calls, &mut unknown);
+    // Where the mistakes are. One in a test is what it tests.
+    let mut wrong: HashMap<*const Expr, Pos> = HashMap::new();
+    let mut see = |node: &Node<'_>, at: Pos| {
+        if let Node::Expr(e) = node
+            && found.never.iter().any(|(place, _)| *place == Spot::Expr(*e))
+        {
+            wrong.insert(*e, at);
+        }
+    };
     for (_, def) in &defs {
         let mut nodes = Vec::new();
-        visit(&def.body, true, &mut |node, _| nodes.push(node));
+        visit(&def.body, true, &mut |node, at| {
+            see(&node, at);
+            nodes.push(node);
+        });
         note(&nodes, program.is_prelude(def));
     }
     // The prelude is the first. The functions there are above.
@@ -230,10 +261,14 @@ pub fn prove(
             .filter(|stmt| !matches!(stmt.kind, StmtKind::Fn(_)))
         {
             let mut nodes = Vec::new();
-            walk_stmt(stmt, true, &mut |node, _| nodes.push(node));
+            walk_stmt(stmt, true, &mut |node, at| {
+                see(&node, at);
+                nodes.push(node);
+            });
             note(&nodes, i == 0);
         }
     }
+    proofs.never = mistakes(&found.never, &wrong);
     for test in tests {
         if let StmtKind::Test(_, body) = &test.kind {
             let mut nodes = Vec::new();
@@ -297,6 +332,29 @@ pub fn prove(
         .all
         .sort_by(|a, b| (a.at.line, a.at.col, &a.what).cmp(&(b.at.line, b.at.col, &b.what)));
     proofs
+}
+
+/// Where each of `found`, the contracts that are never true somewhere, is
+/// in the code (`exprs` has the expressions'), and what to say of it, in the
+/// code's order.
+fn mistakes(found: &[(Spot, Rc<str>)], exprs: &HashMap<*const Expr, Pos>) -> Vec<(Pos, String)> {
+    let mut said = BTreeSet::new();
+    for (spot, title) in found {
+        let at = match spot {
+            Spot::At(at) => Some(*at),
+            Spot::Expr(e) => exprs.get(e).copied(),
+        };
+        if let Some(at) = at {
+            let what = match spot {
+                Spot::At(_) => "but there is a way through it that never makes that so",
+                Spot::Expr(_) => "which is never true here",
+            };
+            said.insert((at.line, at.col, format!("{title}, {what}")));
+        }
+    }
+    said.into_iter()
+        .map(|(line, col, what)| (Pos { line, col }, what))
+        .collect()
 }
 
 /// Those of `fns` that `blocks`, `tests` or `roots` may use, by the names in

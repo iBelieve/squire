@@ -38,7 +38,9 @@ record Info le {
 let INFO_MAGIC = u32(0x4161_5252)
 let INFO_MORE_MAGIC = u32(0x6141_7272)
 
-pub fn Table<D>.open(disk: Sectors<D>, layout: Layout) -> Result<Table<D>, Str> {
+pub fn Table<D>.open(disk: Sectors<D>, layout: Layout) -> Result<Table<D>, Str>
+    ensures Ok(table) => table.layout.last == layout.last
+{
     let table = Table { disk: disk, layout: layout, pages: Map(), changed: Set(), next: 2, free: None }
     let Some(info) = table.info()? else { return Ok(table) }
     if layout.has(int(info.next)) {
@@ -58,7 +60,9 @@ fn Table<D>.info(self) -> Result<Option<Info>, Str> {
 
 /// The page that has cluster `number`'s entry, which is kept now, and where
 /// in it.
-fn Table<D>.place(self, number: Int) -> Result<(Int, Int), Str> {
+fn Table<D>.place(self, number: Int) -> Result<(Int, Int), Str>
+    requires number >= 0 && number <= self.layout.last
+{
     let at = match self.layout.bits {
         12 => number + number / 2,
         16 => number * 2,
@@ -88,7 +92,9 @@ fn Table<D>.drop_page(self) -> Nil {
 }
 
 /// What the table says of cluster `number`, one that it has.
-fn Table<D>.get(self, number: Int) -> Result<Int, Str> {
+fn Table<D>.get(self, number: Int) -> Result<Int, Str>
+    requires number >= 0 && number <= self.layout.last
+{
     let (page, at) = self.place(number)?
     Ok(match self.layout.bits {
         12 => {
@@ -102,7 +108,9 @@ fn Table<D>.get(self, number: Int) -> Result<Int, Str> {
 
 /// Make the table say `value` of cluster `number`, on the disk after the
 /// next `write`.
-fn Table<D>.set(self, number: Int, value: Int) -> Result<Nil, Str> {
+fn Table<D>.set(self, number: Int, value: Int) -> Result<Nil, Str>
+    requires number >= 0 && number <= self.layout.last
+{
     let (page, at) = self.place(number)?
     match self.layout.bits {
         12 => {
@@ -135,7 +143,9 @@ fn Table<D>.end(self) -> Int {
 }
 
 /// The cluster that follows `number` in its file; None if it is the last.
-pub fn Table<D>.after(self, number: Int) -> Result<Option<Int>, Str> {
+pub fn Table<D>.after(self, number: Int) -> Result<Option<Int>, Str>
+    ensures Ok(next) => self.layout.has(number) && self.layout.has(next.unwrap_or(2))
+{
     if !self.layout.has(number) {
         return damaged()
     }
@@ -155,7 +165,10 @@ fn damaged<T>() -> Result<T, Str> {
 
 /// Take a free cluster, as the last one of a file, after its cluster `after`
 /// if it has some. The one next to that is best.
-pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str> {
+pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str>
+    requires self.layout.has(after.unwrap_or(2))
+    ensures Ok(number) => self.layout.has(number)
+{
     let number = self.find_free(match after {
         Some(last) => last + 1,
         None => self.next,
@@ -172,7 +185,9 @@ pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str> {
 }
 
 /// The first free cluster from cluster `from` on, or else before it.
-fn Table<D>.find_free(self, from: Int) -> Result<Int, Str> {
+fn Table<D>.find_free(self, from: Int) -> Result<Int, Str>
+    ensures Ok(number) => self.layout.has(number)
+{
     let start = if self.layout.has(from) { from } else { 2 }
     for number in start..self.layout.last + 1 {
         if self.get(number)? == 0 {
@@ -191,7 +206,9 @@ fn Table<D>.find_free(self, from: Int) -> Result<Int, Str> {
 /// `link`. An entry of 12 bits can be in two sectors, of which a crash can
 /// leave one written. With the first one written it has to be the last
 /// cluster still, which depends on the number that it is to have.
-pub fn Table<D>.take_for(self, last: Int) -> Result<Int, Str> {
+pub fn Table<D>.take_for(self, last: Int) -> Result<Int, Str>
+    ensures Ok(number) => self.layout.has(number)
+{
     if self.layout.bits != 12 || (last + last / 2) % SECTOR != SECTOR - 1 {
         return self.take(None)
     }
@@ -208,7 +225,9 @@ pub fn Table<D>.take_for(self, last: Int) -> Result<Int, Str> {
 
 /// Make cluster `next`, which `take_for` gave, follow cluster `last`, on the
 /// disk too. All other changes have to be there.
-pub fn Table<D>.link(self, last: Int, next: Int) -> Result<Nil, Str> {
+pub fn Table<D>.link(self, last: Int, next: Int) -> Result<Nil, Str>
+    requires last >= 0 && last <= self.layout.last
+{
     self.set(number: last, value: next)?
     let sectors = take(self.changed).iter().to_list().sort()
     self.write_sectors(sectors[0..1])?

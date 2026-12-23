@@ -135,7 +135,7 @@ pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, S
 /// (in its header lines, or with the world). An error only if the WIT
 /// files cannot be read.
 pub fn diagnostics(source: &Source, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
-    Ok(match checked_file(source, wit_dir)? {
+    Ok(match checked_file(source, wit_dir, true)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -146,13 +146,14 @@ pub fn diagnostics(source: &Source, wit_dir: &Path) -> Result<Vec<crate::diag::D
 pub fn checked_file(
     source: &Source,
     wit_dir: &Path,
+    prove: bool,
 ) -> Result<Result<crate::diag::Checked, Vec<crate::diag::Diagnostic>>, String> {
     // Every error there is before the world matters.
     if let Err(wrong) = source.read(&HashSet::new()) {
         return Ok(Err(wrong.diagnostics()));
     }
     Ok(match descriptor(source, wit_dir)? {
-        Ok(desc) => crate::module::checked_file(&desc),
+        Ok(desc) => crate::module::checked_file(&desc, prove),
         Err(message) => Err(vec![crate::diag::Diagnostic::from_message(&message)]),
     })
 }

@@ -130,9 +130,28 @@ pub fn Slots.place(self, number: Int) -> (Int, Int)
 
 pub fn Slots.raw(self, number: Int) -> Bytes
     requires number >= 0 && number < self.count()
+    ensures result.len() == SLOT
 {
     let (piece, at) = self.place(number)
     self.pieces[piece][at..at + SLOT]
+}
+
+/// Slot `number`, of a folder that may be another than when it was found.
+pub fn Slots.slot(self, number: Int) -> Result<Slot, Str>
+    ensures Ok(_) => number >= 0 && number < self.count()
+{
+    self.check(first: number, last: number)?
+    Slot.from_bytes(self.raw(number), 0)
+}
+
+/// An error unless there are slots `first` to `last`.
+pub fn Slots.check(self, first: Int, last: Int) -> Result<Nil, Str>
+    ensures Ok(_) => first >= 0 && first <= last && last < self.count()
+{
+    if first < 0 || first > last || last >= self.count() {
+        return Err("the file system is damaged: a folder is not as it was a moment ago")
+    }
+    Ok(nil)
 }
 
 fn Slots.first_byte(self, number: Int) -> U8
@@ -153,7 +172,9 @@ pub record Contents {
 
 /// What is in the folder with `slots`, other than itself and its parent.
 /// With `wide`, clusters have numbers of more than 16 bits.
-pub fn contents(slots: Slots, wide: Bool) -> Result<Contents, Str> {
+pub fn contents(slots: Slots, wide: Bool) -> Result<Contents, Str>
+    ensures Ok(all) => all.end >= 0 && all.end <= slots.count()
+{
     var entries = []
     var label = None
     let long = Long { units: [], first: 0, missing: 0, sum: 0 }
@@ -368,7 +389,10 @@ pub fn Slots.is_free(self, number: Int) -> Bool
 }
 
 /// The slot `raw`, free.
-pub fn removed(own raw: Bytes) -> Bytes {
+pub fn removed(own raw: Bytes) -> Bytes
+    requires raw.len() > 0
+    ensures result.len() == old(raw.len())
+{
     raw[0] = REMOVED
     raw
 }

@@ -1,6 +1,9 @@
 use @/checksum/Holds
-use @/superblock/START
+use @/superblock/place_of_start
 use disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
+
+/// The number of a block, wherever it is from.
+pub type BlockNumber = Int where self >= 0
 
 /// How many blocks a Blocks keeps.
 let KEPT = 512
@@ -24,11 +27,13 @@ pub class Blocks<D: Disk> {
     /// more than the bytes in it, so writes next to each other are one.
     var queued: Bytes,
     var queued_at: Int,
+    invariant size >= 1024 && size <= 32768 && size % 1024 == 0 && count >= 0
+    invariant kept.len() <= KEPT
     invariant queued.len() <= MAX_SECTORS * SECTOR
 }
 
 pub fn Blocks<D>.new(disk: D, size: Int, count: Int, seed: Option<U32> = None) -> Blocks<D>
-    requires size >= 1024 && size % SECTOR == 0
+    requires size >= 1024 && size <= 32768 && size % 1024 == 0
     requires count >= 0
 {
     Blocks { disk: disk, size: size, count: count, seed: seed, kept: Map(), changed: Map(), queued: bytes(0), queued_at: 0 }
@@ -64,20 +69,20 @@ pub fn Blocks<D>.block(self, number: Int, holds: Holds) -> Result<Bytes, Str>
 /// kept the longest if there are too many.
 fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil
     requires data.len() == self.size
-    ensures self.kept.len() <= KEPT
 {
-    if self.kept.len() >= KEPT && !self.kept.contains_key(number) {
-        if let Some(first) = self.kept.keys().find(fn(_) { true }) {
-            let _ = self.kept.remove(first)
-        }
+    while self.kept.len() >= KEPT && !self.kept.contains_key(number) {
+        let first = self.kept.keys().find(fn(_) { true })
+        let _ = self.kept.remove(first.expect("it is not empty"))
     }
     self.kept.insert(number, data)
 }
 
 /// A copy of the block with the superblock, which `block` refuses: it can be
 /// block 0.
-pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str> {
-    let number = START / self.size
+pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str>
+    ensures Ok(data) => data.len() == self.size
+{
+    let (number, _) = place_of_start(self.size)
     if self.changed.contains_key(number) {
         return Ok(self.changed[number])
     }
@@ -124,7 +129,7 @@ pub fn Blocks<D>.forget(self, number: Int) -> Nil {
 pub fn Blocks<D>.settle(self) -> Nil {
     for number in self.changed.keys().to_list() {
         var data = self.changed.remove(number).expect("a block that changed has data")
-        if number != START / self.size {
+        if number != place_of_start(self.size).0 {
             self.keep(number, data)
         }
     }

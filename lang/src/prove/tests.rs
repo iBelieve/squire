@@ -35,6 +35,16 @@ fn finds(source: &str, proved: &[&str], checked: &[&str]) {
     assert_eq!(of(Outcome::Checked), checked, "checked, of\n{source}");
 }
 
+/// The mistakes in `source`, each with its line.
+fn mistakes(source: &str) -> Vec<(u32, String)> {
+    let found = crate::diag::check_program(source);
+    let all = found.iter().map(|d| {
+        assert_eq!(d.code, "never-true", "{d:?}, of\n{source}");
+        (d.line, d.message.clone())
+    });
+    all.collect()
+}
+
 /// Fail unless `source` stops at the contract `what`, compiled too, which is
 /// so checked still.
 #[track_caller]
@@ -58,6 +68,87 @@ span.size";
     let shown = try_shown(source).expect("it checks");
     let lines: Vec<u32> = shown.iter().map(|shown| shown.at.line).collect();
     assert_eq!(lines, [5], "not the line of the function it calls");
+}
+
+/// The programs in `proved`, each a piece of code from our file systems, cut
+/// down: all their contracts are true, and the prover finds them all.
+#[test]
+fn programs_it_proves_whole() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/prove/proved");
+    let mut count = 0;
+    for entry in std::fs::read_dir(folder).expect("the programs") {
+        let source = std::fs::read_to_string(entry.expect("a program").path()).expect("its text");
+        let found = try_checks(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert!(!found.is_empty());
+        for (what, outcome) in found {
+            assert_eq!(outcome, Outcome::Proved, "{what}, of\n{source}");
+        }
+        let (_, error) = crate::compile::tests::agree(&source);
+        assert_eq!(error, None, "of\n{source}");
+        count += 1;
+    }
+    assert!(count > 5, "{count} programs");
+}
+
+#[test]
+fn a_contract_that_is_never_true() {
+    let half = "fn half(n: Int) -> Int requires n > 1 && n < 1000 { n / 2 }\n";
+    let here = "half requires n > 1 && n < 1000, which is never true here";
+    for (code, line) in [
+        ("print(half(0))", 2),
+        (
+            "fn f(n: Int) -> Int {\nif n < 0 { return half(n) }\nn }\nprint(f(3))",
+            3,
+        ),
+        // Only the second half of the condition is sure to be false.
+        ("fn f(n: Int) -> Int { half(max(n, 2000)) }\nprint(f(3))", 2),
+        ("for i in 5..9 {\nprint(half(i - 9)) }", 3),
+        // As a build does.
+        ("print(1)\nprint(\n  half(1))", 4),
+    ] {
+        let source = format!("{half}{code}");
+        assert_eq!(mistakes(&source), [(line, here.to_string())], "{source}");
+        let error = crate::compile::build(&source, false, true).unwrap_err();
+        assert_eq!(error, format!("type error: line {line}: {here}"));
+    }
+    // It can be true, or the program never comes there, or nothing is known.
+    for code in [
+        "for i in 0..9 { if i > 1 { print(half(i)) } }",
+        "for i in 0..9 { print(half(i)) }",
+        "if false { print(half(0)) }",
+        "fn f(n: Int) -> Int { if n > 1 { return 1 }\nif n > 5 { return half(0) }\n2 }\nprint(f(3))",
+        "fn f(n: Int) -> Int { half(n * n) }\nprint(f(0))",
+    ] {
+        assert_eq!(mistakes(&format!("{half}{code}")), [], "{code}");
+    }
+    let way = "but there is a way through it that never makes that so";
+    assert_eq!(
+        mistakes(
+            "fn f(n: Int) -> Int\n  ensures result > 3\n{ if n < 2 { return n }\nmax(n, 4) }\nprint(f(5))"
+        ),
+        [(2, format!("f ensures result > 3, {way}"))]
+    );
+    let rules = "record Span { lo: Int, hi: Int } where lo <= hi\n\
+                 class Account { var balance: Int, invariant balance >= 0 }\n\
+                 fn Account.lose(self) { self.balance = -1 }\n";
+    let code = "fn f(n: Int) -> Span { Span { lo: n, hi: n - 1 } }\n\
+                fn g(n: Int) -> Int {\nlet a = Account { balance: 5 }\na.balance = min(n, -3)\na.lose()\na.balance }\n\
+                print(f(2).lo, g(4))";
+    assert_eq!(
+        mistakes(&format!("{rules}{code}")),
+        [
+            (3, format!("Account needs balance >= 0, {way}")),
+            (4, "Span needs lo <= hi, which is never true here".into()),
+            (7, "Account needs balance >= 0, which is never true here".into()),
+        ]
+    );
+    // A test may want to see it fail.
+    assert_eq!(
+        mistakes(&format!(
+            "{half}print(half(2))\ntest \"no\" {{ let _ = half(0) }}"
+        )),
+        []
+    );
 }
 
 #[test]
@@ -507,6 +598,27 @@ fn a_rule_reads_the_length_of_a_list_of_objects() {
         &[],
     );
     fails(&source("self.kept.push(c)"), "Pool needs kept.len() <= 2");
+}
+
+#[test]
+fn a_rule_reads_the_length_of_a_map() {
+    let source = |body: &str| {
+        format!(
+            "class Seen {{ var at: Map<Int, Int>, invariant at.len() <= 2 }}\n\
+             fn Seen.add(self, n: Int) {{ {body} }}\n\
+             let seen = Seen {{ at: Map() }}\nfor i in 0..5 {{ seen.add(i) }}\nprint(seen.at.len())"
+        )
+    };
+    finds(
+        &source("if self.at.len() < 2 { self.at.insert(n, 1) }"),
+        &[
+            "the invariants that Seen.add keeps",
+            "the rules of the Seen made here",
+        ],
+        &[],
+    );
+    fails(&source("self.at.insert(n, 1)"), "Seen needs at.len() <= 2");
+    fails(&source("self.at[n] = 1"), "Seen needs at.len() <= 2");
 }
 
 #[test]

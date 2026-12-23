@@ -1,0 +1,16 @@
+// A list that grows by as much as a function promises.
+fn cleared(own raw: Bytes) -> Bytes
+    requires raw.len() > 0
+    ensures result.len() == old(raw.len())
+{ raw[0] = 1
+  raw }
+fn get(i: Int) -> Bytes ensures result.len() == 32 { if i == 3 { bytes(32) } else { bytes(16 + 16) } }
+fn all(first: Int, last: Int) -> Bytes
+    requires first >= 0 && first <= last && last < 1000
+    ensures result.len() / 32 == last + 1 - first
+{
+  var raw = bytes(0)
+  for i in first..last + 1 { raw.push_bytes(cleared(get(i))) }
+  raw
+}
+print(all(first: 2, last: 5).len())

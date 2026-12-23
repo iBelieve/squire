@@ -7063,8 +7063,18 @@ impl Checker {
         let (Some(def), Body::Record(fields)) = (&info.rules, &info.body) else {
             return Ok(());
         };
-        let can_change =
-            |ty: &Ty| self.object_in(ty, &mut Vec::new(), &|info| info.class && !info.vars.is_empty());
+        let can_change = |ty: &Ty| {
+            let is = |info: &TypeInfo| info.class && !info.vars.is_empty();
+            match ty {
+                // A Map is a value, for all that the prelude has a class for
+                // it.
+                Ty::Named(_, held) if collection(ty).is_some() => {
+                    let mut held = held.iter();
+                    held.find_map(|ty| self.object_in(ty, &mut Vec::new(), &is))
+                }
+                ty => self.object_in(ty, &mut Vec::new(), &is),
+            }
+        };
         let changing: Vec<(&Rc<str>, Rc<str>)> = fields
             .iter()
             .filter_map(|(field, ty)| Some((field, can_change(ty)?)))
@@ -7074,11 +7084,20 @@ impl Checker {
             // The whole of self is all of its fields, but for where it is
             // only what one field is of.
             let mut whole = 0;
-            // How long a list is stays so, whatever happens to its items.
-            let mut lengths: HashSet<*const Expr> = HashSet::new();
+            // How many items there are stays so, whatever happens to them.
+            let mut steady: HashSet<*const Expr> = HashSet::new();
             crate::ast::walk_expr(&rule.condition, true, &mut |node, _| match node {
+                // Nor does a field of an object that no code can set.
+                Node::Expr(Expr::Field(object, of))
+                    if let Expr::Field(base, field) = &object.node
+                        && is_self(base)
+                        && let Some((_, ty)) = fields.iter().find(|(f, _)| f == field)
+                        && self.is_fixed(ty, of, &can_change) =>
+                {
+                    steady.insert(&raw const object.node);
+                }
                 Node::Expr(Expr::Method(list, name, ..)) if &**name == "len" => {
-                    let is_list = |(_, ty): &&(Rc<str>, Ty)| matches!(self.resolve(ty), Ty::List(_));
+                    let is_list = |(_, ty): &&(Rc<str>, Ty)| collection(&self.resolve(ty)).is_some();
                     if let Expr::Field(base, field) = &list.node
                         && is_self(base)
                         && fields
@@ -7086,12 +7105,12 @@ impl Checker {
                             .find(|(f, _)| f == field)
                             .is_some_and(|f| is_list(&f))
                     {
-                        lengths.insert(&raw const list.node);
+                        steady.insert(&raw const list.node);
                     }
                 }
                 Node::Expr(e @ Expr::Field(base, field)) if is_self(base) => {
                     whole -= 1;
-                    if !lengths.contains(&(&raw const *e)) {
+                    if !steady.contains(&(&raw const *e)) {
                         read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
                     }
                 }
@@ -7112,6 +7131,22 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// Whether the field `of` of an object of type `ty` stays what it is made
+    /// with, as does all in it.
+    fn is_fixed(&self, ty: &Ty, of: &str, can_change: &impl Fn(&Ty) -> Option<Rc<str>>) -> bool {
+        let Ty::Named(name, _) = self.resolve(ty) else {
+            return false;
+        };
+        let Some(info) = self.types.get(&name).filter(|info| info.class) else {
+            return false;
+        };
+        let Body::Record(fields) = &info.body else {
+            return false;
+        };
+        let field = fields.iter().find(|(field, _)| &**field == of);
+        !info.vars.iter().any(|var| **var == *of) && field.is_some_and(|(_, ty)| can_change(ty).is_none())
     }
 
     /// Fail unless the function `def`, which writes a Stream, keeps what it

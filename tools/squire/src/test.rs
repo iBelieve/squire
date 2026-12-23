@@ -140,7 +140,7 @@ impl Totals {
 fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut Totals) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
-    if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
+    if let Err(errors) = checked_source(&source, &options.wit, false).map_err(in_file)? {
         totals.broken += 1;
         show(&source, &errors, options.json);
         return Ok(());

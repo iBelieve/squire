@@ -81,6 +81,7 @@ pub class Draft {
     /// Whether its file may be there: a change that failed can turn out to
     /// have happened.
     var begun: Bool,
+    invariant size >= 0
 }
 
 pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {

@@ -828,7 +828,7 @@ mod tests {
     /// The repeats of 2 code lines or more: lines, and each copy's first
     /// line.
     fn repeats_in(source: &str) -> Vec<(u32, Vec<u32>)> {
-        let Ok(checked) = crate::diag::checked_program(source) else {
+        let Ok(checked) = crate::diag::checked_program(source, false) else {
             panic!("it checks")
         };
         repeats(source, &checked.program, 2)

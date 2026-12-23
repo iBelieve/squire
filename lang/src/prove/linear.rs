@@ -10,6 +10,7 @@
 //! tries each side of an `or` in turn. It gives up past a fixed amount of
 //! work. So "yes" is certain, and "no" only means that it found no proof.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -87,6 +88,20 @@ impl Sum {
         }
     }
 
+    /// What `x` is if this is 0 and has `x` once.
+    pub fn gives(&self, x: Unknown) -> Option<Sum> {
+        let n = self.count(x);
+        if n.abs() != 1 {
+            return None;
+        }
+        // n * x + rest = 0, so x = -n * rest.
+        let rest = Sum {
+            terms: self.terms.iter().filter(|(y, _)| *y != x).copied().collect(),
+            constant: self.constant,
+        };
+        rest.times(-n)
+    }
+
     /// Its value, if it has no unknowns.
     pub fn known(&self) -> Option<i128> {
         self.terms.is_empty().then_some(self.constant)
@@ -138,6 +153,24 @@ impl Sum {
         self.plus(1, &Sum::number(n))
     }
 
+    fn opposite(&self) -> Sum {
+        Sum {
+            terms: self.terms.iter().map(|(x, n)| (*x, -n)).collect(),
+            constant: -self.constant,
+        }
+    }
+
+    /// The same, if it says that it is 0 or more, as tight as that is for
+    /// whole numbers: `2 * x >= 1` is `x >= 1`.
+    fn tight(mut self) -> Sum {
+        let by = self.terms.iter().fold(0, |d, (_, n)| divisor(d, *n));
+        if by > 1 {
+            self.terms.iter_mut().for_each(|(_, n)| *n /= by);
+            self.constant = self.constant.div_euclid(by);
+        }
+        self
+    }
+
     /// How many times it has `x`.
     fn count(&self, x: Unknown) -> i128 {
         match self.terms.binary_search_by_key(&x, |t| t.0) {
@@ -163,7 +196,7 @@ impl Sum {
 }
 
 /// Something known, or to prove.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Fact {
     True,
     False,
@@ -298,69 +331,229 @@ impl Fact {
     }
 }
 
-/// What is true of an unknown wherever it is met.
+/// What is known at one place. What it is told that follows at a glance from
+/// what it was told before is left out: a proof looks at only so many.
 #[derive(Debug, Clone, Default)]
-struct About {
-    least: Option<i128>,
-    most: Option<i128>,
-    /// What makes it what it is: that it is the smaller of two others, say.
-    /// There always are numbers this is true of, whatever the others are, so
-    /// that nothing false follows from it.
-    facts: Vec<Rc<Fact>>,
+pub struct Facts {
+    all: Vec<Rc<Fact>>,
+    seen: Rc<Seen>,
+    /// What each unknown can be at all.
+    bounds: Bounds,
+}
+
+/// The least and the most of each unknown, wherever it is met.
+type Bounds = Rc<RefCell<Vec<[Option<i128>; 2]>>>;
+
+/// The facts there are, to find them by.
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    sums: Sums,
+    choices: HashSet<Rc<Fact>>,
+}
+
+impl std::ops::Deref for Facts {
+    type Target = [Rc<Fact>];
+
+    fn deref(&self) -> &[Rc<Fact>] {
+        &self.all
+    }
+}
+
+impl Facts {
+    /// Add `fact`. False if that cannot be, with the others.
+    pub fn add(&mut self, fact: &Fact) -> bool {
+        let settled = self.seen.settle(fact, &self.bounds.borrow());
+        match settled {
+            True => true,
+            False => false,
+            All(facts) => facts.iter().all(|fact| self.add(fact)),
+            fact => {
+                let fact = Rc::new(fact);
+                Rc::make_mut(&mut self.seen).note(&fact);
+                self.all.push(fact);
+                true
+            }
+        }
+    }
+
+    /// Take out all but the first `n`.
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.all.len() {
+            self.all.truncate(n);
+            let mut seen = Seen::default();
+            self.all.iter().for_each(|fact| seen.note(fact));
+            self.seen = Rc::new(seen);
+        }
+    }
+}
+
+impl Seen {
+    fn note(&mut self, fact: &Rc<Fact>) {
+        match &**fact {
+            NotNegative(sum) => note(&mut self.sums, sum.clone(), 0),
+            Zero(sum) => {
+                note(&mut self.sums, sum.clone(), 0);
+                note(&mut self.sums, sum.opposite(), 0);
+            }
+            Any(_) => {
+                self.choices.insert(fact.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// `fact`, without what is known in it already.
+    fn settle(&self, fact: &Fact, bounds: &[[Option<i128>; 2]]) -> Fact {
+        let has = |sum: &Sum| is_told(&self.sums, bounds, sum).is_some();
+        let denies = |sum: &Sum| is_denied(&self.sums, bounds, sum).is_some();
+        let settle = |fact: &Rc<Fact>| self.settle(fact, bounds);
+        match fact {
+            True => True,
+            False => False,
+            NotNegative(sum) => match (has(sum), denies(sum)) {
+                (true, _) => True,
+                (_, true) => False,
+                _ => fact.clone(),
+            },
+            Zero(sum) => {
+                let opposite = sum.opposite();
+                if denies(sum) || denies(&opposite) {
+                    False
+                } else if has(sum) && has(&opposite) {
+                    True
+                } else {
+                    fact.clone()
+                }
+            }
+            All(facts) => Fact::all(facts.iter().map(settle)),
+            Any(facts) => match self.choices.contains(fact) {
+                true => True,
+                false => Fact::any(facts.iter().map(settle)),
+            },
+        }
+    }
+}
+
+/// Which sides of choices something follows from: bit n is for the side taken
+/// at depth n.
+type Sides = u64;
+
+/// Sums that are each 0 or more: by its terms, the least constant.
+type Sums = HashMap<Vec<(Unknown, i128)>, (i128, Sides)>;
+
+/// Put in `sums` that `sum` is 0 or more.
+fn note(sums: &mut Sums, sum: Sum, from: Sides) {
+    let sum = sum.tight();
+    let least = sums.entry(sum.terms).or_insert((sum.constant, from));
+    if sum.constant < least.0 {
+        *least = (sum.constant, from);
+    }
+}
+
+/// What it follows from, if `sums` say at a glance that `sum` is 0 or more:
+/// one of them does, or what they, or `bounds`, say of each of its unknowns.
+fn is_told(sums: &Sums, bounds: &[[Option<i128>; 2]], sum: &Sum) -> Option<Sides> {
+    let sum = sum.clone().tight();
+    if let Some((c, from)) = sums.get(&sum.terms)
+        && *c <= sum.constant
+    {
+        return Some(*from);
+    }
+    let (mut least, mut all) = (sum.constant, 0);
+    for (x, n) in &sum.terms {
+        // x + c >= 0, or -x + c >= 0.
+        let bound = bounds.get(*x as usize).and_then(|[least, most]| match *n > 0 {
+            true => least.map(|n| -n),
+            false => *most,
+        });
+        let told = sums.get(&[(*x, n.signum())][..]).copied();
+        let (c, from) = told.into_iter().chain(bound.map(|c| (c, 0))).min()?;
+        least = least.checked_sub(c.checked_mul(n.abs())?)?;
+        all |= from;
+    }
+    (least >= 0).then_some(all)
+}
+
+/// The same for that `sum` is less than 0.
+fn is_denied(sums: &Sums, bounds: &[[Option<i128>; 2]], sum: &Sum) -> Option<Sides> {
+    let mut below = sum.opposite();
+    below.constant -= 1;
+    is_told(sums, bounds, &below)
 }
 
 /// The unknowns made so far.
 #[derive(Debug, Default)]
 pub struct Unknowns {
-    all: Vec<About>,
+    bounds: Bounds,
+    /// What makes each what it is: that it is the smaller of two others, say.
+    /// There always are numbers this is true of, whatever the others are, so
+    /// that nothing false follows from it.
+    facts: Vec<Vec<Rc<Fact>>>,
 }
 
 /// How many sums a proof may look at, in all its cases together.
-const WORK: usize = 8_000;
+pub const WORK: usize = 2_000;
+/// The same, for what a check is left out for.
+pub const HARD_WORK: usize = 100_000;
 /// How many sums it may have at once.
 const CROWD: usize = 600;
-/// How many facts it takes along, those about the same unknowns first.
-const MANY_FACTS: usize = 160;
+/// How many choices it may be into at once, fewer than there are bits in
+/// Sides.
+const DEEPEST: u32 = 40;
 
 impl Unknowns {
     /// How many there are.
     pub fn count(&self) -> Unknown {
-        self.all.len() as Unknown
+        self.facts.len() as Unknown
     }
 
     /// One more, between `least` and `most`.
     pub fn new_between(&mut self, least: Option<i128>, most: Option<i128>) -> Unknown {
-        self.all.push(About {
-            least,
-            most,
-            facts: Vec::new(),
-        });
-        (self.all.len() - 1) as Unknown
+        self.bounds.borrow_mut().push([least, most]);
+        self.facts.push(Vec::new());
+        (self.facts.len() - 1) as Unknown
+    }
+
+    /// The least and the most that `sum` can be wherever it is met, if it is a
+    /// number or an unknown.
+    pub fn bounds(&self, sum: &Sum) -> [Option<i128>; 2] {
+        match &sum.terms[..] {
+            [] => [Some(sum.constant); 2],
+            [(x, 1)] if sum.constant == 0 => self.bounds.borrow()[*x as usize],
+            _ => [None; 2],
+        }
+    }
+
+    /// Nothing known yet, but for what is true of these wherever they are met.
+    pub fn nothing(&self) -> Facts {
+        Facts {
+            bounds: self.bounds.clone(),
+            ..Facts::default()
+        }
     }
 
     /// Say what makes `x` what it is.
     pub fn define(&mut self, x: Unknown, fact: Fact) {
         if fact != True {
-            self.all[x as usize].facts.push(Rc::new(fact));
+            self.facts[x as usize].push(Rc::new(fact));
         }
     }
 
     /// Whether `goal` is sure to be true if all of `facts` are.
-    pub fn follows(&self, facts: &[Rc<Fact>], goal: &Fact) -> bool {
+    pub fn follows(&self, facts: &[Rc<Fact>], goal: &Fact, mut work: usize) -> bool {
         match goal {
             True => return true,
             // Each on its own is less to look at.
-            All(goals) => return goals.iter().all(|goal| self.follows(facts, goal)),
+            All(goals) => return goals.iter().all(|goal| self.follows(facts, goal, work)),
             _ => {}
         }
         let opposite = goal.not();
         let mut known = Known::default();
-        known.say(&opposite);
+        known.say(&opposite, 0);
         for fact in self.relevant(facts, &opposite) {
-            known.say(&fact);
+            known.say(&fact, 0);
         }
-        let mut work = WORK;
-        known.impossible(&mut work, 0)
+        known.impossible(&mut work, 0).is_some()
     }
 
     /// Those of `facts`, and what is true of their unknowns, that can say
@@ -389,18 +582,15 @@ impl Unknowns {
             }
         });
         while let Some(x) = next.pop_front() {
-            let about = &self.all[x as usize];
+            let [least, most] = self.bounds.borrow()[x as usize];
             let one = |by: i128, constant: i128| {
                 Rc::new(NotNegative(Sum {
                     terms: vec![(x, by)],
                     constant,
                 }))
             };
-            out.extend(about.least.map(|n| one(1, -n)));
-            out.extend(about.most.map(|n| one(-1, n)));
-            if out.len() > MANY_FACTS {
-                continue;
-            }
+            out.extend(least.map(|n| one(1, -n)));
+            out.extend(most.map(|n| one(-1, n)));
             let mut take = |fact: &Rc<Fact>| {
                 fact.unknowns(&mut |y| {
                     if seen.insert(y) {
@@ -409,7 +599,7 @@ impl Unknowns {
                 });
                 out.push(fact.clone());
             };
-            about.facts.iter().for_each(&mut take);
+            self.facts[x as usize].iter().for_each(&mut take);
             // The latest are the likeliest to help.
             for i in by_unknown.get(&x).into_iter().flatten().rev() {
                 if !std::mem::replace(&mut taken[*i], true) {
@@ -421,218 +611,252 @@ impl Unknowns {
     }
 }
 
-/// What one case of a proof takes to be true.
+/// What one case of a proof takes to be true, and which sides each part of it
+/// is from.
 #[derive(Debug, Clone, Default)]
 struct Known {
-    /// Each of these sums is 0 or more: by its terms, the least constant.
-    sums: HashMap<Vec<(Unknown, i128)>, i128>,
+    sums: Sums,
     /// Those that are 0, not yet used.
-    zeros: Vec<Sum>,
+    zeros: Vec<(Sum, Sides)>,
+    /// What those that were used say some unknowns are. The sums are without
+    /// these unknowns.
+    is: HashMap<Unknown, Sum>,
+    is_from: HashMap<Unknown, Sides>,
     /// One of each of these is true.
-    choices: Vec<Vec<Rc<Fact>>>,
-    contradiction: bool,
+    choices: Vec<(Rc<Vec<Rc<Fact>>>, Sides)>,
+    contradiction: Option<Sides>,
 }
 
 impl Known {
-    fn say(&mut self, fact: &Fact) {
+    fn say(&mut self, fact: &Fact, from: Sides) {
         match fact {
             True => {}
-            False => self.contradiction = true,
-            NotNegative(sum) => self.not_negative(sum.clone()),
-            Zero(sum) => self.zeros.push(sum.clone()),
-            All(facts) => facts.iter().for_each(|fact| self.say(fact)),
-            Any(facts) => self.choices.push(facts.clone()),
+            False => self.contradict(from),
+            NotNegative(sum) => self.not_negative(sum.clone(), from),
+            Zero(sum) => self.zeros.push((sum.clone(), from)),
+            All(facts) => facts.iter().for_each(|fact| self.say(fact, from)),
+            Any(facts) => self.choices.push((Rc::new(facts.clone()), from)),
         }
     }
 
-    /// `sum >= 0`, made as tight as it is for whole numbers: `2 * x >= 1` is
-    /// `x >= 1`.
-    fn not_negative(&mut self, mut sum: Sum) {
-        let by = sum.terms.iter().fold(0, |d, (_, n)| divisor(d, *n));
-        if by == 0 {
-            self.contradiction |= sum.constant < 0;
-            return;
+    fn contradict(&mut self, from: Sides) {
+        self.contradiction.get_or_insert(from);
+    }
+
+    /// `sum >= 0`.
+    fn not_negative(&mut self, sum: Sum, from: Sides) {
+        if !sum.terms.is_empty() {
+            note(&mut self.sums, sum, from);
+        } else if sum.constant < 0 {
+            self.contradict(from);
         }
-        if by > 1 {
-            sum.terms.iter_mut().for_each(|(_, n)| *n /= by);
-            sum.constant = sum.constant.div_euclid(by);
-        }
-        let least = self.sums.entry(sum.terms).or_insert(sum.constant);
-        *least = (*least).min(sum.constant);
     }
 
     /// Take out the sums that `x` is in.
-    fn take(&mut self, x: Unknown) -> Vec<Sum> {
+    fn take(&mut self, x: Unknown) -> Vec<(Sum, Sides)> {
         let has = |terms: &Vec<(Unknown, i128)>| terms.binary_search_by_key(&x, |t| t.0).is_ok();
         let taken = self.sums.extract_if(|terms, _| has(terms));
-        taken.map(|(terms, constant)| Sum { terms, constant }).collect()
+        taken
+            .map(|(terms, (constant, from))| (Sum { terms, constant }, from))
+            .collect()
     }
 
-    /// Put `with` for `x` in everything, or leave out what gets too big.
-    fn put(&mut self, x: Unknown, with: &Sum, work: &mut usize) {
-        let with = HashMap::from_iter([(x, with.clone())]);
-        for sum in self.take(x) {
+    /// Put `with` for `x` in the sums, or leave out what gets too big.
+    fn put(&mut self, x: Unknown, with: Sum, by: Sides) {
+        let with = HashMap::from_iter([(x, with)]);
+        for (sum, from) in self.take(x) {
             if let Some(sum) = sum.replace(&with) {
-                self.not_negative(sum);
+                self.not_negative(sum, from | by);
             }
         }
-        let zeros = std::mem::take(&mut self.zeros);
-        self.zeros = zeros.iter().filter_map(|sum| sum.replace(&with)).collect();
-        for choice in std::mem::take(&mut self.choices) {
-            let (mut has, mut size) = (false, 0);
-            for fact in &choice {
-                fact.unknowns(&mut |y| {
-                    has |= x == y;
-                    size += 1;
-                });
-            }
-            // Looking through it costs about as much as a few sums.
-            *work = work.saturating_sub(size / 16);
-            if !has {
-                self.choices.push(choice);
-                continue;
-            }
-            // A choice is of no use if it cannot be told in full.
-            let choice: Option<Vec<Fact>> = choice.iter().map(|fact| fact.replace(&with)).collect();
-            if let Some(choice) = choice {
-                self.say(&Fact::any(choice));
+        for (y, sum) in &mut self.is {
+            if sum.count(x) != 0
+                && let Some(less) = sum.replace(&with)
+            {
+                *sum = less;
+                *self.is_from.entry(*y).or_default() |= by;
             }
         }
+        self.is.extend(with);
+        self.is_from.insert(x, by);
+    }
+
+    /// `fact` as the sums tell it, and what that follows from. None if it
+    /// cannot be told so.
+    fn told(&self, fact: &Fact) -> Option<(Fact, Sides)> {
+        let mut from = 0;
+        fact.unknowns(&mut |x| from |= self.is_from.get(&x).copied().unwrap_or(0));
+        Some((fact.replace(&self.is)?, from))
     }
 
     /// Use up the sums that are 0: each says what one of its unknowns is.
     fn use_zeros(&mut self, work: &mut usize) {
-        while let Some(sum) = self.zeros.pop() {
-            if self.contradiction || *work == 0 {
+        while let Some((sum, mut from)) = self.zeros.pop() {
+            if self.contradiction.is_some() || *work == 0 {
                 return;
             }
+            *work -= 1;
+            for (x, _) in &sum.terms {
+                from |= self.is_from.get(x).copied().unwrap_or(0);
+            }
+            let Some(sum) = sum.replace(&self.is) else {
+                continue;
+            };
             let by = sum.terms.iter().fold(0, |d, (_, n)| divisor(d, *n));
-            if by == 0 {
-                self.contradiction |= sum.constant != 0;
+            if by == 0 && sum.constant == 0 {
                 continue;
             }
-            if sum.constant % by != 0 {
-                self.contradiction = true;
-                return;
+            if by == 0 || sum.constant % by != 0 {
+                return self.contradict(from);
             }
             let sum = Sum {
                 terms: sum.terms.iter().map(|(x, n)| (*x, n / by)).collect(),
                 constant: sum.constant / by,
             };
             match sum.terms.iter().find(|(_, n)| n.abs() == 1).copied() {
-                Some((x, n)) => {
-                    // n * x + rest = 0, so x = -n * rest.
-                    let rest = Sum {
-                        terms: sum.terms.iter().filter(|(y, _)| *y != x).copied().collect(),
-                        constant: sum.constant,
-                    };
-                    if let Some(is) = rest.times(-n) {
-                        self.put(x, &is, work);
+                Some((x, _)) => {
+                    if let Some(is) = sum.gives(x) {
+                        self.put(x, is, from);
                     }
                 }
                 None => {
-                    if let Some(less) = sum.times(-1) {
-                        self.not_negative(less);
-                    }
-                    self.not_negative(sum);
+                    self.not_negative(sum.opposite(), from);
+                    self.not_negative(sum, from);
                 }
             }
         }
     }
 
-    /// Whether this cannot all be true.
-    fn impossible(mut self, work: &mut usize, depth: u32) -> bool {
-        // Settle the choices with one side left before trying any.
-        loop {
+    /// Whether this cannot all be true, and which sides that follows from.
+    ///
+    /// It looks for numbers that suit the sums. Only the choices that they do
+    /// not suit matter: what those say is added, until nothing suits, or the
+    /// numbers suit all there is.
+    fn impossible(mut self, work: &mut usize, depth: u32) -> Option<Sides> {
+        let (choice, mut all) = loop {
             self.use_zeros(work);
-            if self.contradiction {
-                return true;
+            if self.contradiction.is_some() {
+                return self.contradiction;
             }
+            let numbers = match self.eliminate(work) {
+                Solved::Impossible(from) => return Some(from),
+                Solved::Suit(mut numbers) => {
+                    let rest = self.is.iter().map(|(x, sum)| (*x, value(sum, &numbers)));
+                    let rest: Vec<(Unknown, f64)> = rest.collect();
+                    numbers.extend(rest);
+                    Some(numbers)
+                }
+                Solved::Unclear => None,
+            };
             if *work == 0 {
-                return false;
+                return None;
             }
-            let before = self.choices.len();
-            for choice in std::mem::take(&mut self.choices) {
+            // Of those with more than one side left, the one with the fewest.
+            let mut best: Option<(Vec<Rc<Fact>>, Sides)> = None;
+            let mut more = false;
+            for (choice, mut from) in std::mem::take(&mut self.choices) {
+                let suits = |numbers| choice.iter().any(|side| is_so(side, numbers));
+                if numbers.as_ref().is_some_and(suits) {
+                    self.choices.push((choice, from));
+                    continue;
+                }
                 *work = work.saturating_sub(choice.len());
-                let left: Vec<Rc<Fact>> = choice.iter().filter(|f| !self.denies(f)).cloned().collect();
+                let mut left: Vec<Rc<Fact>> = Vec::new();
+                let mut known = false;
+                for side in choice.iter() {
+                    // A choice is of no use if it cannot be told in full.
+                    let Some((side, by)) = self.told(side) else {
+                        known = true;
+                        break;
+                    };
+                    from |= by;
+                    match self.denies(&side) {
+                        Some(by) => from |= by,
+                        None => {
+                            known |= self.has(&side);
+                            left.push(Rc::new(side));
+                        }
+                    }
+                }
                 match &left[..] {
-                    [] => return true,
-                    [only] => self.say(only),
-                    _ if left.iter().any(|f| self.has(f)) => {}
-                    _ => self.choices.push(left),
+                    _ if known => {}
+                    [] => return Some(from),
+                    [only] => {
+                        self.say(only, from);
+                        more = true;
+                    }
+                    _ => {
+                        let fewer = best.as_ref().is_none_or(|(best, _)| left.len() < best.len());
+                        let other = if fewer {
+                            best.replace((left, from))
+                        } else {
+                            Some((left, from))
+                        };
+                        self.choices
+                            .extend(other.map(|(sides, from)| (Rc::new(sides), from)));
+                    }
                 }
             }
-            if self.choices.len() == before && self.zeros.is_empty() {
-                break;
+            if !more {
+                break best?;
             }
-        }
-        if self.contradiction || self.eliminate(work) {
-            return true;
-        }
-        if *work == 0 || depth > 12 {
-            return false;
-        }
-        // Then each side of one of them: of the one with the fewest, whose
-        // unknowns the rest is about.
-        let Some(i) = (0..self.choices.len()).min_by_key(|i| self.choices[*i].len()) else {
-            return false;
+            self.choices
+                .extend(best.map(|(sides, from)| (Rc::new(sides), from)));
         };
-        let choice = self.choices.swap_remove(i);
-        choice.iter().all(|side| {
+        if depth >= DEEPEST {
+            return None;
+        }
+        let here = 1 << depth;
+        for side in &choice {
             let mut case = self.clone();
-            case.say(side);
-            case.impossible(work, depth + 1)
-        })
+            case.say(side, all | here);
+            let from = case.impossible(work, depth + 1)?;
+            if from & here == 0 {
+                // It is impossible whichever side is true.
+                return Some(from);
+            }
+            all |= from & !here;
+        }
+        Some(all)
     }
 
-    /// Whether one of the sums says that `fact` is false.
-    fn denies(&self, fact: &Fact) -> bool {
+    /// What it follows from, if the sums say at a glance that `fact` is false.
+    fn denies(&self, fact: &Fact) -> Option<Sides> {
+        let denied = |sum: &Sum| is_denied(&self.sums, &[], sum);
         match fact {
-            False => true,
-            NotNegative(sum) => {
-                // -sum >= c with c > 0.
-                let opposite: Vec<_> = sum.terms.iter().map(|(x, n)| (*x, -n)).collect();
-                self.sums
-                    .get(&opposite)
-                    .is_some_and(|constant| constant + sum.constant < 0)
-            }
-            Zero(sum) => {
-                let below = |by: i128| {
-                    let terms = sum.terms.iter().map(|(x, n)| (*x, n * by)).collect();
-                    NotNegative(Sum {
-                        terms,
-                        constant: sum.constant * by,
-                    })
-                };
-                self.denies(&below(1)) || self.denies(&below(-1))
-            }
-            All(facts) => facts.iter().any(|fact| self.denies(fact)),
-            Any(facts) => facts.iter().all(|fact| self.denies(fact)),
-            True => false,
+            False => Some(0),
+            True => None,
+            NotNegative(sum) => denied(sum),
+            Zero(sum) => denied(sum).or_else(|| denied(&sum.opposite())),
+            All(facts) => facts.iter().find_map(|fact| self.denies(fact)),
+            Any(facts) => facts
+                .iter()
+                .try_fold(0, |all, fact| Some(all | self.denies(fact)?)),
         }
     }
 
-    /// Whether one of the sums says that `fact` is true.
+    /// Whether they say that `fact` is true.
     fn has(&self, fact: &Fact) -> bool {
+        let told = |sum: &Sum| is_told(&self.sums, &[], sum).is_some();
         match fact {
             True => true,
-            NotNegative(sum) => self.sums.get(&sum.terms).is_some_and(|c| *c <= sum.constant),
+            False => false,
+            NotNegative(sum) => told(sum),
+            Zero(sum) => told(sum) && told(&sum.opposite()),
             All(facts) => facts.iter().all(|fact| self.has(fact)),
             Any(facts) => facts.iter().any(|fact| self.has(fact)),
-            _ => false,
         }
     }
 
-    /// Whether the sums alone cannot all be 0 or more.
-    fn eliminate(&self, work: &mut usize) -> bool {
+    /// Whether the sums alone can all be 0 or more.
+    fn eliminate(&self, work: &mut usize) -> Solved {
         let mut now = Known {
             sums: self.sums.clone(),
             ..Known::default()
         };
+        // Each unknown taken out, with what bounds it from below and above.
+        let mut out: Vec<(Unknown, Bounding, Bounding)> = Vec::new();
         loop {
-            if now.contradiction {
-                return true;
-            }
             // The unknown that leaves the fewest sums goes first.
             let mut signs: HashMap<Unknown, (usize, usize)> = HashMap::default();
             for terms in now.sums.keys() {
@@ -645,29 +869,93 @@ impl Known {
                 .into_iter()
                 .min_by_key(|(x, (up, down))| ((up * down) as i64 - (up + down) as i64, *x))
             else {
-                return false;
+                return Solved::Suit(suiting(&out));
             };
-            let (up, down): (Vec<Sum>, Vec<Sum>) = now.take(x).into_iter().partition(|sum| sum.count(x) > 0);
-            for a in &up {
-                for b in &down {
+            let (up, down): (Bounding, Bounding) =
+                now.take(x).into_iter().partition(|(sum, _)| sum.count(x) > 0);
+            for (a, from_a) in &up {
+                for (b, from_b) in &down {
                     if *work == 0 || now.sums.len() > CROWD {
-                        return now.contradiction;
+                        return Solved::Unclear;
                     }
                     *work -= 1;
                     let (n, m) = (a.count(x), -b.count(x));
                     let by = divisor(n, m);
                     // m * a + n * b, which has no x.
                     if let Some(sum) = a.times(m / by).and_then(|a| a.plus(n / by, b)) {
-                        now.not_negative(sum);
+                        now.not_negative(sum, from_a | from_b);
+                    }
+                    if let Some(from) = now.contradiction {
+                        return Solved::Impossible(from);
                     }
                 }
             }
+            out.push((x, up, down));
         }
     }
 }
 
+/// Sums that say how large an unknown is at least, or at most.
+type Bounding = Vec<(Sum, Sides)>;
+
+/// What is known of sums that all are 0 or more.
+enum Solved {
+    Impossible(Sides),
+    /// These numbers for the unknowns make it so, but for rounding.
+    Suit(HashMap<Unknown, f64>),
+    Unclear,
+}
+
+/// Numbers for the unknowns of `out`, the last one taken out first: each as
+/// near to 0 as its bounds let it, and whole if there is a whole one.
+fn suiting(out: &[(Unknown, Bounding, Bounding)]) -> HashMap<Unknown, f64> {
+    let mut numbers = HashMap::default();
+    for (x, up, down) in out.iter().rev() {
+        let bound = |(sum, _): &(Sum, Sides)| -value(sum, &numbers) / sum.count(*x) as f64;
+        let least = up.iter().map(bound).fold(f64::NEG_INFINITY, f64::max);
+        let most = down.iter().map(bound).fold(f64::INFINITY, f64::min);
+        let whole = if least > 0.0 {
+            least.ceil()
+        } else {
+            most.min(0.0).floor()
+        };
+        numbers.insert(*x, if whole > most { least } else { whole });
+    }
+    numbers
+}
+
+/// What `sum` is with these numbers, and 0 for any other unknown.
+fn value(sum: &Sum, numbers: &HashMap<Unknown, f64>) -> f64 {
+    let one = |(x, n): &(Unknown, i128)| numbers.get(x).unwrap_or(&0.0) * *n as f64;
+    sum.terms.iter().map(one).sum::<f64>() + sum.constant as f64
+}
+
+/// How far off `value` may be: not at all with small numbers, but the least and
+/// the most Int are too large for an f64 to tell them from the next number.
+fn rounded(sum: &Sum, numbers: &HashMap<Unknown, f64>) -> f64 {
+    let one = |(x, n): &(Unknown, i128)| (numbers.get(x).unwrap_or(&0.0) * *n as f64).abs();
+    let size = sum.terms.iter().map(one).sum::<f64>() + (sum.constant as f64).abs();
+    if size < (1_u64 << 50) as f64 {
+        0.0
+    } else {
+        size * f64::EPSILON * 8.0
+    }
+}
+
+/// Whether `fact` is sure to be true with these numbers.
+fn is_so(fact: &Fact, numbers: &HashMap<Unknown, f64>) -> bool {
+    match fact {
+        True => true,
+        False => false,
+        NotNegative(sum) => value(sum, numbers) >= rounded(sum, numbers),
+        Zero(sum) => value(sum, numbers) == 0.0 && rounded(sum, numbers) == 0.0,
+        All(facts) => facts.iter().all(|fact| is_so(fact, numbers)),
+        Any(facts) => facts.iter().any(|fact| is_so(fact, numbers)),
+    }
+}
+
 /// The greatest common divisor, not negative.
-fn divisor(a: i128, b: i128) -> i128 {
+pub fn divisor(a: i128, b: i128) -> i128 {
     let (mut a, mut b) = (a.abs(), b.abs());
     while b != 0 {
         (a, b) = (b, a % b);
@@ -710,7 +998,7 @@ mod tests {
         }
 
         fn proves(&self, goal: &Fact) -> bool {
-            self.unknowns.follows(&self.facts, goal)
+            self.unknowns.follows(&self.facts, goal, WORK)
         }
     }
 
@@ -806,7 +1094,7 @@ mod tests {
             let so = all
                 .iter()
                 .all(|at| !known.iter().all(|f| holds(f, at)) || holds(&goal, at));
-            match (unknowns.follows(&known, &goal), so) {
+            match (unknowns.follows(&known, &goal, WORK), so) {
                 (true, true) => proved += 1,
                 (true, false) => panic!("{goal:?} does not follow from {known:?}"),
                 (false, true) => missed += 1,

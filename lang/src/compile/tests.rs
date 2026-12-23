@@ -40,7 +40,7 @@ fn config() -> Config {
 
 fn compiled(source: &str) -> Run {
     // A todo() runs (and fails) both ways: only a build in CI refuses it.
-    let wasm = match super::build(source, false) {
+    let wasm = match super::build(source, false, false) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -881,7 +881,7 @@ fn plain_programs_run_the_same() {
         .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))
     {
         for case in cases {
-            let wasm = super::build(case, false).expect("it compiles");
+            let wasm = super::build(case, false, false).expect("it compiles");
             let plain = super::plain::plain(&wasm).expect("it has a plain version");
             let ((lines, error), (expected, stops)) = (run(&engine, &plain), compiled(case));
             assert_eq!(lines, expected, "{path:?}\n{case}");
@@ -989,7 +989,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, false) {
+            if let Err(e) = super::build(case, false, false) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }
@@ -4695,7 +4695,7 @@ fn a_package_can_be_a_service() {
 fn tests_are_left_out_of_builds() {
     let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
     let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
-    let built = |source: &str| super::build(source, false).unwrap();
+    let built = |source: &str| super::build(source, false, false).unwrap();
     assert_eq!(built(program), built(&format!("{program}{tests}")));
     let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
     // Printing in one asks for no console, either.

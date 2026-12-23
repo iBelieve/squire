@@ -11,7 +11,7 @@
 // contents. So the volume says that it is not in order meanwhile, and
 // `open_to_write` refuses it if it still does, until some other program has
 // checked it.
-use @/folder/{Entry, MAX_SLOTS, SLOT, Slot, Slots, first_slots, has_parent, long_slots, new_slot, removed}
+use @/folder/{Entry, MAX_SLOTS, SLOT, Slot, Slots, contents, first_slots, has_parent, long_slots, new_slot, removed}
 use @/layout/STATE_AT
 use @/names/{check_name, to_short}
 use @/volume/{Volume, named, volume}
@@ -105,6 +105,7 @@ pub class NewFile<D: Disk> {
     var rest: Bytes,
     /// Why nothing can be added any more.
     var closed: Option<Str>,
+    invariant volume.layout.has(last.unwrap_or(2))
 }
 
 /// A new file, empty yet.
@@ -226,7 +227,7 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
         return volume.enter(place.folder, place.name, slot, None)
     }
     let slots = volume.slots(place.folder)?
-    let slot = Slot.from_bytes(slots.raw(old.last), 0)?
+    let slot = slots.slot(old.last)?
     volume.put_slots(slots, old.last, slot.with(cluster, size: self.size, now: volume.now).to_bytes())?
     volume.free(old.cluster)
 }
@@ -252,7 +253,9 @@ fn Volume<D>.free_unsaved(self, first: Int) -> Result<Nil, Str> {
     if self.disk.check() is Err(_) { Ok(nil) } else { self.free(first) }
 }
 
-fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str> {
+fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str>
+    requires cluster >= 2
+{
     var data = bytes(self.layout.cluster_size())
     data.set_bytes(0, first_slots(cluster, parent: place.folder.cluster, now: self.now))
     self.disk.write(self.layout.sector_of(cluster), data)?
@@ -288,7 +291,7 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
     if entry.kind == .Folder && to.way.contains(entry.cluster) {
         return Err("a folder cannot move into itself")
     }
-    let slot = Slot.from_bytes(self.slots(from.folder)?.raw(entry.last), 0)?
+    let slot = self.slots(from.folder)?.slot(entry.last)?
     // Read before anything changes, as it can be damaged.
     let inside = if moves && entry.kind == .Folder { Some(self.slots(entry)?) } else { None }
 
@@ -311,7 +314,7 @@ fn Volume<D>.put_parent(self, slots: Slots, folder: Entry) -> Result<Nil, Str> {
     if !has_parent(slots) {
         return Ok(nil)
     }
-    let parent = Slot.from_bytes(slots.raw(1), 0)?.at(folder.cluster)
+    let parent = slots.slot(1)?.at(folder.cluster)
     self.put_slots(slots, 1, parent.to_bytes())
 }
 
@@ -344,7 +347,7 @@ fn Volume<D>.free(self, first: Int) -> Result<Nil, Str> {
 /// one in slot `leaving`, if any, is about to go, so its short name is free.
 fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot, leaving: Option<Int>) -> Result<Nil, Str> {
     var slots = self.slots(folder)?
-    let contents = self.contents(folder)?
+    let contents = contents(slots, self.is_wide())?
     let taken = Set.from(contents.entries.iter().filter(fn(one) { Some(one.last) != leaving }).map(fn(one) { one.short.hex() }))
     let (short, whole) = to_short(name, taken)?
     var raw = if whole { bytes(0) } else { long_slots(name, short) }
@@ -369,6 +372,7 @@ fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot, leaving: Option<I
 /// that they change in one step.
 fn gap(slots: Slots, end: Int, count: Int) -> Option<Int>
     requires count > 0 && end <= slots.count()
+    ensures Some(at) => at >= 0 && at + count <= end
 {
     let per_sector = SECTOR / SLOT
     var free = 0
@@ -396,6 +400,9 @@ fn Volume<D>.extend(self, folder: Entry, slots: Slots) -> Result<Slots, Str> {
     }
     let Some(last) = slots.places.last() else { return Err("the folder has no clusters") }
     let before = self.layout.cluster_at(last)
+    if !self.layout.has(before) {
+        return Err("the file system is damaged: a folder is not in its clusters")
+    }
     let cluster = self.table.take_for(last: before)?
     self.disk.write(self.layout.sector_of(cluster), bytes(size))?
     self.table.write()?
@@ -409,6 +416,7 @@ fn Volume<D>.extend(self, folder: Entry, slots: Slots) -> Result<Slots, Str> {
 /// Free the slots of `entry` in `folder`.
 fn Volume<D>.leave(self, folder: Entry, entry: Entry) -> Result<Nil, Str> {
     let slots = self.slots(folder)?
+    slots.check(first: entry.first, last: entry.last)?
     var raw = bytes(0)
     for i in entry.first..entry.last + 1 {
         raw.push_bytes(removed(slots.raw(i)))
@@ -420,7 +428,9 @@ fn Volume<D>.leave(self, folder: Entry, entry: Entry) -> Result<Nil, Str> {
 /// in up to three sectors, of which the last goes first: a new file's own
 /// slot is there, but follows the end of the folder until the first sector
 /// is written; and without its own slot a file is gone.
-fn Volume<D>.put_slots(self, slots: Slots, at: Int, raw: Bytes) -> Result<Nil, Str> {
+fn Volume<D>.put_slots(self, slots: Slots, at: Int, raw: Bytes) -> Result<Nil, Str>
+    requires at >= 0 && at + raw.len() / SLOT <= slots.count()
+{
     let per_sector = SECTOR / SLOT
     var end = at + raw.len() / SLOT
     while end > at {

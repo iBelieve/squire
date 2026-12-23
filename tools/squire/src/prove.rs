@@ -64,5 +64,9 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
     if !options.json {
         println!("{file}: {proved} of {all} proved");
     }
+    if let Some((at, what)) = proofs.never().first() {
+        let (path, line) = source.place_line(at.line);
+        return Err(format!("{path}:{line}: {what}"));
+    }
     Ok(())
 }
