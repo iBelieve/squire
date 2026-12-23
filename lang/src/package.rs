@@ -293,6 +293,8 @@ pub struct Faked {
     /// The interface, as the program calls it.
     pub name: Rc<str>,
     pub pos: Pos,
+    /// All of it.
+    pub lines: RangeInclusive<u32>,
     /// Its functions (`Egress.connect`), and where they are.
     pub fns: Vec<(Rc<str>, Pos)>,
     /// The types it defines, but for those of its own, which have the names
@@ -645,7 +647,7 @@ impl Source {
             text.push_str(&file.text);
         }
         let has_fakes = !fakes.is_empty();
-        let (fakes, faked_lines) = self.place_fakes(&header, fakes, &mut blocks, world)?;
+        let fakes = self.place_fakes(&header, fakes, &mut blocks, world)?;
         let mut private = Private::new();
         if !self.packages.is_empty() {
             let mut modules = Modules::new(self, &heads, &bases, world);
@@ -688,14 +690,18 @@ impl Source {
             lets.append(&mut rest);
             blocks = vec![Block { stmts: lets }];
         }
-        // What a fake holds is set first, so that the file's own lets can
-        // call it.
+        // What a fake holds is set before the package's own lets, so that
+        // they can call it, but after its libraries', which it can use.
         if !fakes.is_empty() {
-            let in_fake = |s: &Stmt| {
-                matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..))
-                    && faked_lines.iter().any(|lines| lines.contains(&s.pos.line))
-            };
-            blocks[0].stmts.sort_by_key(|s| !in_fake(s));
+            blocks[0].stmts.sort_by_key(|s| match s.kind {
+                StmtKind::Let(..) | StmtKind::Unpack(..) if !self.is_own(s.pos.line) => 0,
+                StmtKind::Let(..) | StmtKind::Unpack(..)
+                    if fakes.iter().any(|f| f.lines.contains(&s.pos.line)) =>
+                {
+                    1
+                }
+                _ => 2,
+            });
         }
         let exports = matches!(header, Header::Package(..)).then(|| heads.remove(0).exports);
         Ok(Read {
@@ -711,14 +717,13 @@ impl Source {
 
     /// Put the code of `fakes`, each with the file it is in, in that file's
     /// block; or if this is not read for its tests, leave out the tests.
-    /// Also the lines of each fake.
     fn place_fakes(
         &self,
         header: &Header,
         fakes: Vec<(usize, Fake)>,
         blocks: &mut [Block],
         world: &HashSet<String>,
-    ) -> Result<(Vec<Faked>, Vec<RangeInclusive<u32>>), Wrong> {
+    ) -> Result<Vec<Faked>, Wrong> {
         let wrong =
             |pos: Pos, message: String| Err(Wrong::Modules(vec![Diagnostic::new(Kind::Type, pos, message)]));
         if let Some((_, fake)) = fakes.first()
@@ -726,7 +731,7 @@ impl Source {
         {
             return wrong(fake.pos, crate::parser::NO_FAKES.into());
         }
-        let (mut placed, mut lines): (Vec<Faked>, _) = (Vec::new(), Vec::new());
+        let mut placed: Vec<Faked> = Vec::new();
         for (file, fake) in &fakes {
             if let Some(other) = placed.iter().find(|f| f.name == fake.name) {
                 return wrong(
@@ -762,23 +767,23 @@ impl Source {
             placed.push(Faked {
                 name: fake.name.clone(),
                 pos: fake.pos,
+                lines: fake.pos.line..=fake.end,
                 fns,
                 types,
                 says_available,
             });
-            lines.push(fake.pos.line..=fake.end);
         }
         if !self.testing {
             if !fakes.is_empty() {
                 let is_test = |s: &Stmt| matches!(s.kind, StmtKind::Test(..));
                 blocks.iter_mut().for_each(|b| b.stmts.retain(|s| !is_test(s)));
             }
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
         for (file, fake) in fakes {
             blocks[file].stmts.extend(fake.stmts);
         }
-        Ok((placed, lines))
+        Ok(placed)
     }
 
     /// `block`'s statements in line order, those of the program's own
