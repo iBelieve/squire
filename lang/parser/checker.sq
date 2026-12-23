@@ -227,9 +227,9 @@ pub class Checker {
     var in_const: Bool,
     /// The globals that are `const`s.
     var consts: Set<Str>,
-    /// Whether a top-level `let` of data may stay a `let`: in code that is no file (a
-    /// REPL's, which builds nothing), and in lang/parser, which the seed reads, until a
-    /// seed knows `const`.
+    /// Whether a top-level `let` of data may stay a `let`: anywhere but in a program's
+    /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
+    /// a seed knows `const`.
     var data_lets: Bool,
     /// Whether each statement of the input is a fake's, whose lets stand in for an
     /// interface's: a fake holds no consts.
@@ -305,7 +305,7 @@ pub fn Checker.new() -> Checker {
         is_trial: false,
         in_const: false,
         consts: Set(),
-        data_lets: false,
+        data_lets: true,
         in_fakes: [],
     }
 }

@@ -21,7 +21,7 @@ record Narrow le {
 }
 
 /// The error of a change that needs more blocks than are free.
-pub let FULL = "the disk is full"
+pub const FULL = "the disk is full"
 
 /// Where a descriptor's own checksum is.
 const SUM_AT = 0x1e

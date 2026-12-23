@@ -10,7 +10,7 @@ const FORMAT_TEXT = "squire-store 2\n"
 pub const TMP = "/squire/tmp"
 
 /// Files that were deleted (trash.sq).
-pub let TRASH = "/squire/trash"
+pub const TRASH = "/squire/trash"
 
 /// The most bytes of something large that are read or written at a time, so
 /// that the store's other callers do not wait long.

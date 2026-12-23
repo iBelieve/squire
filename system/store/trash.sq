@@ -9,17 +9,17 @@ use @/versions/no_versions
 use ext4/{Disk, Entry, Inode, formatted}
 
 /// How long they stay, in seconds.
-let STAYS = 30 * 24 * 60 * 60
+const STAYS = 30 * 24 * 60 * 60
 
 /// How long after a clean-up the next one is, in seconds.
-let CLEAN_EVERY = 60 * 60
+const CLEAN_EVERY = 60 * 60
 
 /// The most files one clean-up erases or renames: it holds up whoever saves
 /// or deletes a file. The next one, which comes at once then, does more.
-let AT_ONCE = 20
+const AT_ONCE = 20
 
 /// The extended attribute with the path a deleted file had on the disk.
-let WAS_AT = "user.squire.was-at"
+const WAS_AT = "user.squire.was-at"
 
 /// Move `file`, which is at `place`, to the trash: a change.
 pub fn set_aside<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Nil, Str> {

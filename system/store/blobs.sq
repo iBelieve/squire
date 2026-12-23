@@ -10,7 +10,7 @@ use sha256/Hasher
 const BLOBS = "/squire/blobs"
 
 /// The extended attribute with how many versions use a blob.
-let USES = "user.squire.uses"
+const USES = "user.squire.uses"
 
 fn folder_of(saved: Saved) -> Str {
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
