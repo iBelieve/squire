@@ -175,6 +175,8 @@ class Parser {
     var contract_uses: List<ItemUse>,
     /// Whether this is in a test or a fake.
     var tested: Bool,
+    /// Whether this is in a fake, whose own statements are like the file's.
+    var in_fake: Bool,
     var mentions: List<Mention>,
     var prints: Bool,
     shared: Bool,
@@ -184,7 +186,7 @@ fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
         source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false,
         not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
-        documents: false, contract_uses: [], tested: false, mentions: [], prints: false, made: [], shared,
+        documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
 }
 
@@ -1233,7 +1235,8 @@ fn Parser.at_const(self) -> Bool {
 
 /// `const NAME = value`, at the word `const`.
 fn Parser.const_stmt(self) -> Result<StmtKind, SyntaxError> {
-    if self.nesting > 0 {
+    let around = if self.in_fake { 1 } else { 0 }
+    if self.nesting > around {
         return Err(self.wrong("a const is defined at the top level: inside a block, use let"))
     }
     self.at += 1
@@ -1310,12 +1313,15 @@ fn Parser.fake(self) -> Result<Nil, SyntaxError> {
     if let Some(other) = self.fakes.iter().find(fn(f) { f.name == name }) {
         return Err(wrong_at(at, "the file has two fakes of {name}: one is on line {other.at.line}"))
     }
+    self.in_fake = true
+    let block = self.tested_block()?
+    self.in_fake = false
     var stmts: List<Stmt> = []
-    for stmt in self.tested_block()? {
+    for stmt in block {
         stmts.push(match stmt.kind {
             .Let { .. } | .Unpack { .. } | .Type(_) | .Impl(_) => stmt,
             .Fn(def) => Stmt { kind: .Fn(def.standing_in(name)), ..stmt },
-            _ => return Err(wrong_at(stmt.at, "a fake holds what stands in for the interface: functions, types, and the lets and vars they use")),
+            _ => return Err(wrong_at(stmt.at, "a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use")),
         })
     }
     self.fakes.push(Fake { name, at, end: self.tokens[self.at - 1].at.line, stmts })
