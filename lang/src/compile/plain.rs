@@ -88,13 +88,21 @@ fn array_of(op: &Operator) -> Option<u32> {
     }
 }
 
+/// What an array holds.
+#[derive(Clone, Copy)]
+struct Item {
+    bytes: u32,
+    /// Whether it is an `f64`, not an integer.
+    float: bool,
+}
+
 /// What the module has, and the functions to add to it, in their order.
 #[derive(Default)]
 struct Plain {
     types: u32,
     funcs: u32,
-    /// The bytes in an item, for each type that is an array of integers.
-    items: HashMap<u32, u32>,
+    /// An item, for each type that is an array of numbers.
+    items: HashMap<u32, Item>,
     added: BTreeMap<Access, u32>,
 }
 
@@ -135,14 +143,17 @@ impl Plain {
                     for ty in section.into_iter() {
                         for ty in ty?.into_types() {
                             if let wasmparser::CompositeInnerType::Array(array) = &ty.composite_type.inner {
-                                let bytes = match array.0.element_type {
-                                    StorageType::I8 => 1,
-                                    StorageType::I16 => 2,
-                                    StorageType::Val(wasmparser::ValType::I32) => 4,
-                                    StorageType::Val(wasmparser::ValType::I64) => 8,
-                                    _ => 0,
+                                let (bytes, float) = match array.0.element_type {
+                                    StorageType::I8 => (1, false),
+                                    StorageType::I16 => (2, false),
+                                    StorageType::Val(wasmparser::ValType::I32) => (4, false),
+                                    StorageType::Val(wasmparser::ValType::I64) => (8, false),
+                                    StorageType::Val(wasmparser::ValType::F64) => (8, true),
+                                    _ => (0, false),
                                 };
-                                self.items.insert(self.types, bytes);
+                                if bytes > 0 {
+                                    self.items.insert(self.types, Item { bytes, float });
+                                }
                             }
                             self.types += 1;
                         }
@@ -224,11 +235,10 @@ impl Reencode for Plain {
     ) -> Result<(), Error<String>> {
         utils::parse_code_section(self, code, section)?;
         for (op, ty, offset) in self.added.keys() {
-            let bytes = match self.items.get(ty) {
-                Some(bytes @ 1..) => *bytes,
-                _ => return Err(Error::UserError(format!("type {ty} is no array of integers"))),
+            let Some(item) = self.items.get(ty) else {
+                return Err(Error::UserError(format!("type {ty} is no array of numbers")));
             };
-            code.function(&one_by_one(*op, *ty, *offset, bytes));
+            code.function(&one_by_one(*op, *ty, *offset, *item));
         }
         Ok(())
     }
@@ -245,10 +255,11 @@ impl Reencode for Plain {
     }
 }
 
-/// The function for an access of an array of type `ty`, whose items have
-/// `bytes` bytes: its parameters are the array, the index in bytes (of an
+/// The function for an access of an array of type `ty`, which holds
+/// `item`s: its parameters are the array, the index in bytes (of an
 /// item's first), and for a store the value.
-fn one_by_one(op: Op, ty: u32, offset: u32, bytes: u32) -> Function {
+fn one_by_one(op: Op, ty: u32, offset: u32, item: Item) -> Function {
+    let Item { bytes, float } = item;
     let (array, index, value) = (0, 1, 2);
     let mut f = Function::new([]);
     let mut code = f.instructions();
@@ -259,6 +270,7 @@ fn one_by_one(op: Op, ty: u32, offset: u32, bytes: u32) -> Function {
             match bytes {
                 1 | 2 => code.array_get_u(ty).i64_extend_i32_u(),
                 4 => code.array_get(ty).i64_extend_i32_u(),
+                _ if float => code.array_get(ty).i64_reinterpret_f64(),
                 _ => code.array_get(ty),
             };
             if item > 0 {
@@ -278,6 +290,8 @@ fn one_by_one(op: Op, ty: u32, offset: u32, bytes: u32) -> Function {
             }
             if bytes < 8 {
                 code.i32_wrap_i64();
+            } else if float {
+                code.f64_reinterpret_i64();
             }
             code.array_set(ty);
         }

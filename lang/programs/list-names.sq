@@ -261,3 +261,29 @@ buffer.raw.set_be(0, u16(515))
 buffer.raw.push(4)
 print(zeros, ones, buffer.raw)
 print(take(buffer.raw), buffer.raw)
+---
+// A Stream's items, and a list it goes on changing.
+fn growing() -> Stream<List<Int>, Str> {
+    var xs = []
+    for i in 0..3 {
+        xs.push(i)
+        yield list(xs)
+    }
+    let last = xs
+    yield last
+    yield last
+}
+class Kept {
+    var items: List<List<Int>>
+}
+fn read(kept: Kept) -> Result<Nil, Str> {
+    for await xs in growing() {
+        var more = list(xs?)
+        more.push(9)
+        kept.items.push(more)
+        kept.items[0].push(7)
+    }
+    Ok(nil)
+}
+let kept = Kept { items: [] }
+print(await read(kept), kept.items)

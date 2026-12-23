@@ -1,7 +1,7 @@
 //! A REPL session: definitions that last from one input to the next.
 
 use crate::ast::{Block, StmtKind};
-use crate::builtins::BUILTINS;
+use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::{parse, prelude};
@@ -174,7 +174,10 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = (self.interp.globals.clone(), self.interp.types.clone());
+        let saved_values = (
+            self.interp.globals.borrow().clone(),
+            self.interp.types.borrow().clone(),
+        );
         let shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
@@ -210,28 +213,29 @@ impl Session {
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            out.append(self.interp.output.get_mut());
+            out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
                     .globals
-                    .get_mut()
+                    .borrow()
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
-                                != value.resource_ptr()
+                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
-                (self.interp.globals, self.interp.types) = saved_values;
+                let (globals, types) = saved_values;
+                self.interp.globals.replace(globals);
+                self.interp.types.replace(types);
                 self.interp.start();
                 doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();
-                out.append(self.interp.output.get_mut());
+                out.append(&mut self.interp.output.borrow_mut());
                 if let Err(e) = dropped {
                     out.push(as_error(e));
                 }
@@ -240,7 +244,7 @@ impl Session {
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
-        out.append(self.interp.output.get_mut());
+        out.append(&mut self.interp.output.borrow_mut());
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
@@ -260,7 +264,12 @@ impl Session {
             "help" => HELP
                 .iter()
                 .map(|line| line.to_string())
-                .chain(BUILTINS.iter().map(|b| format!("  {}", b.doc)))
+                .chain(
+                    BUILTINS
+                        .iter()
+                        .filter(|b| !is_internal(b.name))
+                        .map(|b| format!("  {}", b.doc)),
+                )
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
@@ -306,7 +315,7 @@ impl Session {
                 }
                 match (
                     self.checker.globals().get(arg),
-                    self.interp.globals.get_mut().get(arg),
+                    self.interp.globals.borrow().get(arg),
                 ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()

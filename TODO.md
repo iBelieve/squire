@@ -25,12 +25,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
-- Use `lexer.tokens` as it is in `lang/lexer`, in place of `replace(lexer.tokens, [])`, once the seed knows that a result may share a field's list.
+- Give lists back as they are in `lang/parser`, such as `lexer.tokens` in place of `replace(lexer.tokens, [])`, once a new seed can. The compiler that makes the seed has to know that a result may share a field's list.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
+- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
@@ -40,6 +41,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Let the interpreter pass Streams between components. Only compiled ones can.
+- Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
+- Drop resources that a component's globals replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 
 ## System
 

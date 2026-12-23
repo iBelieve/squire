@@ -51,6 +51,10 @@ pub enum AbiType {
     /// A handle lending a resource for the call: Squire's resource value,
     /// lent.
     Borrow(u32),
+    /// `tuple<stream<u8>, future<result<_, E>>>`: Squire's
+    /// `Stream<Bytes, E>`, by its index in the module's streams (a type of
+    /// error each, [`crate::module::Descriptor::streams`]).
+    Stream(u32),
 }
 
 /// A record or variant (or WIT `enum`) of a module's imports and exports,
@@ -141,6 +145,11 @@ impl TypeDef {
         }
     }
 }
+
+/// Why these functions, which the interpreter's values cross with, pass no
+/// streams.
+const ONLY_COMPILED: &str =
+    "only the compiler's glue passes streams: in the interpreter they cross as they are";
 
 /// A core WebAssembly value type, as flat values have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,7 +395,8 @@ impl<'a> Abi<'a> {
             S64 | U64 => out.push(Core::I64),
             F32 => out.push(Core::F32),
             F64 => out.push(Core::F64),
-            String | List(_) => out.extend([Core::I32, Core::I32]),
+            // (A stream is two handles.)
+            String | List(_) | Stream(_) => out.extend([Core::I32, Core::I32]),
             _ if let Some(parts) = self.parts(ty) => {
                 parts.types().for_each(|t| self.flatten(t, out));
             }
@@ -458,7 +468,7 @@ impl<'a> Abi<'a> {
             S16 | U16 => (2, 2),
             S32 | U32 | F32 | Char | Own(_) | Borrow(_) => (4, 4),
             S64 | U64 | F64 => (8, 8),
-            String | List(_) => (8, 4),
+            String | List(_) | Stream(_) => (8, 4),
             _ if let Some(parts) = self.parts(ty) => self.record_layout(parts.types()),
             _ => {
                 let cases = self.cases(ty).expect("a variant");
@@ -522,6 +532,7 @@ impl<'a> Abi<'a> {
             F64 => Value::Float(f64::from_bits(next()?)),
             Char => char_value(next()? as u32)?,
             Own(t) | Borrow(t) => self.lift_resource(mem, ty, *t, next()? as u32)?,
+            Stream(_) => return Err(ONLY_COMPILED.into()),
             String | List(_) => {
                 let ptr = next()? as u32;
                 let len = next()? as u32;
@@ -642,6 +653,7 @@ impl<'a> Abi<'a> {
                 let bits = int(mem, 4)? as u32;
                 self.lift_resource(mem, ty, *t, bits)?
             }
+            Stream(_) => return Err(ONLY_COMPILED.into()),
             String | List(_) => {
                 let words = int(mem, 8)?;
                 self.lift_buffer(mem, ty, words as u32, (words >> 32) as u32, owned)?
@@ -697,6 +709,7 @@ impl<'a> Abi<'a> {
             F64 => out.push(as_float(value)?.to_bits()),
             Char => out.push(as_char(value)? as u64),
             Own(t) | Borrow(t) => out.push(self.lower_resource(mem, ty, *t, value)?.into()),
+            Stream(_) => return Err(ONLY_COMPILED.into()),
             String | List(_) => {
                 let (ptr, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 out.extend([ptr as u64, len as u64]);
@@ -788,6 +801,7 @@ impl<'a> Abi<'a> {
                 let bits = self.lower_resource(mem, ty, *t, value)?;
                 put(mem, bits.into(), 4)
             }
+            Stream(_) => Err(ONLY_COMPILED.into()),
             String | List(_) => {
                 let (p, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 put(mem, p as u64 | (len as u64) << 32, 8)
@@ -864,6 +878,7 @@ fn type_word(ty: &AbiType) -> &'static str {
         AbiType::List(_) => "List",
         AbiType::Option(_) | AbiType::Result(..) | AbiType::Named(_) => "case or record",
         AbiType::Own(_) | AbiType::Borrow(_) => "resource",
+        AbiType::Stream(_) => "Stream",
         AbiType::Tuple(_) => "tuple",
         _ => "Int",
     }

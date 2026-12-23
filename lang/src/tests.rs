@@ -2286,7 +2286,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -4647,7 +4647,7 @@ fn functions_making_iterators_have_limits() {
     );
     assert_eq!(
         one("fn f() -> Int { yield 1; 2 }"),
-        "type error: yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+        "type error: yield is for a function whose result is an Iter or a Stream, like fn evens() -> Iter<Int>"
     );
     assert_eq!(
         one("fn early(b: Bool) -> Iter<Int> { if b { return [1].iter() }; [2].iter() }"),
@@ -5875,6 +5875,48 @@ fn test_is_only_a_word_before_a_name_in_quotes() {
         one("test \"a\" { }\ntest \"a\" { }"),
         "syntax error: line 2: the file has two tests named \"a\""
     );
+}
+
+#[test]
+fn a_streams_writer_goes_on_across_inputs() {
+    // It uses what was defined since it started.
+    let out = eval(&[
+        "fn show(n: Int) -> Str { \"{n}\" }",
+        "fn g() -> Stream<Str, Str> { yield show(1); yield show(2) }",
+        "let s = g()",
+        "await s.next()",
+        "record R { n: Int }",
+        "fn show(n: Int) -> Str { let r = R { n: n }; \"R {r.n}\" }",
+        "await s.next()",
+    ]);
+    assert_eq!(
+        out.last().unwrap(),
+        "Some(Ok(\"R 2\")) : Option<Result<Str, Str>>"
+    );
+}
+
+#[test]
+fn a_streams_writer_fails_with_the_input_it_waited_in() {
+    let out = transcript(&[
+        "fn slow() -> Stream<List<Int>, Str> { yield await at_once([fn() { await yield_now(); 1 }, fn() { await yield_now(); 2 }]) }",
+        "let s = slow()",
+        "fn reads() { print(await s.next()) }",
+        "fn bad() { let xs: List<Int> = []; print(xs[3]) }",
+        "await at_once([fn() { await reads() }, fn() { bad() }])",
+        "await s.next()",
+        "1 + 1",
+    ]);
+    let n = out.len();
+    assert!(n > 2, "{out:?}");
+    assert!(out[n - 5].contains("index 3 is out of range"), "{out:?}");
+    assert!(out[n - 3].contains("this Stream's writer failed"), "{out:?}");
+    assert_eq!(out[n - 1], "2 : Int");
+}
+
+#[test]
+fn what_writes_a_stream_takes_no_iter() {
+    let error = one("fn f(own xs: Iter<Int>) -> Stream<Int, Str> { for await x in xs { yield x } }");
+    assert!(error.contains("take a List instead of the Iter xs"), "{error}");
 }
 
 /// A generic function takes a resource if its code would be right with one.
