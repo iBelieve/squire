@@ -1,0 +1,73 @@
+// The pages of a database that nothing uses: a list of pages, each with the
+// numbers of more.
+use @/btree/Page
+use @/file/damaged
+use @/journal/lock_page
+use @/pages/Pages
+
+/// Where the first page has the list's first page, and how many pages are
+/// free.
+let FIRST = 32
+let COUNT = 36
+
+/// The most pages a database can have.
+let MOST = 0xffff_fffe
+
+/// A page that nothing uses, all zeros. The database is as large as before
+/// if one was free.
+pub fn Pages<F>.allocate(self) -> Result<Page, Str> {
+    let first = self.change(1)?
+    let free = int(first.raw.u32_be(COUNT))
+    if free == 0 {
+        // SQLite never uses this one.
+        self.count += if self.count + 1 == lock_page(self.size) { 2 } else { 1 }
+        if self.count > MOST {
+            return Err("the database is full")
+        }
+        return self.blank(self.count)
+    }
+    let number = int(first.raw.u32_be(FIRST))
+    if number == 1 {
+        return damaged("its first page is free")
+    }
+    let trunk = self.change(number)?
+    let count = int(trunk.raw.u32_be(4))
+    if count * 4 + 8 > self.usable {
+        return damaged("its list of free pages makes no sense")
+    }
+    first.raw.set_be(COUNT, u32(free - 1))
+    if count == 0 {
+        first.raw.set_be(FIRST, trunk.raw.u32_be(0))
+        return self.blank(number)
+    }
+    trunk.raw.set_be(4, u32(count - 1))
+    let found = int(trunk.raw.u32_be(4 + count * 4))
+    if found == 1 {
+        return damaged("its first page is free")
+    }
+    self.blank(found)
+}
+
+/// Nothing uses page `number` any more.
+pub fn Pages<F>.release(self, number: Int) -> Result<Nil, Str> {
+    if number < 2 || number > self.count {
+        return damaged("it uses page {number}, which it does not have")
+    }
+    let first = self.change(1)?
+    first.raw.set_be(COUNT, first.raw.u32_be(COUNT).wrapping_add(1))
+    let start = int(first.raw.u32_be(FIRST))
+    if start > 1 && start <= self.count {
+        let trunk = self.change(start)?
+        let count = int(trunk.raw.u32_be(4))
+        // Old versions of SQLite take a list for damaged if it is any fuller.
+        if count < self.usable / 4 - 8 {
+            trunk.raw.set_be(4, u32(count + 1))
+            trunk.raw.set_be(8 + count * 4, u32(number))
+            return Ok(nil)
+        }
+    }
+    let trunk = self.blank(number)?
+    trunk.raw.set_be(0, u32(start))
+    first.raw.set_be(FIRST, u32(number))
+    Ok(nil)
+}

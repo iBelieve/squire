@@ -9,6 +9,8 @@
 #[path = "../common/machine.rs"]
 mod machine;
 mod queries;
+mod statements;
+mod write;
 
 use machine::{Rng, read};
 use squire_store::SECTOR_SIZE;
@@ -69,15 +71,15 @@ impl Judge {
     }
 
     /// The database that `sql` makes.
-    fn make(&self, sql: &str) -> Arc<Vec<u8>> {
+    fn make(&self, sql: &str) -> Vec<u8> {
         let _ = std::fs::remove_file(self.path());
         self.told("make", sql);
-        Arc::new(std::fs::read(self.path()).unwrap())
+        std::fs::read(self.path()).unwrap()
     }
 
     /// Fail unless the library gives what SQLite does for each of
     /// `queries`, on the database that `make` made last.
-    fn compare(&self, database: &Arc<Vec<u8>>, queries: &[String], what: &str) {
+    fn compare(&self, database: &[u8], queries: &[String], what: &str) {
         let expected = answers(self.told("ask", &queries.join("\0")).lines());
         let (lines, result) = ask(database, false, queries, what);
         assert_eq!(result, Ok(()), "{what}");
@@ -87,21 +89,24 @@ impl Judge {
             (queries.len(), queries.len()),
             "{what}"
         );
-        let mut wrong = 0;
-        for ((query, got), expected) in queries.iter().zip(got).zip(expected) {
-            // The errors' words are each one's own.
-            let same = match (&got, &expected) {
-                (Err(_), Err(_)) => true,
-                (Ok(got), Ok(expected)) => same_rows(query, got, expected),
-                _ => false,
-            };
-            if !same {
-                wrong += 1;
-                eprintln!("{what}: {query}\n  got      {got:?}\n  expected {expected:?}");
-            }
+        if let Some(difference) = difference(queries, &got, &expected) {
+            panic!("{what}: {difference}");
         }
-        assert_eq!(wrong, 0, "{what}: queries with another answer than SQLite's");
     }
+}
+
+/// The first of `queries` whose answer in `got` is not as in `expected`.
+fn difference(queries: &[String], got: &[Answer], expected: &[Answer]) -> Option<String> {
+    assert_eq!((got.len(), expected.len()), (queries.len(), queries.len()));
+    let same = |query: &str, got: &Answer, expected: &Answer| match (got, expected) {
+        // The errors' words are each one's own.
+        (Err(_), Err(_)) => true,
+        (Ok(got), Ok(expected)) => same_rows(query, got, expected),
+        _ => false,
+    };
+    let i = (0..queries.len()).find(|&i| !same(&queries[i], &got[i], &expected[i]))?;
+    let (query, got, expected) = (&queries[i], &got[i], &expected[i]);
+    Some(format!("{query}\n  got      {got:?}\n  expected {expected:?}"))
 }
 
 impl Drop for Judge {
@@ -119,7 +124,7 @@ fn answers<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Answer> {
         let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
         match (kind, all.last_mut()) {
             ("query", _) => all.push(Ok(Vec::new())),
-            ("columns", Some(Ok(rows))) => rows.push(rest.to_string()),
+            ("columns" | "changes", Some(Ok(rows))) => rows.push(rest.to_string()),
             ("row", Some(Ok(rows))) => rows.push(same_numbers(rest)),
             // It can come after some rows.
             ("error", Some(answer)) => *answer = Err(rest.to_string()),
@@ -151,16 +156,35 @@ fn same_rows(query: &str, got: &[String], expected: &[String]) -> bool {
     sorted(got) == sorted(expected)
 }
 
-/// What the program prints for `queries`, and the error it ends with.
-fn ask(
-    database: &Arc<Vec<u8>>,
-    journal: bool,
-    queries: &[String],
-    what: &str,
-) -> (Vec<String>, Result<(), String>) {
-    let mut args = vec![if journal { "journal" } else { "none" }];
+/// A disk with a database and its journal, as `program/disk.sq` has them.
+/// `room` is how many bytes there are for each.
+fn disk(database: &[u8], journal: &[u8], room: usize) -> Arc<Vec<u8>> {
+    let half = room.max(database.len()).max(journal.len()).div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+    let mut disk = vec![0; 2 * SECTOR_SIZE + 2 * half];
+    for (i, file) in [database, journal].into_iter().enumerate() {
+        let size = i * SECTOR_SIZE;
+        disk[size..size + 8].copy_from_slice(&(file.len() as u64).to_be_bytes());
+        let start = 2 * SECTOR_SIZE + i * half;
+        disk[start..start + file.len()].copy_from_slice(file);
+    }
+    Arc::new(disk)
+}
+
+/// The database and the journal on a disk.
+fn files(disk: &[u8]) -> [&[u8]; 2] {
+    let half = (disk.len() - 2 * SECTOR_SIZE) / 2;
+    [0, 1].map(|i| {
+        let size = u64::from_be_bytes(disk[i * SECTOR_SIZE..][..8].try_into().unwrap());
+        &disk[2 * SECTOR_SIZE + i * half..][..size as usize]
+    })
+}
+
+/// What the program prints for `queries`, and the error it ends with. `log`
+/// is whether the database has a write-ahead log.
+fn ask(database: &[u8], log: bool, queries: &[String], what: &str) -> (Vec<String>, Result<(), String>) {
+    let mut args = vec![if log { "log" } else { "none" }];
     args.extend(queries.iter().map(String::as_str));
-    read(database, &args, what)
+    read(&disk(database, &[], 0), &args, what)
 }
 
 fn strings(queries: &[&str]) -> Vec<String> {
@@ -380,31 +404,26 @@ fn files_that_are_refused() {
         return;
     };
     let one = strings(&["SELECT 1"]);
-    let refused = |database: &Arc<Vec<u8>>, journal, why: &str| {
-        let (_, result) = ask(database, journal, &one, why);
+    let refused = |database: &[u8], log, why: &str| {
+        let (_, result) = ask(database, log, &one, why);
         assert!(
             result.as_ref().is_err_and(|e| e.contains(why)),
             "{why}: {result:?}"
         );
     };
     let good = judge.make("CREATE TABLE t(a); INSERT INTO t VALUES (1);");
-    refused(&good, true, "journal");
+    refused(&good, true, "log");
     refused(
         &judge.make("PRAGMA encoding = 'UTF-16'; CREATE TABLE t(a);"),
         false,
         "UTF-16",
     );
-    refused(&Arc::new(vec![1; 4096]), false, "not an SQLite database");
-    refused(
-        &Arc::new(good[..good.len() - SECTOR_SIZE].to_vec()),
-        false,
-        "damaged",
-    );
+    refused(&[1; 4096], false, "not an SQLite database");
+    refused(&good[..good.len() - SECTOR_SIZE], false, "damaged");
 
     // An empty file is a database.
-    let empty = Arc::new(Vec::new());
     let (lines, result) = ask(
-        &empty,
+        &[],
         false,
         &strings(&["SELECT 2", "SELECT * FROM sqlite_schema", "SELECT 1 FROM t"]),
         "empty",
@@ -422,6 +441,22 @@ fn files_that_are_refused() {
     assert_eq!(lines, expected);
 }
 
+/// `good`, a database with pages of 512 bytes, with some bytes changed.
+fn damaged(good: &[u8], rng: &mut Rng) -> Vec<u8> {
+    let mut bad = good.to_vec();
+    for _ in 0..1 + rng.below(30) {
+        // The first pages matter most, and in a page the start.
+        let pages = if rng.below(2) == 0 { 12 } else { bad.len() / 512 };
+        let within = if rng.below(2) == 0 { 40 } else { 512 };
+        let at = rng.below(pages) * 512 + rng.below(within);
+        // Without what makes it a database there is nothing to see.
+        if at >= 100 {
+            bad[at] = [0, 1, 0x7f, 0x80, 0xff, rng.below(256) as u8][rng.below(6)];
+        }
+    }
+    bad
+}
+
 #[test]
 fn damaged_files_give_errors() {
     let Some(judge) = Judge::find("damaged") else {
@@ -437,18 +472,8 @@ fn damaged_files_give_errors() {
     let mut rng = Rng(77);
     let mut errors = 0;
     for round in 0..150 {
-        let mut bad = good.to_vec();
-        for _ in 0..1 + rng.below(30) {
-            // The first pages matter most, and in a page the start.
-            let pages = if rng.below(2) == 0 { 12 } else { bad.len() / 512 };
-            let within = if rng.below(2) == 0 { 40 } else { 512 };
-            let at = rng.below(pages) * 512 + rng.below(within);
-            // Without what makes it a database there is nothing to see.
-            if at >= 100 {
-                bad[at] = [0, 1, 0x7f, 0x80, 0xff, rng.below(256) as u8][rng.below(6)];
-            }
-        }
-        let (lines, result) = ask(&Arc::new(bad), false, &queries, &format!("damage {round}"));
+        let bad = damaged(&good, &mut rng);
+        let (lines, result) = ask(&bad, false, &queries, &format!("damage {round}"));
         errors += lines.iter().filter(|line| line.starts_with("error")).count();
         errors += usize::from(result.is_err());
     }

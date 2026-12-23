@@ -2,21 +2,27 @@
 // leaves, in the order of their rowids; the nodes above have only rowids to
 // find them by. An index's entries are in all its nodes, in their order:
 // those of a node above the leaves are between those of its children.
-use @/file/{File, Pages, damaged}
+use @/file/{File, damaged}
+use @/pages/{HEADER, Pages}
 use @/value/MAX_SIZE
 
-/// A node of a tree.
+/// A page. All but its bytes is only there for a node of a tree.
 pub class Page {
-    raw: Bytes,
+    number: Int,
+    var raw: Bytes,
     /// Where the places of its cells are.
-    cells: Int,
+    var cells: Int,
     /// How many cells it has.
-    count: Int,
-    leaf: Bool,
+    var count: Int,
+    var leaf: Bool,
     /// Whether it is of a table's tree, and not of an index's.
-    table: Bool,
+    var table: Bool,
     /// The child after the last cell, unless it is a leaf.
-    last: Int,
+    var last: Int,
+    /// Whether the above is known, and whether its cells are at the end of
+    /// it, with nothing between them (tree.sq).
+    var checked: Bool,
+    var packed: Bool,
 }
 
 /// A row's or an index entry's record, and its rowid if it is a table's.
@@ -45,32 +51,51 @@ pub fn varint(raw: Bytes, at: Int) -> Result<(Int, Int), Str> {
     damaged("a number has no end")
 }
 
-/// The page with the bytes `raw`, of which the first `usable` are its own.
-/// Its header is at `start`.
-pub fn Page.parse(own raw: Bytes, start: Int, usable: Int) -> Result<Page, Str> {
-    let (table, leaf) = match raw[start] {
+pub fn Page.new(number: Int, own raw: Bytes) -> Page {
+    Page { number, raw, cells: 0, count: 0, leaf: true, table: true, last: 0, checked: false, packed: false }
+}
+
+/// Where its header as a node starts: on the first page, the database's is
+/// before it.
+pub fn Page.start(self) -> Int {
+    if self.number == 1 { HEADER } else { 0 }
+}
+
+/// Fail unless it can be a node of a tree. Its first `usable` bytes are its
+/// own.
+pub fn Page.check(self, usable: Int) -> Result<Nil, Str> {
+    if self.checked {
+        return Ok(nil)
+    }
+    let start = self.start()
+    let (table, leaf) = match self.raw[start] {
         2 => (false, false),
         5 => (true, false),
         10 => (false, true),
         13 => (true, true),
         other => { return damaged("a page of a table or an index is of the kind {other}") }
     }
-    let count = int(raw.u16_be(start + 3))
+    let count = int(self.raw.u16_be(start + 3))
     let cells = start + if leaf { 8 } else { 12 }
     if cells + count * 2 > usable {
         return damaged("a page has more cells than fit in it")
     }
-    let last = if leaf { 0 } else { int(raw.u32_be(start + 8)) }
-    Ok(Page { raw, cells, count, leaf, table, last })
+    self.table = table
+    self.leaf = leaf
+    self.count = count
+    self.cells = cells
+    self.last = if leaf { 0 } else { int(self.raw.u32_be(start + 8)) }
+    self.checked = true
+    Ok(nil)
 }
 
 /// Where cell `i` starts.
-fn Page.place(self, i: Int) -> Int {
+pub fn Page.place(self, i: Int) -> Int {
     int(self.raw.u16_be(self.cells + i * 2))
 }
 
 /// The child before cell `i`, or the last if there is no such cell.
-fn Page.child(self, i: Int) -> Result<Int, Str> {
+pub fn Page.child(self, i: Int) -> Result<Int, Str> {
     if i == self.count {
         return Ok(self.last)
     }
@@ -82,14 +107,14 @@ fn Page.child(self, i: Int) -> Result<Int, Str> {
 }
 
 /// The rowid of cell `i`, in a table's tree.
-fn Page.rowid(self, i: Int) -> Result<Int, Str> {
+pub fn Page.rowid(self, i: Int) -> Result<Int, Str> {
     // A leaf has the row's size first, and other nodes have the child.
     let at = if self.leaf { varint(self.raw, self.place(i))?.1 } else { self.place(i) + 4 }
     Ok(varint(self.raw, at)?.0)
 }
 
 /// The first cell with the rowid `wanted` or a later one, in a table's tree.
-fn Page.first_from(self, wanted: Int) -> Result<Int, Str> {
+pub fn Page.first_from(self, wanted: Int) -> Result<Int, Str> {
     var low = 0
     var high = self.count
     while low < high {
@@ -103,8 +128,20 @@ fn Page.first_from(self, wanted: Int) -> Result<Int, Str> {
     Ok(low)
 }
 
+/// How many of the `size` bytes of a record are on the page of its cell: the
+/// documents' X, M and K.
+pub fn size_here(size: Int, table: Bool, usable: Int) -> Int {
+    let most = if table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    if size <= most {
+        return size
+    }
+    let least = (usable - 12) * 32 / 255 - 23
+    let fitting = least + (size - least) % (usable - 4)
+    if fitting <= most { fitting } else { least }
+}
+
 /// Cell `i` of `page`, with the part of its record that is on other pages.
-fn read_cell<F: File>(pages: Pages<F>, page: Page, i: Int) -> Result<Cell, Str> {
+pub fn read_cell<F: File>(pages: Pages<F>, page: Page, i: Int) -> Result<Cell, Str> {
     let start = if page.leaf { page.place(i) } else { page.place(i) + 4 }
     let (size, after) = varint(page.raw, start)?
     let (rowid, at) = if page.table { varint(page.raw, after)? } else { (0, after) }
@@ -114,16 +151,8 @@ fn read_cell<F: File>(pages: Pages<F>, page: Page, i: Int) -> Result<Cell, Str> 
     if size > MAX_SIZE {
         return Err("a row has {size} bytes, more than the {MAX_SIZE} that this can read")
     }
-    // How much of it is here: the documents' X, M and K.
     let usable = pages.usable
-    let most = if page.table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
-    let least = (usable - 12) * 32 / 255 - 23
-    let here = if size <= most {
-        size
-    } else {
-        let fitting = least + (size - least) % (usable - 4)
-        if fitting <= most { fitting } else { least }
-    }
+    let here = size_here(size, page.table, usable)
     let end = at + here
     if end + (if here < size { 4 } else { 0 }) > usable {
         return damaged("a row goes past the end of its page")
@@ -150,7 +179,7 @@ class Step {
 }
 
 /// No tree is this deep: a node has at least two children.
-let MAX_DEPTH = 64
+pub let MAX_DEPTH = 64
 
 /// Goes through a tree from its first cell to its last.
 pub class Cursor<F: File> {
@@ -166,8 +195,34 @@ pub class Cursor<F: File> {
 /// a table's if `table`, and else an index's.
 pub fn Cursor<F>.open(pages: Pages<F>, root: Int, table: Bool) -> Result<Cursor<F>, Str> {
     let cursor = Cursor { pages: pages, table: table, path: [], seen: 0 }
-    cursor.enter(root)?
+    cursor.restart(root)?
     Ok(cursor)
+}
+
+/// Go to before the first cell of the tree, which has the root `root`.
+pub fn Cursor<F>.restart(self, root: Int) -> Result<Nil, Str> {
+    self.path = []
+    self.seen = 0
+    self.enter(root)
+}
+
+/// Go to after a cell that was found, or to before the one that would come
+/// after it: `path` has the pages from the root to it, and which of their
+/// cells or children it is.
+pub fn Cursor<F>.go_after(self, path: List<(Int, Int)>, exact: Bool) -> Result<Nil, Str> {
+    self.path = []
+    self.seen = 0
+    for (i, (number, at)) in path.iter().enumerate() {
+        self.enter(number)?
+        let step = self.path[i]
+        let is_here = exact && i == path.len() - 1
+        step.next = match step.page.leaf {
+            true => if is_here { at + 1 } else { at },
+            // Child `at` was entered; cell `at` comes after it.
+            false => if is_here { at * 2 + 2 } else { at * 2 + 1 },
+        }
+    }
+    Ok(nil)
 }
 
 fn Cursor<F>.enter(self, number: Int) -> Result<Nil, Str> {
@@ -179,7 +234,7 @@ fn Cursor<F>.enter(self, number: Int) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn tree_page<F: File>(pages: Pages<F>, number: Int, table: Bool) -> Result<Page, Str> {
+pub fn tree_page<F: File>(pages: Pages<F>, number: Int, table: Bool) -> Result<Page, Str> {
     let page = pages.page(number)?
     if page.table != table {
         return damaged("a page of a table is in an index, or the other way around")
