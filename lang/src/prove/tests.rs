@@ -313,6 +313,66 @@ fn a_function_that_calls_itself() {
     );
 }
 
+#[test]
+fn lists_are_values() {
+    let at = "fn at(xs: List<Int>, i: Int) -> Int requires i < xs.len() { xs[i] }\n";
+    let with = |code: &str| format!("{at}{code}");
+    // Another name keeps the list as it was.
+    let kept = |at: &str| {
+        with(&format!(
+            "class C {{ var xs: List<Int> }}\nfn C.add(self) {{ self.xs.push(1) }}\n\
+             fn f(c: C) -> Int {{ if c.xs.len() != 1 {{ return 0 }}\nlet before = c.xs\nc.add()\n{at} }}\n\
+             print(f(C {{ xs: [1] }}))"
+        ))
+    };
+    finds(&kept("at(before, 0)"), &["at requires i < xs.len()"], &[]);
+    fails(&kept("at(before, 1)"), "at requires i < xs.len()");
+    fails(
+        &with("fn f(n: Int) -> Int { var rows = [[n]]\nlet _ = rows[0].pop()\nat(rows[0], 0) }\nprint(f(3))"),
+        "at requires i < xs.len()",
+    );
+    // An item that was changed is another one.
+    fails(
+        "fn one(n: Int) -> Int requires n == 1 { n }\n\
+         fn f(own xs: List<Int>) -> Int { if xs.len() == 0 || xs[0] != 1 { return 0 }\nxs[0] = 2\none(xs[0]) }\nprint(f([1]))",
+        "one requires n == 1",
+    );
+    finds(
+        "fn one(n: Int) -> Int requires n == 1 { n }\n\
+         fn f(xs: List<Int>) -> Int { if xs.len() == 0 || xs[0] != 1 { return 0 }\none(xs[0]) }\nprint(f([1]))",
+        &["one requires n == 1"],
+        &[],
+    );
+}
+
+#[test]
+fn keys_of_a_map() {
+    let known = "fn known(m: Map<Str, Int>, k: Str) -> Int requires m.contains_key(k) { m[k] }\n";
+    let with = |code: &str| format!("{known}{code}");
+    finds(
+        &with(
+            "fn f(own m: Map<Str, Int>, k: Str) -> Int { m.insert(k, 1)\nknown(m, k) }\nprint(f(Map.new(), \"a\"))",
+        ),
+        &["known requires m.contains_key(k)"],
+        &[],
+    );
+    fails(
+        &with(
+            "fn f(own m: Map<Str, Int>, k: Str) -> Int { m.insert(k, 1)\nlet _ = m.remove(k)\nknown(m, k) }\nprint(f(Map.new(), \"a\"))",
+        ),
+        "known requires m.contains_key(k)",
+    );
+}
+
+#[test]
+fn a_function_reads_a_variable_later() {
+    fails(
+        "fn pos(n: Int) -> Int requires n > 0 { n }\n\
+         fn f() -> Int { var n = 1\nlet g = fn() { pos(n) }\nn = 0\ng() }\nprint(f())",
+        "pos requires n > 0",
+    );
+}
+
 /// Made-up numbers, the same ones each time for a `seed`.
 struct Dice(u64);
 
@@ -397,7 +457,7 @@ impl Writer {
             let known = self.numbers.len();
             let vars = self.vars.clone();
             let var = vars[self.dice.below(vars.len() as u64) as usize].clone();
-            match self.dice.below(if depth == 0 { 8 } else { 13 }) {
+            match self.dice.below(if depth == 0 { 11 } else { 16 }) {
                 0 | 1 => out.push_str(&format!("{var} = {}\n", self.number(2))),
                 2 => out.push_str(&format!(
                     "{var} {} {}\n",
@@ -420,6 +480,35 @@ impl Writer {
                     out.push_str(&format!("{var} = {call}\n"));
                 }
                 8 => {
+                    let list = self.dice.one(&["ys", "bag.items"]);
+                    let (i, n) = (self.number(1), self.number(1));
+                    out.push_str(&match self.dice.below(4) {
+                        0 => format!("if {list}.len() > 1 {{ {var} = {list}.pop() }}\n"),
+                        1 => format!("if {i} >= 0 && {i} < {list}.len() {{ {list}[{i}] = {n} }}\n"),
+                        2 => format!("if {n} > 3 {{ {list} = [{i}] }}\n"),
+                        _ => format!("{list}.push({n})\n{var} = {list}[{list}.len() - 1]\n"),
+                    });
+                }
+                9 => {
+                    let (k, n) = (self.number(0), self.number(1));
+                    out.push_str(&match self.dice.below(5) {
+                        0 => format!("seen.insert({k}, {n})\n"),
+                        1 => format!("seen[{k}] = {n}\n"),
+                        2 => format!("if seen.contains_key({k}) {{ {var} = seen[{k}] }}\n"),
+                        3 => format!("if seen.remove({k}) == None {{ {var} = seen.len() }}\n"),
+                        _ => "if seen.len() > 2 { seen.clear() }\n".into(),
+                    });
+                }
+                10 => {
+                    // What the list was stays so, whatever happens to it.
+                    let was = self.name("was");
+                    out.push_str(&format!(
+                        "let {was} = cell.items\ncell.fill({})\n",
+                        self.number(1)
+                    ));
+                    out.push_str(&format!("{var} = {was}.len()\n"));
+                }
+                11 => {
                     let so = self.condition(1);
                     out.push_str(&format!("if {so} {{\n"));
                     self.statements(depth - 1, out);
@@ -429,7 +518,7 @@ impl Writer {
                     }
                     out.push_str("}\n");
                 }
-                9 => {
+                12 => {
                     let i = self.name("i");
                     let to = self.dice.one(&["3", "ys.len()", "span.from", "TEN"]);
                     out.push_str(&format!("for {i} in 0..min({to}, 20) {{\nlet _ = {i}\n"));
@@ -438,7 +527,7 @@ impl Writer {
                     self.numbers.truncate(known);
                     out.push_str("}\n");
                 }
-                10 => {
+                13 => {
                     // It ends, whatever its rounds do.
                     let left = self.name("left");
                     let so = self.condition(0);
@@ -453,7 +542,7 @@ impl Writer {
                     out.push_str(&format!("if {so} {{ {leaves} }}\n}}\n"));
                     self.numbers.truncate(known);
                 }
-                11 => {
+                14 => {
                     let (from, to) = (self.number(1), self.number(1));
                     let new = self.name("span");
                     out.push_str(&format!("let {new} = Span {{ from: {from}, to: {to} }}\n"));
@@ -509,11 +598,28 @@ impl Writer {
             self.number(1)
         ));
         out.push_str("var ys = list(xs)\nys.push(span.from + cell.n)\n");
-        self.numbers
-            .extend(["a", "b", "ys.len()", "a", "b"].map(String::from));
+        out.push_str(
+            "var seen: Map<Int, Int> = Map.new()\nseen.insert(m, 1)\nlet bag = Bag { items: [1, 2], n: a }\nbag.n += 1\n",
+        );
+        self.numbers.extend(
+            [
+                "a",
+                "b",
+                "ys.len()",
+                "a",
+                "b",
+                "seen.len()",
+                "bag.items.len()",
+                "bag.n",
+            ]
+            .map(String::from),
+        );
         self.vars = vec!["a".into(), "b".into()];
         self.statements(2, &mut out);
-        out.push_str(&format!("let _ = (a, b)\n{}\n}}\n", self.number(1)));
+        out.push_str(&format!(
+            "let _ = (a, b, ys, seen, bag)\n{}\n}}\n",
+            self.number(1)
+        ));
         self.functions += 1;
         out
     }
@@ -543,6 +649,7 @@ impl Writer {
             "let TEN = 10\n\
              type Small = Int where {small}\n\
              record Span {{ from: Int, to: Int }} where {span}\n\
+             class Bag {{ var items: List<Int>, var n: Int }}\n\
              class Cell {{ var n: Int, var items: List<Int>, invariant {cell} }}\n\
              fn Cell.set(self, k: Int) {{ self.n = k\nself.n = {set} }}\n\
              fn Cell.raise(self, k: Int) {{ if {raised} {{ {raise} }} }}\n\

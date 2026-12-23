@@ -8,10 +8,11 @@
 use super::generic;
 use super::linear::{HashMap, HashSet};
 use crate::ast::{
-    At, Block, Callee, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk, walk_expr, walk_stmt, yields,
+    Args, At, Block, Callee, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk, walk_expr, walk_stmt,
+    yields,
 };
 use crate::builtins::{self, Does};
-use crate::check::{Checker, Kind, Recorded, collection, is_self};
+use crate::check::{COLLECTION_CHANGES, Checker, Kind, Recorded, collection, is_self};
 use crate::types::{Eff, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -23,10 +24,6 @@ pub struct Changes {
     pub all: bool,
     /// Fields, each by its class and name.
     pub fields: BTreeSet<(Rc<str>, Rc<str>)>,
-    /// The lengths of lists that others have, by the list's type.
-    pub lists: HashSet<Ty>,
-    /// Those of any list.
-    pub any_list: bool,
     /// Global variables.
     pub globals: BTreeSet<Rc<str>>,
     /// Whether what it gives may come from outside the program, so that it
@@ -43,23 +40,17 @@ pub struct Changes {
 impl Changes {
     pub fn add(&mut self, other: &Changes) {
         self.all |= other.all;
-        self.any_list |= other.any_list;
         self.outside |= other.outside;
         self.ends |= other.ends;
         self.reads |= other.reads;
         self.fields.extend(other.fields.iter().cloned());
-        self.lists.extend(other.lists.iter().cloned());
         self.globals.extend(other.globals.iter().cloned());
         self.uses.extend(other.uses.iter().cloned());
     }
 
     /// Whether it changes nothing.
     pub fn none(&self) -> bool {
-        !self.all
-            && !self.any_list
-            && self.fields.is_empty()
-            && self.lists.is_empty()
-            && self.globals.is_empty()
+        !self.all && self.fields.is_empty() && self.globals.is_empty()
     }
 }
 
@@ -72,10 +63,9 @@ pub struct Doing {
     /// Whether it calls a function that is a value, or runs the code of an
     /// Iter: which one, nothing here says.
     pub values: bool,
-    /// The variables it assigns, and those whose list it makes longer or
-    /// shorter: a function's own, or a global.
+    /// The variables it assigns, or whose list it changes: a function's own,
+    /// or a global.
     pub assigned: BTreeSet<Rc<str>>,
-    pub resized: BTreeSet<Rc<str>>,
     /// The `drop`s of the resources it has: whoever has one of them, some
     /// code that ran made it.
     drops: BTreeSet<Rc<str>>,
@@ -92,15 +82,6 @@ impl Doing {
 
 /// The name that stands for every function that is a value.
 const VALUES: &str = "(values)";
-
-/// The variable that `expr` is, or is part of.
-pub fn root(expr: &Expr) -> Option<&Rc<str>> {
-    match expr {
-        Expr::Var(name) => Some(name),
-        Expr::Field(base, _) | Expr::Index(base, _) => root(base),
-        _ => None,
-    }
-}
 
 pub struct Program<'a> {
     pub checker: &'a Checker,
@@ -214,7 +195,7 @@ impl<'a> Program<'a> {
     /// Note the names of the parameters and variables in `stmts`.
     fn note_locals(&mut self, stmts: &[Stmt], inside: bool) {
         let locals = &mut self.locals[usize::from(!inside)];
-        let mut visit = |node: Node<'_>| match node {
+        let mut visit = |node: Node<'_>, _| match node {
             Node::Stmt(StmtKind::Fn(def)) | Node::Expr(Expr::Fn(def)) => {
                 locals.extend(def.params.iter().map(|param| param.name.clone()));
                 locals.extend(def.name.clone());
@@ -232,9 +213,7 @@ impl<'a> Program<'a> {
             }
             _ => {}
         };
-        stmts
-            .iter()
-            .for_each(|stmt| walk_stmt(&stmt.kind, true, &mut visit));
+        stmts.iter().for_each(|stmt| walk_stmt(stmt, true, &mut visit));
     }
 
     fn work_out(&mut self, blocks: &[&'a Block]) {
@@ -278,14 +257,6 @@ impl<'a> Program<'a> {
             // Its code runs as its items are asked for.
             if yields(&def.body) {
                 values.calls.insert(name.clone());
-            }
-            // The lists these hold are only theirs.
-            if ["Map.", "Set.", "StrBuilder."]
-                .iter()
-                .any(|of| name.starts_with(of))
-            {
-                does.own.any_list = false;
-                does.own.lists.clear();
             }
             each.insert(name.clone(), does);
         }
@@ -363,7 +334,7 @@ impl<'a> Program<'a> {
                     continue;
                 }
                 StmtKind::Let(name, _, value, _) => {
-                    self.scan_expr(&value.node, false, &mut does);
+                    self.scan_expr(value, false, &mut does);
                     self.defined.insert(name.clone(), i);
                 }
                 kind => {
@@ -371,7 +342,7 @@ impl<'a> Program<'a> {
                         let names = pattern.names().into_iter().cloned();
                         self.defined.extend(names.map(|name| (name, i)));
                     }
-                    walk_stmt(&stmt.kind, false, &mut |node| {
+                    walk_stmt(stmt, false, &mut |node, _| {
                         self.scan_node(&node, false, &mut does)
                     });
                 }
@@ -422,7 +393,7 @@ impl<'a> Program<'a> {
         let mut inner: Vec<&'s FnDef> = Vec::new();
         let mut callees: HashSet<*const Expr> = HashSet::default();
         let mut named: Vec<(*const Expr, Rc<str>)> = Vec::new();
-        let mut visit = |node: Node<'s>| match node {
+        let mut visit = |node: Node<'s>, _| match node {
             Node::Expr(Expr::Fn(def)) => inner.push(def),
             // The program's own functions are statements too.
             Node::Stmt(StmtKind::Fn(def)) if def.name.as_ref().is_none_or(|n| !self.is_global(n, def)) => {
@@ -436,9 +407,7 @@ impl<'a> Program<'a> {
             }
             _ => {}
         };
-        stmts
-            .iter()
-            .for_each(|stmt| walk_stmt(&stmt.kind, true, &mut visit));
+        stmts.iter().for_each(|stmt| walk_stmt(stmt, true, &mut visit));
         for def in inner {
             let does = self.scan(&def.body, inside);
             if let Some(ty) = self.rec.fns.get(&(def as *const FnDef)) {
@@ -472,7 +441,7 @@ impl<'a> Program<'a> {
     /// not counting what it calls: `ty` is its type.
     pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>) -> bool {
         let mut ends = ty.is_some_and(|ty| self.takes_resource(ty));
-        walk(&def.body, true, &mut |node| {
+        walk(&def.body, true, &mut |node, _| {
             if let Node::Expr(e) = node {
                 ends |= self.ty(e).is_some_and(|ty| self.is_ended(ty));
             }
@@ -490,35 +459,24 @@ impl<'a> Program<'a> {
     /// whether it is the prelude's.
     pub fn scan(&self, block: &Block, inside: bool) -> Doing {
         let mut does = Doing::default();
-        let mut types: HashSet<&Ty> = HashSet::default();
-        let mut resized: HashSet<&Ty> = HashSet::default();
-        walk(block, false, &mut |node| {
-            if let Node::Expr(e) = node {
-                types.extend(self.ty(e));
-                if let Expr::Method(base, name, ..) = e
-                    && builtins::find(name).is_some_and(|b| b.effect == Does::Changes)
-                {
-                    resized.extend(self.ty(base));
-                }
-            }
-            self.scan_node(&node, inside, &mut does);
+        walk(block, false, &mut |node, _| {
+            self.scan_node(&node, inside, &mut does)
         });
-        // A list that was in another, or in a Map, may be there still.
-        for ty in resized {
-            if types.iter().any(|other| holds(other, ty)) {
-                match generic(ty) {
-                    true => does.own.any_list = true,
-                    false => {
-                        does.own.lists.insert(ty.erased());
-                    }
-                }
-            }
-        }
         does
     }
 
-    pub fn scan_expr(&self, expr: &Expr, inside: bool, does: &mut Doing) {
-        walk_expr(expr, false, &mut |node| self.scan_node(&node, inside, does));
+    /// The variables that `block` assigns or changes, and the functions made
+    /// in it.
+    pub fn assigned(&self, block: &Block, inside: bool) -> BTreeSet<Rc<str>> {
+        let mut does = Doing::default();
+        walk(block, true, &mut |node, _| {
+            self.scan_node(&node, inside, &mut does)
+        });
+        does.assigned
+    }
+
+    pub fn scan_expr(&self, expr: &At<Expr>, inside: bool, does: &mut Doing) {
+        walk_expr(expr, false, &mut |node, _| self.scan_node(&node, inside, does));
     }
 
     fn ty(&self, expr: &Expr) -> Option<&Ty> {
@@ -528,14 +486,10 @@ impl<'a> Program<'a> {
     fn scan_node(&self, node: &Node<'_>, inside: bool, does: &mut Doing) {
         match node {
             Node::Stmt(StmtKind::Assign(target, op, _)) => match target {
-                Target::Var(name) => {
-                    does.assigned.insert(name.clone());
-                    if self.is_var(name) {
-                        does.own.globals.insert(name.clone());
-                    }
-                }
+                Target::Var(name) => self.sets_var(name, does),
                 Target::Field(base, field) => self.sets_field(base, field, does),
                 Target::Index(list, _) => {
+                    self.sets(list, does);
                     if self
                         .ty(list)
                         .is_none_or(|ty| collection(ty).is_some_and(|_| !is_list(ty)))
@@ -577,6 +531,32 @@ impl<'a> Program<'a> {
             .is_some_and(|global| global.kind == Kind::Var)
     }
 
+    fn sets_var(&self, name: &Rc<str>, does: &mut Doing) {
+        does.assigned.insert(name.clone());
+        if self.is_var(name) {
+            does.own.globals.insert(name.clone());
+        }
+    }
+
+    /// The list at `place` changes there. One that a call gives is in no
+    /// place.
+    fn sets(&self, place: &Expr, does: &mut Doing) {
+        match place {
+            Expr::Var(name) => self.sets_var(name, does),
+            Expr::Field(base, field) => match self.ty(base) {
+                Some(Ty::Named(name, _)) if !self.is_class(name) => self.sets(base, does),
+                Some(Ty::Tuple(_)) => self.sets(base, does),
+                _ => self.sets_field(base, field, does),
+            },
+            Expr::Index(base, _) => self.sets(base, does),
+            _ => {}
+        }
+    }
+
+    pub fn is_class(&self, name: &str) -> bool {
+        self.checker.types().get(name).is_some_and(|info| info.class)
+    }
+
     fn sets_field(&self, base: &Expr, field: &Rc<str>, does: &mut Doing) {
         match self.ty(base) {
             Some(Ty::Named(class, _)) => {
@@ -602,6 +582,7 @@ impl<'a> Program<'a> {
             Expr::Call(callee, args, made) => {
                 if let Some(name) = &*made.borrow() {
                     does.calls.insert(name.clone());
+                    self.sets_lent(name, args, does);
                     return;
                 }
                 match &callee.node {
@@ -619,18 +600,7 @@ impl<'a> Program<'a> {
                         does.calls.insert(name.clone());
                     }
                     Expr::Var(name) if builtins::is_place_form(name, args.given.len()) => {
-                        match &args.given[0].node {
-                            Expr::Field(base, field) => self.sets_field(base, field, does),
-                            Expr::Var(place) => {
-                                does.assigned.insert(place.clone());
-                                if self.is_var(place) {
-                                    does.own.globals.insert(place.clone());
-                                }
-                            }
-                            // An item: no length changes.
-                            Expr::Index(..) => {}
-                            _ => does.own.all = true,
-                        }
+                        self.sets(&args.given[0], does);
                     }
                     Expr::Var(name) if &**name == crate::module::HOST => does.own.outside = true,
                     Expr::Var(name) => match builtins::find(name) {
@@ -642,13 +612,17 @@ impl<'a> Program<'a> {
                     _ => does.values = true,
                 }
             }
-            Expr::Method(base, name, _, callee) => match &*callee.borrow() {
+            Expr::Method(base, name, args, callee) => match &*callee.borrow() {
                 Callee::Builtin => match builtins::find(name) {
                     Some(builtin) => self.scan_builtin(builtin.effect, Some(base), does),
                     None => does.values = true,
                 },
                 Callee::Method(f) | Callee::Static(f) => {
                     does.calls.insert(f.clone());
+                    if COLLECTION_CHANGES.contains(&&**f) {
+                        self.sets(base, does);
+                    }
+                    self.sets_lent(f, args, does);
                 }
                 Callee::Trait(f) => {
                     let method = f.rsplit_once('.').map_or(&**f, |(_, m)| m);
@@ -665,20 +639,21 @@ impl<'a> Program<'a> {
             Does::Runs => does.values = true,
             Does::Waits => does.own.all = true,
             Does::Changes => {
-                let Some(list) = first else { return };
-                if let Expr::Var(name) = list {
-                    does.resized.insert(name.clone());
-                    // A function's own: what is lent to it does not change.
-                    if !self.is_var(name) {
-                        return;
-                    }
+                if let Some(list) = first {
+                    self.sets(list, does);
                 }
-                match self.ty(list) {
-                    Some(ty) if !generic(ty) => {
-                        does.own.lists.insert(ty.erased());
-                    }
-                    _ => does.own.any_list = true,
-                }
+            }
+        }
+    }
+
+    /// The function `name` changes the Bytes it is lent as `args`, if any: a
+    /// layout's `write_to` does.
+    fn sets_lent(&self, name: &str, args: &Args, does: &mut Doing) {
+        let Some(def) = self.fns.get(name) else { return };
+        let own = def.params.len().saturating_sub(args.all().len());
+        for (param, arg) in def.params[own..].iter().zip(args.all()) {
+            if param.changes {
+                self.sets(arg, does);
             }
         }
     }
@@ -694,7 +669,7 @@ impl<'a> Program<'a> {
                 .is_some_and(|def| !super::before_code(def).is_empty());
         };
         let mut more = false;
-        walk(block, true, &mut |node| match node {
+        walk(block, true, &mut |node, _| match node {
             Node::Stmt(StmtKind::Contract(_)) => more = true,
             Node::Stmt(StmtKind::Assign(Target::Field(base, _), ..)) => {
                 more |= matches!(self.ty(base).cloned().unwrap_or(Ty::Nil), Ty::Named(name, _) if self.has_rules(&name));
@@ -731,7 +706,7 @@ impl<'a> Program<'a> {
         crate::rules::rules(rules).any(|rule| {
             // Each `self` that is not in a `self.field` may be all of it.
             let (mut whole, mut ruled) = (0, false);
-            walk_expr(&rule.condition, true, &mut |node| match node {
+            walk_expr(&rule.condition, true, &mut |node, _| match node {
                 Node::Expr(Expr::Field(base, name)) if is_self(base) => {
                     whole -= 1;
                     ruled |= **name == *field;
@@ -756,12 +731,8 @@ pub fn is_list(ty: &Ty) -> bool {
     matches!(ty, Ty::List(_) | Ty::Bytes)
 }
 
-/// Whether a `ty` can hold a `part`, other than itself, as an item.
-fn holds(ty: &Ty, part: &Ty) -> bool {
-    let is = |ty: &Ty| ty == part || holds(ty, part);
-    match ty {
-        Ty::List(item) | Ty::Iter(item, _) => is(item),
-        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(is),
-        _ => false,
-    }
+/// Whether it is one of the values that have a length: a list, Bytes, a Map
+/// or a Set.
+pub fn is_counted(ty: &Ty) -> bool {
+    collection(ty).is_some()
 }

@@ -45,10 +45,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Write to databases, with transactions and SQLite's own journal. It can only read them.
-- Read a database that has a journal next to it. It is refused, even when what is in the journal no longer counts.
+- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
+- Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
+- Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
+- Finish a journal of a transaction over several databases, or of an SQLite before 3.5.8. Both are an error.
+- Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
+- `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
 - Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
-- Use indexes, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table.
+- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them.
 - Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
 - Views, virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
@@ -61,7 +67,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Language
 
-- Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
+- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
+- Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
+- Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
 - Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
@@ -72,6 +81,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
+- Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
 - Let records with a byte layout have a `where`, which `from_bytes` checks and gives an error for.
 - Know before a program runs whether a literal fits a `where` that calls a function: `let l: Even = 4` has to be `Even(4)` for now. The same for `Port(0)`, which only fails when it runs.
 - Let a pattern say which values of a `where` type it leaves out: `match port { 0 => ...` is an arm that never runs, and no error.
@@ -80,16 +90,21 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
+- Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
+- Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Use `use` in the `provide` block of `lang/parser/main.sq`, in place of its five records that copy those of `package.sq` and `lexer.sq`, once its seed is made by a compiler that has it.
+- Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
-- Order tuples and records with `<`, and sort by them.
+- Order enums (Options too) and lists with `<`, and sort by them.
+- Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
@@ -97,14 +112,22 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Read data files with `from_sqd` in the REPL, too. Only files and packages can.
+- Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
+- Keep functions that only tests use apart from the program's own. They are part of the component's code now.
+- Add `example` lines, and count one as the test that an export needs.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
-- Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`.
-- Say which functions are pure outside the REPL too (`:pure NAME`), such as in `squire check --json`.
+- Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
+- Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
+- When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
+- Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
-- Drop resources that a component's globals replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
+- Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
+- Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 
 ## System
 

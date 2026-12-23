@@ -496,19 +496,25 @@ fn bit_operators_on_int() {
 
 #[test]
 fn loops_walk_lists_in_place() {
-    // Changing the list through another name fails as it runs.
-    let (lines, error) =
-        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
+    // Changing the list out of the loop's sight fails as it runs.
+    let rows = "class Rows { var items: List<Int> }
+fn Rows.set(self, at: Int, x: Int) { self.items[at] = x }
+fn Rows.add(self, x: Int) { self.items.push(x) }
+fn Rows.drop_last(self) { let _ = self.items.pop() }
+let rows = Rows { items: [1, 2, 3] }";
+    let (lines, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ print(x)\nrows.set(at: 2, x: 99) }}"
+    ));
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
-    );
+    let (_, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ rows.drop_last() }} }}"
+    ));
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
-    );
+    agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ break }} }}\nrows.add(4)\nprint(rows.items)"
+    ));
 }
 
 #[test]
@@ -2720,11 +2726,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide points {\n    fn f() -> Int { 1 }\n}\n",
-            "a provide block is named as a type, so Capitalized",
+            "provide and interface blocks are named as types, so Capitalized",
         ),
         (
             "fn f() {\n    provide P {}\n}\n",
-            "a provide block goes at the top level",
+            "provide and interface blocks go at the top level",
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
@@ -2737,6 +2743,14 @@ fn a_package_file_is_checked() {
         (
             "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
             "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int ensures result > n\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int\n        requires n > 0\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
         ),
         (
             "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
@@ -3220,6 +3234,39 @@ fn small_functions_are_compiled_in_place() {
     assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
     for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
         assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_message_is_made_only_where_it_is_used() {
+    // Making this one fails, so that it was made shows.
+    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+        fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
+    let program = |code: &str| {
+        format!(
+            "{start}fn go() -> Result<Nil, Str> {{ let a = long()\nprint(a.byte_len())\n{code}\nOk(nil) }}\nprint(go())"
+        )
+    };
+    for code in [
+        "print(found(1).ok_or(\"{a}{a}\")?)",
+        "print(found(1).expect(\"{a}{a}\"))",
+        "let r: Result<Int, Str> = Ok(1)\nprint(r.expect(\"{a}{a}\"))",
+        "assert(a != \"\", \"{a}{a}\")",
+    ] {
+        let run = compiled(&program(code));
+        assert!(run.1.is_none(), "{code}: {:?}", run.1);
+        let used = code
+            .replace("found(1)", "found(0)")
+            .replace("Ok(1)", "Err(\"no\")")
+            .replace("!=", "==");
+        assert!(compiled(&program(&used)).1.is_some(), "{used}");
+    }
+    // What can fail, or that the code changes before it is used, is made first.
+    for code in [
+        "let xs = [1]\nprint(found(1).ok_or(\"{xs[1]}\")?)",
+        "print(found(1).ok_or(str(1 / 0))?)",
+    ] {
+        assert!(compiled(&program(code)).1.is_some(), "{code}");
     }
 }
 
@@ -4603,6 +4650,10 @@ fn a_package_can_be_a_service() {
             ("make", vec![S32(1), S32(2)]),
             ("make", vec![S32(3), S32(4)]),
             ("later", vec![U32(5)]),
+            ("plan", vec![Str("home"), U32(0)]),
+            ("plan", vec![Str("away"), U32(3)]),
+            ("extend", vec![Prev(3)]),
+            ("extend", vec![Prev(4)]),
         ],
     );
     assert_eq!(
@@ -4610,7 +4661,11 @@ fn a_package_can_be_a_service() {
         [
             "made [Point { x: 1, y: 2 }]",
             "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
-            "later 7"
+            r#"later 7 Counted { what: Point { x: 1, y: 2 }, n: 2 } Counted { what: "a", n: 0 }"#,
+            r#"home, open: Trip { name: "home", from: Stored { x: 1, y: 2 }, end: Open }"#,
+            r#"away, 3 days: Trip { name: "away", from: Stored { x: 1, y: 2 }, end: Closed { days: 3 } }"#,
+            "extend home, open from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
+            "extend away, 3 days from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
         ]
     );
     // Its contract's name is the manifest's.
@@ -4622,6 +4677,18 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
+    // A type of a module or a library is in the block that takes it, with its
+    // comments.
+    let points = wit.split_once("interface points {").unwrap().1;
+    let trip = "  /// A trip that someone planned.\n  record trip {\n    name: string,\n    /// Where it starts.\n    %from: stored,\n    end: end,\n  }\n";
+    for part in [
+        trip,
+        "  record stored {\n",
+        "    /// Nobody knows yet.\n    open,\n",
+    ] {
+        assert!(points.contains(part), "{wit}");
+    }
+    assert!(wit.contains("  use points.{trip};\n"), "{wit}");
 }
 
 #[test]

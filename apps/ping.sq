@@ -1,7 +1,7 @@
 // The ping app, written in Squire: the caller in cross-component calls. A
 // console app that also uses the pong service (components/pong.sq) and a
 // clock, as its `use` lines say. Init links the two as its graph says
-// (system/demos.graph): a kernel link to a shared pong instance, or a fused
+// (system/demos.sqd): a kernel link to a shared pong instance, or a fused
 // link inside a composed component.
 //
 // `run` shows the calls working, then times many calls of each kind and
@@ -142,7 +142,6 @@ fn repeat(s: Str, n: Int) -> Str
     b.to_str()
 }
 
-
 test "the number of calls is a positive number" {
     assert_eq(number_of_calls("250"), Ok(250))
     for wrong in ["0", "-3", "many", ""] {
@@ -164,4 +163,38 @@ test "labels name the size of an echo" {
 test "repeat" {
     assert_eq(repeat("ab", 3), "ababab")
     assert_eq(repeat("ab", 0), "")
+}
+
+fake Clock {
+    fn now() -> U64 { 0 }
+}
+
+// A pong whose counters count, and which gives `answer` to an echo, if there
+// is one.
+fake Pong {
+    var answer: Option<Str> = None
+
+    resource Counter { var total: U64 }
+
+    fn nop() {}
+    fn echo(s: Str) -> Str { answer.unwrap_or(s) }
+    fn Counter.new(start: U64) -> Counter { Counter { total: start } }
+
+    fn Counter.add(self, n: U64) -> U64 {
+        self.total += n
+        self.total
+    }
+}
+
+test "every kind of call is made and checked" {
+    run(["ping", "3"])?
+    for call in [Call.Nop, .CounterAdd, .CounterNew, .Echo(5)] {
+        assert_eq(calls(call, 7), checksum(call, 7))
+    }
+}
+
+test "a wrong answer is an error" {
+    answer = Some("pang")
+    assert_eq(run(["ping"]), Err("pong gave the wrong answer"))
+    assert_eq(bench(5), Err("wrong checksum for echo, 16 B string"))
 }

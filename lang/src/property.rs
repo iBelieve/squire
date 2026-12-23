@@ -198,7 +198,7 @@ impl Hints {
     /// Add those in `def`, in the globals it names, and in the functions it
     /// calls, `deep` calls down.
     fn read(&mut self, def: &FnDef, runner: &Runner, deep: usize) {
-        walk(&def.body, true, &mut |node| {
+        walk(&def.body, true, &mut |node, _| {
             let Node::Expr(expr) = node else { return };
             match expr {
                 Expr::Int(n, _) => self.ints.push(*n),

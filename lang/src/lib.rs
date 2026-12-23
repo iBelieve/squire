@@ -45,13 +45,16 @@
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
 //!
-//! The checker also works out which functions are pure, when something asks:
-//! `:pure f` in the REPL does ([`purity`]).
+//! The checker also works out which functions are pure, when something asks,
+//! as the REPL does to show it with a function's type ([`purity`]).
+//!
+//! What a package offers other code, with its signatures, is what
+//! `squire api` prints: see [`api`].
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
-//! also tries functions that have contracts with made-up arguments: see
-//! [`property`].
+//! also tries functions that have contracts with made-up arguments (see
+//! [`property`]), and says which code the tests leave too risky: see [`risk`].
 //!
 //! A contract that is sure to be true is checked only by the interpreter:
 //! compiled code leaves it out, and `squire prove` lists which. See
@@ -62,6 +65,7 @@
 //! see [`data`].
 
 pub mod abi;
+pub mod api;
 pub mod ast;
 pub mod auto_traits;
 pub mod builtins;
@@ -72,9 +76,9 @@ pub mod diag;
 pub mod dupes;
 pub mod effects;
 pub mod export;
+pub mod fix;
 pub mod front;
 pub mod interp;
-pub mod layout;
 pub mod lexer;
 pub mod module;
 pub mod package;
@@ -82,8 +86,10 @@ pub mod parser;
 pub mod property;
 pub mod prove;
 pub mod purity;
+pub mod risk;
 pub mod rules;
 pub mod session;
+pub mod sqd;
 pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.
 #[path = "../rt/text.rs"]

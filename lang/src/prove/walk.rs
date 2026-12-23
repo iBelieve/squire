@@ -4,7 +4,9 @@
 //! the program could have there ([`Val`]): an Int is a sum of unknowns, a
 //! record its fields, an object only which one it is. A [`State`] is what is
 //! known at one place: facts about the unknowns, what each variable is, and
-//! what the fields of objects and the lengths of lists are now. After an
+//! what the fields of objects are now. A list is a value, as its names never
+//! see each other change it: code that changes one puts another in its place
+//! ([`Place`]). After an
 //! `if`, both ways it can go are joined into one, whose values are new
 //! unknowns, with a fact that says what they are either way.
 //!
@@ -16,7 +18,7 @@
 //! what it can ([`super::changes`]) and gives what its type and its
 //! `ensures` say.
 
-use super::changes::{Changes, Doing, Program, is_list, root};
+use super::changes::{Changes, Doing, Program, is_counted, is_list};
 use super::linear::{Fact, HashMap, HashSet, Sum, Unknown, Unknowns};
 use super::{Check, Found, Seen, before_code, generic};
 use crate::ast::{
@@ -29,6 +31,20 @@ use crate::purity::filled;
 use crate::types::{Eff, Ty, Width};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// Whether `==` and `hash` of keys of the type `ty` are not the program's.
+fn is_plain(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int | Ty::Sized(_) | Ty::Char | Ty::Str | Ty::Bool)
+}
+
+/// The type of the items of a `ty`, a list or Bytes or a range.
+fn item_of(ty: &Ty) -> Ty {
+    match ty {
+        Ty::List(item) => (**item).clone(),
+        Ty::Bytes => Ty::Sized(Width::U8),
+        _ => Ty::Int,
+    }
+}
 
 /// The most bytes or items one thing can have: a WebAssembly array has fewer
 /// than 2^32.
@@ -73,10 +89,27 @@ enum Part {
     Case,
     Holds(usize),
     Item(usize),
+    /// The item at a place in a list.
+    At(Sum),
+    /// How many items a list, Bytes, a Map or a Set has.
+    Len,
     ByteLen,
     CharLen,
     /// Itself, as a number.
     Number,
+}
+
+/// Where code changes a list.
+enum Place {
+    Var(Rc<str>),
+    /// The field of an object.
+    Field(Val, Rc<str>),
+    /// The field of a record, or part of a tuple, that is in a place.
+    Part(Box<Place>, Val, Rc<str>),
+    /// An item of a list that is.
+    Item(Box<Place>, Val),
+    /// None that anything else sees.
+    Nowhere,
 }
 
 #[derive(Debug, Clone)]
@@ -100,8 +133,6 @@ struct State {
     vars: HashMap<Rc<str>, Var>,
     /// The `var` fields of objects: by object and name, with the class.
     fields: HashMap<(u32, Rc<str>), (Rc<str>, Val)>,
-    /// The lengths of lists and Bytes.
-    lens: HashMap<u32, Sum>,
     globals: HashMap<Rc<str>, Val>,
     /// The calls of functions that change nothing, by what was called with
     /// what.
@@ -109,13 +140,11 @@ struct State {
     /// The things whose rules are in `facts`: an object's, for its fields as
     /// they are now.
     ruled: HashSet<u32>,
-    /// Lists that nothing else has: only what is done to them changes them.
-    owned: HashSet<u32>,
     /// The objects that a method is changing, whose invariants may not be
     /// true now, with their classes.
     broken: Vec<(Rc<str>, Val)>,
     /// Which changes were made: two states with the same one have the same
-    /// fields and lengths.
+    /// fields.
     epoch: u32,
     /// Whether no code runs here: it returned, say.
     dead: bool,
@@ -177,8 +206,8 @@ pub struct Walk<'p, 'a> {
     parts: HashMap<(u32, Part), Val>,
     strings: HashMap<Rc<str>, u32>,
     equal: HashMap<(u32, u32), Unknown>,
-    /// The lists of global `let`s.
-    fixed: HashMap<u32, Sum>,
+    /// Whether a Map or Set has a key, by the two.
+    has: HashMap<(u32, String), Fact>,
     /// Top-level `let`s, each always the same.
     lets: HashMap<Rc<str>, Val>,
     found: Found,
@@ -207,6 +236,8 @@ pub struct Walk<'p, 'a> {
     ends: bool,
     products: HashMap<(Unknown, Unknown), Unknown>,
     quotients: HashMap<(Sum, Sum), (Sum, Sum)>,
+    /// How many times something was put in a place.
+    puts: usize,
     fuel: usize,
     tries: usize,
 }
@@ -233,7 +264,12 @@ pub fn function(
 pub fn top(program: &Program<'_>, unreliable: &BTreeSet<Rc<str>>, at: usize, stmt: &Stmt) -> Found {
     let mut walk = Walk::new(program, unreliable, at);
     let done = match &stmt.kind {
-        StmtKind::Test(_, body) => walk.expr(&mut State::default(), body).map(drop),
+        StmtKind::Test(_, body) => {
+            if let Expr::Block(block) = &body.node {
+                walk.assigned.extend(program.assigned(block, false));
+            }
+            walk.expr(&mut State::default(), body).map(drop)
+        }
         StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {
             return Found::default();
         }
@@ -255,7 +291,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             parts: HashMap::default(),
             strings: HashMap::default(),
             equal: HashMap::default(),
-            fixed: HashMap::default(),
+            has: HashMap::default(),
             lets: HashMap::default(),
             found: Found::default(),
             at: Pos::default(),
@@ -272,6 +308,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             ends: true,
             products: HashMap::default(),
             quotients: HashMap::default(),
+            puts: 0,
             fuel: FUEL,
             tries: TRIES,
         }
@@ -371,7 +408,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             return known.clone();
         }
         let val = match part {
-            Part::ByteLen | Part::CharLen => Val::Int(self.between(0, LONGEST)),
+            Part::Len | Part::ByteLen | Part::CharLen => Val::Int(self.between(0, LONGEST)),
             _ => self.any(ty),
         };
         self.parts.insert((t, part), val.clone());
@@ -652,23 +689,17 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// Something changed: what calls gave may not be what they would give.
     fn changed(&mut self, s: &mut State) {
+        self.puts += 1;
         self.epochs += 1;
         s.epoch = self.epochs;
         s.calls.clear();
     }
 
-    fn len(&mut self, s: &mut State, val: &Val) -> Sum {
+    fn len(&mut self, val: &Val) -> Sum {
         match val {
             Val::Thing(t, _) => {
-                if let Some(len) = self.fixed.get(t).or_else(|| s.lens.get(t)) {
-                    return len.clone();
-                }
-                let len = self.between(0, LONGEST);
-                let any_time = self.any_time();
-                if s.owned.contains(t) || !any_time.all && !any_time.any_list && any_time.lists.is_empty() {
-                    s.lens.insert(*t, len.clone());
-                }
-                len
+                let len = self.part(*t, Part::Len, &Ty::Int);
+                self.number(&len, &Ty::Int)
             }
             Val::Range(start, end) => {
                 let x = self.unknowns.new_between(Some(0), None);
@@ -682,28 +713,6 @@ impl<'p, 'a> Walk<'p, 'a> {
                 len
             }
             _ => self.between(0, LONGEST),
-        }
-    }
-
-    /// The list `val`, which `place` names, has the length `len` now, if
-    /// that is known.
-    fn resize(&mut self, s: &mut State, place: Option<&Expr>, val: &Val, len: Option<Sum>) {
-        self.changed(s);
-        let Val::Thing(t, ty) = val else { return };
-        if !s.owned.contains(t) {
-            self.forget_lens(s, |other| other == ty || generic(other) || generic(ty));
-        }
-        s.ruled.clear();
-        match len {
-            Some(len) => {
-                s.lens.insert(*t, len);
-            }
-            None => {
-                s.lens.remove(t);
-            }
-        }
-        if let Some(place) = place {
-            self.breaks(s, place);
         }
     }
 
@@ -729,14 +738,6 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
     }
 
-    /// Forget the length of each list of a type that `of` is true of, but
-    /// for those nothing else has.
-    fn forget_lens(&mut self, s: &mut State, of: impl Fn(&Ty) -> bool) {
-        let State { lens, owned, .. } = s;
-        let types = &self.things;
-        lens.retain(|t, _| owned.contains(t) || !of(&types[*t as usize]));
-    }
-
     /// Forget what `changes` can change.
     fn forget(&mut self, s: &mut State, changes: &Changes) {
         if changes.none() {
@@ -752,42 +753,142 @@ impl<'p, 'a> Walk<'p, 'a> {
                 .retain(|(_, field), (class, _)| !changes.fields.contains(&(class.clone(), field.clone())));
             s.globals.retain(|name, _| !changes.globals.contains(name));
         }
-        if changes.all || changes.any_list {
-            self.forget_lens(s, |_| true);
-        } else if !changes.lists.is_empty() {
-            self.forget_lens(s, |ty| generic(ty) || changes.lists.contains(&ty.erased()));
-        }
     }
 
-    /// Something else has `val` now, and what is in it.
-    fn shares(&self, s: &mut State, val: &Val) {
-        match val {
-            Val::Thing(t, _) => {
-                s.owned.remove(t);
-            }
-            Val::Record(fields, _) => fields.values().for_each(|val| self.shares(s, val)),
-            Val::Tuple(parts) => parts.iter().for_each(|val| self.shares(s, val)),
-            Val::Case(_, held, _) => held.values().flatten().for_each(|val| self.shares(s, val)),
-            _ => {}
-        }
-    }
-
-    /// A new list with the length `len`, which only this code has.
-    fn new_list(&mut self, s: &mut State, ty: &Ty, len: Option<Sum>) -> Val {
+    /// A new list with the length `len`, if that is known.
+    fn new_list(&mut self, ty: &Ty, len: Option<Sum>) -> Val {
         let list = self.thing(ty);
-        if let Val::Thing(t, _) = &list {
-            s.owned.insert(*t);
-            if let Some(len) = len {
-                s.lens.insert(*t, len);
-            }
+        if let (Val::Thing(t, _), Some(len)) = (&list, len) {
+            self.parts.insert((*t, Part::Len), Val::Int(len));
         }
         list
+    }
+
+    /// What `expr` is, and where, for code that changes the list there.
+    fn place(&mut self, s: &mut State, expr: &At<Expr>) -> Go<(Val, Place)> {
+        Ok(match &expr.node {
+            Expr::Var(name) => (self.expr(s, expr)?, Place::Var(name.clone())),
+            Expr::Field(base, field) => {
+                let ty = self.ty(expr);
+                if matches!(self.ty(base), Ty::Named(name, _) if self.program.is_class(&name)) {
+                    let object = self.expr(s, base)?;
+                    (
+                        self.field(s, &object, field, &ty)?,
+                        Place::Field(object, field.clone()),
+                    )
+                } else {
+                    let (whole, place) = self.place(s, base)?;
+                    let val = self.field(s, &whole, field, &ty)?;
+                    (val, Place::Part(Box::new(place), whole, field.clone()))
+                }
+            }
+            Expr::Index(base, index) => {
+                let (list, place) = self.place(s, base)?;
+                let val = self.item(s, base, &list, index)?;
+                (val, Place::Item(Box::new(place), list))
+            }
+            _ => (self.expr(s, expr)?, Place::Nowhere),
+        })
+    }
+
+    /// Put `val` in `place`.
+    fn put(&mut self, s: &mut State, place: &Place, val: Val) {
+        self.puts += 1;
+        match place {
+            Place::Var(name) => match s.vars.get_mut(name) {
+                Some(var) => var.val = val,
+                None => self.set_global(s, name, val),
+            },
+            Place::Field(object, field) => self.set_field(s, object, field, val),
+            Place::Part(place, whole, field) => {
+                let whole = self.with_part(whole, field, val);
+                self.put(s, place, whole);
+            }
+            Place::Item(place, list) => {
+                let len = self.len(list);
+                let ty = self.type_of(list);
+                let list = self.new_list(&ty, Some(len));
+                self.put(s, place, list);
+            }
+            Place::Nowhere => {}
+        }
+    }
+
+    /// The record or tuple `whole`, with `val` for its part `name`.
+    fn with_part(&mut self, whole: &Val, name: &Rc<str>, val: Val) -> Val {
+        match whole {
+            Val::Tuple(parts) => {
+                let mut parts = (**parts).clone();
+                if let Some(part) = name.parse().ok().and_then(|i: usize| parts.get_mut(i)) {
+                    *part = val;
+                }
+                Val::Tuple(Rc::new(parts))
+            }
+            Val::Record(fields, ty) => {
+                let mut fields = (**fields).clone();
+                fields.insert(name.clone(), val);
+                Val::Record(Rc::new(fields), ty.clone())
+            }
+            Val::Thing(t, ty @ Ty::Named(of, args)) => {
+                let Some(Body::Record(fields)) = self.info(of).map(|info| &info.body) else {
+                    return self.any(ty);
+                };
+                let mut all = BTreeMap::new();
+                for (field, fty) in fields {
+                    let part = self.part(*t, Part::Field(field.clone()), &filled(fty, args));
+                    all.insert(field.clone(), part);
+                }
+                all.insert(name.clone(), val);
+                Val::Record(Rc::new(all), ty.clone())
+            }
+            _ => {
+                let ty = self.type_of(whole);
+                self.any(&ty)
+            }
+        }
+    }
+
+    /// Change the list that `expr` is, once `args` are worked out, into what
+    /// `change` gives for it and them.
+    fn change<T>(
+        &mut self,
+        s: &mut State,
+        expr: &At<Expr>,
+        args: &[&At<Expr>],
+        change: impl FnOnce(&mut Self, &mut State, &Val, &[Val]) -> Go<(Option<Sum>, T)>,
+    ) -> Go<T> {
+        let (list, place) = self.place(s, expr)?;
+        let puts = self.puts;
+        let mut vals = Vec::new();
+        for arg in args {
+            vals.push(self.expr(s, arg)?);
+        }
+        // They may have changed it.
+        let list = match self.puts == puts {
+            true => list,
+            false => {
+                let ty = self.ty(expr);
+                self.any(&ty)
+            }
+        };
+        let (len, out) = change(self, s, &list, &vals)?;
+        let ty = self.ty(expr);
+        let list = self.new_list(&ty, len);
+        self.put(s, &place, list);
+        self.breaks(s, expr);
+        Ok(out)
     }
 
     // Fields.
 
     fn field(&mut self, s: &mut State, base: &Val, name: &Rc<str>, ty: &Ty) -> Go<Val> {
         let (t, class, args) = match base {
+            Val::Tuple(_) | Val::Thing(_, Ty::Tuple(_)) => {
+                return Ok(match name.parse() {
+                    Ok(i) => self.tuple_part(base, i, ty),
+                    Err(_) => self.any(ty),
+                });
+            }
             Val::Record(fields, _) => {
                 return Ok(match fields.get(name) {
                     Some(val) => val.clone(),
@@ -833,7 +934,6 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn set_field(&mut self, s: &mut State, base: &Val, name: &Rc<str>, val: Val) {
-        self.shares(s, &val);
         self.changed(s);
         let Val::Thing(t, Ty::Named(class, _)) = base else {
             s.fields.clear();
@@ -879,10 +979,6 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.epochs += 1;
             out.epoch = self.epochs;
         }
-        out.owned = states[0].owned.clone();
-        states[1..]
-            .iter()
-            .for_each(|s| out.owned.retain(|t| s.owned.contains(t)));
         for state in &states {
             for broken in &state.broken {
                 if !out.broken.contains(broken) {
@@ -894,9 +990,6 @@ impl<'p, 'a> Walk<'p, 'a> {
             // What one names, the others do not know by another name.
             for i in 1..states.len() {
                 let (first, rest) = states.split_at_mut(i);
-                for (t, len) in &rest[0].lens {
-                    first[0].lens.entry(*t).or_insert_with(|| len.clone());
-                }
                 for (key, field) in &rest[0].fields {
                     first[0]
                         .fields
@@ -912,9 +1005,6 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             let all = states[0].clone();
             for s in &mut states[1..] {
-                all.lens.iter().for_each(|(t, len)| {
-                    s.lens.entry(*t).or_insert_with(|| len.clone());
-                });
                 for (key, field) in &all.fields {
                     s.fields.entry(key.clone()).or_insert_with(|| field.clone());
                 }
@@ -932,15 +1022,6 @@ impl<'p, 'a> Walk<'p, 'a> {
         out.calls
             .retain(|key, called| states[1..].iter().all(|s| s.calls.get(key) == Some(called)));
         // The names in an order that does not change from run to run.
-        let mut lens: Vec<u32> = first.lens.keys().copied().collect();
-        lens.sort_unstable();
-        for t in lens {
-            let each: Option<Vec<Sum>> = states.iter().map(|s| s.lens.get(&t).cloned()).collect();
-            if let Some(each) = each {
-                let len = self.one_sum(&each, &mut new, Some((0, LONGEST)));
-                out.lens.insert(t, len);
-            }
-        }
         let mut names: Vec<&Rc<str>> = first.vars.keys().collect();
         names.sort_unstable();
         for name in names {
@@ -950,7 +1031,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 .map(|s| s.vars.get(name).map(|v| v.val.clone()))
                 .collect();
             if let Some(each) = each {
-                let val = self.one(&each, &ty, &mut states, &mut new, &mut out);
+                let val = self.one(&each, &ty, &mut new);
                 out.vars.insert(name.clone(), Var { val, ty });
             }
         }
@@ -964,7 +1045,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 .collect();
             if let Some(each) = each {
                 let ty = self.type_of(&each[0]);
-                let val = self.one(&each, &ty, &mut states, &mut new, &mut out);
+                let val = self.one(&each, &ty, &mut new);
                 out.fields.insert(key.clone(), (class, val));
             }
         }
@@ -974,7 +1055,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
         }
         let ty = self.type_of(&vals[0]);
-        let val = self.one(&vals, &ty, &mut states, &mut new, &mut out);
+        let val = self.one(&vals, &ty, &mut new);
         // Each of what differs is the one or the other.
         let either = Fact::any(
             new.into_iter()
@@ -1009,14 +1090,7 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     /// The value that is `each[i]` where the facts `new[i]` are true.
-    fn one(
-        &mut self,
-        each: &[Val],
-        ty: &Ty,
-        states: &mut [State],
-        new: &mut [Vec<Rc<Fact>>],
-        out: &mut State,
-    ) -> Val {
+    fn one(&mut self, each: &[Val], ty: &Ty, new: &mut [Vec<Rc<Fact>>]) -> Val {
         if each.iter().all(|val| *val == each[0]) {
             return each[0].clone();
         }
@@ -1049,7 +1123,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let parts = (0..count).map(|i| {
                     let each: Vec<Val> = all.iter().map(|parts| parts[i].clone()).collect();
                     let ty = self.type_of(&each[0]);
-                    self.one(&each, &ty, states, new, out)
+                    self.one(&each, &ty, new)
                 });
                 return Val::Tuple(Rc::new(parts.collect()));
             }
@@ -1082,7 +1156,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                         let types = self.holds(&ty, i);
                         let whole = types.iter().enumerate().map(|(j, ty)| {
                             let each: Vec<Val> = vals.iter().map(|held| held[j].clone()).collect();
-                            self.one(&each, ty, states, new, out)
+                            self.one(&each, ty, new)
                         });
                         let whole: Vec<Val> = whole.collect();
                         held.insert(i, whole);
@@ -1103,29 +1177,17 @@ impl<'p, 'a> Walk<'p, 'a> {
                                 _ => self.any(&fty),
                             })
                             .collect();
-                        let val = self.one(&each, &fty, states, new, out);
+                        let val = self.one(&each, &fty, new);
                         all.insert(field.clone(), val);
                     }
                     return Val::Record(Rc::new(all), ty.clone());
                 }
                 _ => {}
             },
-            list if is_list(list) => {
-                let lens: Vec<Sum> = each
-                    .iter()
-                    .zip(states.iter_mut())
-                    .map(|(val, s)| self.len(s, val))
-                    .collect();
+            list if is_counted(list) => {
+                let lens: Vec<Sum> = each.iter().map(|val| self.len(val)).collect();
                 let len = self.one_sum(&lens, new, Some((0, LONGEST)));
-                let owned = each
-                    .iter()
-                    .zip(states.iter())
-                    .all(|(val, s)| matches!(val, Val::Thing(t, _) if s.owned.contains(t)));
-                let list = self.new_list(out, &ty, Some(len));
-                if !owned {
-                    self.shares(out, &list);
-                }
-                return list;
+                return self.new_list(&ty, Some(len));
             }
             Ty::Str => {
                 let whole = self.thing(&ty);
@@ -1150,12 +1212,15 @@ impl<'p, 'a> Walk<'p, 'a> {
     /// Follow a whole function, whose type is `ty`, from what is known where
     /// it is made: `s`.
     fn whole_function(&mut self, def: &FnDef, ty: Option<&Ty>, mut s: State) -> Go<()> {
-        visit(&def.body, false, &mut |node| {
+        self.assigned
+            .extend(self.program.assigned(&def.body, self.inside));
+        visit(&def.body, false, &mut |node, _| {
             let inner = match node {
                 Node::Expr(Expr::Fn(inner)) | Node::Stmt(StmtKind::Fn(inner)) => inner,
                 _ => return,
             };
-            visit(&inner.body, true, &mut |node| self.note_shared(&node));
+            self.shared
+                .extend(self.program.assigned(&inner.body, self.inside));
         });
         let (params, ret) = match ty {
             Some(Ty::Fn(params, ret, _)) => (params.to_vec(), (**ret).clone()),
@@ -1165,13 +1230,6 @@ impl<'p, 'a> Walk<'p, 'a> {
         for (i, param) in def.params.iter().enumerate() {
             let ty = params.get(i).cloned().unwrap_or(Ty::Nil);
             let val = self.any(&ty);
-            // What it takes with `own` is only its.
-            if param.own
-                && let Val::Thing(t, ty) = &val
-                && is_list(ty)
-            {
-                s.owned.insert(*t);
-            }
             s.vars.insert(
                 param.name.clone(),
                 Var {
@@ -1200,31 +1258,6 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
         }
         Ok(())
-    }
-
-    fn note_shared(&mut self, node: &Node<'_>) {
-        match node {
-            Node::Stmt(StmtKind::Assign(Target::Var(name), ..)) => {
-                self.shared.insert(name.clone());
-            }
-            Node::Expr(Expr::Method(base, name, _, callee)) => {
-                if *callee.borrow() == Callee::Builtin
-                    && builtins::find(name).is_some_and(|b| b.effect == Does::Changes)
-                    && let Some(name) = root(base)
-                {
-                    self.shared.insert(name.clone());
-                }
-            }
-            Node::Expr(Expr::Call(callee, args, _)) => {
-                if let Expr::Var(name) = &callee.node
-                    && builtins::is_place_form(name, args.given.len())
-                    && let Some(name) = root(&args.given[0])
-                {
-                    self.shared.insert(name.clone());
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Follow `code`, for each way it ends: at its end, or at a `return`.
@@ -1343,8 +1376,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 s.dead = true;
             }
             StmtKind::Yield(value) => {
-                let val = self.expr(s, value)?;
-                self.shares(s, &val);
+                self.expr(s, value)?;
                 // The code that asked for the item runs.
                 let changes = Changes {
                     all: true,
@@ -1608,37 +1640,41 @@ impl<'p, 'a> Walk<'p, 'a> {
                     None => None,
                 };
                 let val = made(self, s, old, &ty)?;
-                match s.vars.get_mut(name) {
-                    Some(var) => var.val = val,
-                    None => self.set_global(s, name, val),
-                }
+                self.put(s, &Place::Var(name.clone()), val);
             }
             Target::Index(list, index) => {
-                let base = self.expr(s, list)?;
+                let (old_list, place) = self.place(s, list)?;
+                let puts = self.puts;
                 let index_ty = self.ty(index);
                 let i = self.expr(s, index)?;
                 let ty = self.ty(list);
-                let item = match &ty {
-                    Ty::List(item) => (**item).clone(),
-                    _ => Ty::Sized(Width::U8),
+                let (item, map) = match map_types(&ty) {
+                    Some((_, item)) => (item, true),
+                    None => (item_of(&ty), false),
                 };
-                if map_types(&ty).is_some() {
-                    let val = self.expr(s, value)?;
-                    self.shares(s, &val);
-                    self.shares(s, &i);
+                let old = op.map(|_| self.any(&item));
+                if map && op.is_some() {
+                    self.may_fail();
+                }
+                made(self, s, old, &item)?;
+                let base = match self.puts == puts {
+                    true => old_list,
+                    false => self.any(&ty),
+                };
+                let new = if map {
+                    self.with_key(s, &base, &i)
+                } else {
+                    let i = self.number(&i, &index_ty);
+                    let len = self.len(&base);
+                    self.in_range(s, &i, &len);
+                    self.new_list(&ty, Some(len))
+                };
+                self.put(s, &place, new);
+                self.breaks(s, list);
+                if map {
                     let changes = self.program.of("Map.insert").clone();
                     self.calls_out(s, &changes)?;
-                    self.breaks(s, list);
-                    return Ok(());
                 }
-                let old = op.map(|_| self.any(&item));
-                let val = made(self, s, old, &item)?;
-                self.shares(s, &val);
-                let i = self.number(&i, &index_ty);
-                let len = self.len(s, &base);
-                self.in_range(s, &i, &len);
-                self.changed(s);
-                self.breaks(s, list);
             }
             Target::Field(base, field) => {
                 let object = self.expr(s, base)?;
@@ -1676,7 +1712,6 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn set_global(&mut self, s: &mut State, name: &Rc<str>, val: Val) {
-        self.shares(s, &val);
         self.changed(s);
         let any_time = self.any_time();
         if !any_time.all && !any_time.globals.contains(name) {
@@ -1719,11 +1754,10 @@ impl Walk<'_, '_> {
             Expr::Str(text) => self.literal(text),
             Expr::List(items, _) => {
                 for item in items {
-                    let val = self.expr(s, item)?;
-                    self.shares(s, &val);
+                    self.expr(s, item)?;
                 }
                 let ty = self.ty(e);
-                self.new_list(s, &ty, Some(Sum::number(items.len() as i128)))
+                self.new_list(&ty, Some(Sum::number(items.len() as i128)))
             }
             Expr::Var(name) => {
                 let ty = self.ty(e);
@@ -1817,8 +1851,8 @@ impl Walk<'_, '_> {
                 let items = self.expr(s, iter)?;
                 let over = match (self.ty(loop_head(iter)), &items) {
                     (_, Val::Range(start, end)) => Over::Numbers(name, start.clone(), end.clone()),
-                    (Ty::List(item), _) => Over::Items(name, self.len(s, &items), (*item).clone()),
-                    (Ty::Bytes, _) => Over::Items(name, self.len(s, &items), Ty::Sized(Width::U8)),
+                    (Ty::List(item), _) => Over::Items(name, self.len(&items), (*item).clone()),
+                    (Ty::Bytes, _) => Over::Items(name, self.len(&items), Ty::Sized(Width::U8)),
                     (Ty::Str, _) => Over::Unknown(name, Ty::Char),
                     (Ty::Range, _) => Over::Unknown(name, Ty::Int),
                     (Ty::Iter(item, _), _) => Over::Unknown(name, (*item).clone()),
@@ -1882,7 +1916,6 @@ impl Walk<'_, '_> {
                 let mut all = Vec::new();
                 for part in parts {
                     let val = self.expr(s, part)?;
-                    self.shares(s, &val);
                     all.push(val);
                 }
                 Val::Tuple(Rc::new(all))
@@ -1932,9 +1965,6 @@ impl Walk<'_, '_> {
         let learned = Fact::all(there.facts.split_off(after).iter().map(|f| (**f).clone()));
         if learned != Fact::True {
             s.assume(Fact::either(cond.not(), learned));
-        }
-        for (t, len) in there.lens {
-            s.lens.entry(t).or_insert(len);
         }
         for (key, field) in there.fields {
             s.fields.entry(key).or_insert(field);
@@ -2057,60 +2087,56 @@ impl Walk<'_, '_> {
                 }
                 fits(number(self, &arg.node)?, width)?
             }
-            Expr::List(items, _) => {
-                let list = self.thing(&self.ty(e));
-                if let Val::Thing(t, _) = &list {
-                    self.fixed.insert(*t, Sum::number(items.len() as i128));
-                }
-                list
-            }
+            Expr::List(items, _) => self.new_list(&self.ty(e), Some(Sum::number(items.len() as i128))),
             _ => return None,
         })
     }
 
     fn index(&mut self, s: &mut State, base: &At<Expr>, index: &At<Expr>) -> Go<Val> {
         let list = self.expr(s, base)?;
+        self.item(s, base, &list, index)
+    }
+
+    /// `list[index]`, where `list` is what `base` is.
+    fn item(&mut self, s: &mut State, base: &At<Expr>, list: &Val, index: &At<Expr>) -> Go<Val> {
         let i = self.expr(s, index)?;
         let ty = self.ty(base);
-        if map_types(&ty).is_some() {
-            self.may_fail();
-            let (_, item) = map_types(&ty).unwrap_or((Ty::Nil, Ty::Nil));
+        if let Some((_, item)) = map_types(&ty) {
+            let has = self.has(list, &i);
+            self.or_fails(s, Some(has));
             let val = self.any(&item);
             self.learn_rules(s, &val, &item)?;
             return Ok(val);
         }
         if let Val::Range(start, end) = i {
-            return Ok(self.slice(s, &list, &ty, &start, &end));
+            return Ok(self.slice(s, list, &ty, &start, &end));
         }
         if self.ty(index) == Ty::Range {
             self.may_fail();
-            return Ok(self.new_list(s, &ty, None));
+            return Ok(self.new_list(&ty, None));
         }
         let i = self.number(&i, &Ty::Int);
-        let len = self.len(s, &list);
+        let len = self.len(list);
         self.in_range(s, &i, &len);
-        let item = match &ty {
-            Ty::List(item) => (**item).clone(),
-            Ty::Bytes => Ty::Sized(Width::U8),
-            _ => {
-                if let Val::Range(start, _) = &list
-                    && let Some(item) = start.plus(1, &i)
-                {
-                    return Ok(Val::Int(item));
-                }
-                Ty::Int
-            }
+        if let Val::Range(start, _) = list
+            && let Some(item) = start.plus(1, &i)
+        {
+            return Ok(Val::Int(item));
+        }
+        let item = item_of(&ty);
+        let val = match list {
+            Val::Thing(t, _) => self.part(*t, Part::At(i), &item),
+            _ => self.any(&item),
         };
-        let val = self.any(&item);
         self.learn_rules(s, &val, &item)?;
         Ok(val)
     }
 
     /// `list[start..end]`.
     fn slice(&mut self, s: &mut State, list: &Val, ty: &Ty, start: &Sum, end: &Sum) -> Val {
-        let len = self.len(s, list);
+        let len = self.len(list);
         self.part_of(s, start, end, &len);
-        self.new_list(s, ty, end.minus(start))
+        self.new_list(ty, end.minus(start))
     }
 
     /// It fails unless 0 <= start <= end <= len.
@@ -2135,7 +2161,6 @@ impl Walk<'_, '_> {
         let mut given: BTreeMap<Rc<str>, Val> = BTreeMap::new();
         for (name, value) in fields.iter().chain(Filled::defaults(filled)) {
             let val = self.expr(s, value)?;
-            self.shares(s, &val);
             given.insert(name.clone(), val);
         }
         if let Maker::Case(case) = maker {
@@ -2275,23 +2300,9 @@ impl Walk<'_, '_> {
     /// The function made by `def`, in code where `s` is known: it runs
     /// later, or never.
     fn closure(&mut self, s: &mut State, def: &Rc<FnDef>, ty: &Ty) -> Go<Val> {
-        // What it uses is no more only this code's.
-        let mut used: Vec<Rc<str>> = Vec::new();
-        visit(&def.body, true, &mut |node| {
-            if let Node::Expr(Expr::Var(name)) = node {
-                used.push(name.clone());
-            }
-        });
-        for name in used {
-            if let Some(var) = s.vars.get(&name) {
-                let val = var.val.clone();
-                self.shares(s, &val);
-            }
-        }
         if self.counts {
             let mut then = s.clone();
             then.fields.clear();
-            then.lens.clear();
             then.globals.clear();
             then.ruled.clear();
             then.broken.clear();
@@ -2355,8 +2366,8 @@ impl Walk<'_, '_> {
                     whole
                 }
                 ty if is_list(ty) => {
-                    let len = self.len(s, a).plus(1, &self.len(s, b));
-                    self.new_list(s, ty, len)
+                    let len = self.len(a).plus(1, &self.len(b));
+                    self.new_list(ty, len)
                 }
                 _ => self.any(ty),
             };
@@ -2687,7 +2698,6 @@ impl Walk<'_, '_> {
                 let mut held = Vec::new();
                 for arg in args.all() {
                     let val = self.expr(s, arg)?;
-                    self.shares(s, &val);
                     held.push(val);
                 }
                 return Ok(match self.place_of(name) {
@@ -2711,8 +2721,7 @@ impl Walk<'_, '_> {
         }
         if &**name == crate::module::HOST {
             for arg in args.all() {
-                let val = self.expr(s, arg)?;
-                self.shares(s, &val);
+                self.expr(s, arg)?;
             }
             self.may_fail();
             // If it waits, other code runs.
@@ -2728,8 +2737,7 @@ impl Walk<'_, '_> {
 
     fn call_value(&mut self, s: &mut State, args: &Args, ty: &Ty) -> Go<Val> {
         for arg in args.all() {
-            let val = self.expr(s, arg)?;
-            self.shares(s, &val);
+            self.expr(s, arg)?;
         }
         self.may_fail();
         let changes = self.program.of_values().clone();
@@ -2760,8 +2768,7 @@ impl Walk<'_, '_> {
             },
             Callee::Trait(f) => {
                 for arg in with_base() {
-                    let val = self.expr(s, arg)?;
-                    self.shares(s, &val);
+                    self.expr(s, arg)?;
                 }
                 self.may_fail();
                 let method = f.rsplit_once('.').map_or(&**f, |(_, m)| m);
@@ -2808,6 +2815,9 @@ impl Walk<'_, '_> {
         args: &[&At<Expr>],
         ty: &Ty,
     ) -> Go<Val> {
+        if let Some(val) = self.collection(s, name, args, ty)? {
+            return Ok(val);
+        }
         let Some(def) = self.program.fns.get(name).cloned() else {
             for arg in args {
                 self.expr(s, arg)?;
@@ -2830,11 +2840,15 @@ impl Walk<'_, '_> {
         let ret = if generic(&ret) { ty.clone() } else { ret };
         let mut vars = HashMap::default();
         let mut key = format!("{name}(");
+        let mut lent = Vec::new();
         for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
-            let val = self.expr(s, arg)?;
-            if param.own {
-                self.shares(s, &val);
-            }
+            let val = if param.changes {
+                let (val, place) = self.place(s, arg)?;
+                lent.push((*arg, val.clone(), place, self.puts));
+                val
+            } else {
+                self.expr(s, arg)?
+            };
             key.push_str(&format!("{val:?}, "));
             let ty = match types.get(i) {
                 Some(ty) if !generic(ty) => ty.clone(),
@@ -2845,11 +2859,38 @@ impl Walk<'_, '_> {
         if s.dead {
             return Ok(Val::Nil);
         }
+        for (arg, val, _, puts) in &mut lent {
+            // An argument after it may have changed it.
+            if *puts != self.puts {
+                let ty = self.ty(arg);
+                *val = self.any(&ty);
+            }
+        }
         let changes = self.program.of(name).clone();
         self.shows(s, &changes)?;
         let outer = std::mem::replace(&mut s.vars, vars);
+        let gave = self.gives(s, e, name, &def, (&key, &changes), (&ret, ty, suspends))?;
+        s.vars = outer;
+        // Bytes that it was lent and changed are as long as before.
+        for (arg, val, place, _) in lent {
+            self.put(s, &Place::Item(Box::new(place), val), Val::Nil);
+            self.breaks(s, arg);
+        }
+        Ok(gave)
+    }
+
+    /// What a call of `name` gives, with its parameters in `s`.
+    fn gives(
+        &mut self,
+        s: &mut State,
+        e: &Expr,
+        name: &Rc<str>,
+        def: &Rc<FnDef>,
+        (key, changes): (&str, &Changes),
+        (ret, ty, suspends): (&Ty, &Ty, bool),
+    ) -> Go<Val> {
         // What it asks of its caller.
-        let asks = before_code(&def);
+        let asks = before_code(def);
         for stmt in asks {
             let StmtKind::Contract(contract) = &stmt.kind else {
                 self.stmt(s, stmt)?;
@@ -2865,20 +2906,17 @@ impl Walk<'_, '_> {
             }
             self.learn_condition(s, &contract.condition)?;
         }
-        if !suspends && self.into.len() < DEEP && !self.into.contains(name) && self.is_small(&def) {
-            let val = self.follow_into(s, name, &def, asks.len(), &ret)?;
-            s.vars = outer;
-            return Ok(val);
+        if !suspends && self.into.len() < DEEP && !self.into.contains(name) && self.is_small(def) {
+            return self.follow_into(s, name, def, asks.len(), ret);
         }
         let same = changes.none()
             && !changes.outside
             && self.any_time().none()
             && (ty.width().is_some() || matches!(ty, Ty::Bool | Ty::Char | Ty::Str));
-        if same && let Some(called) = s.calls.get(&key).cloned() {
+        if same && let Some(called) = s.calls.get(key).cloned() {
             if self.fails == Some(false) && !self.follows(s, Some(&called.ran)) {
                 self.may_fail();
             }
-            s.vars = outer;
             return Ok(called.val);
         }
         self.may_fail();
@@ -2893,9 +2931,9 @@ impl Walk<'_, '_> {
                 self.stmt(s, stmt)?;
             }
         }
-        self.forget(s, &changes);
-        let val = self.any(&ret);
-        self.learn_rules(s, &val, &ret)?;
+        self.forget(s, changes);
+        let val = self.any(ret);
+        self.learn_rules(s, &val, ret)?;
         if let Some(code) = code
             && let StmtKind::Let(result, ..) = &after[code].kind
         {
@@ -2903,7 +2941,7 @@ impl Walk<'_, '_> {
                 result.clone(),
                 Var {
                     val: val.clone(),
-                    ty: ret,
+                    ty: ret.clone(),
                 },
             );
             for stmt in &after[code + 1..] {
@@ -2913,10 +2951,9 @@ impl Walk<'_, '_> {
             }
         }
         self.fails = fails;
-        s.vars = outer;
         if same {
             s.calls.insert(
-                key,
+                key.into(),
                 Called {
                     val: val.clone(),
                     ran: Fact::True,
@@ -2934,7 +2971,7 @@ impl Walk<'_, '_> {
         }
         let mut size = 0;
         let mut plain = true;
-        visit(&def.body, false, &mut |node| {
+        visit(&def.body, false, &mut |node, _| {
             size += 1;
             plain &= !matches!(
                 node,
@@ -2982,32 +3019,19 @@ impl Walk<'_, '_> {
 
     /// `take(x.f)` or `replace(x.f, v)`.
     fn place_form(&mut self, s: &mut State, args: &Args, ty: &Ty) -> Go<Val> {
-        let place = &args.given[0];
-        let old = self.expr(s, place)?;
+        let expr = &args.given[0];
+        let (old, place) = self.place(s, expr)?;
         let new = match args.given.get(1) {
             Some(value) => self.expr(s, value)?,
+            None if is_counted(ty) => self.new_list(ty, Some(Sum::default())),
             None => Val::Case(
                 Sum::number(1),
                 Rc::new(BTreeMap::from([(1, Vec::new())])),
                 ty.clone(),
             ),
         };
-        match &place.node {
-            Expr::Var(name) => match s.vars.get_mut(name) {
-                Some(var) => var.val = new,
-                None => self.set_global(s, name, new),
-            },
-            Expr::Field(base, field) => {
-                let object = self.expr(s, base)?;
-                self.set_field(s, &object, field, new);
-                self.breaks(s, place);
-            }
-            _ => {
-                self.shares(s, &new);
-                self.changed(s);
-                self.breaks(s, place);
-            }
-        }
+        self.put(s, &place, new);
+        self.breaks(s, expr);
         Ok(old)
     }
 
@@ -3019,6 +3043,9 @@ impl Walk<'_, '_> {
         args: &[&At<Expr>],
         ty: &Ty,
     ) -> Go<Val> {
+        if builtin.effect == Does::Changes {
+            return self.changes(s, builtin.name, args, ty);
+        }
         let mut vals = Vec::new();
         for arg in args {
             vals.push(self.expr(s, arg)?);
@@ -3029,11 +3056,10 @@ impl Walk<'_, '_> {
         }
         let first = types.first().cloned().unwrap_or(Ty::Nil);
         let numbers = first.width().is_some() || first == Ty::Char;
-        let one = Sum::number(1);
         let name = builtin.name;
         match name {
             "len" => {
-                let len = self.len(s, &vals[0]);
+                let len = self.len(&vals[0]);
                 let most = Sum::number(Width::S64.max());
                 if let Val::Range(..) = vals[0]
                     && !Fact::at_least(&most, &len).is_some_and(|fact| self.follows(s, Some(&fact)))
@@ -3075,34 +3101,6 @@ impl Walk<'_, '_> {
                 s.learn(end.minus(&start).and_then(|size| Fact::same(&len, &size)));
                 return Ok(cut);
             }
-            "push" | "insert" => {
-                let len = self.len(s, &vals[0]);
-                if name == "insert" {
-                    let i = self.number(&vals[1], &Ty::Int);
-                    self.part_of(s, &i, &i, &len);
-                }
-                self.shares(s, &vals[vals.len() - 1]);
-                self.resize(s, Some(args[0]), &vals[0], len.plus(1, &one));
-                return Ok(Val::Nil);
-            }
-            "push_str" | "push_bytes" => {
-                let more = match name {
-                    "push_str" => self.str_len(&vals[1], Part::ByteLen),
-                    _ => self.len(s, &vals[1]),
-                };
-                let len = self.len(s, &vals[0]).plus(1, &more);
-                self.resize(s, Some(args[0]), &vals[0], len);
-                return Ok(Val::Nil);
-            }
-            "pop" => {
-                let len = self.len(s, &vals[0]);
-                let some = Fact::at_least(&len, &one);
-                self.or_fails(s, some);
-                self.resize(s, Some(args[0]), &vals[0], len.minus(&one));
-                let val = self.any(ty);
-                self.learn_rules(s, &val, ty)?;
-                return Ok(val);
-            }
             "list" | "bytes" | "sort" => {
                 let len = match &first {
                     Ty::Str if name == "bytes" => self.str_len(&vals[0], Part::ByteLen),
@@ -3113,11 +3111,11 @@ impl Walk<'_, '_> {
                         self.or_fails(s, fact);
                         size
                     }
-                    _ => self.len(s, &vals[0]),
+                    _ => self.len(&vals[0]),
                 };
                 // There may be no room for it.
                 self.may_fail();
-                return Ok(self.new_list(s, ty, Some(len)));
+                return Ok(self.new_list(ty, Some(len)));
             }
             "slice" => {
                 let (start, end) = (self.number(&vals[1], &Ty::Int), self.number(&vals[2], &Ty::Int));
@@ -3215,40 +3213,20 @@ impl Walk<'_, '_> {
             }
             "u16_be" | "u16_le" | "u32_be" | "u32_le" | "u64_be" | "u64_le" => {
                 let size = ty.width().map_or(0, |width| i128::from(width.bits() / 8));
-                self.bytes_at(s, &vals, &Sum::number(size));
+                self.bytes_at(s, &vals[0], &vals[1], &Sum::number(size));
                 return Ok(self.any(ty));
-            }
-            "set_be" | "set_le" => {
-                let size = types
-                    .get(2)
-                    .and_then(Ty::width)
-                    .map_or(0, |width| i128::from(width.bits() / 8));
-                self.bytes_at(s, &vals, &Sum::number(size));
-                self.changed(s);
-                return Ok(Val::Nil);
-            }
-            "set_bytes" => {
-                let size = self.len(s, &vals[2]);
-                self.bytes_at(s, &vals, &size);
-                self.changed(s);
-                return Ok(Val::Nil);
             }
             _ => {}
         }
         self.may_fail();
         match builtin.effect {
             Does::Nothing | Does::Prints => {}
-            Does::Changes => {
-                vals[1..].iter().for_each(|val| self.shares(s, val));
-                self.resize(s, args.first().map(|a| &a.node), &vals[0], None);
-            }
+            Does::Changes => {}
             Does::Runs => {
-                vals.iter().for_each(|val| self.shares(s, val));
                 let changes = self.program.of_values().clone();
                 self.calls_out(s, &changes)?;
             }
             Does::Waits => {
-                vals.iter().for_each(|val| self.shares(s, val));
                 let changes = self.program.anything().clone();
                 self.calls_out(s, &changes)?;
             }
@@ -3256,14 +3234,220 @@ impl Walk<'_, '_> {
         Ok(self.any(ty))
     }
 
-    /// It fails unless the Bytes `vals[0]` have `size` bytes at `vals[1]`.
-    fn bytes_at(&mut self, s: &mut State, vals: &[Val], size: &Sum) {
-        let len = self.len(s, &vals[0]);
-        let at = self.number(&vals[1], &Ty::Int);
+    /// Call the built-in `name`, which changes the list its first argument is.
+    fn changes(&mut self, s: &mut State, name: &str, args: &[&At<Expr>], ty: &Ty) -> Go<Val> {
+        let types: Vec<Ty> = args.iter().map(|arg| self.ty(arg)).collect();
+        self.change(s, args[0], &args[1..], |walk, s, list, vals| {
+            let one = Sum::number(1);
+            let len = walk.len(list);
+            let mut out = Val::Nil;
+            let len = match name {
+                "push" => len.plus(1, &one),
+                "insert" => {
+                    let i = walk.number(&vals[0], &Ty::Int);
+                    walk.part_of(s, &i, &i, &len);
+                    len.plus(1, &one)
+                }
+                "push_str" => {
+                    let more = walk.str_len(&vals[0], Part::ByteLen);
+                    len.plus(1, &more)
+                }
+                "push_bytes" => {
+                    let more = walk.len(&vals[0]);
+                    len.plus(1, &more)
+                }
+                "pop" => {
+                    let some = Fact::at_least(&len, &one);
+                    walk.or_fails(s, some);
+                    out = match (list, len.minus(&one)) {
+                        (Val::Thing(t, _), Some(last)) => walk.part(*t, Part::At(last), ty),
+                        _ => walk.any(ty),
+                    };
+                    walk.learn_rules(s, &out, ty)?;
+                    len.minus(&one)
+                }
+                "set_be" | "set_le" => {
+                    let size = types.get(2).and_then(Ty::width);
+                    let size = size.map_or(0, |width| i128::from(width.bits() / 8));
+                    walk.bytes_at(s, list, &vals[0], &Sum::number(size));
+                    Some(len)
+                }
+                "set_bytes" => {
+                    let size = walk.len(&vals[1]);
+                    walk.bytes_at(s, list, &vals[0], &size);
+                    Some(len)
+                }
+                _ => {
+                    walk.may_fail();
+                    out = walk.any(ty);
+                    None
+                }
+            };
+            Ok((len, out))
+        })
+    }
+
+    /// It fails unless `bytes` has `size` bytes at `at`.
+    fn bytes_at(&mut self, s: &mut State, bytes: &Val, at: &Val, size: &Sum) {
+        let len = self.len(bytes);
+        let at = self.number(at, &Ty::Int);
         match at.plus(1, size) {
             Some(end) => self.part_of(s, &at, &end, &len),
             None => self.may_fail(),
         }
+    }
+
+    // Maps and Sets.
+
+    /// What says that the Map or Set `map` has `key`.
+    fn has(&mut self, map: &Val, key: &Val) -> Fact {
+        if self.len(map).known() == Some(0) {
+            return Fact::False;
+        }
+        let any = |walk: &mut Self| {
+            let any = walk.any(&Ty::Bool);
+            walk.truth(&any)
+        };
+        // Of other types, `==` is the program's.
+        let (Val::Thing(t, _), Val::Int(_) | Val::Thing(_, Ty::Str)) = (map, key) else {
+            return any(self);
+        };
+        let key = (*t, format!("{key:?}"));
+        if let Some(known) = self.has.get(&key) {
+            return known.clone();
+        }
+        let has = any(self);
+        if let (Fact::NotNegative(sum), Some(some)) = (&has, Fact::at_least(&self.len(map), &Sum::number(1)))
+            && let Some((x, _)) = sum.terms.first()
+        {
+            self.unknowns.define(*x, Fact::either(has.not(), some));
+        }
+        self.has.insert(key, has.clone());
+        has
+    }
+
+    /// Say that `map` has `key`, or has not.
+    fn say_has(&mut self, map: &Val, key: &Val, has: Fact) {
+        if let (Val::Thing(t, _), Val::Int(_) | Val::Thing(_, Ty::Str)) = (map, key) {
+            self.has.insert((*t, format!("{key:?}")), has);
+        }
+    }
+
+    /// `map` once `key` is in it.
+    fn with_key(&mut self, s: &mut State, map: &Val, key: &Val) -> Val {
+        let has = self.has(map, key);
+        let len = self.len(map);
+        let ty = self.type_of(map);
+        let new = self.new_list(&ty, None);
+        self.say_has(&new, key, Fact::True);
+        let now = self.len(&new);
+        let more = len.and(1).and_then(|more| Fact::same(&now, &more));
+        if let Some((same, more)) = Fact::same(&now, &len).zip(more) {
+            s.assume(Fact::either(
+                Fact::both(has.clone(), same),
+                Fact::both(has.not(), more),
+            ));
+        }
+        self.may_fail();
+        new
+    }
+
+    /// Call `name` if it is a method of a Map or Set that is known here:
+    /// what it gives.
+    fn collection(&mut self, s: &mut State, name: &str, args: &[&At<Expr>], ty: &Ty) -> Go<Option<Val>> {
+        let Some((of, method)) = name.split_once('.') else {
+            return Ok(None);
+        };
+        if of != "Map" && of != "Set" {
+            return Ok(None);
+        }
+        let out = match method {
+            "new" => return Ok(Some(self.new_list(ty, Some(Sum::default())))),
+            "len" => {
+                let map = self.expr(s, args[0])?;
+                return Ok(Some(Val::Int(self.len(&map))));
+            }
+            "copy" => {
+                let map = self.expr(s, args[0])?;
+                let len = self.len(&map);
+                self.may_fail();
+                self.new_list(ty, Some(len))
+            }
+            "contains_key" | "contains" => {
+                let map = self.expr(s, args[0])?;
+                let key = self.expr(s, args[1])?;
+                Val::Bool(Rc::new(self.has(&map, &key)))
+            }
+            "get" => {
+                let map = self.expr(s, args[0])?;
+                let key = self.expr(s, args[1])?;
+                let has = self.has(&map, &key);
+                self.option(s, &has, ty)?
+            }
+            "insert" | "remove" | "clear" => {
+                let (map, place) = self.place(s, args[0])?;
+                let puts = self.puts;
+                let mut vals = Vec::new();
+                for arg in &args[1..] {
+                    vals.push(self.expr(s, arg)?);
+                }
+                let map_ty = self.ty(args[0]);
+                let map = match self.puts == puts {
+                    true => map,
+                    false => self.any(&map_ty),
+                };
+                let (new, out) = match method {
+                    "insert" => (self.with_key(s, &map, &vals[0]), Val::Nil),
+                    "clear" => (self.new_list(&map_ty, Some(Sum::default())), Val::Nil),
+                    _ => {
+                        let has = self.has(&map, &vals[0]);
+                        let len = self.len(&map);
+                        let new = self.new_list(&map_ty, None);
+                        self.say_has(&new, &vals[0], Fact::False);
+                        let now = self.len(&new);
+                        let less = len.and(-1).and_then(|less| Fact::same(&now, &less));
+                        if let Some((same, less)) = Fact::same(&now, &len).zip(less) {
+                            s.assume(Fact::either(
+                                Fact::both(has.clone(), less),
+                                Fact::both(has.not(), same),
+                            ));
+                        }
+                        let out = match ty {
+                            Ty::Bool => Val::Bool(Rc::new(has)),
+                            _ => self.option(s, &has, ty)?,
+                        };
+                        (new, out)
+                    }
+                };
+                self.put(s, &place, new);
+                self.breaks(s, args[0]);
+                out
+            }
+            _ => return Ok(None),
+        };
+        let reads = matches!(method, "contains_key" | "contains" | "get");
+        if reads && args.get(1).is_some_and(|key| is_plain(&self.ty(key))) {
+            return Ok(Some(out));
+        }
+        // The keys' `hash` and `==`, and the `drop` of what goes.
+        let changes = self.program.of(name).clone();
+        self.may_fail();
+        self.calls_out(s, &changes)?;
+        Ok(Some(out))
+    }
+
+    /// An Option, of the type `ty`, that is a Some if `has`.
+    fn option(&mut self, s: &mut State, has: &Fact, ty: &Ty) -> Go<Val> {
+        let val = self.any(ty);
+        let case = self.case_of(&val);
+        if let Some((some, none)) = Fact::same(&case, &Sum::default()).zip(Fact::same(&case, &Sum::number(1)))
+        {
+            s.assume(Fact::either(
+                Fact::both(has.clone(), some),
+                Fact::both(has.not(), none),
+            ));
+        }
+        Ok(val)
     }
 }
 
@@ -3291,7 +3475,7 @@ impl Walk<'_, '_> {
         let before = s.facts.len();
         let (mut head, numbers) = self.any_round(s, &does, &changes);
         // A round may start with what the one before left broken.
-        visit(body, false, &mut |node| match node {
+        visit(body, false, &mut |node, _| match node {
             Node::Stmt(StmtKind::Assign(Target::Field(base, field), ..)) if is_self(base) => {
                 self.breaks_own(&mut head, base, field);
             }
@@ -3336,87 +3520,77 @@ impl Walk<'_, '_> {
         for name in &does.assigned {
             let Some(var) = s.vars.get(name) else { continue };
             let ty = var.ty.clone();
-            let val = self.any(&ty);
-            if let (Val::Int(old), Val::Int(new)) = (&var.val, &val)
-                && let [(x, 1)] = new.terms[..]
-            {
-                numbers.push((old.clone(), x));
-            }
-            if let (Val::Thing(old, _), Val::Thing(new, _)) = (&var.val, &val) {
-                if s.owned.contains(old) && is_list(&ty) {
-                    head.owned.insert(*new);
-                }
-                if let Some(len) = s.lens.get(old) {
-                    let x = self.unknowns.new_between(Some(0), Some(LONGEST));
-                    head.lens.insert(*new, Sum::unknown(x));
-                    numbers.push((len.clone(), x));
-                }
-            }
+            let val = self.like(&var.val, &ty, &mut numbers);
             head.vars.insert(name.clone(), Var { val, ty });
         }
         self.changed(&mut head);
         head.ruled.clear();
-        let known = head.clone();
         self.forget(&mut head, changes);
-        // A list made longer that only this function has is not among what
-        // others can see change.
-        for name in &does.resized {
-            if let Some(Val::Thing(t, ty)) = known.vars.get(name).map(|var| &var.val) {
-                head.lens.remove(t);
-                if !known.owned.contains(t) {
-                    self.forget_lens(&mut head, |other| other == ty || generic(other) || generic(ty));
-                }
-            }
-        }
-        let mut lens: Vec<(&u32, &Sum)> = known.lens.iter().collect();
-        lens.sort_unstable_by_key(|(t, _)| **t);
-        for (t, len) in lens {
-            if head.lens.contains_key(t) {
-                continue;
-            }
-            if numbers.iter().any(|(_, new)| *len == Sum::unknown(*new)) {
-                head.lens.insert(*t, len.clone());
-            } else {
-                let x = self.unknowns.new_between(Some(0), Some(LONGEST));
-                head.lens.insert(*t, Sum::unknown(x));
-                numbers.push((len.clone(), x));
-            }
-        }
-        let mut fields: Vec<_> = known.fields.iter().collect();
+        let mut fields: Vec<_> = s.fields.iter().collect();
         fields.sort_unstable_by_key(|(key, _)| *key);
         for (key, (class, old)) in fields {
             if head.fields.contains_key(key) {
                 continue;
             }
-            let new = match old {
-                Val::Int(old) => {
-                    // Its type says how big it can be.
-                    let own = self.things.get(key.0 as usize).cloned();
-                    let Some(ty) = own.and_then(|own| self.field_type(&own, &key.1)) else {
-                        continue;
-                    };
-                    let val = self.any(&ty);
-                    if let Val::Int(new) = &val
-                        && let [(x, 1)] = new.terms[..]
-                    {
-                        numbers.push((old.clone(), x));
-                    }
-                    val
-                }
-                Val::Thing(old, ty) if is_list(ty) => {
-                    let val = self.thing(ty);
-                    if let (Val::Thing(new, _), Some(len)) = (&val, known.lens.get(old)) {
-                        let x = self.unknowns.new_between(Some(0), Some(LONGEST));
-                        head.lens.insert(*new, Sum::unknown(x));
-                        numbers.push((len.clone(), x));
-                    }
-                    val
-                }
-                _ => continue,
+            // Its type says how big it can be.
+            let own = self.things.get(key.0 as usize).cloned();
+            let Some(ty) = own.and_then(|own| self.field_type(&own, &key.1)) else {
+                continue;
             };
+            let new = self.like(old, &ty, &mut numbers);
             head.fields.insert(key.clone(), (class.clone(), new));
         }
+        let mut globals: Vec<_> = s.globals.iter().collect();
+        globals.sort_unstable_by_key(|(name, _)| *name);
+        for (name, old) in globals {
+            if head.globals.contains_key(name) {
+                continue;
+            }
+            let Some(global) = self.program.checker.globals().get(name) else {
+                continue;
+            };
+            let ty = global.scheme.ty.clone();
+            let new = self.like(old, &ty, &mut numbers);
+            head.globals.insert(name.clone(), new);
+        }
         (head, numbers)
+    }
+
+    /// Any value of the type of `old`, a `ty`. Of each number in it, and each
+    /// length, note what it is in `old`.
+    fn like(&mut self, old: &Val, ty: &Ty, numbers: &mut Vec<(Sum, Unknown)>) -> Val {
+        match old {
+            Val::Int(old) => {
+                let new = self.any(ty);
+                if let Val::Int(new) = &new
+                    && let [(x, 1)] = new.terms[..]
+                {
+                    numbers.push((old.clone(), x));
+                }
+                new
+            }
+            Val::Record(fields, ty) => {
+                let mut new = BTreeMap::new();
+                for (name, val) in &**fields {
+                    let ty = self.field_type(ty, name).unwrap_or(Ty::Nil);
+                    new.insert(name.clone(), self.like(val, &ty, numbers));
+                }
+                Val::Record(Rc::new(new), ty.clone())
+            }
+            Val::Thing(_, ty) if is_counted(ty) || *ty == Ty::Str => {
+                let new = self.thing(ty);
+                let len_of = |walk: &mut Self, val: &Val| match ty {
+                    Ty::Str => walk.str_len(val, Part::ByteLen),
+                    _ => walk.len(val),
+                };
+                let (was, is) = (len_of(self, old), len_of(self, &new));
+                if let [(x, 1)] = is.terms[..] {
+                    numbers.push((was, x));
+                }
+                new
+            }
+            _ => self.any(ty),
+        }
     }
 
     /// Follow one round from `head`, the round `count`: the states where the
@@ -3453,7 +3627,7 @@ impl Walk<'_, '_> {
                 }
             }
             Over::Numbers(name, start, end) => {
-                let len = self.len(&mut State::default(), &Val::Range(start.clone(), end.clone()));
+                let len = self.len(&Val::Range(start.clone(), end.clone()));
                 let mut out = s.clone();
                 out.learn(Fact::same(count, &len));
                 done.push(out);
@@ -3614,34 +3788,47 @@ impl Walk<'_, '_> {
     /// What each of `numbers` is in `end`, where a round from `head` ends.
     fn ends_of(&self, head: &State, end: &State, numbers: &[(Sum, Unknown)]) -> Vec<Option<Sum>> {
         let mut found: HashMap<Unknown, Sum> = HashMap::default();
-        let mut note = |new: &Sum, now: Option<Sum>| {
-            if let ([(x, 1)], Some(now)) = (&new.terms[..], now) {
-                found.insert(*x, now);
+        for (name, var) in &head.vars {
+            if let Some(now) = end.vars.get(name) {
+                self.pair(&var.val, &now.val, &mut found);
             }
-        };
-        let len_of = |s: &State, val: &Val| match val {
-            Val::Thing(t, _) => s.lens.get(t).cloned(),
-            _ => None,
-        };
-        let mut pair = |then: &Val, now: Option<&Val>| match (then, now) {
-            (Val::Int(new), Some(Val::Int(now))) => note(new, Some(now.clone())),
-            (Val::Thing(..), Some(now)) => {
-                if let Some(new) = len_of(head, then) {
-                    note(&new, len_of(end, now));
+        }
+        for (key, (_, val)) in &head.fields {
+            if let Some((_, now)) = end.fields.get(key) {
+                self.pair(val, now, &mut found);
+            }
+        }
+        for (name, val) in &head.globals {
+            if let Some(now) = end.globals.get(name) {
+                self.pair(val, now, &mut found);
+            }
+        }
+        numbers.iter().map(|(_, new)| found.get(new).cloned()).collect()
+    }
+
+    /// Note what each number that [`Walk::like`] made in `then` is in `now`.
+    fn pair(&self, then: &Val, now: &Val, found: &mut HashMap<Unknown, Sum>) {
+        match (then, now) {
+            (Val::Int(then), Val::Int(now)) => {
+                if let [(x, 1)] = then.terms[..] {
+                    found.insert(x, now.clone());
+                }
+            }
+            (Val::Record(then, _), Val::Record(now, _)) => {
+                for (name, then) in &**then {
+                    if let Some(now) = now.get(name) {
+                        self.pair(then, now, found);
+                    }
+                }
+            }
+            (Val::Thing(then, ty), Val::Thing(now, _)) => {
+                let part = if *ty == Ty::Str { Part::ByteLen } else { Part::Len };
+                let len = |t: u32| self.parts.get(&(t, part.clone()));
+                if let (Some(then), Some(now)) = (len(*then), len(*now)) {
+                    self.pair(then, now, found);
                 }
             }
             _ => {}
-        };
-        for t in head.lens.keys() {
-            let val = Val::Thing(*t, Ty::Nil);
-            pair(&val, Some(&val));
         }
-        for (name, var) in &head.vars {
-            pair(&var.val, end.vars.get(name).map(|var| &var.val));
-        }
-        for (key, (_, val)) in &head.fields {
-            pair(val, end.fields.get(key).map(|(_, val)| val));
-        }
-        numbers.iter().map(|(_, new)| found.get(new).cloned()).collect()
     }
 }

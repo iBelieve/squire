@@ -1,0 +1,15 @@
+schema squire:init-service/graph/Graph
+
+// ping composed with pong once more, as system/demos.sqd does, and started
+// (without running it: the kernel compiles a component when something first
+// starts it). Init composes the same files only once, so this pong is a copy
+// under a name of its own. Composing gives the same component, so the kernel
+// finds it in its compile cache rather than compiling it twice.
+// tools/qemu-test.sh follows this graph last and checks that ping+pong was
+// compiled once.
+instance "ping-cached" {
+    component: "apps/ping.wasm"
+    plug "system/tests/pong.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+}

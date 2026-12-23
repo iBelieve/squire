@@ -46,7 +46,7 @@ pub fn Blocks<D>.block(self, number: Int, holds: Holds) -> Result<Bytes, Str>
     ensures Ok(data) => data.len() == self.size
 {
     if self.changed.contains_key(number) {
-        return Ok(bytes(self.changed[number]))
+        return Ok(self.changed[number])
     }
     if !self.kept.contains_key(number) {
         var data = self.read(start: number, count: 1)?
@@ -57,7 +57,7 @@ pub fn Blocks<D>.block(self, number: Int, holds: Holds) -> Result<Bytes, Str>
         }
         self.keep(number, data)
     }
-    Ok(bytes(self.kept[number]))
+    Ok(self.kept[number])
 }
 
 /// Keep `data` as what the disk has in block `number`, in place of the block
@@ -79,7 +79,7 @@ fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil
 pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str> {
     let number = START / self.size
     if self.changed.contains_key(number) {
-        return Ok(bytes(self.changed[number]))
+        return Ok(self.changed[number])
     }
     read_bytes(self.disk, start: number * self.size, count: self.size)
 }
@@ -123,7 +123,7 @@ pub fn Blocks<D>.forget(self, number: Int) -> Nil {
 /// something else there (journal.sq).
 pub fn Blocks<D>.settle(self) -> Nil {
     for number in self.changed.keys().to_list() {
-        var data = self.changed.remove(number).unwrap_or(bytes(0))
+        var data = self.changed.remove(number).expect("a block that changed has data")
         if number != START / self.size {
             self.keep(number, data)
         }
@@ -151,7 +151,7 @@ pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str>
 }
 
 fn Blocks<D>.send(self) -> Result<Nil, Str> {
-    let data = replace(self.queued, bytes(0))
+    let data = take(self.queued)
     if data.len() == 0 {
         return Ok(nil)
     }

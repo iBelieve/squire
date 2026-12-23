@@ -289,7 +289,7 @@ pub fn Tree.put(self, piece: Piece) -> Nil {
         self.add(piece)
         return nil
     }
-    let before = replace(self.pieces, [])
+    let before = take(self.pieces)
     var waits = true
     for old in before {
         if old.block < piece.block {
@@ -329,7 +329,7 @@ pub fn Tree.cut(self, end: Int) -> List<Piece>
     ensures self.end() <= end
 {
     var gone = []
-    for old in replace(self.pieces, []) {
+    for old in take(self.pieces) {
         if old.block < end {
             self.pieces.push(old.part(from: old.block, to: min(old.end(), end)))
         }
@@ -440,7 +440,7 @@ impl Disk for Zeros {
 
 /// For the tests: a leaf of extents, each the file's block it starts at,
 /// its length as the disk has it, and where it is.
-fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
+pub fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
     var node = bytes(60)
     node.set_le(0, u16(MAGIC))
     node.set_le(2, u16(extents.len()))
@@ -481,5 +481,33 @@ test "an extent past the end of the disk, or a node that is none, is damage" {
     deep.set_le(6, u16(MAX_DEPTH + 1))
     for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
         assert_eq(find_run(blocks, root, seed: 0, block: 0, end: 10), damaged())
+        assert(Tree.read(blocks, root, 0) is Err(_), "a tree was read")
     }
+    // Extents that overlap, and a node whose next one is none.
+    var branch = leaf([(0, 100, 0)])
+    branch.set_le(6, u16(1))
+    for root in [leaf([(0, 5, 100), (4, 1, 200)]), leaf([(0, 0, 100)]), branch] {
+        assert(Tree.read(blocks, root, 0) is Err(_), "a tree was read")
+    }
+}
+
+test "a piece takes the place of what a file had there" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    // Blocks 0 to 9, not written yet, and 20 and 21.
+    let tree = Tree.read(blocks, leaf([(0, UNWRITTEN + 10, 100), (20, 2, 300)]), 0)?
+    tree.put(Piece { block: 3, start: 103, count: 2, written: true })
+    // One over the end of a piece, and one in a hole.
+    tree.put(Piece { block: 9, start: 400, count: 3, written: true })
+    tree.put(Piece { block: 15, start: 500, count: 1, written: true })
+    assert_eq(tree.pieces, [
+        Piece { block: 0, start: 100, count: 3, written: false },
+        Piece { block: 3, start: 103, count: 2, written: true },
+        Piece { block: 5, start: 105, count: 4, written: false },
+        Piece { block: 9, start: 400, count: 3, written: true },
+        Piece { block: 15, start: 500, count: 1, written: true },
+        Piece { block: 20, start: 300, count: 2, written: true },
+    ])
+    // Pieces next to each other become one.
+    tree.put(Piece { block: 22, start: 302, count: 1, written: true })
+    assert_eq(tree.pieces[5].count, 3)
 }

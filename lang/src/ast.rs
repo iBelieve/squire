@@ -16,12 +16,117 @@ use std::rc::Rc;
 pub struct At<T> {
     pub pos: Pos,
     pub node: T,
+    /// What the checker says of the list this expression gives, if it is
+    /// anything special (perhaps only once it finds another use of it).
+    pub uses: OnceCell<Uses>,
+}
+
+/// How code uses the list that an expression gives.
+pub type Uses = Rc<ListUses>;
+
+#[derive(Debug, Default)]
+pub struct ListUses {
+    /// Whether the expression is a second name for it.
+    pub share: Cell<Share>,
+    /// Whether an item of it changes where it is: `xs` in `xs[0].push(1)`.
+    pub changes: Cell<bool>,
+}
+
+/// How much of a second name for a list an expression is. Two names
+/// share the items until code changes one of them: that one gets items of
+/// its own first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Share {
+    /// None: whatever held the list is done with it.
+    #[default]
+    No,
+    /// One if the list comes out of a value that something else may hold
+    /// too, like `Some(xs)`. The list knows, when the code is compiled.
+    IfHeld,
+    /// One: the list goes on where it is.
+    Yes,
 }
 
 impl<T> At<T> {
     pub fn new(pos: Pos, node: T) -> At<T> {
-        At { pos, node }
+        At {
+            pos,
+            node,
+            uses: OnceCell::new(),
+        }
     }
+
+    /// How the expression shares the list it gives.
+    pub fn share(&self) -> Share {
+        self.uses.get().map_or(Share::No, |uses| uses.share.get())
+    }
+
+    /// Whether an item of the list changes where it is.
+    pub fn changes(&self) -> bool {
+        self.uses.get().is_some_and(|uses| uses.changes.get())
+    }
+
+    /// Where that is said, for the checker.
+    pub fn uses(&self) -> &Uses {
+        self.uses.get_or_init(Uses::default)
+    }
+
+    /// Say that the expression shares its list as `share` says, or more.
+    pub fn shares(&self, share: Share) -> Uses {
+        let uses = self.uses();
+        uses.share.set(uses.share.get().max(share));
+        uses.clone()
+    }
+}
+
+impl At<Expr> {
+    /// If this is the item of a list that is to change where it is, as
+    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
+    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
+        let mut indexes = Vec::new();
+        let mut at = self;
+        while let Expr::Index(base, index) = &at.node
+            && base.changes()
+        {
+            indexes.push(&**index);
+            at = base;
+        }
+        indexes.reverse();
+        (!indexes.is_empty()).then_some((at, indexes))
+    }
+
+    /// Whether evaluating this only reads: no code of the program runs,
+    /// and no list gets a second name.
+    pub fn only_reads(&self) -> bool {
+        self.share() == Share::No
+            && match &self.node {
+                Expr::Nil
+                | Expr::Bool(_)
+                | Expr::Int(..)
+                | Expr::Float(_)
+                | Expr::Char(..)
+                | Expr::Str(_)
+                | Expr::Var(_)
+                | Expr::Case(_) => true,
+                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
+                Expr::Field(base, _) => base.only_reads(),
+                _ => false,
+            }
+    }
+}
+
+/// Whether a list on the way to an item that changes, which `indexes` lead
+/// to ([`At::steps`]), may get a second name after its items became its own:
+/// as an index is worked out, or one of `args`. Then code finds the item
+/// once more, by the same indexes, just before the change.
+pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
+    !indexes.iter().chain(args).all(|expr| expr.only_reads())
+}
+
+/// Whether `arg`, one of `args`, is an item that changes, on such a way.
+pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
+    arg.steps()
+        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {
@@ -280,8 +385,9 @@ pub struct Args {
     pub given: Vec<At<Expr>>,
     /// The parameter each of them names, and where, if it does.
     pub names: Vec<Option<At<Rc<str>>>>,
-    /// Those that are just a variable: its name, as written (a package's
-    /// names change as it is read). It names the parameter of that name.
+    /// Those that name none and are just a variable: its name, as the file
+    /// has it (not as the whole package does). It names the parameter of
+    /// that name.
     pub variables: Vec<Option<Rc<str>>>,
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
@@ -300,13 +406,13 @@ impl Args {
 
     /// Arguments, and the parameters they name.
     pub fn new(given: Vec<At<Expr>>, names: Vec<Option<At<Rc<str>>>>) -> Box<Args> {
-        let variable = |e: &At<Expr>| match &e.node {
-            Expr::Var(name) => Some(name.clone()),
+        let variable = |(e, name): (&At<Expr>, &Option<_>)| match &e.node {
+            Expr::Var(of) if name.is_none() => Some(of.clone()),
             _ => None,
         };
         Box::new(Args {
+            variables: given.iter().zip(&names).map(variable).collect(),
             names,
-            variables: given.iter().map(variable).collect(),
             given,
             defaults: OnceCell::new(),
             resources: OnceCell::new(),
@@ -961,8 +1067,8 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
-    /// Its type's byte layout gives it (`crate::layout`): it goes when the
-    /// type is defined again.
+    /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
+    /// when the type is defined again.
     pub layout: bool,
     /// Whether it is a method that can change its object, whose class has
     /// `invariant`s: they are checked when it returns. The checker says so.
@@ -1055,7 +1161,8 @@ pub struct Param {
     /// if it does not.
     pub default: Option<At<Expr>>,
     /// The function changes the Bytes it is lent, which so must be ones the
-    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    /// caller can change. Only a layout's `write_to` does
+    /// (`lang/parser/layout.sq`).
     pub changes: bool,
 }
 
@@ -1093,10 +1200,10 @@ impl Pattern {
 
 /// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
 /// around it holds.
-pub fn loop_head(iter: &Expr) -> &Expr {
-    match iter {
+pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
+    match &iter.node {
         Expr::Await(inner) => inner,
-        iter => iter,
+        _ => iter,
     }
 }
 
@@ -1143,7 +1250,7 @@ pub fn writes_stream(def: &FnDef) -> Option<(&TypeExpr, &TypeExpr)> {
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
     let mut found = false;
-    walk(block, false, &mut |node| {
+    walk(block, false, &mut |node, _| {
         if let Node::Stmt(StmtKind::Yield(_)) = node {
             found = true;
         }
@@ -1155,7 +1262,7 @@ pub fn yields(block: &Block) -> bool {
 /// too, as the checker chose them (a name may also be a local's).
 pub fn calls(block: &Block) -> Vec<Rc<str>> {
     let mut out = Vec::new();
-    walk(block, true, &mut |node| match node {
+    walk(block, true, &mut |node, _| match node {
         Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, &*new.borrow()) {
             (_, Some(f)) => out.push(f.clone()),
             (Expr::Var(name), None) => out.push(name.clone()),
@@ -1177,19 +1284,19 @@ pub enum Node<'a> {
     Expr(&'a Expr),
 }
 
-/// Visit every statement and expression in `block`, and (if `into_fns`)
+/// Visit every statement and expression in `block`, with where it is, and (if `into_fns`)
 /// in the functions defined in it. A test's code is not the program's: it
 /// is left out.
-pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
     for stmt in &block.stmts {
-        walk_stmt(&stmt.kind, into_fns, visit);
+        walk_stmt(stmt, into_fns, visit);
     }
 }
 
 /// [`walk`] of one statement.
-pub fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Stmt(kind));
-    match kind {
+pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Stmt(&stmt.kind), stmt.pos);
+    match &stmt.kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
         }
@@ -1227,10 +1334,10 @@ pub fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(
 }
 
 /// Visit `expr` and all in it, as [`walk`] does a block.
-pub fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Expr(expr));
-    let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
-    match expr {
+pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Expr(expr), expr.pos);
+    let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);
+    match &expr.node {
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Int(..)

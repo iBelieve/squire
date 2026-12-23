@@ -210,7 +210,7 @@ pub fn prove(
         .for_each(|(i, block)| note(block, i == 0));
     for test in tests {
         if let StmtKind::Test(_, body) = &test.kind {
-            crate::ast::walk_expr(&body.node, true, &mut |node| {
+            crate::ast::walk_expr(body, true, &mut |node, _| {
                 if let Node::Expr(Expr::Block(block)) = node {
                     note(block, false);
                 }
@@ -234,7 +234,7 @@ pub fn prove(
             };
             proofs.note(check, contract.condition.pos, contract.title.to_string(), outcome);
         }
-        visit(&def.body, true, &mut |node| match node {
+        visit(&def.body, true, &mut |node, _| match node {
             Node::Stmt(StmtKind::Contract(contract)) if contract.ensures => {
                 let check = Check::Contract(&raw const **contract);
                 let right = found.checks.get(&check).is_some_and(|seen| seen.right);
@@ -265,7 +265,7 @@ pub fn prove(
 
 fn has_contracts(block: &Block) -> bool {
     let mut found = false;
-    visit(block, true, &mut |node| {
+    visit(block, true, &mut |node, _| {
         found |= matches!(node, Node::Stmt(StmtKind::Contract(_)));
     });
     found
@@ -308,7 +308,7 @@ fn calls_in(
             calls.entry(Rc::as_ptr(def)).or_default().push(e);
         }
     };
-    visit(block, true, &mut |node| {
+    visit(block, true, &mut |node, _| {
         let Node::Expr(e) = node else { return };
         match e {
             Expr::Call(callee, _, made) => match (&*made.borrow(), &callee.node) {

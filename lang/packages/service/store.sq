@@ -1,7 +1,17 @@
 use geometry/Point
 
+/// Its type parameter has the name of a type that is main.sq's, not this
+/// file's.
+record Counted<Trip> { what: Trip, n: Int }
+
 var points: List<Point> = []
 
 pub fn keep(p: Point) { points.push(p) }
 
-pub fn kept() -> List<Point> { list(points) }
+pub fn kept() -> List<Point> { points }
+
+pub fn counted(p: Point) -> Str {
+    let one = Counted { what: p, n: points.len() }
+    let same = Counted { what: "a", n: 0 }
+    "{one} {same}"
+}

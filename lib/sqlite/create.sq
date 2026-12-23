@@ -1,0 +1,238 @@
+// Making and removing tables and indexes.
+use @/bind/{Binder, Given}
+use @/btree/Cursor
+use @/code/Row
+use @/file/File
+use @/pages/{Header, Pages, SCHEMA_FORMAT}
+use @/record/{Record, row_of}
+use @/schema/{Index, Table, Thing, find_table, is_schema, things}
+use @/tree/{Order, Tree, Wanted, new_tree}
+use @/value/{lower, same_name}
+use @/write/Target
+
+/// The most columns a table can have, as in SQLite.
+let MAX_COLUMNS = 2000
+
+fn list_of<F: File>(pages: Pages<F>) -> Tree<F> {
+    Tree { pages: pages, root: 1, order: None }
+}
+
+/// Add `thing` to the list of all there is. Its rowid is a new one.
+fn add_thing<F: File>(pages: Pages<F>, thing: Thing) -> Result<Nil, Str> {
+    let tree = list_of(pages)
+    let rowid = tree.greatest()?.unwrap_or(0) + 1
+    let row = row_of([
+        .Text(thing.kind),
+        .Text(thing.name),
+        .Text(thing.table),
+        .Integer(thing.root),
+        match thing.sql {
+            Some(sql) => .Text(sql),
+            None => .Null,
+        },
+    ], SCHEMA_FORMAT)?
+    tree.insert(tree.find(.Rowid(rowid))?, rowid, row)
+}
+
+/// Say that the tables and indexes there are changed.
+fn count_change<F: File>(pages: Pages<F>) -> Result<Nil, Str> {
+    let header = pages.header()?
+    pages.set_header(Header {
+        schema: header.schema.wrapping_add(1),
+        schema_format: if header.schema_format == 0 { u32(SCHEMA_FORMAT) } else { header.schema_format },
+        encoding: 1,
+        ..header
+    })
+}
+
+/// Whether there is no table or index `name` yet. An error if there is,
+/// unless `unless_exists` says that it is fine: for one of the same kind.
+/// And one if it is new, but `refused` is why it can't be made.
+fn is_new(all: List<Thing>, name: Str, table: Bool, unless_exists: Bool, refused: Option<Str>) -> Result<Bool, Str> {
+    if lower(name).starts_with("sqlite_") {
+        return Err("object name reserved for internal use: {name}")
+    }
+    let Some(found) = all.iter().find(fn(t) { t.kind != "trigger" && same_name(t.name, name) }) else {
+        return match refused {
+            Some(why) => Err(why),
+            None => Ok(true),
+        }
+    }
+    if unless_exists && table == (found.kind != "index") {
+        return Ok(false)
+    }
+    Err("there is already {if found.kind == "index" { "an" } else { "a" }} {found.kind} named {found.name}")
+}
+
+/// Make the table `read`, which `sql` makes. `refused` is why it can't be, if
+/// there is no such table yet.
+pub fn create_table<F: File>(pages: Pages<F>, read: Table, unless_exists: Bool, sql: Str, refused: Option<Str>, now: Result<Int, Str>) -> Result<Nil, Str> {
+    let all = things(pages)?
+    if !is_new(all, read.name, table: true, unless_exists, refused)? {
+        return Ok(nil)
+    }
+    check_table(read, now)?
+    let root = new_tree(pages, read.has_rowid)?
+    let table = read.name
+    add_thing(pages, Thing { rowid: 0, kind: "table", name: table, table, root, sql: Some(sql) })?
+    for (key, number) in read.keys {
+        if number == 0 || key.primary && !read.has_rowid {
+            continue
+        }
+        let place = new_tree(pages, false)?
+        add_thing(pages, Thing { rowid: 0, kind: "index", name: "sqlite_autoindex_{table}_{number}", table, root: place, sql: None })?
+    }
+    if read.counted && !all.iter().any(fn(t) { t.name == SEQUENCE }) {
+        let place = new_tree(pages, true)?
+        add_thing(pages, Thing { rowid: 0, kind: "table", name: SEQUENCE, table: SEQUENCE, root: place, sql: Some("CREATE TABLE sqlite_sequence(name,seq)") })?
+    }
+    count_change(pages)
+}
+
+/// The table with the greatest rowid of each table that counts them.
+pub let SEQUENCE = "sqlite_sequence"
+
+/// Fail if a new table cannot be as `table` says.
+fn check_table(table: Table, now: Result<Int, Str>) -> Result<Nil, Str> {
+    if table.columns.len() > MAX_COLUMNS {
+        return Err("too many columns on {table.name}")
+    }
+    if table.counted && !table.has_rowid {
+        return Err("AUTOINCREMENT not allowed on WITHOUT ROWID tables")
+    }
+    if table.strict {
+        for column in table.columns {
+            if !["int", "integer", "real", "text", "blob", "any"].contains(lower(column.kind)) {
+                return Err("unknown datatype for {table.name}.{column.name}: \"{column.kind}\"")
+            }
+        }
+    }
+    let binder = Binder(table, table.name, Given { values: [], now })
+    for (_, expr) in table.checks {
+        let _ = binder.bind(expr)?
+    }
+    Ok(nil)
+}
+
+/// Make the index `read` of the table `name`, which `sql` makes. `refused` is
+/// why it can't be, if there is no such index yet.
+pub fn create_index<F: File>(pages: Pages<F>, read: Index, name: Str, unless_exists: Bool, sql: Str, refused: Option<Str>, given: Given) -> Result<Nil, Str> {
+    let all = things(pages)?
+    let format = int(pages.header()?.schema_format)
+    let on = find_table(all, name, format)?
+    if is_schema(on.name) || lower(on.name).starts_with("sqlite_") {
+        return Err("table {on.name} may not be indexed")
+    }
+    if !is_new(all, read.name, table: false, unless_exists, refused)? {
+        return Ok(nil)
+    }
+    let root = new_tree(pages, false)?
+    add_thing(pages, Thing { rowid: 0, kind: "index", name: read.name, table: on.name, root, sql: Some(sql) })?
+    count_change(pages)?
+
+    // The table as it is now has the index, with nothing in it.
+    fill_index(pages, find_table(things(pages)?, on.name, format)?, root, given)
+}
+
+/// Add an entry for each row of `table` to its index with the root `root`.
+fn fill_index<F: File>(pages: Pages<F>, table: Table, root: Int, given: Given) -> Result<Nil, Str> {
+    let target = Target(pages, table, given)?
+    let Some(i) = list(0..table.indexes.len()).iter().find(fn(i) { table.indexes[i].root == root }) else {
+        return Err("the index is not there")
+    }
+    let rows = Cursor.open(pages, table.root, table.has_rowid)?
+    while let Some(cell) = rows.next()? {
+        target.fill_index(i, Row(table, Record.parse(cell, most: MAX_COLUMNS * 2)?))?
+        pages.settle()?
+    }
+    Ok(nil)
+}
+
+/// Remove the rows of the table `name` of which value `place` is `wanted`, if
+/// there is such a table.
+fn forget_in<F: File>(pages: Pages<F>, all: List<Thing>, name: Str, place: Int, wanted: Str) -> Result<Nil, Str> {
+    let Some(thing) = all.iter().find(fn(t) { t.kind == "table" && t.name == name }) else { return Ok(nil) }
+    let rows = Cursor.open(pages, thing.root, true)?
+    var found = []
+    while let Some(cell) = rows.next()? {
+        let row = Record.parse(cell, most: place + 1)?
+        if row.len() > place && row.value(place)? == .Text(wanted) {
+            found.push(cell.rowid)
+        }
+    }
+    let tree = Tree { pages: pages, root: thing.root, order: None }
+    for rowid in found {
+        tree.remove(tree.find(.Rowid(rowid))?, .Rowid(rowid))?
+    }
+    Ok(nil)
+}
+
+/// Remove `thing` from the list of all there is, and its rows or entries.
+fn remove_thing<F: File>(pages: Pages<F>, thing: Thing) -> Result<Nil, Str> {
+    if thing.root > 0 {
+        let is_rows = thing.kind == "table" && pages.page(thing.root)?.table
+        // How it is in order does not matter to remove it.
+        let order = if is_rows { None } else { Some(Order { collations: [], descending: [] }) }
+        Tree { pages, root: thing.root, order }.remove_all()?
+    }
+    let tree = list_of(pages)
+    let id = Wanted.Rowid(thing.rowid)
+    tree.remove(tree.find(id)?, id)
+}
+
+/// Whether the table `thing` counts its rowids, also if this can't read it.
+fn is_counted(all: List<Thing>, thing: Thing) -> Bool {
+    match find_table(all, thing.name, format: SCHEMA_FORMAT) {
+        Ok(table) => table.counted,
+        Err(_) => lower(thing.sql.unwrap_or("")).contains("autoincrement"),
+    }
+}
+
+/// The table or index `name` of `all`, to remove it. None if it is not there
+/// and need not be.
+fn to_drop(all: List<Thing>, table: Bool, name: Str, if_exists: Bool) -> Result<Option<Thing>, Str> {
+    let kind = if table { "table" } else { "index" }
+    let Some(found) = all.iter().find(fn(t) { t.kind == kind && same_name(t.name, name) }) else {
+        if table && all.iter().any(fn(t) { t.kind == "view" && same_name(t.name, name) }) {
+            return Err("use DROP VIEW to delete view {name}")
+        }
+        return if table && is_schema(name) {
+            Err("table {name} may not be dropped")
+        } else if if_exists {
+            Ok(None)
+        } else {
+            Err("no such {kind}: {name}")
+        }
+    }
+    if table && lower(name).starts_with("sqlite_") && !lower(name).starts_with("sqlite_stat") {
+        return Err("table {name} may not be dropped")
+    }
+    if lower(found.sql.unwrap_or("")).starts_with("create virtual") {
+        return Err("{found.name} is a virtual table, which only SQLite can remove")
+    }
+    if !table && found.sql is None {
+        return Err("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
+    }
+    Ok(Some(found))
+}
+
+/// Remove the table or index `name`.
+pub fn drop_thing<F: File>(pages: Pages<F>, table: Bool, name: Str, if_exists: Bool) -> Result<Nil, Str> {
+    let all = things(pages)?
+    let Some(found) = to_drop(all, table, name, if_exists)? else { return Ok(nil) }
+    for thing in all {
+        if thing.rowid == found.rowid || table && same_name(thing.table, found.name) {
+            remove_thing(pages, thing)?
+        }
+    }
+    if table && is_counted(all, found) {
+        forget_in(pages, all, SEQUENCE, 0, found.name)?
+    }
+    // What ANALYZE found of it.
+    for thing in all {
+        if thing.kind == "table" && lower(thing.name).starts_with("sqlite_stat") && thing.rowid != found.rowid {
+            forget_in(pages, all, thing.name, if table { 0 } else { 1 }, found.name)?
+        }
+    }
+    count_change(pages)
+}

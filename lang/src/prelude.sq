@@ -43,6 +43,31 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// A copy in the order of what key gives for each item, like
+// people.sort_by(fn(p) { (p.city, p.age) }). Items with equal keys keep
+// their order.
+fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
+    var places = []
+    for x in self {
+        places.push((await key(x), places.len()))
+    }
+    var out = []
+    for (_, i) in places.sort() {
+        out.push(self[i])
+    }
+    out
+}
+
+// Bools as sort keys: what is true comes first, or what is false. Like
+// files.sort_by(fn(f) { (f.is_folder.sort_true_first(), f.name) }).
+fn Bool.sort_true_first(self) -> Int {
+    if self { 0 } else { 1 }
+}
+
+fn Bool.sort_false_first(self) -> Int {
+    if self { 1 } else { 0 }
+}
+
 // The first item, or None if there are none.
 fn List<T>.first(self) -> Option<T> {
     self.get(0)
@@ -255,8 +280,8 @@ fn Iter<T>.to_list(self) -> List<T> {
 // Maps and sets. Both keep the order things went in, so a program does
 // the same each time it runs. A key's type needs Hash, which a type has
 // when everything it holds does (Floats, functions, classes and lists do not).
-// Like a list, one that can change is held by a var, and moves when it
-// gets a second name: m.copy() makes another. m[key] is the value of a
+// Like a list, one that can change is held by a var, any name may read
+// it, and m.copy() makes another to change. m[key] is the value of a
 // key that is there, and m[key] = value puts one in.
 
 class Map<K: Hash, V> {
@@ -557,8 +582,6 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
     self.iter().all(fn(x) { other.contains(x) })
 }
 
-// Option.
-
 // Streams: values that arrive over time, from another task or another
 // component. A function whose result is a Stream writes it with yield,
 // and runs as the Stream is read: each yield waits until the reader asks
@@ -598,6 +621,9 @@ fn Stream<T, E>.drop(self) -> Nil {
     }
 }
 
+// Option. Without a value, ok_or gives an error to return with ?, and
+// unwrap_or another value, for where that one is right and hides nothing.
+
 fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value
@@ -605,15 +631,89 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
     }
 }
 
+// The value changed by f, if there is one.
+fn Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U> {
+    match self {
+        Some(value) => Some(await f(value))
+        None => None
+    }
+}
+
+// What f makes of the value, if there is one, where f may give None too.
+fn Option<T>.and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+    match self {
+        Some(value) => await f(value)
+        None => None
+    }
+}
+
+// The value, or this error if there is none:
+//
+//     let port = ports.get(name).ok_or("no port for {name}")?
+fn Option<T>.ok_or<E>(own self, own error: E) -> Result<T, E> {
+    match self {
+        Some(value) => Ok(value)
+        None => Err(error)
+    }
+}
+
+// The value, which must be there: without one the program stops, saying
+// why. Only for a None that would be a bug in the program itself:
+//
+//     let text = digits.utf8().expect("digits are UTF-8")
+fn Option<T>.expect(own self, why: Str) -> T {
+    match self {
+        Some(value) => value
+        None => while true {
+            assert(false, why)
+        }
+    }
+}
+
 // Result.
+
+// The value, which must be there: with an error the program stops, saying
+// why and what the error is. As Option.expect, only for a bug.
+fn Result<T, E>.expect(own self, why: Str) -> T {
+    match self {
+        Ok(value) => value
+        Err(error) => while true {
+            assert(false, "{why}: {error}")
+        }
+    }
+}
+
+// The value, if there is one, without the error.
+fn Result<T, E>.ok(own self) -> Option<T> {
+    match self {
+        Ok(value) => Some(value)
+        Err(_) => None
+    }
+}
+
+// The result with its value, if it has one, changed by f.
+fn Result<T, E>.map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+    match self {
+        Ok(value) => Ok(await f(value))
+        Err(error) => Err(error)
+    }
+}
 
 // The result with its error, if it has one, changed by f:
 //
 //     let n = text.parse_int().map_err(fn(e) { "line {line}: {e}" })?
-fn Result<T, E>.map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+fn Result<T, E>.map_err<F>(own self, f: fn(E) -> F) -> Result<T, F> {
     match self {
         Ok(value) => Ok(value)
         Err(error) => Err(await f(error))
+    }
+}
+
+// What f makes of the value, if there is one, where f may fail too.
+fn Result<T, E>.and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+    match self {
+        Ok(value) => await f(value)
+        Err(error) => Err(error)
     }
 }
 
@@ -715,8 +815,7 @@ fn StrBuilder.byte_len(self) -> Int {
 }
 
 fn StrBuilder.to_str(self) -> Str {
-    // Only strings went in, so the bytes are UTF-8.
-    self.bytes.utf8().unwrap_or("")
+    self.bytes.utf8().expect("only strings went in")
 }
 
 // Strings. A string's methods say what they count: byte_len, byte_at,
@@ -769,10 +868,7 @@ fn Str.byte_find(self, part: Str) -> Option<Int> {
 // Where part first starts in the string, in characters: for substring
 // and char_at.
 fn Str.find(self, part: Str) -> Option<Int> {
-    match self.byte_find(part) {
-        Some(at) => Some(self.byte_slice(start: 0, end: at).char_len())
-        None => None
-    }
+    self.byte_find(part).map(fn(at) { self.byte_slice(start: 0, end: at).char_len() })
 }
 
 fn Str.contains(self, part: Str) -> Bool {

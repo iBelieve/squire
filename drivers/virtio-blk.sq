@@ -138,7 +138,7 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     requires size >= 0 && size <= MAX_SECTORS * SECTOR && (kind != WRITE || new.len() == size)
     ensures self.buffers.len() == 3
 {
-    var buffers = replace(self.buffers, [])
+    var buffers = take(self.buffers)
     let data = buffers.pop()
     let status = buffers.pop()
     let header = buffers.pop()
@@ -205,7 +205,7 @@ fake Device {
     }
 
     fn Queue.wait(self) -> Used {
-        var chain = replace(self.chain, [])
+        var chain = take(self.chain)
         let last = chain.pop()
         assert(last.device_writes && last.len == 1, "the last part is the status")
         var buffers = [last.buffer]
@@ -318,6 +318,7 @@ test "a flush reaches a device with a cache only" {
 }
 
 test "a read-only disk is one" {
+    assert(!BlockDevice.read_only()?, "it can be written")
     offers = HAS_READ_ONLY
     assert(open()?.read_only, "the device says so")
 }

@@ -4,7 +4,7 @@
 // port's (system/terminal.sq), or the SSH server. Each of those gets an
 // instance of its own. What its `use` lines, and those of its other files,
 // name is what its commands reach, which the build links it to
-// (system/boot.graph). It echoes what is typed, edits the line
+// (system/boot.sqd). It echoes what is typed, edits the line
 // (lib/terminal), and runs the line as a command when Enter is pressed.
 //
 // The commands are in files of their own: storage (files.sq, with the
@@ -123,7 +123,7 @@ provide squire:shells/Shells {
 
     fn Shell.more(self) -> Result<Shown, Str> {
         let out = StrBuilder()
-        match replace(self.entered, None) {
+        match take(self.entered) {
             Some(line) => {
                 self.is_busy = true
                 let lines = await self.run_line(line)
@@ -208,7 +208,7 @@ fn Shell.take(self, typed: Bytes, out: StrBuilder) {
     if self.doing() == .Running && self.interrupted(typed, out) {
         return nil
     }
-    let all = replace(self.ahead, bytes(0)) + self.after_lost(typed)
+    let all = take(self.ahead) + self.after_lost(typed)
     var at = 0
     while at < all.len() && self.doing() == .Waiting {
         self.take_byte(all[at], out)
@@ -373,6 +373,9 @@ fn Shell.command(self, words: List<Str>) -> List<Str> {
 
 // The lines the command `verb` prints.
 fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
+    if STORAGE_COMMANDS.contains(verb) {
+        return await self.storage_lines(verb, args)
+    }
     match verb {
         "help" => Ok(list(HELP)),
         "exit" => {
@@ -386,6 +389,15 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "shutdown" => nothing(shutdown(args)),
         "reboot" => nothing(reboot(args)),
         "todo" => todo_list(args),
+        "ps" => Ok(ps()),
+        "stop" => stop(args),
+        _ => self.unknown(verb),
+    }
+}
+
+// The lines the command `verb`, one of `STORAGE_COMMANDS`, prints.
+fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
+    match verb {
         "ls" => ls(self.place, args),
         "cd" => nothing(self.place.cd(args)),
         "zone" => nothing(self.place.go_to_zone(args)),
@@ -397,20 +409,20 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "mv" => mv(self.place, args),
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
-        "ps" => Ok(ps()),
         "run" => {
             let (program, line) = run_component(self.place, args)?
             self.program = Some(program)
             Ok([line])
         }
         "spawn" => spawn(self.place, args),
-        "stop" => stop(args),
         "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
-        _ => {
-            self.has_failed = true
-            Ok(["unknown command: {verb} (try help)"])
-        }
+        _ => self.unknown(verb),
     }
+}
+
+fn Shell.unknown(self, verb: Str) -> Result<List<Str>, Str> {
+    self.has_failed = true
+    Ok(["unknown command: {verb} (try help)"])
 }
 
 // A command that prints nothing if it worked.
@@ -534,4 +546,89 @@ test "every command in STORAGE_COMMANDS is one" {
 
 test "uptime is hours, minutes and seconds" {
     assert_eq(hours(u64(3_725_000_000_000)), "1:02:05")
+}
+
+fake Clock {
+    fn now() -> U64 { u64(3_725_000_000_000) }
+}
+
+// What `shell` shows for `typed` until it waits for a line.
+fn shown_for(shell: Shell, typed: Str) -> Result<Str, Str> {
+    let out = StrBuilder()
+    var shown = shell.typed(bytes(typed))?
+    out.push(shown.text)
+    while shown.doing == .Running {
+        shown = await shell.more()?
+        out.push(shown.text)
+    }
+    Ok(out.to_str())
+}
+
+test "a terminal's shell greets, echoes and prompts" {
+    let shell = Shells.open(true)?
+    assert_eq(await shown_for(shell, "")?, "Squire shell. Type help for the commands.\r\nFiles> ")
+    assert_eq(await shown_for(shell, "uptime\recho a\rec")?, "uptime\r\nup 1:02:05\r\nFiles> echo a\r\na\r\nFiles> ec")
+    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "^C\r\nFiles> ")
+    assert_eq(await shown_for(shell, "exit\r")?, "exit\r\n")
+    assert_eq(shell.doing(), .Over)
+}
+
+test "one without a terminal runs the lines it is given" {
+    let shell = Shells.open(false)?
+    let first = shell.enter("echo hi")?
+    assert_eq((first.text, first.doing), ("", .Running))
+    assert_eq(shell.enter("echo ho"), Err("the shell is not waiting for a line"))
+    let ended = shell.end_input()?
+    assert_eq(ended.doing, .Running)
+    let last = await shell.more()?
+    assert_eq((last.text, last.doing), ("hi\n", .Over))
+}
+
+test "a program's lines show as they come, and its end" {
+    let shell = Shells.open(false)?
+    assert_eq(await shown_for(shell, "write hi.wasm one two\nrun hi.wasm\necho after\n")?, [
+        "saved hi.wasm version 1", "started hi in 0 ms (no links)", "[hi] one", "[hi] two", "hi finished", "after", "",
+    ].join("\n"))
+    // Ctrl-C stops it.
+    let _ = shell.typed(bytes("run hi.wasm\n"))?
+    let _ = await shell.more()?
+    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "stopped hi-2\n")
+    assert_eq(shell.has_failed, true)
+}
+
+test "the REPL takes the lines until it is left" {
+    let shell = Shells.open(true)?
+    let _ = await shown_for(shell, "squire\r")?
+    assert_eq(await shown_for(shell, "x\r")?, "x\r\n1: x\r\nsq> ")
+    assert_eq(await shown_for(shell, "{{\r")?, "{{\r\n..> ")
+    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "^C\r\nsq> ")
+    assert_eq(await shown_for(shell, "{char(0x04)}")?, ":quit\r\nFiles> ")
+}
+
+test "each command does its own work" {
+    let shell = Shells.open(false)?
+    let _ = shell.typed(bytes(""))?
+    let hint = "nothing provides it"
+    for (line, lines) in [
+        ("random", ["random: no random numbers: {hint}"]),
+        ("fetch https://a.test/", ["fetch: no HTTP service: {hint}"]),
+        ("shutdown", []),
+        ("reboot", ["reboot: this machine cannot restart"]),
+        ("todo", ["nothing to do"]),
+        ("ps", ["NAME                     COMPONENT        "]),
+        ("mkdir a", []),
+        ("cd a", []),
+        ("write x hi", ["saved x version 1"]),
+        ("mv x y", []),
+        ("cat y", ["hi"]),
+        ("versions y", ["labels: private, yours", "v1            2 bytes  0123456789abcdef"]),
+        ("revert y 1", ["y version 2 is version 1 again"]),
+        ("rm y", []),
+        ("ls", []),
+        ("zone system", []),
+        ("spawn none", ["spawn: no file none"]),
+        ("squire make", ["squire: takes nothing (for the REPL), or build FILE.sq [OUT.wasm]"]),
+    ] {
+        assert_eq(await shell.run_line(line), lines)
+    }
 }

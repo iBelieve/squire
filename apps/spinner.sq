@@ -1,7 +1,8 @@
-// Spinner, written in Squire: a console app that loops forever and never
-// waits for anything. It reads the clock to report its progress once a
-// second. Two instances of it both make progress only because the timer
-// preempts them: compiled Squire code is preempted like any other.
+// Spinner, written in Squire: a console app that loops forever, or for as many
+// seconds as its first argument says, and never waits for anything. It reads
+// the clock to report its progress once a second. Two instances of it both
+// make progress only because the timer preempts them: compiled Squire code is
+// preempted like any other.
 
 use squire:clock/Clock
 
@@ -14,7 +15,17 @@ fn progress(seconds: U64, rounds: U64) -> Str {
     "{seconds} s: {rounds} rounds"
 }
 
-fn run(_args: List<Str>) -> Result<Nil, Str> {
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let last = match args.get(1) {
+        Some(word) => {
+            let count = word.parse_int()?
+            if count < 1 {
+                return Err("it can spin for 1 second or more, not {count}")
+            }
+            Some(u64(count))
+        }
+        None => None,
+    }
     var next = Clock.now() + second
     var seconds: U64 = 0
     var rounds: U64 = 0
@@ -24,6 +35,27 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
             seconds += 1
             next += second
             print(progress(seconds, rounds))
+            if Some(seconds) == last {
+                return Ok(nil)
+            }
         }
     }
+}
+
+fake Clock {
+    var looks: U64 = 0
+
+    // Half a second goes by between looks.
+    fn now() -> U64 {
+        looks += 1
+        looks * 500_000_000
+    }
+}
+
+test "it spins for as long as it is asked to" {
+    run(["spinner", "2"])?
+    // One as it starts, and two in each second.
+    assert_eq(looks, 5)
+    assert(run(["spinner", "0"]) is Err(_), "it takes a second at least")
+    assert(run(["spinner", "-1"]) is Err(_), "it takes a second at least")
 }
