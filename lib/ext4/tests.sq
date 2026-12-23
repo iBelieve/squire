@@ -538,6 +538,17 @@ test "a journal that Linux left is replayed" {
     assert_eq(left.disk.data.u32_le(START + 0x60) & 0x4, 0)
 }
 
+test "after a crash, what is free is counted again" {
+    let left = left_by_linux()?
+    let before = free_on(left.disk)
+    // Linux leaves the superblock's counts as they were when it began.
+    left.disk.data.set_le(START + 0xc, u32(BLOCKS))
+    left.disk.data.set_le(START + 0x10, u32(1))
+    let _ = Volume.open_to_write(left.disk)?
+    assert_eq(free_on(left.disk), before)
+    assert_eq(left.disk.data.u32_le(START + 0x60) & 0x4, 0)
+}
+
 test "a journal whose checksums are wrong is not replayed" {
     let repair = "the file system's journal is damaged: let e2fsck repair it"
     // Its tags, and then the block after them.

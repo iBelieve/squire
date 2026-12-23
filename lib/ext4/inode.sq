@@ -129,11 +129,12 @@ pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
 }
 
 /// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
-/// and, if it has them, checksums that go on from `seed`.
-pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None) -> Result<Inode, Str> {
+/// and, if it has them, checksums that go on from `seed`. Only one that is
+/// `nameless` can have no links.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None, nameless: Bool = false) -> Result<Inode, Str> {
     let base = Base.from_bytes(raw, 0)?
     let mode = int(base.mode)
-    if base.links == 0 || mode == 0 {
+    if base.links == 0 && !nameless || mode == 0 {
         return Err("the file system is damaged: inode {number} is used, but is free")
     }
     let size = u64(base.size_low) | u64(base.size_high) << 32
