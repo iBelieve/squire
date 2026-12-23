@@ -17,8 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern, Piece,
-    Share, StmtKind, Target, UnOp, changes_late, shares_late,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern,
+    Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late,
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
