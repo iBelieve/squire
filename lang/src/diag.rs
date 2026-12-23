@@ -349,16 +349,42 @@ static CODES: &[Code] = &[
                   same while the program runs. What another component calls (run, an export) cannot have\n\
                   requires, nor can a trait's methods: ask inside those.\n\n\
                   use optional squire:clock/Clock\n\
-                  fn stamp() -> Str requires Clock { \"at {Clock.now()}\" }\n\
+                  fn stamp() -> Str requires available Clock { \"at {Clock.now()}\" }\n\
                   fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
         patterns: &[
             "which may be missing",
             "which it requires and which may be missing",
             "a use optional line names",
-            "cannot have requires",
+            "cannot have requires: ask inside",
             "have requires:",
-            "but nothing in it needs that: leave requires",
+            "but nothing in it needs that: leave requires available",
             "so it is for where that is known",
+        ],
+    },
+    Code {
+        name: "contract",
+        title: "a requires or an ensures that cannot be checked",
+        explain: "requires says what is true whenever a function is called, and ensures what is true\n\
+                  whenever it returns: result is what it gives, and old(x) is what x was when it was\n\
+                  called. Both are checked each time it runs. Their conditions only look at values: what\n\
+                  they call changes nothing, prints nothing and does not wait (the REPL shows whether\n\
+                  a function is pure: type its name). An\n\
+                  ensures can be of one kind of result: ensures Some(i) => i < xs.len() says nothing of None. An\n\
+                  old value is a plain one, not an object, which is the same one at the end. What anyone\n\
+                  can call (an export, a trait's method) and what runs by itself (drop) cannot have\n\
+                  requires: those check what they get, and give an Err or a None.\n\n\
+                  fn Account.take(self, n: Int) -> Int\n    \
+                  requires n > 0 && n <= self.balance\n    \
+                  ensures self.balance == old(self.balance) - n\n\
+                  { ... }",
+        patterns: &[
+            "a contract only looks at values",
+            "at the end, with its changes: take the old value",
+            "so it cannot use",
+            "cannot have ensures",
+            "cannot have requires: check inside",
+            "cannot have requires: no call",
+            "a contract's condition",
         ],
     },
     Code {
@@ -397,6 +423,30 @@ static CODES: &[Code] = &[
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",
         patterns: &["code lines; a repeat may have at most"],
+    },
+    Code {
+        name: "risky-code",
+        title: "a complex function with too few tests",
+        explain: "squire test gives each function a CRAP score, from how complex it is and how much of it the\n\
+                  tests reach: complexity² × (1 − coverage)³ + complexity. 30 or more is an error. The\n\
+                  complexity is 1, and 1 more for each if, while, for, if let and let ... else, each arm and\n\
+                  guard of a match, and each &&, || and ?. The coverage is the part of the ways these can go\n\
+                  that some test takes. So with no tests a function may have a complexity of 4, and with\n\
+                  every way tested, 29. Test the ways the message names, or split the function. The limit\n\
+                  is fixed: squire health shows the scores below it.\n\n\
+                  test \"a sign is no digit\" { assert_eq(parse(\"-\"), Err(\"no digits\")) }",
+        patterns: &["has a CRAP score of"],
+    },
+    Code {
+        name: "untested-export",
+        title: "a function other components can call, but no test does",
+        explain: "Every function that a component offers others, in a provide block or for its world (run), has\n\
+                  to be called by a test of the file or package, itself or through another function: its\n\
+                  callers cannot see its code, so what it promises them must be checked. If it calls other\n\
+                  components, a fake stands in for them.\n\n\
+                  provide Todos { fn all() -> Result<List<Item>, Str> { Ok(list(items)) } }\n\
+                  test \"there is nothing to do at first\" { assert_eq(Todos.all()?, []) }",
+        patterns: &["which other components can call: write a test"],
     },
     Code {
         name: "private-item",
@@ -1063,7 +1113,15 @@ mod tests {
                 "duplicate-code",
             ),
             (
-                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function that requires Clock",
+                "parse has a CRAP score of 42.0, and it must be below 30: its complexity is 6, and tests take 0 of the 10 ways it can go: test more of it",
+                "risky-code",
+            ),
+            (
+                "no test calls Todos.add, which other components can call: write a test that does",
+                "untested-export",
+            ),
+            (
+                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function with requires available Clock",
                 "optional-interface",
             ),
             ("anything new", "type"),

@@ -372,3 +372,31 @@ test "tables without rowids have the primary key first" {
     }
     assert_eq(places_of("CREATE TABLE t(a,b, PRIMARY KEY(b, b COLLATE nocase)) WITHOUT ROWID")?, [("a", 2), ("b", 0)])
 }
+
+test "values for rows from before a column" {
+    for (column, value) in [
+        ("a DEFAULT 5", Value.Integer(5)),
+        ("a DEFAULT +5", .Integer(5)),
+        ("a DEFAULT -1.5", .Real(-1.5)),
+        ("a DEFAULT -'x'", .Integer(0)),
+        ("a DEFAULT -NULL", .Null),
+        ("a DEFAULT -9223372036854775808", .Integer(LEAST)),
+        ("a DEFAULT (-(-9223372036854775808))", .Real(9223372036854775808.0)),
+        ("a DEFAULT true", .Integer(1)),
+        ("a DEFAULT FALSE", .Integer(0)),
+        ("a DEFAULT \"true\"", .Text("true")),
+        ("a DEFAULT word", .Text("word")),
+        ("a DEFAULT (CAST('7x' AS INT))", .Integer(7)),
+        ("a DEFAULT (CAST(x'ff' AS TEXT))", .Null),
+        ("a DEFAULT (-CAST(x'ff' AS TEXT))", .Null),
+        ("a DEFAULT (1 + 1)", .Null),
+        ("a DEFAULT (SELECT 1)", .Null),
+        ("a DEFAULT CURRENT_TIME", .Null),
+        ("a TEXT DEFAULT 99999999999999999999", .Text("99999999999999999999")),
+        ("a TEXT DEFAULT (-99999999999999999999)", .Text("-99999999999999999999")),
+        ("a TEXT DEFAULT 1.50", .Text("1.5")),
+    ] {
+        assert_eq((column, parse_table("CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
+    }
+    assert(parse_table("CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
+}

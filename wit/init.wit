@@ -6,7 +6,7 @@ package squire:init@0.1.0;
 /// got through a link that init made.
 interface kernel {
   /// The text of the file `path` in the boot image, such as
-  /// `system/boot.graph`.
+  /// `system/boot.sqd`.
   read: func(path: string) -> result<string, string>;
 
   /// A component, compiled on the device.

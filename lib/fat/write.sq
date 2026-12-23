@@ -300,13 +300,19 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
         return Err(why)
     }
     if let Some(slots) = inside {
-        if has_parent(slots) {
-            let parent = Slot.from_bytes(slots.raw(1), 0)?.at(to.folder.cluster)
-            self.put_slots(slots, 1, parent.to_bytes())?
-        }
+        self.put_parent(slots, to.folder)?
     }
     self.leave(folder: from.folder, entry)?
     self.set_in_order(true)
+}
+
+/// Say in the folder with `slots` that it is in `folder` now.
+fn Volume<D>.put_parent(self, slots: Slots, folder: Entry) -> Result<Nil, Str> {
+    if !has_parent(slots) {
+        return Ok(nil)
+    }
+    let parent = Slot.from_bytes(slots.raw(1), 0)?.at(folder.cluster)
+    self.put_slots(slots, 1, parent.to_bytes())
 }
 
 /// Say on the disk whether the volume is in order.

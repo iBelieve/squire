@@ -62,6 +62,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## Language
 
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
+- Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
+- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Use contracts in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give lists `sort_by`.
@@ -83,6 +87,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Read data files with `from_sqd` in the REPL, too. Only files and packages can.
+- Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
+- Keep functions that only tests use apart from the program's own. They are part of the component's code now.
+- Add `example` lines, and count one as the test that an export needs.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
