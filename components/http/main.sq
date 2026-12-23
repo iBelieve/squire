@@ -530,7 +530,7 @@ test "each method's function sends that method, the body and the headers" {
 
 test "headers can come from the library" {
     answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
-    let response = await Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
+    let response = await Http.post("https://example.com/", bytes(r"{}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
     assert_eq(response.status, u16(204))
     assert(requests.contains("Content-Type: application/json\r\nX-Two: 2\r\n"), requests)
 }
@@ -586,8 +586,7 @@ test "with no answer, the error is the write's" {
 }
 
 test "a server that never finishes is cut off" {
-    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"]
-    for _ in 0..100 { answers.push("x") }
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"] + ["x"].repeat(100)
     tick = u64(1_000_000_000)
     match await Http.get("https://example.com/") {
         Ok(_) => assert(false, "it never finished"),
@@ -598,8 +597,7 @@ test "a server that never finishes is cut off" {
 }
 
 test "a server that sends anything but the body is cut off too" {
-    answers = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"]
-    for _ in 0..100 { answers.push("0") }
+    answers = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"] + ["0"].repeat(100)
     tick = u64(1_000_000_000)
     match await Http.get("https://example.com/") {
         Ok(_) => assert(false, "it never finished"),

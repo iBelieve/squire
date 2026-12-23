@@ -13,6 +13,8 @@ print(s.starts_with("hé"), s.starts_with(""), s.ends_with("rld"), s.ends_with("
 print("[" + "  a b \n".trim() + "]", "[" + " x ".trim_start() + "]", "[" + " x ".trim_end() + "]", "[" + " \t\r\n".trim() + "]")
 print("a\r\nb\n\nc\n".lines(), "".lines(), "x".lines(), "\n".lines(), "a\r".lines())
 print("a-b-c".replace(from: "-", to: "--"), "aaa".replace(from: "aa", to: "b"), "héllo".replace(from: "é", to: "e"), "x".replace(from: "y", to: "z"))
+// Raw strings: everything in one stands for itself.
+print(r"\d{4}\", r#"say "hi" {{1}}"#, r##"a"#b"##, "{r"}\".byte_len()} {r#""}"#}", r"".byte_len(), match "\\n" { r"\n" => "same", _ => "not" })
 print("42".parse_int(), "-9223372036854775808".parse_int(), "9223372036854775807".parse_int(), "+7".parse_int(), "007".parse_int())
 print("9223372036854775808".parse_int(), "-9223372036854775809".parse_int(), "".parse_int(), "-".parse_int(), " 1".parse_int(), "12a".parse_int(), "1_000".parse_int())
 let b = StrBuilder()
