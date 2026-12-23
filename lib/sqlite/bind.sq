@@ -205,7 +205,7 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
         None => "no such column: {name}",
     }
     if let Some(t) = table {
-        if self.name == "" || !same_name(t, self.name) {
+        if !same_name(t, self.name) {
             return Err(missing)
         }
     }

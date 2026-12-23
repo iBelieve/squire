@@ -352,8 +352,9 @@ test "features this cannot read are named" {
     )
 }
 
-test "a superblock whose numbers do not fit is refused" {
-    let good = Superblock {
+/// The superblock of a disk with two groups.
+fn small() -> Superblock {
+    Superblock {
         block_size: 1024,
         blocks: 9000,
         first_block: 1,
@@ -372,6 +373,10 @@ test "a superblock whose numbers do not fit is refused" {
         spare_blocks: 0,
         copies: .InAll,
     }
+}
+
+test "a superblock whose numbers do not fit is refused" {
+    let good = small()
     let disk = 9000 * 1024
     assert_eq(good.groups(), 2)
     assert_eq(good.check(disk), Ok(nil))
@@ -390,10 +395,31 @@ test "a superblock whose numbers do not fit is refused" {
 
 test "groups with a copy of the superblock" {
     assert_eq((1..130).iter().filter(fn(n) { is_power(n: n, base: 3) || is_power(n: n, base: 5) }).to_list(), [1, 3, 5, 9, 25, 27, 81, 125])
+    let with_copy = fn(copies: Copies) {
+        let layout = Superblock { copies, ..small() }
+        (0..10).iter().filter(fn(n) { layout.has_copy(n) }).to_list()
+    }
+    assert_eq(with_copy(.InAll).len(), 10)
+    assert_eq(with_copy(.InPowers), [0, 1, 3, 5, 7, 9])
+    assert_eq(with_copy(.InTwo { a: 1, b: 8 }), [0, 1, 8])
 }
 
 test "a label ends at its first zero" {
     assert_eq(label(bytes("squire") + bytes(10)), "squire")
     assert_eq(label(bytes("sixteen letters!")), "sixteen letters!")
     assert_eq(label(bytes([u8(0xff)])), "")
+}
+
+test "features that have to be known to write are refused" {
+    let good = OnDisk { compat: JOURNAL, journal: 8, read_only: LARGE_FILES, incompat: 0, state: 1, orphans: 0, ..OnDisk.from_bytes(bytes(SIZE), 0)? }
+    assert_eq(good.check_writable(), Ok(nil))
+    for bad in [
+        OnDisk { journal: 0, ..good },
+        OnDisk { read_only: LARGE_FILES | 0x4, ..good },
+        OnDisk { read_only: 0, ..good },
+        OnDisk { state: ERRORS, ..good },
+        OnDisk { orphans: 11, ..good },
+    ] {
+        assert(bad.check_writable() is Err(_), "it could be written to")
+    }
 }
