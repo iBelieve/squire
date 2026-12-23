@@ -137,7 +137,7 @@ impl FnGen {
 
     /// An array of type `array`, of `len` items, copied from `bytes` in the
     /// program's data.
-    fn data(&mut self, c: &mut Compiler, bytes: &[u8], array: u32, len: usize) {
+    pub(super) fn data(&mut self, c: &mut Compiler, bytes: &[u8], array: u32, len: usize) {
         let (_, at, _) = c.m.text(bytes);
         self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(len as i32));
@@ -146,6 +146,28 @@ impl FnGen {
             array_data_index: rt::count::datas,
         });
     }
+}
+
+/// The items of a list literal, `[1, 2, 3]`, as its array holds them, if
+/// each is a number literal: such a list is copied from the program's
+/// data in one go, rather than made item by item.
+pub(super) fn literal_numbers(items: &[At<Expr>], item: &Ty) -> Option<Vec<u8>> {
+    let values: Option<Vec<Value>> = items
+        .iter()
+        .map(|e| match &e.node {
+            Expr::Int(n, _) => Some(Value::Int(ints::repr(*n))),
+            Expr::Unary(UnOp::Neg, inner) => match &inner.node {
+                Expr::Int(n, _) => Some(Value::Int(ints::repr(-*n))),
+                Expr::Float(x) => Some(Value::Float(-*x)),
+                _ => None,
+            },
+            Expr::Float(x) => Some(Value::Float(*x)),
+            Expr::Char(ch, _) if matches!(item, Ty::Char) => Some(Value::Char(*ch)),
+            Expr::Char(ch, _) => Some(Value::Int(*ch as i64)),
+            _ => None,
+        })
+        .collect();
+    numbers(&values?, item)
 }
 
 /// The items of a list of numbers, as its array holds them (little-endian),

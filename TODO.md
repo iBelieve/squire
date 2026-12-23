@@ -89,6 +89,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
 - Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
 - Reflection on types and `comptime` parameters (step 2 of the comptime design), once the type checker is in Squire.
+- Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.

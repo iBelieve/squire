@@ -1799,7 +1799,14 @@ impl FnGen {
                     return Err("a list of a type that is not a list".into());
                 };
                 self.emit(I::I32Const(items.len() as i32));
-                if items.is_empty() {
+                let numbers = match &ty {
+                    Ty::List(item_ty) if items.len() > 1 => constant::literal_numbers(items, item_ty),
+                    _ => None,
+                };
+                if let Some(bytes) = numbers {
+                    note(|| "expr list of number literals".into());
+                    self.data(c, &bytes, array, items.len());
+                } else if items.is_empty() {
                     self.emit(I::I32Const(4));
                     self.emit(I::ArrayNewDefault(array));
                 } else {

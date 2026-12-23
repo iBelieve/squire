@@ -106,6 +106,7 @@ pub const FORMS: &[&str] = &[
     "expr Char for a U8",
     "expr Str",
     "expr list",
+    "expr list of number literals",
     "expr name",
     "expr unary",
     "expr await",
