@@ -1,4 +1,4 @@
-// The store: the one component that holds the disk. It serves folders, files
+// The store: the one component that holds Squire's partition of the disk. It serves folders, files
 // and the compile cache (system/storage.sq).
 //
 // The disk is ext4 (lib/ext4), so that independent judges can check every

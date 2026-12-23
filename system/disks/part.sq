@@ -1,0 +1,80 @@
+// Which partition of a disk is Squire's.
+use disk/{Disk, Part, SECTOR, SQUIRE, crc32, partitions}
+
+/// The partition of `disk` that is Squire's own. The others can be
+/// somebody's files, so this is one that says it is Squire's, never one that
+/// only looks unused, and an error if there is none or there are two.
+pub fn squire_part<D: Disk>(disk: D) -> Result<Part<D>, Str> {
+    let all = partitions(disk)?
+    let squire = all.iter().filter(fn(one) { one.kind == .Gpt(SQUIRE) }).to_list()
+    match squire.len() {
+        0 => Err("the disk has no partition for Squire's files"),
+        1 => Ok(Part(disk, squire[0])),
+        _ => Err("the disk has {squire.len()} partitions for Squire's files, and only one can be used"),
+    }
+}
+
+/// A disk of 1000 sectors that only has its first three.
+record Small { first: Bytes }
+
+impl Disk for Small {
+    fn sectors(self) -> Result<Int, Str> { Ok(1000) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        assert(sector + count <= 3, "it read past the table")
+        Ok(self.first[sector * SECTOR..(sector + count) * SECTOR])
+    }
+}
+
+/// A disk with a partition of 100 sectors for other files, from sector 100
+/// on, and `count` more of as many for Squire.
+fn example(count: Int) -> Small {
+    // The kinds as a table has them, where the first three parts of a GUID
+    // have the lowest byte first: files on Windows and macOS, and SQUIRE.
+    let files = [0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7]
+    let squire = [0x0c, 0x20, 0xb8, 0xc4, 0xdc, 0x20, 0xb0, 0x4d, 0x95, 0xa6, 0x5f, 0x16, 0x76, 0x20, 0x73, 0xe8]
+    var entries = bytes(4 * 128)
+    for i in 0..count + 1 {
+        entries.set_bytes(128 * i, bytes((if i == 0 { files } else { squire }).iter().map(u8).to_list()))
+        entries.set_le(128 * i + 32, u64(100 + 100 * i))
+        entries.set_le(128 * i + 40, u64(199 + 100 * i))
+    }
+    var first = bytes(3 * SECTOR)
+    first[450] = u8(0xee)
+    first[454] = u8(1)
+    first[458] = u8(0xff)
+    first[510] = u8(0x55)
+    first[511] = u8(0xaa)
+    var header = bytes(92)
+    header.set_bytes(0, bytes("EFI PART"))
+    header.set_le(8, u32(0x10000))
+    header.set_le(12, u32(92))
+    header.set_le(24, u64(1))
+    header.set_le(40, u64(3))
+    header.set_le(48, u64(999))
+    header.set_le(72, u64(2))
+    header.set_le(80, u32(4))
+    header.set_le(84, u32(128))
+    header.set_le(88, crc32(entries))
+    header.set_le(16, crc32(header))
+    first.set_bytes(SECTOR, header)
+    first.set_bytes(2 * SECTOR, entries)
+    Small { first: first }
+}
+
+test "Squire's partition is found by its kind" {
+    assert_eq(squire_part(example(1))?.sectors()?, 100)
+}
+
+test "without exactly one, the disk is left alone" {
+    for (disk, why) in [
+        (example(0), "the disk has no partition for Squire's files"),
+        (example(2), "the disk has 2 partitions for Squire's files, and only one can be used"),
+        (Small { first: bytes(3 * SECTOR) }, "the disk has no partition table"),
+    ] {
+        match squire_part(disk) {
+            Ok(_) => assert(false, why),
+            Err(e) => assert_eq(e, why),
+        }
+    }
+}

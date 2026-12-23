@@ -11,9 +11,13 @@ instance virtio-blk = virtio-blk restart
     console <- kernel
     device <- kernel virtio-blk
 
+component disks = services/storage/disks.wasm
+instance disks = disks restart
+    block-device <- virtio-blk
+
 component store = services/storage/store.wasm
 instance store = store restart
-    block-device <- virtio-blk
+    block-device <- disks
     console <- kernel
     wall-clock <- kernel
 keep-compiled store

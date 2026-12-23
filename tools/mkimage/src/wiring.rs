@@ -35,7 +35,9 @@
 //! 1. The kernel: the console and the clocks for anyone, a device only for
 //!    a driver (its import says which, by ID), and the launcher and the
 //!    machine's power only for a service they are given to.
-//! 2. Another component of the same service, except for a driver.
+//! 2. Another component of the same service, except for a driver. One that
+//!    is not a driver goes before a driver that exports the same: it stands
+//!    between the driver and the others, as `disks` does.
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
 //!
@@ -788,9 +790,14 @@ impl<'a> Linker<'a> {
 
         let own = &self.services[place.service];
         if !component.driver {
-            let inside: Vec<usize> = (0..own.components.len())
+            let mut inside: Vec<usize> = (0..own.components.len())
                 .filter(|&c| c != place.component && own.components[c].exports.iter().any(|e| e == interface))
                 .collect();
+            if inside.iter().any(|&c| !own.components[c].driver) {
+                // Unless this one stands there itself.
+                let between = component.exports.iter().any(|e| e == interface);
+                inside.retain(|&c| own.components[c].driver == between);
+            }
             match *inside.as_slice() {
                 [] => {}
                 [component] => {
@@ -1028,6 +1035,42 @@ instance shell = shell
     files <- store
     launcher <- kernel
     zones <- store
+spawn shell
+"
+        );
+    }
+
+    /// A component that serves what a driver does, by using the driver,
+    /// stands between it and the rest of the service.
+    #[test]
+    fn a_component_can_stand_before_a_driver() {
+        let storage = service(
+            "storage",
+            "provide Files",
+            vec![
+                component("storage/store", &[BLOCK], &[FILES]),
+                component("storage/disks", &[BLOCK], &[BLOCK]),
+                component("storage/drivers/virtio-blk", &[DISK], &[BLOCK]),
+            ],
+        );
+        assert_eq!(
+            graph(&[storage, app("shell", &[FILES])], "start shell").unwrap(),
+            "
+component virtio-blk = services/storage/drivers/virtio-blk.wasm
+instance virtio-blk = virtio-blk restart
+    device <- kernel virtio-blk
+
+component disks = services/storage/disks.wasm
+instance disks = disks restart
+    block-device <- virtio-blk
+
+component store = services/storage/store.wasm
+instance store = store restart
+    block-device <- disks
+
+component shell = services/shell/shell.wasm
+instance shell = shell
+    files <- store
 spawn shell
 "
         );
