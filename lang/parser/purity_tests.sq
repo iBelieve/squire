@@ -72,6 +72,8 @@ test "code that works out its result is pure" {
         (r"fn f(xs: List<Int>) -> Int { var n = 0; let add = fn(x) { n += x }; for x in xs { add(x) }; n }", "is pure"),
         (r"fn f(b: Bytes) -> Bytes { var c = bytes(b); c[0] = 1; c }", "is pure"),
         (r"fn f(own xs: List<Int>) -> List<Int> { xs.push(1); let _ = xs.pop(); xs }", "is pure"),
+        (r"record P { n: Int }; fn P.loud(p: P) -> Int { print(p.n); p.n }; fn f(p: Option<P>) -> Option<Int> { apply(p, P.loud) }; fn apply(p: Option<P>, g: fn(P) -> Int) -> Option<Int> { match p { Some(q) => Some(await g(q)), None => None } }", "calls P.loud, which prints"),
+        (r"record P { n: Int }; fn P.next(p: P) -> Int { p.n + 1 }; fn f(p: P) -> Int { (P.next)(p) }", "is pure"),
         (r"fn f(own xs: List<Int>) -> List<Int> { xs.push(1); let _ = xs.pop_first(); xs }", "is pure"),
         (r"fn f() -> Int { let _g = fn(x: Int) { print(x); 1 }; 2 }", "is pure"),
         (r"fn f(a: Option<Int>) -> Option<Int> { let n = a?; let Some(m) = a else { return None }; Some(n + m) }", "is pure"),

@@ -560,7 +560,9 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
 fn names_iter(te: &TypeExpr) -> bool {
     match te {
         TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names_iter),
-        TypeExpr::Fn(params, ret) => params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter),
+        TypeExpr::Fn(params, ret, _) => {
+            params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter)
+        }
         TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
     }
 }
