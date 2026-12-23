@@ -6,12 +6,12 @@
 // can change, or be committed, until `Volume.abort` takes all changes since
 // the last commit back.
 use @/attributes/{Attribute, check_attribute, files_of, laid_out, with_one_less}
-use @/directory/{add, check_name, first_block, next_block, remove}
+use @/directory/{add, check_name, first_block, next_block, remove, with_parent}
 use @/extents/{Piece, ROOT_SIZE, Tree, empty_root}
 use @/inode/{Base, INDEXED, Inode, Kind, new_inode, stamp}
 use @/journal/{Journal, MAX_JOURNAL}
 use @/superblock/Superblock
-use @/volume/{Volume, volume}
+use @/volume/{ROOT, Volume, volume}
 
 /// The most links a file has, and folders a folder: more are counted as 1,
 /// for "many".
@@ -145,9 +145,11 @@ pub fn Volume<D>.remove(self, folder: Inode, name: Str) -> Result<Nil, Str> {
 }
 
 /// Give what `folder` calls `name` the name `new_name` in `to` instead,
-/// where nothing can have it. A folder has to stay in the same one.
-pub fn Volume<D>.rename(self, folder: Inode, name: Str, to: Inode, new_name: Str) -> Result<Nil, Str> {
-    self.changed(self.move_to(folder, name, to, new_name))
+/// which nothing can have. Unless `replace`: then a file takes the place of a
+/// file there, and a folder that of an empty one. Nothing happens if both are
+/// names of the same file.
+pub fn Volume<D>.rename(self, folder: Inode, name: Str, to: Inode, new_name: Str, replace: Bool = false) -> Result<Nil, Str> {
+    self.changed(self.move_to(folder, name, to, new_name, replace))
 }
 
 /// Give `file` the extended attribute `name`, or change it.
@@ -354,11 +356,15 @@ fn Volume<D>.add_links(self, inode: Inode, more: Int) -> Result<Nil, Str> {
     self.put_base(inode.number, Base { links: u16(after), ..base }, false)
 }
 
+fn taken<T>(name: Str) -> Result<T, Str> {
+    Err("there is something named '{name}' already")
+}
+
 /// Put the name `name` for inode `number` in `folder`.
 fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
     check_name(name)?
-    if self.lookup(folder, name)? != None {
-        return Err("there is something named '{name}' already")
+    if self.lookup(folder, name)? is Some(_) {
+        return taken(name)
     }
     let wanted = bytes(name)
     var next = 0
@@ -455,14 +461,68 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
     self.give_inode(inode.number, inode.kind == .Folder)
 }
 
-fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str) -> Result<Nil, Str> {
+fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str, replace: Bool) -> Result<Nil, Str> {
     let from = self.now_of_kind(folder, .Folder)?
+    let target = self.now_of_kind(to, .Folder)?
     let inode = self.named(from, name)?
-    if inode.kind == .Folder && to.number != from.number {
-        return Err("a folder cannot move to another one yet")
+    check_name(new_name)?
+    let moves = inode.kind == .Folder && target.number != from.number
+    if moves && self.is_in(folder: target, outer: inode)? {
+        return Err("a folder cannot move into itself")
     }
-    self.enter(self.now_of_kind(to, .Folder)?, new_name, inode.number, inode.kind)?
-    self.leave(self.now_of_kind(from, .Folder)?, name)
+    if let Some(old) = self.lookup(target, new_name)? {
+        if old.number == inode.number {
+            return Ok(nil)
+        }
+        if !replace {
+            return taken(new_name)
+        }
+        if old.kind == .Folder && inode.kind != .Folder {
+            return Err("there is a folder named '{new_name}' already")
+        }
+        if old.kind != .Folder && inode.kind == .Folder {
+            return Err("there is something named '{new_name}' already, which is not a folder")
+        }
+        self.unlink(target, new_name)?
+    }
+    self.enter(self.now_of_kind(target, .Folder)?, new_name, inode.number, inode.kind)?
+    self.leave(self.now_of_kind(from, .Folder)?, name)?
+    if moves {
+        self.put_parent(folder: inode, parent: target)?
+        self.add_links(from, -1)?
+        self.add_links(target, 1)?
+    }
+    Ok(nil)
+}
+
+/// Whether `folder` is `outer`, or in it.
+fn Volume<D>.is_in(self, folder: Inode, outer: Inode) -> Result<Bool, Str> {
+    var seen = Set()
+    var here = folder
+    while here.number != outer.number {
+        if here.number == ROOT {
+            return Ok(false)
+        }
+        if seen.contains(here.number) {
+            return Err("the file system is damaged: a folder is in itself")
+        }
+        seen.insert(here.number)
+        let Some(parent) = self.lookup(here, "..")? else {
+            return Err("the file system is damaged: a folder is in no other")
+        }
+        here = parent
+    }
+    Ok(true)
+}
+
+/// Make `parent` the folder that `folder` says it is in.
+fn Volume<D>.put_parent(self, folder: Inode, parent: Inode) -> Result<Nil, Str> {
+    let Some(first) = self.run(folder, 0)?.start else {
+        return Err("the file system is damaged: a folder has no first block")
+    }
+    self.blocks.put(first, with_parent(block: bytes(self.blocks.block(first)?), parent.number)?)
+    // What is in the folder did not change, but where it is did.
+    self.put_base(folder.number, self.base(folder.number)?, false)
 }
 
 fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) -> Result<Nil, Str> {

@@ -43,6 +43,11 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// The first item, or None if there are none.
+fn List<T>.first(self) -> Option<T> {
+    self.get(0)
+}
+
 // The last item, or None if there are none.
 fn List<T>.last(self) -> Option<T> {
     self.get(self.len() - 1)
@@ -602,17 +607,6 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
 
 // Result.
 
-fn Result<T, E>.is_ok(self) -> Bool {
-    match self {
-        Ok(_) => true
-        Err(_) => false
-    }
-}
-
-fn Result<T, E>.is_err(self) -> Bool {
-    !self.is_ok()
-}
-
 // The result with its error, if it has one, changed by f:
 //
 //     let n = text.parse_int().map_err(fn(e) { "line {line}: {e}" })?
@@ -782,10 +776,7 @@ fn Str.find(self, part: Str) -> Option<Int> {
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    match self.byte_find(part) {
-        Some(_) => true
-        None => false
-    }
+    self.byte_find(part) is Some(_)
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

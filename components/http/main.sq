@@ -507,7 +507,7 @@ test "headers can come from the library" {
 
 test "a bad request goes nowhere" {
     for url in ["http://example.com/", "example.com", "https://"] {
-        assert((await Http.get(url)).is_err(), "{url} is no https address")
+        assert(await Http.get(url) is Err(_), "{url} is no https address")
     }
     assert_eq(called.len(), 0)
 }

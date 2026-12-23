@@ -155,6 +155,17 @@ pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str>
     Ok(None)
 }
 
+/// `block`, a folder's first, with `parent` as the folder it is in.
+pub fn with_parent(own block: Bytes, parent: Int) -> Result<Bytes, Str> {
+    // `..` comes second, after the folder itself.
+    let here = place(block, place(block, 0)?.end)?
+    if here.head.inode == 0 || here.name(block) != bytes("..") {
+        return damaged()
+    }
+    Head { inode: u32(parent), ..here.head }.write_to(block, here.name_at - Head.size())
+    Ok(block)
+}
+
 /// The first block, of `size` bytes, of the new folder `inode` in the folder
 /// `parent`.
 pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes
@@ -255,12 +266,21 @@ test "entries go where there is room, and leave it to the one before them" {
     let less = remove(block: bytes(two), name: bytes("abcde"))?.unwrap_or(bytes(0))
     assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: .Folder }])
     assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
-    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? != None, "the room is free again")
+    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? is Some(_), "the room is free again")
     // The first entry has none before it.
     var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))?.unwrap_or(bytes(0))
     assert_eq(entries(alone)?, [])
     let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, .File)?
     assert_eq(again, None)
+}
+
+test "a folder's first block says what it is in" {
+    let block = first_block(inode: 12, parent: 2, size: 64)
+    let moved = with_parent(block: bytes(block), 20)?
+    assert_eq(moved, first_block(inode: 12, parent: 20, size: 64))
+    let damaged = Err("the file system is damaged: a folder's entries make no sense")
+    assert_eq(with_parent(block: next_block(bytes("x"), 15, .File, 64), 20), damaged)
+    assert_eq(with_parent(block: entry(12, ".", length: 12, code: 2) + entry(0, "..", length: 52, code: 2), 20), damaged)
 }
 
 test "what cannot be a name" {

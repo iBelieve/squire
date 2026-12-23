@@ -414,8 +414,8 @@ mod tests {
 
     #[test]
     fn a_test_has_no_other_components() {
-        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
-        let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
+        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert(run([]) is Ok(_), \"it runs\") }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
+        let source = source.replace("assert(run([]) is Ok(_), \"it runs\")", "run([])?");
         let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         assert_eq!(
             run(Source::from(source.as_str())),

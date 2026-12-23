@@ -22,7 +22,7 @@ fn path_of(saved: Saved) -> Str {
 pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str>
     requires saved.size == data.len()
 {
-    if store.find(path_of(saved))? != None {
+    if store.find(path_of(saved))? is Some(_) {
         return Ok(nil)
     }
     store.make_folders(folder_of(saved))?
@@ -115,7 +115,7 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
 /// change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
     let saved = Saved { hash: self.hasher.finish().hex(), size: self.size }
-    if store.find(path_of(saved))? != None {
+    if store.find(path_of(saved))? is Some(_) {
         store.volume.remove(store.inode(TMP)?, self.name)?
     } else {
         store.make_folders(folder_of(saved))?
@@ -135,9 +135,9 @@ pub fn Draft.discard<D: Disk>(self, store: Store<D>) -> Nil {
 /// the disk fails.
 fn remove_draft<D: Disk>(store: Store<D>, name: Str) -> Nil {
     let removed = store.change(fn() {
-        if store.find("{TMP}/{name}")? == None { Ok(nil) } else { store.volume.remove(store.inode(TMP)?, name) }
+        if store.find("{TMP}/{name}")? is None { Ok(nil) } else { store.volume.remove(store.inode(TMP)?, name) }
     })
-    if removed.is_err() {
+    if removed is Err(_) {
         store.leftovers.push(name)
     }
 }

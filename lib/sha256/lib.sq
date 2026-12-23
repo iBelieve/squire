@@ -45,8 +45,6 @@ pub class Hasher {
     var rest: Bytes,
     /// How many bytes came in all.
     var length: Int,
-    /// A block's words, and those made of them, for its 64 rounds.
-    var words: List<U32>,
 }
 
 record State be {
@@ -73,7 +71,7 @@ pub fn Hasher.new() -> Hasher {
         g: 0x1f83_d9ab,
         h: 0x5be0_cd19,
     }
-    Hasher { state: start, rest: bytes(0), length: 0, words: list(ROUNDS) }
+    Hasher { state: start, rest: bytes(0), length: 0 }
 }
 
 /// Hash `data` too, after what came before.
@@ -112,20 +110,17 @@ pub fn Hasher.finish(self) -> Bytes
 }
 
 /// Hash the block at `at` in `data`.
+///
+/// The words and the state are in variables, not in lists, for speed: this
+/// is nearly all arithmetic, and reaching a list's item takes longer.
 fn Hasher.block(self, data: Bytes, at: Int) -> Nil
     requires at >= 0 && at + BLOCK <= data.len()
 {
-    var words = replace(self.words, [])
-    for i in 0..16 {
-        words[i] = data.u32_be(at + i * 4)
-    }
-    for i in 16..64 {
-        let x = words[i - 15]
-        let y = words[i - 2]
-        let s0 = right(x, 7) ^ right(x, 18) ^ (x >> 3)
-        let s1 = right(y, 17) ^ right(y, 19) ^ (y >> 10)
-        words[i] = words[i - 16].wrapping_add(s0).wrapping_add(words[i - 7]).wrapping_add(s1)
-    }
+    // The last 16 words: the block's at first.
+    var w0 = data.u32_be(at); var w4 = data.u32_be(at + 16); var w8 = data.u32_be(at + 32); var w12 = data.u32_be(at + 48)
+    var w1 = data.u32_be(at + 4); var w5 = data.u32_be(at + 20); var w9 = data.u32_be(at + 36); var w13 = data.u32_be(at + 52)
+    var w2 = data.u32_be(at + 8); var w6 = data.u32_be(at + 24); var w10 = data.u32_be(at + 40); var w14 = data.u32_be(at + 56)
+    var w3 = data.u32_be(at + 12); var w7 = data.u32_be(at + 28); var w11 = data.u32_be(at + 44); var w15 = data.u32_be(at + 60)
     let start = self.state
     var a = start.a
     var b = start.b
@@ -135,22 +130,37 @@ fn Hasher.block(self, data: Bytes, at: Int) -> Nil
     var f = start.f
     var g = start.g
     var h = start.h
-    for i in 0..64 {
-        let s1 = right(e, 6) ^ right(e, 11) ^ right(e, 25)
-        let choice = (e & f) ^ (!e & g)
-        let t1 = h.wrapping_add(s1).wrapping_add(choice).wrapping_add(ROUNDS[i]).wrapping_add(words[i])
-        let s0 = right(a, 2) ^ right(a, 13) ^ right(a, 22)
-        let majority = (a & b) ^ (a & c) ^ (b & c)
-        h = g
-        g = f
-        f = e
-        e = d.wrapping_add(t1)
-        d = c
-        c = b
-        b = a
-        a = t1.wrapping_add(s0).wrapping_add(majority)
+    let rounds = ROUNDS
+    // Four rounds at a time.
+    for four in 0..16 {
+        let i = four * 4
+        // A round makes new values of two variables, and all of them move on
+        // by one. Here, the names move: `h` is the new `a` for the next one.
+        h = h.wrapping_add(big_1(e)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(rounds[i]).wrapping_add(w0)
+        d = d.wrapping_add(h); h = h.wrapping_add(big_0(a)).wrapping_add((a & b) ^ (a & c) ^ (b & c))
+        g = g.wrapping_add(big_1(d)).wrapping_add((d & e) ^ (!d & f)).wrapping_add(rounds[i + 1]).wrapping_add(w1)
+        c = c.wrapping_add(g); g = g.wrapping_add(big_0(h)).wrapping_add((h & a) ^ (h & b) ^ (a & b))
+        f = f.wrapping_add(big_1(c)).wrapping_add((c & d) ^ (!c & e)).wrapping_add(rounds[i + 2]).wrapping_add(w2)
+        b = b.wrapping_add(f); f = f.wrapping_add(big_0(g)).wrapping_add((g & h) ^ (g & a) ^ (h & a))
+        e = e.wrapping_add(big_1(b)).wrapping_add((b & c) ^ (!b & d)).wrapping_add(rounds[i + 3]).wrapping_add(w3)
+        a = a.wrapping_add(e); e = e.wrapping_add(big_0(f)).wrapping_add((f & g) ^ (f & h) ^ (g & h))
+        // After four, each name is four places off.
+        let old_a = a; a = e; e = old_a
+        let old_b = b; b = f; f = old_b
+        let old_c = c; c = g; g = old_c
+        let old_d = d; d = h; h = old_d
+        // The first four words make the next four, which then go last.
+        if four < 12 {
+            w0 = w0.wrapping_add(small_0(w1)).wrapping_add(w9).wrapping_add(small_1(w14))
+            w1 = w1.wrapping_add(small_0(w2)).wrapping_add(w10).wrapping_add(small_1(w15))
+            w2 = w2.wrapping_add(small_0(w3)).wrapping_add(w11).wrapping_add(small_1(w0))
+            w3 = w3.wrapping_add(small_0(w4)).wrapping_add(w12).wrapping_add(small_1(w1))
+        }
+        let x0 = w0; w0 = w4; w4 = w8; w8 = w12; w12 = x0
+        let x1 = w1; w1 = w5; w5 = w9; w9 = w13; w13 = x1
+        let x2 = w2; w2 = w6; w6 = w10; w10 = w14; w14 = x2
+        let x3 = w3; w3 = w7; w7 = w11; w11 = w15; w15 = x3
     }
-    self.words = words
     self.state = State {
         a: start.a.wrapping_add(a),
         b: start.b.wrapping_add(b),
@@ -161,6 +171,25 @@ fn Hasher.block(self, data: Bytes, at: Int) -> Nil
         g: start.g.wrapping_add(g),
         h: start.h.wrapping_add(h),
     }
+}
+
+// The standard's functions of one word: its large sigmas, for a round, and
+// its small ones, for the next words.
+
+fn big_0(x: U32) -> U32 {
+    right(x, 2) ^ right(x, 13) ^ right(x, 22)
+}
+
+fn big_1(x: U32) -> U32 {
+    right(x, 6) ^ right(x, 11) ^ right(x, 25)
+}
+
+fn small_0(x: U32) -> U32 {
+    right(x, 7) ^ right(x, 18) ^ (x >> 3)
+}
+
+fn small_1(x: U32) -> U32 {
+    right(x, 17) ^ right(x, 19) ^ (x >> 10)
 }
 
 /// `x` with its bits turned right by `n`.

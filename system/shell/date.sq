@@ -1,0 +1,53 @@
+// Dates and times, as people write them.
+
+/// The date and time, in UTC, `seconds` after the start of 1970:
+/// `2027-01-15 08:00`.
+pub fn date_and_time(seconds: Int) -> Str {
+    let minutes = seconds / 60
+    let (year, month, day) = date(minutes / (24 * 60))
+    "{year}-{two(month)}-{two(day)} {two(minutes / 60 % 24)}:{two(minutes % 60)}"
+}
+
+fn two(number: Int) -> Str {
+    if number < 10 { "0{number}" } else { str(number) }
+}
+
+/// The year, month and day that is `days` after 1970-01-01.
+fn date(days: Int) -> (Int, Int, Int) {
+    var year = 1970
+    var left = days
+    while left >= days_of(year) {
+        left -= days_of(year)
+        year += 1
+    }
+    var month = 1
+    for length in [31, days_of(year) - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if left < length {
+            break
+        }
+        left -= length
+        month += 1
+    }
+    (year, month, left + 1)
+}
+
+fn days_of(year: Int) -> Int {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if leap { 366 } else { 365 }
+}
+
+test "dates and times" {
+    let times = [
+        (0, "1970-01-01 00:00"),
+        (951_782_399, "2000-02-28 23:59"),
+        (951_782_400, "2000-02-29 00:00"),
+        (951_868_800, "2000-03-01 00:00"),
+        (1_798_761_599, "2026-12-31 23:59"),
+        (1_798_761_600, "2027-01-01 00:00"),
+        (1_800_000_000, "2027-01-15 08:00"),
+        (4_107_542_400, "2100-03-01 00:00"),
+    ]
+    for (seconds, text) in times {
+        assert_eq(date_and_time(seconds), text)
+    }
+}
