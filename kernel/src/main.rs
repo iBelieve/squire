@@ -138,7 +138,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     );
 
     gic::init(machine.gic.as_ref().expect("the device tree has no GICv2"));
-    rtc::init(machine.rtc.as_ref());
+    // To test a machine without one: QEMU's `virt` always has it.
+    let no_rtc = cmdline::get(machine.bootargs, "test-no-rtc").is_some();
+    rtc::init(machine.rtc.as_ref().filter(|_| !no_rtc));
     power_button::init(machine.power_button.as_ref());
     devices::init(&machine);
     timer::init(TICK_HZ);
