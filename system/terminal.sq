@@ -52,11 +52,11 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
 fn show(shell: Shell, first: Result<Shown, Str>) -> Result<Bool, Str> {
     var shown = first?
     write(shown.text)
-    while shown.doing == Running {
+    while shown.doing == .Running {
         shown = await shell.more()?
         write(shown.text)
     }
-    Ok(shown.doing != Over)
+    Ok(shown.doing != .Over)
 }
 
 // Send `text` to the terminal. If the port fails, say so on the console:
@@ -69,4 +69,66 @@ fn write(text: Str) {
         Ok(_) => {}
         Err(e) => print("cannot write to the serial port: {e}"),
     }
+}
+
+// A port that gives `typed`, last first, and then fails.
+fake Port {
+    var typed: List<Result<Str, Str>> = []
+    let shown = StrBuilder()
+
+    fn read() -> Result<Bytes, Str> {
+        if typed.len() == 0 {
+            return Err("no port")
+        }
+        Ok(bytes(typed.pop()?))
+    }
+
+    fn write(data: Bytes) -> Result<Nil, Str> {
+        match data.utf8() {
+            Some(text) => {
+                shown.push(text)
+                Ok(nil)
+            }
+            None => Err("not text"),
+        }
+    }
+}
+
+// A shell that shows what is typed, takes `run` for a command, ends at
+// `exit`, and traps at `trap`.
+fake Shells {
+    var opened = 0
+
+    resource Shell { number: Int }
+
+    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+        await yield_now()
+        assert(is_terminal, "the port is a terminal")
+        opened += 1
+        Ok(Shell { number: opened })
+    }
+
+    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+        await yield_now()
+        let text = bytes.utf8().unwrap_or("")
+        let doing: Doing = match text {
+            "trap" => return Err("trapped"),
+            "run" => .Running,
+            "exit" => .Over,
+            _ => .Waiting,
+        }
+        Ok(Shown { text: "{self.number}{text} ", doing: doing, has_failed: false })
+    }
+
+    fn Shell.more(self) -> Result<Shown, Str> {
+        await yield_now()
+        Ok(Shown { text: "", doing: .Waiting, has_failed: false })
+    }
+}
+
+test "what is typed goes to the shell, and what it shows to the port" {
+    typed = [Ok("c"), Ok("trap"), Ok("b"), Ok("exit"), Err("restarted"), Ok("run"), Ok("a")]
+    assert_eq(await run([]), Err("the serial port failed 3 times in a row"))
+    // The third shell gets a Ctrl-C for each time the port failed.
+    assert_eq(shown.to_str().split("\u{3}").join("^C"), "1 1a 1run 1^C 1exit 2 2b 3 3c 3^C 3^C 3^C ")
 }

@@ -5,7 +5,7 @@
 ;; (kernel/src/wasm.rs, redirect_fault), which turns it into the trap the
 ;; instruction raised. tools/qemu-test.sh puts it in the boot image as
 ;; system/tests/crash.wasm (tools/mkimage assembles `.wat` files) and
-;; system/tests/crash.graph runs it.
+;; system/tests/crash.sqd runs it.
 ;;
 ;; `run` prints what it is about to do, then traps, by how many arguments it
 ;; has after its name: none, `unreachable`; one, a load past the end of its

@@ -10,13 +10,15 @@
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
 #
 # The image's services are wired here: tools/mkimage works out each link of
-# system/boot.graph, which init follows at boot, from system/init.sqd,
+# system/boot.sqd, which init follows at boot, from system/init.sqd,
 # services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
 # fails if it is out of date, and with --wire writes it again.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
-# adds a test graph that way). The default image is target/squire/boot.img.
+# adds a test graph that way), and those that start with `disk:`, such as
+# disk:user/note.txt=FILE, on the fresh disk (below). The default image is
+# target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
 #
 # SQUIRE_SSH_KEYS names a file of the public keys that may log in over SSH:
@@ -99,12 +101,12 @@ cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crate
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
-files=("system/boot.graph=$root/system/boot.graph" "system/demos.graph=$root/system/demos.graph")
+files=("system/boot.sqd=$root/system/boot.sqd" "system/demos.sqd=$root/system/demos.sqd")
 for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# The language, whose lexer is written in Squire.
+# The language, whose lexer and parser are written in Squire.
 lang="$target_dir/squire/lang.wasm"
 "$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
 files+=("services/language/lang.wasm=$lang")
@@ -134,7 +136,7 @@ for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
 "$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
-    "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
+    "$root/services" "$root/system/boot.sqd" "${files[@]}" >&2
 # StarlingMonkey's componentizer, built from source the first time (and
 # again when tools/js/install-starling.sh pins a newer commit), unless
 # STARLING_COMPONENTIZE names one.
@@ -177,21 +179,28 @@ if [[ -n "${SQUIRE_SSH_KEYS:-}" ]]; then
     umask 077
 fi
 
-# Init and the components system/boot.graph starts are precompiled on the
+# Init and the components system/boot.sqd starts are precompiled on the
 # host, so that booting compiles nothing on the device. Apps and everything
 # else the device compiles, and keeps on disk for the next boot. Native
 # code takes room: these come to about 17 MiB of the image.
 precompile=(--precompile system/init.wasm)
+disk=()
+for file in "$@"; do
+    if [[ "$file" == disk:* ]]; then
+        disk+=("${file#disk:}")
+    else
+        files+=("$file")
+    fi
+done
 while read -r path; do
     precompile+=(--precompile "$path")
-done < <(sed -n 's/^component .* = //p' system/boot.graph)
+done < <(sed -n 's/^    component: "\(.*\)"$/\1/p' system/boot.sqd | sort -u)
 for path in "${shared[@]}"; do
     precompile+=(--share "$path")
 done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
-    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
-disk=()
 for file in "${disk_files[@]}"; do
     source="${file%%=*}"
     if [[ "$source" == */* ]]; then

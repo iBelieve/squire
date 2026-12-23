@@ -11,14 +11,14 @@ print(kind('+'), kind('/'), kind('\t'), kind('\n'), kind('é'))
 enum Op { Add, Sub, Mul, Div }
 fn binds(op: Op) -> Int {
     match op {
-        Add | Sub => 1
-        Mul | Div => 2
+        .Add | .Sub => 1
+        .Mul | .Div => 2
     }
 }
-print(binds(Add), binds(Sub), binds(Mul), binds(Div))
-fn small(n: Int) -> Bool { match n { 1 | 2 | -3 => true, _ => false } }
+print(binds(.Add), binds(.Sub), binds(.Mul), binds(.Div))
+fn small(n: Int) -> Bool { n is 1 | 2 | -3 }
 print(small(1), small(-3), small(3))
-fn yes(s: Str) -> Bool { match s { "y" | "yes" => true, _ => false } }
+fn yes(s: Str) -> Bool { s is "y" | "yes" }
 print(yes("y"), yes("yes"), yes("no"))
 print(match true { true | false => "either" })
 ---
@@ -26,15 +26,15 @@ print(match true { true | false => "either" })
 enum Shape { Dot, Circle(Int), Square(Int), Rect { w: Int, h: Int }, Pair(Int) }
 fn size(s: Shape) -> Int {
     match s {
-        Dot => 0,
-        Circle(n) | Square(n) | Rect { w: n, h: 1 } | Rect { w: 1, h: n } => n,
-        Rect { w, h } => w * h,
-        Pair(1 | 2) => 12,
-        Pair(n) => -n,
+        .Dot => 0,
+        .Circle(n) | .Square(n) | .Rect { w: n, h: 1 } | .Rect { w: 1, h: n } => n,
+        .Rect { w, h } => w * h,
+        .Pair(1 | 2) => 12,
+        .Pair(n) => -n,
     }
 }
-print(size(Circle(3)), size(Square(4)), size(Rect { w: 5, h: 1 }), size(Rect { w: 1, h: 6 }), size(Rect { w: 2, h: 3 }))
-print(size(Dot), size(Pair(2)), size(Pair(3)))
+print(size(.Circle(3)), size(.Square(4)), size(.Rect { w: 5, h: 1 }), size(.Rect { w: 1, h: 6 }), size(.Rect { w: 2, h: 3 }))
+print(size(.Dot), size(.Pair(2)), size(.Pair(3)))
 fn either(a: Option<Int>, b: Option<Int>) -> Str symmetric(a, b) {
     match (a, b) {
         (Some(x), Some(y)) => "both {x} {y}",
@@ -75,46 +75,46 @@ fn file(name: Str) -> File { File { name: name } }
 enum Held { One(File), Two { a: File, b: File }, Named(Str) }
 fn look(own h: Held) {
     match h {
-        One(f) | Two { a: f, b: _ } => print("has {f.name}"),
-        Named(n) => print(n),
+        .One(f) | .Two { a: f, b: _ } => print("has {f.name}"),
+        .Named(n) => print(n),
     }
     print("looked")
 }
-look(One(file("one")))
-look(Two { a: file("a"), b: file("b") })
-look(Named("none"))
+look(.One(file("one")))
+look(.Two { a: file("a"), b: file("b") })
+look(.Named("none"))
 fn ignore(own h: Held) {
     match h {
-        One(_) | Two { .. } => print("a file"),
-        Named(_) => print("a name"),
+        .One(_) | .Two { .. } => print("a file"),
+        .Named(_) => print("a name"),
     }
 }
-ignore(One(file("c")))
-ignore(Two { a: file("d"), b: file("e") })
-ignore(Named(""))
+ignore(.One(file("c")))
+ignore(.Two { a: file("d"), b: file("e") })
+ignore(.Named(""))
 // Nested, and one that fits only in part before another does.
 fn nested(own p: (Held, Held, Int)) {
     match p {
-        (One(f) | Two { b: f, .. }, _, 1) | (_, One(f) | Two { a: f, .. }, 2) => print("{f.name}"),
+        (.One(f) | .Two { b: f, .. }, _, 1) | (_, .One(f) | .Two { a: f, .. }, 2) => print("{f.name}"),
         _ => print("neither"),
     }
     print("end")
 }
-nested((One(file("f")), Two { a: file("g"), b: file("h") }, 1))
-nested((Two { a: file("i"), b: file("j") }, One(file("k")), 1))
-nested((Two { a: file("l"), b: file("m") }, Two { a: file("n"), b: file("o") }, 2))
-nested((One(file("p")), Named(""), 2))
+nested((.One(file("f")), .Two { a: file("g"), b: file("h") }, 1))
+nested((.Two { a: file("i"), b: file("j") }, .One(file("k")), 1))
+nested((.Two { a: file("l"), b: file("m") }, .Two { a: file("n"), b: file("o") }, 2))
+nested((.One(file("p")), .Named(""), 2))
 // A field is only looked at.
 resource Desk { var held: Held }
 fn Desk.show(self) {
-    match self.held { One(f) | Two { b: f, .. } => print("sees {f.name}"), Named(_) => print("sees none") }
+    match self.held { .One(f) | .Two { b: f, .. } => print("sees {f.name}"), .Named(_) => print("sees none") }
 }
 fn round() {
-    let desk = Desk { held: Two { a: file("t"), b: file("u") } }
+    let desk = Desk { held: .Two { a: file("t"), b: file("u") } }
     desk.show()
-    let files = [One(file("q")), Two { a: file("r"), b: file("s") }]
+    let files = [Held.One(file("q")), .Two { a: file("r"), b: file("s") }]
     for h in files {
-        match h { One(f) | Two { a: f, b: _ } => print("sees {f.name}"), Named(_) => {} }
+        match h { .One(f) | .Two { a: f, b: _ } => print("sees {f.name}"), .Named(_) => {} }
     }
 }
 round()
@@ -184,9 +184,9 @@ print([-1, 0, 49, 50, 51, 100, 101].iter().map(grade).to_list())
 // Nothing is below an unsigned type's least number.
 fn sign(n: U64) -> Str { match n { ..0 => "below", 0..=9 => "low", _ => "rest" } }
 print(sign(0), sign(5), sign(0xffff_ffff_ffff_ffff))
-fn least(n: S8) -> Bool { match n { ..-128 => true, _ => false } }
+fn least(n: S8) -> Bool { n is ..-128 }
 print(least(-128), least(127))
-fn around(n: Int) -> Bool { match n { -2..=2 => true, _ => false } }
+fn around(n: Int) -> Bool { n is -2..=2 }
 print(around(-3), around(-2), around(2), around(3))
 fn class_of(c: Char) -> Str {
     match c {
@@ -239,13 +239,13 @@ print(size(n: 0, limit: 10), size(n: -4, limit: 10), size(n: 3, limit: 10), size
 enum Shape { Circle(Int), Square(Int), Rect { w: Int, h: Int } }
 fn show(s: Shape) -> Str {
     match s {
-        Circle(n) | Square(n) if n > 9 => "wide",
-        Rect { w, h } if w == h => "square {w}",
-        Circle(_) => "circle",
-        Square(_) | Rect { .. } => "corners",
+        .Circle(n) | .Square(n) if n > 9 => "wide",
+        .Rect { w, h } if w == h => "square {w}",
+        .Circle(_) => "circle",
+        .Square(_) | .Rect { .. } => "corners",
     }
 }
-print(show(Circle(10)), show(Square(12)), show(Square(2)), show(Circle(1)), show(Rect { w: 3, h: 3 }), show(Rect { w: 3, h: 4 }))
+print(show(.Circle(10)), show(.Square(12)), show(.Square(2)), show(.Circle(1)), show(.Rect { w: 3, h: 3 }), show(.Rect { w: 3, h: 4 }))
 // A guard can return, and use a closure or a name of the function's.
 fn first(xs: List<Int>, wanted: Int) -> Int {
     for x in xs {
@@ -282,13 +282,13 @@ print(pick((file("4"), file("5"))))
 enum Held { One(File), Two { a: File, b: File } }
 fn either(own h: Held) {
     match h {
-        One(f) | Two { a: f, .. } if f.is("k") => print("kept {f.name}"),
-        One(_) | Two { .. } => print("left"),
+        .One(f) | .Two { a: f, .. } if f.is("k") => print("kept {f.name}"),
+        .One(_) | .Two { .. } => print("left"),
     }
 }
-either(One(file("k")))
-either(Two { a: file("k"), b: file("l") })
-either(Two { a: file("m"), b: file("n") })
+either(.One(file("k")))
+either(.Two { a: file("k"), b: file("l") })
+either(.Two { a: file("m"), b: file("n") })
 ---
 // A guard that waits.
 fn later(n: Int) -> Int { await yield_now(); print("asked {n}"); n }

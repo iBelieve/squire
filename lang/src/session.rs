@@ -1,10 +1,11 @@
 //! A REPL session: definitions that last from one input to the next.
 
-use crate::ast::{Block, StmtKind};
-use crate::builtins::BUILTINS;
+use crate::ast::{Block, Expr, StmtKind};
+use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
-use crate::parser::parse;
+use crate::parser::{parse, prelude};
+use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -38,7 +39,7 @@ impl Default for Session {
             prelude: BTreeSet::new(),
             last_error: None,
         };
-        let block = parse(PRELUDE).expect("the prelude parses");
+        let block = prelude();
         let out = session.run(&block, true);
         assert!(
             out.iter().all(|line| !line.contains("error")),
@@ -59,6 +60,9 @@ const HELP: &[&str] = &[
     "  fn wait(s: Int, tries: Int = 3) { ... }    an optional parameter: wait(5), wait(5, tries: 1)",
     "  fn copy(from: Str, to: Str) { ... }    two of one type in a row: copy(from: a, to: b)",
     "  fn mid(a: Int, b: Int) -> Int symmetric(a, b) { ... }    unless they can be swapped: mid(1, 2)",
+    "  fn half(n: Int) -> Int requires n % 2 == 0 ensures result * 2 == n { n / 2 }",
+    "                                  what must be true of a call, and of what it gives;",
+    "                                  ensures c.count > old(c.count) compares with before",
     "  fn(x) { x * 2 }                 a function value",
     "  fn Point.norm(self) -> Int { self.x + self.y }    a method: p.norm()",
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
@@ -74,11 +78,14 @@ const HELP: &[&str] = &[
     "                                  other parameters only lend it for the call",
     "  fn wrap<T>(own x: T) -> Option<T> { Some(x) }    a generic function takes one too, if",
     "                                  its code moves it once or only looks at it",
-    "  take(x.f)   replace(x.f, v)     x.f's value, leaving None there (or putting v)",
+    "  take(x.f)   replace(x.f, v)     x.f's value, leaving None or an empty list there (or putting v)",
+    "  var ys = list(xs); ys.push(1)   any name can read a list (or Bytes, Map, Set), and one that",
+    "                                  changes it needs a list of its own: a copy, or take(x.f)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
-    "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  Shape.Circle(1.0)   .Circle(1.0)    a case; its enum can be left out where the type is known",
+    "  match s { .Circle(r) => r * r, .Empty => 0.0 }    must cover every case",
     "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
-    "  match e { Num(n) => n, Add { left, .. } => 0 }    a pattern names fields (records' too);",
+    "  match e { .Num(n) => n, .Add { left, .. } => 0 }    a pattern names fields (records' too);",
     "                                  x: 0 matches one's value, and .. ignores the rest",
     "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
@@ -128,7 +135,7 @@ const COMMANDS: &[&str] = &[
     "  :help        this help",
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
-    "  :type EXPR   the type of an expression, without running it",
+    "  :type EXPR   the type of an expression, without running it (of a function: why it is not pure, too)",
     "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
@@ -171,12 +178,19 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = (self.interp.globals.clone(), self.interp.types.clone());
-        let shown = match self.checker.check_program(program) {
+        let saved_values = (
+            self.interp.globals.borrow().clone(),
+            self.interp.types.borrow().clone(),
+        );
+        let mut shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
             Err(e) => return vec![format!("type error: {}", e.message)],
         };
+        // Nobody sees the prelude defined.
+        if !self.prelude.is_empty() {
+            self.add_purity(program, &mut shown);
+        }
         self.interp.start();
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
@@ -207,28 +221,29 @@ impl Session {
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            out.append(self.interp.output.get_mut());
+            out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
                     .globals
-                    .get_mut()
+                    .borrow()
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
-                                != value.resource_ptr()
+                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
-                (self.interp.globals, self.interp.types) = saved_values;
+                let (globals, types) = saved_values;
+                self.interp.globals.replace(globals);
+                self.interp.types.replace(types);
                 self.interp.start();
                 doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();
-                out.append(self.interp.output.get_mut());
+                out.append(&mut self.interp.output.borrow_mut());
                 if let Err(e) = dropped {
                     out.push(as_error(e));
                 }
@@ -237,7 +252,7 @@ impl Session {
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
-        out.append(self.interp.output.get_mut());
+        out.append(&mut self.interp.output.borrow_mut());
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
@@ -257,16 +272,25 @@ impl Session {
             "help" => HELP
                 .iter()
                 .map(|line| line.to_string())
-                .chain(BUILTINS.iter().map(|b| format!("  {}", b.doc)))
+                .chain(
+                    BUILTINS
+                        .iter()
+                        .filter(|b| !is_internal(b.name))
+                        .map(|b| format!("  {}", b.doc)),
+                )
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
+                let mut pass = Pass::new(&self.checker);
                 let mut lines: Vec<String> = self
                     .checker
                     .globals()
                     .iter()
                     .filter(|(name, _)| !self.prelude.contains(*name))
-                    .map(|(name, global)| format!("{name} : {}", global.scheme))
+                    .map(|(name, global)| match global.kind {
+                        Kind::Fn => format!("{name} : {}, {}", global.scheme, pass.function(name).brief()),
+                        _ => format!("{name} : {}", global.scheme),
+                    })
                     .collect();
                 let types = self.checker.types().iter();
                 lines.extend(
@@ -278,6 +302,7 @@ impl Session {
                                 Body::Record(_) if info.class => "class",
                                 Body::Record(_) => "record",
                                 Body::Enum(_) => "enum",
+                                Body::Refined(_) => "type",
                             };
                             format!("{kind} {name}")
                         }),
@@ -299,17 +324,11 @@ impl Session {
                     return info.source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
-                    return match info.source {
-                        Some(source) => source.lines().map(String::from).collect(),
-                        None if arg == "Option" => {
-                            vec!["enum Option<T> { Some(T), None } (built in)".into()]
-                        }
-                        None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
-                    };
+                    return info.source.lines().map(String::from).collect();
                 }
                 match (
                     self.checker.globals().get(arg),
-                    self.interp.globals.get_mut().get(arg),
+                    self.interp.globals.borrow().get(arg),
                 ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
@@ -321,6 +340,15 @@ impl Session {
                     (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
                     (None, _) => vec![format!("{arg} is not defined")],
                 }
+            }
+            "type" if self.is_fn(arg) => {
+                let purity = Pass::new(&self.checker).function(&arg.into());
+                let why = match &purity {
+                    Purity::Not(why) => format!(": it {why}"),
+                    _ => String::new(),
+                };
+                let scheme = &self.checker.globals()[arg].scheme;
+                vec![format!("{scheme}, {}{why}", purity.brief())]
             }
             "type" if !arg.is_empty() => match parse(arg) {
                 Ok(block) => match &block.stmts[..] {
@@ -370,6 +398,33 @@ impl Session {
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
         }
+    }
+
+    /// The type of each function `program` defines or names, with whether it
+    /// is pure: `fn(Int) -> Int, pure`.
+    fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
+        let mut pass = Pass::new(&self.checker);
+        for (stmt, shown) in program.stmts.iter().zip(shown) {
+            let (name, ty) = match (&stmt.kind, shown) {
+                (StmtKind::Fn(_), Shown::Defined(name, ty)) => (&*name, ty),
+                (StmtKind::Expr(expr), Shown::Value(ty)) => match &expr.node {
+                    Expr::Var(name) if self.is_fn(name) => (name, ty),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let purity = pass.function(name);
+            ty.push_str(", ");
+            ty.push_str(purity.brief());
+        }
+    }
+
+    /// Whether the global `name` is a function defined with `fn`.
+    fn is_fn(&self, name: &str) -> bool {
+        self.checker
+            .globals()
+            .get(name)
+            .is_some_and(|global| global.kind == Kind::Fn)
     }
 }
 

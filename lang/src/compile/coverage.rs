@@ -57,6 +57,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
         Ty::Range => "Range".into(),
+        Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
         Ty::Iter(item, _) => format!("Iter<{}>", kind(checker, item)),
         Ty::Tuple(_) => "tuple".into(),
@@ -68,6 +69,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             Some(info) => match info.body {
                 Body::Record(_) => "record".into(),
                 Body::Enum(_) => "enum".into(),
+                Body::Refined(base) => unreachable!("code runs with {base:?}"),
             },
             None => format!("unknown type {name}"),
         },
@@ -120,6 +122,7 @@ pub const FORMS: &[&str] = &[
     "expr if else",
     "expr if let",
     "expr if let else",
+    "expr ensures",
     "expr while",
     "expr while let",
     "expr for",
@@ -194,6 +197,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
+        Expr::Case(_) => "expr case",
         Expr::Unary(..) => "expr unary",
         Expr::Await(_) => "expr await",
         Expr::Binary(..) => "expr binary",
@@ -205,6 +209,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Method(..) => "expr method call",
         Expr::Index(..) => "expr index",
         Expr::Block(_) => "expr block",
+        Expr::Body(_) => "expr body",
         Expr::If(_, _, None) => "expr if",
         Expr::If(_, _, Some(_)) => "expr if else",
         Expr::While(..) => "expr while",
@@ -220,6 +225,8 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Match(_, _, Form::Match) => "expr match",
         Expr::Match(_, _, Form::IfLet) => "expr if let",
         Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
+        Expr::Match(_, _, Form::Ensures) => "expr ensures",
+        Expr::Match(_, _, Form::Is) => "expr is",
         Expr::Try(_) => "expr ?",
     }
 }
@@ -249,6 +256,8 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Break => "stmt break",
         StmtKind::Continue => "stmt continue",
         StmtKind::Expr(_) => "stmt expr",
+        StmtKind::Contract(contract) if contract.ensures => "stmt ensures",
+        StmtKind::Contract(_) => "stmt requires",
         StmtKind::Test(..) => "stmt test",
     }
 }

@@ -1,0 +1,183 @@
+// What the aggregate functions gather, row by row.
+use @/bind/Aggregate
+use @/code/Row
+use @/number/{find_number, whole_number}
+use @/room/{EACH, Room}
+use @/value/{MAX_SIZE, MAX_SMALL, Value, key_of, real, too_big}
+
+pub class Tally {
+    of: Aggregate,
+    /// How many values there were, without NULLs.
+    var count: Int,
+    /// Their sum as an integer, unless it is too big for one.
+    var whole: Option<Int>,
+    /// Whether they all were integers, and their sum if not.
+    var integers: Bool,
+    var total: Float,
+    /// What `total` lost to rounding: Kahan and Babuska's way to add up.
+    var lost: Float,
+    /// The greatest or the least so far.
+    var best: Value,
+    /// The text so far.
+    text: StrBuilder,
+    /// Those there were, if each only counts once.
+    var seen: Set<Str>,
+    /// The memory left for them and the text.
+    room: Room,
+}
+
+pub fn Tally.new(of: Aggregate, room: Room) -> Tally {
+    Tally {
+        of: of,
+        count: 0,
+        whole: Some(0),
+        integers: true,
+        total: 0.0,
+        lost: 0.0,
+        best: .Null,
+        text: StrBuilder(),
+        seen: Set(),
+        room: room,
+    }
+}
+
+/// Add what `row` has for it. Gives whether that is a new greatest or least.
+pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
+    let of = self.of
+    if of.arguments.len() == 0 {
+        self.count += 1
+        return Ok(false)
+    }
+    let value = of.arguments[0].of(row)?
+    if value.is_null() {
+        return Ok(false)
+    }
+    if of.distinct {
+        let key = key_of([value], [of.collation])?
+        if self.seen.contains(key) {
+            return Ok(false)
+        }
+        self.room.take(key.byte_len() + EACH * 2)?
+        self.seen.insert(key)
+    }
+    self.count += 1
+    match of.kind {
+        .Count => {}
+        .Max | .Min => {
+            let sign = if of.kind == .Max { 1 } else { -1 }
+            if self.count == 1 || value.compare(self.best, of.collation) * sign > 0 {
+                self.best = value
+                return Ok(true)
+            }
+        }
+        .Concat => {
+            let more = value.not_null_text()?
+            let separator = if self.count == 1 {
+                ""
+            } else if of.arguments.len() > 1 {
+                of.arguments[1].of(row)?.as_text()?.unwrap_or("")
+            } else {
+                ","
+            }
+            let size = separator.byte_len() + more.byte_len()
+            if self.text.byte_len() + size > MAX_SIZE {
+                return too_big()
+            }
+            self.room.take(size)?
+            self.text.push(separator)
+            self.text.push(more)
+        }
+        .Sum | .Total | .Average => self.sum(value),
+    }
+    Ok(false)
+}
+
+/// The integer that `number` is, if it is small enough to be one after it
+/// was a Float.
+fn small(number: Option<Int>) -> Option<Int> {
+    let Some(n) = number else { return None }
+    if n >= -MAX_SMALL && n < MAX_SMALL { number } else { None }
+}
+
+fn Tally.sum(self, value: Value) {
+    let integer = match value {
+        .Integer(n) => Some(n),
+        .Text(s) => {
+            let found = find_number(s)
+            let number = whole_number(s.byte_slice(start: found.start, end: found.end))
+            // Before a NUL, a number is one that went through a Float.
+            if !found.alone { None } else if found.cut { small(number) } else { number }
+        }
+        _ => None,
+    }
+    match (integer, self.whole) {
+        (Some(n), Some(so_far)) => {
+            let sum = so_far.wrapping_add(n)
+            if (so_far ^ sum) & (n ^ sum) >= 0 {
+                self.whole = Some(sum)
+                return
+            }
+        }
+        _ => {}
+    }
+    // The sum of the integers before it is right to the last digit.
+    if let Some(so_far) = self.whole {
+        self.whole = None
+        self.add_int(so_far)
+    }
+    match integer {
+        Some(n) => self.add_int(n),
+        None => {
+            self.integers = false
+            self.add_float(value.as_float())
+        }
+    }
+}
+
+fn Tally.add_float(self, x: Float) {
+    let sum = self.total + x
+    let lost = if self.total.abs() > x.abs() { self.total - sum + x } else { x - sum + self.total }
+    self.lost = self.lost + lost
+    self.total = sum
+}
+
+/// Add `n`: in two parts if it has more bits than a Float may have room for.
+fn Tally.add_int(self, n: Int) {
+    let limit = 1 << 52
+    let rest = if n <= -limit || n >= limit { n % 16384 } else { 0 }
+    self.add_float(float(n - rest))
+    if rest != 0 {
+        self.add_float(float(rest))
+    }
+}
+
+/// The sum as a Float.
+fn Tally.as_float(self) -> Float {
+    if let Some(n) = self.whole {
+        return float(n)
+    }
+    let whole = self.total + self.lost
+    // There is nothing to put right in an infinite sum.
+    if whole != whole { self.total } else { whole }
+}
+
+/// What it gives for the rows there were.
+pub fn Tally.result(self) -> Result<Value, Str> {
+    Ok(match self.of.kind {
+        .Count => .Integer(self.count),
+        .Max | .Min => self.best,
+        .Concat => if self.count == 0 { .Null } else { .Text(self.text.to_str()) },
+        .Total => real(self.as_float()),
+        .Average => if self.count == 0 { .Null } else { real(self.as_float() / float(self.count)) },
+        .Sum => {
+            if self.count == 0 {
+                return Ok(.Null)
+            }
+            match self.whole {
+                _ if !self.integers => real(self.as_float()),
+                Some(n) => .Integer(n),
+                None => { return Err("integer overflow") }
+            }
+        }
+    })
+}

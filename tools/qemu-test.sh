@@ -2,10 +2,10 @@
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
 # type into it and check the serial output. It boots four machines at the
 # same time, all but the last with a disk of its own. On each, init follows
-# system/boot.graph (the drivers, the store, the network and the shell),
+# system/boot.sqd (the drivers, the store, the network and the shell),
 # and then:
 #
-# - shell: system/tests/ts.graph, two TypeScript apps, each composed with
+# - shell: system/tests/ts.sqd, two TypeScript apps, each composed with
 #   the WASI adapter, that run on one copy of SpiderMonkey, a shared module
 #   the boot image has precompiled. Then the test types into the serial
 #   console: commands for the shell (one reads entropy through the
@@ -17,33 +17,33 @@
 #   compiles fib.sq with `squire build` and runs it. Then the same disk
 #   boots again: the file saved in the first boot is there, and what the
 #   device compiled comes from the compile cache on the disk.
-# - demos: system/demos.graph. hello greets the argument the graph gives it;
+# - demos: system/demos.sqd. hello greets the argument the graph gives it;
 #   ping calls a shared pong instance over kernel links, then a copy of
 #   itself composed with pong on the device (fused links), timing its calls
 #   both ways; two spinners loop forever in tasks of their own, never
 #   waiting, and beat waits on the timer twice at once inside one component.
-#   Then no-console.graph, the same hello without its console link, which
-#   init cannot start, and cache.graph, which composes ping with pong again:
+#   Then no-console.sqd, the same hello without its console link, which
+#   init cannot start, and cache.sqd, which composes ping with pong again:
 #   the kernel finds it in its compile cache. With init done, both spinners
 #   must keep making progress, which only the timer preempting them allows,
 #   and the shell must answer meanwhile. This machine is apart because the
 #   spinners slow down everything else on it.
-# - tests: virtio.graph runs a virtio driver that misbehaves on purpose, on
+# - tests: virtio.sqd runs a virtio driver that misbehaves on purpose, on
 #   a second entropy device: the kernel refuses everything it tries, and
 #   resets the device before freeing a buffer the device had; it also
-#   refuses to link the entropy driver to a network card. net.graph is the
+#   refuses to link the entropy driver to a network card. net.sqd is the
 #   network end to end without the internet: on a second network card, a
 #   stack, an egress and an HTTP instance of their own fetch a page over TLS
 #   from a DNS and an HTTPS server this script runs on the host
 #   (tools/net-test-server.py), with a certificate from a root made for the
 #   test; a host with the wrong certificate and one that was never granted
-#   are refused, the latter before it is even looked up. gc.graph runs a
+#   are refused, the latter before it is even looked up. gc.sqd runs a
 #   component that uses the WebAssembly GC proposal (system/tests/gc.wat):
 #   its objects outlive garbage collections, and a second instance that
 #   keeps everything alive traps when its GC heap reaches its store's memory
-#   limit. In squire.graph, a console app uses the to-do service, both
+#   limit. In squire.sqd, a console app uses the to-do service, both
 #   written in Squire, and another calls a service that waits on the timer,
-#   several calls at once, until the service traps. crash.graph runs a component that traps on purpose in
+#   several calls at once, until the service traps. crash.sqd runs a component that traps on purpose in
 #   Winch's code, three ways (system/tests/crash.wat), and another in
 #   Cranelift's, seven ways (system/tests/crash-gc.wat): native code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
@@ -54,7 +54,7 @@
 #   is missing. Then `reboot` starts the machine again, and `shutdown` powers
 #   it off.
 #
-# Init and the services boot.graph starts come precompiled in the boot image
+# Init and the services boot.sqd starts come precompiled in the boot image
 # (Cranelift's code, compiled on the host); everything else is compiled on
 # the device, with Winch first, and components that start are compiled again
 # with Cranelift in the background. Winch cannot compile GC code, so the GC
@@ -172,7 +172,7 @@ read -r https_port dns_port <"$net/ports" || fail "the network test's servers di
 test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 long_body=$(printf 'x%.0s' {1..40000})
 sed -e "s/@LONG_BODY@/$long_body/g" -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
-    "$root/system/tests/net.graph" >"$net/net.graph"
+    "$root/system/tests/net.sqd" >"$net/net.sqd"
 
 # The key that may log in over SSH, and the server's own.
 ssh-keygen -q -t ed25519 -N '' -C test-key -f "$net/ssh-key" || fail "ssh-keygen could not make the test key"
@@ -181,22 +181,29 @@ export SQUIRE_SSH_KEYS="$net/ssh-key.pub" SQUIRE_SSH_HOST_KEY="$net/ssh-host-key
 # The machines, booted at the same time, and what init follows on each. The
 # demos have one to themselves: their spinners never stop, and slow down
 # everything that shares a CPU with them.
-shell_graphs="system/boot.graph system/tests/ts.graph"
-demos_graphs="system/boot.graph system/demos.graph system/tests/no-console.graph system/tests/cache.graph"
-tests_graphs="system/boot.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph system/tests/squire.graph system/tests/crash.graph"
+shell_graphs="system/boot.sqd system/tests/ts.sqd"
+demos_graphs="system/boot.sqd system/demos.sqd system/tests/no-console.sqd system/tests/cache.sqd"
+tests_graphs="system/boot.sqd system/tests/virtio.sqd system/tests/net.sqd system/tests/gc.sqd system/tests/squire.sqd system/tests/crash.sqd"
 image_files=()
 for graph in $shell_graphs $demos_graphs $tests_graphs; do
     case "$graph" in
     # In every image.
-    system/boot.graph | system/demos.graph) ;;
-    system/tests/net.graph) image_files+=("$graph=$net/net.graph") ;;
+    system/boot.sqd | system/demos.sqd) ;;
+    system/tests/net.sqd) image_files+=("$graph=$net/net.sqd") ;;
     *) image_files+=("$graph=$root/$graph") ;;
     esac
 done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
 image_files+=("system/tests/crash-gc.wasm=$root/system/tests/crash-gc.wat")
+image_files+=("system/tests/pong.wasm=$root/components/pong.sq")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
+# A file on the disk larger than one call between components can pass (1 MiB).
+large="$net/numbers.txt"
+seq 200000 >"$large"
+large_size=$(wc -c <"$large" | tr -d ' ')
+large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
+image_files+=("disk:user/numbers.txt=$large")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
@@ -305,13 +312,13 @@ shell_typist() {
     printf 'fn fib(n: Int) -> Int {\r'
     printf '  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\r'
     printf '}\r'
-    wait_for_line "fib : fn(Int) -> Int" || return 0
+    wait_for_line "fib : fn(Int) -> Int, pure" || return 0
     printf '[1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()\r'
     wait_for_line "[89, 144, 233] : List<Int>" || return 0
     printf 'fib("x")\r'
     wait_for_line "type error: argument 1 of fib should be Int, not Str" || return 0
     printf 'fn deep(n: Int) -> Int { 1 + deep(n + 1) }\r'
-    wait_for_line "deep : fn(Int) -> Int" || return 0
+    wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
     # A small address book: a record, an Option instead of nil, a match.
@@ -326,7 +333,7 @@ shell_typist() {
     printf 'record Udp { src: U16, dst: U16, len: U16 }\r'
     wait_for_line "record Udp" || return 0
     printf 'fn udp(b: Bytes) -> Udp { Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4) } }\r'
-    wait_for_line "udp : fn(Bytes) -> Udp" || return 0
+    wait_for_line "udp : fn(Bytes) -> Udp, pure" || return 0
     printf 'udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08]))\r'
     wait_for_line "Udp { src: 12345, dst: 53, len: 8 } : Udp" || return 0
     printf 'u8(255) + 1\r'
@@ -337,20 +344,20 @@ shell_typist() {
     printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
     wait_for_line "impl Hi for P" || return 0
     printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.hi() }).to_list().join(", ") }\r'
-    wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are" || return 0
     printf 'his(ps)\r'
     wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf 'class C { var n: Int }\r'
     wait_for_line "class C" || return 0
     printf 'fn C.up(self) { self.n += 1 }\r'
-    wait_for_line "C.up : fn(C)" || return 0
+    wait_for_line "C.up : fn(C), not pure" || return 0
     printf 'let c = C { n: 1 }; c.up(); c.n\r'
     wait_for_line "2 : Int" || return 0
     # A resource: its drop method runs when its owner's block ends.
     printf 'resource R { n: Int }\r'
     wait_for_line "resource R" || return 0
     printf 'fn R.drop(self) { print("bye {self.n}") }\r'
-    wait_for_line "R.drop : fn(R)" || return 0
+    wait_for_line "R.drop : fn(R), not pure" || return 0
     printf '{ let r = R { n: 7 }; r.n + 1 }\r'
     wait_for_line "bye 7" || return 0
     wait_for_line "8 : Int" || return 0
@@ -363,7 +370,7 @@ shell_typist() {
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
     printf 'ls\r'
-    wait_for_match "^readme\\.txt +562 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  readme\\.txt +562 bytes  v1\$" || return 0
     printf 'cat readme.txt\r'
     wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
     printf 'write note.txt first\r'
@@ -378,18 +385,31 @@ shell_typist() {
     wait_for_line "labels: private" || return 0
     printf 'revert note.txt x\r'
     wait_for_line "revert: not a version number: x" || return 0
-    # Folders: a file moved into one, and both removed.
+    # The large file, and a copy of it, which has its hash.
+    printf 'cp numbers.txt copy.txt\r'
+    wait_for_line "saved copy.txt version 1" || return 0
+    printf 'versions copy.txt\r'
+    wait_for_match "^v1 +$large_size bytes  $large_hash\$" || return 0
+    # Folders: a file moved into one, which moves into another, where a second
+    # file replaces the first; and all of it removed.
     printf 'mkdir box\r'
     printf 'write draft.txt a draft\r'
     printf 'mv draft.txt box/moved.txt\r'
-    printf 'cd box\r'
+    printf 'mkdir crate\r'
+    printf 'mv box crate/box\r'
+    printf 'write other.txt another draft\r'
+    printf 'mv other.txt crate/box/moved.txt\r'
+    wait_for_match "^mv: .*already: mv --replace other\\.txt crate/box/moved\\.txt replaces it\$" || return 0
+    printf 'mv --replace other.txt crate/box/moved.txt\r'
+    printf 'cd crate/box\r'
     printf 'ls\r'
-    wait_for_match "^moved\\.txt +7 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +13 bytes  v1\$" || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
-    printf 'rm box\r'
-    printf 'cd box\r'
-    wait_for_match "^cd: .*box" || return 0
+    printf 'rm crate/box\r'
+    printf 'rm crate\r'
+    printf 'cd crate\r'
+    wait_for_match "^cd: .*crate" || return 0
     printf 'zone system\r'
     printf 'cd ..\r'
     wait_for_line "cd: this is the top of the zone" || return 0
@@ -549,15 +569,15 @@ check_disk() {
     rm -f "$log.e2fsck" "$copy"
 }
 
-# Init and what system/boot.graph starts, which tools/build-image.sh has
+# Init and what system/boot.sqd starts, which tools/build-image.sh has
 # precompiled.
 precompiled=(init)
 while read -r name; do
     precompiled+=("$name")
-done < <(sed -n 's/^component \(.*\) = .*/\1/p' "$root/system/boot.graph")
+done < <(sed -n 's/^    component: ".*\/\(.*\)\.wasm"$/\1/p' "$root/system/boot.sqd" | sort -u)
 
 # What every machine prints first, in this order: the kernel starts, and init
-# follows system/boot.graph.
+# follows system/boot.sqd.
 expected_boot=(
     "hello from squire"
     "heap: ok"
@@ -566,14 +586,14 @@ expected_boot=(
     "wasm: loaded ${#precompiled[@]} components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
-    "[init] following system/boot.graph"
+    "[init] following system/boot.sqd"
     "wasm: virtio-blk ("
     # The block driver, written in Squire, sets its device up as it starts,
     # as the entropy driver below does.
     "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
+    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -595,7 +615,7 @@ expected_boot=(
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
-    "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress"
+    "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress, timer <- kernel"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
@@ -607,7 +627,7 @@ expected_boot=(
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
-    "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress"
+    "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
@@ -616,10 +636,10 @@ expected_boot=(
 
 # Then, on the shell's machine: the TypeScript apps, and what is typed.
 expected_shell=(
-    # TypeScript (system/tests/ts.graph): each app composed with the WASI
+    # TypeScript (system/tests/ts.sqd): each app composed with the WASI
     # adapter, and only that composition compiled, without SpiderMonkey,
     # which both import from the boot image, precompiled.
-    "[init] following system/tests/ts.graph"
+    "[init] following system/tests/ts.sqd"
     "[rng-4] virtio-rng driver ready (a queue of 4)"
     "[init] started rng-4 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-4"
     "wasm: compiled pong ("
@@ -654,21 +674,21 @@ expected_shell=(
     "todo: there is no item 7"
     # the Squire language's REPL
     "Squire language. :help for help, :quit to go back to the shell."
-    "fib : fn(Int) -> Int"
+    "fib : fn(Int) -> Int, pure"
     "[89, 144, 233] : List<Int>"
     "type error: argument 1 of fib should be Int, not Str"
-    "deep : fn(Int) -> Int"
+    "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
     "record Udp"
-    "udp : fn(Bytes) -> Udp"
+    "udp : fn(Bytes) -> Udp, pure"
     "Udp { src: 12345, dst: 53, len: 8 } : Udp"
     "error: U8 overflow in +"
     "trait Hi"
     "impl Hi for P"
-    "his : fn<T: Hi>(List<T>) -> Str"
+    "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are"
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
@@ -687,6 +707,7 @@ expected_shell=(
     "v1            5 bytes  a7937b64b8caa58f"
     "v2            6 bytes  16367aacb67a4a01"
     "v3            5 bytes  a7937b64b8caa58f"
+    "saved copy.txt version 1"
     # hello.wasm from the disk
     "wasm: compiled hello ("
     "[hello] hello, disk!"
@@ -705,15 +726,15 @@ expected_shell=(
 
 # On the demos' machine.
 expected_demos=(
-    "[init] following system/demos.graph"
+    "[init] following system/demos.sqd"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
     "[hello] hello from a WebAssembly component!"
     "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
     "[init] hello finished"
-    "wasm: compiled ping ("
     "[init] started pong, with no links"
+    "wasm: compiled ping ("
     "[init] started ping: console <- kernel, clock <- kernel, pong <- pong"
     "[ping] pong echoed \"hello from ping\""
     "[ping] pong's counter: 40 + 2 = 42"
@@ -727,11 +748,11 @@ expected_demos=(
     "[ping-fused] calls to pong, in ns per call"
     "[init] ping-fused finished"
     "wasm: compiled spinner ("
-    "wasm: compiled beat ("
     "[init] started spinner-1: console <- kernel, clock <- kernel"
-    "[init] started spinner-2: console <- kernel, clock <- kernel"
     "[init] spawned spinner-1"
+    "[init] started spinner-2: console <- kernel, clock <- kernel"
     "[init] spawned spinner-2"
+    "wasm: compiled beat ("
     "[init] started beat: console <- kernel, timer <- kernel"
     # Two loops at once inside beat: ticks every 300 ms, tocks every 500 ms
     # (tock 2 and tick 3, 100 ms apart, can swap when the CPU is busy:
@@ -742,11 +763,10 @@ expected_demos=(
     "[beat] tick 4"
     "[beat] 4 ticks and 2 tocks, at the same time"
     "[init] beat finished"
-    "[init] following system/tests/no-console.graph"
-    "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
-    "[init] line 7: the instance hello did not start"
+    "[init] following system/tests/no-console.sqd"
+    "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     # The same composition again: found in the compile cache.
-    "[init] following system/tests/cache.graph"
+    "[init] following system/tests/cache.sqd"
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
     "[init] started ping-cached: console <- kernel, clock <- kernel"
@@ -758,7 +778,7 @@ expected_tests=(
     # A virtio driver that misbehaves on purpose, on the second entropy
     # device: every attempt is refused, and the device is reset before a
     # buffer it had is freed.
-    "[init] following system/tests/virtio.graph"
+    "[init] following system/tests/virtio.sqd"
     "wasm: compiled rogue-driver ("
     "[init] started rogue (restarts if it traps): console <- kernel, device <- kernel virtio-rng-2"
     "[rogue] asking for indirect descriptors: feature bit 28 is the kernel's, not the driver's (0 to 23)"
@@ -778,12 +798,12 @@ expected_tests=(
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
     "wasm: restarted rogue (3 of at most 5 restarts a minute)"
     "[rogue] read 64 bytes of entropy through the queue"
-    "[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
-    "[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
-    "[init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net"
+    "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
+    "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
+    "[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net"
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
-    "[init] following system/tests/net.graph"
+    "[init] following system/tests/net.sqd"
     "[rng-3] virtio-rng driver ready (a queue of 4)"
     "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
     "[nic-2] virtio-net driver ready: MAC "
@@ -791,7 +811,7 @@ expected_tests=(
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
-    "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress"
+    "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress, timer <- kernel"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, http <- test-http"
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
@@ -811,13 +831,13 @@ expected_tests=(
     "[fetch] https://squire.test:$https_port/hello: 200 OK (57 bytes)"
     "[fetch] https://squire.test:$https_port/slow: 200 OK (13 bytes)"
     # A certificate for another name, and a name never granted.
-    "[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 65: fetch failed: elsewhere.test is not granted"
+    "[init] fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
     # reaches the store's memory limit.
-    "[init] following system/tests/gc.graph"
+    "[init] following system/tests/gc.sqd"
     "wasm: Winch cannot compile gc ("
     "wasm: compiled gc ("
     "[init] started gc: console <- kernel"
@@ -829,14 +849,14 @@ expected_tests=(
     "[init] started gc-hog: console <- kernel"
     "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
     "wasm: gc-hog trapped: GC heap out of memory: "
-    "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
+    "[init] gc-hog failed: trapped: GC heap out of memory: "
     # Squire modules: an app written in Squire uses the to-do service,
     # also written in Squire, through records, results and lists.
-    "[init] following system/tests/squire.graph"
+    "[init] following system/tests/squire.sqd"
+    "[init] started todo-list: console <- kernel"
     # The client, compiled to WebAssembly GC code: Winch cannot compile it.
     "wasm: Winch cannot compile todo-client ("
     "wasm: compiled todo-client ("
-    "[init] started todo-list: console <- kernel"
     "[init] started todo-client: console <- kernel, entropy <- nothing, todos <- todo-list"
     "[todo-list] added item 1"
     "[todo-list] added item 2"
@@ -849,8 +869,8 @@ expected_tests=(
     # A service whose calls overlap: each returns when it is due, and a
     # trap ends those that wait, and not their caller.
     "wasm: compiled alarm ("
-    "wasm: compiled alarm-client ("
     "[init] started alarm: console <- kernel, timer <- kernel"
+    "wasm: compiled alarm-client ("
     "[init] started alarm-client: console <- kernel, alarm <- alarm"
     "[alarm] slow waits"
     "[alarm] quick waits"
@@ -868,39 +888,39 @@ expected_tests=(
     "[alarm-client] asleep now failed: alarm trapped: "
     "[init] alarm-client finished"
     # Traps in Winch's code: each fault reaches Wasmtime as its trap.
-    "[init] following system/tests/crash.graph"
+    "[init] following system/tests/crash.sqd"
     "wasm: compiled crash ("
     "[init] started unreachable: console <- kernel"
-    "[init] started memory: console <- kernel"
-    "[init] started divide: console <- kernel"
     "[unreachable] trapping with unreachable"
     "wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    "[init] started memory: console <- kernel"
     "[memory] trapping with a load past the end of memory"
     "wasm: memory trapped: wasm trap: out of bounds memory access"
+    "[init] started divide: console <- kernel"
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
     # The same in Cranelift's code, with traps from reading through null.
     "wasm: Winch cannot compile crash-gc ("
     "wasm: compiled crash-gc ("
     "[init] started gc-unreachable: console <- kernel"
-    "[init] started gc-memory: console <- kernel"
-    "[init] started gc-divide: console <- kernel"
-    "[init] started gc-null-struct: console <- kernel"
-    "[init] started gc-null-call: console <- kernel"
-    "[init] started gc-empty-entry: console <- kernel"
-    "[init] started gc-recursion: console <- kernel"
     "[gc-unreachable] trapping with unreachable"
     "wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    "[init] started gc-memory: console <- kernel"
     "[gc-memory] trapping with a load past the end of memory"
     "wasm: gc-memory trapped: wasm trap: out of bounds memory access"
+    "[init] started gc-divide: console <- kernel"
     "[gc-divide] trapping with a division by zero"
     "wasm: gc-divide trapped: wasm trap: integer divide by zero"
+    "[init] started gc-null-struct: console <- kernel"
     "[gc-null-struct] trapping with a field of a null struct"
     "wasm: gc-null-struct trapped: wasm trap: null reference"
+    "[init] started gc-null-call: console <- kernel"
     "[gc-null-call] trapping with a call through a null reference"
     "wasm: gc-null-call trapped: wasm trap: null reference"
+    "[init] started gc-empty-entry: console <- kernel"
     "[gc-empty-entry] trapping with a call through an empty table entry"
     "wasm: gc-empty-entry trapped: wasm trap: uninitialized element"
+    "[init] started gc-recursion: console <- kernel"
     "[gc-recursion] trapping with endless recursion"
     "wasm: gc-recursion trapped: wasm trap: call stack exhausted"
 )
@@ -915,7 +935,7 @@ expect_in_order() {
     done
 }
 
-# Init and the components of system/boot.graph came precompiled in the boot
+# Init and the components of system/boot.sqd came precompiled in the boot
 # image, and the device compiled none of them.
 check_precompiled() {
     local name
@@ -1051,7 +1071,7 @@ shell_machine() {
     fi
 
     # Second boot, the same disk, with the TypeScript apps too: everything
-    # boot.graph starts comes from the boot image again, so the device compiles
+    # boot.sqd starts comes from the boot image again, so the device compiles
     # nothing to boot; pong and the two apps (which link the engine from the
     # boot image), and hello.wasm, which the first boot compiled and kept on
     # disk, come from the disk. When the first boot powered off before it saved
@@ -1060,8 +1080,8 @@ shell_machine() {
     # a slow CI runner, that can take more than 5 seconds. The typing presses
     # the power button too.
     log="$log.second"
-    # The same entropy devices: ts.graph's driver takes the fourth.
-    boot "test-exit-after=$seconds -- system/boot.graph system/tests/ts.graph" second_typist \
+    # The same entropy devices: ts.sqd's driver takes the fourth.
+    boot "test-exit-after=$seconds -- system/boot.sqd system/tests/ts.sqd" second_typist \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
     check_disk
     expect_in_order \
@@ -1113,9 +1133,8 @@ demos_machine() {
     local app row beat spinner rounds lines after_init
     first_boot demos "$demos_graphs" "${expected_demos[@]}"
     check_compiled "" "beat hello pong ping ping+pong spinner"
-    check_failures "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
-[init] line 7: the instance hello did not start
-wasm: init failed: 2 steps failed"
+    check_failures "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0
+wasm: init failed: 1 step failed"
     # Every call was timed over both kinds of link.
     for app in ping ping-fused; do
         for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
@@ -1127,7 +1146,7 @@ wasm: init failed: 2 steps failed"
         has_line "[beat] $beat" || fail "expected beat's $beat"
     done
     # Without its console link, hello printed nothing: its greeting appears
-    # once, from demos.graph.
+    # once, from demos.sqd.
     [[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
         fail "hello greeted without a console link"
     # ping+pong, composed twice, came from the compile cache the second time.
@@ -1157,39 +1176,39 @@ tests_machine() {
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
     check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
-[init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
+[init] rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
-[init] line 16: rogue failed: trapped: unknown handle index 2
+[init] rogue failed: trapped: unknown handle index 2
 wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
-[init] line 17: rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
-[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
-[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
-[init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 65: fetch failed: elsewhere.test is not granted
+[init] rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
+[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
+[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
+[init] fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
-[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
+[init] gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
-[init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: memory trapped: wasm trap: out of bounds memory access
-[init] line 18: memory failed: trapped: wasm trap: out of bounds memory access
+[init] memory failed: trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
-[init] line 19: divide failed: trapped: wasm trap: integer divide by zero
+[init] divide failed: trapped: wasm trap: integer divide by zero
 wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
-[init] line 38: gc-unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] gc-unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: gc-memory trapped: wasm trap: out of bounds memory access
-[init] line 39: gc-memory failed: trapped: wasm trap: out of bounds memory access
+[init] gc-memory failed: trapped: wasm trap: out of bounds memory access
 wasm: gc-divide trapped: wasm trap: integer divide by zero
-[init] line 40: gc-divide failed: trapped: wasm trap: integer divide by zero
+[init] gc-divide failed: trapped: wasm trap: integer divide by zero
 wasm: gc-null-struct trapped: wasm trap: null reference
-[init] line 41: gc-null-struct failed: trapped: wasm trap: null reference
+[init] gc-null-struct failed: trapped: wasm trap: null reference
 wasm: gc-null-call trapped: wasm trap: null reference
-[init] line 42: gc-null-call failed: trapped: wasm trap: null reference
+[init] gc-null-call failed: trapped: wasm trap: null reference
 wasm: gc-empty-entry trapped: wasm trap: uninitialized element
-[init] line 43: gc-empty-entry failed: trapped: wasm trap: uninitialized element
+[init] gc-empty-entry failed: trapped: wasm trap: uninitialized element
 wasm: gc-recursion trapped: wasm trap: call stack exhausted
-[init] line 44: gc-recursion failed: trapped: wasm trap: call stack exhausted
+[init] gc-recursion failed: trapped: wasm trap: call stack exhausted
 wasm: init failed: 19 steps failed"
     grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
     grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
@@ -1229,11 +1248,11 @@ bare_machine() {
     local want
     log="$log.bare"
     disk="" # it has none
-    SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.graph" bare_typist
+    SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.sqd" bare_typist
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] terminal-shell-egress finished" \
         "[init] spawned terminal" \

@@ -61,7 +61,7 @@ pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 /// of [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
 /// The tag, not the version: a patch can change what compiled code looks
 /// like (where a GC object's fields are), and Wasmtime would not notice.
-pub const WASMTIME_TAG: &str = "squire-52.0.0-6";
+pub const WASMTIME_TAG: &str = "squire-52.0.1";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

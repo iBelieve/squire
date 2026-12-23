@@ -187,17 +187,16 @@ interface Http {
     /// What a server answers before the body: as in `Response`.
     record Head { status: U16, reason: Str, headers: List<(Str, Str)> }
 
-    /// A response whose body still comes. Dropping it before its end closes
-    /// the connection. An app can have 8 requests under way at most, of any
-    /// kind: each has a connection.
-    resource Incoming
-
-    fn Incoming.head(self) -> Head
-
-    /// The next bytes of the body, as soon as some come, and none at its
-    /// end. An error if none come for half a minute, or the body stops too
-    /// soon. Do not leave it unread for long: the server may give up.
-    async fn Incoming.read(self) -> Result<Option<Bytes>, Str>
+    /// A response whose body still comes. An app can have 8 requests under
+    /// way at most, of any kind: each has a connection.
+    record Incoming {
+        head: Head,
+        /// The body, in parts as they come. It ends with an error if nothing
+        /// comes for half a minute, or it stops too soon. Leaving it before
+        /// its end closes the connection. Do not leave it unread for long:
+        /// the server may give up.
+        body: Stream<Bytes, Str>,
+    }
 
     /// Send `request`, as `send` does, but return once the response's head
     /// is there: for a body that comes bit by bit, or is long.
@@ -212,7 +211,7 @@ interface Http {
 
     /// `send` with one method, for most requests: `Http.get(url)`, or with
     /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
-    /// library `http` has some ready, such as `Header.content_type(Json)`.
+    /// library `http` has some ready, such as `Header.content_type(.Json)`.
     async fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
     async fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>

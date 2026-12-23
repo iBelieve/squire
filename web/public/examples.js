@@ -24,12 +24,12 @@ export const EXAMPLES = {
     "enum Shape { Circle(Float), Square(Float), Empty }",
     `fn Shape.area(self) -> Float {
   match self {
-    Circle(r) => 3.14159 * r * r,
-    Square(s) => s * s,
-    Empty => 0.0,
+    .Circle(r) => 3.14159 * r * r,
+    .Square(s) => s * s,
+    .Empty => 0.0,
   }
 }`,
-    "[Circle(1.0), Square(2.0), Empty].iter().map(fn(s) { s.area() }).to_list()",
+    "[Shape.Circle(1.0), .Square(2.0), .Empty].iter().map(fn(s) { s.area() }).to_list()",
   ],
 
   errors: [
@@ -90,13 +90,13 @@ enum Shape {
 
 fn Shape.area(self) -> Float {
     match self {
-        Circle(r) => 3.14159 * r * r,
-        Rect { width, height, .. } => width * height,
-        Empty => 0.0,
+        .Circle(r) => 3.14159 * r * r,
+        .Rect { width, height, .. } => width * height,
+        .Empty => 0.0,
     }
 }
 
-let shapes = [Circle(1.0), Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, Empty]
+let shapes = [Shape.Circle(1.0), .Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, .Empty]
 for s in shapes {
     print(s.area())
 }

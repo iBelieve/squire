@@ -6,7 +6,7 @@
 # elsewhere, no virtio devices, a screen, and no PSCI: a power manager turns
 # it off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Init must follow
-# system/boot.graph to its end, leaving out the drivers of the devices it
+# system/boot.sqd to its end, leaving out the drivers of the devices it
 # does not have, the shell must greet, and the timer must tick; and the
 # screen must show the same lines as the serial console.
 #

@@ -1,0 +1,35 @@
+// The FAT file system (FAT12, FAT16 and FAT32, with long names), written in
+// Squire from Microsoft's description of it ("FAT32 File System
+// Specification", version 1.03). SD cards, USB sticks and what computers
+// start from have it.
+//
+// As with the other file systems, the program hands it a disk (lib/disk):
+//
+//     let volume = Volume.open(MyDisk { .. })?
+//     match volume.find("/docs/note.txt")? {
+//         Some(file) => volume.read(file, start: 0, count: file.size)?,
+//         None => ..,
+//     }
+//
+// Files are written whole. `save` puts a new one in place of an old one in
+// one step, so that whenever the power fails, either all of the old one is
+// there or all of the new one. A large file goes in parts:
+//
+//     let volume = Volume.open_to_write(MyDisk { .. })?
+//     volume.set_time(now)
+//     volume.save("/note.txt", bytes("hello"))?
+//
+//     let kernel = volume.new_file()?
+//     kernel.add(part)?
+//     kernel.save("/kernel8.img")?
+//
+// Each change is on the disk for good when its function returns. FAT has no
+// journal, so write.sq says what a crash in the middle of one can leave.
+//
+// Names are the same if only the case of their letters differs. What is on
+// a disk is not trusted: a damaged one gives errors, and never stops the
+// program.
+pub use @/folder/{Entry, Kind}
+pub use @/volume/{MAX_READ, Volume}
+pub use @/write/NewFile
+pub use disk/Disk

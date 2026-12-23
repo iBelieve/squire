@@ -7,7 +7,7 @@
 ;; through null and expects a data abort. The kernel keeps the first page
 ;; unmapped for that (kernel/src/mmu.rs). tools/qemu-test.sh puts the
 ;; component in the boot image as system/tests/crash-gc.wasm and
-;; system/tests/crash.graph runs it.
+;; system/tests/crash.sqd runs it.
 ;;
 ;; `run` prints what it is about to do, then traps, by how many arguments it
 ;; has after its name: none, `unreachable`; one, a load past the end of its
