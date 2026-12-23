@@ -10,12 +10,11 @@ schema squire:init-service/graph/Graph
 instance gc {
     component: "system/tests/gc.wasm"
     link console { from: .Kernel }
+    run
 }
 
 instance "gc-hog" {
     component: "system/tests/gc.wasm"
     link console { from: .Kernel }
+    run { arg exhaust }
 }
-
-run gc
-run "gc-hog" { arg exhaust }

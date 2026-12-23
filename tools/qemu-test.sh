@@ -592,6 +592,7 @@ expected_boot=(
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
     "wasm: egress ("
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
     "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress"
     # The to-do service, written in Squire.
@@ -601,6 +602,7 @@ expected_boot=(
     "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: terminal ("
     "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
+    "[init] spawned terminal"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
@@ -608,8 +610,6 @@ expected_boot=(
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
-    "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
-    "[init] spawned terminal"
     "[init] spawned ssh"
 )
 
@@ -627,13 +627,13 @@ expected_shell=(
     "wasm: compiled ts-hello+wasi ("
     "wasm: instantiated ts-hello in "
     "[init] started ts-hello: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4, pong <- ts-pong"
+    "[ts-hello] hello, TypeScript, from TypeScript: waited "
+    "[ts-hello] the counter was dropped at the end of its block (using)"
+    "[init] ts-hello finished"
     "wasm: composing ts-greet+wasi on the device (fused links)"
     "wasm: compiled ts-greet+wasi ("
     "wasm: instantiated ts-greet in "
     "[init] started ts-greet: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4"
-    "[ts-hello] hello, TypeScript, from TypeScript: waited "
-    "[ts-hello] the counter was dropped at the end of its block (using)"
-    "[init] ts-hello finished"
     "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
     "[init] ts-greet finished"
     "wasm: init finished"
@@ -707,31 +707,31 @@ expected_demos=(
     "[init] following system/demos.sqd"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
-    "[init] started pong, with no links"
-    "wasm: compiled ping ("
-    "[init] started ping: console <- kernel, clock <- kernel, pong <- pong"
-    "wasm: composing ping+pong on the device (fused links)"
-    "wasm: compiled ping+pong ("
-    "[init] started ping-fused: console <- kernel, clock <- kernel"
-    "wasm: compiled spinner ("
-    "[init] started spinner-1: console <- kernel, clock <- kernel"
-    "[init] started spinner-2: console <- kernel, clock <- kernel"
-    "wasm: compiled beat ("
-    "[init] started beat: console <- kernel, timer <- kernel"
     "[hello] hello from a WebAssembly component!"
     "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
     "[init] hello finished"
+    "[init] started pong, with no links"
+    "wasm: compiled ping ("
+    "[init] started ping: console <- kernel, clock <- kernel, pong <- pong"
     "[ping] pong echoed \"hello from ping\""
     "[ping] pong's counter: 40 + 2 = 42"
     "[ping] calls to pong, in ns per call"
     "[init] ping finished"
+    "wasm: composing ping+pong on the device (fused links)"
+    "wasm: compiled ping+pong ("
+    "[init] started ping-fused: console <- kernel, clock <- kernel"
     "[ping-fused] pong echoed \"hello from ping\""
     "[ping-fused] pong's counter: 40 + 2 = 42"
     "[ping-fused] calls to pong, in ns per call"
     "[init] ping-fused finished"
+    "wasm: compiled spinner ("
+    "[init] started spinner-1: console <- kernel, clock <- kernel"
     "[init] spawned spinner-1"
+    "[init] started spinner-2: console <- kernel, clock <- kernel"
     "[init] spawned spinner-2"
+    "wasm: compiled beat ("
+    "[init] started beat: console <- kernel, timer <- kernel"
     # Two loops at once inside beat: ticks every 300 ms, tocks every 500 ms
     # (tock 2 and tick 3, 100 ms apart, can swap when the CPU is busy:
     # checked below).
@@ -743,7 +743,6 @@ expected_demos=(
     "[init] beat finished"
     "[init] following system/tests/no-console.sqd"
     "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
-    "[init] the instance hello did not start"
     # The same composition again: found in the compile cache.
     "[init] following system/tests/cache.sqd"
     "wasm: composing ping+pong on the device (fused links)"
@@ -760,9 +759,6 @@ expected_tests=(
     "[init] following system/tests/virtio.sqd"
     "wasm: compiled rogue-driver ("
     "[init] started rogue (restarts if it traps): console <- kernel, device <- kernel virtio-rng-2"
-    "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
-    "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
-    "[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net"
     "[rogue] asking for indirect descriptors: feature bit 28 is the kernel's, not the driver's (0 to 23)"
     "[rogue] asking for virtio 1.0: feature bit 32 is the kernel's, not the driver's (0 to 23)"
     "[rogue] asking for device feature 0: the device does not offer feature bit 0"
@@ -780,6 +776,9 @@ expected_tests=(
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
     "wasm: restarted rogue (3 of at most 5 restarts a minute)"
     "[rogue] read 64 bytes of entropy through the queue"
+    "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
+    "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
+    "[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net"
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
     "[init] following system/tests/net.sqd"
@@ -789,10 +788,10 @@ expected_tests=(
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
+    "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, http <- test-http"
-    "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
     "[test-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
     "[fetch] 200 OK (57 bytes)"
@@ -820,12 +819,12 @@ expected_tests=(
     "wasm: Winch cannot compile gc ("
     "wasm: compiled gc ("
     "[init] started gc: console <- kernel"
-    "[init] started gc-hog: console <- kernel"
     "[gc] kept the list 1..1000 through a million cells of garbage: it sums to 500500"
     "[gc] and 256 lists of up to 255 cells, in an array: they sum to 2796160"
     "[gc] shapes: 3, areas by call_ref: 54, circles: 1; i31ref: -42; nulls: 1; others: 1"
     "[gc] exceptions: check(5) returned 5, check(-7) threw -7"
     "[init] gc finished"
+    "[init] started gc-hog: console <- kernel"
     "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] gc-hog failed: trapped: GC heap out of memory: "
@@ -837,10 +836,6 @@ expected_tests=(
     "wasm: Winch cannot compile todo-client ("
     "wasm: compiled todo-client ("
     "[init] started todo-client: console <- kernel, entropy <- nothing, todos <- todo-list"
-    "wasm: compiled alarm ("
-    "[init] started alarm: console <- kernel, timer <- kernel"
-    "wasm: compiled alarm-client ("
-    "[init] started alarm-client: console <- kernel, alarm <- alarm"
     "[todo-list] added item 1"
     "[todo-list] added item 2"
     "[todo-client] refused: say what to do: todo add TEXT"
@@ -851,6 +846,10 @@ expected_tests=(
     "[init] todo-client finished"
     # A service whose calls overlap: each returns when it is due, and a
     # trap ends those that wait, and not their caller.
+    "wasm: compiled alarm ("
+    "[init] started alarm: console <- kernel, timer <- kernel"
+    "wasm: compiled alarm-client ("
+    "[init] started alarm-client: console <- kernel, alarm <- alarm"
     "[alarm] slow waits"
     "[alarm] quick waits"
     "[alarm-client] asleep: 2 waiting"
@@ -870,12 +869,12 @@ expected_tests=(
     "[init] following system/tests/crash.sqd"
     "wasm: compiled crash ("
     "[init] started unreachable: console <- kernel"
-    "[init] started memory: console <- kernel"
-    "[init] started divide: console <- kernel"
     "[unreachable] trapping with unreachable"
     "wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    "[init] started memory: console <- kernel"
     "[memory] trapping with a load past the end of memory"
     "wasm: memory trapped: wasm trap: out of bounds memory access"
+    "[init] started divide: console <- kernel"
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
 )
@@ -1067,8 +1066,8 @@ shell_machine() {
     # init's order (the shell's lines come in between).
     ts_lines=(
         "wasm: ts-hello+wasi ("
-        "wasm: ts-greet+wasi ("
         "[ts-hello] the counter was dropped at the end of its block (using)"
+        "wasm: ts-greet+wasi ("
         "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
         "wasm: init finished"
     )
@@ -1089,8 +1088,7 @@ demos_machine() {
     first_boot demos "$demos_graphs" "${expected_demos[@]}"
     check_compiled "" "beat hello pong ping ping+pong spinner"
     check_failures "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0
-[init] the instance hello did not start
-wasm: init failed: 2 steps failed"
+wasm: init failed: 1 step failed"
     # Every call was timed over both kinds of link.
     for app in ping ping-fused; do
         for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
@@ -1131,15 +1129,15 @@ tests_machine() {
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
     check_compiled "rogue-driver crash" "fetch gc todo-client alarm alarm-client hello spinner"
-    check_failures "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
-[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
-[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
+    check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
 [init] rogue failed: trapped: unknown handle index 2
 wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
+[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
+[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
 [init] fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes

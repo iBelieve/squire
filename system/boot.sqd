@@ -65,6 +65,13 @@ instance "terminal-shell-egress" {
     link entropy { from: .Instance("virtio-rng") }
     link sockets { from: .Instance("netstack") }
     link "wall-clock" { from: .Kernel }
+    run {
+        arg allow
+        arg "example.com"
+        arg "*.example.com"
+        arg "wikipedia.org"
+        arg "*.wikipedia.org"
+    }
 }
 
 instance "terminal-shell-http" {
@@ -101,6 +108,7 @@ instance terminal {
     link console { from: .Kernel }
     link port { from: .Instance("pl011") }
     link shells { from: .Instance("terminal-shell") }
+    run { background: true }
 }
 
 instance "ssh-shell-egress" {
@@ -110,6 +118,13 @@ instance "ssh-shell-egress" {
     link entropy { from: .Instance("virtio-rng") }
     link sockets { from: .Instance("netstack") }
     link "wall-clock" { from: .Kernel }
+    run {
+        arg allow
+        arg "example.com"
+        arg "*.example.com"
+        arg "wikipedia.org"
+        arg "*.wikipedia.org"
+    }
 }
 
 instance "ssh-shell-http" {
@@ -145,29 +160,8 @@ instance ssh {
     link shells { from: .Instance("ssh-shell") }
     link timer { from: .Kernel }
     link zones { from: .Instance("store") }
-}
-
-run "terminal-shell-egress" {
-    arg allow
-    arg "example.com"
-    arg "*.example.com"
-    arg "wikipedia.org"
-    arg "*.wikipedia.org"
-}
-
-run terminal {
-    background: true
-}
-
-run "ssh-shell-egress" {
-    arg allow
-    arg "example.com"
-    arg "*.example.com"
-    arg "wikipedia.org"
-    arg "*.wikipedia.org"
-}
-
-run ssh {
-    background: true
-    config: "system/ssh.conf"
+    run {
+        background: true
+        config: "system/ssh.conf"
+    }
 }

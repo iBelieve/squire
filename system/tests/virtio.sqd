@@ -12,6 +12,13 @@ instance rogue {
     restart: true
     link console { from: .Kernel }
     link device { from: .Device("virtio-rng-2") }
+    run { arg features }
+    run { arg read }
+    run { arg budget }
+    run { arg oversize }
+    run { arg "stale-handle" }
+    run { arg "in-flight" }
+    run { arg read }
 }
 
 // A device has one driver at a time: the shell's entropy driver has the
@@ -39,11 +46,3 @@ instance "rng-net" {
     link console { from: .Kernel }
     link device { from: .Device("virtio-net-2") }
 }
-
-run rogue { arg features }
-run rogue { arg read }
-run rogue { arg budget }
-run rogue { arg oversize }
-run rogue { arg "stale-handle" }
-run rogue { arg "in-flight" }
-run rogue { arg read }

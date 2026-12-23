@@ -6,17 +6,16 @@
 //         component: "apps/ping.wasm"
 //         link console { from: .Kernel }
 //         link pong { from: .Instance("pong") }
+//         run { arg "10" }
 //     }
-//     run ping { arg "10" }
 //
-// Init starts the instances in order, and then does the runs in order. An
-// instance can only be linked to one that is above it, so the graph has no
-// cycles.
+// Init starts the instances in order, and does each one's runs before it
+// starts the next. An instance can only be linked to one that is above it,
+// so the graph has no cycles.
 
 /// What a graph holds.
 pub record Graph {
     instance: List<Setup> = []
-    run: List<Run> = []
 }
 
 /// An instance to start.
@@ -37,6 +36,9 @@ pub record Setup {
     keep_compiled: Bool = false
     /// Its links, one for each of its imports: nothing more, nothing less.
     link: List<Wire> = []
+    /// The calls of its `run` export, once it has started. An instance that
+    /// did not start is not run.
+    run: List<Run> = []
 }
 
 /// One import of an instance and who provides it.
@@ -64,8 +66,7 @@ pub enum From {
 
 /// A call of an instance's `run` export.
 pub record Run {
-    /// The instance.
-    name: Str
+    /// The arguments after the instance's name, which is the first.
     arg: List<Str> = []
     /// A boot image file whose text is the last argument. This is for what
     /// only some images configure, like the keys that may log in over SSH: if

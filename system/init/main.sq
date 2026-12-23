@@ -4,7 +4,7 @@
 // composition graph (`system/boot.sqd`, unless its arguments name other
 // files in the boot image, which it follows one after the other), and does
 // what it says: start instances with each import linked to the kernel or to
-// another instance, and then run them. It does all of that through
+// another instance, and run them. It does all of that through
 // `squire:init/kernel` (wit/init.wit), an interface no other component gets.
 //
 // `system/boot.sqd` is generated: squire-mkimage works out its links from
@@ -29,9 +29,9 @@
 //
 // A step that fails is reported and the others still run (one that uses an
 // instance whose links were wrong fails too). A graph that init cannot read
-// starts nothing at all. Once a
-// graph's last run is over, init lets go of its instances: those that were
-// spawned keep running in tasks of their own, and the rest stop.
+// starts nothing at all. Once a graph's last run is over, init lets go of its
+// instances: those that run in the background keep running, and the rest
+// stop.
 use squire:init/Kernel
 use @/graph/{Graph, Run, Setup, Wire}
 
@@ -77,13 +77,22 @@ fn follow(graph: Graph, components: Components) -> Int {
     let system = System { places: [] }
     var failed = 0
     for setup in graph.instance {
-        failed += count(system.start(setup, components))
-        if setup.keep_compiled {
-            failed += count(system.keep_compiled(setup.name))
+        match system.start(setup, components) {
+            // The machine has nothing for it to run for.
+            Ok(false) => {}
+            Ok(true) => {
+                if setup.keep_compiled {
+                    failed += count(system.keep_compiled())
+                }
+                for call in setup.run {
+                    failed += count(system.run(call))
+                }
+            }
+            Err(e) => {
+                print(e)
+                failed += 1
+            }
         }
-    }
-    for call in graph.run {
-        failed += count(system.run(call))
     }
     failed
 }
@@ -153,12 +162,11 @@ resource System {
 resource Place {
     name: Str,
     instance: Instance,
-    // Whether the machine has nothing for it to run for.
-    absent: Bool,
 }
 
-// Start the instance that `setup` describes.
-fn System.start(self, setup: Setup, components: Components) -> Result<Nil, Str> {
+// Start the instance that `setup` describes: whether it is there, and not
+// left out.
+fn System.start(self, setup: Setup, components: Components) -> Result<Bool, Str> {
     let name = setup.name
     let why = "cannot start {name}"
     let index = components.get(setup.component, setup.plug).map_err(fn(e) { "{why}: {e}" })?
@@ -177,35 +185,32 @@ fn System.start(self, setup: Setup, components: Components) -> Result<Nil, Str> 
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
     }
-    let (absent, result) = match started {
+    // What uses it is linked to it even if it is not there.
+    self.places.push(Place { name, instance })
+    match started {
         .Running => {
             print(started_line(setup))
-            (false, Ok(nil))
+            Ok(true)
         }
         .Absent(reason) => {
             print("left out {name}: {reason}")
-            (true, Ok(nil))
+            Ok(false)
         }
-        .Failed(reason) => (false, Err("{why}: {reason}")),
+        .Failed(reason) => Err("{why}: {reason}"),
     }
-    self.places.push(Place { name, instance, absent })
-    result
 }
 
-fn System.keep_compiled(self, name: Str) -> Result<Nil, Str> {
-    let at = self.place(name)?
-    if self.places[at].absent {
-        return Ok(nil)
-    }
+// Have the kernel keep compiled code in the instance started last.
+fn System.keep_compiled(self) -> Result<Nil, Str> {
+    let at = self.places.len() - 1
+    let name = self.places[at].name
     Kernel.keep_compiled(self.places[at].instance).map_err(fn(e) { "cannot keep compiled code in {name}: {e}" })
 }
 
+// Run the instance started last.
 fn System.run(self, call: Run) -> Result<Nil, Str> {
-    let name = call.name
-    let at = self.place(name)?
-    if self.places[at].absent {
-        return Ok(nil)
-    }
+    let at = self.places.len() - 1
+    let name = self.places[at].name
     let config = match call.config {
         None => [],
         Some(path) => match Kernel.read(path) {
@@ -361,44 +366,44 @@ test "init does what the graph says, in order" {
         "    keep_compiled: true",
         "    link console {{ from: .Kernel }}",
         "    link device {{ from: .Device(\"uart\") }}",
+        "    run {{ arg \"1\", arg \"2\" }}",
         "}}",
-        "run x {{ arg \"1\", arg \"2\" }}",
         "instance y {{",
         "    component: \"a.wasm\"",
         "    plug \"b.wasm\"",
         "    link device {{ from: .Instance(\"x\") }}",
         "    link console {{ from: .Nothing }}",
-        "}}",
-        "run y {{ background: true, config: \"keys\" }}",
+        "    run {{ background: true, config: \"keys\" }}",
         // The image has no such file, so it does not run.
-        "run y {{ config: \"none\" }}",
+        "    run {{ config: \"none\" }}",
+        "    run",
+        "}}",
     ])?
     assert_eq(asked, [
         "load a.wasm",
         "imports a.wasm",
         "start x = a.wasm, squire:console/console@0.1.0 <- kernel, test:a/device <- device uart, restart",
         "keep-compiled x",
+        "run x 1 2",
         // b is only fused into another, so it is not compiled.
         "load b.wasm",
         "compose a.wasm+b.wasm",
         "imports a.wasm+b.wasm",
         "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing",
-        "run x 1 2",
         "spawn y a key\nanother",
+        "run y",
     ])
     assert_eq(handles, 0)
 }
 
 test "what the machine has nothing for is left out, which is no failure" {
     Kernel.follow([
-        "instance gone {{ component: \"a.wasm\", keep_compiled: true }}",
+        "instance gone {{ component: \"a.wasm\", keep_compiled: true, run }}",
         "instance user {{",
         "    component: \"a.wasm\"",
         "    link device {{ from: .Instance(\"gone\") }}",
+        "    run",
         "}}",
-        "run gone",
-        "run gone {{ background: true }}",
-        "run user",
     ])?
     assert_eq(asked, [
         "load a.wasm",
@@ -414,21 +419,20 @@ test "steps that fail are counted, and the others still run" {
     let end = Kernel.follow([
         "instance none {{ component: \"missing\" }}",
         "instance broken {{ component: \"broken\" }}",
-        "instance bad {{ component: \"a.wasm\" }}",
+        "instance bad {{ component: \"a.wasm\", run }}",
+        "instance lost {{ component: \"a.wasm\", link clock {{ from: .Kernel }}, run }}",
+        "instance early {{ component: \"a.wasm\", link device {{ from: .Instance(\"user\") }} }}",
         "instance user {{",
         "    component: \"a.wasm\"",
         "    link device {{ from: .Instance(\"bad\") }}",
+        "    run {{ arg fail }}",
+        "    run",
         "}}",
-        "instance lost {{ component: \"a.wasm\", link clock {{ from: .Kernel }} }}",
-        "instance early {{ component: \"a.wasm\", link device {{ from: .Instance(\"late\") }} }}",
-        "instance late {{ component: \"a.wasm\" }}",
-        "run lost",
-        "run user {{ arg fail }}",
-        "run user",
     ])
-    // None, broken, bad, lost, early, and the first two runs.
-    assert_eq(end, Err("7 steps failed"))
-    assert_eq(asked[asked.len() - 1], "run user")
+    // None, broken, bad, lost, early, and user's first run.
+    assert_eq(end, Err("6 steps failed"))
+    let runs = asked.iter().filter(fn(line) { line.starts_with("run") }).to_list()
+    assert_eq(runs, ["run user fail", "run user"])
     assert_eq(handles, 0)
 }
 

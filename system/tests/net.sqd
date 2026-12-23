@@ -41,6 +41,15 @@ instance "test-egress" {
     link "wall-clock" { from: .Kernel }
     link entropy { from: .Instance("rng-3") }
     link sockets { from: .Instance("net-2") }
+    run {
+        arg allow
+        arg "squire.test"
+        arg "wrong-name.test"
+        arg dns
+        arg "10.0.2.2:@DNS_PORT@"
+        arg trust
+        arg "@TEST_ROOT@"
+    }
 }
 
 instance "test-http" {
@@ -54,57 +63,46 @@ instance fetch {
     component: "apps/fetch.wasm"
     link console { from: .Kernel }
     link http { from: .Instance("test-http") }
+    // A granted host: looked up, connected to, its certificate checked, and
+    // the page fetched over TLS.
+    run { arg "https://squire.test:@HTTPS_PORT@/hello" }
+
+    // A body and headers of its own, on the connection that HTTP kept from the
+    // request before: the server answers with what it got.
+    run {
+        arg "--post"
+        arg hello
+        arg "--header"
+        arg "Content-Type:text/plain"
+        arg "--header"
+        arg "X-Test:squire"
+        arg "https://squire.test:@HTTPS_PORT@/echo"
+    }
+
+    // A longer body, which goes in pieces, on the same connection.
+    run {
+        arg "--post"
+        arg "@LONG_BODY@"
+        arg "--header"
+        arg "Content-Type:text/plain"
+        arg "--header"
+        arg "X-Test:long"
+        arg "https://squire.test:@HTTPS_PORT@/echo"
+    }
+
+    // A response that comes in parts, printed as they come.
+    run { arg "--stream", arg "https://squire.test:@HTTPS_PORT@/slow" }
+
+    // Two at once: the second is there first, because the first takes a while.
+    run {
+        arg "https://squire.test:@HTTPS_PORT@/slow"
+        arg "https://squire.test:@HTTPS_PORT@/hello"
+    }
+
+    // A granted name whose server has another's certificate: refused.
+    run { arg "https://wrong-name.test:@HTTPS_PORT@/hello" }
+
+    // A name that was never granted: refused before it is looked up, so the
+    // DNS server never hears of it (tools/qemu-test.sh checks).
+    run { arg "https://elsewhere.test:@HTTPS_PORT@/hello" }
 }
-
-run "test-egress" {
-    arg allow
-    arg "squire.test"
-    arg "wrong-name.test"
-    arg dns
-    arg "10.0.2.2:@DNS_PORT@"
-    arg trust
-    arg "@TEST_ROOT@"
-}
-
-// A granted host: looked up, connected to, its certificate checked, and
-// the page fetched over TLS.
-run fetch { arg "https://squire.test:@HTTPS_PORT@/hello" }
-
-// A body and headers of its own, on the connection that HTTP kept from the
-// request before: the server answers with what it got.
-run fetch {
-    arg "--post"
-    arg hello
-    arg "--header"
-    arg "Content-Type:text/plain"
-    arg "--header"
-    arg "X-Test:squire"
-    arg "https://squire.test:@HTTPS_PORT@/echo"
-}
-
-// A longer body, which goes in pieces, on the same connection.
-run fetch {
-    arg "--post"
-    arg "@LONG_BODY@"
-    arg "--header"
-    arg "Content-Type:text/plain"
-    arg "--header"
-    arg "X-Test:long"
-    arg "https://squire.test:@HTTPS_PORT@/echo"
-}
-
-// A response that comes in parts, printed as they come.
-run fetch { arg "--stream", arg "https://squire.test:@HTTPS_PORT@/slow" }
-
-// Two at once: the second is there first, because the first takes a while.
-run fetch {
-    arg "https://squire.test:@HTTPS_PORT@/slow"
-    arg "https://squire.test:@HTTPS_PORT@/hello"
-}
-
-// A granted name whose server has another's certificate: refused.
-run fetch { arg "https://wrong-name.test:@HTTPS_PORT@/hello" }
-
-// A name that was never granted: refused before it is looked up, so the
-// DNS server never hears of it (tools/qemu-test.sh checks).
-run fetch { arg "https://elsewhere.test:@HTTPS_PORT@/hello" }

@@ -493,12 +493,8 @@ struct Instance<'a> {
     /// What it is linked to: each interface, and who provides it, as the
     /// graph writes that.
     links: Vec<(String, String)>,
-}
-
-/// An instance the graph runs, and what the graph says of how.
-struct Run {
-    name: String,
-    how: Vec<String>,
+    /// What the graph says of how it runs, if it does.
+    run: Vec<String>,
 }
 
 /// `text` as a value in a data file.
@@ -528,7 +524,7 @@ fn item(name: &str) -> String {
 }
 
 /// The graph as a data file.
-fn written(instances: &[Instance], runs: &[Run]) -> String {
+fn written(instances: &[Instance]) -> String {
     let mut out = String::from(HEADER);
     let mut line = |text: String| out.extend([&*text, "\n"]);
     for instance in instances {
@@ -543,12 +539,16 @@ fn written(instances: &[Instance], runs: &[Run]) -> String {
         for (interface, provider) in &instance.links {
             line(format!("    link {} {{ from: {provider} }}", item(interface)));
         }
-        line("}".into());
-    }
-    for run in runs {
-        line(format!("\nrun {} {{", item(&run.name)));
-        for how in &run.how {
-            line(format!("    {how}"));
+        match &instance.run[..] {
+            [] => {}
+            [how] => line(format!("    run {{ {how} }}")),
+            several => {
+                line("    run {".into());
+                for how in several {
+                    line(format!("        {how}"));
+                }
+                line("    }".into());
+            }
         }
         line("}".into());
     }
@@ -566,10 +566,9 @@ fn link(services: &[Service], starts: &[Start]) -> Result<String> {
         devices: Vec::new(),
         used: Vec::new(),
         allowed: Vec::new(),
-        runs: Vec::new(),
     };
     linker.link()?;
-    Ok(written(&linker.instances, &linker.runs))
+    Ok(written(&linker.instances))
 }
 
 const HEADER: &str = "\
@@ -599,8 +598,6 @@ struct Linker<'a> {
     used: Vec<(&'a str, &'a str)>,
     /// The services whose `allow` has configured their egress.
     allowed: Vec<&'a str>,
-    /// The graph's runs so far.
-    runs: Vec<Run>,
 }
 
 impl<'a> Linker<'a> {
@@ -629,9 +626,7 @@ impl<'a> Linker<'a> {
         let caches = self.providers(|interface| is_version_of(interface, COMPILE_CACHE));
         if let Some((_, place)) = self.only(COMPILE_CACHE, &caches)? {
             let cache = self.provided(place, &[])?;
-            let mut instances = self.instances.iter_mut();
-            let cache = instances.find(|i| i.name == cache).expect("it was just started");
-            cache.keep_compiled = true;
+            self.named(&cache).keep_compiled = true;
         }
         for (place, start) in self.started.clone().into_iter().zip(starts) {
             let name = self.instance(place, Vec::new())?;
@@ -639,7 +634,7 @@ impl<'a> Linker<'a> {
             if let Some(path) = &start.config {
                 how.push(format!("config: {}", quoted(path)));
             }
-            self.runs.push(Run { name, how });
+            self.named(&name).run = how;
         }
         // Once everything is linked: another service may be what starts a
         // component that uses them.
@@ -660,6 +655,12 @@ impl<'a> Linker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The instance called `name`, which the graph has.
+    fn named(&mut self, name: &str) -> &mut Instance<'a> {
+        let mut instances = self.instances.iter_mut();
+        instances.find(|i| i.name == name).expect("it was just started")
     }
 
     /// The component that starting the service `name` runs.
@@ -765,13 +766,10 @@ impl<'a> Linker<'a> {
         if self.instances.iter().any(|i| i.name == name) {
             bail!("two instances would be called {name}: rename a component");
         }
+        let mut run = Vec::new();
         if !allow.is_empty() {
-            let how = std::iter::once("arg allow".to_string())
-                .chain(allow.iter().map(|host| format!("arg {}", quoted(host))));
-            self.runs.push(Run {
-                name: name.clone(),
-                how: how.collect(),
-            });
+            run.push("arg allow".to_string());
+            run.extend(allow.iter().map(|host| format!("arg {}", quoted(host))));
         }
         self.instances.push(Instance {
             place,
@@ -783,6 +781,7 @@ impl<'a> Linker<'a> {
             restart: !self.started.contains(&place) && allow.is_empty(),
             keep_compiled: false,
             links,
+            run,
         });
         Ok(name)
     }
@@ -1088,6 +1087,11 @@ instance store {
 instance \"shell-egress\" {
     component: \"services/network/egress.wasm\"
     link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"example.com\"
+        arg \"*.example.com\"
+    }
 }
 
 instance shell {
@@ -1097,16 +1101,7 @@ instance shell {
     link files { from: .Instance(\"store\") }
     link launcher { from: .Kernel }
     link zones { from: .Instance(\"store\") }
-}
-
-run \"shell-egress\" {
-    arg allow
-    arg \"example.com\"
-    arg \"*.example.com\"
-}
-
-run shell {
-    background: true
+    run { background: true }
 }
 "
         );
@@ -1124,11 +1119,16 @@ run shell {
 instance \"mail-egress\" {
     component: \"services/network/egress.wasm\"
     link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"mail.example\"
+    }
 }
 
 instance mail {
     component: \"services/mail/mail.wasm\"
     link egress { from: .Instance(\"mail-egress\") }
+    run { background: true }
 }
 
 instance \"chat-egress\" {
@@ -1140,19 +1140,7 @@ instance \"chat-egress\" {
 instance chat {
     component: \"services/chat/chat.wasm\"
     link egress { from: .Instance(\"chat-egress\") }
-}
-
-run \"mail-egress\" {
-    arg allow
-    arg \"mail.example\"
-}
-
-run mail {
-    background: true
-}
-
-run chat {
-    background: true
+    run { background: true }
 }
 "
         );
@@ -1182,6 +1170,10 @@ run chat {
             "
 instance \"shell-egress\" {
     component: \"services/network/egress.wasm\"
+    run {
+        arg allow
+        arg \"a.example\"
+    }
 }
 
 instance \"shell-http\" {
@@ -1193,10 +1185,15 @@ instance \"shell-http\" {
 instance shell {
     component: \"services/shell/shell.wasm\"
     link http { from: .Instance(\"shell-http\") }
+    run { background: true }
 }
 
 instance \"chat-egress\" {
     component: \"services/network/egress.wasm\"
+    run {
+        arg allow
+        arg \"b.example\"
+    }
 }
 
 instance \"chat-http\" {
@@ -1209,24 +1206,7 @@ instance chat {
     component: \"services/chat/chat.wasm\"
     link egress { from: .Instance(\"chat-egress\") }
     link http { from: .Instance(\"chat-http\") }
-}
-
-run \"shell-egress\" {
-    arg allow
-    arg \"a.example\"
-}
-
-run shell {
-    background: true
-}
-
-run \"chat-egress\" {
-    arg allow
-    arg \"b.example\"
-}
-
-run chat {
-    background: true
+    run { background: true }
 }
 "
         );
@@ -1260,6 +1240,10 @@ run chat {
 instance \"terminal-shell-egress\" {
     component: \"services/network/egress.wasm\"
     link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"a.example\"
+    }
 }
 
 instance \"terminal-shell\" {
@@ -1273,6 +1257,7 @@ instance \"terminal-shell\" {
 instance terminal {
     component: \"services/terminal/terminal.wasm\"
     link shells { from: .Instance(\"terminal-shell\") }
+    run { background: true }
 }
 
 instance \"ssh-shell-egress\" {
@@ -1292,20 +1277,10 @@ instance \"ssh-shell\" {
 instance ssh {
     component: \"services/ssh/ssh.wasm\"
     link shells { from: .Instance(\"ssh-shell\") }
-}
-
-run \"terminal-shell-egress\" {
-    arg allow
-    arg \"a.example\"
-}
-
-run terminal {
-    background: true
-}
-
-run ssh {
-    background: true
-    config: \"system/keys\"
+    run {
+        background: true
+        config: \"system/keys\"
+    }
 }
 "
             ),
@@ -1365,16 +1340,22 @@ run ssh {
         };
         assert_eq!(
             links(&[shell()], "start shell"),
-            "    link files { from: .Nothing }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n}\n\nrun shell {\n    background: true\n}\n"
+            "    link files { from: .Nothing }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n    run { background: true }
+}
+"
         );
         // Provided, but not given.
         assert_eq!(
             links(&[storage(), shell()], "start shell"),
-            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n}\n\nrun shell {\n    background: true\n}\n"
+            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n    run { background: true }
+}
+"
         );
         assert_eq!(
             links(&[storage(), shell()], "start shell { give Zones, give Launcher }"),
-            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Kernel }\n    link zones { from: .Instance(\"store\") }\n}\n\nrun shell {\n    background: true\n}\n"
+            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Kernel }\n    link zones { from: .Instance(\"store\") }\n    run { background: true }
+}
+"
         );
         // One that is there, but private, is a mistake.
         let block = optional(BLOCK);

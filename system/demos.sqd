@@ -7,6 +7,7 @@ schema squire:init-service/graph/Graph
 instance hello {
     component: "apps/hello.wasm"
     link console { from: .Kernel }
+    run { arg Squire }
 }
 
 // ping calls pong, once over kernel links (pong is an instance of its own,
@@ -20,6 +21,7 @@ instance ping {
     link console { from: .Kernel }
     link clock { from: .Kernel }
     link pong { from: .Instance("pong") }
+    run
 }
 
 // ... and once composed with pong into one component (fused links: no kernel
@@ -29,6 +31,7 @@ instance "ping-fused" {
     plug "apps/pong.wasm"
     link console { from: .Kernel }
     link clock { from: .Kernel }
+    run
 }
 
 // Two spinners loop forever and never wait for anything, each in a task of
@@ -38,12 +41,14 @@ instance "spinner-1" {
     component: "apps/spinner.wasm"
     link console { from: .Kernel }
     link clock { from: .Kernel }
+    run { background: true }
 }
 
 instance "spinner-2" {
     component: "apps/spinner.wasm"
     link console { from: .Kernel }
     link clock { from: .Kernel }
+    run { background: true }
 }
 
 // beat waits on the timer (an async function), two loops at once inside
@@ -52,11 +57,5 @@ instance beat {
     component: "apps/beat.wasm"
     link console { from: .Kernel }
     link timer { from: .Kernel }
+    run
 }
-
-run hello { arg Squire }
-run ping
-run "ping-fused"
-run "spinner-1" { background: true }
-run "spinner-2" { background: true }
-run beat

@@ -14,6 +14,7 @@ instance "todo-client" {
     link console { from: .Kernel }
     link entropy { from: .Nothing }
     link todos { from: .Instance("todo-list") }
+    run { arg milk, arg eggs }
 }
 
 // A service whose calls overlap, and a client that makes several at once.
@@ -28,7 +29,5 @@ instance "alarm-client" {
     component: "system/tests/alarm-client.wasm"
     link console { from: .Kernel }
     link alarm { from: .Instance("alarm") }
+    run
 }
-
-run "todo-client" { arg milk, arg eggs }
-run "alarm-client"

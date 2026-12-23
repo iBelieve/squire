@@ -6,6 +6,5 @@ schema squire:init-service/graph/Graph
 // graph after demos.sqd and checks that hello's greeting is missing.
 instance hello {
     component: "apps/hello.wasm"
+    run { arg Squire }
 }
-
-run hello { arg Squire }
