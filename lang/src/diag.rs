@@ -215,6 +215,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
         source: read.text,
         program: source.own_code(program),
         todos: found,
+        checker,
     })
 }
 
@@ -226,6 +227,8 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
+    /// What checked it, which knows its types.
+    pub checker: Checker,
 }
 
 impl Checked {

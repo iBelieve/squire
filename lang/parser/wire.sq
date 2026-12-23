@@ -245,6 +245,11 @@ pub fn Writer.program(self, program: Program) {
         self.flag(says_available)
     }
     self.flag(program.has_fakes)
+    self.count(program.passed_on.len())
+    for one in program.passed_on {
+        self.text(one.name)
+        self.text(one.global)
+    }
 }
 
 /// What the file's `provide` and `interface` blocks are, and the comments on
