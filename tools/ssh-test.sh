@@ -76,8 +76,8 @@ expect "stopping $name: it stops at the next timer tick it runs in" 0
 squire -T "$host" < <(printf 'write ssh.txt over SSH\ncat ssh.txt\nrm ssh.txt')
 expect $'saved ssh.txt version 1\nover SSH' 0
 
-# Files, both ways: a program that then runs, a folder, and one as big as
-# a file can be. Each copy is a new version.
+# Files, both ways: a program that then runs, a folder, and one that is too
+# large to be kept in memory. Each copy is a new version.
 copy() {
     scp -q "${options[@]}" -i "$key" "$@" >"$work/errors" 2>&1 || fail "scp $* failed"
 }
@@ -101,9 +101,15 @@ if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:missing/" 2>"$work
 fi
 squire "$host" ls </dev/null
 [[ "$output" != *missing* ]] || fail "a file took the name of a folder that is not there"
-head -c 1048577 /dev/zero >"$work/too-big"
-if scp -q "${options[@]}" -i "$key" "$work/too-big" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
-    fail "a file that is too big was saved"
+head -c 3000000 /dev/urandom >"$work/large"
+copy "$work/large" "$host:ssh-tree/inside/small"
+copy "$host:ssh-tree/inside/small" "$work/large-back"
+cmp "$work/large" "$work/large-back" || fail "the large file changed on the way"
+# One that breaks off leaves the file as it was. At this speed it takes at
+# least 6 seconds.
+copy "$work/tree/inside/small" "$host:ssh-tree/inside/small"
+if timeout 6 scp -q -l 4000 "${options[@]}" -i "$key" "$work/large" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
+    fail "a copy did not break off"
 fi
 squire "$host" cat ssh-tree/inside/small </dev/null
 expect small 0

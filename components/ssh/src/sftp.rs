@@ -5,9 +5,15 @@
 //! does. A path that does not start with `/` is in `/user`. The apps' zones
 //! are not there, since asking for one makes it.
 //!
-//! The store saves a file whole, as a new version. So what a client writes is
-//! kept here until it closes the file: if the connection ends before, the
-//! file stays as it was.
+//! The store saves a file whole, as a new version. What a client writes is
+//! kept here until it closes the file, or, once that is more than
+//! [`MAX_KEPT`], passed on to the store as it comes. The store keeps none of it
+//! unless the client closes the file: if the connection ends before, the file
+//! stays as it was.
+//!
+//! The same goes for reading: a larger file comes from the store as it is
+//! read. So clients can go back and forth in small files, but have to take
+//! and give large ones in order, as `scp` and `sftp` do.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,10 +27,10 @@ const MAX_READ: usize = 32 * 1024;
 /// The most files and folders a client can have open.
 const MAX_OPEN: usize = 16;
 
-/// The most bytes a file can have: the store takes no more.
-const MAX_FILE: u64 = 1024 * 1024;
+/// The most bytes of an open file to keep.
+const MAX_KEPT: u64 = 1024 * 1024;
 
-/// The most bytes of open files, of all clients together.
+/// The most bytes of open files to keep, of all clients together.
 pub const MAX_HELD: usize = 16 * 1024 * 1024;
 
 /// The entries of a folder to answer with at a time.
@@ -33,12 +39,29 @@ const MAX_ENTRIES: usize = 100;
 /// Where files are: the store, or a stand-in for tests. A path is the names
 /// in it, the zone's first, and is never empty.
 pub trait Files {
+    type Reading: Reading;
+    type Saving: Saving;
+
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String>;
-    fn read(&self, path: &[String]) -> Result<Vec<u8>, String>;
-    fn write(&self, path: &[String], data: &[u8]) -> Result<(), String>;
+    async fn read(&self, path: &[String]) -> Result<Self::Reading, String>;
+    /// Start to save the file `path`.
+    fn save(&self, path: &[String]) -> Result<Self::Saving, String>;
     fn make_folder(&self, path: &[String]) -> Result<(), String>;
     fn remove(&self, path: &[String]) -> Result<(), String>;
     fn rename(&self, from: &[String], to: &[String]) -> Result<(), String>;
+}
+
+/// A file's contents as they come.
+pub trait Reading {
+    /// The next part, or None at the end.
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// A file as it is saved. Dropping it leaves the file as it was.
+pub trait Saving {
+    async fn add(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    /// Save what was added as the file.
+    async fn finish(self) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +73,7 @@ pub struct Entry {
 
 const ZONES: [&str; 2] = ["system", "user"];
 
+const OPEN_READ: u32 = 1;
 const OPEN_WRITE: u32 = 2;
 const OPEN_APPEND: u32 = 4;
 const OPEN_CREATE: u32 = 8;
@@ -73,25 +97,17 @@ fn failure(message: impl Into<String>) -> Failure {
     (STATUS_FAILURE, message.into())
 }
 
+fn no_part() -> Failure {
+    failure("too big: over 1 MiB, only a whole file can be written, in order")
+}
+
 fn no_file() -> Failure {
     (STATUS_NO_FILE, "No such file or folder".into())
 }
 
-enum Handle {
-    File {
-        /// Where to save it: it moves with the file, and is None once that
-        /// is removed.
-        path: Option<Vec<String>>,
-        data: Vec<u8>,
-        writes: bool,
-        /// Whether all that is written goes to its end.
-        appends: bool,
-        /// Whether `data` has to be saved.
-        is_changed: bool,
-        /// Whether there was no room for some of what was written: then the
-        /// file stays as it was.
-        is_broken: bool,
-    },
+enum Handle<F: Files> {
+    File(File<F::Saving>),
+    Large(Large<F::Reading>),
     Folder {
         entries: Vec<Entry>,
         /// How many were answered with.
@@ -99,22 +115,102 @@ enum Handle {
     },
 }
 
+/// An open file.
+struct File<S> {
+    /// Where to save it: it moves with the file, and is None once that is
+    /// removed.
+    path: Option<Vec<String>>,
+    /// Its contents, after the first `passed_on` bytes.
+    data: Vec<u8>,
+    passed_on: u64,
+    /// Where those went.
+    saving: Option<S>,
+    writes: bool,
+    /// Whether all that is written goes to its end.
+    appends: bool,
+    /// The size of what was there, if that was too large to keep. The new
+    /// contents have to take the place of all of it.
+    old_size: u64,
+    /// Whether it has to be saved.
+    is_changed: bool,
+    /// Whether some of what was written is missing: then the file stays as it
+    /// was.
+    is_broken: bool,
+}
+
+impl<S> File<S> {
+    /// Where what is known of its contents ends.
+    fn end(&self) -> u64 {
+        self.passed_on + self.data.len() as u64
+    }
+
+    fn size(&self) -> u64 {
+        self.end().max(self.old_size)
+    }
+
+    /// Whether some of what was there, and was not kept, is still in it.
+    fn has_old_rest(&self) -> bool {
+        self.old_size > self.end()
+    }
+
+    /// Where byte `offset` of the file is in `data`, or would be.
+    fn place(&self, offset: u64) -> Result<u64, Failure> {
+        offset
+            .checked_sub(self.passed_on)
+            .ok_or_else(|| failure("a large file can only be written in order"))
+    }
+}
+
+/// A file too large to keep, which is open to be read.
+struct Large<R> {
+    size: u64,
+    parts: R,
+    /// What came last, from byte `start` of the file on.
+    data: Vec<u8>,
+    start: u64,
+}
+
+impl<R: Reading> Large<R> {
+    /// The `length` bytes from `offset` on, or fewer at the end.
+    async fn read(&mut self, offset: u64, length: usize) -> Result<&[u8], Failure> {
+        if offset < self.start {
+            return Err(failure("a large file can only be read in order"));
+        }
+        if offset >= self.size {
+            return Ok(&[]);
+        }
+        loop {
+            let passed = (offset - self.start).min(self.data.len() as u64);
+            self.start += passed;
+            self.data.drain(..passed as usize);
+            if self.start == offset && self.data.len() >= length {
+                break;
+            }
+            match self.parts.next().await.map_err(failure)? {
+                Some(part) => self.data.extend(part),
+                None => break,
+            }
+        }
+        Ok(&self.data[..self.data.len().min(length)])
+    }
+}
+
 /// A client's SFTP session.
-pub struct Sftp<F> {
+pub struct Sftp<F: Files> {
     files: F,
     /// What came, of which `answered` bytes are done with.
     input: Vec<u8>,
     answered: usize,
-    handles: Vec<Option<Handle>>,
+    handles: Vec<Option<Handle<F>>>,
     /// The bytes of open files, of all sessions.
     held: Rc<Cell<usize>>,
 }
 
-impl<F> Drop for Sftp<F> {
+impl<F: Files> Drop for Sftp<F> {
     fn drop(&mut self) {
         for handle in self.handles.drain(..).flatten() {
-            if let Handle::File { data, .. } = handle {
-                self.held.set(self.held.get() - data.len());
+            if let Handle::File(file) = handle {
+                self.held.set(self.held.get() - file.data.len());
             }
         }
     }
@@ -141,7 +237,7 @@ impl<F: Files> Sftp<F> {
     /// Do what the next message asks: what to answer, or None if it has not
     /// all come yet. One at a time, since a short message can have a long
     /// answer. After an error the session is over.
-    pub fn answer(&mut self) -> Result<Option<Vec<u8>>, String> {
+    pub async fn answer(&mut self) -> Result<Option<Vec<u8>>, String> {
         let Some((length, rest)) = self.input[self.answered..].split_first_chunk() else {
             return Ok(None);
         };
@@ -154,26 +250,26 @@ impl<F: Files> Sftp<F> {
         };
         let message = message.to_vec();
         self.answered += 4 + length;
-        let answer = self.message(message[0], Reader(&message[1..]))?.0;
+        let answer = self.message(message[0], Reader(&message[1..])).await?.0;
         Ok(Some(
             [&(answer.len() as u32).to_be_bytes(), answer.as_slice()].concat(),
         ))
     }
 
-    fn message(&mut self, kind: u8, mut message: Reader) -> Result<Writer, String> {
+    async fn message(&mut self, kind: u8, mut message: Reader<'_>) -> Result<Writer, String> {
         const INIT: u8 = 1;
         const VERSION: u8 = 2;
         if kind == INIT {
             return Ok(Writer(vec![VERSION]).u32(3));
         }
         let id = message.u32().map_err(|(_, e)| e)?;
-        Ok(match self.request(kind, id, message) {
+        Ok(match self.request(kind, id, message).await {
             Ok(answer) => answer,
             Err((code, why)) => status(id, code, &why),
         })
     }
 
-    fn request(&mut self, kind: u8, id: u32, mut message: Reader) -> Result<Writer, Failure> {
+    async fn request(&mut self, kind: u8, id: u32, mut message: Reader<'_>) -> Result<Writer, Failure> {
         const OPEN: u8 = 3;
         const CLOSE: u8 = 4;
         const READ: u8 = 5;
@@ -201,31 +297,36 @@ impl<F: Files> Sftp<F> {
                 if is_folder && self.entry(&path)?.size.is_some() {
                     return Err(failure("this is a file"));
                 }
-                let handle = self.open(path, flags)?;
+                let handle = self.open(path, flags).await?;
                 Ok(self.add(id, handle))
             }
             CLOSE => {
                 let number = self.number(&mut message)?;
-                self.close(number)?;
+                self.close(number).await?;
                 done()
             }
             READ => {
                 let number = self.number(&mut message)?;
                 let (offset, length) = (message.u64()?, message.u32()? as usize);
-                let Some(Handle::File { data, .. }) = &self.handles[number] else {
-                    return Err(failure("this is a folder"));
+                let length = length.min(MAX_READ);
+                let part = match &mut self.handles[number] {
+                    Some(Handle::File(file)) => {
+                        let start = usize::try_from(file.place(offset)?).unwrap_or(usize::MAX);
+                        let part = &file.data[start.min(file.data.len())..];
+                        &part[..part.len().min(length)]
+                    }
+                    Some(Handle::Large(file)) => file.read(offset, length).await?,
+                    _ => return Err(failure("this is a folder")),
                 };
-                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-                let part = &data[start..];
                 if part.is_empty() {
                     return Err((STATUS_END, "End of file".into()));
                 }
-                Ok(reply(DATA, id).string(&part[..part.len().min(length).min(MAX_READ)]))
+                Ok(reply(DATA, id).string(part))
             }
             WRITE => {
                 let number = self.number(&mut message)?;
                 let offset = message.u64()?;
-                self.write(number, offset, message.string()?)?;
+                self.write(number, offset, message.string()?).await?;
                 done()
             }
             STAT | LSTAT => {
@@ -235,7 +336,8 @@ impl<F: Files> Sftp<F> {
             FSTAT => {
                 let number = self.number(&mut message)?;
                 let size = match &self.handles[number] {
-                    Some(Handle::File { data, .. }) => Some(data.len() as u64),
+                    Some(Handle::File(file)) => Some(file.size()),
+                    Some(Handle::Large(file)) => Some(file.size),
                     _ => None,
                 };
                 Ok(reply(ATTRIBUTES, id).attributes(size))
@@ -248,6 +350,11 @@ impl<F: Files> Sftp<F> {
             FSETSTAT => {
                 let number = self.number(&mut message)?;
                 if let Some(size) = message.size()? {
+                    let file = self.file_to_write(number)?;
+                    if file.has_old_rest() && size > file.end() {
+                        return Err(no_part());
+                    }
+                    file.old_size = 0;
                     self.resize(number, size)?;
                 }
                 done()
@@ -313,7 +420,7 @@ impl<F: Files> Sftp<F> {
     }
 
     /// Hold `handle`, and answer with its number.
-    fn add(&mut self, id: u32, handle: Handle) -> Writer {
+    fn add(&mut self, id: u32, handle: Handle<F>) -> Writer {
         let number = match self.handles.iter().position(Option::is_none) {
             Some(number) => number,
             None => {
@@ -335,7 +442,7 @@ impl<F: Files> Sftp<F> {
             .ok_or_else(|| failure("no such handle"))
     }
 
-    fn open(&mut self, path: Vec<String>, flags: u32) -> Result<Handle, Failure> {
+    async fn open(&mut self, path: Vec<String>, flags: u32) -> Result<Handle<F>, Failure> {
         let writes = flags & OPEN_WRITE != 0;
         let entry = match self.entry(&path) {
             Ok(entry) => Some(entry),
@@ -357,98 +464,168 @@ impl<F: Files> Sftp<F> {
         };
         let is_new = size.is_none() || (writes && flags & OPEN_TRUNCATE != 0);
         let mut data = Vec::new();
+        let mut old_size = 0;
         if !is_new {
-            // Before the store sends it.
-            self.check_room(size.unwrap_or(0))?;
-            data = match self.unsaved(&path) {
-                Some(data) => data.clone(),
-                None => self.files.read(&path).map_err(failure)?,
+            data = match (self.unsaved(&path), size.unwrap_or(0)) {
+                (Some(file), _) if file.passed_on > 0 || file.has_old_rest() => {
+                    return Err(failure("it is still being copied"));
+                }
+                (Some(file), size) => {
+                    self.check_room(size)?;
+                    file.data.clone()
+                }
+                (None, size) if size > MAX_KEPT => {
+                    // `scp` replaces a file without saying so here.
+                    if writes && flags & (OPEN_READ | OPEN_APPEND) != 0 {
+                        return Err(no_part());
+                    }
+                    if !writes {
+                        return Ok(Handle::Large(Large {
+                            size,
+                            parts: self.files.read(&path).await.map_err(failure)?,
+                            data: Vec::new(),
+                            start: 0,
+                        }));
+                    }
+                    old_size = size;
+                    Vec::new()
+                }
+                (None, size) => {
+                    // Before the store sends it.
+                    self.check_room(size)?;
+                    self.read(&path, size).await?
+                }
             };
         }
         self.held.set(self.held.get() + data.len());
-        Ok(Handle::File {
+        Ok(Handle::File(File {
             path: Some(path),
             data,
+            passed_on: 0,
+            saving: None,
             writes,
             appends: flags & OPEN_APPEND != 0,
+            old_size,
             is_changed: is_new,
             is_broken: false,
-        })
+        }))
     }
 
-    /// Fail unless `more` bytes of files can be held.
-    fn check_room(&self, more: u64) -> Result<(), Failure> {
-        // A file that is read can have grown since its size was checked.
-        let room = MAX_HELD.saturating_sub(self.held.get()) as u64;
-        match more <= room {
-            true => Ok(()),
-            false => Err(failure(format!(
-                "too big: open files can have {} MiB in all",
-                MAX_HELD >> 20
-            ))),
-        }
-    }
-
-    fn write(&mut self, number: usize, offset: u64, bytes: &[u8]) -> Result<(), Failure> {
-        let (old, appends) = match &self.handles[number] {
-            Some(Handle::File { data, appends, .. }) => (data.len() as u64, *appends),
-            _ => (0, false),
-        };
-        let offset = if appends { old } else { offset };
-        let end = offset.saturating_add(bytes.len() as u64);
-        self.resize(number, end.max(old))?;
-        if let Some(Handle::File { data, .. }) = &mut self.handles[number] {
-            // It has room: `resize` made it.
-            data[offset as usize..end as usize].copy_from_slice(bytes);
-        }
-        Ok(())
-    }
-
-    /// Give a file `size` bytes: new ones are zero.
-    fn resize(&mut self, number: usize, size: u64) -> Result<(), Failure> {
-        let old = match &self.handles[number] {
-            Some(Handle::File {
-                data, writes: true, ..
-            }) => data.len(),
-            _ => return Err(failure("it was not opened to be written")),
-        };
-        let room = match size > MAX_FILE {
-            true => Err(failure("too big: a file can have at most 1 MiB")),
-            false => self.check_room(size.saturating_sub(old as u64)),
-        };
-        if let Some(Handle::File {
-            data,
-            is_changed,
-            is_broken,
-            ..
-        }) = &mut self.handles[number]
-        {
-            match room {
-                Ok(()) => data.resize(size as usize, 0),
-                Err(_) => *is_broken = true,
+    /// All of the file at `path`, which has `size` bytes.
+    async fn read(&self, path: &[String], size: u64) -> Result<Vec<u8>, Failure> {
+        let mut parts = self.files.read(path).await.map_err(failure)?;
+        let mut data = Vec::new();
+        while let Some(part) = parts.next().await.map_err(failure)? {
+            data.extend(part);
+            if data.len() as u64 > size {
+                return Err(failure("the file changed: try again"));
             }
-            *is_changed = true;
-            self.held.set(self.held.get() - old + data.len());
         }
-        room
+        Ok(data)
+    }
+
+    fn check_room(&self, more: u64) -> Result<(), Failure> {
+        check_room(&self.held, more)
+    }
+
+    async fn write(&mut self, number: usize, offset: u64, bytes: &[u8]) -> Result<(), Failure> {
+        let file = self.file_to_write(number)?;
+        let offset = if file.appends { file.size() } else { offset };
+        let end = offset.saturating_add(bytes.len() as u64);
+        let result = self.make_place(number, offset, end).await;
+        let file = self.file_to_write(number)?;
+        match &result {
+            Ok(place) => file.data[*place..*place + bytes.len()].copy_from_slice(bytes),
+            Err(_) => file.is_broken = true,
+        }
+        result.map(|_| ())
+    }
+
+    /// Make room in a file for bytes from `offset` to `end`: where they go in
+    /// its `data`.
+    async fn make_place(&mut self, number: usize, offset: u64, end: u64) -> Result<usize, Failure> {
+        let file = self.file_to_write(number)?;
+        file.place(offset)?;
+        if file.has_old_rest() && offset > file.end() {
+            return Err(no_part());
+        }
+        if end - file.passed_on > MAX_KEPT {
+            // Half of what is there, so that parts can still come somewhat
+            // out of order.
+            let count = (offset - file.passed_on)
+                .min(MAX_KEPT / 2)
+                .min(file.data.len() as u64) as usize;
+            self.pass_on(number, count).await?;
+        }
+        let old_end = self.file_to_write(number)?.end();
+        self.resize(number, end.max(old_end))?;
+        Ok(self.file_to_write(number)?.place(offset)? as usize)
+    }
+
+    /// Pass the first `count` bytes that a file still has on to the store.
+    async fn pass_on(&mut self, number: usize, count: usize) -> Result<(), Failure> {
+        let Some(Handle::File(file)) = &mut self.handles[number] else {
+            return Err(failure("this is no file to write"));
+        };
+        if file.is_broken {
+            return Err(failure("some of it is missing"));
+        }
+        let part = file.data.drain(..count).collect();
+        self.held.set(self.held.get() - count);
+        file.passed_on += count as u64;
+        // One that was removed goes nowhere.
+        let Some(path) = &file.path else { return Ok(()) };
+        if file.saving.is_none() {
+            file.saving = Some(self.files.save(path).map_err(failure)?);
+        }
+        match &mut file.saving {
+            Some(saving) => saving.add(part).await.map_err(failure),
+            None => Ok(()),
+        }
+    }
+
+    fn file_to_write(&mut self, number: usize) -> Result<&mut File<F::Saving>, Failure> {
+        match &mut self.handles[number] {
+            Some(Handle::File(file)) if file.writes => Ok(file),
+            _ => Err(failure("it was not opened to be written")),
+        }
+    }
+
+    /// End what is known of a file at `size`: new bytes are zero.
+    fn resize(&mut self, number: usize, size: u64) -> Result<(), Failure> {
+        let held = self.held.clone();
+        let file = self.file_to_write(number)?;
+        let old = file.data.len();
+        file.is_changed = true;
+        let result = file.place(size).and_then(|kept| match kept > MAX_KEPT {
+            true => Err(no_part()),
+            false => check_room(&held, kept.saturating_sub(old as u64)).map(|()| kept),
+        });
+        match result {
+            Ok(kept) => file.data.resize(kept as usize, 0),
+            Err(_) => file.is_broken = true,
+        }
+        held.set(held.get() - old + file.data.len());
+        result.map(|_| ())
     }
 
     /// Save a file, if it changed.
-    fn close(&mut self, number: usize) -> Result<(), Failure> {
-        let Some(Handle::File {
-            path,
-            data,
-            is_changed,
-            is_broken,
-            ..
-        }) = self.handles[number].take()
-        else {
+    async fn close(&mut self, number: usize) -> Result<(), Failure> {
+        let Some(Handle::File(file)) = self.handles[number].take() else {
             return Ok(());
         };
-        self.held.set(self.held.get() - data.len());
-        match path {
-            Some(_) if is_broken => Err(failure("not saved: some of it is missing")),
-            Some(path) if is_changed => self.files.write(&path, &data).map_err(failure),
+        self.held.set(self.held.get() - file.data.len());
+        match file.path {
+            Some(_) if file.is_broken => Err(failure("not saved: some of it is missing")),
+            Some(_) if file.is_changed && file.has_old_rest() => Err(no_part()),
+            Some(path) if file.is_changed => {
+                let mut saving = match file.saving {
+                    Some(saving) => saving,
+                    None => self.files.save(&path).map_err(failure)?,
+                };
+                saving.add(file.data).await.map_err(failure)?;
+                saving.finish().await.map_err(failure)
+            }
             _ => Ok(()),
         }
     }
@@ -460,6 +637,16 @@ impl<F: Files> Sftp<F> {
         }
         if self.unsaved(to).is_some() {
             return Err(failure("the file is there already"));
+        }
+        // The store has been told where to save it.
+        let is_passed_on = |handle: &Handle<F>| match handle {
+            Handle::File(file) => {
+                file.saving.is_some() && file.path.as_ref().is_some_and(|path| path.starts_with(from))
+            }
+            _ => false,
+        };
+        if self.handles.iter().flatten().any(is_passed_on) {
+            return Err(failure("it is still being copied"));
         }
         match self.stored(from) {
             Ok(_) => self.files.rename(from, to).map_err(failure)?,
@@ -482,24 +669,18 @@ impl<F: Files> Sftp<F> {
     /// all.
     fn move_handles(&mut self, from: &[String], to: Option<&[String]>) {
         for handle in self.handles.iter_mut().flatten() {
-            if let Handle::File { path, .. } = handle
-                && let Some(rest) = path.as_ref().and_then(|path| path.strip_prefix(from))
+            if let Handle::File(file) = handle
+                && let Some(rest) = file.path.as_ref().and_then(|path| path.strip_prefix(from))
             {
-                *path = to.map(|to| [to, rest].concat());
+                file.path = to.map(|to| [to, rest].concat());
             }
         }
     }
 
-    /// What the file at `path` has in it, if it is open and has changes to
-    /// save.
-    fn unsaved(&self, path: &[String]) -> Option<&Vec<u8>> {
+    /// The file at `path`, if it is open and has changes to save.
+    fn unsaved(&self, path: &[String]) -> Option<&File<F::Saving>> {
         self.handles.iter().flatten().find_map(|handle| match handle {
-            Handle::File {
-                path: Some(place),
-                data,
-                is_changed: true,
-                ..
-            } if place == path => Some(data),
+            Handle::File(file) if file.is_changed && file.path.as_deref() == Some(path) => Some(file),
             _ => None,
         })
     }
@@ -522,9 +703,9 @@ impl<F: Files> Sftp<F> {
     /// yet.
     fn entry(&self, path: &[String]) -> Result<Entry, Failure> {
         match (self.unsaved(path), path.last()) {
-            (Some(data), Some(name)) => Ok(Entry {
+            (Some(file), Some(name)) => Ok(Entry {
                 name: name.clone(),
-                size: Some(data.len() as u64),
+                size: Some(file.size()),
             }),
             _ => self.stored(path),
         }
@@ -553,6 +734,14 @@ impl<F: Files> Sftp<F> {
         }
         let entries = self.files.entries(folder).map_err(failure)?;
         entries.into_iter().find(|e| e.name == *name).ok_or_else(no_file)
+    }
+}
+
+/// Fail unless `more` bytes of files can be held besides the `held` ones.
+fn check_room(held: &Cell<usize>, more: u64) -> Result<(), Failure> {
+    match more <= MAX_HELD.saturating_sub(held.get()) as u64 {
+        true => Ok(()),
+        false => Err(failure("too many files are being copied: try again later")),
     }
 }
 

@@ -62,6 +62,10 @@ interface files {
     remove: func(path: string) -> result<_, string>;
     /// Move the file `old_path` to `new_path`, both inside it.
     rename: func(old-path: string, new-path: string) -> result<_, string>;
+    /// Save `data` as the newest version of the file `path` inside it, and
+    /// return the version's number, as `File.write` does. If there is no such
+    /// file, it is made, once all of `data` has come.
+    save: async func(path: string, data: tuple<stream<u8>, future<result<_, string>>>) -> result<u32, string>;
     /// Save the newest version of the file `path` as the newest of the file
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more

@@ -303,12 +303,14 @@ impl Store {
         data: &[u8],
         end: Result<(), String>,
     ) -> Result<u32, String> {
-        self.with_file(zone, path, true, |s, file| {
-            let files = s.instance.squire_storage_files().file();
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
             let store = &mut s.store;
             let stream = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
             let end = FutureReader::new(&mut *store, async { wasmtime::error::Ok(end) }).map_err(trapped)?;
-            let call = store.run_concurrent(async |store| files.call_write(store, file, (stream, end)).await);
+            let path = path.to_string();
+            let call =
+                store.run_concurrent(async |store| folders.call_save(store, root, path, (stream, end)).await);
             flat(block_on(call).flatten())
         })
     }
