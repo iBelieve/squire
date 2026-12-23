@@ -379,6 +379,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "insert",
+        effect: Does::Changes,
         // It charges for the items it moves: few near the end.
         walks: false,
         method: true,
