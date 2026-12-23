@@ -15,7 +15,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The store (`system/store`)
 
-- Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
+- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Give files the time they changed. The disk says 1970 for all of them.
@@ -29,7 +31,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
-- Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
+- Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
@@ -42,9 +44,23 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Let the interpreter pass Streams between components. Only compiled ones can.
+- Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
+- Drop resources that a component's globals replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 
 ## System
 
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+
+## The shell and SSH
+
+- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
+- Restart the SSH server if it traps. It stays stopped now.
+- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
+- Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
+- Keep the times and permissions of copied files (`scp -p`). The store has neither.
+- Compile a program that one login runs without holding up the shells of the others.
+- Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

@@ -9,7 +9,7 @@
 //! (so they can call each other and themselves), before the block's names
 //! have their values.
 
-use crate::ast::{Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target};
+use crate::ast::{Block, Expr, FnDef, LOOP_STREAM, Pattern, Piece, Stmt, StmtKind, Target};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -231,9 +231,15 @@ impl Resolver {
                 self.block(body);
                 self.scopes.pop();
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, stream) => {
                 self.expr(iter);
                 self.scopes.push(Vec::new());
+                if let Some(stream) = stream.get() {
+                    self.bind(&LOOP_STREAM.into(), key(expr), false);
+                    self.expr(stream);
+                    self.scopes.pop();
+                    return;
+                }
                 self.bind(name, key(expr), false);
                 self.block(body);
                 self.scopes.pop();
@@ -340,9 +346,12 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(cond, add);
             walk_block(body, add);
         }
-        Expr::For(_, iter, body) => {
+        Expr::For(_, iter, body, stream) => {
             walk(iter, add);
-            walk_block(body, add);
+            match stream.get() {
+                Some(stream) => walk(stream, add),
+                None => walk_block(body, add),
+            }
         }
         Expr::Fn(def) => walk_block(&def.body, add),
         Expr::Interp(pieces) => {

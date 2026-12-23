@@ -31,8 +31,9 @@
 
 use crate::ast::{
     AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, Filled, FnDef,
-    Form, Holds, ImplDef, MAX_RESOURCE_PARAMS, Maker, Owns, Pattern, Piece, Pos, RangePattern, Stmt,
-    StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, asks_about, same_constants,
+    Form, Holds, ImplDef, LOOP_STREAM, MAX_RESOURCE_PARAMS, Maker, Owns, Pattern, Piece, Pos, RangePattern,
+    Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, asks_about, over_stream,
+    same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -322,6 +323,10 @@ pub(crate) const BUILT_IN_TYPES: &[&str] = &[
 /// (see [`collection`]).
 pub(crate) const COLLECTIONS: &[&str] = &["Map", "Set"];
 
+/// The prelude's resource that a function which yields can make, and a
+/// `for await` loop reads.
+pub(crate) const STREAM: &str = "Stream";
+
 /// Their methods that change them, so that need one that may change.
 const COLLECTION_CHANGES: &[&str] = &[
     "Map.insert",
@@ -553,6 +558,9 @@ struct FnCtx {
     /// For a function whose result is an `Iter` and that yields, the type
     /// of what it yields.
     yields: Option<Ty>,
+    /// Whether what it yields goes in the Stream it makes. Then `ret` is
+    /// what its code ends with: a Result, whose Err ends the Stream.
+    writes: bool,
     /// A list lent to a function around it that it uses (captures): the
     /// function cannot be kept, as it would keep the list.
     uses_lent: Option<Rc<str>>,
@@ -1969,6 +1977,11 @@ impl Checker {
         self.fns.last().map_or(self.top_own, |f| f.own)
     }
 
+    /// Whether it is checking the prelude.
+    pub fn in_prelude(&self) -> bool {
+        self.in_prelude
+    }
+
     /// Note that the code being checked calls something that suspends:
     /// the built-in `what`.
     pub fn suspends_here(&mut self, what: &str) -> Checked<()> {
@@ -3112,6 +3125,7 @@ impl Checker {
                     "Str" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
+                    "Writer" if self.in_prelude => Ty::Writer,
                     name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
                     "List" => {
                         arity(1)?;
@@ -3216,7 +3230,9 @@ impl Checker {
                     return Err("methods are defined at the top level, not inside a block".into());
                 }
                 // `m[key]`, `==` and the interpreter count on them.
-                if !self.in_prelude && of_collection(name) && self.globals.contains_key(name) {
+                let built_in =
+                    of_collection(name) || name.split_once('.').is_some_and(|(key, _)| key == STREAM);
+                if !self.in_prelude && built_in && self.globals.contains_key(name) {
                     return Err(format!("{name} is built in: pick another name"));
                 }
                 if let Some(owner) = self.owners.get(name).filter(|_| top) {
@@ -3947,7 +3963,9 @@ impl Checker {
                 self.removed.insert(global);
             }
             // (The prelude defines some of them.)
-            let built_in = COLLECTIONS.contains(&own_name(name)) || BUILT_IN_TYPES.contains(&own_name(name));
+            let built_in = COLLECTIONS.contains(&own_name(name))
+                || BUILT_IN_TYPES.contains(&own_name(name))
+                || own_name(name) == STREAM;
             if built_in && !self.in_prelude {
                 return Err(format!("{name} is built in: pick another name"));
             }
@@ -4047,7 +4065,9 @@ impl Checker {
             self.bounds = saved_bounds;
             let body = body?;
             for (i, param) in def.generics.iter().enumerate() {
-                if !body.types().any(|ty| ty.has_param(i as u32)) {
+                // A Stream's say what its writer gives, which its type does not.
+                let writer = body.types().any(|ty| *ty == Ty::Writer);
+                if !writer && !body.types().any(|ty| ty.has_param(i as u32)) {
                     return Err(format!(
                         "{} never uses its type parameter {param}: give a field or case a {param}, or leave {param} out",
                         def.name
@@ -5257,6 +5277,17 @@ impl Checker {
             }
             _ => {}
         }
+        if !matches!(sig, Sig::Top(_)) && crate::ast::writes_stream(def).is_some() {
+            return Err(match sig {
+                Sig::Trait => {
+                    "a trait's default method cannot yield to a Stream (not yet): call a function that does"
+                }
+                _ => {
+                    "only a function defined at the top level can yield to a Stream (not yet): call one here"
+                }
+            }
+            .into());
+        }
         self.fn_effs = match &sig {
             Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
             Sig::Local => FnEffs::Fresh,
@@ -5826,6 +5857,12 @@ impl Checker {
                 };
                 if self.fns.last().is_some_and(|f| f.yields.is_some()) {
                     if value.is_some() {
+                        if self.fns.last().is_some_and(|f| f.writes) {
+                            return Err(
+                                "this function yields to its Stream, so return takes no value: return ends the Stream, and Err(e)? ends it with an error"
+                                    .into(),
+                            );
+                        }
                         return Err(
                             "this function yields its items, so return takes no value: return ends the Iter"
                                 .into(),
@@ -5859,7 +5896,7 @@ impl Checker {
                         Some(f) if matches!(self.resolve(&f.ret), Ty::Iter(..)) => {
                             "a closure cannot make an Iter yet: use a named function".into()
                         }
-                        _ => "yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+                        _ => "yield is for a function whose result is an Iter or a Stream, like fn evens() -> Iter<Int>"
                             .into(),
                     });
                 };
@@ -5982,7 +6019,21 @@ impl Checker {
         // yield, its value is the Iter it hands on).
         let yields = match self.resolve(&ret) {
             Ty::Iter(item, _) if crate::ast::yields(&def.body) => Some((*item).clone()),
+            Ty::Named(stream, args) if &*stream == STREAM && crate::ast::yields(&def.body) => {
+                self.keeps_params(name, def, &params)?;
+                Some(args[0].clone())
+            }
             _ => None,
+        };
+        // One that writes a Stream runs as the Stream is read, and may
+        // suspend then: calling it does not.
+        let writes = match (self.resolve(&ret), &yields) {
+            (Ty::Named(_, args), Some(_)) => Some(args[1].clone()),
+            _ => None,
+        };
+        let (ret, own) = match &writes {
+            Some(error) => (Rc::new(Ty::result(Ty::Nil, error.clone())), self.effects.fresh()),
+            None => (ret, own),
         };
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
@@ -5990,6 +6041,7 @@ impl Checker {
             loops: 0,
             base: self.scopes.len(),
             yields: yields.clone(),
+            writes: writes.is_some(),
             uses_lent: None,
             returns: false,
         });
@@ -6067,6 +6119,30 @@ impl Checker {
                 self.display(&ret),
                 self.display(&body)
             ));
+        }
+        Ok(())
+    }
+
+    /// Fail unless the function `def`, which writes a Stream, keeps what it
+    /// is passed (its parameters' types are `params`): it runs as the
+    /// Stream is read, after the call that made it.
+    fn keeps_params(&self, name: &str, def: &FnDef, params: &[Ty]) -> Checked<()> {
+        for (param, ty) in def.params.iter().zip(params) {
+            let ty = self.resolve(ty);
+            if matches!(ty, Ty::Iter(..)) {
+                return Err(format!(
+                    "{name} writes its Stream after the call that made it, and an Iter ends with that call: take a List instead of the Iter {}",
+                    param.name
+                ));
+            }
+            let lent =
+                self.affine(&ty) || collection(&ty).is_some() || matches!(ty, Ty::Param(_) | Ty::Fn(..));
+            if lent && !param.own {
+                return Err(format!(
+                    "{name} writes its Stream after the call that made it, so it must keep what it is passed: write own {}",
+                    param.name
+                ));
+            }
         }
         Ok(())
     }
@@ -6158,11 +6234,32 @@ impl Checker {
         Ok(ty)
     }
 
+    /// A loop over `iter`, a Stream of type `ty`: it takes the Stream, which
+    /// ends with it, and is the loop `stream` ([`over_stream`]).
+    fn for_stream(&mut self, iter: &At<Expr>, ty: Ty, stream: &At<Expr>) -> Checked<()> {
+        if !matches!(iter.node, Expr::Await(_)) {
+            return Err(
+                "this loop waits for its Stream's parts, so it needs `await`: for await part in ...".into(),
+            );
+        }
+        self.consume(crate::ast::loop_head(iter), &ty)?;
+        let local = Local::new(ty, Kind::Let, false, self.pos);
+        self.scopes.push(HashMap::from([(LOOP_STREAM.into(), local)]));
+        let ty = self.expr(stream);
+        self.pop_scope(ty.is_ok());
+        ty.map(drop)
+    }
+
     /// A loop over something of type `ty` asks it for items: an Iter's
     /// code runs then, and may suspend.
     fn pulls(&mut self, ty: &Ty) -> Checked<()> {
         match self.resolve(ty) {
             Ty::Iter(_, eff) => self.reaches(eff, LOOP_ITER),
+            // Its loop calls Stream.next, which suspends.
+            Ty::Named(name, _) if &*name == STREAM => {
+                self.site(Eff::Suspends, "a loop's Stream");
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -6492,8 +6589,12 @@ impl Checker {
                 })?;
                 Ty::Nil
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, stream) => {
                 let iter_ty = self.loop_head(iter)?;
+                if matches!(self.resolve(&iter_ty), Ty::Named(name, _) if &*name == STREAM) {
+                    let stream = stream.get_or_init(|| Box::new(over_stream(name, body, self.pos)));
+                    return self.for_stream(iter, iter_ty, stream).map(|()| Ty::Nil);
+                }
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
                 let item = match self.concrete(&iter_ty) {
@@ -6916,7 +7017,7 @@ impl Checker {
     /// Whether the code being checked may use the fields of the type
     /// `name`: a Map's and a Set's are for the prelude's methods.
     fn may_look_into(&self, name: &str) -> bool {
-        self.in_prelude || !COLLECTIONS.contains(&name)
+        self.in_prelude || !(COLLECTIONS.contains(&name) || name == STREAM)
     }
 
     /// `base.field`.
@@ -8334,7 +8435,7 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::List(_) => "List",
         Ty::Iter(..) => "Iter",
         Ty::Named(name, _) => name,
-        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer => return None,
     })
 }
 

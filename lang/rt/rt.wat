@@ -68,7 +68,11 @@
     (field $owed_len (mut i32))
     ;; As it waits for a call of the host's: what the call uses of linear
     ;; memory (a region, see `fmt.rs`), where its result goes too.
-    (field $memory (mut i32))))
+    (field $memory (mut i32))
+    ;; As it waited for a read or write of a stream: how that went.
+    (field $copied (mut i32))
+    ;; Whether it did not start yet, though it is in the run queue ($spawn).
+    (field $fresh (mut i32))))
   (type $tasks (array (mut (ref null $task))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
@@ -89,8 +93,34 @@
     (field $under_way (mut i32))
     ;; An export's arguments, for its glue to drop those lent to it.
     (field $args (ref null $frames))
+    ;; Whether its result is given, and how many streams that it gave away
+    ;; are still written ($spawn): it is done once none is.
+    (field $done (mut i32))
+    (field $spawned (mut i32))
     ;; Its number: how many had begun ($opened), it included.
     (field $number i64)))
+  ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
+  ;; until it is done, and what that was passed.
+  (type $writer (struct
+    (field $run (mut funcref))
+    (field $args (mut anyref))
+    ;; What it gave last: an item (a number in a box), or as it ended, its
+    ;; Result.
+    (field $given (mut anyref))
+    ;; Whether its reader left: then it returns where it yielded.
+    (field $stopped (mut i32))
+    ;; Whether it started, and whether it suspended to yield an item.
+    (field $started (mut i32))
+    (field $yielded (mut i32))
+    ;; Its frames and its fields replaced, while its code does not run: it
+    ;; has the running task's place for them as it does.
+    (field $frames (mut (ref null $frames)))
+    (field $n (mut i32))
+    (field $owed (mut (ref null $owed_list)))
+    (field $owed_len (mut i32))
+    ;; Whether a task reads it: from when it asks for an item until it has it.
+    (field $reading (mut i32))))
+  (type $writer_fn (func (param (ref null $writer))))
   (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
@@ -147,6 +177,8 @@
   (data $d_char_at "char_at")
   (data $d_inside " is inside a character")
   (data $d_overflow "Int overflow")
+  (data $d_reading "this Stream is being read")
+  (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
@@ -1379,7 +1411,7 @@
       (ref.null $frames) (i32.const 0) (ref.null $task)
       (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
       (i32.const 0) (ref.null any) (ref.null $bytes)
-      (ref.null $owed_list) (i32.const 0) (i32.const 0)))
+      (ref.null $owed_list) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
 
   ;; Make `task` the running one: the one running keeps its owed list.
   (func $switch_to (param $task (ref null $task))
@@ -1502,7 +1534,45 @@
       (ref.null $task) (ref.null $task) (ref.null $task)
       (i32.const 0) (i32.const 0)
       (local.get $args)
+      (i32.const 0) (i32.const 0)
       (global.get $opened))))
+
+  ;; A task of the running call's that runs `run` with `f`, once the running
+  ;; one waits. Nobody waits for it but the end of the call, which it fails
+  ;; if it does.
+  (func $spawn (param $f anyref) (param $run funcref)
+    (local $t (ref null $task)) (local $c (ref null $call))
+    (local.set $c (global.get $call))
+    (local.set $t (call $task_new (ref.null $task) (i32.const 0) (local.get $f) (local.get $run)))
+    (struct.set $task $fresh (local.get $t) (i32.const 1))
+    (struct.set $call $spawned (local.get $c)
+      (i32.add (struct.get $call $spawned (local.get $c)) (i32.const 1)))
+    (call $enqueue (local.get $t)))
+
+  ;; The task that runs, which $spawn made, is done.
+  (func $spawned_done
+    (struct.set $call $spawned (global.get $call)
+      (i32.sub (struct.get $call $spawned (global.get $call)) (i32.const 1))))
+
+  ;; Go on with a call whose result is given, as $go_on: until what it
+  ;; spawned is done.
+  (func $go_on_spawned (result i32)
+    (local $c (ref null $call)) (local $t (ref null $task))
+    (local.set $c (global.get $call))
+    (struct.set $call $done (local.get $c) (i32.const 1))
+    (if (i32.eqz (struct.get $call $spawned (local.get $c))) (then (return (i32.const 0))))
+    ;; The others' turn may be in the queue already.
+    (local.set $t (struct.get $call $head (local.get $c)))
+    (block $queued
+      (loop $look
+        (if (ref.is_null (local.get $t))
+          (then
+            (call $enqueue (struct.get $call $turn (local.get $c)))
+            (br $queued)))
+        (br_if $queued (ref.eq (local.get $t) (struct.get $call $turn (local.get $c))))
+        (local.set $t (struct.get $task $next (local.get $t)))
+        (br $look)))
+    (call $turn_over (call $go_on)))
 
   ;; Run the new call's `main` until its task first suspends, then as
   ;; $go_on.
@@ -1537,7 +1607,9 @@
           (return (i32.or (i32.const 2)
             (i32.shl (struct.get $call $set (local.get $c)) (i32.const 4))))))
       (call $switch_to (local.get $t))
-      (global.set $mode (i32.const 2))
+      (if (struct.get $task $fresh (local.get $t))
+        (then (struct.set $task $fresh (local.get $t) (i32.const 0)))
+        (else (global.set $mode (i32.const 2))))
       (if (call $dead (local.get $t))
         (then
           ;; It ends here: it rewinds and fails where it suspended.
@@ -1556,6 +1628,14 @@
           (call_ref $main_fn (struct.get $call $main (local.get $c)))
           (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
           (br $next)))
+      ;; One that $spawn made: if it is the last, the call may be done.
+      (if (ref.is_null (struct.get $task $parent (local.get $t)))
+        (then
+          (call_ref $task_fn (local.get $t)
+            (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t))))
+          (br_if $next (struct.get $call $spawned (local.get $c)))
+          (br_if $next (i32.eqz (struct.get $call $done (local.get $c))))
+          (return (i32.const 0))))
       ;; A task `at_once` started: it ends done, suspended or failed.
       (block $failed (result (ref null $bytes))
         (try_table (catch $fail $failed)
@@ -1569,6 +1649,101 @@
 
   (func $stuck
     (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49))))
+
+  ;; Streams that Squire functions write. A writer's code runs as its
+  ;; Stream is read, in the task that reads it. It suspends to yield an
+  ;; item, and only it unwinds: its reader goes on. When it waits for
+  ;; something else, its reader waits with it, and both unwind.
+  (func $writer_new (param $run funcref) (param $args anyref) (result (ref null $writer))
+    (struct.new $writer (local.get $run) (local.get $args) (ref.null any)
+      (i32.const 0) (i32.const 0) (i32.const 0)
+      (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)
+      (i32.const 0)))
+
+  ;; Exchange what the writer and the running task keep: as its code
+  ;; starts to run, and again as it stops.
+  (func $swap_writer (param $w (ref null $writer))
+    (local $t (ref null $task)) (local $frames (ref null $frames)) (local $n i32)
+    (local $owed (ref null $owed_list))
+    (local.set $t (global.get $current))
+    (local.set $frames (struct.get $writer $frames (local.get $w)))
+    (local.set $n (struct.get $writer $n (local.get $w)))
+    (struct.set $writer $frames (local.get $w) (struct.get $task $frames (local.get $t)))
+    (struct.set $writer $n (local.get $w) (struct.get $task $n (local.get $t)))
+    (struct.set $task $frames (local.get $t) (local.get $frames))
+    (struct.set $task $n (local.get $t) (local.get $n))
+    (local.set $owed (struct.get $writer $owed (local.get $w)))
+    (local.set $n (struct.get $writer $owed_len (local.get $w)))
+    (struct.set $writer $owed (local.get $w) (global.get $owed_deferred))
+    (struct.set $writer $owed_len (local.get $w) (global.get $owed_deferred_len))
+    (global.set $owed_deferred (local.get $owed))
+    (global.set $owed_deferred_len (local.get $n)))
+
+  ;; Run the writer until it yields an item (1) or is done (0). If it
+  ;; waits, the running task suspends.
+  (func $written (param $w (ref null $writer)) (result i32)
+    (local $message (ref null $bytes))
+    ;; Resuming (mode 2), it was waiting, and resumes too; else it starts,
+    ;; or resumes where it yielded. Meanwhile neither another task nor its
+    ;; own code can read it.
+    (if (i32.ne (global.get $mode) (i32.const 2))
+      (then
+        (if (struct.get $writer $reading (local.get $w))
+          (then (throw $fail (array.new_data $bytes $d_reading (i32.const 0) (i32.const 25)))))
+        (if (ref.is_null (struct.get $writer $run (local.get $w)))
+          (then (throw $fail (array.new_data $bytes $d_writer_failed (i32.const 0) (i32.const 27)))))
+        (struct.set $writer $reading (local.get $w) (i32.const 1))))
+    (if (struct.get $writer $started (local.get $w))
+      (then (global.set $mode (i32.const 2)))
+      (else (struct.set $writer $started (local.get $w) (i32.const 1))))
+    (struct.set $writer $yielded (local.get $w) (i32.const 0))
+    (call $swap_writer (local.get $w))
+    (block $ran
+      (block $failed (result (ref null $bytes))
+        (try_table (catch $fail $failed)
+          (call_ref $writer_fn (local.get $w)
+            (ref.cast (ref $writer_fn) (struct.get $writer $run (local.get $w)))))
+        (br $ran))
+      (local.set $message)
+      (call $swap_writer (local.get $w))
+      (struct.set $writer $reading (local.get $w) (i32.const 0))
+      (struct.set $writer $run (local.get $w) (ref.null func))
+      (throw $fail (local.get $message)))
+    (call $swap_writer (local.get $w))
+    (if (global.get $mode)
+      (then
+        (if (struct.get $writer $yielded (local.get $w))
+          (then
+            (struct.set $writer $reading (local.get $w) (i32.const 0))
+            (global.set $mode (i32.const 0))))
+        (return (struct.get $writer $yielded (local.get $w)))))
+    (struct.set $writer $reading (local.get $w) (i32.const 0))
+    (struct.set $writer $run (local.get $w) (ref.null func))
+    (struct.set $writer $args (local.get $w) (ref.null any))
+    (i32.const 0))
+
+  ;; `yield item`, in the writer's code: it suspends, for its reader to
+  ;; take the item, and goes on when that asks for more.
+  (func $give (param $w (ref null $writer)) (param $item anyref)
+    (if (i32.eq (global.get $mode) (i32.const 2))
+      (then (call $resumed) (return)))
+    (struct.set $writer $given (local.get $w) (local.get $item))
+    (struct.set $writer $yielded (local.get $w) (i32.const 1))
+    (global.set $mode (i32.const 1)))
+
+  ;; What the writer gave last.
+  (func $given (param $w (ref null $writer)) (result anyref)
+    (local $given anyref)
+    (local.set $given (struct.get $writer $given (local.get $w)))
+    (struct.set $writer $given (local.get $w) (ref.null any))
+    (local.get $given))
+
+  ;; End the writer, whose reader left: its code returns where it yielded,
+  ;; or as it starts.
+  (func $stop_writer (param $w (ref null $writer))
+    (if (ref.is_null (struct.get $writer $run (local.get $w))) (then (return)))
+    (struct.set $writer $stopped (local.get $w) (i32.const 1))
+    (drop (call $written (local.get $w))))
 
   ;; Calls of async exports, and waiting for the host. A call of an async
   ;; import that is not done at once is a subtask, whose handle joins the
@@ -1636,7 +1811,8 @@
 
   ;; Go on with a call of an async export, which the component model calls
   ;; back with an event: none (0) as it goes on soon, or (1) that the
-  ;; subtask `handle` is in `state`.
+  ;; subtask `handle` is in `state`, or (2 to 5) that a read or write of the
+  ;; stream or future `handle` went as `state` says.
   (func $resume (param $event i32) (param $handle i32) (param $state i32) (result i32)
     (local $c (ref null $call))
     (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
@@ -1654,6 +1830,15 @@
     (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
       (then
         (call $subtask_drop (local.get $handle))
+        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
+        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+        (struct.set $call $under_way (local.get $c)
+          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+    (if (i32.ge_u (local.get $event) (i32.const 2))
+      (then
+        (call $waitable_join (local.get $handle) (i32.const 0))
+        (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
+          (local.get $state))
         (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
         (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
         (struct.set $call $under_way (local.get $c)
@@ -1716,6 +1901,31 @@
     (struct.set $call $under_way (local.get $c)
       (i32.add (struct.get $call $under_way (local.get $c)) (i32.const 1)))
     (global.set $mode (i32.const 1)))
+
+  ;; Reading and writing the component model's streams
+  ;; (`src/compile/wit_stream.rs`). How the last read or write went: how many
+  ;; bytes it copied, above 4 bits that are not 0 if the other end is gone.
+  (global $copied (mut i32) (i32.const 0))
+
+  ;; A read or write of `handle`, with `memory`, gave `status`: either how it
+  ;; went, or (-1) that it is not done. Then the running task suspends.
+  (func $copying (param $status i32) (param $handle i32) (param $memory i32)
+    (global.set $copied (local.get $status))
+    (if (i32.eq (local.get $status) (i32.const -1))
+      (then (call $wait_host (i32.shl (local.get $handle) (i32.const 4)) (local.get $memory)))))
+
+  ;; The running task resumes, its read or write done: what that used of
+  ;; linear memory.
+  (func $copy_resumed (result i32)
+    (call $resumed)
+    (global.set $copied (struct.get $task $copied (global.get $current)))
+    (struct.get $task $memory (global.get $current)))
+
+  ;; The bytes that a read copied to `ptr`.
+  (func $part_read (param $ptr i32) (result (ref null $buf))
+    (local $len i32)
+    (local.set $len (i32.shr_u (global.get $copied) (i32.const 4)))
+    (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len))))
 
   ;; @sorts: build.rs puts the functions of rt_sort.wat and rt_numbers.wat here.
 )
