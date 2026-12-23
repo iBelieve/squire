@@ -117,7 +117,7 @@ fn note_given(expr: &Expr, given: &mut HashSet<*const Expr>) {
 }
 
 /// The methods of a Map and a Set that change it.
-const COLLECTION_CHANGES: &[&str] = &[
+pub const COLLECTION_CHANGES: &[&str] = &[
     "Map.insert",
     "Map.remove",
     "Map.clear",
@@ -616,14 +616,67 @@ impl<'a> Program<'a> {
         does
     }
 
-    /// The variables that `block` assigns or changes, and the functions made
-    /// in it.
-    pub fn assigned(&self, block: &Block, inside: bool) -> BTreeSet<Rc<str>> {
+    /// The variables that `stmts` assign or change, and the functions made
+    /// in them.
+    pub fn assigned(&self, stmts: &[Stmt], inside: bool) -> BTreeSet<Rc<str>> {
         let mut does = Doing::default();
-        walk(block, true, &mut |node, at| {
-            self.scan_node(&node, at.ty, inside, &mut does)
-        });
+        for stmt in stmts {
+            walk_stmt(stmt, true, &mut |node, at| {
+                self.scan_node(&node, at.ty, inside, &mut does)
+            });
+        }
         does.assigned
+    }
+
+    /// What asking `iter` for its next item does, in a loop.
+    pub fn goes_through(&self, iter: &At<Expr>, inside: bool, does: &mut Doing) {
+        match iter.known_ty() {
+            // It runs the code that makes the items.
+            Some(Ty::Iter(..)) => self.passes(iter, inside, does),
+            Some(ty) if is_list(ty) || matches!(ty, Ty::Str | Ty::Range) => {}
+            // A Stream, where this waits, so any other code can run.
+            _ => does.own.all = true,
+        }
+    }
+
+    /// Call `see` with each place that `node` changes a part of, as its
+    /// code says it.
+    pub fn changed_places(&self, node: &Node<'_>, see: &mut impl FnMut(&At<Expr>)) {
+        let mut lent = |name: &str, args: &Args| {
+            let Some(def) = self.fns.get(name) else { return };
+            let own = def.params.len().saturating_sub(args.all().len());
+            let params = def.params[own..].iter().zip(args.all());
+            params
+                .filter(|(param, _)| param.changes)
+                .for_each(|(_, arg)| see(arg));
+        };
+        match node {
+            Node::Expr(Expr::Call(_, args, Some(name))) => lent(name, args),
+            Node::Expr(Expr::Call(callee, args, None)) => {
+                let Expr::Var(name) = &callee.node else { return };
+                lent(name, args);
+                let changes = || builtins::find(name).is_some_and(|b| b.effect == Does::Changes);
+                if builtins::is_place_form(name, args.given.len()) || changes() {
+                    args.given.first().into_iter().for_each(see);
+                }
+            }
+            Node::Expr(Expr::Method(base, name, args, callee)) => match callee {
+                Callee::Builtin => {
+                    if builtins::find(name).is_some_and(|b| b.effect == Does::Changes) {
+                        see(base);
+                    }
+                }
+                Callee::Method(f) | Callee::Static(f) => {
+                    lent(f, args);
+                    if COLLECTION_CHANGES.contains(&&**f) {
+                        see(base);
+                    }
+                }
+                Callee::Trait(_) | Callee::Cases(_) | Callee::CaseIndex => {}
+            },
+            Node::Stmt(StmtKind::Assign(Target::Index(list, _), ..)) => see(list),
+            _ => {}
+        }
     }
 
     pub fn scan_expr(&self, expr: &At<Expr>, inside: bool, does: &mut Doing) {
@@ -717,17 +770,7 @@ impl<'a> Program<'a> {
 
     fn scan_call(&self, e: &Expr, inside: bool, does: &mut Doing) {
         match e {
-            // It runs the code that makes the items.
-            Expr::For(_, iter, ..) if matches!(iter.known_ty(), Some(Ty::Iter(..))) => {
-                self.passes(iter, inside, does);
-            }
-            Expr::For(_, iter, ..)
-                if !iter
-                    .known_ty()
-                    .is_some_and(|ty| is_list(ty) || matches!(ty, Ty::Str | Ty::Range)) =>
-            {
-                does.values = true;
-            }
+            Expr::For(_, iter, ..) => self.goes_through(iter, inside, does),
             // Whether it waits is in the type of the function it is in. If
             // that depends on what it calls, that is a value.
             Expr::Await(_) => does.passed = true,
@@ -788,6 +831,7 @@ impl<'a> Program<'a> {
                         let method = f.rsplit_once('.').map_or(&**f, |(_, m)| m);
                         does.calls.extend(self.checker.trait_methods_named(method));
                     }
+                    Callee::Cases(_) | Callee::CaseIndex => {}
                 }
             }
             _ => {}

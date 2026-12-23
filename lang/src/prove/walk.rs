@@ -23,7 +23,7 @@ use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unkn
 use super::{Check, Found, Seen, Spot, before_code, generic};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Pattern,
-    Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit,
+    Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
 };
 use crate::builtins::{self, Does};
 use crate::check::{Body, Kind, TypeInfo, is_self, map_types};
@@ -198,8 +198,8 @@ enum Over<'e> {
     Numbers(&'e Rc<str>, Sum, Sum),
     /// So many items, of this type.
     Items(&'e Rc<str>, Sum, Ty),
-    /// Some number of items, which this Iter's code makes, or other code.
-    Unknown(&'e Rc<str>, Ty, Option<&'e At<Expr>>),
+    /// Some number of items, which this gives.
+    Unknown(&'e Rc<str>, Ty, &'e At<Expr>),
 }
 
 /// A loop.
@@ -315,14 +315,17 @@ pub fn top(program: &Program<'_>, unreliable: &BTreeSet<Rc<str>>, at: usize, stm
     let done = match &stmt.kind {
         StmtKind::Test(_, body) => {
             if let Expr::Block(block) = &body.node {
-                walk.assigned.extend(program.assigned(block, false));
+                walk.note_assigned(&block.stmts);
             }
             walk.expr(&mut start, body).map(drop)
         }
         StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {
             return Found::default();
         }
-        _ => walk.stmt(&mut start, stmt).map(drop),
+        _ => {
+            walk.note_assigned(std::slice::from_ref(stmt));
+            walk.stmt(&mut start, stmt).map(drop)
+        }
     };
     walk.finish(done, "")
 }
@@ -929,6 +932,33 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
     }
 
+    /// Put `val` in `place`, where `was` was when the place was worked out:
+    /// code that ran since may have changed what that is a part of.
+    fn put_back(&mut self, s: &mut State, place: &Place, was: &Val, val: Val) {
+        let mut root = place;
+        while let Place::Part(outer, ..) | Place::Item(outer, _) = root {
+            root = outer;
+        }
+        if std::ptr::eq(root, place) || self.is_still(s, place, was) {
+            return self.put(s, place, val);
+        }
+        let ty = match root {
+            Place::Var(name) => match s.vars.get(name) {
+                Some(var) => Some(var.ty.clone()),
+                None => (self.program.checker.globals().get(name)).map(|global| global.scheme.ty.clone()),
+            },
+            Place::Field(object, field) => self.field_type(&self.type_of(object), field),
+            _ => return,
+        };
+        match ty {
+            Some(ty) => {
+                let val = self.any(&ty);
+                self.put(s, root, val);
+            }
+            None => self.forget(s, self.program.anything()),
+        }
+    }
+
     /// The record or tuple `whole`, with `val` for its part `name`.
     fn with_part(&mut self, whole: &Val, name: &Rc<str>, val: Val) -> Val {
         match whole {
@@ -978,6 +1008,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             vals.push(self.expr(s, arg)?);
         }
         // They may have changed it.
+        let was = list.clone();
         let list = match self.is_still(s, &place, &list) {
             true => list,
             false => {
@@ -988,7 +1019,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         let (len, out) = change(self, s, &list, &vals)?;
         let ty = self.ty(expr);
         let list = self.new_list(&ty, len);
-        self.put(s, &place, list);
+        self.put_back(s, &place, &was, list);
         self.breaks(s, expr);
         Ok(out)
     }
@@ -1346,19 +1377,25 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     // Statements.
 
+    /// Note which variables `stmts`, the code to follow, assign, and which
+    /// the functions made in them do.
+    fn note_assigned(&mut self, stmts: &[Stmt]) {
+        self.assigned.extend(self.program.assigned(stmts, self.inside));
+        for stmt in stmts {
+            walk_stmt(stmt, false, &mut |node, _| {
+                let (Node::Expr(Expr::Fn(inner)) | Node::Stmt(StmtKind::Fn(inner))) = node else {
+                    return;
+                };
+                self.shared
+                    .extend(self.program.assigned(&inner.body.stmts, self.inside));
+            });
+        }
+    }
+
     /// Follow a whole function, whose type is `ty`, from what is known where
     /// it is made: `s`.
     fn whole_function(&mut self, def: &FnDef, ty: Option<&Ty>, mut s: State) -> Go<()> {
-        self.assigned
-            .extend(self.program.assigned(&def.body, self.inside));
-        visit(&def.body, false, &mut |node, _| {
-            let inner = match node {
-                Node::Expr(Expr::Fn(inner)) | Node::Stmt(StmtKind::Fn(inner)) => inner,
-                _ => return,
-            };
-            self.shared
-                .extend(self.program.assigned(&inner.body, self.inside));
-        });
+        self.note_assigned(&def.body.stmts);
         let (params, ret) = match ty {
             Some(Ty::Fn(params, ret, _)) => (params.to_vec(), (**ret).clone()),
             _ => (Vec::new(), Ty::Nil),
@@ -1755,12 +1792,11 @@ impl<'p, 'a> Walk<'p, 'a> {
     fn assign(&mut self, s: &mut State, target: &Target, op: Option<BinOp>, value: &At<Expr>) -> Go<()> {
         // Working out what it is gives the errors that the code does, in
         // any order: they are only facts here.
-        let made = |walk: &mut Self, s: &mut State, old: Option<Val>, ty: &Ty| {
-            let new = walk.expr(s, value)?;
-            Ok::<Val, GaveUp>(match (op, old) {
-                (Some(op), Some(old)) => walk.binary(s, op, &old, &new, ty),
-                _ => new,
-            })
+        // What the target was is read once the new value is worked out.
+        let new = |walk: &mut Self, s: &mut State| walk.expr(s, value);
+        let made = |walk: &mut Self, s: &mut State, old: Option<Val>, new: Val, ty: &Ty| match (op, old) {
+            (Some(op), Some(old)) => walk.binary(s, op, &old, &new, ty),
+            _ => new,
         };
         match target {
             Target::Var(name) => {
@@ -1768,11 +1804,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                     Some(ty) => ty.clone(),
                     None => self.ty(value),
                 };
+                let new = new(self, s)?;
                 let old = match op {
                     Some(_) => Some(self.var(s, name, &ty)?),
                     None => None,
                 };
-                let val = made(self, s, old, &ty)?;
+                let val = made(self, s, old, new, &ty);
                 self.put(s, &Place::Var(name.clone()), val);
             }
             Target::Index(list, index) => {
@@ -1784,13 +1821,14 @@ impl<'p, 'a> Walk<'p, 'a> {
                     Some((_, item)) => (item, true),
                     None => (item_of(&ty), false),
                 };
+                let new = new(self, s)?;
                 let old = op.map(|_| self.any(&item));
                 if map && op.is_some() {
                     self.may_fail();
                 }
-                made(self, s, old, &item)?;
+                made(self, s, old, new, &item);
                 let base = match self.is_still(s, &place, &old_list) {
-                    true => old_list,
+                    true => old_list.clone(),
                     false => self.any(&ty),
                 };
                 let new = if map {
@@ -1801,7 +1839,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.in_range(s, &i, &len);
                     self.new_list(&ty, Some(len))
                 };
-                self.put(s, &place, new);
+                self.put_back(s, &place, &old_list, new);
                 self.breaks(s, list);
                 if map {
                     let changes = self.program.of("Map.insert").clone();
@@ -1811,6 +1849,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             Target::Field(base, field) => {
                 let object = self.expr(s, base)?;
                 let ty = self.ty(value);
+                let new = new(self, s)?;
                 let old = match op {
                     Some(_) => Some(self.field(s, &object, field, &ty)?),
                     None => None,
@@ -1821,7 +1860,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     }
                     _ => ty,
                 };
-                let val = made(self, s, old, &ty)?;
+                let val = made(self, s, old, new, &ty);
                 // They still are true.
                 self.learn_invariants(s, &object)?;
                 self.set_field(s, &object, field, val);
@@ -1986,9 +2025,9 @@ impl Walk<'_, '_> {
                     (Ty::List(item), _) => Over::Items(name, self.len(&items), (*item).clone()),
                     (Ty::Bytes, _) => Over::Items(name, self.len(&items), Ty::Sized(Width::U8)),
                     (Ty::Str, _) => Over::Items(name, self.str_len(&items, Part::CharLen), Ty::Char),
-                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, None),
-                    (Ty::Iter(item, _), _) => Over::Unknown(name, (*item).clone(), Some(iter)),
-                    _ => Over::Unknown(name, Ty::Nil, None),
+                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, iter),
+                    (Ty::Iter(item, _), _) => Over::Unknown(name, (*item).clone(), iter),
+                    _ => Over::Unknown(name, Ty::Nil, iter),
                 };
                 self.rounds(s, &over, body)?;
                 Val::Nil
@@ -2081,7 +2120,9 @@ impl Walk<'_, '_> {
             s.assume(cond.not());
             return Ok(otherwise.clone());
         }
-        if there.epoch != s.epoch {
+        let assigns =
+            |(name, var): (&Rc<str>, &Var)| there.vars.get(name).is_none_or(|now| now.val != var.val);
+        if there.epoch != s.epoch || s.vars.iter().any(assigns) {
             // It changed something, so there are two ways from here.
             let mut here = std::mem::take(s);
             here.assume(cond.not());
@@ -2413,13 +2454,25 @@ impl Walk<'_, '_> {
             if here.dead {
                 continue;
             }
+            let start = rest.facts.len();
             self.bind_all(&mut here, &arm.pattern, &val, &ty)?;
             match &arm.guard {
                 Some(guard) => {
                     let so = self.expr(&mut here, guard)?;
                     let so = self.truth(&so);
-                    // It only looks, so nothing is different after it.
-                    rest.assume(Fact::either(fits.not(), so.not()));
+                    let same = |(name, var): (&Rc<str>, &Var)| {
+                        here.vars.get(name).is_some_and(|now| now.val == var.val)
+                    };
+                    if here.epoch == rest.epoch && rest.vars.iter().all(same) {
+                        rest.assume(Fact::either(fits.not(), so.not()));
+                    } else {
+                        // The next arm is tried in what the guard left.
+                        let mut left = here.clone();
+                        left.vars.retain(|name, _| outside.contains(name));
+                        left.assume(so.not());
+                        rest.assume(fits.not());
+                        rest = self.join(start, vec![(rest, Val::Nil), (left, Val::Nil)])?.0;
+                    }
                     here.assume(so);
                 }
                 None => rest.assume(fits.not()),
@@ -3020,6 +3073,17 @@ impl Walk<'_, '_> {
                 self.calls_out(s, &changes)?;
                 Ok(self.any(&ty))
             }
+            Callee::Cases(of) => {
+                let len = match self.info(of).map(|info| &info.body) {
+                    Some(Body::Enum(cases)) => Some(Sum::number(cases.len() as i128)),
+                    _ => None,
+                };
+                Ok(self.new_list(&ty, len))
+            }
+            Callee::CaseIndex => {
+                let case = self.expr(s, base)?;
+                Ok(Val::Int(self.case_of(&case)))
+            }
         }
     }
 
@@ -3101,11 +3165,14 @@ impl Walk<'_, '_> {
         if s.dead {
             return Ok(Val::Nil);
         }
-        for (arg, val, place) in &mut lent {
+        for (arg, val, place) in &lent {
             // An argument after it may have changed it.
             if !self.is_still(s, place, val) {
                 let ty = self.ty(arg);
-                *val = self.any(&ty);
+                let now = self.any(&ty);
+                for var in vars.values_mut().filter(|var| var.val == *val) {
+                    var.val = now.clone();
+                }
             }
         }
         let mut changes = self.program.of(name).clone();
@@ -3116,7 +3183,10 @@ impl Walk<'_, '_> {
         s.vars = outer;
         // Bytes that it was lent and changed are as long as before.
         for (arg, val, place) in lent {
-            self.put(s, &Place::Item(Box::new(place), val), Val::Nil);
+            let ty = self.ty(arg);
+            let len = self.is_still(s, &place, &val).then(|| self.len(&val));
+            let new = self.new_list(&ty, len);
+            self.put_back(s, &place, &val, new);
             self.breaks(s, arg);
         }
         Ok(gave)
@@ -3289,7 +3359,7 @@ impl Walk<'_, '_> {
                 ty.clone(),
             ),
         };
-        self.put(s, &place, new);
+        self.put_back(s, &place, &old, new);
         self.breaks(s, expr);
         Ok(old)
     }
@@ -3672,6 +3742,7 @@ impl Walk<'_, '_> {
                     vals.push(self.expr(s, arg)?);
                 }
                 let map_ty = self.ty(args[0]);
+                let was = map.clone();
                 let map = match self.is_still(s, &place, &map) {
                     true => map,
                     false => self.any(&map_ty),
@@ -3699,7 +3770,7 @@ impl Walk<'_, '_> {
                         (new, out)
                     }
                 };
-                self.put(s, &place, new);
+                self.put_back(s, &place, &was, new);
                 self.breaks(s, args[0]);
                 out
             }
@@ -3746,12 +3817,7 @@ impl Walk<'_, '_> {
         match over {
             Over::While(cond) => self.program.scan_expr(cond, self.inside, &mut does),
             Over::WhileLet(_, value) => self.program.scan_expr(value, self.inside, &mut does),
-            // The code that makes the items runs too.
-            Over::Unknown(_, _, Some(iter)) => {
-                self.program.scan_expr(iter, self.inside, &mut does);
-                self.program.passes(iter, self.inside, &mut does);
-            }
-            Over::Unknown(..) => does.values = true,
+            Over::Unknown(_, _, iter) => self.makes_items(iter, &mut does),
             _ => {}
         }
         let changes = self.program.of_code(&does);
@@ -3761,27 +3827,19 @@ impl Walk<'_, '_> {
         let (whole, numbers) = self.any_round(s, &does, &changes);
         let mut head = whole.clone();
         // A round may start with what the one before left broken.
-        visit(body, false, &mut |node, _| match node {
+        let mut broken = |node: Node<'_>| match node {
             Node::Stmt(StmtKind::Assign(Target::Field(base, field), ..)) if is_self(base) => {
                 self.breaks_own(&mut head, base, field);
             }
-            Node::Stmt(StmtKind::Assign(Target::Index(list, _), ..)) => self.breaks(&mut head, list),
-            Node::Expr(Expr::Method(base, name, _, callee)) => {
-                if *callee == Callee::Builtin
-                    && builtins::find(name).is_some_and(|b| b.effect == Does::Changes)
-                {
-                    self.breaks(&mut head, base);
-                }
+            node => {
+                let program = self.program;
+                program.changed_places(&node, &mut |place| self.breaks(&mut head, place));
             }
-            Node::Expr(Expr::Call(callee, args, _)) => {
-                if let Expr::Var(name) = &callee.node
-                    && builtins::is_place_form(name, args.given.len())
-                {
-                    self.breaks(&mut head, &args.given[0]);
-                }
-            }
-            _ => {}
-        });
+        };
+        visit(body, false, &mut |node, _| broken(node));
+        if let Over::While(cond) | Over::WhileLet(_, cond) = over {
+            walk_expr(cond, false, &mut |node, _| broken(node));
+        }
         let around = Around {
             over,
             body,
@@ -3791,6 +3849,7 @@ impl Walk<'_, '_> {
         (self.counts, self.trial) = (false, true);
         // Or leave whole, if its invariants are true again after each round.
         let mut guesses = None;
+        let mut heals = false;
         if head.broken != whole.broken {
             let mut from = whole.clone();
             let known = self.guesses(s, &whole, &around, &numbers, old)?;
@@ -3798,6 +3857,7 @@ impl Walk<'_, '_> {
             if self.round_heals(&from, &around)? {
                 head = whole;
                 guesses = Some(known);
+                heals = true;
             }
         }
         let guesses = match guesses {
@@ -3809,7 +3869,18 @@ impl Walk<'_, '_> {
         for guess in guesses {
             head.assume(guess);
         }
-        let (_, mut after) = self.round(&head, &around)?;
+        let (ends, mut after) = self.round(&head, &around)?;
+        // What the code says of itself has to be all that a round did.
+        let as_told = |end: &State| {
+            let broke = |object| !heals && !head.broken.contains(object);
+            let same = |(name, var): (&Rc<str>, &Var)| {
+                does.assigned.contains(name) || end.vars.get(name).is_some_and(|now| now.val == var.val)
+            };
+            !end.broken.iter().any(broke) && head.vars.iter().all(same)
+        };
+        if !ends.iter().all(as_told) {
+            return Err(GaveUp);
+        }
         // Past the last item, the rounds were as many as there are.
         if let (Over::Numbers(..) | Over::Items(..), Some(out)) = (over, after.first_mut())
             && out.at_end
@@ -3835,6 +3906,12 @@ impl Walk<'_, '_> {
         self.go_on(s, before, ways)?;
         s.vars.retain(|name, _| outside.contains(name));
         Ok(())
+    }
+
+    /// What the code does that makes the items of `iter`.
+    fn makes_items(&self, iter: &At<Expr>, does: &mut Doing) {
+        self.program.scan_expr(iter, self.inside, does);
+        self.program.goes_through(iter, self.inside, does);
     }
 
     /// What is known at the start of any round, and each number there that a
@@ -3985,7 +4062,10 @@ impl Walk<'_, '_> {
                 self.learn_rules(&mut s, &val, ty)?;
                 self.bind(&mut s, name, val, ty.clone());
             }
-            Over::Unknown(name, ty, _) => {
+            Over::Unknown(name, ty, iter) => {
+                let mut does = Doing::default();
+                self.makes_items(iter, &mut does);
+                self.calls_out(&mut s, &self.program.of_code(&does))?;
                 done.push(s.clone());
                 let val = self.any(ty);
                 self.learn_rules(&mut s, &val, ty)?;
