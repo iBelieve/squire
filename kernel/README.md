@@ -16,8 +16,8 @@ A small `no_std` Rust kernel for aarch64. It boots, sets up memory, interrupts a
 The [`squire-runtime`](../crates/runtime) crate does most of this work: it compiles components, links and starts them, and restarts those that crash. The kernel gives it a console, a clock, devices and executable memory (`src/wasm.rs`).
 
 - **Scheduling:** everything runs as tasks on one core ([`squire-sched`](../crates/sched)). A component that waits lets others run. One that does not wait is preempted at the next timer tick.
-- **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access, because there are no guard pages around component memory yet.
-- **Traps:** a component that traps is stopped, or restarted if the graph says so. Winch's code traps by faulting, and the exception handler passes those faults to Wasmtime.
+- **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access to a linear memory. A garbage-collected heap has 4 GiB of addresses of its own instead, of which only what it uses is mapped (`src/gc_heap.rs`), so an access past its end faults and needs no check.
+- **Traps:** a component that traps is stopped, or restarted if the graph says so. Native code traps by faulting, and the exception handler passes those faults to Wasmtime.
 - **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)).
 - **Power:** pressing the power button turns the machine off once the code it has compiled is on disk. The shell's `shutdown` and `reboot` ask for the same through `squire:power`. A Raspberry Pi cannot cut its own power, so there `shutdown` leaves it halted until it is plugged in again.
 
