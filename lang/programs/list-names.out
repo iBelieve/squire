@@ -86,3 +86,10 @@ Row { items: [3] } [4]
 [1, 9] [[1, 9]]
 ---
 Some(B(Items([1]))) [[1], [1, 2]]
+---
+[[5], [1]]
+Some(Shown { sets: [Set { 8 }] }) [Set { 8, 0 }]
+Some(Shown { sets: [Set { 8, 0 }] }) [Set {}]
+---
+[[1, 2]] Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) })
+[1, 3] Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) })

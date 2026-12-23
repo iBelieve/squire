@@ -512,3 +512,51 @@ match holder.get() {
 }
 out[1].push(2)
 print(holder.a, out)
+---
+// A change finds its item after all that it needs is worked out.
+class Grid { var rows: List<List<Int>>, var sets: List<Set<Int>> }
+record Shown { sets: List<Set<Int>> }
+class Seen { var last: Option<Shown> }
+fn Seen.see(self, grid: Grid) -> Int {
+    self.last = Some(Shown { sets: grid.sets })
+    0
+}
+fn Grid.add(self) -> Int {
+    self.rows.insert(0, [])
+    5
+}
+let grid = Grid { rows: [[1]], sets: [Set.from([8].iter())] }
+let seen = Seen { last: None }
+grid.rows[0].push(grid.add())
+print(grid.rows)
+grid.sets[0].insert(seen.see(grid))
+print(seen.last, grid.sets)
+grid.sets[seen.see(grid)].clear()
+print(seen.last, grid.sets)
+---
+// A type that holds itself only for some types put in it.
+record Wrap<T> { items: List<Int>, val: Option<T> }
+record Rec { kids: Option<Wrap<Rec>>, n: Int }
+class Keeper<T> { var wrap: Option<Wrap<T>> }
+fn Keeper<T>.get(self) -> Option<Wrap<T>> { self.wrap }
+fn taken<T>(k: Keeper<T>) -> List<List<Int>> {
+    var out = []
+    match k.get() {
+        Some(Wrap { items, .. }) => out.push(items)
+        None => {}
+    }
+    out
+}
+fn tried<T>(k: Keeper<T>) -> Option<List<Int>> {
+    let wrap = k.get()?
+    match wrap {
+        Wrap { items, .. } => Some(items)
+    }
+}
+let k = Keeper { wrap: Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) }) }
+var out = taken(k)
+out[0].push(2)
+print(out, k.wrap)
+var more = tried(k).unwrap_or([])
+more.push(3)
+print(more, k.wrap)

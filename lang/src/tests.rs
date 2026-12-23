@@ -5161,6 +5161,14 @@ fn only_one_name_can_change_a_list() {
             "type error: line 2: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs), or take it, leaving none there: take(k.xs)",
         ),
         (
+            "fn f(c: Bool) -> (List<Int>, List<Int>) { var line = [1]; let first = line; if c { line = [] }; line.push(3); (first, line) }",
+            "type error: line changed on line 1 after first was named for it on line 1, so first has the old one: use line for the new one",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn f(ks: List<K>) -> List<Int> { let a = ks[1].xs; ks[0].xs = []; ks[1].xs.push(9); a }",
+            "type error: line 2: ks[_].xs changed on line 2 after a was named for it on line 2, so a has the old one: use ks[_].xs for the new one",
+        ),
+        (
             "class K { var xs: List<Int> }\nfn at(k: K) -> K { k }\nfn f(k: K) -> List<Int> { var xs = at(k).xs; xs.push(1); xs }",
             "type error: line 3: the list in .xs stays in its object: keep a copy: list(...)",
         ),

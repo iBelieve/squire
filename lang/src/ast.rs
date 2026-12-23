@@ -115,11 +115,18 @@ impl At<Expr> {
     }
 }
 
-/// Whether the list whose items change, on the way of [`At::steps`] to
-/// one of `args`, may get a second name after its items became its own:
-/// as an index is worked out, or another argument.
+/// Whether a list on the way to an item that changes, which `indexes` lead
+/// to ([`At::steps`]), may get a second name after its items became its own:
+/// as an index is worked out, or one of `args`. Then code finds the item
+/// once more, by the same indexes, just before the change.
 pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
     !indexes.iter().chain(args).all(|expr| expr.only_reads())
+}
+
+/// Whether `arg`, one of `args`, is an item that changes, on such a way.
+pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
+    arg.steps()
+        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {

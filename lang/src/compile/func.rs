@@ -18,7 +18,7 @@ use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Share,
-    StmtKind, Target, UnOp, shares_late,
+    StmtKind, Target, UnOp, changes_late, shares_late,
 };
 use crate::check::{collection, map_types, type_key};
 use crate::interp::is_place;
@@ -2386,7 +2386,9 @@ impl FnGen {
         self.check_suspends(c, e, name, &type_args, &effs)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
-        if let Some(small) = self.small(c, name, &type_args, &effs) {
+        if !all.iter().any(|arg| changes_late(arg, &all))
+            && let Some(small) = self.small(c, name, &type_args, &effs)
+        {
             return self.call_small(c, name, &small, (type_args, effs), &all);
         }
         let func = c.instance(name, type_args, effs)?;
@@ -3458,11 +3460,7 @@ impl FnGen {
     /// later argument leaves (with `?`, `return` or `break`).
     fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
-        let late = |arg: &At<Expr>| {
-            arg.steps()
-                .is_some_and(|(_, indexes)| shares_late(&indexes, args))
-        };
-        let late: Vec<bool> = args.iter().map(|arg| late(arg)).collect();
+        let late: Vec<bool> = args.iter().map(|arg| changes_late(arg, args)).collect();
         if !tys.iter().any(|ty| c.checker.affine(ty)) && !late.contains(&true) {
             for arg in args {
                 self.expr(c, arg)?;

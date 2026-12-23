@@ -477,6 +477,15 @@ impl Move {
     }
 }
 
+/// Add to `names` those of `more` that it does not have.
+fn add_names(names: &mut Vec<Snapshot>, more: Vec<Snapshot>) {
+    for new in more {
+        if !names.contains(&new) {
+            names.push(new);
+        }
+    }
+}
+
 /// Add `more` to what was moved: a sure move stays one.
 fn add_moves(moved: &mut Moved, more: impl IntoIterator<Item = ((usize, Rc<str>), Move)>) {
     for (key, new) in more {
@@ -523,7 +532,7 @@ enum Has {
 
 /// A `let` name for a list in a place that can change: it does not follow
 /// the place's changes, so it is out of date after one.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Snapshot {
     /// The scope's depth, and the name in it.
     name: (usize, Rc<str>),
@@ -5213,11 +5222,14 @@ impl Checker {
         mut branch: impl FnMut(&mut Self, usize) -> Checked<T>,
     ) -> Checked<Vec<T>> {
         let before = self.moved.clone();
+        let named = self.snapshots.clone();
+        let mut names: Option<Vec<Snapshot>> = None;
         let mut after: Option<Moved> = None;
         let mut all_diverge = count > 0;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             self.moved = before.clone();
+            self.snapshots = named.clone();
             self.diverges = false;
             out.push(self.knowing(&Known::new(), |c| branch(c, i))?);
             if self.diverges {
@@ -5229,8 +5241,14 @@ impl Checker {
                 None => after = Some(moved),
                 Some(after) => add_moves(after, moved),
             }
+            let these = std::mem::take(&mut self.snapshots);
+            match &mut names {
+                None => names = Some(these),
+                Some(names) => add_names(names, these),
+            }
         }
         self.moved = after.unwrap_or(before);
+        self.snapshots = names.unwrap_or(named);
         self.diverges = all_diverge;
         Ok(out)
     }
@@ -5246,6 +5264,7 @@ impl Checker {
         body: impl FnOnce(&mut Self, T) -> Checked<()>,
     ) -> Checked<()> {
         let before = self.moved.clone();
+        let names = self.snapshots.clone();
         let handed_on = self.handed_on.len();
         let head = head(self)?;
         // A continue goes round again from where it is, and a break
@@ -5279,6 +5298,8 @@ impl Checker {
         // not end, only code that did not run it (what comes after a closure
         // holding it, say): what was moved before it still is.
         self.moved = if ends { at_breaks } else { before };
+        // The body may not run at all.
+        add_names(&mut self.snapshots, names);
         self.diverges = !ends;
         Ok(())
     }
@@ -5824,14 +5845,15 @@ impl Checker {
         nests
     }
 
-    /// What a name of type `name` that a pattern gives a part of a `ty` has
+    /// What a name of type `part` that a pattern gives a part of a `ty` has
     /// of the lists in it, if the pattern takes the value.
-    fn has_part(&self, ty: &Ty, name: &Ty) -> Has {
-        // A type parameter can stand for a type that nests.
-        let nests = self.nests(ty, &mut Vec::new(), &mut Vec::new())
-            || (!matches!(self.resolve(name), Ty::Param(_))
-                && self.finds(name, &mut Vec::new(), &|_, ty| matches!(ty, Ty::Param(_))));
-        match nests {
+    fn has_part(&self, ty: &Ty, part: &Ty) -> Has {
+        let part = self.resolve(part);
+        // A type parameter can stand for a type that holds a `ty`, whose
+        // lists then do not know either. If the part is of that type, and
+        // `ty` has no other parameter, it is no list then.
+        let may_nest = |_: &Self, ty: &Ty| matches!(ty, Ty::Param(_)) && *ty != part;
+        match self.nests(ty, &mut Vec::new(), &mut Vec::new()) || self.finds(ty, &mut Vec::new(), &may_nest) {
             true => Has::Some,
             false => Has::Out,
         }
@@ -6062,8 +6084,11 @@ impl Checker {
     /// was given to is done with it.
     fn new_in_place(&mut self, path: &Path) {
         let (root, fields) = path;
-        self.snapshots
-            .retain(|s| s.place.0 != *root || !s.place.1.starts_with(fields));
+        // Which item of a list it is in is not known.
+        if !fields.iter().any(|f| &**f == "[]") {
+            self.snapshots
+                .retain(|s| s.place.0 != *root || !s.place.1.starts_with(fields));
+        }
         if fields.is_empty()
             && let Some((depth, _)) = self.local_at(root)
             && let Some(so_far) = self.moved.get_mut(&(depth, root.clone()))
@@ -6157,6 +6182,7 @@ impl Checker {
                 let (ty, lends) = self.unpacked(value)?;
                 // It leaves, so what it moves does not count after it.
                 let moved = self.moved.clone();
+                let names = self.snapshots.clone();
                 self.diverges = false;
                 self.block(otherwise)?;
                 if !self.diverges && !ends_in_todo(otherwise) {
@@ -6167,6 +6193,7 @@ impl Checker {
                 }
                 self.diverges = false;
                 self.moved = moved;
+                self.snapshots = names;
                 self.pos = pattern.pos;
                 self.names_of(pattern, &ty, lends)?;
                 self.may_not_fit(pattern, &ty, NO_ELSE)?;
@@ -6446,7 +6473,10 @@ impl Checker {
             known.insert((interface.into(), true));
         }
         let relied_on = std::mem::take(&mut self.relied_on);
+        // What it replaces, it does once it is called.
+        let names = self.snapshots.clone();
         let result = self.knowing(&known, |c| c.function_body(def, ty));
+        self.snapshots = names;
         let relied_on = std::mem::replace(&mut self.relied_on, relied_on);
         result?;
         if let Some(needless) = def.requires.iter().find(|r| !relied_on.contains(&r.node)) {
@@ -6907,6 +6937,7 @@ impl Checker {
                 // The right may not run: if it leaves, what follows ran only
                 // the left.
                 let (diverges, moved) = (self.diverges, self.moved.clone());
+                let names = self.snapshots.clone();
                 self.diverges = false;
                 let [holds, fails] = known_after(left);
                 let known = if op == "&&" { holds } else { fails };
@@ -6916,6 +6947,7 @@ impl Checker {
                 if self.diverges {
                     self.moved = moved;
                 }
+                add_names(&mut self.snapshots, names);
                 self.diverges = diverges;
                 Ty::Bool
             }
@@ -7305,7 +7337,11 @@ impl Checker {
             Expr::Try(inner) => {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
-                if self.nests(&ty, &mut Vec::new(), &mut Vec::new()) {
+                let part = match self.resolve(&ty) {
+                    Ty::Named(_, args) if !args.is_empty() => args[0].clone(),
+                    ty => ty,
+                };
+                if self.has_part(&ty, &part) == Has::Some {
                     self.nested_tries.insert(expr as *const Expr);
                 }
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
