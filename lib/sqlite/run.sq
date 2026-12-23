@@ -106,7 +106,7 @@ pub fn Walk<F>.next(self) -> Result<Option<Row>, Str> {
 fn Walk<F>.step(self) -> Result<Option<Row>, Str> {
     let level = self.levels[self.at]
     let source = level.source
-    let is_alone = self.alone == Some(self.at)
+    let is_alone = if let Some(i) = self.alone { i == self.at } else { false }
     var next = level.next()?
     if next is None {
         // Without any that fits, there is a row without one.
@@ -301,24 +301,28 @@ fn Lines<F>.find_groups(self, terms: List<Term>) -> Result<List<Row>, Str> {
     if terms.len() == 0 {
         // There is always one, even without rows.
         groups.push(self.group(self.walk.row))
-        numbers.insert("", 0)
         entries.push(Entry { row: [.Integer(0)], keys: [], size: 0 })
     }
     let always = terms.len() == 0 && single.aggregates.iter().any(fn(a) { a.chooses() && a.filter is None })
     while let Some(row) = self.walk.next()? {
-        var keys = []
-        for term in terms {
-            keys.push(term.code.of(row)?)
-        }
-        let key = key_of(keys, collations)?
-        let number = match numbers.get(key) {
-            Some(n) => n,
-            None => {
-                self.room.take(key.byte_len() + size_of(keys) + EACH * (6 + 6 * single.aggregates.len()))?
-                numbers.insert(key, groups.len())
-                entries.push(Entry { row: [.Integer(groups.len())], keys, size: 0 })
-                groups.push(self.group(row))
-                groups.len() - 1
+        // There is only one without terms.
+        let number = if terms.len() == 0 {
+            0
+        } else {
+            var keys = []
+            for term in terms {
+                keys.push(term.code.of(row)?)
+            }
+            let key = key_of(keys, collations)?
+            match numbers.get(key) {
+                Some(n) => n,
+                None => {
+                    self.room.take(key.byte_len() + size_of(keys) + EACH * (6 + 6 * single.aggregates.len()))?
+                    numbers.insert(key, groups.len())
+                    entries.push(Entry { row: [.Integer(groups.len())], keys, size: 0 })
+                    groups.push(self.group(row))
+                    groups.len() - 1
+                }
             }
         }
         let group = groups[number]

@@ -212,7 +212,7 @@ fn Level<F>.row_of(self, cell: Cell) -> Result<Row, Str> {
     if named.join.right {
         self.id = if named.table.has_rowid { "{cell.rowid}" } else { cell.payload.hex() }
     }
-    Ok(Row { around: Some(self.around), ..Row(named.table, Record.parse(cell, most: named.most)?) })
+    Ok(Row(named.table, Record.parse(cell, most: named.most)?, around: Some(self.around)))
 }
 
 fn Level<F>.row_with(self, values: List<Value>) -> Row {

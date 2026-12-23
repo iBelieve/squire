@@ -68,7 +68,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Join tables faster. The second table is read whole for each row of the first, unless its rowid is given; SQLite chooses the order of the tables and makes an index for the query if there is none.
 - Merge a query in `FROM` into the one around it, as SQLite does. Besides being slower, it shows in one place: `SELECT x, count(*) FROM (SELECT 5 AS x FROM t) WHERE 0` gives 5 for `x` in SQLite, and NULL here.
 - Allow more queries in each other than about 100, counting those of the views and `WITH`s they read.
-- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
+- Go through a table faster. 100,000 rows take about 50 ms to count and 80 ms to filter and add up, roughly 25 times what SQLite takes.
 - Virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.

@@ -106,9 +106,9 @@ pub fn Row.rowid(self) -> Value {
     if self.exists { .Integer(self.record.rowid()) } else { .Null }
 }
 
-/// The row of `table` in `record`.
-pub fn Row.new(table: Table, from: Record) -> Row {
-    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true, joined: [], around: None }
+/// The row of `table` in `from`.
+pub fn Row.new(table: Table, from: Record, around: Option<Around> = None) -> Row {
+    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true, joined: [], around: around }
 }
 
 /// No row of `table`: all in it is NULL.
