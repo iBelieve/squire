@@ -1,0 +1,100 @@
+// Uses lib/deflate as the tests in ../main.rs tell it to:
+//
+//     program compress SIZE PART     makes a gzip file of the first SIZE bytes
+//                                    of the disk, given in parts of PART bytes
+//     program read SIZE PART         takes such a file apart
+//     program inflate SIZE PART      does so with compressed data that has no
+//                                    header and no checksum
+//
+// Each writes what comes out after those bytes, from the next sector on, and
+// prints how many there are.
+use deflate/{GzipReader, GzipWriter, Inflater}
+use squire:block/BlockDevice
+
+let SECTOR = 512
+let MAX_SECTORS = 128
+
+/// Writes bytes to the disk from a sector on.
+class Output {
+    var sector: Int,
+    var rest: Bytes,
+    var size: Int,
+}
+
+fn Output.write(self, data: Bytes) -> Result<Nil, Str> {
+    self.size += data.len()
+    self.rest.push_bytes(data)
+    let whole = self.rest.len() / SECTOR * SECTOR
+    for part in self.rest[0..whole].chunks(MAX_SECTORS * SECTOR) {
+        BlockDevice.write(u64(self.sector), part)?
+        self.sector += part.len() / SECTOR
+    }
+    self.rest = self.rest[whole..self.rest.len()]
+    Ok(nil)
+}
+
+fn Output.finish(self) -> Result<Nil, Str> {
+    let size = self.size
+    self.write(bytes(-self.rest.len() & SECTOR - 1))?
+    print(size)
+    Ok(nil)
+}
+
+fn compress(parts: List<Bytes>, output: Output) -> Result<Nil, Str> {
+    let writer = GzipWriter()
+    for part in parts {
+        writer.add(part)
+        while let Some(out) = writer.next() {
+            output.write(out)?
+        }
+    }
+    writer.finish()
+    while let Some(out) = writer.next() {
+        output.write(out)?
+    }
+    Ok(nil)
+}
+
+fn read(parts: List<Bytes>, output: Output) -> Result<Nil, Str> {
+    let reader = GzipReader()
+    for part in parts {
+        reader.add(part)
+        while let Some(out) = reader.next()? {
+            output.write(out)?
+        }
+    }
+    reader.finish()
+}
+
+fn inflate(parts: List<Bytes>, output: Output) -> Result<Nil, Str> {
+    let inflater = Inflater()
+    for part in parts {
+        inflater.input.add(part)
+        while let Some(out) = inflater.next()? {
+            output.write(out)?
+        }
+    }
+    if inflater.is_done() { Ok(nil) } else { Err("it ends too soon") }
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let size = args[2].parse_int()?
+    let part_size = args[3].parse_int()?
+    var parts = []
+    var at = 0
+    while at < size {
+        let count = min(MAX_SECTORS, (size - at + SECTOR - 1) / SECTOR)
+        let data = BlockDevice.read(u64(at / SECTOR), u32(count))?
+        for part in data[0..min(data.len(), size - at)].chunks(part_size) {
+            parts.push(part)
+        }
+        at += count * SECTOR
+    }
+    let output = Output { sector: (size + SECTOR - 1) / SECTOR, rest: bytes(0), size: 0 }
+    match args[1] {
+        "compress" => compress(parts, output),
+        "read" => read(parts, output),
+        _ => inflate(parts, output),
+    }?
+    output.finish()
+}

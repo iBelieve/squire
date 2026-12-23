@@ -1,4 +1,5 @@
-use @/checksum/{crc32c, file_seed}
+use @/checksum/file_seed
+use crc/crc32c
 
 /// What a file is.
 pub enum Kind {

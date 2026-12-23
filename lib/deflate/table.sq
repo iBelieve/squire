@@ -1,0 +1,149 @@
+// Finds symbols by the bits of their codes. The next few bits are an index
+// in a list, which says what they start with; a code that is longer than
+// that leads on to a part of the list for the bits after them.
+use @/bits/{BitReader, Stop}
+use @/codes/{MAX_BITS, codes_of, unused, zeros}
+use @/symbols/{DISTANCES, END, FIRST_LENGTH, LENGTHS, LENGTH_BITS, distance_bits}
+
+// An entry of the list, from its lowest bit:
+//
+// - 4 bits: how long the code is. An entry of 0 is of bits that no code has.
+// - 4 bits: how many extra bits follow the code.
+// - 3 bits: which of the kinds below it is.
+// - from bit 16 on: the value.
+
+/// A byte, or another symbol that stands for itself.
+pub let PLAIN = u32(0x100)
+/// A length or a distance, to which the extra bits are added.
+pub let ADDS = u32(0x200)
+/// The end of a block.
+pub let ENDS = u32(0x300)
+/// The value is where the part for the next bits is. There are as many of
+/// them as an entry of another kind has extra bits.
+let LEADS_ON = u32(0x400)
+pub let KIND = u32(0x700)
+
+pub class Table {
+    /// How many bits the first part is for.
+    root: Int,
+    entries: List<U32>,
+}
+
+// What each symbol of an alphabet stands for: its entry, without how long its
+// code is. Those not in the lists are ones that data cannot have.
+
+let PLAIN_SYMBOLS: List<U32> = (0..END).iter().map(plain).to_list()
+
+let LITERALS: List<U32> = (0..FIRST_LENGTH + LENGTHS.len()).iter().map(fn(symbol) {
+    if symbol < END {
+        plain(symbol)
+    } else if symbol == END {
+        ENDS
+    } else {
+        let i = symbol - FIRST_LENGTH
+        adds(least: LENGTHS[i], extra: LENGTH_BITS[i])
+    }
+}).to_list()
+
+let PLACES: List<U32> = (0..DISTANCES.len()).iter().map(fn(symbol) {
+    adds(least: DISTANCES[symbol], extra: distance_bits(symbol))
+}).to_list()
+
+fn plain(symbol: Int) -> U32 {
+    u32(symbol << 16) | PLAIN
+}
+
+fn adds(least: Int, extra: Int) -> U32 {
+    u32(least << 16 | extra << 4) | ADDS
+}
+
+/// Finds bytes, the end of a block, and lengths, by codes that have
+/// `lengths` bits.
+pub fn literals(lengths: Bytes) -> Result<Table, Stop> {
+    Table.build(lengths, 10, LITERALS)
+}
+
+/// Finds distances.
+pub fn distances(lengths: Bytes) -> Result<Table, Stop> {
+    Table.build(lengths, 8, PLACES)
+}
+
+/// Finds the lengths of other codes.
+pub fn code_lengths(lengths: Bytes) -> Result<Table, Stop> {
+    if unused(lengths) != 0 {
+        return Err(.Damaged("the codes of its code lengths make no sense"))
+    }
+    Table.build(lengths, 7, PLAIN_SYMBOLS)
+}
+
+/// Finds the symbols that `meanings` has, by codes that have `lengths` bits.
+/// The first part of the list is for `root` of them.
+fn Table.build(lengths: Bytes, root: Int, meanings: List<U32>) -> Result<Table, Stop> {
+    let longest = lengths.iter().reduce(0, fn(most, length) { max(most, int(length)) })
+    // One code of one bit is allowed: a block needs one for distances even
+    // if it only repeats from one.
+    let spare = unused(lengths)
+    if spare < 0 || spare > 0 && longest > 1 {
+        return Err(.Damaged("a block's codes make no sense"))
+    }
+    let codes = codes_of(lengths)
+    let mask = (1 << root) - 1
+    // How many more bits there are after each of the first ones.
+    var more = zeros(1 << root)
+    if longest > root {
+        for (symbol, code) in codes.iter().enumerate() {
+            more[code & mask] = max(more[code & mask], int(lengths[symbol]) - root)
+        }
+    }
+    var entries = []
+    var size = 1 << root
+    for bits in more {
+        entries.push(if bits == 0 { u32(0) } else { u32(size << 16 | bits << 4 | root) | LEADS_ON })
+        if bits > 0 {
+            size += 1 << bits
+        }
+    }
+    for _ in entries.len()..size {
+        entries.push(0)
+    }
+    for (symbol, code) in codes.iter().enumerate() {
+        let length = int(lengths[symbol])
+        if length > 0 && symbol < meanings.len() {
+            // Every index that starts with the code, whatever comes after it.
+            let (start, step, end) = if length <= root {
+                (code, 1 << length, 1 << root)
+            } else {
+                let part = int(entries[code & mask] >> 16)
+                (part + (code >> root), 1 << length - root, part + (1 << more[code & mask]))
+            }
+            var i = start
+            while i < end {
+                entries[i] = meanings[symbol] | u32(length)
+                i += step
+            }
+        }
+    }
+    Ok(Table { root, entries })
+}
+
+/// The entry of the code that `bits` starts with.
+pub fn Table.find(self, bits: U64) -> U32 {
+    let entry = self.entries[bits.signed() & (1 << self.root) - 1]
+    if entry & KIND == LEADS_ON {
+        self.entries[int(entry >> 16) + ((bits >> self.root).signed() & (1 << int(entry >> 4 & 15)) - 1)]
+    } else {
+        entry
+    }
+}
+
+/// The next symbol in `reader`: only for one that stands for itself.
+pub fn Table.next(self, reader: BitReader) -> Result<Int, Stop> {
+    reader.fill(MAX_BITS)
+    let entry = self.find(reader.bits)
+    let length = int(entry & 15)
+    if length > reader.count {
+        return Err(.Short)
+    }
+    reader.skip(length)
+    Ok(int(entry >> 16))
+}

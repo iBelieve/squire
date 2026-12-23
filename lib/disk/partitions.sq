@@ -8,8 +8,8 @@
 //
 // What a table says is not trusted: one that is damaged, or whose
 // partitions overlap or are not on the disk, gives an error.
-use @/crc32/crc32
 use @/disk/{Disk, SECTOR, read_bytes}
+use crc/crc32
 
 /// A partition of a disk.
 pub record Partition {

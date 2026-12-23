@@ -1,0 +1,324 @@
+// Writes one block of compressed data (RFC 1951): its codes, and then what
+// it holds in them.
+use @/codes/{MAX_BITS, codes_of, zeros}
+use @/lengths/lengths_of
+use @/symbols/{
+    DISTANCES, END, FIRST_LENGTH, FIXED, FIXED_DISTANCES, LENGTHS, LENGTH_BITS, MAX_LENGTH, MIN_LENGTH, ORDER,
+    WINDOW, distance_bits,
+}
+
+/// The most bytes of one stored block.
+let MAX_STORED = 65535
+
+/// The place in `LENGTHS` of each length of a repeat.
+let LENGTH_SYMBOLS: Bytes = places(LENGTHS, MAX_LENGTH + 1)
+
+/// The place in `DISTANCES` of each distance up to 256, and then of every
+/// 128th: symbols of longer ones stand for that many or more.
+let NEAR: Bytes = places(DISTANCES, 257)
+let FAR: Bytes = places(DISTANCES.iter().map(fn(least) { (least - 1) / 128 }).to_list(), WINDOW / 128)
+
+/// For each number up to `end`, the place of the last of `starts` that is not
+/// more.
+fn places(starts: List<Int>, end: Int) -> Bytes {
+    var out = bytes(end)
+    for (place, start) in starts.iter().enumerate() {
+        for i in start..end {
+            out[i] = u8(place)
+        }
+    }
+    out
+}
+
+fn distance_symbol(distance: Int) -> Int
+    requires 1 <= distance && distance <= WINDOW
+{
+    int(if distance <= 256 { NEAR[distance] } else { FAR[distance - 1 >> 7] })
+}
+
+/// What a block holds: bytes, and repeats of what came before.
+pub class Tokens {
+    /// A byte as it is, or a repeat as its length << 16 | its distance.
+    var all: List<U32>,
+    /// How many times each symbol is among them, of the first alphabet and
+    /// the second.
+    var literals: List<Int>,
+    var distances: List<Int>,
+}
+
+pub fn Tokens.new() -> Tokens {
+    Tokens { all: [], literals: zeros(286), distances: zeros(30) }
+}
+
+pub fn Tokens.add_byte(self, byte: U8) {
+    self.all.push(u32(byte))
+    self.literals[int(byte)] += 1
+}
+
+pub fn Tokens.add_repeat(self, length: Int, distance: Int)
+    requires MIN_LENGTH <= length && length <= MAX_LENGTH
+    requires 1 <= distance && distance <= WINDOW
+{
+    self.all.push(u32(length << 16 | distance))
+    self.literals[FIRST_LENGTH + int(LENGTH_SYMBOLS[length])] += 1
+    self.distances[distance_symbol(distance)] += 1
+}
+
+/// The codes of a block.
+record Codes {
+    /// How long they are, of each alphabet.
+    literals: Bytes,
+    distances: Bytes,
+}
+
+/// How many bits `tokens` take, and the end of the block.
+fn Codes.cost(self, tokens: Tokens) -> Int {
+    var bits = 0
+    for (symbol, count) in tokens.literals.iter().enumerate() {
+        let extra = if symbol < FIRST_LENGTH { 0 } else { LENGTH_BITS[symbol - FIRST_LENGTH] }
+        bits += count * (int(self.literals[symbol]) + extra)
+    }
+    for (symbol, count) in tokens.distances.iter().enumerate() {
+        bits += count * (int(self.distances[symbol]) + distance_bits(symbol))
+    }
+    bits + int(self.literals[END])
+}
+
+/// Writes bits, the first in the lowest bit of a byte.
+pub class BitWriter {
+    var out: Bytes,
+    /// How many bytes of `out` are written, and the bits after them: fewer
+    /// than 8 between calls.
+    var at: Int,
+    var bits: U64,
+    var count: Int,
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { out: bytes(0), at: 0, bits: 0, count: 0 }
+}
+
+/// Start new Bytes, with room for `bits` more bits. Those of the last byte
+/// that is not full go there.
+fn BitWriter.start(self, bits: Int) {
+    self.out = bytes(bits / 8 + 16)
+    self.at = 0
+}
+
+/// The bytes since `start` that are full, and the `last` one if it is not.
+fn BitWriter.take(self, last: Bool) -> Bytes {
+    if last {
+        self.align()
+    }
+    self.out[0..self.at]
+}
+
+/// Write the lowest `n` bits of `value`, which has no others.
+fn BitWriter.put(self, value: Int, n: Int)
+    requires 0 <= n && n <= 48 && value >> n == 0
+    requires 0 <= self.count && self.count < 8 && self.at >= 0 && self.at + 8 <= self.out.len()
+{
+    self.bits |= value.unsigned() << self.count
+    self.count += n
+    self.out.set_le(self.at, self.bits)
+    self.at += self.count / 8
+    self.bits >>= self.count & 56
+    self.count = self.count % 8
+}
+
+/// Fill the last byte with zeros.
+fn BitWriter.align(self) {
+    self.put(value: 0, n: -self.count & 7)
+}
+
+/// Write the block of `tokens`, in the fewest bits: with codes of its own,
+/// the fixed ones, or as the bytes it was made of, `raw`, if they are still
+/// there. Gives what is done of the bytes.
+pub fn BitWriter.write_block(self, tokens: Tokens, raw: Option<Bytes>, last: Bool) -> Bytes {
+    let fixed = Codes { literals: FIXED, distances: FIXED_DISTANCES }
+    var counts = list(tokens.literals)
+    counts[END] = 1
+    let ours = Codes { literals: lengths_of(counts, MAX_BITS), distances: lengths_of(tokens.distances, MAX_BITS) }
+    let header = Header.of(ours)
+    let own_cost = header.cost + ours.cost(tokens)
+    let fixed_cost = fixed.cost(tokens)
+    let coded = min(own_cost, fixed_cost)
+    if let Some(data) = raw {
+        let stored = data.len() * 8 + (data.len() / MAX_STORED + 1) * 42
+        if stored <= coded {
+            self.start(stored)
+            self.write_stored(data, last)
+            return self.take(last)
+        }
+    }
+    self.start(coded)
+    self.put(value: if last { 1 } else { 0 }, n: 1)
+    if own_cost < fixed_cost {
+        self.put(value: 2, n: 2)
+        self.write_header(header)
+        self.write_tokens(tokens, ours)
+    } else {
+        self.put(value: 1, n: 2)
+        self.write_tokens(tokens, fixed)
+    }
+    self.take(last)
+}
+
+fn BitWriter.write_stored(self, data: Bytes, last: Bool) {
+    var at = 0
+    while true {
+        let size = min(data.len() - at, MAX_STORED)
+        let ends = at + size == data.len()
+        self.put(value: if last && ends { 1 } else { 0 }, n: 3)
+        self.align()
+        self.put(value: size | (size ^ 0xffff) << 16, n: 32)
+        self.out.set_bytes(self.at, data[at..at + size])
+        self.at += size
+        at += size
+        if ends {
+            return
+        }
+    }
+}
+
+/// How a block says what its codes are.
+record Header {
+    /// How many codes there are of each alphabet.
+    literals: Int,
+    distances: Int,
+    /// Their lengths, as symbols of an alphabet of their own, each with the
+    /// value of its extra bits.
+    symbols: List<(Int, Int)>,
+    /// The lengths of the codes of those, in `ORDER`, and how many are there.
+    lengths: Bytes,
+    given: Int,
+    /// How many bits it takes, with those that say what the block is.
+    cost: Int,
+}
+
+/// How many extra bits the symbol `symbol` of a length has.
+fn extra_bits(symbol: Int) -> Int {
+    match symbol {
+        16 => 2,
+        17 => 3,
+        18 => 7,
+        _ => 0,
+    }
+}
+
+/// `lengths` without the zeros at its end, but at least `least` of them.
+fn trimmed(lengths: Bytes, least: Int) -> Int {
+    var end = lengths.len()
+    while end > least && lengths[end - 1] == 0 {
+        end -= 1
+    }
+    end
+}
+
+fn Header.of(codes: Codes) -> Header {
+    let literals = trimmed(codes.literals, 257)
+    let distances = trimmed(codes.distances, 1)
+    let symbols = shortened(codes.literals[0..literals] + codes.distances[0..distances])
+    var counts = zeros(19)
+    for (symbol, _) in symbols {
+        counts[symbol] += 1
+    }
+    let lengths = lengths_of(counts, 7)
+    let in_order = bytes(ORDER.iter().map(fn(symbol) { lengths[symbol] }).to_list())
+    let given = trimmed(in_order, 4)
+    var cost = 3 + 14 + 3 * given
+    for (symbol, count) in counts.iter().enumerate() {
+        cost += count * (int(lengths[symbol]) + extra_bits(symbol))
+    }
+    Header { literals, distances, symbols, lengths, given, cost }
+}
+
+/// The symbols that say `lengths`: a length, or how many times the one before
+/// or 0 comes.
+fn shortened(lengths: Bytes) -> List<(Int, Int)> {
+    var symbols = []
+    var at = 0
+    while at < lengths.len() {
+        let length = lengths[at]
+        var end = at + 1
+        while end < lengths.len() && lengths[end] == length {
+            end += 1
+        }
+        if length != 0 {
+            symbols.push((int(length), 0))
+            at += 1
+        }
+        while end - at >= 3 {
+            let (symbol, least, most) = if length != 0 {
+                (16, 3, 6)
+            } else if end - at <= 10 {
+                (17, 3, 10)
+            } else {
+                (18, 11, 138)
+            }
+            let times = min(end - at, most)
+            symbols.push((symbol, times - least))
+            at += times
+        }
+        for _ in at..end {
+            symbols.push((int(length), 0))
+        }
+        at = end
+    }
+    symbols
+}
+
+fn BitWriter.write_header(self, header: Header) {
+    self.put(value: header.literals - 257, n: 5)
+    self.put(value: header.distances - 1, n: 5)
+    self.put(value: header.given - 4, n: 4)
+    for symbol in ORDER[0..header.given] {
+        self.put(value: int(header.lengths[symbol]), n: 3)
+    }
+    let codes = codes_of(header.lengths)
+    for (symbol, extra) in header.symbols {
+        self.put(value: codes[symbol], n: int(header.lengths[symbol]))
+        self.put(value: extra, n: extra_bits(symbol))
+    }
+}
+
+/// Write `tokens` and the end of the block.
+///
+/// It does what `put` does with variables, because much time goes here.
+fn BitWriter.write_tokens(self, tokens: Tokens, codes: Codes) {
+    let literal_codes = codes_of(codes.literals)
+    let distance_codes = codes_of(codes.distances)
+    var out = take(self.out)
+    var at = self.at
+    var bits = self.bits
+    var count = self.count
+    for token in tokens.all {
+        let length = int(token >> 16)
+        if length == 0 {
+            let byte = int(token)
+            bits |= literal_codes[byte].unsigned() << count
+            count += int(codes.literals[byte])
+        } else {
+            let distance = int(token & 0xffff)
+            let place = int(LENGTH_SYMBOLS[length])
+            let far = distance_symbol(distance)
+            bits |= literal_codes[FIRST_LENGTH + place].unsigned() << count
+            count += int(codes.literals[FIRST_LENGTH + place])
+            bits |= (length - LENGTHS[place]).unsigned() << count
+            count += LENGTH_BITS[place]
+            bits |= distance_codes[far].unsigned() << count
+            count += int(codes.distances[far])
+            bits |= (distance - DISTANCES[far]).unsigned() << count
+            count += distance_bits(far)
+        }
+        out.set_le(at, bits)
+        at += count / 8
+        bits >>= count & 56
+        count = count % 8
+    }
+    self.out = out
+    self.at = at
+    self.bits = bits
+    self.count = count
+    self.put(value: literal_codes[END], n: int(codes.literals[END]))
+}

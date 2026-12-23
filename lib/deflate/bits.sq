@@ -1,0 +1,115 @@
+// Compressed data, read bit by bit. The first bit of a byte is its lowest.
+
+/// Why reading stops: there is not enough data yet, or it makes no sense.
+pub enum Stop {
+    Short,
+    Damaged(Str),
+}
+
+/// Data that comes in parts. What is read of it can be read again from a
+/// `mark`, until more is added.
+pub class BitReader {
+    var data: Bytes,
+    /// The next byte, and the bits before it that are not read yet: the
+    /// lowest `count` of `bits`, fewer than 8 between calls.
+    var at: Int,
+    var bits: U64,
+    var count: Int,
+    invariant at >= 0 && at <= data.len()
+    invariant 0 <= count && count < 64
+}
+
+/// A place in the data.
+pub record Mark { at: Int, bits: U64, count: Int }
+
+pub fn BitReader.new() -> BitReader {
+    BitReader { data: bytes(0), at: 0, bits: 0, count: 0 }
+}
+
+/// Add `more` to the end of the data.
+pub fn BitReader.add(self, more: Bytes) {
+    // What is read already is let go.
+    self.data = self.data[self.at..self.data.len()] + more
+    self.at = 0
+}
+
+pub fn BitReader.mark(self) -> Mark {
+    Mark { at: self.at, bits: self.bits, count: self.count }
+}
+
+/// Go on from `mark`.
+pub fn BitReader.move_to(self, mark: Mark)
+    requires 0 <= mark.at && mark.at <= self.data.len() && 0 <= mark.count && mark.count < 64
+{
+    self.at = mark.at
+    self.bits = mark.bits
+    self.count = mark.count
+}
+
+/// The next `n` bits, as a number whose lowest bit is the first of them.
+pub fn BitReader.take(self, n: Int) -> Result<Int, Stop>
+    requires 0 <= n && n <= 16
+{
+    self.fill(n)
+    if self.count < n {
+        return Err(.Short)
+    }
+    let value = self.bits.signed() & (1 << n) - 1
+    self.skip(n)
+    Ok(value)
+}
+
+/// Have the next `n` bits in `bits`, if there are as many.
+pub fn BitReader.fill(self, n: Int)
+    requires n <= 56
+{
+    while self.count < n && self.at < self.data.len() {
+        self.bits |= u64(self.data[self.at]) << self.count
+        self.at += 1
+        self.count += 8
+    }
+}
+
+/// Go past `n` bits that are in `bits`.
+pub fn BitReader.skip(self, n: Int)
+    requires 0 <= n && n <= self.count && n < 64
+{
+    self.bits >>= n
+    self.count -= n
+}
+
+/// Go to the start of the next byte, unless it is at the start of one.
+pub fn BitReader.align(self) {
+    self.skip(self.count % 8)
+}
+
+/// How many whole bytes there are after this one's bits.
+pub fn BitReader.left(self) -> Int {
+    self.data.len() - self.at
+}
+
+/// The next `n` bytes, from the start of a byte.
+pub fn BitReader.take_bytes(self, n: Int) -> Bytes
+    requires self.count == 0 && 0 <= n && n <= self.left()
+{
+    self.at += n
+    self.data[self.at - n..self.at]
+}
+
+test "bits come from the lowest on, and can be read again" {
+    let reader = BitReader()
+    reader.add(bytes([u8(0b1010_0110), 0xff]))
+    let start = reader.mark()
+    for _ in 0..2 {
+        assert_eq(reader.take(3), Ok(0b110))
+        assert_eq(reader.take(9), Ok(0b1111_10100))
+        assert_eq(reader.take(5), Err(.Short))
+        reader.move_to(start)
+    }
+    assert_eq(reader.take(12), Ok(0xfa6))
+    reader.align()
+    assert_eq(reader.left(), 0)
+    reader.add(bytes("abc"))
+    assert_eq(reader.take_bytes(2), bytes("ab"))
+    assert_eq(reader.left(), 1)
+}

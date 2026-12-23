@@ -1,0 +1,72 @@
+// Prefix codes (RFC 1951, section 3.2.2): common symbols get short codes, and
+// no code is the start of another. How long each symbol's code is says all
+// about them.
+
+/// The most bits of a code.
+pub let MAX_BITS = 15
+
+/// The code of each symbol, whose first bit is its lowest: compressed data
+/// has a code's bits in that order. `lengths` says how many bits each has: 0
+/// for a symbol without one.
+pub fn codes_of(lengths: Bytes) -> List<Int> {
+    var counts = zeros(MAX_BITS + 1)
+    for length in lengths {
+        counts[int(length)] += 1
+    }
+    // The first code of each length comes after the last of the one before.
+    var next = zeros(MAX_BITS + 1)
+    for bits in 2..=MAX_BITS {
+        next[bits] = (next[bits - 1] + counts[bits - 1]) * 2
+    }
+    var codes = []
+    for length in lengths {
+        let bits = int(length)
+        codes.push(if bits == 0 { 0 } else { reversed(code: next[bits], bits: bits) })
+        next[bits] += 1
+    }
+    codes
+}
+
+/// The lowest `bits` bits of `code` in the other order.
+fn reversed(code: Int, bits: Int) -> Int {
+    var left = code
+    var out = 0
+    for _ in 0..bits {
+        out = out << 1 | left & 1
+        left >>= 1
+    }
+    out
+}
+
+/// A list of `n` zeros.
+pub fn zeros(n: Int) -> List<Int> {
+    (0..n).iter().map(fn(_) { 0 }).to_list()
+}
+
+/// How much of all that codes could say is said by none, in codes of 15
+/// bits: 0 if they are complete, and less if there are too many.
+pub fn unused(lengths: Bytes) -> Int {
+    var left = 1 << MAX_BITS
+    for length in lengths {
+        if length > 0 {
+            left -= 1 << MAX_BITS - int(length)
+        }
+    }
+    left
+}
+
+test "the codes of the example in RFC 1951" {
+    let codes = codes_of(bytes([u8(3), 3, 3, 3, 3, 2, 4, 4]))
+    let wanted = [0b010, 0b011, 0b100, 0b101, 0b110, 0b00, 0b1110, 0b1111]
+    let lengths = [3, 3, 3, 3, 3, 2, 4, 4]
+    for i in 0..8 {
+        assert_eq(reversed(code: codes[i], bits: lengths[i]), wanted[i])
+    }
+}
+
+test "codes are complete, too few or too many" {
+    assert_eq(unused(bytes([u8(1), 2, 2])), 0)
+    assert_eq(unused(bytes([u8(1), 0, 2])), 1 << 13)
+    assert_eq(unused(bytes([u8(1), 1, 15])), -1)
+    assert_eq(unused(bytes(4)), 1 << 15)
+}

@@ -65,9 +65,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## Compression (`lib/deflate`)
+
+- Use it: nothing in the system does yet. The shell could have `gzip` and `gunzip`, and `lib/http` could ask for compressed responses.
+- Compress faster. 1 MiB of text takes about 140 ms, 3.7 times what zlib takes; decompressing it takes about 12 ms, 3 times zlib's.
+- Let a program choose between small and fast. It always looks for repeats as hard as `gzip -6`.
+- Write out all that came so far without ending the data, which compressed connections need.
+
 ## Language
 
-- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. In `lib/deflate`, one `let chain = self.chain` in a method made compression 40 times slower.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
@@ -84,11 +91,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make up functions, Streams and resources as arguments. A function that takes one is not tried with made-up arguments, nor is one that calls another component or changes a global.
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
-- Allow `return` and `break` as a match arm without braces.
+- Allow an assignment as a match arm without braces.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
+- Make a list of many equal items at once, as `bytes(n)` does for Bytes. It takes `(0..n).iter().map(fn(_) { 0 }).to_list()`.
+- Add `flat_map` to Iter.
+- Add `%=`, and patterns for the arguments of closures, as in `fn((symbol, count)) { .. }`.
+- Know that a function passed as an argument does not suspend. A call of one needs `await`, which spreads to all callers, so `lib/deflate` passes lists instead.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.

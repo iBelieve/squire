@@ -1,0 +1,66 @@
+// What the symbols of compressed data stand for (RFC 1951, section 3.2.5).
+// The first alphabet has the 256 bytes, the end of a block and lengths of
+// repeats; the second has how far back the repeats are. Symbols of lengths
+// and distances stand for a few of them, and extra bits after the symbol say
+// which.
+
+/// The symbol that ends a block, after those of all bytes.
+pub let END = 256
+
+/// The symbol of the shortest repeat.
+pub let FIRST_LENGTH = 257
+
+/// The shortest and the longest repeat.
+pub let MIN_LENGTH = 3
+pub let MAX_LENGTH = 258
+
+/// How far back a repeat can be.
+pub let WINDOW = 32768
+
+/// The least length of each symbol from `FIRST_LENGTH` on.
+pub let LENGTHS = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+]
+
+/// How many extra bits say which length it is.
+pub let LENGTH_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+
+/// The least distance of each symbol of the second alphabet: they grow
+/// twice as fast after every two.
+pub let DISTANCES: List<Int> = (0..30).iter().map(fn(symbol) {
+    if symbol < 4 { 1 + symbol } else { 1 + (2 + symbol % 2 << distance_bits(symbol)) }
+}).to_list()
+
+pub fn distance_bits(symbol: Int) -> Int {
+    max(0, symbol / 2 - 1)
+}
+
+/// The order in which a block gives the lengths of the codes of the
+/// alphabet that the other lengths are in: the rarest are last, so that they
+/// can be left out.
+pub let ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The lengths of the codes of a block that does not bring its own: of the
+/// first alphabet, and the second.
+pub let FIXED: Bytes = fixed_lengths()
+pub let FIXED_DISTANCES: Bytes = bytes((0..32).iter().map(fn(_) { u8(5) }).to_list())
+
+fn fixed_lengths() -> Bytes {
+    var lengths = bytes(288)
+    for symbol in 0..288 {
+        lengths[symbol] = match symbol {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        }
+    }
+    lengths
+}
+
+test "the symbols of distances" {
+    let ends = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385]
+    assert_eq(DISTANCES[0..18], ends)
+    assert_eq(DISTANCES[29] + (1 << distance_bits(29)) - 1, WINDOW)
+}

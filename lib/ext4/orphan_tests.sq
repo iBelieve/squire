@@ -1,11 +1,11 @@
 // Tests of what happens to the files that Linux was removing or cutting
 // (orphans.sq), on a small disk in memory. crates/store/tests/ext4 has those
 // on disks that Linux left.
-use @/checksum/{NOTHING, crc32c}
 use @/inode/sealed
 use @/memory/{BLOCK, Format, INODE, Memory, ROOT_AT, formatted, inode_at}
 use @/superblock/{START, recovering}
 use @/volume/Volume
+use crc/{NO_CRC32C, crc32c}
 
 /// Where the superblock has the first of the list, the features that only
 /// matter for writing, and the orphan file.
@@ -14,7 +14,7 @@ let FEATURES = START + 0x64
 let LIST = START + 0x280
 
 /// What the checksums of a disk in memory go on from.
-fn disk_seed() -> U32 { crc32c(NOTHING, bytes(16)) }
+fn disk_seed() -> U32 { crc32c(NO_CRC32C, bytes(16)) }
 
 /// `count` bytes that are not zero.
 fn filled(count: Int) -> Bytes {

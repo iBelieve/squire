@@ -12,8 +12,9 @@
 // (checksums, wider block numbers, blocks not to be replayed) it uses none
 // to write, but can replay a journal that Linux wrote with them.
 use @/blocks/Blocks
-use @/checksum/{NOTHING, crc32c, sum_without}
+use @/checksum/sum_without
 use @/superblock/{START, SIZE, damaged_superblock, recovering}
+use crc/{NO_CRC32C, crc32c}
 use disk/{Disk, read_bytes}
 
 /// What each of its own blocks starts with.
@@ -406,10 +407,10 @@ fn Journal.form(self, features: Features) -> Result<Form, Str> {
         return Ok(Form { wide: wide, seed: None })
     }
     let log = self.log[0..LOG_SIZE]
-    if log[CHECKSUM_TYPE_AT] != CRC32C || log.u32_be(LOG_SUM_AT) != sum_without(NOTHING, log, at: LOG_SUM_AT, size: 4) {
+    if log[CHECKSUM_TYPE_AT] != CRC32C || log.u32_be(LOG_SUM_AT) != sum_without(NO_CRC32C, log, at: LOG_SUM_AT, size: 4) {
         return damaged()
     }
-    Ok(Form { wide: wide, seed: Some(crc32c(NOTHING, self.uuid)) })
+    Ok(Form { wide: wide, seed: Some(crc32c(NO_CRC32C, self.uuid)) })
 }
 
 /// Whether `raw`, one of the journal's own blocks, of the kind `kind`, has the

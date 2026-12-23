@@ -1,5 +1,5 @@
-use @/checksum/{NOTHING, crc32c}
 use @/orphans/PRESENT
+use crc/{NO_CRC32C, crc32c}
 use disk/{Disk, SECTOR, read_bytes}
 
 /// What the superblock says of how the file system is laid out.
@@ -206,7 +206,7 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         } else if raw.incompat & CHECKSUM_SEED != 0 {
             Some(raw.seed)
         } else {
-            Some(crc32c(NOTHING, raw.uuid))
+            Some(crc32c(NO_CRC32C, raw.uuid))
         },
         sound: sound,
         groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
@@ -252,7 +252,7 @@ fn OnDisk.check_writable(self) -> Result<Nil, Str> {
 
 /// The checksum of the superblock that `raw` has from byte `at` on.
 fn own_sum(raw: Bytes, at: Int) -> U32 {
-    crc32c(NOTHING, raw[at..at + SUM_AT])
+    crc32c(NO_CRC32C, raw[at..at + SUM_AT])
 }
 
 /// Whether the superblock `raw` has its checksum, or would if it said the

@@ -2,8 +2,9 @@
 // crosses from one block to the next. Large folders also have an index by
 // the names' hashes, in blocks that look like empty ones, so that a program
 // that goes through all entries, like this one, need not know of it.
-use @/checksum/{crc32c, sum_without}
+use @/checksum/sum_without
 use @/inode/Kind
+use crc/crc32c
 
 /// What a folder has: a name, and the inode it is for.
 pub record Entry {

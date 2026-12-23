@@ -1,11 +1,12 @@
 // Tests of the whole library, on a small disk in memory (memory.sq).
 // crates/store/tests/ext4 has the tests on disks that e2fsprogs makes, and
 // has e2fsck check what this library writes.
-use @/checksum/{NOTHING, crc32c, sum_without}
+use @/checksum/sum_without
 use @/inode/{Inode, sealed}
 use @/memory/{BLOCK, BLOCKS, Format, INODE, INODES, JOURNAL_AT, JOURNAL_SIZE, Memory, formatted, inode_at}
 use @/superblock/{START, recovering}
 use @/volume/Volume
+use crc/{NO_CRC32C, crc32c}
 
 /// Bytes that are not all alike.
 fn data_of(count: Int) -> Bytes {
@@ -170,7 +171,7 @@ test "a folder that had an index loses it as it changes" {
     // Its blocks are as they were before it had one.
     let place = inode_at(folder.number)
     disk.data.set_le(place + 0x20, disk.data.u32_le(place + 0x20) | 0x1000)
-    let seed = crc32c(NOTHING, bytes(16))
+    let seed = crc32c(NO_CRC32C, bytes(16))
     disk.data.set_bytes(place, sealed(disk.data[place..place + INODE], folder.number, seed))
 
     let again = Volume.open_to_write(disk)?
@@ -478,9 +479,9 @@ fn left_by_linux() -> Result<LinuxJournal, Str> {
     disk.data.set_be(log + 0x1c, u32(1))
     disk.data.set_be(log + 0x28, u32(0x13))
     disk.data[log + 0x50] = 4
-    disk.data.set_be(log + 0xfc, sum_without(NOTHING, disk.data[log..log + BLOCK], at: 0xfc, size: 4))
+    disk.data.set_be(log + 0xfc, sum_without(NO_CRC32C, disk.data[log..log + BLOCK], at: 0xfc, size: 4))
     disk.data.set_le(START + 0x60, disk.data.u32_le(START + 0x60) | 0x4)
-    Ok(LinuxJournal { disk: disk, seed: crc32c(NOTHING, bytes(16)), at: 1, sequence: 1 })
+    Ok(LinuxJournal { disk: disk, seed: crc32c(NO_CRC32C, bytes(16)), at: 1, sequence: 1 })
 }
 
 /// Add `data`, a block of the journal's own, with its checksum at byte `sum`.

@@ -1,0 +1,239 @@
+// Compression (RFC 1951): finds what came before in the last 32 KiB, and
+// writes blocks of it.
+use @/block/{BitWriter, Tokens}
+use @/codes/zeros
+use @/symbols/{MAX_LENGTH, MIN_LENGTH, WINDOW}
+
+/// How many bytes there is room for at once: those that can be repeated, the
+/// block so far, and what comes next.
+let ROOM = 4 * WINDOW
+
+/// The size of the buffer: 8 bytes can be read at each of those.
+let BUFFER = ROOM + 8
+
+/// How many bytes and repeats go in a block, about.
+let BLOCK = 16384
+
+/// How many lists there are of places with the same first bytes.
+let HASHES = 32768
+
+/// How hard it looks for repeats: at this many places at most, and at a
+/// quarter of them if it already has one of `GOOD` bytes. One of `LONG`
+/// bytes is taken without looking for a better one after it, and one of
+/// `ENOUGH` without looking further.
+let TRIES = 128
+let GOOD = 8
+let LONG = 16
+let ENOUGH = 128
+
+/// The farthest a repeat of only 3 bytes is worth its bits.
+let NEAR = 4096
+
+/// Compresses data that comes in parts:
+///
+///     deflater.add(part)
+///     while let Some(out) = deflater.next() { .. }
+///
+/// and, after `finish`, the rest in the same way.
+pub class Deflater {
+    /// What came, and how much of it is in the buffer.
+    var input: Bytes,
+    var taken: Int,
+    var finished: Bool,
+    /// The last bytes that came, `filled` of them. Those before `at` are in
+    /// a block, the one that is being made from `start` on.
+    var buffer: Bytes,
+    var filled: Int,
+    var at: Int,
+    var start: Int,
+    /// How many bytes came before the buffer.
+    var before: Int,
+    /// For each hash of 3 bytes, the last place that has them, and for each
+    /// place the one before it with the same hash. Places are counted from
+    /// the start of all data; those too far back are only left over.
+    var heads: List<Int>,
+    var chain: List<Int>,
+    /// The first byte of the buffer that is not in them yet.
+    var entered: Int,
+    var tokens: Tokens,
+    writer: BitWriter,
+    /// Whether all of the compressed data came out.
+    var is_done: Bool,
+}
+
+pub fn Deflater.new() -> Deflater {
+    Deflater {
+        input: bytes(0),
+        taken: 0,
+        finished: false,
+        buffer: bytes(BUFFER),
+        filled: 0,
+        at: 0,
+        start: 0,
+        before: 0,
+        heads: (0..HASHES).iter().map(fn(_) { -WINDOW }).to_list(),
+        chain: zeros(WINDOW),
+        entered: 0,
+        tokens: Tokens(),
+        writer: BitWriter(),
+        is_done: false,
+    }
+}
+
+/// Add the next part of the data.
+pub fn Deflater.add(self, part: Bytes)
+    requires !self.finished
+{
+    self.input = self.input[self.taken..self.input.len()] + part
+    self.taken = 0
+}
+
+/// Say that all of the data came.
+pub fn Deflater.finish(self) {
+    self.finished = true
+}
+
+/// Some more of the compressed data, or None if that takes more of the
+/// data, or all of it came out.
+pub fn Deflater.next(self) -> Option<Bytes> {
+    while !self.is_done {
+        self.fill()
+        let ends = self.finished && self.taken == self.input.len()
+        self.find_repeats(ends)
+        if self.tokens.all.len() >= BLOCK || ends && self.at == self.filled {
+            let last = ends && self.at == self.filled
+            return Some(self.end_block(last))
+        }
+        if self.taken == self.input.len() {
+            return None
+        }
+    }
+    None
+}
+
+/// Move input to the buffer, as much as fits.
+fn Deflater.fill(self) {
+    if self.at > 3 * WINDOW {
+        // What can be repeated stays, and the block's own bytes if they are
+        // not too many: it may be best to store them as they are.
+        let least = self.at - WINDOW
+        let from = if self.at - self.start <= 2 * WINDOW { min(self.start, least) } else { least }
+        self.buffer.set_bytes(0, self.buffer[from..self.filled])
+        self.filled -= from
+        self.at -= from
+        self.start -= from
+        self.entered -= from
+        self.before += from
+    }
+    let n = min(self.input.len() - self.taken, ROOM - self.filled)
+    self.buffer.set_bytes(self.filled, self.input[self.taken..self.taken + n])
+    self.filled += n
+    self.taken += n
+}
+
+fn Deflater.end_block(self, last: Bool) -> Bytes {
+    let raw = if self.start >= 0 { Some(self.buffer[self.start..self.at]) } else { None }
+    let out = self.writer.write_block(self.tokens, raw, last)
+    self.tokens = Tokens()
+    self.start = self.at
+    self.is_done = last
+    out
+}
+
+/// Put bytes and repeats in the block until it is full, or the buffer is
+/// nearly empty: a repeat is only looked for where the longest one would
+/// fit, unless the data `ends` there.
+fn Deflater.find_repeats(self, ends: Bool) {
+    let end = if ends { self.filled } else { self.filled - MAX_LENGTH - 1 }
+    while self.at < end && self.tokens.all.len() < BLOCK {
+        var found = self.find(at: self.at, first: self.enter(self.at), beat: 0)
+        // A longer one from the next byte on is better.
+        while found.length > 0 && found.length < LONG && self.at + 1 < end {
+            let next = self.find(at: self.at + 1, first: self.enter(self.at + 1), beat: found.length)
+            if next.length == 0 {
+                break
+            }
+            self.tokens.add_byte(self.buffer[self.at])
+            self.at += 1
+            found = next
+        }
+        if found.length == 0 {
+            self.tokens.add_byte(self.buffer[self.at])
+            self.at += 1
+        } else {
+            self.tokens.add_repeat(length: found.length, distance: found.distance)
+            for at in self.entered..self.at + found.length {
+                let _ = self.enter(at)
+            }
+            self.at += found.length
+        }
+    }
+}
+
+/// Note what is at `at`, for later repeats of it. Gives the last place with
+/// the same hash before it.
+fn Deflater.enter(self, at: Int) -> Int {
+    let key = (int(self.buffer.u32_le(at)) & 0xff_ffff) * 0x9e37_79b1 >> 17 & HASHES - 1
+    let place = self.before + at
+    let last = self.heads[key]
+    self.chain[place & WINDOW - 1] = last
+    self.heads[key] = place
+    self.entered = at + 1
+    last
+}
+
+/// A repeat: how long it is, or 0 if there is none, and how far back.
+record Repeat { length: Int, distance: Int }
+
+/// The longest repeat of more than `beat` bytes for those at `at`. `first` is
+/// the last place that may have one.
+fn Deflater.find(self, at: Int, first: Int, beat: Int) -> Repeat {
+    if first < self.before + at - WINDOW {
+        return Repeat { length: 0, distance: 0 }
+    }
+    // The lists are lent to a function, because a name for one here would
+    // have it copied at its next change.
+    let most = min(MAX_LENGTH, self.filled - at)
+    longest(self.buffer, self.chain, before: self.before, at, first, beat, most)
+}
+
+fn longest(
+    buffer: Bytes, chain: List<Int>, before: Int, at: Int, first: Int, beat: Int, most: Int,
+) -> Repeat {
+    let least = before + max(0, at - WINDOW + 1)
+    var length = max(beat, MIN_LENGTH - 1)
+    var distance = 0
+    var tries = if beat >= GOOD { TRIES / 4 } else { TRIES }
+    var place = first
+    // It can only be longer if it has the next byte too: this looks at that
+    // and the one before it.
+    var wanted = buffer.u16_le(at + length - 1)
+    while place >= least && tries > 0 && length < most {
+        let from = place - before
+        if buffer.u16_le(from + length - 1) == wanted {
+            var same = 0
+            while same < most && buffer.u64_le(from + same) == buffer.u64_le(at + same) {
+                same += 8
+            }
+            while same < most && buffer[from + same] == buffer[at + same] {
+                same += 1
+            }
+            same = min(same, most)
+            if same > length {
+                length = same
+                distance = at - from
+                wanted = buffer.u16_le(at + length - 1)
+                if length >= ENOUGH {
+                    break
+                }
+            }
+        }
+        place = chain[place & WINDOW - 1]
+        tries -= 1
+    }
+    if distance == 0 || length == MIN_LENGTH && distance > NEAR {
+        Repeat { length: 0, distance: 0 }
+    } else {
+        Repeat { length, distance }
+    }
+}
