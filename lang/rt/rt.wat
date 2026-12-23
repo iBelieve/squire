@@ -1096,6 +1096,76 @@
 
   ;; Lists the runtime makes.
 
+  ;; Put entry `number` in a Map's tree (`Map.search` in the prelude), at
+  ;; the end of `path`, in the part with entry `top` on top, whose nodes are
+  ;; in `t`: the entry on top of that part now. The interpreter's is
+  ;; `value::graft`.
+  ;;
+  ;; It is an AA tree: a node is one level above the one before it, and
+  ;; above or level with the one after it, but never level with two in a
+  ;; row. Nothing (0) has level 0.
+  (func $graft_at (param $t (ref null $arr_int)) (param $top i32) (param $path i64) (param $number i32) (result i32)
+    (local $node i64) (local $level i64) (local $next i32) (local $other i64)
+    (if (i32.eqz (local.get $top))
+      (then
+        (array.set $arr_int (local.get $t) (local.get $number) (i64.const 0x10000000000))
+        (return (local.get $number))))
+    (local.set $node (array.get $arr_int (local.get $t) (local.get $top)))
+    (local.set $level (i64.shr_u (local.get $node) (i64.const 40)))
+    (if (i64.eqz (i64.and (local.get $path) (i64.const 1)))
+      (then
+        (local.set $next (call $graft_at (local.get $t)
+          (i32.and (i32.wrap_i64 (local.get $node)) (i32.const 0xfffff))
+          (i64.shr_u (local.get $path) (i64.const 1)) (local.get $number)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0x100000)) (i64.extend_i32_u (local.get $next))))
+        (local.set $other (array.get $arr_int (local.get $t) (local.get $next)))
+        (if (i64.eq (i64.shr_u (local.get $other) (i64.const 40)) (local.get $level))
+          (then
+            ;; The one before it is level with it, so goes on top of it.
+            (array.set $arr_int (local.get $t) (local.get $top) (i64.or
+              (i64.and (local.get $node) (i64.const -0x100000))
+              (i64.and (i64.shr_u (local.get $other) (i64.const 20)) (i64.const 0xfffff))))
+            (local.set $node (i64.or
+              (i64.and (local.get $other) (i64.const -0xfffff00001))
+              (i64.shl (i64.extend_i32_u (local.get $top)) (i64.const 20))))
+            (local.set $top (local.get $next)))))
+      (else
+        (local.set $next (call $graft_at (local.get $t)
+          (i32.and (i32.wrap_i64 (i64.shr_u (local.get $node) (i64.const 20))) (i32.const 0xfffff))
+          (i64.shr_u (local.get $path) (i64.const 1)) (local.get $number)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0xfffff00001))
+          (i64.shl (i64.extend_i32_u (local.get $next)) (i64.const 20))))))
+    (local.set $next
+      (i32.and (i32.wrap_i64 (i64.shr_u (local.get $node) (i64.const 20))) (i32.const 0xfffff)))
+    (local.set $other (array.get $arr_int (local.get $t) (local.get $next)))
+    (if (i64.eq (local.get $level) (i64.shr_u
+          (array.get $arr_int (local.get $t)
+            (i32.and (i32.wrap_i64 (i64.shr_u (local.get $other) (i64.const 20))) (i32.const 0xfffff)))
+          (i64.const 40)))
+      (then
+        ;; Of three level in a row, the middle one goes on top, a level up.
+        (array.set $arr_int (local.get $t) (local.get $next) (i64.add
+          (i64.or (i64.and (local.get $other) (i64.const -0x100000)) (i64.extend_i32_u (local.get $top)))
+          (i64.const 0x10000000000)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0xfffff00001))
+          (i64.shl (i64.and (local.get $other) (i64.const 0xfffff)) (i64.const 20))))
+        (array.set $arr_int (local.get $t) (local.get $top) (local.get $node))
+        (return (local.get $next))))
+    (array.set $arr_int (local.get $t) (local.get $top) (local.get $node))
+    (local.get $top))
+
+  ;; `__graft(tree, path, number)`.
+  (func $graft (param $tree (ref null $list_int)) (param $path i64) (param $number i64)
+    (local $t (ref null $arr_int))
+    (local.set $t (struct.get $list_int $items (local.get $tree)))
+    (array.set $arr_int (local.get $t) (i32.const 0) (i64.extend_i32_u
+      (call $graft_at (local.get $t)
+        (i32.wrap_i64 (array.get $arr_int (local.get $t) (i32.const 0)))
+        (local.get $path) (i32.wrap_i64 (local.get $number))))))
+
   ;; `list(start..end)`.
   (func $range_list (param $start i64) (param $end i64) (result (ref null $list_int))
     (local $len i64) (local $items (ref null $arr_int)) (local $i i32)

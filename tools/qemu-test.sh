@@ -214,7 +214,9 @@ seq 200000 >"$large"
 large_size=$(wc -c <"$large" | tr -d ' ')
 large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
 image_files+=("disk:user/numbers.txt=$large")
-boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
+image_args=()
+[[ "$profile" == release ]] || image_args+=(--debug)
+boot_image=$("$root/tools/build-image.sh" ${image_args[@]+"${image_args[@]}"} "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).

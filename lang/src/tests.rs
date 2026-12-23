@@ -1396,6 +1396,39 @@ fn an_address_book_without_nil() {
 }
 
 #[test]
+fn a_map_stays_whole_when_a_key_has_no_hash() {
+    // One nested too deeply for a hash goes in while the map is small. The
+    // key that makes it need a table is refused then, before any change.
+    let mut inputs = vec![
+        "enum T { Leaf(Int), Node(T) }",
+        "fn deep(n: Int) -> T { var t = T.Leaf(0); for _ in 0..n { t = T.Node(t) }; t }",
+        "var m: Map<T, Int> = Map()",
+        "m[deep(300)] = 1",
+        "for i in 1..8 { m[T.Leaf(i)] = i }",
+        "m[T.Leaf(8)] = 8",
+    ];
+    let lines = eval(&inputs);
+    assert!(
+        lines[0].starts_with("error: hash: this value is nested too deeply to hash"),
+        "{lines:?}"
+    );
+    inputs.push("(m.len(), m.keys().count(), m.get(T.Leaf(7)), m.contains_key(T.Leaf(8)))");
+    assert!(eval(&inputs)[0].starts_with("(8, 8, Some(7), false) : "));
+}
+
+#[test]
+fn maps_with_long_keys_compare() {
+    // Their keys' hashes are known, and do not count as work to compare.
+    let lines = eval(&[
+        "let long = [\"0123456789abcdef\"].repeat(32768).join(\"\")",
+        "var m: Map<Str, Int> = Map()",
+        "for i in 0..40 { m[long + str(i)] = i }",
+        "m == m.copy()",
+    ]);
+    assert_eq!(lines.last().unwrap(), "true : Bool");
+}
+
+#[test]
 fn long_chains_of_records_print_compare_and_go() {
     let node = "record Node { value: Int, next: Option<Node> }";
     let chain = |n: u32| {
@@ -2326,7 +2359,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -3439,8 +3472,12 @@ fn types_say_what_is_true_of_their_values() {
             "type error: Outer needs inner.n > 0 cannot be kept: inner holds an object (Inner) that can change with nothing to check this",
         ),
         (
+            "class Inner { var n: Int }; class C { inners: Map<Str, Inner>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.inners.len() }",
+            "type error: C needs self.count() > 0 cannot be kept: inners holds an object (Inner) that can change with nothing to check this",
+        ),
+        (
             "class C { names: Map<Str, Int>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.names.len() }",
-            "type error: C needs self.count() > 0 cannot be kept: names holds an object (Map) that can change with nothing to check this",
+            "",
         ),
         (
             "class Fixed { n: Int }; class C { fixed: Fixed, names: Map<Str, Int>, var n: Int, invariant n > fixed.n }",
@@ -6418,6 +6455,10 @@ fn nothing_else_changes_how_a_map_works() {
     assert_eq!(
         one("{ var m = Map(); m[1] = 1; m.place(2, 100) }"),
         "type error: Map's method place is its own: use its others, like x.len()"
+    );
+    assert_eq!(
+        one("(1).__key_order(2)"),
+        "type error: __key_order: a Map's method is its own: compare with ==, or < on numbers and strings"
     );
     assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),

@@ -8,7 +8,7 @@ use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::Width;
-use crate::value::{Floats, Held, Value, compare, copied, float_plain, hash, quote};
+use crate::value::{Floats, Held, Value, compare, copied, float_plain, graft, hash, quote};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -915,6 +915,36 @@ pub const BUILTINS: &[Builtin] = &[
             let hash = hash(&args[0], &mut work)?;
             interp.charge_builtin(work)?;
             Ok(Value::Int(hash))
+        },
+    },
+    Builtin {
+        name: "__key_order",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::key_order,
+        doc: "x.__key_order(y) -> Int   below 0, 0 or above 0: an order for a Map's keys, whatever their type",
+        run: |interp, args| {
+            let mut work = 0;
+            let order = compare(&args[0], &args[1], Floats::Placed, &mut work);
+            interp.charge_builtin(work)?;
+            Ok(Value::Int(order.ok_or("these keys have no order")? as i64))
+        },
+    },
+    Builtin {
+        name: "__graft",
+        walks: false,
+        method: false,
+        effect: Does::Changes,
+        compile: compiled::graft,
+        doc: "__graft(tree, path, number)    put an entry in a Map's tree",
+        run: |_, args| {
+            let [Value::List(tree), Value::Int(path), Value::Int(number)] = &args[..] else {
+                return Err("bad argument".into());
+            };
+            tree.changeable()?;
+            graft(&mut tree.change(), *path, *number);
+            Ok(Value::Nil)
         },
     },
     Builtin {

@@ -61,6 +61,7 @@
 
 use crate::{load, parse_file};
 use lang::ast::At;
+use lang::compile::Profile;
 use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
@@ -133,7 +134,9 @@ pub fn wire(
         let name = name
             .strip_suffix(".wasm")
             .with_context(|| format!("{path} is not a component"))?;
-        components.push(Component::decode(name, &path, driver, &load(&file, Some(wit))?)?);
+        // Both builds import and export the same, and this one is quicker.
+        let component = load(&file, Some(wit), Profile::Debug)?;
+        components.push(Component::decode(name, &path, driver, &component)?);
     }
     let services = found
         .into_iter()

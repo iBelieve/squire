@@ -82,7 +82,9 @@ fn Volume<D>.finish_listed(self, number: Int) -> Result<Nil, Str> {
 }
 
 /// The same for those in block `at` of the disk, one of the orphan file `file`.
-fn Volume<D>.finish_block(self, file: Inode, at: Int) -> Result<Nil, Str> {
+fn Volume<D>.finish_block(self, file: Inode, at: Int) -> Result<Nil, Str>
+    requires at >= 0
+{
     var block = self.blocks.block(at, .Orphans { seed: file.seed })?
     let end = block.len() - TAIL
     if block.u32_le(end) != MAGIC {
