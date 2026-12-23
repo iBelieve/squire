@@ -1,11 +1,12 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, keep_again, load, load_all}
-use @/lists/{add_version, listed, newest}
+use @/history/MOST_DROPPED
+use @/lists/{add_version, erase, listed, newest}
 use @/place/Place
-use @/store/{PART, Store, TMP}
+use @/store/{PART, Store, TMP, TRASH}
 use @/trash/{clean_up, set_aside}
 use @/versions/{Saved, Version, no_versions}
-use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
+use ext4/{Disk, FULL, Inode, MAX_READ, Memory, formatted}
 
 /// The extended attribute with a file's labels, one a line.
 let LABELS = "user.squire.labels"
@@ -164,6 +165,7 @@ fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
 /// to a draft, a part at a time, and the version is there once all of it is.
 /// If the file was removed or moved by then, that stands, and this fails.
 pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
+    clean_up(store)
     let draft = Draft.new(store)
     let result = await write_draft(store, place, data, draft, PART)
     if result is Err(_) {
@@ -192,12 +194,10 @@ fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, S
         return write_all(store, place, part)
     }
     draft.add(store, part)?
-    let number = store.change(fn() {
+    store.change(fn() {
         let there = file_or_new(store, place)?
         add_version(store, there, draft.keep(store)?)
-    })?
-    clean_up(store)
-    Ok(number)
+    })
 }
 
 /// Whether `file` is still the one at `place`.
@@ -214,14 +214,13 @@ pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<
     if data.len() > MAX_READ {
         return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
     }
+    clean_up(store)
     let saved = Saved.of(data)
-    let number = store.change(fn() {
+    store.change(fn() {
         let there = file_or_new(store, place)?
         keep(store, saved, data)?
         add_version(store, there, saved)
-    })?
-    clean_up(store)
-    Ok(number)
+    })
 }
 
 fn file_or_new<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
@@ -245,34 +244,35 @@ pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str
     let Some(version) = newest(store, file(store, from)?)? else {
         return Err("that file was never saved")
     }
-    let number = store.change(fn() {
+    clean_up(store)
+    store.change(fn() {
         let there = file_or_new(store, to)?
         keep_again(store, version.saved)?
         add_version(store, there, version.saved)
-    })?
-    clean_up(store)
-    Ok(number)
+    })
 }
 
 /// Remove the file or empty folder `place`. A file can be brought back for a
-/// while (trash.sq).
+/// while (trash.sq), unless the disk is full: moving it to the trash can take
+/// a block, so then it is erased.
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
-    store.change(fn() {
+    clean_up(store)
+    let moved = store.change(fn() {
         if let Some(there) = store.find(place.path())? {
             if !there.is_folder() {
                 return set_aside(store, place, there)
             }
         }
         store.volume.remove(folder(store, place.folder)?, place.entry)
-    })?
-    clean_up(store)
-    Ok(nil)
+    })
+    if moved == Err(FULL) { erase(store, folder: place.folder, name: place.entry, at_once: MOST_DROPPED) } else { moved }
 }
 
 /// Move the file or folder `from` to `to`, where nothing can be. Unless
 /// `replace`: then it takes the place of a file there, or of an empty folder
 /// if `from` is a folder.
 pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -> Result<Nil, Str> {
+    clean_up(store)
     store.change(fn() {
         // A file that is replaced can be brought back, like a deleted one.
         if let (true, Some(moving), Some(there)) = (replace, store.find(from.path())?, store.find(to.path())?) {
@@ -281,9 +281,7 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
             }
         }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
-    })?
-    clean_up(store)
-    Ok(nil)
+    })
 }
 
 /// `parts`, one at a time, and then the error `why` unless that is "".
@@ -317,4 +315,19 @@ test "large files are saved in parts" {
     assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
     assert_eq(versions(store, place)?.len(), 2)
     assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
+}
+
+test "a file can be removed when the disk is full" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let _ = write_all(store, place, bytes("text"))?
+    let _ = store.change(fn() { store.make_file("{TMP}/filler", bytes(1)) })?
+    var at = 1
+    while store.change(fn() { store.volume.write(store.inode("{TMP}/filler")?, at, bytes(4096)) }) is Ok(_) {
+        at += 4096
+    }
+    assert_eq(write_all(store, Place.of(.User)?.join("other")?, bytes("more")), Err(FULL))
+    remove(store, place)?
+    assert_eq(store.find(place.path())?, None)
+    assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
 }

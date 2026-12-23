@@ -6,7 +6,7 @@ use @/lists/erase
 use @/place/Place
 use @/store/{Store, TRASH}
 use @/versions/no_versions
-use ext4/{Disk, Inode, formatted}
+use ext4/{Disk, Entry, Inode, formatted}
 
 /// How long they stay, in seconds.
 let STAYS = 30 * 24 * 60 * 60
@@ -58,8 +58,9 @@ fn fate(time: Int, now: Int) -> Fate {
     }
 }
 
-/// Erase the files that were deleted too long ago, now and then. What was
-/// asked of the store is done by now, so an error does not make it fail.
+/// Erase the files that were deleted too long ago, now and then. This comes
+/// before what was asked of the store, which may need the space. An error does
+/// not make that fail.
 pub fn clean_up<D: Disk>(store: Store<D>) -> Nil {
     let now = store.now()
     let since = now - store.cleaned
@@ -89,16 +90,27 @@ fn erase_old<D: Disk>(store: Store<D>, now: Int) -> Result<Bool, Str> {
             return Ok(false)
         }
         left -= 1
-        if what == .Goes {
-            erase(store, folder: TRASH, name: entry.name, at_once: MOST_DROPPED)?
-        } else {
-            store.change(fn() {
-                let folder = store.inode(TRASH)?
-                store.volume.rename(folder, entry.name, folder, name_for(time: now, inode: entry.inode))
-            })?
+        if let Err(why) = settle(store, entry, what, now) {
+            if store.unsure {
+                return Err(why)
+            }
+            // It is damaged. The others can still go.
+            left += 1
+            print("cannot erase {entry.name} in the trash: {why}")
         }
     }
     Ok(true)
+}
+
+/// Do `what`, which is not `.Stays`, with a file in the trash.
+fn settle<D: Disk>(store: Store<D>, entry: Entry, what: Fate, now: Int) -> Result<Nil, Str> {
+    if what == .Goes {
+        return erase(store, folder: TRASH, name: entry.name, at_once: MOST_DROPPED)
+    }
+    store.change(fn() {
+        let folder = store.inode(TRASH)?
+        store.volume.rename(folder, entry.name, folder, name_for(time: now, inode: entry.inode))
+    })
 }
 
 test "a deleted file stays for 30 days" {
@@ -135,4 +147,18 @@ test "old files in the trash are erased, a few at a time" {
     assert_eq(erase_old(store, now - 10)?, true)
     let (name, time) = (inside()?[0], now - 10)
     assert_eq(deleted_at(name), Some(time))
+}
+
+test "a damaged file in the trash does not keep the others there" {
+    let store = Store.open(formatted(.Plain)?)?
+    let now = 1_800_000_000
+    let old = now - STAYS - 1
+    store.change(fn() {
+        let _ = store.make_file("{TRASH}/{old}-1", bytes("not a list"))?
+        let _ = store.make_file("{TRASH}/{old}-2", bytes(no_versions()))?
+        Ok(nil)
+    })?
+    assert_eq(erase_old(store, now)?, true)
+    let inside = store.volume.list(store.inode(TRASH)?)?.iter().map(fn(entry) { entry.name }).to_list()
+    assert_eq(inside, ["{old}-1"])
 }

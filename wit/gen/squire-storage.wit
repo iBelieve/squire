@@ -67,7 +67,8 @@ interface files {
     /// `create`.
     open-file: func(path: string, create: bool) -> result<file, string>;
     /// Remove the file, or empty folder, `path`. A file and its versions stay
-    /// on the disk for 30 days, though nothing shows them yet.
+    /// on the disk for 30 days, though nothing shows them yet, unless the disk
+    /// is full.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
     /// Nothing can be at `new_path`, unless `replace`: then, in one step, a

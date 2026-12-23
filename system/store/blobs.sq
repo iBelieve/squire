@@ -2,7 +2,7 @@
 // a count of the versions that use it, of any file, and goes with the last.
 use @/store/{PART, Store, TMP}
 use @/versions/{Hash, Saved}
-use ext4/{Disk, Inode, MAX_READ, formatted}
+use ext4/{Disk, Inode, MAX_READ, formatted, inode_at}
 use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
@@ -42,15 +42,24 @@ pub fn keep_again<D: Disk>(store: Store<D>, saved: Saved) -> Result<Nil, Str> {
 }
 
 /// Count one use less of the blob `saved`, and remove it if that was the
-/// last: a change.
+/// last: a change. A version can go even if its contents are missing or
+/// damaged: else its file could not be saved any more.
 pub fn release<D: Disk>(store: Store<D>, saved: Saved) -> Result<Nil, Str> {
-    // A version whose contents are missing can still go.
-    let Some(blob) = store.find(path_of(saved))? else { return Ok(nil) }
-    match uses(store, blob)? {
-        Some(1) => store.volume.remove(store.inode(folder_of(saved))?, saved.hash),
-        Some(count) => set_uses(store, blob, count - 1),
-        None => Ok(nil),
+    match counted(store, saved) {
+        Ok(Some((_, 1))) => store.volume.remove(store.inode(folder_of(saved))?, saved.hash),
+        Ok(Some((blob, count))) => set_uses(store, blob, count - 1),
+        Ok(None) => Ok(nil),
+        Err(why) => {
+            print("the contents {saved.hash} stay on the disk: {why}")
+            Ok(nil)
+        }
     }
+}
+
+/// The blob `saved` and how many versions use it, if it is there and says.
+fn counted<D: Disk>(store: Store<D>, saved: Saved) -> Result<Option<(Inode, Int)>, Str> {
+    let Some(blob) = store.find(path_of(saved))? else { return Ok(None) }
+    Ok(uses(store, blob)?.map(fn(count) { (blob, count) }))
 }
 
 /// How many versions use `blob`. None if the disk does not say: it is
@@ -220,4 +229,16 @@ test "a blob that does not say how many use it stays" {
         store.change(fn() { release(store, saved) })?
         assert_eq(load_all(store, saved)?, data)
     }
+}
+
+test "a version goes even if its blob is damaged" {
+    let disk = formatted(.Checked)?
+    let store = Store.open(disk)?
+    let saved = Saved.of(bytes("text"))
+    store.change(fn() { keep(store, saved, bytes("text")) })?
+    let at = inode_at(store.inode(path_of(saved))?.number)
+    disk.data[at + 4] = disk.data[at + 4] ^ 1
+    let again = Store.open(disk)?
+    assert(again.find(path_of(saved)) is Err(_), "the damage was not noticed")
+    again.change(fn() { release(again, saved) })?
 }

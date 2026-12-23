@@ -71,7 +71,8 @@ interface Files {
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
 
     /// Remove the file, or empty folder, `path`. A file and its versions stay
-    /// on the disk for 30 days, though nothing shows them yet.
+    /// on the disk for 30 days, though nothing shows them yet, unless the disk
+    /// is full.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
     /// Move the file or folder `old_path` to `new_path`, both inside it.
