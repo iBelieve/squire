@@ -79,8 +79,20 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## Regular expressions (`lib/regex`)
+
+- Use it: nothing in the system does yet. The shell could search files with it.
+- Find groups faster. Finding a match takes at most about 7 ns for each byte of text, but its groups about 300 ns for each byte of the match.
+- Look for more of a pattern at once than its first byte, or for its rarest byte. A text such as `retry` is slower to find where `r` is common.
+- Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
+- Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
+- Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.
+- Allow more than 50 groups in each other, once the interpreter allows deeper calls.
+
 ## Language
 
+- Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
+- Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
 - Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
 - Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
 - Let a class's `var` field, a global `var`, and a `var` that a function in the code uses take a list without a copy if the code never changes it, as other `var`s do.
