@@ -9,7 +9,7 @@ pub record Head {
     reason: Str,
     /// Names in lower case, printable ASCII too.
     headers: List<(Str, Str)>,
-}
+} where 100 <= status && status <= 999
 
 /// The first header called `name` (lower case).
 pub fn Head.header(self, name: Str) -> Option<Str> {
@@ -17,10 +17,7 @@ pub fn Head.header(self, name: Str) -> Option<Str> {
 }
 
 fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
-    match headers.iter().find(fn(h) { h.0 == name }) {
-        Some((_, value)) => Some(value),
-        None => None,
-    }
+    headers.iter().find(fn(h) { h.0 == name }).map(fn(h) { h.1 })
 }
 
 /// The most bytes of headers a response may have.
@@ -62,6 +59,7 @@ pub class ResponseReader {
     var body: Bytes,
     /// Whether the server leaves the connection open, as far as is known.
     var open: Bool,
+    invariant at <= pending.len()
 }
 
 /// A reader of the response to a `method` request.
@@ -105,10 +103,7 @@ pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
     for part in said.split(",") {
         let words = part.split("=")
         if words.len() == 2 && words[0].trim() == "timeout" {
-            return match words[1].trim().parse_int() {
-                Ok(seconds) => Some(max(0, seconds)),
-                Err(_) => None,
-            }
+            return words[1].trim().parse_int().ok().map(fn(seconds) { max(0, seconds) })
         }
     }
     None

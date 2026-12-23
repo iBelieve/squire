@@ -48,6 +48,9 @@
 //! The checker also works out which functions are pure, when something asks,
 //! as the REPL does to show it with a function's type ([`purity`]).
 //!
+//! What a package offers other code, with its signatures, is what
+//! `squire api` prints: see [`api`].
+//!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
 //! also says which code they leave too risky: see [`risk`].
@@ -57,6 +60,7 @@
 //! see [`data`].
 
 pub mod abi;
+pub mod api;
 pub mod ast;
 pub mod auto_traits;
 pub mod builtins;
@@ -76,6 +80,7 @@ pub mod package;
 pub mod parser;
 pub mod purity;
 pub mod risk;
+pub mod rules;
 pub mod session;
 pub mod sqd;
 pub mod testing;

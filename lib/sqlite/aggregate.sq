@@ -71,7 +71,7 @@ pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
             }
         }
         .Concat => {
-            let more = value.as_text()?.unwrap_or("")
+            let more = value.not_null_text()?
             let separator = if self.count == 1 {
                 ""
             } else if of.arguments.len() > 1 {

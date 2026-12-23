@@ -44,10 +44,7 @@ pub class Query {
 
 /// The query `select` on `table`.
 pub fn Query.new(select: Select, table: Table, given: Given) -> Result<Query, Str> {
-    let name = match select.table {
-        Some((_, name)) => Some(name),
-        None => None,
-    }
+    let name = select.table.map(fn(t) { t.1 })
     let outputs = outputs_of(select.outputs, table, name)?
     let binder = Binder { aliases: outputs.aliases, with_aggregates: true, ..Binder(table, name.unwrap_or(""), given) }
     var bounds = []
@@ -80,10 +77,7 @@ pub fn Query.new(select: Select, table: Table, given: Given) -> Result<Query, St
         collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
         distinct: select.distinct,
         filter: filter,
-        rowid: match filter {
-            Some(code) => rowid_in(code, table),
-            None => None,
-        },
+        rowid: filter.and_then(fn(code) { rowid_in(code, table) }),
         order: order,
         of_all: of_all,
         aggregates: binder.aggregates,
@@ -127,8 +121,10 @@ fn outputs_of(outputs: List<Output>, table: Table, name: Option<Str>) -> Result<
         match output {
             .All(of) => {
                 let Some(called) = name else { return Err("there is no table for * to be the columns of") }
-                if !same_name(of.unwrap_or(called), called) {
-                    return Err("no such table: {of.unwrap_or("")}")
+                if let Some(other) = of {
+                    if !same_name(other, called) {
+                        return Err("no such table: {other}")
+                    }
                 }
                 for column in table.columns {
                     exprs.push(Expr.Name { table: name, name: column.name, quotes: .Other })
@@ -178,10 +174,7 @@ fn name_of(expr: Expr, table: Table) -> Option<Str> {
     match expr {
         .Name { name, .. } => match table.column(name) {
             Some(i) => Some(table.columns[i].name),
-            None if table.is_rowid(name) => Some(match table.rowid_column {
-                Some(i) => table.columns[i].name,
-                None => "rowid",
-            }),
+            None if table.is_rowid(name) => Some(table.rowid_column.map(fn(i) { table.columns[i].name }).unwrap_or("rowid")),
             None => None,
         },
         _ => None,

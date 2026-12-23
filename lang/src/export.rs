@@ -305,7 +305,7 @@ impl<'a> Contract<'a> {
                         .iter()
                         .flat_map(|(_, holds)| holds.types())
                         .any(|t| self.has_stream(t, seen)),
-                    TypeBody::Class(_) | TypeBody::Resource(_) => false,
+                    TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => false,
                 }
             }
             TypeExpr::Fn(..) => false,
@@ -322,7 +322,7 @@ impl<'a> Contract<'a> {
                 .iter()
                 .flat_map(|(_, holds)| holds.types())
                 .for_each(|t| self.named(t, &mut out)),
-            TypeBody::Class(_) | TypeBody::Resource(_) => {}
+            TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => {}
         }
         out
     }
@@ -468,6 +468,7 @@ impl<'a> Contract<'a> {
         // The records of an enum's cases with named fields, after it.
         let mut records = String::new();
         match &def.body {
+            TypeBody::Refined(_) => unreachable!("refused where its block is read"),
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));

@@ -314,6 +314,9 @@ pub struct Read {
     pub fakes: Vec<Faked>,
     /// Whether the files have fakes, whatever it was read for.
     pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on, in their order: the name of
+    /// each there, and its name in `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// A fake whose code is in a [`Read`]'s block.
@@ -386,6 +389,17 @@ impl Source {
     /// Whether it is a package that is a library.
     pub fn is_library(&self) -> bool {
         self.library
+    }
+
+    /// The package's manifest, if it is one.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        Some(&self.packages.first()?.manifest)
+    }
+
+    /// The path of each of the program's own files, the root's first.
+    pub fn own_files(&self) -> impl Iterator<Item = &str> {
+        let own = self.files.iter().filter(|file| file.package == 0);
+        own.map(|file| file.path.as_str())
     }
 
     /// The root file's path, if it was read from disk.
@@ -539,6 +553,7 @@ impl Source {
                 .collect(),
             fakes: program.fakes,
             has_fakes: program.has_fakes,
+            passed_on: program.passed_on,
         })
     }
 
@@ -1257,6 +1272,26 @@ mod tests {
         // The programs in a folder: packages by their folders.
         let found = sources(&dir.0, &|p| p.ends_with("near")).unwrap();
         assert_eq!(found, [dir.0.join("geo"), dir.0.join("p")]);
+    }
+
+    /// A type's rules go with it to the files that use it.
+    #[test]
+    fn types_with_rules_are_used_from_other_files() {
+        let a = "pub type Port = U16 where self != 0\n\
+                 pub fn Port.is_low(self) -> Bool { self < 1024 }\n\
+                 pub record Span { lo: Int, hi: Int } where lo <= hi\n\
+                 pub class Count { var n: Int, invariant n > 0 }\n\
+                 pub fn Count.add(self) { self.n += 1 }\n\
+                 type Mine = Int where self > 0\n\
+                 pub fn mine(n: Int) -> Bool { Mine.from(n) == None }\n";
+        let main = "use @/a/{Count, Port, Span}\nlet p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert!(found.is_empty(), "{found:#?}");
+        assert_eq!(
+            one("use @/a/Port\nlet p: Port = 0\nprint(p)", a),
+            "p/main.sq:2:15: 0 is not a value of Port: Port needs self != 0"
+        );
+        assert_eq!(one("print(Mine(1))", a), "p/main.sq:1:7: no function named Mine");
     }
 
     #[test]

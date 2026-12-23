@@ -17,7 +17,7 @@ use crate::ast::{
 };
 use crate::package::own_name;
 use crate::types::Width;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The function's name.
@@ -43,6 +43,7 @@ pub fn add(block: &mut Block, package: Option<&str>) -> Result<(), Vec<(Pos, Str
     }
     let mut readers = Readers {
         types: HashMap::new(),
+        checks: HashSet::new(),
         made: HashMap::new(),
         stmts: Vec::new(),
     };
@@ -52,6 +53,7 @@ pub fn add(block: &mut Block, package: Option<&str>) -> Result<(), Vec<(Pos, Str
             StmtKind::Type(def) => {
                 readers.types.insert(def.name.clone(), def.clone());
             }
+            StmtKind::Fn(def) if def.is_check() => readers.checks.extend(def.name.clone()),
             StmtKind::Fn(def) => defined.extend(def.name.clone()),
             _ => {}
         }
@@ -136,6 +138,8 @@ fn calls(block: &Block) -> Vec<(Rc<str>, Pos)> {
 struct Readers {
     /// The program's types.
     types: HashMap<Rc<str>, Rc<TypeDef>>,
+    /// The checks that some of them come with ([`crate::rules`]).
+    checks: HashSet<Rc<str>>,
     /// The function that reads each type, by how it is written.
     made: HashMap<String, Rc<str>>,
     stmts: Vec<Stmt>,
@@ -180,13 +184,22 @@ impl Readers {
                 if !def.generics.is_empty() {
                     return Err(format!("{} has type parameters", own_name(name)));
                 }
+                // What a file says can break it, which is no fault of the
+                // program's.
+                let checked = self.checks.contains(&*format!("{name}.{}", crate::rules::KEEPER));
+                if checked || matches!(def.body, TypeBody::Refined(_)) {
+                    return Err(format!(
+                        "{} has a where, which what is in the file may break: read a plain value, and check it",
+                        own_name(name)
+                    ));
+                }
                 match &def.body {
                     TypeBody::Record(fields) => {
                         let maker = Maker::Record(name.clone());
                         self.fields(maker, own_name(name), var("value"), fields, &def.defaults)?
                     }
                     TypeBody::Enum(cases) => self.cases(name, cases)?,
-                    TypeBody::Class(_) | TypeBody::Resource(_) => {
+                    TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => {
                         return Err(format!("a {} is not data", own_name(name)));
                     }
                 }
@@ -323,6 +336,7 @@ impl Readers {
             pos: POS,
             builtin: None,
             layout: false,
+            keeps: Default::default(),
         };
         self.stmts.push(stmt(StmtKind::Fn(Rc::new(def))));
     }
@@ -626,6 +640,11 @@ mod tests {
             ("record T { a: (Int, Int) }", "a tuple is not data"),
             ("record T { a: Map<Str, Int> }", "a Map is not data"),
             ("record T { a: U }\nclass U { b: Int }", "a U is not data"),
+            (
+                "record T { a: U }\ntype U = Int where self > 0",
+                "U has a where, which",
+            ),
+            ("record T { a: Int } where a > 0", "T has a where, which"),
             (
                 "record U<A> { a: A }\nrecord T { a: U<Int> }",
                 "U has type parameters",

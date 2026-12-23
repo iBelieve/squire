@@ -126,6 +126,7 @@ pub class Journal {
     /// Whether a commit failed: until the journal is opened again, and
     /// replayed, nobody knows what is on the disk.
     var broken: Bool,
+    invariant first > 0 && first < places.len()
 }
 
 /// The journal in the blocks `places`, after finishing what a crash left in

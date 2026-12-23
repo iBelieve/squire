@@ -10,7 +10,7 @@ pub record Entry {
     name: Str,
     inode: Int,
     kind: Kind,
-}
+} where name != "" && inode > 0
 
 /// An entry on the disk: its name follows.
 record Head le {
@@ -28,7 +28,7 @@ record Place {
     name_at: Int,
     name_end: Int,
     end: Int,
-}
+} where name_at <= name_end && name_end <= end
 
 fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: a folder's entries make no sense")

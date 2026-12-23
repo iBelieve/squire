@@ -5,6 +5,7 @@
 //! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
+//! squire api [--json] [--wit DIR] FILE...     what each offers other code, as signatures
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -46,10 +47,20 @@
 //! runs the file's tests. (With `--json`, every function's.) It exits with
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
+//! `api` prints what a file or a package offers other code, with doc
+//! comments and without the functions' code: see [`lang::api`] for what
+//! that is. FILE can be a package's folder or, for what one module of it
+//! marks `pub`, that file. A comment after a function says whether it is
+//! pure and whether it suspends, which its code does not. Code with type
+//! errors has its signatures too, but not that. With `--json`, each FILE is
+//! one JSON object on a line. It exits with 1 if a file does not parse, or
+//! a package's modules do not fit together.
+//!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
 //! FILE can also be any folder, for every program in it.
 
+use lang::api::{self, Api};
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
@@ -62,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +82,7 @@ fn main() -> ExitCode {
         Some("fix") => files(&args[1..]).map_or_else(|e| e, |o| fix(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
+        Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -79,7 +91,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `fix`, `health` and `test` are asked.
+/// What `check`, `fix`, `health`, `test` and `api` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
@@ -489,6 +501,63 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
     })
 }
 
+fn print_api(options: &Options) -> ExitCode {
+    let mut status = ExitCode::SUCCESS;
+    for (i, file) in options.files.iter().enumerate() {
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
+            Err(code) => return code,
+        };
+        let (found, errors) = api_of(file, &source, &checked);
+        match found {
+            Ok(api) if options.json => println!("{}", api.json(file, errors)),
+            Ok(api) => {
+                if errors > 0 {
+                    eprintln!(
+                        "{file}: {errors} error(s), so it is not known which functions are pure or suspend: squire check lists them"
+                    );
+                }
+                if i > 0 {
+                    println!();
+                }
+                print!("{}", api.text());
+            }
+            Err(errors) => {
+                for d in &errors {
+                    let (path, d) = source.place(d);
+                    println!(
+                        "{}",
+                        if options.json {
+                            d.json(path, None)
+                        } else {
+                            d.show(path)
+                        }
+                    );
+                }
+                status = ExitCode::from(1);
+            }
+        }
+    }
+    status
+}
+
+/// What `file`, read as `source`, offers, or why that cannot be told; and
+/// how many errors the check found.
+fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Diagnostic>>, usize) {
+    // A file in a package, but for its root, is asked about by itself.
+    let same = |a: &str, b: &str| match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let module = source.own_files().skip(1).find(|path| same(path, file));
+    let (checker, errors) = match checked {
+        Ok(checked) => (Some(&checked.checker), 0),
+        Err(errors) => (None, errors.len()),
+    };
+    let found = api::of(source, module, checker).map_err(|wrong| wrong.diagnostics());
+    (found, errors)
+}
+
 fn explain(name: Option<&str>) -> ExitCode {
     match name {
         None => {
@@ -654,6 +723,23 @@ mod tests {
             ("print(\"f\")", "duplicate-code"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn code_with_errors_still_has_its_signatures() {
+        let api = |text: &str| {
+            let source = Source::from(text);
+            let checked = checked_source(&source, &wit()).unwrap();
+            let (found, errors) = api_of("a.sq", &source, &checked);
+            (found.map(|api| api.text()), errors)
+        };
+        let (found, errors) = api("fn f() -> Int { nope }\nfn g() -> Int { 1 }\n");
+        assert_eq!(
+            (found.unwrap().as_str(), errors),
+            ("fn f() -> Int\n\nfn g() -> Int\n", 1)
+        );
+        let (found, _) = api("fn f( {");
+        assert_eq!(found.unwrap_err()[0].code, "syntax");
     }
 
     /// `fix` changes the files, a component's `provide` block and use lines

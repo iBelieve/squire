@@ -172,6 +172,8 @@ pub enum TypeBody {
     Class(List<FieldDef>),
     Resource(List<FieldDef>),
     Enum(List<CaseDef>),
+    /// `type Port = U16 where ...`: the type it is some of the values of.
+    Refined(Type),
 }
 
 pub record FieldDef { name: Str, ty: Type, mutable: Bool }
