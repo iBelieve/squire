@@ -8,7 +8,7 @@
 ;; Sized integers are i64s holding their value (a U64 its bits).
 ;; A list is a struct of its length and a GC array with room for more; the
 ;; lists of Str, Int and Float are defined here because the runtime makes
-;; them (split, ranges, sorting), and the compiler uses these types for them.
+;; them (split, ranges), and the compiler uses these types for them.
 ;;
 ;; Errors a program can hit at run time (an index out of range, an Int
 ;; overflowing) throw $fail with the message the interpreter would give.
@@ -1923,5 +1923,5 @@
     (local.set $len (i32.shr_u (global.get $copied) (i32.const 4)))
     (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len)) (i32.const 0)))
 
-  ;; @sorts: build.rs puts the functions of rt_sort.wat and rt_numbers.wat here.
+  ;; @numbers: build.rs puts the functions of rt_numbers.wat here.
 )

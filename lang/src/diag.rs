@@ -922,8 +922,10 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
                   implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
-                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
-                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
+                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+                  Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
+                  that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
         patterns: &[
             "does not implement Eq",
@@ -1048,7 +1050,6 @@ static CODES: &[Code] = &[
         patterns: &[
             "cannot index a",
             "cannot match",
-            "cannot order",
             "cannot loop over",
             "but this function returns",
             "give different types",

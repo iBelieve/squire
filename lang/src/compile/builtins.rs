@@ -367,20 +367,11 @@ pub fn sqrt(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 }
 
 pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
-    let Ty::List(item) = &tys[0] else {
+    let Ty::List(_) = &tys[0] else {
         return Err(bad("sort", tys));
     };
-    match &**item {
-        Ty::Float => f.emit(I::Call(rt::func::sort_float)),
-        Ty::Str => f.emit(I::Call(rt::func::sort_str)),
-        Ty::Char => f.emit(I::Call(rt::func::sort_32)),
-        Ty::Int => f.emit(I::Call(rt::func::sort_int)),
-        Ty::Sized(_) => {
-            let sort = helpers::sort_sized(c, &tys[0]);
-            f.emit(I::Call(sort));
-        }
-        _ => return Err(bad("sort", tys)),
-    }
+    let sort = helpers::sort(c, &tys[0])?;
+    f.emit(I::Call(sort));
     Ok(())
 }
 

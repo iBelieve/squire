@@ -2839,14 +2839,12 @@ impl Checker {
         Ok(())
     }
 
-    /// Whether `<` orders values of `ty`: numbers, Chars and Strs, and a
-    /// type parameter with `Ord`.
-    pub fn is_ordered(&self, ty: &Ty) -> bool {
-        let ty = self.zonk(ty);
-        !matches!(ty, Ty::Var(_))
-            && Auto::Ord
-                .check(self, &ty, &self.generics, &self.bounds, &mut BTreeSet::new())
-                .is_ok()
+    /// Check that `<` orders values of `ty`. `what` has that type.
+    pub fn require_order(&mut self, ty: &Ty, what: &str) -> Checked<()> {
+        if matches!(self.zonk(ty), Ty::Var(_)) && !self.is_integer(ty) {
+            return Err(format!("cannot tell {what}: add a type"));
+        }
+        self.require(ty, Auto::Ord)
     }
 
     /// Check that the types the input's generic calls chose have the
@@ -7126,15 +7124,8 @@ impl Checker {
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
-                        match self.resolve(&l) {
-                            _ if self.is_integer(&l) => Ty::Bool,
-                            ty if self.is_ordered(&ty) => Ty::Bool,
-                            Ty::Var(_) => {
-                                return Err("cannot tell the type of the operands: add a type".into());
-                            }
-                            ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
-                            ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
-                        }
+                        self.require_order(&l, "the type of the operands")?;
+                        Ty::Bool
                     }
                     _ => self.arithmetic(*op, &l, &r)?,
                 }

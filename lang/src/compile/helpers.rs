@@ -7,8 +7,8 @@ use super::func::FnGen;
 use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
 use crate::ast::Holds;
 use crate::check::{Collection, collection, map_types};
-use crate::types::{Ty, Width};
-use crate::value::hash_bytes;
+use crate::types::Ty;
+use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 /// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
@@ -872,6 +872,39 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
+/// How two values of `ty`, a record or tuple, compare: by the first field
+/// or part that differs (see [`FnGen::compare`]).
+pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String> {
+    let kind = match floats {
+        Floats::Numbers => "compare",
+        Floats::Placed => "place",
+    };
+    let val = c.val(ty);
+    helper(c, kind, ty, vec![val, val], Some(ValType::I32), |c, f| {
+        let Lowered::Record { ty: st, fields } = c.lower(ty) else {
+            return Err(format!("cannot order {ty}s"));
+        };
+        let result = f.local(ValType::I32);
+        for (i, (_, held)) in fields.iter().enumerate() {
+            for side in 0..2 {
+                f.emit(I::LocalGet(side));
+                f.emit(I::StructGet {
+                    struct_type_index: st,
+                    field_index: i as u32,
+                });
+            }
+            f.compare(c, held, floats)?;
+            f.emit(I::LocalTee(result));
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(result));
+            f.emit(I::Return);
+            f.close();
+        }
+        f.emit(I::I32Const(0));
+        Ok(())
+    })
+}
+
 /// The prelude's Map method `name`, for the Map type `ty`.
 pub fn map_method(c: &mut Compiler, name: &str, ty: &Ty) -> Result<u32, String> {
     let (key, value) = map_types(ty).ok_or_else(|| format!("{ty} is not a Map"))?;
@@ -1574,80 +1607,141 @@ fn write_fields(
     Ok(())
 }
 
-/// `xs.sort()` for a list of sized integers: as Ints. U64s have their top
-/// bit flipped meanwhile, which orders them as Ints.
-pub fn sort_sized(c: &mut Compiler, ty: &Ty) -> u32 {
+/// `xs.sort()`: a sorted copy, by a merge sort that goes from runs of one
+/// item up. Equal items keep their order.
+pub fn sort(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     let (list, array, _) = list_parts(c, ty);
     let item = item_of(ty);
-    let flips = *item == Ty::Sized(Width::U64);
-    let ints = (rt::ty::list_int, rt::ty::arr_int);
-    helper(
-        c,
-        "sort",
-        ty,
-        vec![reference(list)],
-        Some(reference(list)),
-        |_, f| {
-            let n = f.local(ValType::I32);
-            let i = f.local(ValType::I32);
-            let own = f.local(reference(array));
-            let int = f.local(reference(ints.1));
-            // Copy the items to a new array, as Ints or back.
-            let copy =
-                |f: &mut FnGen, (from, from_array, from_item): (u32, u32, &Ty), to: (u32, u32, &Ty)| {
-                    f.emit(I::LocalGet(n));
-                    f.emit(I::ArrayNewDefault(to.1));
-                    f.emit(I::LocalSet(to.0));
-                    f.emit(I::I32Const(0));
-                    f.emit(I::LocalSet(i));
-                    let done = f.open(I::Block(BlockType::Empty));
-                    let top = f.open(I::Loop(BlockType::Empty));
-                    f.emit(I::LocalGet(i));
-                    f.emit(I::LocalGet(n));
-                    f.emit(I::I32GeU);
-                    f.br_if(done);
-                    f.emit(I::LocalGet(to.0));
-                    f.emit(I::LocalGet(i));
-                    f.emit(I::LocalGet(from));
-                    f.emit(I::LocalGet(i));
-                    f.array_get(from_array, from_item);
-                    if flips {
-                        f.emit(I::I64Const(i64::MIN));
-                        f.emit(I::I64Xor);
-                    }
-                    f.array_set(to.1, to.2);
-                    f.emit(I::LocalGet(i));
-                    f.emit(I::I32Const(1));
-                    f.emit(I::I32Add);
-                    f.emit(I::LocalSet(i));
-                    f.br(top);
-                    f.close();
-                    f.close();
-                };
-            len(f, list, 0);
-            f.emit(I::LocalSet(n));
-            items(f, list, 0);
-            f.emit(I::LocalSet(own));
-            copy(f, (own, array, item), (int, ints.1, &Ty::Int));
+    let this = reference(list);
+    helper(c, "sort", ty, vec![this], Some(this), |c, f| {
+        let [n, width, low, mid, high, left, right, at] = [(); 8].map(|()| f.local(ValType::I32));
+        let [from, to, other] = [(); 3].map(|()| f.local(reference(array)));
+        let item_at = |f: &mut FnGen, i: u32| {
+            f.emit(I::LocalGet(from));
+            f.emit(I::LocalGet(i));
+            f.array_get(array, item);
+        };
+        let step = |f: &mut FnGen, i: u32| {
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+        };
+        // Set `end` to `start` and a run's width, or to the list's end.
+        let run_end = |f: &mut FnGen, start: u32, end: u32| {
+            f.emit(I::LocalGet(start));
+            f.emit(I::LocalGet(width));
+            f.emit(I::I32Add);
+            f.emit(I::LocalTee(end));
             f.emit(I::LocalGet(n));
-            f.emit(I::LocalGet(int));
-            f.emit(I::I32Const(0));
-            f.emit(I::StructNew(ints.0));
-            f.emit(I::Call(rt::func::sort_int));
-            f.emit(I::StructGet {
-                struct_type_index: ints.0,
-                field_index: 1,
-            });
-            f.emit(I::LocalSet(int));
-            copy(f, (int, ints.1, &Ty::Int), (own, array, item));
+            f.emit(I::LocalGet(end));
             f.emit(I::LocalGet(n));
-            f.emit(I::LocalGet(own));
-            f.emit(I::I32Const(0));
-            f.emit(I::StructNew(list));
-            Ok(())
-        },
-    )
-    .expect("a small helper compiles")
+            f.emit(I::I32LtU);
+            f.emit(I::Select);
+            f.emit(I::LocalSet(end));
+        };
+
+        len(f, list, 0);
+        f.emit(I::LocalSet(n));
+        for new in [from, to] {
+            f.emit(I::LocalGet(n));
+            f.emit(I::ArrayNewDefault(array));
+            f.emit(I::LocalSet(new));
+        }
+        f.emit(I::LocalGet(from));
+        f.emit(I::I32Const(0));
+        items(f, list, 0);
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalGet(n));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+
+        f.emit(I::I32Const(1));
+        f.emit(I::LocalSet(width));
+        let sorted = f.open(I::Block(BlockType::Empty));
+        let pass = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::LocalGet(width));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32GeU);
+        f.br_if(sorted);
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalSet(low));
+        let passed = f.open(I::Block(BlockType::Empty));
+        let runs = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::LocalGet(low));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32GeU);
+        f.br_if(passed);
+        // Merge the runs `low..mid` and `mid..high`.
+        run_end(f, low, mid);
+        run_end(f, mid, high);
+        for (i, start) in [(left, low), (right, mid), (at, low)] {
+            f.emit(I::LocalGet(start));
+            f.emit(I::LocalSet(i));
+        }
+        let merged = f.open(I::Block(BlockType::Empty));
+        let next = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::LocalGet(at));
+        f.emit(I::LocalGet(high));
+        f.emit(I::I32GeU);
+        f.br_if(merged);
+        let taken = f.open(I::Block(BlockType::Empty));
+        let take_left = f.open(I::Block(BlockType::Empty));
+        let take_right = f.open(I::Block(BlockType::Empty));
+        f.emit(I::LocalGet(left));
+        f.emit(I::LocalGet(mid));
+        f.emit(I::I32GeU);
+        f.br_if(take_right);
+        f.emit(I::LocalGet(right));
+        f.emit(I::LocalGet(high));
+        f.emit(I::I32GeU);
+        f.br_if(take_left);
+        item_at(f, right);
+        item_at(f, left);
+        f.compare(c, item, Floats::Placed)?;
+        f.emit(I::I32Const(0));
+        f.emit(I::I32GeS);
+        f.br_if(take_left);
+        f.close();
+        for (i, last) in [(right, false), (left, true)] {
+            f.emit(I::LocalGet(to));
+            f.emit(I::LocalGet(at));
+            item_at(f, i);
+            f.array_set(array, item);
+            step(f, i);
+            if !last {
+                f.br(taken);
+            }
+            f.close();
+        }
+        step(f, at);
+        f.br(next);
+        f.close();
+        f.close();
+        f.emit(I::LocalGet(high));
+        f.emit(I::LocalSet(low));
+        f.br(runs);
+        f.close();
+        f.close();
+        for (new, old) in [(other, from), (from, to), (to, other)] {
+            f.emit(I::LocalGet(old));
+            f.emit(I::LocalSet(new));
+        }
+        f.emit(I::LocalGet(width));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Shl);
+        f.emit(I::LocalSet(width));
+        f.br(pass);
+        f.close();
+        f.close();
+        f.emit(I::LocalGet(n));
+        f.emit(I::LocalGet(from));
+        f.emit(I::I32Const(0));
+        f.emit(I::StructNew(list));
+        Ok(())
+    })
 }
 
 /// Drop a value of `ty`, which holds a resource (or is null, moved

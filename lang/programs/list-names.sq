@@ -603,3 +603,13 @@ b.push(3)
 var c = match o.or_error("none") { Ok(xs) => xs, Err(_) => [] }
 c.push(4)
 print(o, a, b, c)
+---
+// Sorting gives the items' lists second names.
+let rows = [[2, 1], [1, 2]]
+var sorted = rows.sort_by(fn(r) { r[0] })
+sorted[0].push(9)
+print(rows, sorted)
+let pairs = [(2, "b"), (1, "a")]
+var again = pairs.sort()
+again.push((0, "z"))
+print(pairs, again)

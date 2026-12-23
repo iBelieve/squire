@@ -2208,6 +2208,7 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
             }
         }
         let want = "\
+List.sort_by is pure if its arguments are
 Iter.map is pure if its arguments are
 Iter.filter is pure if its arguments are
 Iter.take is pure if its arguments are
