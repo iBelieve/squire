@@ -44,6 +44,7 @@ mod devices;
 mod exceptions;
 mod frame;
 mod framebuffer;
+mod gc_heap;
 mod gic;
 mod heap;
 mod mmu;
@@ -128,6 +129,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         assert_eq!(*b, 55);
         println!("heap: ok");
     }
+    mmu::init_upper();
+    gc_heap::self_test();
     let (free, total) = frame::stats();
     println!(
         "frames: {free} of {total} free ({} MiB)",
