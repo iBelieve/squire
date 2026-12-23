@@ -43,6 +43,11 @@
 //! the root uses the modules. Modules can use each other in any order, in
 //! circles too, and in a module, a function can use a `let` further down.
 //!
+//! A `use` line at the top of a `provide` or `interface` block takes a
+//! module's or a library's records and enums into the block's contract
+//! ([`crate::export`]). Such a type is the program's by its own name, as if
+//! the root defined it.
+//!
 //! Only the root has top-level code that runs. A module's `let`s and
 //! `var`s are set before the root's code, those of the modules it uses
 //! first. A `use` line naming a WIT interface (`use squire:net/Egress`)
@@ -1779,5 +1784,129 @@ mod tests {
         assert_eq!(crate::diag::check_program(&source).len(), 1);
         let err = crate::wit::component(&source, &dir.0).unwrap_err();
         assert!(err.contains("is a library"), "{err}");
+    }
+
+    /// A block's `use` lines take types into its contract.
+    #[test]
+    fn a_block_takes_types_of_other_files() {
+        let of = |main: &str, a: &str| errors(&[("p/main.sq", main), ("p/a.sq", a), ("p/b.sq", "")]);
+        let a = "pub record R { x: Int }\npub class C { x: Int }\npub fn f() -> Int { 1 }\nrecord Own { x: Int }\n";
+        let serves = |uses: &str| {
+            let main = format!("provide P {{\n    {uses}\n    fn g() -> Int {{ 1 }}\n}}\n");
+            let found = of(&main, a);
+            assert_eq!(found.len(), 1, "{uses}: {found:#?}");
+            found[0].clone()
+        };
+        assert_eq!(
+            of("provide P {\n    use @/a/R; fn g(r: R) -> R { r }\n}\n", a),
+            Vec::<String>::new()
+        );
+        for (uses, error) in [
+            (
+                "use @/a/C",
+                "p/main.sq:2:5: a block takes only records and enums from other files, and C is neither",
+            ),
+            (
+                "use @/a/f",
+                "p/main.sq:2:5: a block takes only records and enums from other files, and f is neither",
+            ),
+            ("use @/a/Own", "p/main.sq:2:5: Own is private to p/a.sq"),
+            ("use @/a/Not", "p/main.sq:2:5: p/a.sq has no item Not"),
+            ("use @/c/R", "p/main.sq:2:5: there is no module @/c"),
+            (
+                "use @/a/R as S",
+                "p/main.sq:2:5: a contract's types go by their own names",
+            ),
+            (
+                "use squire:clock/Timer",
+                "p/main.sq:2:5: a use line in a block names types of the package's own",
+            ),
+            (
+                "use @/a/R; use @/a/R",
+                "p/main.sq:2:16: R is already a name in this file: a block's types are the whole file's",
+            ),
+            (
+                "fn h() {}; use @/a/R",
+                "p/main.sq:2:16: a use line goes at the top of the block",
+            ),
+        ] {
+            let found = serves(uses);
+            assert!(found.starts_with(error), "{uses}: {found}");
+        }
+        let given = |main: &str, a: &str, error: &str| {
+            let found = of(main, a);
+            assert!(found.len() == 1 && found[0].contains(error), "{main}: {found:#?}");
+        };
+        // One that the file's first lines name is not the contract's.
+        given(
+            "use @/a/R\nprovide P {\n    fn g(r: R) -> Int { r.x }\n}\n",
+            a,
+            "name it at the top of the block, with use @/a/R",
+        );
+        // Nor is what one that it takes holds.
+        given(
+            "provide P {\n    use @/a/R\n    fn g(r: R) -> Int { r.t.x }\n}\n",
+            "pub record R { t: T }\npub record T { x: Int }\n",
+            "name it at the top of the block, with use @/a/T",
+        );
+        given(
+            "provide squire:random/Entropy {\n    use @/a/R\n    fn read(n: U32) -> Bytes { bytes([]) }\n}\n",
+            a,
+            "Entropy's types come with its contract, so this block has no use lines",
+        );
+        // It is the program's now, but each other file still names it.
+        let main = "provide P {\n    use @/a/R\n    fn g(r: R) -> Int { r.x }\n}\n";
+        let other = errors(&[
+            ("p/main.sq", main),
+            ("p/a.sq", a),
+            ("p/b.sq", "pub fn h(r: R) -> Int { r.x }"),
+        ]);
+        assert_eq!(
+            other,
+            [
+                "p/b.sq:1:1: R is in p/a.sq, and this file does not use it: add a use line for it at the top of this file"
+            ]
+        );
+        // Another file can have one of the same name.
+        let same = errors(&[
+            ("p/main.sq", main),
+            ("p/a.sq", a),
+            (
+                "p/b.sq",
+                "record R { y: Str }\npub fn h() -> Str { R { y: \"a\" }.y }",
+            ),
+        ]);
+        assert_eq!(same, Vec::<String>::new());
+        // So can a type parameter, there or in a library; a built-in type's
+        // name is taken everywhere.
+        let generic = |param: &str| {
+            errors(&[
+                (
+                    "p/main.sq",
+                    "use geo/Box\nprovide P {\n    use @/a/R\n    fn g(r: R) -> R { Box { it: r }.it }\n}\n",
+                ),
+                ("p/a.sq", "pub record R { x: Int }\n"),
+                (
+                    "geo/lib.sq",
+                    &format!("pub record Box<{param}> {{ it: {param} }}\n"),
+                ),
+            ])
+        };
+        assert_eq!(generic("R"), Vec::<String>::new());
+        assert!(
+            generic("Map")[0].contains("Map is a type: name"),
+            "{:?}",
+            generic("Map")
+        );
+        // A library's type can go by another name there, not in a contract.
+        let renamed = errors(&[
+            (
+                "p/main.sq",
+                "provide P {\n    use geo/S\n    fn g() -> Int { 1 }\n}\n",
+            ),
+            ("geo/lib.sq", "pub use @/a/R as S\n"),
+            ("geo/a.sq", "pub record R { x: Int }\n"),
+        ]);
+        assert!(renamed[0].contains("S is another name of R"), "{renamed:?}");
     }
 }

@@ -2,6 +2,7 @@
 // their files cannot ask of each other (package.sq). The files here are only
 // parsed, so their types need not fit.
 use @/package/{Kind, Package, Parsed, Problem, Program, Source, Sources, Library, code_only, parsed}
+use @/tree/Doc
 use @/wire/Writer
 
 /// The package `test:p` and its library `lib:x`, which it calls x, with these
@@ -78,6 +79,48 @@ test "a module's lets come first, and its names say where they are from" {
         assert(texts.contains(name), "{name} is not in {texts}")
     }
     assert_eq(program.private.iter().map(fn(p) { (p.name, p.file) }).to_list(), [("lib:x/c/Url.own", 3)])
+}
+
+/// What is wrong with a block that starts with `uses`, in a package whose
+/// module a has these.
+fn wrong_block(uses: Str) -> Str {
+    let a = "pub record R {{ x: Int }}\npub enum E {{ A }}\npub class C {{ x: Int }}\npub fn f() {{}}\nrecord Own {{ x: Int }}\npub record Span {{ lo: Int, hi: Int }} where lo < hi\npub type Port = U16 where self > 0\n"
+    wrong_with([(0, "", "provide P {{ {uses}; fn g() -> Int {{ 1 }} }}"), (0, "a", a), (1, "", "pub use @/b/R as S\n"), (1, "b", "pub record R {{ x: Int }}\n")])
+}
+
+test "a type that a block takes is the program's, with its comments" {
+    let files = [
+        (0, "", "provide P {{\n    use @/a/Url\n    use x/Host\n    fn go(u: Url) {{}}\n}}\n"),
+        (0, "a", "/// Where.\npub record Url {{\n    /// From the root.\n    path: Str }}\n/// Not in it.\npub fn Url.home() -> Url {{ Url {{ path: \"/\" }} }}\n/// Nor this.\npub record Other {{ x: Int }}\n"),
+        (0, "b", "record Url {{ port: Int }}\n"),
+        (1, "", "pub enum Host {{ Here, There }}\n"),
+    ]
+    let writer = Writer.new()
+    writer.stmts(program_of(files)?.stmts.iter().map(fn(one) { one.stmt }).to_list())
+    let (_, texts, _) = writer.finish()
+    for name in ["Url", "Url.home", "b/Url", "Host", "a/Other"] {
+        assert(texts.contains(name), "{name} is not in {texts}")
+    }
+    for name in ["a/Url", "a/Url.home", "lib:x/Host"] {
+        assert(!texts.contains(name), "{name} is in {texts}")
+    }
+    let docs = package_of(files).map_err(shown)?.docs()
+    assert_eq(docs, [Doc { of: "Url", text: "Where." }, Doc { of: "Url.path", text: "From the root." }])
+}
+
+test "what a block cannot take" {
+    assert_eq(wrong_block("use @/a/{{R, E}}"), "nothing")
+    for (uses, name) in [("use @/a/C", "C"), ("use @/a/f", "f")] {
+        assert_eq(wrong_block(uses), "1:13: a block takes only records and enums from other files, and {name} is neither: define a class or a resource in the block, and call the rest from its functions")
+    }
+    for name in ["Span", "Port"] {
+        assert_eq(wrong_block("use @/a/{name}"), "1:13: {name} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in")
+    }
+    assert_eq(wrong_block("use x/S"), "1:13: S is another name of R, and a contract's types go by their own")
+    assert_eq(wrong_block("use @/a/Own"), "1:13: Own is private to a.sq: mark it pub there to use it here")
+    assert_eq(wrong_block("use @/a/R; use @/a/R"), "1:24: R is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
+    let files = [(0, "", "provide P {{ use @/a/R; fn g(r: R) {{}} }}"), (0, "a", "pub record R {{}}"), (0, "b", "fn h(r: R) {{}}")]
+    assert_eq(wrong_with(files), "201:1: R is in a.sq, and this file does not use it: add a use line for it at the top of this file")
 }
 
 test "an interface that two files use is one import" {

@@ -35,6 +35,17 @@ let KEEPER = "(rules)"
 let GIVEN = "the value"
 let KNOWN = "the checked value"
 
+/// Why the type `ty` cannot be in a `provide` or `interface` block.
+pub fn crossing(ty: Str) -> Str {
+    "{ty} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+}
+
+/// The type whose rules `def` checks, if that is what it is for.
+pub fn kept_by(def: Function) -> Option<Str> {
+    let parts = def.name?.text.split(".")
+    if parts.len() == 2 && parts[1] == KEEPER { Some(parts[0]) } else { None }
+}
+
 pub record Rule {
     at: Pos,
     /// The line it ends on.
