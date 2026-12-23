@@ -45,8 +45,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let programs use it: a service that gives each app its own databases, in unversioned files of the store (`Folder.open_unversioned`).
 - Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- Keep the journal's place on the disk between transactions, as `PRAGMA journal_mode = PERSIST` does. Its first write gives it one each time, which costs four flushes of the disk more.
+- Make an unversioned file from an ordinary one, such as a database that came over SFTP or a snapshot. `cp` keeps the kind of file, and SFTP only makes ordinary ones.
+- Copy an unversioned file as it was at one moment. `cp` and SFTP read it a part at a time, as on Linux, so what is written meanwhile can be in the copy or not. The store could first save what a write is about to change.
 - `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
 - Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
 - Write to databases in WAL mode or with `auto_vacuum`. They can only be read.

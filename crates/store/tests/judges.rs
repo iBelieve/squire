@@ -629,9 +629,22 @@ fn files_have_dates() {
     // Reading and moving a file do not change it.
     store.read(User, "a", None).unwrap();
     store.rename(User, "b", "d", false).unwrap();
+    // Writing over what an unversioned file has gives it a date once a minute.
+    store.create_unversioned(User, "e").unwrap();
+    store.resize(User, "e", 9000).unwrap();
+    store.write_at(User, "e", 0, &[1; 9000]).unwrap();
+    for (now, date) in [(259, 200), (260, 260), (261, 260), (400, 400)] {
+        NOW.set(5_000_000_000 + now);
+        store.write_at(User, "e", 10, b"new").unwrap();
+        assert!(
+            dates(&mut store).contains(&is("e", Some(5_000_000_000 + date))),
+            "at {now}"
+        );
+    }
     let expected = [
         is("a", Some(5_000_000_100)),
         is("d", Some(5_000_000_000)),
+        is("e", Some(5_000_000_400)),
         is("folder", Some(5_000_000_100)),
     ];
     assert_eq!(dates(&mut store), expected);
@@ -735,5 +748,233 @@ fn damaged_contents_are_noticed() {
     ] {
         let e = result.unwrap_err();
         assert!(e.contains("does not match its hash"), "{e}");
+    }
+}
+
+/// The unversioned files, with what they hold.
+const UNVERSIONED: [&str; 2] = ["app.db", "app.db-journal"];
+
+fn contents(store: &mut Store, path: &str) -> Vec<u8> {
+    let size = store.unversioned_size(Zone::User, path).unwrap() as usize;
+    let mut all = Vec::new();
+    while all.len() < size {
+        all.extend(
+            store
+                .read_at(Zone::User, path, all.len() as u64, 1 << 20)
+                .unwrap(),
+        );
+    }
+    all
+}
+
+#[test]
+fn unversioned_files_change_in_place() {
+    let Some(judges) = judges("unversioned") else {
+        return;
+    };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let user = Zone::User;
+    assert!(store.unversioned_size(user, "a.db").is_err(), "it is not there");
+    store.create_unversioned(user, "a.db").unwrap();
+    store.write(user, "note", b"hi").unwrap();
+
+    // Neither is opened as the other.
+    assert!(store.create_unversioned(user, "note").is_err());
+    assert!(store.write(user, "a.db", b"hi").is_err());
+    assert!(store.write_all(user, "a.db", b"hi").is_err());
+    assert!(store.read(user, "a.db", Some(1)).is_err());
+    assert!(store.copy(user, "note", "a.db").is_err());
+
+    // It has no bytes past its end, and new ones are zeros.
+    assert!(store.write_at(user, "a.db", 0, b"x").is_err());
+    store.resize(user, "a.db", 10_000).unwrap();
+    store.write_at(user, "a.db", 4090, b"0123456789").unwrap();
+    assert!(store.write_at(user, "a.db", 9_999, b"xy").is_err());
+    assert!(store.write_at(user, "a.db", u64::MAX, b"xy").is_err());
+    store.resize(user, "a.db", 4095).unwrap();
+    store.resize(user, "a.db", 9000).unwrap();
+    let mut expected = vec![0; 9000];
+    expected[4090..4095].copy_from_slice(b"01234");
+    assert!(contents(&mut store, "a.db") == expected);
+    assert_eq!(store.read_at(user, "a.db", 9000, 5).unwrap(), b"");
+
+    // It can be read as a file, and a copy is unversioned too.
+    assert!(store.read(user, "a.db", None).unwrap() == expected);
+    assert!(store.read_all(user, "a.db").unwrap() == expected);
+    assert!(store.copy(user, "a.db", "note").is_err());
+    assert_eq!(store.copy(user, "a.db", "b.db"), Ok(0));
+    assert!(contents(&mut store, "b.db") == expected);
+    store.write_at(user, "b.db", 0, b"new").unwrap();
+    assert!(contents(&mut store, "a.db") == expected);
+    store.remove(user, "b.db").unwrap();
+
+    // Also if that takes more than one part.
+    store.create_unversioned(user, "big.db").unwrap();
+    store.resize(user, "big.db", 700_000).unwrap();
+    store.write_at(user, "big.db", 262_000, &[7; 300_000]).unwrap();
+    store.create_unversioned(user, "big").unwrap();
+    assert_eq!(store.copy(user, "big.db", "big"), Ok(0));
+    assert!(contents(&mut store, "big") == contents(&mut store, "big.db"));
+    store.remove(user, "big").unwrap();
+    store.remove(user, "big.db").unwrap();
+
+    // It moves as other files do.
+    store.rename(user, "a.db", "c.db", false).unwrap();
+    assert!(contents(&mut store, "c.db") == expected);
+    let entries = store.entries(user, "").unwrap();
+    let info = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.file.as_ref().unwrap()));
+    let info: Vec<_> = info
+        .map(|(name, i)| (name, i.size, i.versions, i.unversioned))
+        .collect();
+    assert_eq!(info, [("c.db", 9000, 0, true), ("note", 2, 1, false)]);
+    store.remove(user, "c.db").unwrap();
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after changing unversioned files");
+}
+
+/// After a crash, all until the last flush is there, and of what was written
+/// since any sector can be. What a file got more of is never what the disk
+/// had there before.
+#[test]
+fn a_crash_loses_only_what_was_not_flushed() {
+    let Some(judges) = judges("unversioned-crash") else {
+        return;
+    };
+    let mut image = judges.mkfs();
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let mut held = [Vec::new(), Vec::new()];
+    for round in 0..12u8 {
+        let data = Arc::new(Mutex::new(image.clone()));
+        let log: Arc<Mutex<Vec<Op>>> = Arc::default();
+        let mut store = open(&data, &Arc::default());
+        for path in UNVERSIONED {
+            store.create_unversioned(Zone::User, path).unwrap();
+        }
+        drop(store);
+        let base = data.lock().unwrap().clone();
+        let mut store = open(&data, &log);
+        // What the files held from each place in the log on, and whether
+        // that was durable then.
+        let mut states = vec![(0, true, held.clone())];
+        for step in 0..40u8 {
+            let which = below(2) as usize;
+            if below(16) == 0 {
+                // The other becomes a copy, in one step.
+                store
+                    .copy(Zone::User, UNVERSIONED[which], UNVERSIONED[1 - which])
+                    .unwrap();
+                held[1 - which] = held[which].clone();
+                states.push((log.lock().unwrap().len(), true, held.clone()));
+                continue;
+            }
+            let (path, now) = (UNVERSIONED[which], &mut held[which]);
+            let durable = match below(16) {
+                0 => {
+                    // As at the end of a transaction.
+                    let size = [0, below(300_000), now.len() as u64 / 2][below(3) as usize];
+                    store.resize(Zone::User, path, size).unwrap();
+                    now.resize(size as usize, 0);
+                    true
+                }
+                1 => {
+                    let size = now.len() as u64 + 1 + below(70_000);
+                    store.resize(Zone::User, path, size).unwrap();
+                    now.resize(size as usize, 0);
+                    true
+                }
+                2..5 => {
+                    store.flush(Zone::User, path).unwrap();
+                    true
+                }
+                5 => {
+                    let text = vec![step; below(20_000) as usize];
+                    store.write(Zone::User, "other", &text).unwrap();
+                    true
+                }
+                _ if now.is_empty() => continue,
+                _ => {
+                    let most = [600, 5_000, 40_000][below(3) as usize];
+                    let at = below(now.len() as u64) as usize;
+                    let count = (1 + below(most) as usize).min(now.len() - at);
+                    let new = vec![1 + round.wrapping_mul(40).wrapping_add(step) % 250; count];
+                    store.write_at(Zone::User, path, at as u64, &new).unwrap();
+                    now[at..at + count].copy_from_slice(&new);
+                    false
+                }
+            };
+            for (path, now) in UNVERSIONED.iter().zip(&held) {
+                assert!(
+                    contents(&mut store, path) == *now,
+                    "round {round}, step {step}: {path}"
+                );
+            }
+            states.push((log.lock().unwrap().len(), durable, held.clone()));
+        }
+        drop(store);
+        let log = log.lock().unwrap().clone();
+
+        for _ in 0..12 {
+            // A crash with `whole` writes, and some of those until the next
+            // flush.
+            let crash = match below(2) {
+                0 => below(log.len() as u64 + 1) as usize,
+                // As a change ends, which is rarely the end of a flush.
+                _ => states[below(states.len() as u64) as usize].0,
+            };
+            let whole = log[..crash]
+                .iter()
+                .rposition(|op| matches!(op, Op::Flush))
+                .map_or(0, |i| i + 1);
+            let mut disk = base.clone();
+            for (i, op) in log[..crash].iter().enumerate() {
+                let Op::Write(sector, bytes) = op else { continue };
+                if i < whole || below(2) == 0 {
+                    let at = *sector as usize * SECTOR_SIZE;
+                    disk[at..at + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+            let what = format!("round {round}, a crash after {crash} of {} writes", log.len());
+            judges.check(&disk, true, &what);
+            let data = Arc::new(Mutex::new(disk));
+            let mut store = open(&data, &Arc::default());
+            // What can be there: what was durable last, and all since then
+            // that had begun.
+            let first = states
+                .iter()
+                .rposition(|(end, durable, _)| *durable && *end <= crash)
+                .unwrap();
+            let last = states.iter().position(|(end, ..)| *end >= crash).unwrap();
+            for (which, path) in UNVERSIONED.iter().enumerate() {
+                let found = contents(&mut store, path);
+                let can: Vec<&Vec<u8>> = states[first..=last.max(first)]
+                    .iter()
+                    .map(|s| &s.2[which])
+                    .collect();
+                assert!(
+                    can.iter().any(|c| c.len() == found.len()),
+                    "{what}: {path} has {} bytes",
+                    found.len()
+                );
+                for (i, part) in found.chunks(SECTOR_SIZE).enumerate() {
+                    let at = i * SECTOR_SIZE;
+                    assert!(
+                        can.iter().any(|c| c.get(at..at + part.len()) == Some(part)),
+                        "{what}: {path} has something else from byte {at} on"
+                    );
+                }
+            }
+            drop(store);
+            judges.check(&data.lock().unwrap(), false, &format!("{what}, once recovered"));
+        }
+        image = Arc::try_unwrap(data).unwrap().into_inner().unwrap();
     }
 }
