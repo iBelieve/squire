@@ -2,7 +2,8 @@
 //! proves of made-up programs, whose contracts are often wrong, never fails
 //! in the interpreter, which checks every contract.
 
-use super::{Outcome, Shown};
+use super::{Outcome, Shown, Which};
+use crate::ast::Pos;
 use crate::check::Checker;
 
 /// The checks of `source`, each as `squire prove` shows it, or its error.
@@ -12,6 +13,12 @@ fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
 }
 
 fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
+    Ok(proofs(source)?.0)
+}
+
+/// Each contract in `source`, and each check of an index or a number.
+#[allow(clippy::type_complexity)]
+fn proofs(source: &str) -> Result<(Vec<Shown>, Vec<(Pos, bool, bool)>), String> {
     let (mut checker, prelude) = Checker::new();
     let program = checker
         .code(source, 1, None)
@@ -19,7 +26,8 @@ fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
         .block;
     let blocks = [prelude.block, program];
     crate::comptime::build(&mut checker, &[&blocks[0], &blocks[1]], None).map_err(|e| e.to_string())?;
-    Ok(crate::compile::proofs(&checker, &blocks, &[]).all().to_vec())
+    let proofs = crate::compile::proofs(&checker, &blocks, &[], Which::All);
+    Ok((proofs.all().to_vec(), proofs.built_in().to_vec()))
 }
 
 /// Fail unless the checks of `source` are `proved` and `checked`.
@@ -875,6 +883,210 @@ fn a_queue() {
     );
 }
 
+/// How many of the checks of indexes and of numbers in `source` are proved,
+/// and how many there are.
+#[track_caller]
+fn built_in(source: &str) -> [(usize, usize); 2] {
+    crate::compile::tests::agree(source);
+    let (_, all) = proofs(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    [true, false].map(|index| {
+        let of = all.iter().filter(|(_, is, _)| *is == index);
+        (of.clone().filter(|(.., right)| *right).count(), of.count())
+    })
+}
+
+#[test]
+fn indexes_and_numbers() {
+    let all = "fn all(xs: List<Int>) -> Int { var most = 0\nfor i in 0..xs.len() { most = max(most, xs[i]) }\nmost }\n";
+    for (code, indexes, numbers) in [
+        ("print(all([1, 2]))", (1, 1), (0, 0)),
+        // What a function asks for is known in it.
+        (
+            "fn at(xs: List<Int>, i: Int) -> Int requires i > 0 && i < xs.len() { xs[i - 1] + 1 }\nprint(at(xs: [1, 2], i: 1))",
+            (1, 1),
+            (1, 2),
+        ),
+        // It fails: the check stays.
+        (
+            "fn at(xs: List<Int>, i: Int) -> Int { xs[i] }\nprint(at(xs: [1], i: 1))",
+            (0, 1),
+            (0, 0),
+        ),
+        ("fn f(n: U8) -> U8 { n + 250 }\nprint(f(5), f(6))", (0, 0), (0, 1)),
+        ("fn f(n: U8) -> U8 { n % 10 * 25 }\nprint(f(255))", (0, 0), (2, 2)),
+        (
+            "fn f(n: Int) -> Int { 10 / n }\nprint(f(5), f(0))",
+            (0, 0),
+            (0, 1),
+        ),
+        (
+            "fn f(n: Int) -> Int { if n > 0 { 10 / n } else { -n } }\nprint(f(5), f(-9))",
+            (0, 0),
+            (1, 2),
+        ),
+        (
+            "fn f(n: Int) -> U32 { u32(1) << n }\nprint(f(5), f(32))",
+            (0, 0),
+            (0, 1),
+        ),
+        (
+            "fn f(n: Int) -> U32 { u32(9) << (n & 31) }\nprint(f(30), f(33))",
+            (0, 0),
+            (1, 1),
+        ),
+        // The lists on the way to one that changes.
+        (
+            "var g = [[1]]\nfn f(n: Int) { if n >= 0 && n < g.len() { g[n].push(1) } }\nf(0)\nprint(g)",
+            (1, 1),
+            (0, 0),
+        ),
+        (
+            "var g = [[1]]\nfn f(n: Int) { if n >= 0 && n < g.len() && g[n].len() == 1 { g[n][0] = n } }\nf(0)\nprint(g)",
+            (3, 3),
+            (0, 0),
+        ),
+        (
+            "var g = [[1]]\nfn f(n: Int) { g[n].push(1) }\nf(0)\nf(1)",
+            (0, 1),
+            (0, 0),
+        ),
+        (
+            "fn f(i: Int) -> Int { var b = bytes(4)\nif i >= 0 && i < b.len() { b[i] = 7\nb[i] += 250 }\nint(b[0]) }\nprint(f(1), f(3), f(5))",
+            (3, 3),
+            (0, 1),
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn K.set(self, i: Int) { if i >= 0 && i < self.xs.len() { self.xs[i] = 7\nself.xs[i] += 9 } }\n\
+             let k = K { xs: [1, 2] }\nk.set(1)\nprint(k.xs)",
+            (2, 2),
+            (0, 1),
+        ),
+        // Eight bits are eight bits, whatever is done with them.
+        (
+            "const TABLE = bytes(256)\nfn f(a: U8, b: U8) -> U8 { TABLE[int(a) ^ int(b)] }\nprint(f(a: 255, b: 1))",
+            (1, 1),
+            (0, 0),
+        ),
+        (
+            "fn f(s: Str) -> Str { s.split(\",\")[0] }\nprint(f(\"\"))",
+            (1, 1),
+            (0, 0),
+        ),
+    ] {
+        let source = format!("{}{code}", if code.contains("all(") { all } else { "" });
+        assert_eq!(built_in(&source), [indexes, numbers], "{source}");
+    }
+}
+
+/// A list that a function was lent, that a loop is at, or that an expression
+/// has worked out, is shorter once other code took items off it.
+#[test]
+fn a_list_that_is_lent_shrinks() {
+    let before = "class C { var xs: List<Int>, var rows: List<List<Int>> }\n\
+                  let c = C { xs: [1, 2], rows: [[1, 2], [3]] }\n\
+                  var g = [1, 2]\n\
+                  fn cut() -> Int { let _ = c.xs.pop()\nlet _ = c.rows[0].pop()\ng.pop() * 0 }\n\
+                  fn both() -> Int { cut() + cut() }\n";
+    for code in [
+        // What a function was lent, by a global and by an object.
+        "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { let i = both()\nxs[i] } else { 7 } }\nprint(h(g))",
+        "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { let i = both()\nxs[i] } else { 7 } }\nprint(h(c.xs))",
+        "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { let _ = g.pop()\nlet _ = g.pop()\nxs[0] } else { 7 } }\nprint(h(g))",
+        "fn h(rows: List<List<Int>>) -> Int { if rows[0].len() == 2 { let i = both()\nrows[0][i] } else { 7 } }\nprint(h(c.rows))",
+        "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = cut() }\nxs[0] } else { 7 } }\nprint(h(g))",
+        "fn C.h(self, xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = self.xs.pop() }\nxs[0] } else { 7 } }\nprint(c.h(c.xs))",
+        "fn h<T>(xs: List<T>) -> T { let n = xs.len()\nlet i = both()\nif n == 2 { xs[i] } else { todo(\"no\") } }\nprint(h(g))",
+        // By a function that it was passed.
+        "fn h(xs: List<Int>, k: fn() -> Int) -> Int { if xs.len() == 2 { let i = await k()\nxs[i] } else { 7 } }\nprint(h(xs: g, k: both))",
+        // An item of a loop, and what a `match` names.
+        "for r in c.rows { if r.len() == 2 { let i = both()\nprint(r[i]) } }",
+        "fn f() { var rows = [[1, 2], [3]]\nfor r in rows { if r.len() == 2 { for _ in 0..2 { let _ = rows[0].pop() }\nprint(r[0]) } } }\nf()",
+        "print(match g { xs => if xs.len() == 2 { let i = both()\nxs[i] } else { 7 } })",
+        // What was worked out before the rest of an expression.
+        "print(if g.len() == 2 { g[both()] } else { 7 })",
+        "print(if c.xs.len() == 2 { c.xs[both()] } else { 7 })",
+        "fn f() -> Int { var ys = [1]\nys[{ let _ = ys.pop()\n0 }] }\nprint(f())",
+        "fn at(xs: List<Int>, i: Int) -> Int { if xs.len() == 2 { xs[i] } else { xs[0] } }\nprint(at(xs: g, i: both()))",
+        // A list that moved is still the one that was lent.
+        "fn trim(own ys: List<List<Int>>) -> Int { let _ = ys[0].pop()\nlet _ = ys[0].pop()\n0 }\nfn f() -> Int { var rows = [[1, 2]]\nfor q in rows { if q.len() == 2 { let i = trim(rows)\nreturn q[i] } }\n7 }\nprint(f())",
+        "fn h(xs: List<Int>) -> Int { var q = take(c.xs)\nif xs.len() == 2 { let _ = q.pop()\nxs[1] } else { 7 } }\nprint(h(c.xs))",
+        "fn h(xs: List<Int>, own ys: List<Int>) -> Int { if xs.len() == 2 { let _ = ys.pop()\nxs[1] } else { 7 } }\nprint(h(xs: c.xs, ys: take(c.xs)))",
+        "fn rest() -> List<Int> { [c.xs.pop()] }\nif c.xs.len() == 2 { let q = replace(c.xs, rest())\nprint(q[1]) }",
+        "fn h(xs: List<Int>) -> Int { var q = [7]\nlet _ = replace(q, take(c.xs))\nif xs.len() == 2 { let _ = q.pop()\nxs[1] } else { 7 } }\nprint(h(c.xs))",
+        // A name that is not what it is elsewhere.
+        "fn other(take: Int) -> Int { take + 1 }\nfn grab() { for _ in 0..1 { let _ = take(c.xs) } }\nfn h() -> Int { if c.xs.len() == 2 { grab()\nc.xs[1] } else { other(6) } }\nprint(h())",
+        "fn h(xs: List<Int>, slice: sync fn() -> List<Int>) -> Int { var q = slice()\nif xs.len() == 2 { let _ = q.pop()\nxs[1] } else { 7 } }\nprint(h(xs: c.xs, slice: fn() { take(c.xs) }))",
+        "fn List<Int>.reverse(self) -> List<Int> { take(c.xs) }\nfn h(xs: List<Int>) -> Int { var q = [3].reverse()\nif xs.len() == 2 { let _ = q.pop()\nxs[1] } else { 7 } }\nprint(h(c.xs))",
+        "fn inner() -> Int { 0 }\nfn h() -> Int { if c.xs.len() == 2 { let i = inner()\nfn inner() -> Int { let _ = c.xs.pop()\n0 }\nc.xs[1] + i } else { 7 } }\nprint(h() + inner())",
+        // An inner function that is called above it.
+        "fn h(n: Int) -> Int { let ys = [1, 2]\nlet a = inner()\nif n < 0 || n >= 2 { return a }\nfn inner() -> Int { ys[n] }\ninner() }\nprint(h(5))",
+        // One that changes what it was given for good.
+        "fn f(own xs: List<Int>) -> Int ensures result == xs.len() { for i in 0..2 { xs.push(i) }\nxs.len() }\nfn h() -> Int { let ys = [1, 2]\nlet i = f([1, 2])\nys[i - 1] }\nprint(h())",
+        // A list on the way is looked at again.
+        "if c.rows.len() == 2 { c.rows[1].push({ let _ = c.rows.pop()\n5 }) }",
+        "fn f() { var rows = [[1], [2]]\nrows[1][0] = { let _ = rows.pop()\n5 } }\nf()",
+        // Code that runs later: a function, a `drop`, and what takes an item.
+        "fn h(xs: List<Int>) -> Int { if xs.len() != 2 { return 7 }\nlet k = fn() -> Int { xs[1] }\nlet _ = cut()\nk() }\nprint(h(g))",
+        "resource R { n: Int }\nfn R.drop(self) { let _ = g.pop() }\nfn h(xs: List<Int>) -> Int { if xs.len() != 2 { return 7 }\n{ let r = R { n: 1 }\nlet _ = r.n }\nxs[1] }\nprint(h(g))",
+        "fn it() -> Iter<Int> { if g.len() == 2 { for i in 0..3 { yield g[1] + i } } }\nfor x in it() { print(x)\nlet _ = g.pop() }",
+        // The guard of the arm before it.
+        "print(if g.len() != 2 { 7 } else { match g { _ if both() == 5 => 7, ys => ys[1] } })",
+        // The index is looked at before the numbers.
+        "fn f(i: Int) { if i >= 0 && i <= c.xs.len() { c.xs[i - 1] /= i } }\nf(0)",
+        "fn f(i: Int) { if i > -5 && i < c.xs.len() { c.xs[i] <<= i } }\nf(-1)",
+        "fn at(xs: List<Int>, i: Int) -> Int requires i >= 0 && i < xs.len() { xs[i] }\nprint(if g.len() == 2 { at(xs: g, i: both()) } else { 7 })",
+    ] {
+        let source = format!("{before}{code}");
+        let (_, error) = crate::compile::tests::agree(&source);
+        let error = error.unwrap_or_else(|| panic!("it does not fail:\n{source}"));
+        let Ok((shown, _)) = proofs(&source) else { continue };
+        if error.contains("requires") {
+            assert_eq!(shown[0].outcome, Outcome::Checked, "{source}");
+        }
+    }
+    // One of its own does not change.
+    let own = "fn h(own xs: List<Int>) -> Int { if xs.len() == 2 { let i = both()\nxs[i] } else { 7 } }\nprint(h(list(g)))";
+    let named = "fn h(xs: List<Int>) -> Int { let ys = xs\nif ys.len() == 2 { let i = both()\nys[i] } else { 7 } }\nprint(h(g))";
+    for code in [own, named] {
+        assert_eq!(built_in(&format!("{before}{code}"))[0], (1, 2), "{code}");
+    }
+}
+
+/// A function with nothing to prove but an index is called with an object
+/// whose rules are broken, through one that has a contract.
+#[test]
+fn a_broken_object_seen_by_a_small_function() {
+    let source = "class K { var xs: List<Int>, var n: Int, invariant n >= 0 && n < xs.len() }\n\
+                  let k = K { xs: [1], n: 0 }\n\
+                  fn peek() -> Int { k.n }\n\
+                  fn pick(xs: List<Int>, m: Int) -> Int requires m > 0 { let i = peek()\nif i < xs.len() { xs[i] } else { 0 } }\n\
+                  fn K.go(self) -> Int { self.n = -9\nlet x = pick(xs: [1], m: 1)\nself.n = 0\nx }\n\
+                  print(k.go())";
+    assert_eq!(built_in(source)[0], (0, 1));
+}
+
+/// The checks of a function that is too much to follow are shown too.
+#[test]
+fn a_function_it_gives_up_on() {
+    let much = "m = m << b\nm /= 3\nm += a\nlet _ = xs[int(m)]\n";
+    let source = format!(
+        "fn f(a: U8, b: U8, xs: List<Int>) -> U8 {{ var m = a\nfor _ in 0..3 {{ for _ in 0..3 {{ {much} }} }}\nm }}\nprint(f(a: 0, b: 1, xs: [1]))"
+    );
+    let [indexes, numbers] = built_in(&source);
+    assert_eq!((indexes.1, numbers.1), (1, 3));
+}
+
+/// A method that leaves its object's rules broken for a while calls one that
+/// has nothing to prove but an index.
+#[test]
+fn an_index_in_a_broken_object() {
+    let source = "class K { var xs: List<Int>, var n: Int, invariant n >= 0 && n < xs.len() }\n\
+                  fn K.now(self) -> Int { self.xs[self.n] }\n\
+                  fn K.go(self) -> Int { self.n = 9\nlet x = self.now()\nself.n = 0\nx }\n\
+                  print(K { xs: [1], n: 0 }.go())";
+    assert_eq!(built_in(source)[0], (0, 1));
+}
+
 #[test]
 fn a_long_range() {
     fails(
@@ -951,9 +1163,45 @@ struct Writer {
     /// Functions that ask for two numbers to be as they say, each called at
     /// one place.
     asks: String,
+    /// Whether an index may be out of its list, and a number overflow.
+    wild: bool,
 }
 
 impl Writer {
+    /// What is asked before `i` is used as an index of `list`: that it is
+    /// one, or something else.
+    fn before(&mut self, i: &str, list: &str) -> String {
+        if !self.wild || self.dice.below(3) == 0 {
+            return format!("{i} >= 0 && {i} < {list}.len()");
+        }
+        match self.dice.below(5) {
+            0 => format!("{i} >= 0 && {i} <= {list}.len()"),
+            1 => format!("{i} < {list}.len()"),
+            2 => format!("{i} >= 0"),
+            _ => self.condition(1),
+        }
+    }
+
+    /// A number that may be too big to be one.
+    fn wild_number(&mut self, a: &str) -> String {
+        let b = self.number(0);
+        match self.dice.below(7) {
+            0 => format!("({a} / {b})"),
+            1 => format!("({a} % {b})"),
+            2 => format!("({a} << {b})"),
+            3 => format!("({a} * 3074457345618258602)"),
+            4 => format!(
+                "int(u8({a} & 255) {} u8({b} & 63))",
+                self.dice.one(&["+", "-", "*", "/"])
+            ),
+            5 => format!(
+                "int(u32({a} & 0xffff_ffff) {} u32({b} & 7))",
+                self.dice.one(&["+", "-", "*", ">>"])
+            ),
+            _ => format!("(-{a})"),
+        }
+    }
+
     fn number(&mut self, depth: u32) -> String {
         if depth == 0 || self.dice.below(3) == 0 {
             if self.numbers.is_empty() || self.dice.below(3) == 0 {
@@ -963,6 +1211,9 @@ impl Writer {
             return self.numbers[i].clone();
         }
         let a = self.number(depth - 1);
+        if self.wild && self.dice.below(6) == 0 {
+            return self.wild_number(&a);
+        }
         match self.dice.below(10) {
             0..=2 => format!("({a} + {})", self.number(depth - 1)),
             3 | 4 => format!("({a} - {})", self.number(depth - 1)),
@@ -1028,6 +1279,36 @@ impl Writer {
         let known = self.numbers.len();
         let vars = self.vars.clone();
         let var = vars[self.dice.below(vars.len() as u64) as usize].clone();
+        // Lists that others have too get shorter.
+        if self.dice.below(8) == 0 {
+            let at = self.dice.below(3);
+            out.push_str(&match self.dice.below(14) {
+                    0 | 1 => format!("{var} = trim()\n"),
+7 => format!(
+ "if xs.len() > {at} {{ var q = take(left)\nif q.len() > 0 {{ let _ = q.pop() }}\nleft = q\n{var} = xs[{at}] }}\n"
+),
+8 => format!("if left.len() > {at} {{ {var} = match left {{ _ if trim() == 5 => 0, l => l[{at}] }} }}\n"),
+9 => format!("if xs.len() > {at} {{ let k = fn() -> Int {{ xs[{at}] }}\nlet _ = trim()\n{var} = k() }}\n"),
+10 => {
+ let i = self.number(0);
+ let op = self.dice.one(&["/=", "<<=", "+=", "%="]);
+ format!("if {i} >= -1 && {i} <= ys.len() {{ ys[{i} - {at}] {op} {i} }}\n")
+}
+11 => format!("if left.len() > {at} {{ let q = replace(left, [trim(), 2, 3])\n{var} = q[{at}] }}\n"),
+    12 => {
+ let (i, n) = (self.number(1), self.number(1));
+ let so = self.before(&i, "grid");
+ format!("if {so} {{ grid[{i}].push({n})\nif grid[{i}].len() > {at} {{ grid[{i}][{at}] = {n} + trim() }} }}\n")
+}
+13 => format!("if rest.len() > {at} {{ rest[{at}].push(trim()) }}\n"),
+                2 => format!("if xs.len() > {at} {{ let i = trim()\n{var} = xs[{at} + i] }}\n"),
+                    3 => format!("if left.len() > {at} {{ {var} = left[{at} + trim()] }}\n"),
+                    4 => format!("for r in rest {{ if r.len() > {at} {{ let i = trim()\n{var} = r[{at} + i] }} }}\n"),
+                    5 => format!("{var} = match left {{ l => if l.len() > {at} {{ let i = trim()\nl[{at} + i] }} else {{ 0 }} }}\n"),
+                    _ => format!("if xs.len() > {at} {{ {var} = item(xs: xs, i: {at} + trim()) }}\n"),
+                });
+            return;
+        }
         match self.dice.below(if depth == 0 { 16 } else { 21 }) {
             0 | 1 => out.push_str(&format!("{var} = {}\n", self.number(2))),
             2 => out.push_str(&format!(
@@ -1036,9 +1317,20 @@ impl Writer {
                 self.number(1)
             )),
             3 => out.push_str(&format!("ys.push({})\n", self.number(1))),
+            // Up to where the list ends, and one more.
+            4 if self.wild && self.dice.below(2) == 0 => {
+                let list = self.dice.one(&["ys", "bag.items"]);
+                let so = self.before("at", list);
+                let n = self.number(0);
+                let what = self.dice.one(&["=", "+="]);
+                out.push_str(&format!(
+                    "for at in 0..{list}.len() + 1 {{ if {so} {{ {list}[at] {what} {n}\n{var} = {list}[at] }} }}\n"
+                ));
+            }
             4 => {
                 let i = self.number(1);
-                out.push_str(&format!("if {i} >= 0 && {i} < ys.len() {{ {var} = ys[{i}] }}\n"));
+                let so = self.before(&i, "ys");
+                out.push_str(&format!("if {so} {{ {var} = ys[{i}] }}\n"));
             }
             5 => {
                 let n = self.number(1);
@@ -1053,9 +1345,10 @@ impl Writer {
             8 => {
                 let list = self.dice.one(&["ys", "bag.items"]);
                 let (i, n) = (self.number(1), self.number(1));
+                let so = self.before(&i, list);
                 out.push_str(&match self.dice.below(4) {
                     0 => format!("if {list}.len() > 1 {{ {var} = {list}.pop() }}\n"),
-                    1 => format!("if {i} >= 0 && {i} < {list}.len() {{ {list}[{i}] = {n} }}\n"),
+                    1 => format!("if {so} {{ {list}[{i}] = {n} }}\n"),
                     2 => format!("if {n} > 3 {{ {list} = [{i}] }}\n"),
                     _ => format!("{list}.push({n})\n{var} = {list}[{list}.len() - 1]\n"),
                 });
@@ -1208,7 +1501,8 @@ impl Writer {
         }
         let f = self.dice.below(self.functions as u64);
         let (n, m) = (self.number(1), self.number(1));
-        format!("f{f}(n: {n}, m: {m}, xs: ys, span: span, cell: cell)")
+        let xs = self.dice.one(&["ys", "left", "xs"]);
+        format!("f{f}(n: {n}, m: {m}, xs: {xs}, span: span, cell: cell)")
     }
 
     fn function(&mut self) -> String {
@@ -1268,6 +1562,7 @@ impl Writer {
             functions: 0,
             names: 0,
             asks: String::new(),
+            wild: seed.is_multiple_of(2),
         };
         let on = |writer: &mut Writer, names: &[&str]| {
             writer.numbers = names.iter().map(|name| name.to_string()).collect();
@@ -1292,6 +1587,9 @@ impl Writer {
             "const TEN = 10\n\
              type Small = Int where {small}\n\
              record Span {{ from: Int, to: Int }} where {span}\n\
+             var left = [1, 2, 3, 4]\nvar rest = [[1, 2, 3], [4]]\n\
+             fn trim() -> Int {{ if left.len() > 0 {{ let _ = left.pop() }}\nif rest[0].len() > 0 {{ rest[0].pop() * 0 }} else {{ 0 }} }}\n\
+             fn item(xs: List<Int>, i: Int) -> Int {{ if i < xs.len() && i >= 0 {{ xs[i] }} else {{ -1 }} }}\n\
              class Bag {{ var items: List<Int>, var n: Int }}\n\
              class Cell {{ var n: Int, var items: List<Int>, invariant {cell} }}\n\
              fn Cell.set(self, k: Int) {{ self.n = k\nself.n = {set} }}\n\
@@ -1431,9 +1729,15 @@ fn nothing_proved_fails() {
             }
             round += 1;
             let (_, error) = crate::compile::tests::interpret_deep(&source);
-            let Some(error) = error else { break };
+            let Some(error) = error else {
+                crate::compile::tests::agree(&source);
+                break;
+            };
             let Some(failed) = Failed::read(&error) else {
+                // An index or an overflow: a check that was left out would
+                // not fail in the compiled program.
                 others += 1;
+                crate::compile::tests::agree(&source);
                 break;
             };
             failures += 1;
