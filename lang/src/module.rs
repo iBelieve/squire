@@ -1777,7 +1777,7 @@ fn fit_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, 
             def.body.stmts.splice(0..0, wait);
         } else if faked {
             let mut waits = false;
-            crate::ast::walk(&def.body, false, &mut |node| {
+            crate::ast::walk(&def.body, false, &mut |node, _| {
                 waits |= matches!(node, Node::Expr(Expr::Await(_)));
             });
             if waits {

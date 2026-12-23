@@ -45,3 +45,7 @@ test "Fibonacci numbers, up to one that needs 64 bits" {
     assert_eq((0..8).iter().map(fib).to_list(), [0, 1, 1, 2, 3, 5, 8, 13])
     assert_eq(fib(90), 2880067194370816120)
 }
+
+test "it runs" {
+    run(["hello"])?
+}
