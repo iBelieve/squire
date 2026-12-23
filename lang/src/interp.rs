@@ -238,6 +238,8 @@ pub struct Types {
     /// The named fields of the cases that have them, by the whole names of
     /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
+    /// The whole names of each enum's cases, in the order it defines them.
+    cases: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -738,6 +740,12 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
+                    let names = cases
+                        .iter()
+                        .map(|(case, _)| format!("{}.{case}", def.name).into());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .cases
+                        .insert(def.name.clone(), names.collect());
                     for (case, holds) in cases {
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -853,6 +861,8 @@ impl Interp {
             Value::Char(_) => "Char".into(),
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
+            Value::U8x16(_) => "U8x16".into(),
+            Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
@@ -1773,6 +1783,7 @@ impl Interp {
                 }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2110,9 +2121,27 @@ impl Interp {
         })
     }
 
+    /// The whole names of the cases of the enum `name`, in order.
+    fn cases_of(&self, name: &str) -> Rc<[Rc<str>]> {
+        self.types.borrow().cases.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Which of its enum's cases `value` is, from 0.
+    fn case_index(&self, value: &Value) -> Option<i64> {
+        let Value::Case(case, _) = value else {
+            return None;
+        };
+        let cases = self.cases_of(case.rsplit_once('.')?.0);
+        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+    }
+
     /// Evaluate a method call.
     async fn eval_method(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
+            Expr::Method(_, _, _, Callee::Cases(of)) => {
+                let cases = self.cases_of(of);
+                Value::list(cases.iter().map(|case| Value::Case(case.clone(), None)).collect())
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
@@ -2124,6 +2153,16 @@ impl Interp {
                 }
                 all.extend(args);
                 match chosen {
+                    Callee::Cases(_) => unreachable!("has no receiver"),
+                    Callee::CaseIndex => {
+                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
+                        let index = self.case_index(&values[0]);
+                        self.drop_all(temps)?;
+                        match index {
+                            Some(index) => Value::Int(index),
+                            None => return self.fail("not a case".into()),
+                        }
+                    }
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(f, &all, resources, env).await?
                     }
@@ -2733,6 +2772,9 @@ impl Interp {
             (BinOp::Same | BinOp::NotSame, Value::Object(a), Value::Object(b)) => {
                 Value::Bool(Rc::ptr_eq(&a, &b) == (op == BinOp::Same))
             }
+            (BinOp::BitAnd, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a & b),
+            (BinOp::BitOr, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a | b),
+            (BinOp::BitXor, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a ^ b),
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
             (BinOp::Mul, Float(a), Float(b)) => Float(a * b),
