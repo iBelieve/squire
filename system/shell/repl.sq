@@ -101,7 +101,7 @@ fake Repl {
     }
 
     fn Session.eval(self, source: Str) -> Result<Outcome, Str> {
-        if source.ends_with("{{") {
+        if source.ends_with(r"{") {
             Ok(.Incomplete)
         } else if source == "trap" {
             Err("trapped")
@@ -115,10 +115,10 @@ test "lines go to the session, whole" {
     let repl = Conversation.open()?
     assert_eq(repl.enter(""), .Show([]))
     assert_eq(repl.enter("1 + 1"), .Show(["1: 1 + 1"]))
-    assert_eq(repl.enter("if x {{"), .Show([]))
+    assert_eq(repl.enter(r"if x {"), .Show([]))
     assert_eq(repl.prompt(), "..> ")
     assert_eq(repl.enter(":q"), .Show(["1: if x {{\n:q"]))
-    let _ = repl.enter("{{")
+    let _ = repl.enter(r"{")
     repl.cancel()
     assert_eq(repl.prompt(), "sq> ")
     assert_eq(repl.enter(":q"), .Quit([]))
