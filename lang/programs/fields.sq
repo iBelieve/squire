@@ -115,19 +115,19 @@ fn Tree<T>.size(self) -> Int {
         .Node { left, right, .. } => left.size() + 1 + right.size(),
     }
 }
-fn insert(t: Tree<Int>, n: Int) -> Tree<Int> {
+fn with(t: Tree<Int>, n: Int) -> Tree<Int> {
     match t {
         .Leaf => .Node { left: .Leaf, value: n, right: .Leaf },
         .Node { left, value, right } => if n < value {
-            .Node { left: insert(left, n), value, right }
+            .Node { left: with(left, n), value, right }
         } else {
-            .Node { left, value, right: insert(right, n) }
+            .Node { left, value, right: with(right, n) }
         },
     }
 }
 var t = Tree.Leaf
 for n in [5, 2, 8, 1] {
-    t = insert(t, n)
+    t = with(t, n)
 }
 print(t.size(), t)
 record Mixed { b: U8, c: Char, s: Str, f: Float, xs: List<Int>, o: Option<Int> }

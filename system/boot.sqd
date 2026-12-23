@@ -21,6 +21,7 @@ instance store {
     keep_compiled: true
     link "block-device" { from: .Instance("virtio-blk") }
     link console { from: .Kernel }
+    link "wall-clock" { from: .Kernel }
 }
 
 instance pl011 {

@@ -38,9 +38,6 @@ record SqdEntry {
     value: SqdValue,
 }
 
-// How deep a file's lists and braces may nest.
-let SQD_MAX_NESTING = 64
-
 class SqdScanner {
     text: Str,
     end: Int,
@@ -127,9 +124,11 @@ fn SqdScanner.expected(self, wanted: Str) -> Str {
     self.error("expected {wanted}, found {self.found()}")
 }
 
+// A file's lists and braces may nest 64 deep. (This is no `let`, because a
+// program's own can call from_sqd, and are set first.)
 fn SqdScanner.nest(self) -> Result<Nil, Str> {
     self.nesting += 1
-    if self.nesting > SQD_MAX_NESTING { Err(self.error("this is nested too deeply")) } else { Ok(nil) }
+    if self.nesting > 64 { Err(self.error("this is nested too deeply")) } else { Ok(nil) }
 }
 
 // The name here, or "" if there is none.

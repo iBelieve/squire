@@ -30,7 +30,7 @@
 //!
 //! ```text
 //! use @/commands/ls/run as ls
-//! use @/url/{Url, encode}
+//! use @/url/{Url, encode} // the list can go on over more lines
 //! use http/get               // of the library http: what its lib.sq has
 //! ```
 //!
@@ -215,6 +215,25 @@ impl Default for Source {
     fn default() -> Source {
         Source::from("")
     }
+}
+
+/// The code of a file of the compiler's own that is added to programs, which
+/// starts at the line `first`. What it defines has names as if it were in a
+/// module `module`: `module/name`.
+pub(crate) fn added(module: &str, text: &str, first: u32) -> Block {
+    let (block, _) = crate::parser::parse_file(text, first, false).expect("the compiler's own code parses");
+    let mut source = Source::from(text);
+    source.files[0].module = module.into();
+    let headers = source.headers().expect("it has no header lines");
+    let world = HashSet::new();
+    let mut modules = Modules::new(&source, &headers, &[0], &world);
+    let mut blocks = [block];
+    modules.collect(&blocks);
+    modules.imports();
+    modules.file(0, &mut blocks[0]);
+    assert_eq!(modules.errors, [], "{module}");
+    let [block] = blocks;
+    block
 }
 
 impl From<&str> for Source {
@@ -2070,6 +2089,45 @@ mod load {
                 files: loader.files,
                 packages: loader.packages,
                 library,
+                testing: false,
+            })
+        }
+
+        /// The package in the folder `dir` whose files are these, by name:
+        /// its manifest, `main.sq` and the modules beside it. It has no
+        /// libraries.
+        pub(crate) fn of_files(dir: &str, files: &[(&str, &str)]) -> Result<Source, String> {
+            let mut of_package = Vec::new();
+            let mut manifest = None;
+            for (name, text) in files {
+                let path = format!("{dir}/{name}");
+                let Some(module) = name.strip_suffix(".sq") else {
+                    let read = Manifest::parse(text);
+                    manifest = Some(read.map_err(|errors| errors[0].show(&path))?);
+                    continue;
+                };
+                let file = File {
+                    path,
+                    package: 0,
+                    module: if module == MAIN {
+                        String::new()
+                    } else {
+                        module.into()
+                    },
+                    text: text.to_string(),
+                };
+                match module == MAIN {
+                    true => of_package.insert(0, file),
+                    false => of_package.push(file),
+                }
+            }
+            Ok(Source {
+                files: of_package,
+                packages: vec![Member {
+                    manifest: manifest.ok_or_else(|| format!("{dir} has no {MANIFEST}"))?,
+                    libraries: BTreeMap::new(),
+                }],
+                library: false,
                 testing: false,
             })
         }

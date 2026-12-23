@@ -63,6 +63,7 @@ pub mod diag;
 pub mod dupes;
 pub mod effects;
 pub mod export;
+pub mod front;
 pub mod interp;
 pub mod layout;
 pub mod lexer;
@@ -88,14 +89,14 @@ wit_bindgen::generate!({
     inline: "
         package squire:parts;
 
-        // The build joins the lexer to this, so the language component is
+        // The build joins the parser to this, so the language component is
         // of the world `squire:lang/lang`.
         world parts {
           include squire:lang/lang@0.1.0;
-          import squire:lexer/tokens@0.1.0;
+          import squire:parser/syntax@0.1.0;
         }
     ",
-    path: ["../wit/lang.wit", "../wit/gen/squire-lexer.wit"],
+    path: ["../wit/lang.wit", "../wit/gen/squire-parser.wit"],
     generate_all,
 });
 

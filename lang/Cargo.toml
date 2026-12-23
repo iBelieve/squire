@@ -15,8 +15,8 @@ wasm-encoder = { workspace = true, features = ["wasmparser"] }
 # (`src/compile/link.rs`).
 wasmparser = { workspace = true }
 
-# On a computer: WIT worlds (`src/wit.rs`), and the lexer, which is a
-# component (`src/lexer/host.rs`).
+# On a computer: WIT worlds (`src/wit.rs`), and the lexer and
+# the parser, which are a component (`src/front/host.rs`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wit-component = { workspace = true }
 wit-parser = { workspace = true }

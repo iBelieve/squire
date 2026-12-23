@@ -26,6 +26,9 @@ const FROM_SQD: &str = "from_sqd";
 /// What the functions made here call.
 const READER: &str = include_str!("sqd.sq");
 
+/// Where its names are. No module of a program has a space in its name.
+const MODULE: &str = "sqd reader";
+
 /// The first line of the code added, past all those of the program.
 pub const LINE: u32 = 1 << 29;
 
@@ -81,7 +84,14 @@ pub fn add(block: &mut Block, package: Option<&str>) -> Result<(), Vec<(Pos, Str
                     (false, None) => String::new(),
                 };
                 let args = vec![var("text"), var(&reader), str(&schema)];
-                readers.function(full, Some(ty.clone()), "text", "Str", &ty, call("read_sqd", args));
+                readers.function(
+                    full,
+                    Some(ty.clone()),
+                    "text",
+                    "Str",
+                    &ty,
+                    call(&in_reader("read_sqd"), args),
+                );
             }
             Err(why) => errors.push((pos, format!("no data file can hold a {}: {why}", own_name(&name)))),
         }
@@ -89,8 +99,9 @@ pub fn add(block: &mut Block, package: Option<&str>) -> Result<(), Vec<(Pos, Str
     if !errors.is_empty() {
         return Err(errors);
     }
-    let (reader, _) = crate::parser::parse_file(READER, LINE, false).expect("sqd.sq parses");
-    block.stmts.extend(reader.stmts);
+    block
+        .stmts
+        .extend(crate::package::added(MODULE, READER, LINE).stmts);
     block.stmts.append(&mut readers.stmts);
     Ok(())
 }
@@ -143,7 +154,7 @@ impl Readers {
             name => Width::named(name).is_some(),
         };
         if built_in {
-            return Ok(format!("sqd_{}", name.to_lowercase()).into());
+            return Ok(in_reader(&format!("sqd_{}", name.to_lowercase())));
         }
         let written = written(ty);
         if let Some(made) = self.made.get(&written) {
@@ -154,8 +165,14 @@ impl Readers {
         // First, as a type can hold itself.
         self.made.insert(written, reader.clone());
         let body = match (&**name, args.as_slice()) {
-            ("Option", [held]) => call("sqd_option", vec![var("value"), var(&self.reader(held)?)]),
-            ("List", [item]) => call("sqd_list", vec![var("value"), var(&self.reader(item)?)]),
+            ("Option", [held]) => call(
+                &in_reader("sqd_option"),
+                vec![var("value"), var(&self.reader(held)?)],
+            ),
+            ("List", [item]) => call(
+                &in_reader("sqd_list"),
+                vec![var("value"), var(&self.reader(item)?)],
+            ),
             _ => {
                 let Some(def) = self.types.get(name).cloned() else {
                     return Err(format!("a {} is not data", own_name(name)));
@@ -175,7 +192,7 @@ impl Readers {
                 }
             }
         };
-        self.function(reader.clone(), None, "value", "SqdValue", ty, body);
+        self.function(reader.clone(), None, "value", &in_reader("SqdValue"), ty, body);
         Ok(reader)
     }
 
@@ -215,7 +232,7 @@ impl Readers {
         }
         let made = at(Expr::Record(maker, values, None, Default::default()));
         Ok(at(Expr::Block(block(vec![
-            StmtKind::Let("fields".into(), None, read, Mutable(false)),
+            StmtKind::Let(used_if("fields", !fields.is_empty()), None, read, Mutable(false)),
             StmtKind::Expr(ok(made)),
         ]))))
     }
@@ -270,7 +287,7 @@ impl Readers {
         });
         let case = tried(method(var("value"), "one_of", vec![list(written)]));
         Ok(at(Expr::Block(block(vec![
-            StmtKind::Let("case".into(), None, case, Mutable(false)),
+            StmtKind::Let(used_if("case", cases.len() > 1), None, case, Mutable(false)),
             StmtKind::Expr(chosen),
         ]))))
     }
@@ -308,6 +325,20 @@ impl Readers {
             layout: false,
         };
         self.stmts.push(stmt(StmtKind::Fn(Rc::new(def))));
+    }
+}
+
+/// The name of what sqd.sq calls `name`.
+fn in_reader(name: &str) -> Rc<str> {
+    format!("{MODULE}/{name}").into()
+}
+
+/// The name of a local, which says if nothing uses it.
+fn used_if(name: &str, used: bool) -> Rc<str> {
+    if used {
+        name.into()
+    } else {
+        format!("_{name}").into()
     }
 }
 
@@ -607,5 +638,51 @@ mod tests {
         let own = "record T { a: Int }\nfn T.from_sqd(_text: Str) -> Int { 1 }\ntest \"t\" { assert_eq(T.from_sqd(\"\"), 1) }";
         let suite = Suite::of_program(&Source::from(own)).unwrap();
         assert_eq!(suite.interpret(0).failure, None);
+    }
+
+    /// Runs the tests of `code`, interpreted.
+    fn passes(code: &str) {
+        let suite = Suite::of_program(&Source::from(code)).unwrap_or_else(|e| panic!("{code}: {e}"));
+        assert_eq!(suite.interpret(0).failure, None, "{code}");
+    }
+
+    #[test]
+    fn a_type_can_have_little_in_it() {
+        passes(
+            "enum One { Only }
+            enum Held { Only(Int) }
+            enum Named { Only { n: Int } }
+            record Empty {}
+            record T { one: One, held: Held, named: Named, empty: Empty }
+            test \"t\" {
+                let read = T.from_sqd(\"one: .Only\\nheld: .Only(2)\\nnamed: .Only {{ n: 3 }}\\nempty: {{}}\")?
+                assert_eq(read, T { one: .Only, held: .Only(2), named: .Only { n: 3 }, empty: Empty {} })
+                assert(Empty.from_sqd(\"\") is Ok(_), \"it is empty\")
+            }",
+        );
+    }
+
+    #[test]
+    fn a_program_can_have_names_that_the_reader_has() {
+        passes(
+            "record SqdValue { a: Int }
+            enum SqdNode { Bool, Name }
+            let MAX = 1
+            fn read_sqd(x: Int) -> Int { x }
+            fn sqd_int(x: Int) -> Int { x + MAX }
+            test \"t\" {
+                assert_eq(SqdValue.from_sqd(\"a: 2\"), Ok(SqdValue { a: read_sqd(sqd_int(1)) }))
+                assert_eq(SqdNode.Bool == .Name, false)
+            }",
+        );
+    }
+
+    #[test]
+    fn a_global_can_be_read_from_a_file() {
+        passes(
+            "record T { a: List<Int> = [] }
+            let CONFIG = T.from_sqd(\"a 1\\na 2\")
+            test \"t\" { assert_eq(CONFIG, Ok(T { a: [1, 2] })) }",
+        );
     }
 }
