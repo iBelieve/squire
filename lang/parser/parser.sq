@@ -175,6 +175,8 @@ class Parser {
     var contract_uses: List<ItemUse>,
     /// Whether this is in a test or a fake.
     var tested: Bool,
+    /// Whether this is in a fake, whose own statements are like the file's.
+    var in_fake: Bool,
     var mentions: List<Mention>,
     var prints: Bool,
     shared: Bool,
@@ -184,7 +186,7 @@ fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
         source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false,
         not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
-        documents: false, contract_uses: [], tested: false, mentions: [], prints: false, made: [], shared,
+        documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
 }
 
@@ -1076,13 +1078,22 @@ fn Parser.stmt(self) -> Result<Stmt, SyntaxError> {
         self.public()?
         self.documents = true
     }
-    let kind = self.stmt_kind()?
+    // Run as the program is built: a `let` or an expression, which the checker holds
+    // to more.
+    let comptime = self.at_const() || self.at_comptime()
+    let kind = if self.at_const() {
+        self.const_stmt()?
+    } else if self.at_comptime() {
+        self.comptime_assert()?
+    } else {
+        self.stmt_kind()?
+    }
     if public {
         self.documents = false
     }
     // The line of its last token.
     let end = max(self.tokens[max(self.at - 1, 0)].at.line, at.line)
-    Ok(Stmt { at, end, public, kind })
+    Ok(Stmt { at, end, public, comptime, kind })
 }
 
 /// `pub`, before what a module lets other files use.
@@ -1099,8 +1110,8 @@ fn Parser.public(self) -> Result<Nil, SyntaxError> {
         .Let if self.takes_apart(1) => Err(self.wrong("pub goes with one name: pub let x = ...")),
         .Impl => Err(self.wrong("an impl's methods can be called wherever the type is: it takes no pub")),
         .Let | .Fn | .Record | .Class | .Resource | .Enum | .Trait => Ok(nil),
-        _ if self.at_refined() => Ok(nil),
-        _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum, trait or type")),
+        _ if self.at_refined() || self.at_const() => Ok(nil),
+        _ => Err(self.unexpected("what pub marks: fn, let, const, record, class, resource, enum, trait or type")),
     }
 }
 
@@ -1167,11 +1178,7 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
         self.let_names(pattern.texts())
         return Ok(.Unpack { pattern, value })
     }
-    let name = self.value_name()?
-    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
-    self.expect(.Assign)?
-    self.skip_newlines()
-    let value = self.expr()?
+    let (name, ty, value) = self.defined()?
     match (mutable, ty) {
         // The checker says that a name always fits.
         (false, None) if self.peek_past_newlines() == .Else => self.let_else(at, .Bind(Name.of(name)), value),
@@ -1229,6 +1236,48 @@ fn Parser.expr_stmt(self) -> Result<StmtKind, SyntaxError> {
     Ok(.Assign { target, op, value: self.expr()? })
 }
 
+/// Whether a `const` starts here: `const` is a name anywhere else.
+fn Parser.at_const(self) -> Bool {
+    match (self.peek(), self.ahead(1)) { (.Name("const"), .Name(_)) => true, _ => false }
+}
+
+/// `const NAME = value`, at the word `const`.
+fn Parser.const_stmt(self) -> Result<StmtKind, SyntaxError> {
+    let around = if self.in_fake { 1 } else { 0 }
+    if self.nesting > around {
+        return Err(self.wrong("a const is defined at the top level: inside a block, use let"))
+    }
+    self.at += 1
+    let (name, ty, value) = self.defined()?
+    self.let_names([name])
+    Ok(.Let { name: Name.of(name), ty, value, mutable: false })
+}
+
+/// `name: Type = value`, or `name = value`, after `let`, `var` or `const`.
+fn Parser.defined(self) -> Result<(Str, Option<Type>, Expr), SyntaxError> {
+    let name = self.value_name()?
+    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
+    self.expect(.Assign)?
+    self.skip_newlines()
+    Ok((name, ty, self.expr()?))
+}
+
+/// Whether a `comptime assert` starts here.
+fn Parser.at_comptime(self) -> Bool { (self.peek() is .Name("comptime")) && (self.ahead(1) is .Name("assert")) }
+
+/// `comptime assert(condition, message)`, at the word `comptime`.
+fn Parser.comptime_assert(self) -> Result<StmtKind, SyntaxError> {
+    if self.nesting > 0 {
+        return Err(self.wrong("comptime assert goes at the top level: inside a block, use assert"))
+    }
+    self.at += 1
+    let call = self.expr()?
+    match call.kind {
+        .Call { .. } => Ok(.Expr(call)),
+        _ => Err(wrong_at(call.at, "comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")")),
+    }
+}
+
 /// `test "name" {{ ... }}`, at the word `test`.
 fn Parser.test(self) -> Result<StmtKind, SyntaxError> {
     if self.nesting > 0 {
@@ -1272,12 +1321,15 @@ fn Parser.fake(self) -> Result<Nil, SyntaxError> {
     if let Some(other) = self.fakes.iter().find(fn(f) { f.name == name }) {
         return Err(wrong_at(at, "the file has two fakes of {name}: one is on line {other.at.line}"))
     }
+    self.in_fake = true
+    let block = self.tested_block()?
+    self.in_fake = false
     var stmts: List<Stmt> = []
-    for stmt in self.tested_block()? {
+    for stmt in block {
         stmts.push(match stmt.kind {
             .Let { .. } | .Unpack { .. } | .Type(_) | .Impl(_) => stmt,
             .Fn(def) => Stmt { kind: .Fn(def.standing_in(name)), ..stmt },
-            _ => return Err(wrong_at(stmt.at, "a fake holds what stands in for the interface: functions, types, and the lets and vars they use")),
+            _ => return Err(wrong_at(stmt.at, "a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use")),
         })
     }
     self.fakes.push(Fake { name, at, end: self.tokens[self.at - 1].at.line, stmts })
@@ -2746,8 +2798,7 @@ fn Parser.one_pattern(self) -> Result<Pattern, SyntaxError> {
 /// The pattern that starts with `case`.
 fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     if self.no_record {
-        // No block starts like this.
-        if (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma) {
+        if self.starts_fields() {
             return Err(self.starts_block(".{case.name}"))
         }
     } else if self.eat(.LBrace) {
@@ -2761,6 +2812,11 @@ fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     Ok(.Case { case, inner: Some(inner) })
 }
 
+/// Whether a `{` and a pattern's fields are here: no block starts like this.
+fn Parser.starts_fields(self) -> Bool {
+    (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma)
+}
+
 /// At a `{` after an `is`'s `name`, where a block starts.
 fn Parser.starts_block(self, name: Str) -> SyntaxError {
     self.wrong("{{ starts the block here: put the test in parentheses, like (x is {name} {{ ... }})")
@@ -2772,14 +2828,21 @@ fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
     Ok(match tok {
         .Name("_") => .Any,
         .Name(name) if is_capital(name) => {
-            if self.no_record && self.is(.LBrace) {
+            if self.no_record && self.starts_fields() {
                 return Err(self.starts_block(name))
             }
-            if !self.eat(.LBrace) {
-                self.at -= 1
-                return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
+            match self.peek() {
+                .LBrace if !self.no_record => {
+                    self.at += 1
+                    self.fields_pattern(.Record(Name.of(name)))?
+                }
+                .LParen => {
+                    self.at -= 1
+                    return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
+                }
+                .DotDot | .DotDotEq => return Err(self.wrong("a range in a pattern is between two values that are written out, not a const's: use a condition, like n if n >= {name}")),
+                _ => .Const(Name.of(name)),
             }
-            self.fields_pattern(.Record(Name.of(name)))?
         }
         .Name(name) => .Bind(Name.of(name)),
         .Int(n) => .Int(Integer { negative: false, size: n }),
@@ -2808,7 +2871,7 @@ fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
         }
         _ => {
             self.at -= 1
-            return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a name, a tuple or _)"))
+            return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a const, a name, a tuple or _)"))
         }
     })
 }

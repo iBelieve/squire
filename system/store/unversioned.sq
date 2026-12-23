@@ -12,7 +12,7 @@ use @/store/{PART, Store}
 use ext4/{Disk, Inode, MAX_READ}
 
 /// The extended attribute that says that a file is unversioned.
-let UNVERSIONED = "user.squire.unversioned"
+const UNVERSIONED = "user.squire.unversioned"
 
 /// Whether `file` is unversioned.
 pub fn is_unversioned<D: Disk>(store: Store<D>, file: Inode) -> Result<Bool, Str> {
@@ -67,7 +67,7 @@ pub fn parts<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Stream<Byte
 /// How many seconds the date of a file can be behind what was written in it.
 /// Each new date is a change that goes through the journal, which would make
 /// all writes slow.
-let DATE_LAG = 60
+const DATE_LAG = 60
 
 /// Write `new` in the file `place` from byte `offset` on.
 pub fn write_at<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes) -> Result<Nil, Str> {

@@ -353,21 +353,23 @@ fn file_code(number: Int, file: File, in_library: Bool, has_fakes: Bool, tests: 
 fn Placed.is_let(self) -> Bool { self.stmt.kind is .Let { .. } | .Unpack { .. } }
 
 /// `code` with what its fakes hold before the lets of the program's own files,
-/// which can call them, but after its libraries', which they can use.
+/// which can call them, but after what they can use: its libraries' lets, and
+/// the files' consts, which have their values before any code runs.
 fn fakes_first(code: List<Placed>) -> List<Placed> {
-    var first = code.iter().filter(fn(one) { one.is_let() && one.in_library }).to_list()
+    let has_fakes = code.iter().any(fn(one) { one.in_fake })
+    var first: List<Placed> = []
+    var faked: List<Placed> = []
     var rest: List<Placed> = []
     for one in code {
-        if !one.is_let() || !(one.in_library || one.in_fake) {
-            rest.push(one)
-        } else if one.in_fake {
+        if one.is_let() && (one.in_library || (has_fakes && one.stmt.comptime)) {
             first.push(one)
+        } else if one.is_let() && one.in_fake {
+            faked.push(one)
+        } else {
+            rest.push(one)
         }
     }
-    for one in rest {
-        first.push(one)
-    }
-    first
+    first + faked + rest
 }
 
 /// What the fakes stand in for, in a program that is `kind`.

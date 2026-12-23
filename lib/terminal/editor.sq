@@ -9,19 +9,19 @@
 // program echoes can move the cursor around or change the terminal.
 
 // The longest line, in bytes.
-let MAX_LINE = 256
+const MAX_LINE = 256
 
 // Erase one character before the cursor: back, over it with a space, back.
 let RUB_OUT = "{char(8)} {char(8)}"
 
-let CTRL_C = 0x03
-let CTRL_D = 0x04
-let BACKSPACE = 0x08
-let LF = 0x0a
-let CR = 0x0d
-let CTRL_U = 0x15
-let ESC = 0x1b
-let DEL = 0x7f
+const CTRL_C = 0x03
+const CTRL_D = 0x04
+const BACKSPACE = 0x08
+const LF = 0x0a
+const CR = 0x0d
+const CTRL_U = 0x15
+const ESC = 0x1b
+const DEL = 0x7f
 
 /// What a byte did.
 pub enum Edit {
@@ -86,28 +86,25 @@ fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
     if code == CR || (code == LF && !after_cr) {
         return .Enter(replace(self.line, ""))
     }
-    if code == CTRL_C {
-        self.line = ""
-        return .Cancel
+    match code {
+        CTRL_C => {
+            self.line = ""
+            .Cancel
+        }
+        CTRL_D if size == 0 => .End,
+        CTRL_U => self.rub_out(size),
+        BACKSPACE | DEL => self.rub_out(min(size, 1)),
+        ESC => {
+            self.escape = .Started
+            .Nothing
+        }
+        0x20..=0x7e if size < MAX_LINE => {
+            let typed = str(char(code))
+            self.line = self.line + typed
+            .Echo(typed)
+        }
+        _ => .Nothing,
     }
-    if code == CTRL_D && size == 0 {
-        return .End
-    }
-    if code == CTRL_U {
-        return self.rub_out(size)
-    }
-    if code == BACKSPACE || code == DEL {
-        return self.rub_out(min(size, 1))
-    }
-    if code == ESC {
-        self.escape = .Started
-    }
-    if code >= 0x20 && code <= 0x7e && size < MAX_LINE {
-        let typed = str(char(code))
-        self.line = self.line + typed
-        return .Echo(typed)
-    }
-    .Nothing
 }
 
 // Take the last `n` characters back.

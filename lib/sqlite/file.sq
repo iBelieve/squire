@@ -40,7 +40,7 @@ pub fn damaged<T>(what: Str) -> Result<T, Str> {
 }
 
 /// The most bytes one read or write of a File is of.
-let MOST = 65536
+const MOST = 65536
 
 /// The `count` bytes from byte `at` of `file`, at most as many as one read
 /// can be of.

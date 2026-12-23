@@ -1500,6 +1500,7 @@ pub fn check_world(desc: &Descriptor) -> Result<Checked, String> {
 fn check_file(desc: &Descriptor) -> Result<Checked, String> {
     let (mut checker, prelude) = Checker::new();
     let (blocks, read) = check_file_in(desc, &mut checker, false).map_err(Found::text)?;
+    build(desc, &mut checker, &prelude.block, &blocks, false).map_err(Found::text)?;
     Ok(Checked {
         checker,
         blocks: std::iter::once(prelude.block).chain(blocks).collect(),
@@ -1537,8 +1538,11 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
             (checker, exports.map(|()| (blocks.split_off(1), read)))
         }
         None => {
-            let (mut checker, _) = Checker::new();
-            let checked = check_world_in(desc, &mut checker, true);
+            let (mut checker, prelude) = Checker::new();
+            let checked = check_world_in(desc, &mut checker, true).and_then(|(blocks, read)| {
+                build(desc, &mut checker, &prelude.block, &blocks, true)?;
+                Ok((blocks, read))
+            });
             (checker, checked)
         }
     };
@@ -1599,6 +1603,22 @@ impl Found {
             Found::All(diagnostics) | Found::Unread(diagnostics) => diagnostics[0].message.clone(),
         }
     }
+}
+
+/// Work out the constants of `desc`'s file, whose code `checker` checked after the
+/// `prelude` ([`crate::comptime`]).
+fn build(
+    desc: &Descriptor,
+    checker: &mut Checker,
+    prelude: &Block,
+    blocks: &[Block],
+    all: bool,
+) -> Result<(), Found> {
+    let all_blocks: Vec<&Block> = std::iter::once(prelude).chain(blocks).collect();
+    crate::comptime::build(checker, &all_blocks, Some(desc.source.embed())).map_err(|e| match all {
+        true => Found::All(vec![Diagnostic::from(e)]),
+        false => Found::Message(format!("type error: {e}")),
+    })
 }
 
 fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
@@ -1915,6 +1935,7 @@ impl Module {
     /// export with the type the world gives it. Nothing runs yet.
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
         let checked = check_world(desc).map_err(|e| desc.source.locate(e))?;
+        let built = checked.checker.built.clone();
         let programs = checked.blocks;
         let exports = desc
             .exports
@@ -1923,6 +1944,7 @@ impl Module {
             .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
+        interp.set_constants(built);
         Ok(Module {
             interp,
             programs,

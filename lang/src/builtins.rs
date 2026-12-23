@@ -63,7 +63,15 @@ pub fn owns(name: &str, i: usize) -> bool {
 pub fn changes(name: &str) -> bool {
     matches!(
         name,
-        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+        "push"
+            | "insert"
+            | "pop"
+            | "pop_first"
+            | "push_str"
+            | "push_bytes"
+            | "set_be"
+            | "set_le"
+            | "set_bytes"
     )
 }
 
@@ -396,6 +404,34 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "pop_first",
+        // As insert, it charges for the items it moves.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        compile: compiled::pop_first,
+        doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
+        run: |interp, args| match &args[0] {
+            Value::List(items) => {
+                items.changeable()?;
+                if items.borrow().is_empty() {
+                    return Err("the list is empty".into());
+                }
+                interp.charge_builtin(items.borrow().len())?;
+                Ok(items.change().remove(0))
+            }
+            Value::Bytes(bytes) => {
+                if bytes.borrow().is_empty() {
+                    return Err("the Bytes are empty".into());
+                }
+                interp.charge_builtin(bytes.borrow().len())?;
+                let byte = Rc::make_mut(&mut bytes.borrow_mut()).remove(0);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
         name: "list",
         walks: true,
         method: false,
@@ -614,6 +650,39 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match args.first() {
             Some(note) => Err(note.display()),
             None => Err("not written yet".into()),
+        },
+    },
+    Builtin {
+        name: "embed_bytes",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",
+        run: |interp, args| {
+            let bytes = interp.embedded(&args[0].display())?;
+            Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
+                std::rc::Rc::new(bytes),
+            ))))
+        },
+    },
+    Builtin {
+        name: "embed_text",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_text(path: Str) -> Str   in a const: the text of a file beside this one (UTF-8), read as the program is built",
+        run: |interp, args| {
+            let path = args[0].display();
+            let bytes = interp.embedded(&path)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Value::Str(text.into())),
+                Err(e) => Err(format!(
+                    "{path} is not UTF-8 text (at byte {}): embed_bytes reads any file",
+                    e.utf8_error().valid_up_to()
+                )),
+            }
         },
     },
     Builtin {

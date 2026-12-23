@@ -411,6 +411,14 @@ impl Source {
             .collect()
     }
 
+    /// What reads the files that its `const`s embed ([`crate::comptime`]),
+    /// each from the folder of the file the const is in.
+    pub fn embed(&self) -> Rc<crate::comptime::Embed> {
+        let starts = self.files.iter().zip(self.bases());
+        let starts = starts.map(|(file, base)| (base as u32 + 1, file.path.clone()));
+        crate::comptime::files_embed(starts.collect())
+    }
+
     /// The file a line is in, and its line there.
     fn line(&self, line: u32) -> Option<(usize, u32)> {
         let bases = self.bases();
@@ -1271,12 +1279,12 @@ mod tests {
                  pub fn Count.add(self) { self.n += 1 }\n\
                  type Mine = Int where self > 0\n\
                  pub fn mine(n: Int) -> Bool { Mine.from(n) == None }\n";
-        let main = "use @/a/{Count, Port, Span}\nlet p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
+        let main = "use @/a/{Count, Port, Span}\nconst p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
         let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
         assert!(found.is_empty(), "{found:#?}");
         assert_eq!(
-            one("use @/a/Port\nlet p: Port = 0\nprint(p)", a),
-            "p/main.sq:2:15: 0 is not a value of Port: Port needs self != 0"
+            one("use @/a/Port\nconst p: Port = 0\nprint(p)", a),
+            "p/main.sq:2:17: 0 is not a value of Port: Port needs self != 0"
         );
         assert_eq!(one("print(Mine(1))", a), "p/main.sq:1:7: no function named Mine");
     }
@@ -1551,7 +1559,7 @@ mod tests {
         );
         // A type and a case of another file's enum are two things.
         let main = format!(
-            "use @/a/E\nuse @/b/On\nlet on = On {{ x: 1 }}\nmatch (E.On {{ x: 2 }}, on) {{ (.On {{ x }}, On {{ x: y }}) => print(x, y), _ => {{}} }}\n{RUN}"
+            "use @/a/E\nuse @/b/On\nconst on = On {{ x: 1 }}\nmatch (E.On {{ x: 2 }}, on) {{ (.On {{ x }}, On {{ x: y }}) => print(x, y), _ => {{}} }}\n{RUN}"
         );
         assert_eq!(
             errors(&[
@@ -1580,7 +1588,7 @@ mod tests {
         assert_eq!(
             one(
                 "use @/a/x\nprint(x)",
-                "pub let x = f()\nfn f() -> Int { g() }\nfn g() -> Int { y }\nlet y = 2"
+                "pub let x = f()\nfn f() -> Int { g() }\nfn g() -> Int { y }\nlet y = f() + 1"
             ),
             "p/a.sq:1:1: a/x is set before a/y (line 4), which a/f reads: define a/y first"
         );
@@ -1622,7 +1630,9 @@ mod tests {
             ["p/b.sq:2:1: b/y is set before a/x (line 2 of p/a.sq), which a/f reads: define a/x first"]
         );
         assert_eq!(
-            circle("use @/a/f\npub let y = 1\npub fn g() -> Int { f() + z }\nlet z = 1"),
+            circle(
+                "use @/a/f\npub let y = one()\npub fn g() -> Int { f() + z }\nlet z = one()\nfn one() -> Int { 1 }"
+            ),
             Vec::<String>::new()
         );
     }

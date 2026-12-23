@@ -8,9 +8,9 @@ use @/number/{from_bits, power_of_two, whole_number}
 
 /// The powers of ten that are POWERS apart, from that of FIRST_POWER *
 /// POWERS on, each as its first 96 bits, rounded: 64 and 32 of them.
-let POWERS = 27
-let FIRST_POWER = -13
-let TENS: List<(U64, U64)> = [
+const POWERS = 27
+const FIRST_POWER = -13
+const TENS: List<(U64, U64)> = [
     (0x8049a4ac0c5811ae, 0x205b896d),
     (0xcf42894a5dce35ea, 0x52064cad),
     (0xa76c582338ed2621, 0xaf2af2b8),
@@ -40,7 +40,7 @@ let TENS: List<(U64, U64)> = [
 ]
 
 /// The lowest 32 bits.
-let HALF: U64 = 0xffff_ffff
+const HALF: U64 = 0xffff_ffff
 
 /// Digits of a positive number, which is `digits` * 10^-`places`.
 record Decimal { digits: Int, places: Int }
@@ -271,7 +271,7 @@ pub fn round_to(x: Float, places: Int) -> Float {
 }
 
 /// With this or more there is no room for another digit in 64 bits.
-let FULL: U64 = 1844674407370955160
+const FULL: U64 = 1844674407370955160
 
 /// The Float that `text` is: digits, maybe with a sign, a point and an
 /// exponent. Only as many digits count as fit in 64 bits.

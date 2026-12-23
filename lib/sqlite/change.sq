@@ -1,19 +1,22 @@
 // Running INSERT, UPDATE and DELETE.
-use @/bind/{Binder, Given}
+use @/bind/{Binder, Given, Reads}
 use @/btree/Cursor
 use @/code/{Code, Row}
 use @/file/File
-use @/parser/{Expr, Output, Select}
-use @/query/{Query, Rows, size_of, Turn}
-use @/record/{Record, no_record}
-use @/schema/{Table, no_table}
+use @/parser/Expr
+use @/plan/{Query, Scope, Single}
+use @/record/Record
+use @/run/{Feed, Run, Walk}
+use @/scan/size_of
+use @/schema/Table
+use @/select/Select
 use @/statements/{Change, Delete, Insert, Update}
 use @/tree/Wanted
 use @/value/Value
 use @/write/{Rescue, Setter, Target, rowid_of}
 
 /// How many bytes what says which row it is takes in memory, about.
-let ID = 24
+const ID = 24
 
 /// An INSERT, to add its rows one by one.
 class Adder<F: File> {
@@ -25,11 +28,14 @@ class Adder<F: File> {
     rowid: Option<Int>,
     /// How many values a row has.
     count: Int,
+    run: Run<F>,
 }
 
-/// Run `what`. `source` is the table that it reads, if it does.
-pub fn run_insert<F: File>(target: Target<F>, what: Insert, source: Table, given: Given) -> Result<Nil, Str> {
-    let adder = Adder(target, what)?
+/// Run `what`.
+pub fn run_insert<F: File>(target: Target<F>, what: Insert, given: Given) -> Result<Nil, Str> {
+    let run = Run(target.tree.pages)
+    target.around = Some(run.around(None))
+    let adder = Adder(target, what, run)?
     adder.rescues = rescues_of(target, what, given, with_rowid: adder.rowid != None)?
     match what.rows {
         .Default => {
@@ -40,27 +46,44 @@ pub fn run_insert<F: File>(target: Target<F>, what: Insert, source: Table, given
         }
         .Values(rows) => {
             adder.check_count(rows[0].len())?
-            let binder = Binder(no_table(), "", given)
-            let nowhere = Row(no_table(), no_record())
+            let from = given.apart()
+            let binder = Binder.empty(from)
+            let nowhere = run.nowhere()
+            var codes: List<List<Code>> = []
             for exprs in rows {
+                codes.push(binder.all(exprs)?.iter().map(fn(bound) { bound.code }).to_list())
+            }
+            // Queries in later rows do not see the ones before.
+            let keeps = rows.len() > 1 && from.reads.roots.contains(target.table.root)
+            var all = []
+            for row in codes {
                 var values = []
-                for (i, expr) in exprs.iter().enumerate() {
-                    let code = binder.bind(expr)?.code
+                for (i, code) in row.iter().enumerate() {
                     // A second value for a column is not even worked out if
                     // there is just one row.
                     let used = rows.len() > 1 || adder.rowid == Some(i) || adder.places.contains(Some(i))
                     values.push(if used { code.of(nowhere)? } else { Value.Null })
                 }
-                adder.add(values)?
+                if keeps {
+                    run.room.take(size_of(values))?
+                    all.push(values)
+                } else {
+                    adder.add(values)?
+                }
             }
-            Ok(nil)
+            adder.add_all(all)
         }
-        .Select(select) => adder.add_from(select, source, given),
+        .Select(select) => adder.add_from(select, given),
     }
 }
 
+/// The same, but `reads` only gets what a query with this one reads.
+fn Given.apart(self) -> Given {
+    Given { reads: Reads(), ..self }
+}
+
 /// Which value of a row goes where.
-fn Adder<F>.new(target: Target<F>, what: Insert) -> Result<Adder<F>, Str> {
+fn Adder<F>.new(target: Target<F>, what: Insert, run: Run<F>) -> Result<Adder<F>, Str> {
     let table = target.table
     var places: List<Option<Int>> = [None].repeat(table.columns.len())
     var rowid = None
@@ -78,7 +101,7 @@ fn Adder<F>.new(target: Target<F>, what: Insert) -> Result<Adder<F>, Str> {
         }
         count = names.len()
     }
-    Ok(Adder { target: target, what: what, rescues: [], places: places, rowid: rowid, count: count })
+    Ok(Adder { target: target, what: what, rescues: [], places: places, rowid: rowid, count: count, run: run })
 }
 
 /// The number of the column `name`, for a statement that sets it. The number
@@ -104,7 +127,7 @@ fn Adder<F>.check_count(self, count: Int) -> Result<Nil, Str> {
 /// Add a row with the values `row`.
 fn Adder<F>.add(self, row: List<Value>) -> Result<Nil, Str> {
     let table = self.target.table
-    let nowhere = Row(table, no_record())
+    let nowhere = self.run.nowhere()
     var values = []
     for (i, place) in self.places.iter().enumerate() {
         values.push(match (place, self.target.initials[i]) {
@@ -121,39 +144,37 @@ fn Adder<F>.add(self, row: List<Value>) -> Result<Nil, Str> {
     self.target.tree.pages.settle()
 }
 
-/// Add the rows that `select`, on `source`, gives.
-fn Adder<F>.add_from(self, select: Select, source: Table, given: Given) -> Result<Nil, Str> {
-    let query = Query(select, source, given)?
+fn Adder<F>.add_all(self, rows: List<List<Value>>) -> Result<Nil, Str> {
+    for row in rows {
+        self.add(row)?
+    }
+    Ok(nil)
+}
+
+/// Add the rows that `select` gives.
+fn Adder<F>.add_from(self, select: Select, given: Given) -> Result<Nil, Str> {
+    let from = given.apart()
+    let query = Query(select, from, None, Scope.of(given.with, None, None), .All)?
     self.check_count(query.names.len())?
-    if self.what.columns is None && is_whole(select) {
-        let from = Target(self.target.tree.pages, source, given)?
-        if self.target.takes_rowids_of(from)? {
-            return self.copy(from)
+    if let (None, 0, Some(name)) = (self.what.columns, given.with.len(), select.whole_table()) {
+        if let .Table(table) = (given.find)(name)? {
+            // What this can't change, it can still read.
+            if let Ok(source) = Target(self.target.tree.pages, table, given) {
+                if self.target.takes_rowids_of(source)? {
+                    return self.copy(source)
+                }
+            }
         }
     }
-    let rows = Rows(query, self.target.tree.pages, Turn { taken: false })?
-    if source.root != self.target.table.root {
+    let rows = Feed(query, self.run, None)?
+    if !from.reads.roots.contains(self.target.table.root) {
         while let Some(row) = rows.next()? {
             self.add(row)?
         }
         return Ok(nil)
     }
     // From the same table, it would give the new rows too.
-    var all = []
-    while let Some(row) = rows.next()? {
-        rows.room.take(size_of(row))?
-        all.push(row)
-    }
-    for row in all {
-        self.add(row)?
-    }
-    Ok(nil)
-}
-
-/// Whether `select` gives a table as it is.
-fn is_whole(select: Select) -> Bool {
-    let all = select.outputs.len() == 1 && (select.outputs[0] is .All(None))
-    all && select.table != None && !select.distinct && select.filter is None && select.order.len() == 0 && select.limit is None
+    self.add_all(rows.rest()?)
 }
 
 /// Add the rows of `from`, with their rowids.
@@ -176,7 +197,7 @@ fn Adder<F>.copy(self, from: Target<F>) -> Result<Nil, Str> {
 /// their rowid.
 fn rescues_of<F: File>(target: Target<F>, what: Insert, given: Given, with_rowid: Bool) -> Result<List<Rescue>, Str> {
     let table = target.table
-    let keys = Binder { as_written: true, ..Binder(table, what.alias, given) }
+    let keys = Binder { as_written: true, ..Binder(table, what.alias, Given { with_queries: false, ..given }) }
     var all = []
     var taken: List<Int> = []
     for upsert in what.upserts {
@@ -237,25 +258,13 @@ fn setter_of(table: Table, name: Str, change: Change, given: Given, with_exclude
 /// `filter` is true for. All are found before one changes: a change can move
 /// a row to where it would be found again.
 fn matching<F: File>(target: Target<F>, name: Str, filter: Option<Expr>, given: Given) -> Result<List<Wanted>, Str> {
-    let table = target.table
-    // Without a rowid, a row is found by its key.
-    let outputs = target.key.iter().map(fn(i) {
-        Output.One { expr: .Name { table: Some(name), name: table.columns[i].name, quotes: .Other }, name: None, text: "" }
-    }).to_list()
-    let select = Select {
-        distinct: false,
-        outputs,
-        table: Some((table.name, name)),
-        filter,
-        order: [],
-        limit: None,
-        offset: None,
-    }
-    let rows = Rows(Query(select, table, given)?, target.tree.pages, Turn { taken: false })?
+    let run = Run(target.tree.pages)
+    target.around = Some(run.around(None))
+    let rows = Walk(Single.of_table(target.table, name, filter, given)?, run, None)
     var found = []
-    while let Some(row) = rows.matching()? {
+    while let Some(row) = rows.next()? {
         let id = target.id_in(row)?
-        rows.room.take(match id {
+        run.room.take(match id {
             .Rowid(_) => ID,
             .Key(values) => size_of(values),
         })?
