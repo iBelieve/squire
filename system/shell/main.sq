@@ -14,7 +14,7 @@
 use squire:clock/Clock
 use @/args/one
 use @/components/{Program, build, ps, run as run_component, spawn, stop}
-use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
+use @/files/{cat, cp, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
 use @/repl/Conversation
@@ -31,7 +31,7 @@ let CR = u8(0x0d)
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
 let STORAGE_COMMANDS = [
-    "ls", "cd", "cat", "write", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
+    "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
 ]
 
 let HELP = [
@@ -53,6 +53,7 @@ let HELP = [
     "  zone user|system|app NAME   go to a zone",
     "  cat FILE          print a file",
     "  write FILE TEXT   save TEXT as FILE's newest version",
+    "  cp FILE COPY      save FILE's newest version as COPY's",
     "  mkdir PATH        make a folder",
     "  rm PATH           remove a file or empty folder",
     "  mv FILE NEWPATH   move a file",
@@ -388,8 +389,9 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "ls" => ls(self.place, args),
         "cd" => nothing(self.place.cd(args)),
         "zone" => nothing(self.place.go_to_zone(args)),
-        "cat" => cat(self.place, args),
+        "cat" => await cat(self.place, args),
         "write" => write_file(self.place, args),
+        "cp" => cp(self.place, args),
         "mkdir" => mkdir(self.place, args),
         "rm" => rm(self.place, args),
         "mv" => mv(self.place, args),

@@ -169,11 +169,7 @@ fn ResponseReader.waiting(self) -> Int {
 
 /// Whether what it reads next is a line.
 fn Next.is_line(self) -> Bool {
-    match self {
-        .Status | .Header | .ChunkSize | .Trailer => true,
-        .Chunk(left) => left == 0,
-        _ => false,
-    }
+    self is .Status | .Header | .ChunkSize | .Trailer | .Chunk(0)
 }
 
 /// Read one more part of what is pending: whether there may be another.
