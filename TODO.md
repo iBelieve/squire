@@ -79,9 +79,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
-- Let the functions of a contract's records use more than those types and the
-  prelude: a library, or the contract's own functions. Let its classes and
-  resources carry code to their callers too.
+- Let the functions of a contract's records use more than the contract's types and the prelude, such as a library or the contract's own functions.
+- Let a contract's classes and resources give their callers functions that run in the caller, as its records can.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
