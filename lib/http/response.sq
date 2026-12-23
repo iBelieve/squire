@@ -374,9 +374,6 @@ fn parse_hex(text: Str) -> Result<Int, Str>
     }
     var size = 0
     for c in text.chars() {
-        if !c.is_ascii_hexdigit() {
-            return bad
-        }
         // One more digit might not fit an Int.
         if size >= 1 << 56 {
             return Err("a chunk too big: {text}")
