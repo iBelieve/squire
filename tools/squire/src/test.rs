@@ -58,17 +58,20 @@ fn on_large_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 /// How risky each function of `source`, which has no errors, is after its
-/// tests: the riskiest first.
-pub fn risks(source: &Source, wit: &Path) -> Result<Vec<Risk>, String> {
+/// tests: the riskiest first. Or if a test fails, its name: what the others
+/// leave out then says little.
+pub fn risks(source: &Source, wit: &Path) -> Result<Result<Vec<Risk>, String>, String> {
     let (source, wit) = (source.clone(), wit.to_path_buf());
     let tests = move || {
         let suite = suite(&source, &wit)?;
-        for i in 0..suite.tests().count() {
-            suite.interpret(i);
+        for (i, (name, _)) in suite.tests().enumerate() {
+            if suite.interpret(i).failure.is_some() {
+                return Ok(Err(name.to_string()));
+            }
         }
         let mut risks = suite.risks();
         risks.sort_by(|a, b| b.score().total_cmp(&a.score()));
-        Ok(risks)
+        Ok(Ok(risks))
     };
     on_large_stack(tests)
 }
@@ -849,7 +852,7 @@ mod tests {
     fn each_way_is_noted() {
         let missed = |code: &str, calls: &str| -> Vec<(u32, &'static str)> {
             let source = Source::from(format!("{code}\ntest \"t\" {{\n{calls}\n}}\n").as_str());
-            let risks = risks(&source, Path::new("wit")).unwrap();
+            let risks = risks(&source, Path::new("wit")).unwrap().unwrap();
             let f = risks.into_iter().find(|r| r.name == "f").expect("f");
             assert_eq!(f.ways, f.taken + f.missed.len());
             f.missed
@@ -953,6 +956,24 @@ mod tests {
         ] {
             assert_eq!(missed(code, calls), want, "{code}\n{calls}");
         }
+    }
+
+    /// The code of fakes, and what the compiler adds to pass streams on, is
+    /// not the program's to test.
+    #[test]
+    fn only_the_program_s_own_code_counts() {
+        let branches = "if n > 0 { return 1 }\n if n > 1 { return 2 }\n if n > 2 { return 3 }\n if n > 3 { return 4 }\n if n > 4 { return 5 }\n 6";
+        let found = untested(&format!(
+            "package test:box@0.1.0\nuse squire:clock/Clock\ntrait Shape {{ fn area(self, n: Int) -> Int }}\nprovide Box {{\n    fn all() -> Stream<Bytes, Str> {{\n        print(Clock.now())\n        yield bytes(1)\n    }}\n}}\nfake Clock {{\n    record R {{ a: Int }}\n    impl Shape for R {{ fn area(self, n: Int) -> Int {{ {branches} }} }}\n    fn now() -> U64 {{ u64(0) }}\n}}\ntest \"t\" {{ for await part? in Box.all() {{ assert_eq(part.len(), 1) }} }}\n"
+        ));
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn health_takes_tests_that_pass() {
+        let source = Source::from("test \"good\" {}\ntest \"bad\" { assert(false, \"no\") }\n");
+        let risks = risks(&source, Path::new("wit")).unwrap();
+        assert_eq!(risks.err().as_deref(), Some("bad"));
     }
 
     #[test]

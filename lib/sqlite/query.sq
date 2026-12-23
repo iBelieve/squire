@@ -53,13 +53,13 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         }
     }).to_list()
     let name = match select.table {
-        Some((_, name)) => name,
-        None => "",
+        Some((_, name)) => Some(name),
+        None => None,
     }
     let outputs = outputs_of(select.outputs, table, name)?
     let binder = Binder {
         table: table,
-        name: name,
+        name: name.unwrap_or(""),
         parameters: list(given),
         aliases: outputs.aliases,
         with_aliases: false,
@@ -135,23 +135,20 @@ record Outputs {
     aliases: List<(Str, Expr)>,
 }
 
-/// What `outputs` are of `table`, which the query calls `name`: "" if it has
-/// none.
-fn outputs_of(outputs: List<Output>, table: Table, name: Str) -> Result<Outputs, Str> {
+/// What `outputs` are of `table`, which the query calls `name`, if it has one.
+fn outputs_of(outputs: List<Output>, table: Table, name: Option<Str>) -> Result<Outputs, Str> {
     var exprs = []
     var names = []
     var aliases = []
     for output in outputs {
         match output {
             .All(of) => {
-                if name == "" {
-                    return Err("there is no table for * to be the columns of")
-                }
-                if !same_name(of.unwrap_or(name), name) {
+                let Some(called) = name else { return Err("there is no table for * to be the columns of") }
+                if !same_name(of.unwrap_or(called), called) {
                     return Err("no such table: {of.unwrap_or("")}")
                 }
                 for column in table.columns {
-                    exprs.push(Expr.Name { table: Some(name), name: column.name, quotes: .Other })
+                    exprs.push(Expr.Name { table: name, name: column.name, quotes: .Other })
                     names.push(column.name)
                 }
             }

@@ -35,7 +35,7 @@
 //! with what differs between the copies; and its highest CRAP score
 //! ([`lang::risk`]), and each function with one of 15 or more, for which it
 //! runs the file's tests. (With `--json`, every function's.) It exits with
-//! 1 if a file has errors or is over a limit.
+//! 1 if a file has errors, is over a limit or has a test that fails.
 //!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
@@ -249,20 +249,25 @@ fn health(options: &Options) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let risky = risks.iter().filter(|r| r.is_over()).count();
-        if over + risky > 0 {
+        let is_risky = |risks: &Vec<Risk>| risks.iter().any(Risk::is_over);
+        if over > 0 || risks.as_ref().map_or(true, is_risky) {
             status = ExitCode::from(1);
         }
         let shown = repeats.iter().filter(|r| r.lines >= SHOWN);
         if options.json {
             let list: Vec<String> = shown.map(|r| repeat_json(r, &source)).collect();
-            let risks: Vec<String> = risks.iter().map(|r| risk_json(r, &source)).collect();
+            let functions = match &risks {
+                Ok(risks) => {
+                    let all: Vec<String> = risks.iter().map(|r| risk_json(r, &source)).collect();
+                    format!("\"functions\":[{}]", all.join(","))
+                }
+                Err(test) => format!("\"failed_test\":{}", diag::json_str(test)),
+            };
             println!(
-                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},\"functions\":[{}]}}",
+                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
                 diag::json_str(file),
                 list.join(","),
                 risk::LIMIT,
-                risks.join(",")
             );
             continue;
         }
@@ -292,7 +297,14 @@ fn health(options: &Options) -> ExitCode {
                 .collect();
             println!("  {} code lines at lines {}", repeat.lines, copies.join(", "));
         }
-        let verdict = match risky {
+        let risks = match risks {
+            Ok(risks) => risks,
+            Err(test) => {
+                println!("{file}: CRAP scores unknown, as the test \"{test}\" fails: squire test says why");
+                continue;
+            }
+        };
+        let verdict = match risks.iter().filter(|r| r.is_over()).count() {
             0 => "ok".to_string(),
             n => format!("{n} function(s) over the limit"),
         };

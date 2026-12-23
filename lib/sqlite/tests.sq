@@ -278,6 +278,7 @@ test "tables, with and without rowids" {
         ),
         ("SELECT main.m.id, rowid, oid, m._rowid_ FROM m WHERE i = 1", "1, 1, 1, 1"),
         ("SELECT * FROM bag", "'a', 1; 'b', 1; 'c', 2; 'd', 3; 'e', 5; 'f', 8; 'g', 13"),
+        ("SELECT * FROM bag AS \"\" WHERE n = 5", "'e', 5"),
         ("SELECT bag.k FROM bag WHERE n > 1 ORDER BY n DESC", "'g'; 'f'; 'e'; 'd'; 'c'"),
         ("SELECT length(t), substr(t, 1999) FROM long", "2000, 'xx'; 5, ''"),
         ("SELECT name, type FROM sqlite_schema WHERE name < 'lost' ORDER BY name", "'bag', 'table'; 'long', 'table'"),

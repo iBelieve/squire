@@ -89,6 +89,7 @@ use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 /// The tests of a file or a package (not its libraries', which are run
@@ -105,8 +106,8 @@ pub struct Suite {
     tests: Vec<usize>,
     /// The functions its world exports, by global name.
     exports: Vec<String>,
-    /// Where the fakes' functions are.
-    faked: HashSet<Pos>,
+    /// The lines of its fakes.
+    faked: Vec<RangeInclusive<u32>>,
     shifts: Vec<Shift>,
     /// The ways its code went in the tests that ran.
     taken: Rc<Taken>,
@@ -203,12 +204,7 @@ impl Suite {
         Ok(Suite {
             imports,
             exports: exports.map(|f| desc.export_name(f)).collect(),
-            faked: read
-                .fakes
-                .iter()
-                .flat_map(|f| &f.fns)
-                .map(|(_, pos)| *pos)
-                .collect(),
+            faked: read.fakes.iter().map(|f| f.lines.clone()).collect(),
             shifts: read.shifts,
             ..Suite::new(&desc.source, checker, checked.blocks)
         })
@@ -230,7 +226,7 @@ impl Suite {
             imports: Vec::new(),
             tests,
             exports: Vec::new(),
-            faked: HashSet::new(),
+            faked: Vec::new(),
             shifts: Vec::new(),
             taken: Rc::default(),
         }
@@ -303,12 +299,17 @@ impl Suite {
     }
 
     /// The functions of the file or package, in order: not its libraries',
-    /// its fakes' or those a record's layout gives it.
+    /// its fakes', nor those that the compiler writes: a record's layout's, and
+    /// what passes a world's streams on.
     fn functions(&self) -> Vec<&FnDef> {
         let mut out: Vec<&FnDef> = Vec::new();
         for stmt in &self.file().stmts {
+            let line = stmt.pos.line;
+            if line >= IMPORTS_LINE || self.faked.iter().any(|lines| lines.contains(&line)) {
+                continue;
+            }
             match &stmt.kind {
-                StmtKind::Fn(def) if !self.faked.contains(&stmt.pos) => out.push(def),
+                StmtKind::Fn(def) => out.push(def),
                 StmtKind::Impl(imp) => out.extend(imp.methods.iter().map(|m| &**m)),
                 StmtKind::Trait(def) => {
                     out.extend(def.methods.iter().filter(|m| m.default).map(|m| &*m.def));
