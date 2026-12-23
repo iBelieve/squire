@@ -6,9 +6,17 @@
 //! joined by and and or. A Bool is an unknown that is 0 or 1. To prove a
 //! fact, [`Unknowns::follows`] takes its opposite along with what is known,
 //! and looks for a contradiction: it eliminates one unknown after the other
-//! (Fourier and Motzkin's way), rounding to whole numbers as it goes, and
-//! tries each side of an `or` in turn. It gives up past a fixed amount of
-//! work. So "yes" is certain, and "no" only means that it found no proof.
+//! (Fourier and Motzkin's way), rounding to whole numbers as it goes.
+//!
+//! Most is known as an `or`, and trying each side of each would take twice
+//! as long for each `or` more. So it first looks for numbers that suit the
+//! sums. An `or` that they suit too has nothing to say yet: only one that
+//! they do not suit is tried, one side after the other. Each contradiction
+//! notes which sides it comes from ([`Sides`]), and if it does not need the
+//! side tried, the others need no try.
+//!
+//! It gives up past a fixed amount of work. So "yes" is certain, and "no"
+//! only means that it found no proof.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

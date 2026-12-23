@@ -9,7 +9,8 @@
 //! `if`s around it say, what the contracts of what it calls promise, how
 //! long a list is), and asks its arithmetic (`linear`) whether the
 //! condition follows. Nobody writes a proof, and one it cannot find is no
-//! error: that check stays, as before.
+//! error: that check stays, as before. One whose opposite follows is: the
+//! program would stop there each time ([`Proofs::never`]).
 //!
 //! - `requires`: goes if every call in the program is known to be right.
 //! - `ensures`: goes if it is true wherever the function returns.

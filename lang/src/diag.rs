@@ -1019,18 +1019,25 @@ static CODES: &[Code] = &[
     Code {
         name: "auto-trait",
         title: "a type that cannot be compared, ordered or used as a key",
-        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
-                  implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
-                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
+                  has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
+                  neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
                   Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
                   that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
-                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }\n\n\
+                  Only a class says itself when two are equal, by looking at them (a === b asks whether\n\
+                  they are the same object, of classes only):\n\n\
+                  class Name { text: Str, var uses: Int }\n\
+                  impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }",
         patterns: &[
             "does not implement Eq",
             "does not implement Hash",
             "does not implement Ord",
             "is not implemented by hand",
+            "is only for a class",
+            "so it can only look at them",
+            "the same object of a class",
         ],
     },
     Code {

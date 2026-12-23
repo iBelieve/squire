@@ -54,6 +54,7 @@ pub class Editor {
     var after_cr: Bool,
     var escape: Escape,
     invariant line.byte_len() <= MAX_LINE
+    invariant line.char_len() == line.byte_len()
 }
 
 pub fn Editor.new() -> Editor {

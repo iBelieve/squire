@@ -566,7 +566,7 @@ test "a long body goes in pieces, whole" {
     assert_eq(await Http.send(request)?.status, u16(204))
     assert_eq(takes, 1000 - 3)
     assert(requests.contains("X-Two: 2\r\n"), "it has the header")
-    assert(requests.ends_with("\r\n\r\n" + request.body.utf8().unwrap_or("?")), "it has the body")
+    assert(requests.ends_with("\r\n\r\n" + request.body.utf8().ok_or("the body is not text")?), "it has the body")
 }
 
 test "a server's answer says more than the write that failed" {

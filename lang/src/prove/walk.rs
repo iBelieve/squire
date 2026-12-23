@@ -202,6 +202,14 @@ enum Over<'e> {
     Unknown(&'e Rc<str>, Ty, Option<&'e At<Expr>>),
 }
 
+/// A loop.
+struct Around<'e> {
+    over: &'e Over<'e>,
+    body: &'e Rc<Block>,
+    /// How many rounds there were before the one it is followed in.
+    count: Sum,
+}
+
 /// That each round of a loop adds `by` to the number `now`, which was `old`
 /// before it.
 #[derive(Clone)]
@@ -3792,30 +3800,34 @@ impl Walk<'_, '_> {
             }
             _ => {}
         });
-        let count = Sum::unknown(self.unknowns.new_between(Some(0), None));
+        let around = Around {
+            over,
+            body,
+            count: Sum::unknown(self.unknowns.new_between(Some(0), None)),
+        };
         let (counts, trial) = (self.counts, self.trial);
         (self.counts, self.trial) = (false, true);
         // Or leave whole, if its invariants are true again after each round.
         let mut guesses = None;
         if head.broken != whole.broken {
             let mut from = whole.clone();
-            let known = self.guesses(s, &whole, over, body, &numbers, &count, old)?;
+            let known = self.guesses(s, &whole, &around, &numbers, old)?;
             known.0.iter().for_each(|guess| from.assume(guess.clone()));
-            if self.round_heals(&from, over, body, &count)? {
+            if self.round_heals(&from, &around)? {
                 head = whole;
                 guesses = Some(known);
             }
         }
         let guesses = match guesses {
             Some(guesses) => Ok(guesses),
-            None => self.guesses(s, &head, over, body, &numbers, &count, old),
+            None => self.guesses(s, &head, &around, &numbers, old),
         };
         (self.counts, self.trial) = (counts, trial);
         let (guesses, grown) = guesses?;
         for guess in guesses {
             head.assume(guess);
         }
-        let (_, mut after) = self.round(&head, over, body, &count)?;
+        let (_, mut after) = self.round(&head, &around)?;
         // Past the last item, the rounds were as many as there are.
         if let (Over::Numbers(..) | Over::Items(..), Some(out)) = (over, after.first_mut())
             && out.at_end
@@ -3908,6 +3920,22 @@ impl Walk<'_, '_> {
                 }
                 Val::Record(Rc::new(new), ty.clone())
             }
+            Val::Case(case, held, ty) => {
+                let any = self.any(ty);
+                let new = self.case_of(&any);
+                if let [(x, 1)] = new.terms[..] {
+                    numbers.push((case.clone(), x));
+                }
+                // What one that is another case would hold says nothing.
+                let mut holds = BTreeMap::new();
+                for (i, vals) in &**held {
+                    let types = self.holds(ty, *i);
+                    let each = vals.iter().zip(types.iter());
+                    let each = each.map(|(val, ty)| self.like(val, ty, numbers)).collect();
+                    holds.insert(*i, each);
+                }
+                Val::Case(new, Rc::new(holds), ty.clone())
+            }
             Val::Thing(_, ty) if is_counted(ty) || *ty == Ty::Str => {
                 let new = self.thing(ty);
                 let len_of = |walk: &mut Self, val: &Val| match ty {
@@ -3926,13 +3954,8 @@ impl Walk<'_, '_> {
 
     /// Follow one round from `head`, the round `count`: the states where the
     /// next one starts, and those after the loop.
-    fn round(
-        &mut self,
-        head: &State,
-        over: &Over<'_>,
-        body: &Rc<Block>,
-        count: &Sum,
-    ) -> Go<(Vec<State>, Vec<State>)> {
+    fn round(&mut self, head: &State, around: &Around<'_>) -> Go<(Vec<State>, Vec<State>)> {
+        let Around { over, body, count } = around;
         let mut s = head.clone();
         let mut done = Vec::new();
         self.loops.push(Ends::default());
@@ -4001,9 +4024,9 @@ impl Walk<'_, '_> {
 
     /// Whether the objects that a round from `head` changes have their
     /// invariants again at its end.
-    fn round_heals(&mut self, head: &State, over: &Over<'_>, body: &Rc<Block>, count: &Sum) -> Go<bool> {
+    fn round_heals(&mut self, head: &State, around: &Around<'_>) -> Go<bool> {
         let (exits, loops) = (self.exits.len(), self.loops.len());
-        let (ends, _) = self.round(head, over, body, count)?;
+        let (ends, _) = self.round(head, around)?;
         self.exits.truncate(exits);
         self.loops.truncate(loops);
         for end in &ends {
@@ -4027,12 +4050,11 @@ impl Walk<'_, '_> {
         &mut self,
         s: &State,
         head: &State,
-        over: &Over<'_>,
-        body: &Rc<Block>,
+        around: &Around<'_>,
         numbers: &[(Sum, Unknown)],
-        count: &Sum,
         (unknowns, things): (Unknown, u32),
     ) -> Go<(Vec<Fact>, Vec<Grows>)> {
+        let count = &around.count;
         let exits = self.exits.len();
         let loops = self.loops.len();
         let mut guesses: Vec<Fact> = Vec::new();
@@ -4058,7 +4080,7 @@ impl Walk<'_, '_> {
         let is_old = |walk: &Self, x: Unknown| {
             x < unknowns || walk.part_of.get(&x).is_some_and(|thing| *thing < things)
         };
-        let (ends, _) = self.round(head, over, body, count)?;
+        let (ends, _) = self.round(head, around)?;
         // A round that goes on only if `a < b` may leave `a <= b`.
         for end in &ends {
             let asked = end.facts[head.facts.len()..]
@@ -4194,7 +4216,7 @@ impl Walk<'_, '_> {
             multiples
                 .iter()
                 .for_each(|(now, by)| from.learn(self.multiple(*now, *by)));
-            let (ends, _) = self.round(&from, over, body, count)?;
+            let (ends, _) = self.round(&from, around)?;
             all = left;
             for end in &ends {
                 let mut next: HashMap<Unknown, Sum> = HashMap::default();
@@ -4289,6 +4311,18 @@ impl Walk<'_, '_> {
             (Val::Record(then, _), Val::Record(now, _)) => {
                 for (name, then) in &**then {
                     if let Some(now) = now.get(name) {
+                        self.pair(then, now, found);
+                    }
+                }
+            }
+            (Val::Case(then, held, _), Val::Case(now, holds, _)) => {
+                self.pair(&Val::Int(then.clone()), &Val::Int(now.clone()), found);
+                for (i, held) in &**held {
+                    // It holds nothing of this now, so it may as well be
+                    // what it was.
+                    let other = now.known().is_some_and(|now| now != *i as i128);
+                    let vals = if other { Some(held) } else { holds.get(i) };
+                    for (then, now) in held.iter().zip(vals.into_iter().flatten()) {
                         self.pair(then, now, found);
                     }
                 }

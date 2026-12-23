@@ -34,8 +34,9 @@
 //! is linked to the first of these that has it:
 //!
 //! 1. The kernel: the console and the clocks for anyone, a device only for
-//!    a driver (its import says which, by ID), and the launcher and the
-//!    machine's power only for a service they are given to.
+//!    a driver (its import says which, by ID), and the launcher, the
+//!    machine's power and setting the clock only for a service they are given
+//!    to.
 //! 2. Another component of the same service, except for a driver.
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
@@ -58,8 +59,8 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES,
-    WALL_CLOCK,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, SET_CLOCK, TIMER, VIRTIO_DEVICE,
+    VIRTIO_TYPES, WALL_CLOCK,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -74,7 +75,7 @@ use wit_parser::{WorldItem, WorldKey};
 const KERNEL: [&str; 4] = [CONSOLE, CLOCK, TIMER, WALL_CLOCK];
 
 /// What the kernel provides only to a service it is given to.
-const KERNEL_RESTRICTED: [&str; 2] = [LAUNCHER, POWER];
+const KERNEL_RESTRICTED: [&str; 3] = [LAUNCHER, POWER, SET_CLOCK];
 
 /// The interface the kernel keeps compiled code through.
 const COMPILE_CACHE: &str = "squire:storage/compile-cache";

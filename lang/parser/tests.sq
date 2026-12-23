@@ -127,6 +127,8 @@ fn sign(op: Op) -> Str {
         .Rem => "%",
         .Equal => "==",
         .NotEqual => "!=",
+        .Same => "===",
+        .NotSame => "!==",
         .Less => "<",
         .LessOrEqual => "<=",
         .Greater => ">",
@@ -148,6 +150,7 @@ test "how tightly operators bind" {
         ("a + b * c - d", "((a + (b * c)) - d)"),
         ("a / b % c", "((a / b) % c)"),
         ("a || b && c == d", "(a || (b && (c == d)))"),
+        ("a & b === c && d !== e", "(((a & b) === c) && (d !== e))"),
         ("a & b == c | d ^ e", "((a & b) == (c | (d ^ e)))"),
         ("a << b + c >> d", "((a << (b + c)) >> d)"),
         ("a + b..c * d", "((a + b) .. (c * d))"),
@@ -257,7 +260,7 @@ test "code" {
         ("f(\n  a,\n  b,\n)", "f a b"),
         ("fn f(x) {{ [x, y] }}", "f x y"),
         (
-            "a + b - c * d / e % f; a == b; a != b; a < b; a <= b; a > b; a >= b; a & b | c ^ d; a << b >> c; a && b || c; a..b; a..=b",
+            "a + b - c * d / e % f; a == b; a != b; a === b; a !== b; a < b; a <= b; a > b; a >= b; a & b | c ^ d; a << b >> c; a && b || c; a..b; a..=b",
             "a b c d e f",
         ),
     ])
@@ -455,6 +458,7 @@ test "what is wrong with a function" {
 test "what is wrong with code" {
     check_wrong([
         ("a < b < c", "1:7: comparisons do not chain: use && between them"),
+        ("a === b === c", "1:9: comparisons do not chain: use && between them"),
         ("a == b is c", "1:8: comparisons do not chain: use && between them"),
         ("a is 5 is 6", "1:8: comparisons do not chain: use && between them"),
         ("!a is 5", "1:4: ! comes before is here: write !(x is .Red), or (!x) is 1"),

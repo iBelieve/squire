@@ -1,0 +1,141 @@
+// Files that nothing leads to any more, or that were being cut (orphans). A
+// file can be removed while a program has it open. It then has no name, but
+// goes only when it is closed, so the disk has to know of it in case the
+// power fails first. The same goes for a file that is cut in several
+// transactions. Linux writes these down, in one of two places: a list that
+// starts in the superblock and goes on in the files' inodes, or a file of its
+// own, the orphan file. This library makes none, but finishes what Linux left.
+use @/checksum/crc32c
+use @/inode/Inode
+use @/volume/Volume
+
+/// What each block of the orphan file ends with: this number, and the block's
+/// checksum. Before them it has inodes' numbers, or zeros.
+let MAGIC = u32(0x0b10_ca04)
+let TAIL = 8
+
+/// Where in the superblock the list starts, the features that only matter for
+/// writing are, and which of them says that the orphan file has something.
+let FIRST_AT = 0xe8
+let READ_ONLY_AT = 0x64
+pub let PRESENT = u32(0x10000)
+
+/// Where an inode has the next one of the list, or else when it was removed.
+let NEXT_AT = 0x14
+
+/// The first inode that is not for the file system's own use.
+let FIRST_INODE = 11
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: the files it was removing make no sense. Let e2fsck repair it")
+}
+
+/// The checksum of `data`, a block of the orphan file, whose blocks' checksums
+/// go on from `seed`. It is the disk's block `number`.
+fn block_sum(seed: U32, number: Int, data: Bytes) -> U32 {
+    var place = bytes(8)
+    place.set_le(0, u64(number))
+    crc32c(crc32c(seed, place), data[0..data.len() - TAIL])
+}
+
+/// Whether `data`, a block of the orphan file, has the checksum it should.
+pub fn is_sound_list(seed: U32, number: Int, data: Bytes) -> Bool {
+    data.u32_le(data.len() - 4) == block_sum(seed, number, data)
+}
+
+/// Remove the files that have no name, and cut those that were being cut, each
+/// in a transaction of its own.
+pub fn Volume<D>.finish_orphans(self) -> Result<Nil, Str> {
+    var next = self.superblock.orphans
+    while next != 0 {
+        // One that stays leads nowhere after this, so that a list that goes in
+        // a circle ends too.
+        next = self.finish(next)?
+        self.change_superblock(FIRST_AT, u32(next))?
+        self.commit()?
+    }
+    if let Some(number) = self.superblock.orphan_file {
+        self.finish_listed(number)?
+        self.change_superblock(READ_ONLY_AT, self.blocks.superblock()?.u32_le(self.superblock.place().1 + READ_ONLY_AT) & !PRESENT)?
+        self.commit()?
+    }
+    Ok(nil)
+}
+
+/// The same for those that the orphan file, inode `number`, lists.
+fn Volume<D>.finish_listed(self, number: Int) -> Result<Nil, Str> {
+    let file = self.inode(number)?
+    if file.kind != .File {
+        return damaged()
+    }
+    var i = 0
+    while i < self.blocks_of(file) {
+        let run = self.run(file, i)?
+        if let Some(at) = run.start {
+            self.finish_block(file, at)?
+            i += 1
+        } else {
+            i += run.count
+        }
+    }
+    Ok(nil)
+}
+
+/// The same for those in block `at` of the disk, one of the orphan file `file`.
+fn Volume<D>.finish_block(self, file: Inode, at: Int) -> Result<Nil, Str>
+    requires at >= 0
+{
+    var block = self.blocks.block(at, .Orphans { seed: file.seed })?
+    let end = block.len() - TAIL
+    if block.u32_le(end) != MAGIC {
+        return damaged()
+    }
+    for i in 0..end / 4 {
+        let number = int(block.u32_le(i * 4))
+        if number == 0 {
+            continue
+        }
+        let _ = self.finish(number)?
+        block.set_le(i * 4, u32(0))
+        if self.superblock.seed != None {
+            block.set_le(end + 4, block_sum(file.seed, at, block))
+        }
+        self.blocks.put(at, bytes(block))
+        self.commit()?
+    }
+    Ok(nil)
+}
+
+/// Remove inode `number` if it has no name, or else cut it where it ends.
+/// Gives the next one of the list, or 0.
+fn Volume<D>.finish(self, number: Int) -> Result<Int, Str> {
+    let layout = self.superblock
+    if number < FIRST_INODE || number > layout.inodes || number == layout.journal || Some(number) == layout.orphan_file {
+        return damaged()
+    }
+    var raw = self.raw_inode(number)?
+    let next = int(raw.u32_le(NEXT_AT))
+    let file = Inode.parse(number, raw, layout.block_size, seed: layout.seed, nameless: true)?
+    if file.is_old() {
+        return Err("the file system was removing a file of ext2 or ext3, inode {number}: let e2fsck finish that")
+    }
+    if file.links == 0 {
+        self.free(file)?
+        return Ok(next)
+    }
+    raw.set_le(NEXT_AT, u32(0))
+    self.put_inode(number, raw)?
+    if file.kind == .File {
+        self.cut_at_end(file)?
+    }
+    Ok(next)
+}
+
+/// Make the superblock's number at byte `at` `value`.
+fn Volume<D>.change_superblock(self, at: Int, value: U32) -> Result<Nil, Str> {
+    let (home, start) = self.superblock.place()
+    var block = self.blocks.superblock()?
+    block.set_le(start + at, value)
+    self.blocks.put(home, block)
+    Ok(nil)
+}

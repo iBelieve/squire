@@ -223,7 +223,7 @@ fn check(options: &Options) -> ExitCode {
             Ok(checked) => checked.diagnostics(),
             Err(errors) => errors,
         };
-        test::show(&source, &found, options.json);
+        test::shown(&source, &found, options.json).for_each(|line| println!("{line}"));
         // A todo() fails the check only in CI: see lang::diag::in_ci.
         if found.iter().any(|d| d.code != "todo" || ci) {
             status = ExitCode::from(1);

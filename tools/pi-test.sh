@@ -68,6 +68,7 @@ for line in \
     "\[init\] left out virtio-blk: the machine has no virtio-blk" \
     "\[init\] left out virtio-net: the machine has no virtio-net" \
     "\[init\] left out virtio-rng: the machine has no virtio-rng" \
+    "\[init\] left out time: .*" \
     "Squire shell\. Type help for the commands\." \
     "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do
     # About 200 interrupts in 2 seconds; a busy host can make both more.
