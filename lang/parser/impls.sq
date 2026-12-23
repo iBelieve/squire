@@ -1,0 +1,262 @@
+// `impl Trait for Type`: the methods it gives the type, its own and the trait's
+// defaults.
+use @/auto_traits/{Generics, auto_named}
+use @/checker/Checker
+use @/known/{Global, ImplInfo, TraitInfo, TraitMethod, TypeInfo}
+use @/scope/hides_built_in
+use @/tree/{Function, ImplDef}
+use @/types/{Scheme, Ty}
+use @/written/{called, generics_of, simple_type, takes_arguments}
+
+/// `Show for List<T>`.
+pub fn ImplDef.title(self) -> Str {
+    let args = if self.args.len() == 0 { "" } else { "<{self.args.join(", ")}>" }
+    "{self.trait_name.means} for {self.target.means}{args}"
+}
+
+/// The type an impl is for, with its type parameters: `List<T>`.
+pub fn Checker.impl_target(self, def: ImplDef) -> Result<Ty, Str> {
+    let name = def.target.means
+    let params = def.generics.iter().map(fn(g) { g.name }).to_list()
+    let args = def.args.iter().map(fn(arg) { Ty.Param((0..params.len()).iter().find(fn(i) { params[i] == arg }).unwrap_or(0)) }).to_list()
+    if let Some(ty) = simple_type(name) {
+        takes_arguments(name, args: args.len(), wanted: 0)?
+        return Ok(ty)
+    }
+    if name == "List" {
+        takes_arguments(name, args: args.len(), wanted: 1)?
+        return Ok(.List(args[0]))
+    }
+    let Some(info) = self.known.types.get(name) else {
+        return Err(if self.is_trait(name) {
+            "{name} is a trait: an impl is for a type, like impl Show for Point"
+        } else {
+            "unknown type {name}"
+        })
+    }
+    if let .Refined(base) = info.body {
+        return Err("{name} has the traits that {self.shown(base)} has: write impl {def.trait_name.means} for {self.shown(base)}")
+    }
+    takes_arguments(name, args: args.len(), wanted: info.generics.len())?
+    Ok(.Named { name, args })
+}
+
+/// The trait of an impl.
+fn Checker.trait_of(self, name: Str) -> Result<TraitInfo, Str> {
+    if let Some(info) = self.known.traits.get(name) {
+        return Ok(info)
+    }
+    if self.known.types.contains_key(name) {
+        return Err("{name} is a type, not a trait")
+    }
+    if auto_named(name) is Some(_) {
+        return Err("{name} is not implemented by hand: a type has it when everything it holds does")
+    }
+    Err("unknown trait {name}")
+}
+
+/// An impl being defined.
+record Impl {
+    trait_name: Str,
+    /// The name of the type it is for, and the type.
+    key: Str,
+    target: Ty,
+    title: Str,
+    generics: Generics,
+    /// The names of the methods it has itself.
+    provided: List<Str>,
+}
+
+/// The types that the parameters of the trait's method `scheme` stand for in the
+/// impl: its type for `Self`, and the method's own ones, after the impl's.
+fn Impl.arguments(self, scheme: Scheme) -> List<Ty> {
+    var args = [self.target]
+    for i in 1..scheme.params.len() {
+        args.push(.Param(self.generics.names.len() + i - 1))
+    }
+    args
+}
+
+/// The type of the impl's method that is the trait's `scheme`.
+fn Impl.scheme(self, scheme: Scheme) -> Scheme {
+    var params = list(self.generics.names)
+    var bounds = list(self.generics.bounds)
+    for i in 1..scheme.params.len() {
+        params.push(scheme.params[i])
+        bounds.push(scheme.bounds[i])
+    }
+    Scheme { params, bounds, ty: scheme.ty.with_params(self.arguments(scheme)), effects: scheme.effects }
+}
+
+/// Define an impl's methods, from their signatures, and those that its type gets
+/// from the trait's defaults. `names` are the block's other definitions.
+pub fn Checker.define_impl(self, def: ImplDef, names: Set<Str>) -> Result<Nil, Str> {
+    let trait_name = def.trait_name.means
+    let info = self.trait_of(trait_name)?
+    let target = self.impl_target(def)?
+    let key = def.target.means
+    for method in info.methods {
+        hides_built_in(key, method: method.name)?
+    }
+    let provided = def.methods.iter().map(fn(m) { m.method_name() }).to_list()
+    let this = Impl { trait_name, key, target, title: def.title(), generics: generics_of(def.generics), provided }
+    self.has_its_methods(this, def, info)?
+    self.resource_has_all(this, info)?
+    for method in info.methods {
+        self.method_is_free(this, method, names)?
+    }
+    for own_method in def.methods {
+        for method in info.methods.iter().filter(fn(m) { m.name == own_method.method_name() }) {
+            self.define_impl_method(this, own_method, method)?
+        }
+    }
+    for method in info.methods.iter().filter(fn(m) { !provided.contains(m.name) }) {
+        let global = Global.new(this.scheme(method.scheme), .Fn)
+        global.uses = info.uses.copy()
+        global.uses.insert(trait_name)
+        global.slots = method.slots
+        self.known.globals.insert("{key}.{method.name}", global)
+    }
+    self.own_methods(this, info)
+    let bounds_of = fn(arg: Str) {
+        match (0..def.generics.len()).iter().find(fn(i) { def.generics[i].name == arg }) { Some(i) => this.generics.bounds[i], None => [] }
+    }
+    self.known.impls.insert((trait_name, key), ImplInfo { arg_bounds: def.args.iter().map(bounds_of).to_list(), title: this.title })
+    Ok(nil)
+}
+
+/// Fail unless the impl has the trait's methods, and no others.
+fn Checker.has_its_methods(self, this: Impl, def: ImplDef, info: TraitInfo) -> Result<Nil, Str> {
+    let all = info.methods.iter().map(fn(m) { m.name }).to_list()
+    for method in def.methods {
+        let name = method.method_name()
+        if !all.contains(name) {
+            self.at = method.at
+            return Err("{this.trait_name} has no method {name} (its methods: {if all.len() == 0 { "none" } else { all.join(", ") }})")
+        }
+    }
+    let missing = info.methods.iter().filter(fn(m) { !m.has_default && !this.provided.contains(m.name) })
+    let names = missing.map(fn(m) { m.name }).to_list()
+    if names.len() > 0 {
+        return Err("impl {this.title} needs {names.join(", ")}")
+    }
+    Ok(nil)
+}
+
+/// Fail if the impl is for a resource and leaves a method to the trait's default,
+/// which could keep or give away the self it is lent.
+fn Checker.resource_has_all(self, this: Impl, info: TraitInfo) -> Result<Nil, Str> {
+    let Some(TypeInfo { is_resource: true, .. }) = self.known.types.get(this.key) else { return Ok(nil) }
+    if info.methods.iter().any(fn(m) { m.name == "drop" }) {
+        return Err("a resource's drop is its own: fn {this.key}.drop(self), not one from a trait")
+    }
+    match info.methods.iter().find(fn(m) { !this.provided.contains(m.name) }) {
+        Some(left) => Err("{this.key} is a resource, so impl {this.title} gives it every method itself: add {left.name}"),
+        None => Ok(nil),
+    }
+}
+
+/// Fail if the type has the trait's method from somewhere else.
+fn Checker.method_is_free(self, this: Impl, method: TraitMethod, names: Set<Str>) -> Result<Nil, Str> {
+    let Impl { trait_name, key, title, .. } = this
+    let global = "{key}.{method.name}"
+    let owner = self.known.owners.get(global)
+    if let Some(other) = owner {
+        if other != trait_name {
+            return Err("{key} already has a method {method.name} from impl {other} for {key}: two traits cannot give a type the same method")
+        }
+    }
+    if this.provided.contains(method.name) {
+        return Ok(nil)
+    }
+    if names.contains(global) {
+        return Err("{global} is defined twice here: it comes from {trait_name}'s default")
+    }
+    if self.known.globals.contains_key(global) && owner == None {
+        return Err("{key} has a method {method.name} of its own, which {trait_name}'s default would replace: give impl {title} its own {method.name}")
+    }
+    Ok(nil)
+}
+
+/// Define the impl's own method `def`, which is the trait's `method`.
+fn Checker.define_impl_method(self, this: Impl, def: Function, method: TraitMethod) -> Result<Nil, Str> {
+    self.at = def.at
+    let name = def.title()
+    self.set_generics(def)?
+    self.self_type = Some(this.target)
+    let signature = self.signature(def, .Top(name))
+    self.self_type = None
+    let ty = signature?
+    self.trait_methods.push(name)
+    let wanted = this.scheme(method.scheme)
+    // Whether it suspends is checked once its body is (see `trait_methods`), not by
+    // its type.
+    let expected = match (wanted.ty, ty) {
+        (.Fn { params, ret, .. }, .Fn { eff, .. }) => Ty.Fn { params, ret, eff },
+        (other, _) => other,
+    }
+    let fits = self.generics.names.len() == wanted.params.len() && self.generics.asks_the_same(wanted.bounds, from: this.generics.names.len())
+    if !fits || !self.unify(ty, expected) {
+        let found = Scheme { params: self.generics.names, bounds: self.generics.bounds, ty: self.unknowns.settled(ty), effects: 0 }
+        let asked = Scheme { ty: self.unknowns.settled(expected), ..wanted }
+        return Err("{name} should be {asked.without_effects()}, as trait {this.trait_name} says, not {found.without_effects()}")
+    }
+    def.takes_as_trait_says(method, this.trait_name)?
+    self.define(name, ty, .Fn)?
+    if let Some(global) = self.known.globals.get(name) {
+        global.slots = method.slots
+    }
+    self.clear_generics()
+    Ok(nil)
+}
+
+/// The scheme's text, but for whether calling it suspends.
+fn Scheme.without_effects(self) -> Str { Scheme { ty: self.ty.erased(), ..self }.shown() }
+
+/// Whether its type parameters after the first `from` ask for the same traits as
+/// `bounds` do, in any order.
+fn Generics.asks_the_same(self, bounds: List<List<Str>>, from: Int) -> Bool {
+    let same = fn(some: List<Str>, others: List<Str>) symmetric(some, others) {
+        some.iter().all(fn(t) { others.contains(t) }) && others.iter().all(fn(t) { some.contains(t) })
+    }
+    self.bounds.iter().zip(bounds).skip(from).all(fn(pair) { same(pair.0, pair.1) })
+}
+
+/// Fail if calls of the method would see other parameters than the trait's: calls
+/// go by the trait, whichever type's method they reach.
+fn Function.takes_as_trait_says(self, method: TraitMethod, trait_name: Str) -> Result<Nil, Str> {
+    let name = self.title()
+    let own_params = self.params.iter().filter(fn(p) { p.name != "self" }).to_list()
+    let as_said = fn(what: Str, which: Str) {
+        Err("{name} takes its arguments as trait {trait_name} says: leave out what it says of {what}, its {which}")
+    }
+    if let Some(param) = own_params.iter().find(fn(p) { p.default is Some(_) }) {
+        return as_said(param.name, "default")
+    }
+    if let Some(param) = self.symmetric.first() {
+        return as_said(param, "symmetric")
+    }
+    for (slot, param) in method.slots.unwrap_or([]).iter().zip(own_params) {
+        if slot.named() && slot.name != param.name && slot.name != called(param.name) {
+            return Err("{name} has {param.name} where trait {trait_name} has {slot.name}: calls go by the trait's names, so use them here too")
+        }
+    }
+    Ok(nil)
+}
+
+/// Note that the type has the trait's methods from it. Those that the trait no
+/// longer has go: they are from an earlier impl of it.
+fn Checker.own_methods(self, this: Impl, info: TraitInfo) {
+    let given = info.methods.iter().map(fn(m) { "{this.key}.{m.name}" }).to_list()
+    let is_from_it = fn(owned: (Str, Str)) { owned.1 == this.trait_name && owned.0.starts_with("{this.key}.") }
+    for (global, _) in self.known.owners.iter().filter(is_from_it).to_list() {
+        if !given.contains(global) {
+            let _ = self.known.globals.remove(global)
+            let _ = self.known.owners.remove(global)
+            self.removed.insert(global)
+        }
+    }
+    for global in given {
+        self.known.owners.insert(global, this.trait_name)
+    }
+}

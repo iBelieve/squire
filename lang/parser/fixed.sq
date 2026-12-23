@@ -1,0 +1,133 @@
+// What a rule of a type (rules.sq) says of a value that is in the code: whether a
+// literal is a Port is known before the program runs. It takes no running code, so a
+// condition that calls a function says nothing here.
+use @/numbers/whole
+use @/tree/{Arg, Expr, ExprKind, Integer, Op, Pattern}
+
+/// A value known before the program runs.
+pub enum Fixed {
+    Int(Integer),
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    Bool(Bool),
+}
+
+/// The value of a literal.
+pub fn ExprKind.literal(self) -> Option<Fixed> {
+    match self {
+        .Int(n) => Some(.Int(n)),
+        .Float(x) => Some(.Float(x)),
+        .Char(c) => Some(.Char(c)),
+        .Str(s) => Some(.Str(s)),
+        .Negative(inner) => match inner.kind.literal()? {
+            .Int(n) => Some(.Int(n.negated())),
+            .Float(x) => Some(.Float(-x)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the condition is true of `value`, its `self`. None if telling takes running
+/// code: a call of a function, or a sum, which can be too big.
+pub fn Expr.holds_for(self, value: Fixed) -> Option<Bool> { match self.worked_out(value)? { .Bool(b) => Some(b), _ => None } }
+
+fn Expr.worked_out(self, value: Fixed) -> Option<Fixed> {
+    match self.kind {
+        .Var(name) if name.text == "self" => Some(value),
+        .Bool(b) => Some(.Bool(b)),
+        .Not(inner) => Some(.Bool(!inner.holds_for(value)?)),
+        .Binary { op, left, right } => {
+            let known = left.worked_out(value)?
+            // The right may not run.
+            if (op == .And && known == Fixed.Bool(false)) || (op == .Or && known == Fixed.Bool(true)) {
+                return Some(known)
+            }
+            let other = right.worked_out(value)?
+            if op == .And || op == .Or { Some(other) } else { op.of(left: known, right: other) }
+        }
+        .Match { subject, arms, form: .Is } => Some(.Bool(arms[0].pattern.takes(subject.worked_out(value)?)?)),
+        .Method { base, name, args } => asked(base.worked_out(value)?, name, args, value),
+        .Block(body) if body.len() == 1 => match body[0].kind { .Expr(only) => only.worked_out(value), _ => None },
+        kind => kind.literal(),
+    }
+}
+
+/// `left op right`, of two values that are not `&&` or `||`'s.
+fn Op.of(self, left: Fixed, right: Fixed) -> Option<Fixed> {
+    let order = left.order(right)?
+    match self {
+        .Equal => Some(.Bool(order == 0)),
+        .NotEqual => Some(.Bool(order != 0)),
+        .Less => Some(.Bool(order < 0)),
+        .LessOrEqual => Some(.Bool(order <= 0)),
+        .Greater => Some(.Bool(order > 0)),
+        .GreaterOrEqual => Some(.Bool(order >= 0)),
+        _ => match (left, right) { (.Int(a), .Int(b)) => Some(.Int(self.of_numbers(a, b)?)), _ => None },
+    }
+}
+
+/// How the value comes before (-1) or after (1) another of its type; 0 if it is equal.
+/// None if they are of two types, or have no order.
+fn Fixed.order(self, other: Fixed) -> Option<Int> {
+    match (self, other) {
+        (.Int(a), .Int(b)) => Some(ordered(is_before: a.is_less(b), is_after: b.is_less(a))),
+        (.Float(a), .Float(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
+        (.Char(a), .Char(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
+        (.Str(a), .Str(b)) => Some(ordered(is_before: a < b, is_after: b < a)),
+        _ => None,
+    }
+}
+
+fn ordered(is_before: Bool, is_after: Bool) -> Int { if is_before { -1 } else if is_after { 1 } else { 0 } }
+
+/// What is left of a division, and one bit of a number, are never too big for its type.
+/// A sum can be.
+fn Op.of_numbers(self, a: Integer, b: Integer) -> Option<Integer> {
+    let number = fn(negative: Bool, size: U64) { Integer { negative: negative && size > 0, size } }
+    match self {
+        .Div if b.size > 0 => Some(number(a.negative != b.negative, a.size / b.size)),
+        .Rem if b.size > 0 => Some(number(a.negative, a.size % b.size)),
+        .BitAnd if !a.negative && !b.negative => Some(number(false, a.size & b.size)),
+        _ => None,
+    }
+}
+
+/// Whether the pattern, the one of an `is`, takes `value`.
+fn Pattern.takes(self, value: Fixed) -> Option<Bool> {
+    match (self, value) {
+        (.Any, _) => Some(true),
+        (.Str(s), .Str(text)) => Some(s == text),
+        (.Bool(b), .Bool(is_true)) => Some(b == is_true),
+        (.Or(either), _) => {
+            var found = false
+            for one in either {
+                found = found || one.takes(value)?
+            }
+            Some(found)
+        }
+        (_, .Int(n)) => Some(self.numbers()?.contains(n)),
+        (_, .Char(c)) => Some(self.numbers()?.contains(Integer { negative: false, size: u64(c) })),
+        _ => None,
+    }
+}
+
+/// `base.name(args)`, for what a rule of a string is likely to ask of `value`.
+fn asked(base: Fixed, name: Str, args: List<Arg>, value: Fixed) -> Option<Fixed> {
+    let .Str(text) = base else { return None }
+    if args.len() == 0 {
+        return match name {
+            "char_len" => Some(.Int(whole(text.char_len()))),
+            "byte_len" => Some(.Int(whole(text.byte_len()))),
+            _ => None,
+        }
+    }
+    let .Str(part) = args[0].value.worked_out(value)? else { return None }
+    match (name, args.len()) {
+        ("starts_with", 1) => Some(.Bool(text.starts_with(part))),
+        ("ends_with", 1) => Some(.Bool(text.ends_with(part))),
+        ("contains", 1) => Some(.Bool(text.contains(part))),
+        _ => None,
+    }
+}

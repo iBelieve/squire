@@ -1,0 +1,507 @@
+// Expressions.
+use @/builtins/builtin
+use @/checker/Checker
+use @/lookup/Part
+use @/own/map_types
+use @/tree/{Arg, Expr, ExprKind, Function, Name, Op, Param, Part as Piece, Stmt}
+use @/types/{INT, Ty}
+use @/generic/Instance
+use @/notes/{FunctionNote, Note}
+use @/types/option
+use @/types/result
+
+/// The largest type, in parts: generic calls can double a type's size each time.
+let MAX_TYPE_SIZE = 200
+
+/// Check that `expr` is an `expected`, which `what` should be. A function written there gets
+/// its parameters' types from it: `xs.iter().map(fn(x) { x * 2 })`.
+pub fn Checker.expect(self, expr: Expr, expected: Ty, what: Str) -> Result<Nil, Str> {
+    if let Some(def) = self.function_for(expr, expected) {
+        let outer = replace(self.at, expr.at)
+        let ty = self.signature(def, .Local)?
+        self.want(found: ty, expected, what)?
+        self.note_type(expr, ty)
+        self.note_function(def, ty)
+        self.function(def, ty)?
+        self.keep_lent(def)
+        self.at = outer
+        return Ok(nil)
+    }
+    let ty = self.expr_for(expr, Some(expected))?
+    let outer = replace(self.at, expr.at)
+    self.want(found: ty, expected, what)?
+    self.at = outer
+    Ok(nil)
+}
+
+/// The function that `expr` is, where an `expected` goes. Only where a function is wanted is a
+/// built-in's name one.
+fn Checker.function_for(self, expr: Expr, expected: Ty) -> Option<Function> {
+    match expr.kind {
+        .Fn(def) => Some(def),
+        .Argument(name) if self.resolve(expected) is .Fn { .. } => self.calls_built_in(expr, name),
+        _ => None,
+    }
+}
+
+/// `expect` for a part of a value that has unknowns in its type, where what is wanted of the
+/// value may say more.
+pub fn Checker.expect_part(self, expr: Expr, part: Part, what: Str) -> Result<Nil, Str> {
+    if expr.kind is .Fn(_) || !self.unknowns.resolve_deep(part.ty).has_vars() {
+        return self.expect(expr, part.ty, what)
+    }
+    let wanted = if self.resolve(part.wanted) is .Var(_) { part.ty } else { part.wanted }
+    let ty = self.expr_for(expr, Some(wanted))?
+    let outer = replace(self.at, expr.at)
+    self.want(found: ty, expected: part.ty, what)?
+    self.at = outer
+    Ok(nil)
+}
+
+/// The type of `expr`, where a `wanted` goes, if that is known: only a case written `.Red`
+/// needs it. The caller checks that it is one.
+pub fn Checker.expr_for(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
+    self.wanted = wanted
+    self.expr(expr)
+}
+
+/// The type of `expr`. An error in it is where the innermost expression being checked is: the
+/// place stays there.
+pub fn Checker.expr(self, expr: Expr) -> Result<Ty, Str> {
+    let outer = replace(self.at, expr.at)
+    let ty = self.kind_type(expr, replace(self.wanted, None))?
+    self.iter_where_made(expr, ty)?
+    self.note_type(expr, ty)
+    // A name lent a part of a value (by a match on it, say) can still be there as the
+    // value is taken from its place: its lists have to know. (A list itself changes for
+    // the name too, wherever it is.)
+    if expr.takes_out() && self.list_like(expr, ty) is None && !(self.resolve(ty) is .Var(_) | .Param(_)) && self.has_lists(ty) {
+        expr.note.shares(.Yes)
+    }
+    if self.size(ty, most: MAX_TYPE_SIZE) > MAX_TYPE_SIZE {
+        return Err("this expression's type is too big (more than {MAX_TYPE_SIZE} parts)")
+    }
+    self.at = outer
+    Ok(ty)
+}
+
+/// Note the type of an expression. (A contract's parts are there twice: once in its condition,
+/// and once to show what they are.)
+pub fn Checker.note_type(self, expr: Expr, ty: Ty) {
+    if !self.is_trial && expr.note.ty == None {
+        expr.note.ty = Some(ty)
+    }
+}
+
+pub fn Checker.note_function(self, def: Function, ty: Ty) {
+    if !self.is_trial {
+        def.note.ty = Some(ty)
+    }
+}
+
+/// How many types `ty` is made of, counting no further than just past `most`.
+fn Checker.size(self, ty: Ty, most: Int) -> Int {
+    var size = 1
+    for part in self.resolve(ty).parts() {
+        if size > most {
+            break
+        }
+        size += self.size(part, most: most - size)
+    }
+    size
+}
+
+/// Whether `ty` is or holds an `Iter`.
+pub fn holds_iter(ty: Ty) -> Bool { ty.any(fn(part) { part is .Iter { .. } }) }
+
+/// Whether `ty` holds an `Iter` inside it (an `Iter` of an `Iter` too).
+pub fn iter_inside(ty: Ty) -> Bool { !ty.is_simple() && ty.parts().iter().any(holds_iter) }
+
+/// An `Iter` stays where a call made it: in a variable, a parameter or a result, never inside
+/// another value; and only a call makes one (an `if` or a `match` cannot choose between two, not
+/// yet).
+fn Checker.iter_where_made(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
+    let known = self.unknowns.resolve_deep(ty)
+    if iter_inside(known) {
+        return Err("an Iter cannot be kept in a {self.shown(known)}: use it where it is made, like xs.iter().map(f).sum()")
+    }
+    let makes_one = match expr.kind { .Call { .. } | .Method { .. } | .Var(_) | .Argument(_) | .Await(_) => true, _ => false }
+    if !makes_one && (known is .Iter { .. }) {
+        return Err("only a call makes an Iter: if, match and blocks cannot choose one (not yet)")
+    }
+    Ok(nil)
+}
+
+/// The type of `expr`, by its kind.
+pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
+    if let Some(ty) = wanted {
+        if let Some(found) = self.refined_literal(expr, ty)? {
+            return Ok(found)
+        }
+    }
+    match expr.kind {
+        .Nil => Ok(.Nil),
+        .Bool(_) | .Available(_) => self.simple(expr.kind),
+        .Int(n) => Ok(self.literal(.Int(n))),
+        .Char(c) => Ok(self.literal(.Char(c))),
+        .Float(_) => Ok(.Float),
+        .Str(_) => Ok(.Str),
+        .List(items) => self.list_type(items, wanted),
+        .Tuple(parts) => self.tuple_type(parts, wanted),
+        .Interp(pieces) => self.interpolated(pieces),
+        .Var(name) => self.named(name),
+        .Argument(name) => self.argument_type(expr, name),
+        .Case(case) => self.case_made(case, None, wanted),
+        .Record { maker: .Record(name), fields, base } => self.record(name.means, fields, base, expr.note, wanted),
+        .Record { maker: .Case(case), fields, base } => self.case_with_fields(case, fields, base, wanted),
+        .Field { base, name } => self.field(expr, base, name),
+        .Fn(def) => self.closure(def),
+        _ => self.running_type(expr, wanted),
+    }
+}
+
+/// `kind_type` for those that calculate, call or choose.
+fn Checker.running_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let note = expr.note
+    match expr.kind {
+        .Not(operand) => self.not_type(self.base(self.expr(operand)?)),
+        .Negative(operand) => self.negative_type(self.base(self.expr(operand)?)),
+        .Binary { op, left, right } => self.binary(expr, op, left, right),
+        .Call { callee: Expr { kind: .Case(case), .. }, args } => self.case_made(case, Some(args), wanted),
+        .Call { callee, args } => self.call_type(note, callee, args),
+        .Method { base, name, args } => self.method_call(note, base, name, args),
+        .Index { base, index } => self.index_type(base, index),
+        .Await(inner) => {
+            self.under.push(self.awaits.len())
+            self.awaits.push(self.at)
+            let ty = self.expr_for(inner, wanted)?
+            let _ = self.under.pop()
+            Ok(ty)
+        }
+        .Try(inner) => self.try_type(inner, note),
+        .Block(body) => self.block_for(body, wanted),
+        .Body(body) => self.body(body),
+        .If { cond, then, otherwise } => self.if_type(cond, then, otherwise, wanted),
+        .Match { subject, arms, form } => self.match_type(subject, arms, form, wanted),
+        .While { cond, body } => self.while_type(cond, body, note),
+        .WhileLet { at, pattern, value, body } => self.while_let_type(pattern, at, value, body),
+        .For { name, items, body } => self.for_type(name, items, body, note),
+        _ => Err("this is no expression"),
+    }
+}
+
+fn Checker.simple(self, kind: ExprKind) -> Result<Ty, Str> {
+    match kind {
+        .Available(asked) if !self.may_be_missing(asked.name.means) =>
+            Err("available asks about an interface that a use optional line names, and {asked.name.means} is not one"),
+        _ => Ok(.Bool),
+    }
+}
+
+
+
+// Values.
+
+fn Checker.list_type(self, items: List<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let item = self.unknowns.fresh()
+    let hint = match wanted { Some(ty) => self.resolve(ty), None => Ty.Nil }
+    let part = Part { ty: item, wanted: match hint { .List(of) => of, _ => item } }
+    // Each moved in as it comes, so a later item cannot use it.
+    for (i, expr) in items.iter().enumerate() {
+        self.expect_part(expr, part, "item {i} of the list")?
+        self.consume_to(.Change, expr, item)?
+    }
+    Ok(.List(item))
+}
+
+fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let hint = match wanted { Some(ty) => self.resolve(ty), None => Ty.Nil }
+    let hints = match hint { .Tuple(of) => of, _ => [] }
+    var types: List<Ty> = []
+    for (i, part) in parts.iter().enumerate() {
+        let ty = self.expr_for(part, hints.get(i))?
+        self.consume(part, ty)?
+        types.push(ty)
+    }
+    Ok(.Tuple(list(types)))
+}
+
+fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
+    for piece in pieces {
+        if let .Code(expr) = piece {
+            if holds_iter(self.unknowns.resolve_deep(self.expr(expr)?)) {
+                return Err("a string cannot show an Iter: use its items, like it.to_list()")
+            }
+        }
+    }
+    Ok(.Str)
+}
+
+/// A name that stands for a value.
+fn Checker.named(self, name: Name) -> Result<Ty, Str> {
+    let text = name.means
+    if self.owns_of(text).contains(true) {
+        return Err("{text} takes own parameters, so it is only called, never passed as a value")
+    }
+    self.note_read(text)
+    let first = self.instances.len()
+    let ty = self.variable(text)?
+    for i in first..self.instances.len() {
+        self.instances[i] = Instance { how: .Value, ..self.instances[i] }
+    }
+    Ok(ty)
+}
+
+/// A name that is an argument or a list's item: a built-in function's, where nothing says that a
+/// function is wanted, is an error.
+fn Checker.argument_type(self, expr: Expr, name: Name) -> Result<Ty, Str> {
+    if self.calls_built_in(expr, name) is Some(_) { self.variable(name.means) } else { self.named(name) }
+}
+
+/// The function that calls the built-in `name`, if `expr`, which is only that name, stands for one:
+/// `u32` in `xs.iter().map(u32)` is `fn(x) { u32(x) }`.
+fn Checker.calls_built_in(self, expr: Expr, name: Name) -> Option<Function> {
+    if let Some(Expr { kind: .Fn(def), .. }) = expr.note.means {
+        return Some(def)
+    }
+    let takes = builtin(name.text)?.arity_as_value()?
+    let at = expr.at
+    // Names that no program can write, so they hide none of its own.
+    let names = (0..takes).iter().map(fn(i) { "{name.text} {i}" }).to_list()
+    let args = names.iter().map(fn(one) { Arg { name: None, value: Expr.of(at, .Var(Name.of(one))) } }).to_list()
+    let call = Expr.of(at, .Call { callee: Expr.of(at, .Var(Name.of(name.text))), args })
+    let def = Function {
+        name: None,
+        receiver: None,
+        generics: [],
+        params: names.iter().map(fn(one) { Param { name: one, ty: None, owned: false, default: None } }).to_list(),
+        ret: None,
+        symmetric: [],
+        requires: [],
+        body: [Stmt { at, end: at.line, public: false, kind: .Expr(call) }],
+        of_layout: false,
+        builtin: Some(name.text),
+        note: FunctionNote.new(),
+        at,
+        start: 0,
+        end: 0,
+    }
+    expr.note.means = Some(Expr.of(at, .Fn(def)))
+    Some(def)
+}
+
+/// A function written as a value, where nothing says what is wanted of it.
+fn Checker.closure(self, def: Function) -> Result<Ty, Str> {
+    let ty = self.signature(def, .Local)?
+    if holds_iter(self.unknowns.resolve_deep(ty)) {
+        return Err("a closure cannot take or make an Iter yet: use a named function")
+    }
+    self.note_function(def, ty)
+    self.function(def, ty)?
+    self.keep_lent(def)
+    Ok(ty)
+}
+
+/// Note which list lent to the function around it the function just checked uses.
+fn Checker.keep_lent(self, def: Function) {
+    if let Some(lent) = take(self.last_lent) {
+        self.lent_functions.insert(def.at, lent)
+    }
+}
+
+// Items.
+
+fn Checker.index_type(self, base: Expr, index: Expr) -> Result<Ty, Str> {
+    let of = self.expr(base)?
+    // `m[key]`: the key's value, which must be there.
+    if let Some((key, value)) = map_types(self.resolve(of)) {
+        self.expect(index, key, "the key")?
+        self.use_global("Map.at")
+        return Ok(value)
+    }
+    self.expect(index, INT, "the index")?
+    match self.unknowns.concrete(of) {
+        // A list made just for this would end, with its resources, as soon as one is read.
+        .List(item) if !base.is_place() && self.is_affine(item) =>
+            Err("the resources in this list would end with it: put the list in a variable first"),
+        .List(item) => Ok(item),
+        .Bytes => Ok(.Integer(.U8)),
+        .Str => Err("a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"),
+        .Range => Ok(INT),
+        .Var(_) => Err("cannot tell what is being indexed: add a type"),
+        ty => Err("cannot index a {self.shown(ty)}"),
+    }
+}
+
+// Operators.
+
+/// How code writes it.
+pub fn Op.shown(self) -> Str {
+    match self {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Rem => "%",
+        .Equal => "==",
+        .NotEqual => "!=",
+        .Less => "<",
+        .LessOrEqual => "<=",
+        .Greater => ">",
+        .GreaterOrEqual => ">=",
+        .BitAnd => "&",
+        .BitOr => "|",
+        .BitXor => "^",
+        .ShiftLeft => "<<",
+        .ShiftRight => ">>",
+        .And => "&&",
+        .Or => "||",
+        .To => "..",
+    }
+}
+
+fn Checker.not_type(self, operand: Ty) -> Result<Ty, Str> {
+    if self.unknowns.can_be(operand) == Some(.Integer) {
+        return Ok(operand)
+    }
+    match self.unknowns.concrete(operand) {
+        .Bool => Ok(.Bool),
+        // On an integer, ! flips every bit.
+        .Integer(width) => Ok(.Integer(width)),
+        .Var(_) => Err("cannot tell the type of this operand: add a type"),
+        ty => Err("! takes a Bool or an integer, not a {self.shown(ty)}"),
+    }
+}
+
+fn Checker.negative_type(self, operand: Ty) -> Result<Ty, Str> {
+    if self.unknowns.can_be(operand) == Some(.Integer) {
+        // Its type is not known yet: it must turn out signed.
+        self.negated.push((operand, self.at))
+        return Ok(operand)
+    }
+    match self.unknowns.concrete(operand) {
+        .Float => Ok(.Float),
+        .Integer(width) if width.signed() => Ok(.Integer(width)),
+        .Integer(width) => Err("cannot negate a {width.name()}: it has no sign"),
+        .Var(_) => Err("cannot tell the type of this operand: add a type"),
+        ty => Err("cannot negate a {self.shown(ty)}"),
+    }
+}
+
+fn Checker.binary(self, _expr: Expr, op: Op, left: Expr, right: Expr) -> Result<Ty, Str> {
+    match op {
+        .And | .Or => return self.both_or_either(left, right, is_and: op == .And),
+        .To => {
+            self.expect(left, INT, "the start of the range")?
+            self.expect(right, INT, "the end of the range")?
+            return Ok(.Range)
+        }
+        _ => {}
+    }
+    let l = self.base(self.expr(left)?)
+    let r = self.base(self.expr_for(right, Some(l))?)
+    match op {
+        .Equal | .NotEqual => {
+            self.same(op, l, r)?
+            if self.is_affine(l) {
+                return Err("resources cannot be compared ({self.shown(l)})")
+            }
+            self.require(l, .Eq)?
+            Ok(.Bool)
+        }
+        .Less | .LessOrEqual | .Greater | .GreaterOrEqual => self.ordered(op, l, r),
+        _ => self.arithmetic(op, l, r),
+    }
+}
+
+fn Checker.ordered(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
+    self.same(op, l, r)?
+    self.require_order(l, "the type of the operands")?
+    Ok(.Bool)
+}
+
+/// Both operands of `op` must have one type.
+fn Checker.same(self, op: Op, l: Ty, r: Ty) -> Result<Nil, Str> {
+    if self.unify(l, r) {
+        return Ok(nil)
+    }
+    let hint = match (self.unknowns.settled(l), self.unknowns.settled(r)) {
+        (.Integer(.S64), .Float) | (.Float, .Integer(.S64)) => ": float(x) and int(x) convert",
+        (.Float, .Integer(_)) | (.Integer(_), .Float) => ": float(x) converts",
+        (.Integer(_), .Integer(_)) => ": int(x), u8(x), s32(x) and the like convert",
+        (.Str, _) | (_, .Str) if op == .Add => ": str(x) makes a string",
+        _ => "",
+    }
+    Err("cannot use {op.shown()} on {self.shown(l)} and {self.shown(r)}{hint}")
+}
+
+pub fn Checker.arithmetic(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
+    if op is .ShiftLeft | .ShiftRight {
+        // How far to shift can be any integer.
+        if !self.unify(r, self.unknowns.fresh(can_be: .Integer)) {
+            return Err("{op.shown()} shifts by an integer, not a {self.shown(r)}")
+        }
+    } else {
+        self.same(op, l, r)?
+    }
+    if self.unknowns.is_integer(l) {
+        return Ok(self.resolve(l))
+    }
+    let ty = self.unknowns.concrete(l)
+    match ty {
+        .Var(_) => Err("cannot tell the type of the operands: add a type"),
+        _ if op is .BitAnd | .BitOr | .BitXor | .ShiftLeft | .ShiftRight => Err("{op.shown()} works on integers, not {self.shown(ty)}"),
+        .Float => Ok(ty),
+        .List(_) if op == .Add && self.is_affine(ty) => Err("cannot use + on {self.shown(ty)}, which would copy its resources: push them one by one"),
+        .Str | .List(_) | .Bytes if op == .Add => Ok(ty),
+        _ => Err("cannot use {op.shown()} on {self.shown(ty)}"),
+    }
+}
+
+// `?`.
+
+fn Checker.try_type(self, inner: Expr, note: Note) -> Result<Ty, Str> {
+    let ty = self.expr(inner)?
+    self.consume(inner, ty)?
+    let part = match self.resolve(ty) { .Named { args, .. } if args.len() > 0 => args[0], other => other }
+    if self.has_part(whole: ty, part) == .Some {
+        note.nests = true
+    }
+    self.leaves()
+    let known = self.unknowns.concrete(ty)
+    let Some(f) = self.functions.last() else {
+        return self.try_at_top(known)
+    }
+    match known {
+        .Named { name: "Option", args } => {
+            if !self.unify(f.ret, option(self.unknowns.fresh())) {
+                return Err("? on an Option returns None, but this function returns {self.shown(f.ret)}")
+            }
+            Ok(args[0])
+        }
+        .Named { name: "Result", args } => {
+            if !self.unify(f.ret, result(ok: self.unknowns.fresh(), err: args[1])) {
+                return Err("? on a {self.shown(ty)} returns its Err, but this function returns {self.shown(f.ret)}")
+            }
+            Ok(args[0])
+        }
+        .Var(_) => Err("cannot tell the type of this, for its ?: add a type"),
+        _ => Err("? works on an Option or a Result, not a {self.shown(known)}"),
+    }
+}
+
+/// `?` outside functions, on a value of type `ty`: in a module's code or in a test, where an Err
+/// fails it.
+fn Checker.try_at_top(self, ty: Ty) -> Result<Ty, Str> {
+    if !self.top_fails && !self.in_test {
+        return Err("? returns early, so it works only inside a function")
+    }
+    match ty {
+        .Named { name: "Result", args } if self.unify(args[1], .Str) => Ok(args[0]),
+        .Var(_) => Err("cannot tell the type of this, for its ?: add a type"),
+        _ => {
+            let (place, fails) = if self.in_test { ("a test", "test") } else { ("the top-level code", "start") }
+            Err("? in {place} works on a Result whose Err is a Str, which fails the {fails} with its message, not a {self.shown(ty)}")
+        }
+    }
+}

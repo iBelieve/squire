@@ -2,8 +2,13 @@
 // the parser (parser.sq) and packages (package.sq). The rest (lang/src) calls it as a component:
 // see lang/src/front.rs, and tools/seed.sh for how it is compiled when there
 // is no compiler yet.
+use @/checking/Refusal as Refused
+use @/checking/Session
+use @/checking/World as KnownWorld
+use @/fakes/Import as KnownImport
+use @/fakes/ImportParam as KnownParam
 use @/lexer/lex as lex_source
-use @/lexer/SyntaxError as Refused
+use @/lexer/SyntaxError as Misread
 use @/package/Library as KnownLibrary
 use @/package/Package as KnownPackage
 use @/package/Problem as Wrong
@@ -103,6 +108,105 @@ provide Syntax {
         writer.program(files.program(Set.from(world.iter()), tests).map_err(all)?)
         Ok(finished(writer))
     }
+
+    /// Why code does not check.
+    record Refusal {
+        problems: List<Problem>,
+        /// Where it calls `todo()`, which marks code not written yet.
+        todos: List<Place>,
+        /// Whether the source just stopped too soon: more lines could finish it.
+        incomplete: Bool,
+    }
+
+    record Place { line: U32, col: U32 }
+
+    /// What a file that is a component imports.
+    record World {
+        /// The code made for its imports, if that is checked with the file's: they use
+        /// each other's types. And the number of its first line.
+        preamble: Str,
+        line: U32,
+        /// Whether each import waits.
+        waits: List<Bool>,
+        /// The functions of interfaces that may be missing.
+        optional: List<OptionalImport>,
+        imports: List<Import>,
+    }
+
+    /// A function of an interface that may be missing, and whether that has to be there
+    /// to call it, or to be missing.
+    record OptionalImport { name: Str, interface_name: Str, when_there: Bool }
+
+    /// A function that a world imports, as calls of it go.
+    record Import { name: Str, params: List<ImportParam>, is_async: Bool }
+
+    record ImportParam {
+        name: Str,
+        /// Whether a call has to name it.
+        is_named: Bool,
+        /// What it is if a call leaves it out, if one can: a constant, as code.
+        default: Option<Str>,
+        /// Whether a call can swap it with those beside it.
+        is_symmetric: Bool,
+    }
+
+    /// Checks one input after another, each with what those before it define: the
+    /// prelude first. A checked input is written as lang/parser/wire_checked.sq says.
+    class Checker { session: Session }
+
+    fn Checker.new() -> Checker { Checker { session: Session.new() } }
+
+    /// Parse and check code that is no file, whose first line is number `line`. If it is
+    /// the code made for a world's imports, `waits` says whether each of them waits.
+    fn Checker.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> Result<Encoded, Refusal> {
+        Ok(finished(self.session.code(source, line, waits).map_err(refused)?))
+    }
+
+    /// Read a program's files, to check them next. Gives what `program` does after its
+    /// code. `reader` is lang/src/sqd.sq.
+    fn Checker.read(self, sources: Sources, world: List<Str>, tests: Bool, reader: Str) -> Result<Encoded, List<Problem>> {
+        let read = self.session.read(known(sources), Set.from(world.iter()), tests, reader)
+        Ok(finished(read.map_err(fn(all) { all.iter().map(told).to_list() })?))
+    }
+
+    /// Check them, for all that is wrong with them or only the first thing found.
+    fn Checker.files(self, world: Option<World>, wants_all: Bool) -> Result<Encoded, Refusal> {
+        let of = match world { Some(given) => Some(known_world(given)), None => None }
+        Ok(finished(self.session.files(of, wants_all).map_err(refused)?))
+    }
+
+    /// Another that knows what this one does: what each is given from then on, only that
+    /// one knows.
+    fn Checker.fork(self) -> Checker { Checker { session: self.session.fork() } }
+
+    /// Forget what the last input defined.
+    fn Checker.undo(self) { self.session.undo() }
+
+    /// The type of the expression `source`, without running it.
+    fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source).map_err(told) }
+}
+
+fn known_world(world: World) -> KnownWorld {
+    KnownWorld {
+        preamble: world.preamble,
+        line: world.line,
+        waits: world.waits,
+        optional: world.optional.iter().map(fn(one) { (one.name, one.interface_name, one.when_there) }).to_list(),
+        imports: world.imports.iter().map(fn(f) {
+            let params = f.params.iter().map(fn(p) {
+                KnownParam { name: p.name, is_named: p.is_named, default: p.default, is_symmetric: p.is_symmetric }
+            }).to_list()
+            KnownImport { name: f.name, params, is_async: f.is_async }
+        }).to_list(),
+    }
+}
+
+fn refused(e: Refused) -> Refusal {
+    Refusal {
+        problems: e.problems.iter().map(told).to_list(),
+        todos: e.todos.iter().map(fn(at) { Place { line: at.line, col: at.col } }).to_list(),
+        incomplete: e.incomplete,
+    }
 }
 
 fn known(sources: Sources) -> KnownSources {
@@ -122,8 +226,7 @@ fn told(e: Wrong) -> Problem {
     Problem { line: e.at.line, col: e.at.col, message: e.message, is_syntax: e.is_syntax }
 }
 
-
-fn sent(e: Refused) -> SyntaxError {
+fn sent(e: Misread) -> SyntaxError {
     SyntaxError { line: e.at.line, col: e.at.col, message: e.message, incomplete: e.incomplete }
 }
 
@@ -167,5 +270,78 @@ test "a program is sent as what it is, and then as its code" {
     match Syntax.outline(wrong) {
         Ok(_) => assert(false, "it is in no package"),
         Err(e) => assert_eq((e.line, e.is_syntax), (2, false)),
+    }
+}
+
+/// A checker that knows a little.
+fn begun() -> Result<Checker, Str> {
+    let checker = Checker.new()
+    let source = "enum Option<T> {{ None, Some(T) }}\nenum Result<T, E> {{ Ok(T), Err(E) }}\nrecord P {{ n: Int }}\nfn P.new(n: Int, _by: Int = 2) -> P {{ P {{ n }} }}\nfn P.more(self) -> Int {{ self.n + 1 }}"
+    let _ = checker.code(source, 1, None).map_err(why)?
+    Ok(checker)
+}
+
+fn why(e: Refusal) -> Str { e.problems.iter().map(fn(p) { "{p.line}:{p.col}: {p.message}" }).to_list().join("; ") }
+
+test "checked code is sent with what the checker found out" {
+    let checker = begun()?
+    let one = checker.code("1", 1, None).map_err(why)?
+    // It took no method away, and defines no global, type or impl. Its one statement, of
+    // file 0, is as `Syntax.parse` sends it, but its expression has a note after its
+    // place: it has a type, an integer's, the eighth. It shows an Int, and has no todo().
+    assert_eq(one.numbers, [[0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 2, 7, 2, 0, 1, 0, 1, 1, 0, 0]])
+    assert_eq(one.texts, ["Int"])
+    // A call says what it runs, a static function (3), and what it leaves out: one
+    // argument, the second, which is a 2.
+    let call = checker.code("P.new(3)", 1, None).map_err(why)?
+    let numbers = call.numbers[0]
+    assert_eq((call.texts, numbers[47..59]), (["P", "new", "P.new"], [3, 2, 1, 1, 1, 3, 1, 2, 7, 2, 0, 2]))
+    let cases = [
+        ("P {{ n: 1 }}.more()", ["P", "n", "more", "P.more", "Int"]),
+        ("trait T {{ fn t(self) -> Int }}; impl T for P {{ fn t(self) -> Int {{ 1 }} }}; fn g<A: T>(a: A) -> Int {{ a.t() }}", ["P.t", "P", "T", "g", "A", "T for P", "T.t", "Self", "self", "Int", "a", "t", "trait T", "impl T for P", "fn<A: T>(A) -> Int"]),
+        ("while true {{}}; let x: Option<U8> = None", ["x", "Option", "U8", "None", "_", "Option<U8>"]),
+    ]
+    for (source, texts) in cases {
+        assert_eq((source, checker.code(source, 1, None).map_err(why)?.texts), (source, texts))
+    }
+    // It knows x until that is undone.
+    assert_eq(checker.type_of("x").map_err(fn(e) { e.message }), Ok("Option<U8>"))
+    let other = checker.fork()
+    checker.undo()
+    assert_eq(checker.type_of("x").map_err(fn(e) { e.message }), Err("x is not defined"))
+    assert_eq(other.type_of("x").map_err(fn(e) { e.message }), Ok("Option<U8>"))
+}
+
+test "a program is read, and then checked with its world" {
+    let checker = begun()?
+    let file = Source { path: "a.sq", package: 0, module: "", line: 1, text: "use a:b/C\nfn x() -> Int {{ await C.f(1) }}\n" }
+    let sources = Sources { files: [file], packages: [], library: false }
+    let read = fn(tests: Bool) { checker.read(sources, ["C"], tests, "").map_err(fn(all) { all[0].message }) }
+    // It has no fakes, and passes nothing on.
+    assert_eq(read(true)?.numbers, [[0, 0, 0]])
+    let param = ImportParam { name: "n", is_named: false, default: None, is_symmetric: false }
+    let world = World {
+        preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ await __host(0, 0, n) }}",
+        line: 100,
+        waits: [true],
+        optional: [OptionalImport { name: "C.g", interface_name: "C", when_there: true }],
+        imports: [Import { name: "C.f", params: [param], is_async: true }],
+    }
+    let checked = checker.files(Some(world), true).map_err(why)?
+    assert(checked.texts.contains("fn(Int) -> Int, suspends"), "{checked.texts}")
+    checker.undo()
+    let _ = read(false)?
+    match checker.files(None, true) {
+        Ok(_) => assert(false, "nothing defines C"),
+        Err(e) => assert_eq((why(e), e.todos.len(), e.incomplete), ("2:23: C is not defined", 0, false)),
+    }
+    match checker.code("todo(1", 1, None) {
+        Ok(_) => assert(false, "it stops too soon"),
+        Err(e) => assert_eq((e.problems[0].is_syntax, e.incomplete), (true, true)),
+    }
+    let wrong = Sources { files: [Source { text: "use x/y\n", ..file }], packages: [], library: false }
+    match checker.read(wrong, [], false, "") {
+        Ok(_) => assert(false, "it is in no package"),
+        Err(all) => assert_eq(all.len(), 1),
     }
 }

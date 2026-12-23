@@ -109,17 +109,18 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind, WHY_MISSING};
+use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
+use crate::front::{self, Refusal};
 use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
 use crate::lexer::Pos;
-use crate::package::{Faked, Read, Source, Wrong};
+use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
-use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -158,6 +159,34 @@ pub struct Descriptor {
     /// The streams its imports and exports pass ([`AbiType::Stream`]), by
     /// the type of error each can end with.
     pub streams: Vec<Option<AbiType>>,
+    /// Its file, if it is checked already.
+    pub(crate) known: Known,
+}
+
+/// A file that [`suspends`] checked, for the [`check_world`] that follows:
+/// checking is most of what a build takes.
+#[derive(Clone, Default)]
+pub(crate) struct Known(Rc<RefCell<Option<(Source, Checked)>>>);
+
+impl Known {
+    /// The file, if it is `source`. Only once, as its checker can change.
+    fn take(&self, source: &Source) -> Option<Checked> {
+        let known = self.0.borrow_mut().take_if(|known| known.0 == *source)?;
+        Some(known.1)
+    }
+}
+
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Known")
+    }
+}
+
+/// It says nothing about a world that its source does not.
+impl PartialEq for Known {
+    fn eq(&self, _: &Known) -> bool {
+        true
+    }
 }
 
 /// What the code generated for a kind of stream ([`Descriptor::preamble`])
@@ -981,12 +1010,9 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
         (!taken).then_some(says)
     }
 
-    /// The functions of interfaces the file can do without, each with its
-    /// interface, and whether that has to be there to call it (or missing,
-    /// for `why_missing`). A resource's methods need no provider: whoever has
-    /// the resource got it from one.
-    fn optional_functions(&self) -> BTreeMap<Rc<str>, (Rc<str>, bool)> {
-        let functions = self.imports.iter().filter_map(|f| {
+    /// What the checker has to know of the world, but for the code made for it.
+    fn checked_world(&self) -> front::World {
+        let optional = self.imports.iter().filter_map(|f| {
             let there = match f.kind {
                 FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
                 FuncKind::Link if f.name == WHY_MISSING => false,
@@ -994,9 +1020,26 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             };
             let interface = f.interface.as_ref()?;
             let optional = self.optional.iter().any(|(name, _)| name == interface);
-            optional.then(|| (self.import_name(f).into(), (type_name(interface).into(), there)))
+            optional.then(|| (self.import_name(f), type_name(interface), there))
         });
-        functions.collect()
+        let param = |f: &Func, at: usize| front::ImportParam {
+            name: f.names[at].clone(),
+            is_named: f.is_named(at),
+            default: f.notes.default_of(&f.names[at]).map(String::from),
+            is_symmetric: f.notes.symmetric.contains(&f.names[at]),
+        };
+        let imports = self.imports.iter().map(|f| front::Import {
+            name: self.import_name(f),
+            params: (0..f.names.len()).map(|at| param(f, at)).collect(),
+            is_async: f.is_async,
+        });
+        front::World {
+            preamble: String::new(),
+            line: IMPORTS_LINE,
+            waits: self.host_waits(),
+            optional: optional.collect(),
+            imports: imports.collect(),
+        }
     }
 
     /// Whether one of `fakes` stands in for the import `func`. With a
@@ -1413,13 +1456,31 @@ pub fn console(desc: &Descriptor) -> Option<usize> {
 /// A world's file, checked: the prelude, the code for the world's
 /// imports ([`Descriptor::preamble`]) and the file, to run in this order.
 pub struct Checked {
+    pub checker: Checker,
     pub blocks: Vec<Block>,
+    pub read: Read,
 }
 
-/// Parse and check `desc`'s file with `checker`, and check that it
-/// defines every export with the type the world gives it.
-pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
-    check_world_in(desc, checker, false).map_err(Found::text)
+/// Parse and check `desc`'s file, and check that it defines every export with the
+/// type the world gives it.
+pub fn check_world(desc: &Descriptor) -> Result<Checked, String> {
+    let checked = match desc.known.take(&desc.source) {
+        Some(checked) => checked,
+        None => check_file(desc)?,
+    };
+    check_exports(desc, &checked.checker).map_err(Found::text)?;
+    Ok(checked)
+}
+
+/// Parse and check `desc`'s file, whatever the world exports.
+fn check_file(desc: &Descriptor) -> Result<Checked, String> {
+    let (mut checker, prelude) = Checker::new();
+    let (blocks, read) = check_file_in(desc, &mut checker, false).map_err(Found::text)?;
+    Ok(Checked {
+        checker,
+        blocks: std::iter::once(prelude.block).chain(blocks).collect(),
+        read,
+    })
 }
 
 /// Every error in `desc`'s file, for `squire check`: a syntax error alone,
@@ -1441,22 +1502,31 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// A file with fakes is checked twice: as it builds, and if that has no
 /// errors, as its tests run.
 pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
-    // The `todo()`s, placed in the file as the person sees it.
-    let read = desc
-        .source
-        .read(&desc.world_names())
-        .map_err(Wrong::diagnostics)?;
-    let mut checker = Checker::default();
-    let checked = check_world_in(desc, &mut checker, true);
+    // What is known has no errors, whether or not all of them were asked for.
+    let (checker, checked) = match desc.known.take(&desc.source) {
+        Some(Checked {
+            checker,
+            mut blocks,
+            read,
+        }) => {
+            let exports = check_exports(desc, &checker);
+            (checker, exports.map(|()| (blocks.split_off(1), read)))
+        }
+        None => {
+            let (mut checker, _) = Checker::new();
+            let checked = check_world_in(desc, &mut checker, true);
+            (checker, checked)
+        }
+    };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok(mut checked) => {
-            let program = checked.blocks.pop().expect("the file's own code");
+        Ok((mut blocks, read)) => {
+            let program = blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
             let mut todos = todos();
             // Without its fakes and the tests that use them, the code is
             // what a build takes. With them, it has to check too.
-            if read.has_fakes && read.fakes.is_empty() {
+            if read.faked.has_fakes && read.faked.fakes.is_empty() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),
                     ..desc.clone()
@@ -1471,6 +1541,7 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
             });
         }
         Err(Found::All(diagnostics)) => diagnostics,
+        Err(Found::Unread(diagnostics)) => return Err(diagnostics),
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
             vec![Diagnostic::new(
@@ -1491,6 +1562,9 @@ enum Found {
     Message(String),
     /// When checking for every error: the file's own errors.
     All(Vec<Diagnostic>),
+    /// The same, if there is nothing to check yet: a syntax error, or how its files
+    /// fit together.
+    Unread(Vec<Diagnostic>),
 }
 
 impl Found {
@@ -1498,13 +1572,20 @@ impl Found {
     fn text(self) -> String {
         match self {
             Found::Message(message) => message,
-            Found::All(diagnostics) => diagnostics[0].message.clone(),
+            Found::All(diagnostics) | Found::Unread(diagnostics) => diagnostics[0].message.clone(),
         }
     }
 }
 
-fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Checked, Found> {
-    let blocks = check_file_in(desc, checker, all)?;
+fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
+    let checked = check_file_in(desc, checker, all)?;
+    check_exports(desc, checker)?;
+    Ok(checked)
+}
+
+/// Fail unless `desc`'s file, which `checker` checked, defines every export with the
+/// type the world gives it.
+fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
     for (_, name) in desc.exported_resources() {
         let ok = checker.type_info(name).is_some_and(|info| info.class);
         if !ok {
@@ -1516,13 +1597,18 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     for func in &desc.exports {
         let name = desc.export_name(func);
         let is_static = desc.export_is_static(func);
-        let requires = checker.globals().get(&*name).and_then(|g| g.requires.first());
+        let requires = checker.defs.function(&name).and_then(|def| def.requires.first());
         if let Some(interface) = requires {
             return Err(Found::Message(format!(
-                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {} {{ ... }}",
+                interface.node
             )));
         }
-        if checker.globals().get(&*name).is_some_and(|g| g.checks_caller) {
+        if checker
+            .defs
+            .function(&name)
+            .is_some_and(|def| def.checks_caller())
+        {
             return Err(Found::Message(format!(
                 "type error: the world exports {name}, which any component can call, so it cannot have requires: check inside it, and give an Err or a None"
             )));
@@ -1552,7 +1638,7 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
             ),
         }));
     }
-    Ok(Checked { blocks })
+    Ok(())
 }
 
 /// How a function is not what the world says it is.
@@ -1579,7 +1665,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     let defined = checker.globals().get(name);
     let fits = defined.filter(|g| {
         g.kind == Kind::Fn
-            && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
+            && g.scheme.ty.erased() == want.ty.erased()
             && g.scheme.params.is_empty()
             && g.static_fn == is_static
     });
@@ -1587,6 +1673,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
         let found = defined.map_or(String::new(), |g| format!(", not {}", g.scheme));
         return Some(Misfit::Type { want, found });
     };
+    let code = checker.defs.function(name).expect("a function has code");
     // What the world moves in, the function takes (`own`); what it lends, it
     // borrows. What gives a Stream may keep plain values to write it from:
     // the world passes copies.
@@ -1594,7 +1681,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     for (i, param) in func.params.iter().enumerate() {
         let is_borrow = matches!(param, AbiType::Borrow(_));
         let moves = !is_borrow && checker.affine(&desc.squire_type(param));
-        match (moves, global.owns.get(i).copied().unwrap_or(false)) {
+        match (moves, code.params.get(i).is_some_and(|p| p.own)) {
             (true, false) => return Some(Misfit::Lends(i + 1)),
             (false, true) if is_borrow || !gives_stream => return Some(Misfit::Owns(i + 1)),
             _ => {}
@@ -1605,7 +1692,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     let own = func.interface.as_deref().map(type_name);
     if !own.is_some_and(|own| desc.contracts.contains(&own)) {
         let names = func.names.iter().enumerate().filter(|(_, n)| *n != "self");
-        for (slot, (at, wanted)) in global.slots.iter().flat_map(|s| s.iter()).zip(names) {
+        for (slot, (at, wanted)) in code.params.iter().filter(|p| &*p.name != "self").zip(names) {
             if func.is_named(at) && !same_param(wanted, &slot.name) {
                 let (wanted, found) = (wanted.clone(), slot.name.to_string());
                 return Some(Misfit::Named { wanted, found });
@@ -1709,87 +1796,11 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                 }
                 Misfit::Owns(n) => format!("the interface lends {name} its parameter {n}: it cannot be own"),
                 Misfit::Named { .. } | Misfit::Default { .. } => {
-                    unreachable!("named_as_faked made them alike")
+                    unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
             },
         ));
-    }
-    wrong
-}
-
-/// Give `def`, which stands in for the world's function `func`, what calls
-/// of that go by: its defaults, and which parameters it treats alike. Fail
-/// if it has others of its own, or other names.
-fn named_as_faked(def: &mut FnDef, func: &Func) -> Result<(), String> {
-    let name = def.name.as_deref().unwrap_or_default();
-    if def.params.len() != func.names.len() {
-        // Its type is not the world's either, which is what to say.
-        return Ok(());
-    }
-    let own = def.params.iter().find(|p| p.default.is_some()).map(|p| &p.name);
-    if let Some(own) = own.or(def.symmetric.first()) {
-        return Err(format!(
-            "{name} takes its arguments as the interface says: leave out what it says of {own}"
-        ));
-    }
-    for (at, (param, wanted)) in def.params.iter().zip(&func.names).enumerate() {
-        if func.is_named(at) && !same_param(wanted, &param.name) {
-            return Err(format!(
-                "the interface has {name} with {wanted} where its fake has {}: calls go by the interface's names, so use them here too",
-                param.name
-            ));
-        }
-    }
-    for (param, wanted) in def.params.iter_mut().zip(&func.names) {
-        if let Some(value) = func.notes.default_of(wanted) {
-            let mut block = parse(value).expect("notes hold constants");
-            if let Some(StmtKind::Expr(value)) = block.stmts.pop().map(|s| s.kind) {
-                param.default = Some(value);
-            }
-        }
-        if func.notes.symmetric.contains(wanted) {
-            def.symmetric.push(param.name.clone());
-        }
-    }
-    Ok(())
-}
-
-/// Have the functions of `fakes` in `file` take their arguments as those
-/// they stand in for ([`named_as_faked`]), and those for async ones let other
-/// tasks run first, as a call to another component does. The others
-/// cannot wait: also every place where one does, which would otherwise show
-/// as an error of the code that calls it.
-fn fit_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, String)> {
-    let mut wrong = Vec::new();
-    for stmt in &mut file.stmts {
-        let StmtKind::Fn(def) = &mut stmt.kind else {
-            continue;
-        };
-        let name = def.name.clone().expect("a statement's function has a name");
-        let faked = fakes.iter().any(|f| f.fns.iter().any(|(n, _)| *n == name));
-        let Some(func) = desc.imports.iter().find(|f| *desc.import_name(f) == *name) else {
-            continue;
-        };
-        if faked {
-            let def = Rc::get_mut(def).expect("just parsed");
-            if let Err(why) = named_as_faked(def, func) {
-                wrong.push((stmt.pos, why));
-            }
-        }
-        if faked && func.is_async {
-            let wait = parse("await yield_now()").expect("it parses").stmts;
-            let def = Rc::get_mut(def).expect("just parsed");
-            def.body.stmts.splice(0..0, wait);
-        } else if faked {
-            let mut waits = false;
-            crate::ast::walk(&def.body, false, &mut |node, _| {
-                waits |= matches!(node, Node::Expr(Expr::Await(_)));
-            });
-            if waits {
-                wrong.push((stmt.pos, cannot_wait(&name)));
-            }
-        }
     }
     wrong
 }
@@ -1802,128 +1813,83 @@ fn cannot_wait(name: &str) -> String {
 }
 
 /// Which of the functions of these global names (`Todos.add`) can
-/// suspend, once `desc`'s file is checked (its exports are not).
+/// suspend, once `desc`'s file is checked (its exports are not). `desc`
+/// has it as [`Known`] then.
 pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
-    let mut checker = Checker::default();
-    check_file(desc, &mut checker)?;
-    Ok(names
-        .iter()
-        .map(|name| {
-            checker
-                .globals()
-                .get(name.as_str())
-                .is_some_and(|g| g.scheme.suspends())
-        })
-        .collect())
+    let checked = check_file(desc)?;
+    let globals = checked.checker.globals();
+    let suspending = |name: &String| globals.get(name.as_str()).is_some_and(|g| g.scheme.suspends());
+    let found = names.iter().map(suspending).collect();
+    desc.known.0.replace(Some((desc.source.clone(), checked)));
+    Ok(found)
 }
 
-/// Parse and check the prelude, the code for `desc`'s imports and its
-/// file, with `checker`.
-fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, String> {
-    check_file_in(desc, checker, false).map_err(Found::text)
-}
-
-/// [`check_file`], and with `all`, every error in the file itself.
-fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
-    let Read {
-        header,
-        block: mut file,
-        mut private,
-        fakes,
-        ..
-    } = desc.source.read(&desc.world_names()).map_err(|wrong| match all {
-        true => Found::All(wrong.diagnostics()),
+/// Parse and check the code for `desc`'s imports and its file, with `checker`,
+/// which knows the prelude: with `all`, for every error in the file itself.
+fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
+    let read = (desc.source.read_for(checker, &desc.world_names())).map_err(|wrong| match all {
+        true => Found::Unread(wrong.diagnostics()),
         false => Found::Message(wrong.message()),
     })?;
-    if header == Header::Program {
+    if read.header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     // Errors with places of their own, every one or the first.
-    let errors = |mut wrong: Vec<(Pos, String)>| {
-        wrong.sort_by_key(|(pos, _)| *pos);
-        let found = wrong
-            .into_iter()
-            .map(|(pos, message)| Diagnostic::new(DiagKind::Type, pos, message));
-        let found: Vec<Diagnostic> = found.collect();
+    let errors = |mut found: Vec<Diagnostic>| {
+        found.sort_by_key(|d| (d.line, d.col));
         match all {
             _ if found.is_empty() => Ok(()),
             true => Err(Found::All(found)),
             false => Err(Found::Message(found[0].text())),
         }
     };
-    errors(wrong_fakes(desc, &fakes))?;
-    let mut preamble = desc.preamble(&fakes).map_err(Found::Message)?;
-    let mut blocks = Vec::new();
-    let generated = |text: &str, what: &'static str| match parse(text) {
-        Ok(block) => Ok((block, text.to_string(), what)),
-        Err(e) => Err(Found::Message(format!("syntax error in {what}: {e}\n{text}"))),
+    let typed = |wrong: Vec<(Pos, String)>| {
+        let found = wrong.into_iter();
+        errors(
+            found
+                .map(|(pos, message)| Diagnostic::new(DiagKind::Type, pos, message))
+                .collect(),
+        )
     };
-    if !fakes.is_empty() || !desc.streams.is_empty() {
+    let fakes = &read.faked.fakes;
+    typed(wrong_fakes(desc, fakes))?;
+    let preamble = desc.preamble(fakes).map_err(Found::Message)?;
+    let mut world = desc.checked_world();
+    let in_preamble = |e: Refusal, text: &str| {
+        Found::Message(format!(
+            "{} in the code for the world's imports\n{text}",
+            e.message()
+        ))
+    };
+    let first = if fakes.is_empty() && desc.streams.is_empty() {
+        let imports = checker.code(&preamble, 1, Some(&world.waits));
+        imports.map_err(|e| in_preamble(e, &preamble))?.block
+    } else {
         // The imports' code uses types the fakes define, and the fakes'
         // types those of the imports, so they are checked together. And a
         // stream can end with an error of a type the file defines.
-        let imports = crate::parser::parse_at(&preamble, IMPORTS_LINE).map_err(|e| {
-            Found::Message(format!(
-                "syntax error in the code for the world's imports: {e}\n{preamble}"
-            ))
-        })?;
-        file.stmts.splice(0..0, imports.stmts);
-        errors(fit_fakes(desc, &mut file, &fakes))?;
-        preamble.clear();
-    }
-    let parts = [
-        (crate::parser::prelude(), PRELUDE.to_string(), "the prelude"),
-        generated(&preamble, "the code for the world's imports")?,
-        (file, String::new(), ""),
-    ];
-    for (block, text, what) in parts {
-        if what.is_empty() {
-            checker.private = std::mem::take(&mut private);
-            checker.optional = desc.optional_functions();
-            checker.faked = fakes
-                .iter()
-                .flat_map(|f| &f.fns)
-                .map(|(name, _)| name.clone())
-                .collect();
+        world.preamble = preamble;
+        Block { stmts: Vec::new() }
+    };
+    checker.host_async.clone_from(&world.waits);
+    let checked = desc.source.check(checker, Some(&world), all);
+    let file = checked.map_err(|refusal| {
+        // The file has parsed.
+        if refusal.problems.iter().any(|e| e.is_syntax) {
+            return in_preamble(refusal, &world.preamble);
         }
-        checker.host_lines = match what {
-            "" => IMPORTS_LINE..u32::MAX,
-            _ => 0..u32::MAX,
-        };
-        checker.host_async = desc.host_waits();
-        // The file's top-level code runs as the instance starts.
-        checker.top_never = what.is_empty().then(|| {
-            "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls".to_string()
-        });
-        // Its `?` on an Err fails the start.
-        checker.top_fails = what.is_empty();
-        let checked = match what {
-            "" if all => checker
-                .check_program_all(&block)
-                .map_err(|errors| Found::All(errors.iter().map(Diagnostic::type_error).collect())),
-            "" => checker
-                .check_program(&block)
-                .map_err(|e| Found::Message(format!("type error: {e}"))),
-            what => checker
-                .check_program(&block)
-                .map_err(|e| Found::Message(format!("type error in {what}: {e}\n{text}"))),
-        };
-        checker.host_lines = 0..0;
-        checker.top_never = None;
-        checker.top_fails = false;
-        checked?;
-        blocks.push(block);
-    }
-    errors(fake_misfits(desc, checker, &fakes))?;
-    Ok(blocks)
+        let found = refusal.problems.into_iter().map(Diagnostic::from).collect();
+        errors(found).expect_err("something is wrong with it")
+    })?;
+    typed(fake_misfits(desc, checker, fakes))?;
+    Ok((vec![first, file.block], read))
 }
 
 impl Module {
     /// Parse and check `desc`'s file, and check that it defines every
     /// export with the type the world gives it. Nothing runs yet.
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
-        let mut checker = Checker::default();
-        let checked = check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
+        let checked = check_world(desc).map_err(|e| desc.source.locate(e))?;
         let programs = checked.blocks;
         let exports = desc
             .exports
@@ -2039,7 +2005,6 @@ pub fn lent_imported(desc: &Descriptor, func: &Func) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     fn todo_world(source: &str) -> Descriptor {
         let item = AbiType::Named(0);
@@ -2334,23 +2299,23 @@ fn all() -> List<Item> { swap(); list(items) }",
     fn a_block_s_docs_and_resources_are_only_its_own() {
         let exports = |code: &str| {
             let source = Source::from(format!("package a:b@0.1.0\n{code}"));
-            source.read(&HashSet::new()).map_err(Wrong::message)
+            let (mut checker, _) = Checker::new();
+            let read = source.read_for(&mut checker, &HashSet::new());
+            read.map(|read| (checker, source, read)).map_err(|e| e.message())
         };
         // What a class holds is its own, so what is said of it is too, also
         // where a method has the name.
-        let read = exports(
+        let (_, _, read) = exports(
             "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
         )
         .unwrap();
         assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
         // A byte layout's functions are the file's, wherever the record is.
-        let read = exports(
+        let (mut checker, source, _) = exports(
             "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",
         )
         .unwrap();
-        let mut checker = Checker::default();
-        checker.check_program(&crate::parser::prelude()).unwrap();
-        checker.check_program(&read.block).unwrap();
+        assert!(source.check(&mut checker, None, false).is_ok());
         // A use line is no code that uses a contract's resource.
         exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
             .unwrap();

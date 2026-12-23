@@ -1,0 +1,484 @@
+// A whole input: a program, or what someone wrote at the REPL's prompt.
+use @/rules/is_check
+use @/auto_traits/{Generics, auto_named}
+use @/changes/Input
+use @/checker/{Checker, User, earliest}
+use @/effects/Provisional
+use @/flow/{Interfaces, NOTHING_KNOWN}
+use @/known/{Global, TypeInfo}
+use @/lexer/Pos
+use @/package/Problem
+use @/scope/Moves
+use @/tree/{Expr, Function, ImplDef, Stmt, StmtKind, TraitDef}
+use @/types/{Scheme, Ty}
+use @/unknowns/Unknowns
+use @/walk/calls
+use @/lists_handed/NO_SNAPSHOTS
+
+/// What a top-level statement gave, for the REPL to show.
+pub enum Shown {
+    Nothing,
+    /// An expression's value has this type.
+    Value(Str),
+    /// These globals were defined, with these types.
+    Defined(List<(Str, Str)>),
+    /// Something else to say: `record Point`.
+    Note(Str),
+    /// A test, by its name: it runs at once.
+    Test(Str),
+}
+
+/// What it gave, with types that may not be solved yet.
+enum Gave {
+    Value(Ty),
+    Globals(List<Str>),
+    Told(Shown),
+}
+
+/// An input that is right, and what each of its statements shows.
+pub record Checked { input: Input, shown: List<Shown> }
+
+/// Check a whole input. Its globals are
+/// defined then. If it is wrong, nothing changes, and it gives what is wrong: the
+/// first found, or, if `wants_all`, all of it by place. A top-level statement (a
+/// function, say) that is wrong is skipped then, and the next is checked.
+///
+/// The checks over the whole input (which calls need `await`, integer literals that
+/// fit no type, traits, Iters that call themselves) run only once no statement is
+/// wrong: a skipped one leaves them too little to go on, and they would find what
+/// only follows from it.
+pub fn Checker.check(self, program: List<Stmt>, wants_all: Bool) -> Result<Checked, List<Problem>> {
+    self.start_input(program)
+    let input = Input.new(program, self)
+    let found: Wrong = Wrong { all: [] }
+    let result = self.whole_input(input, if wants_all { Some(found) } else { None })
+    self.in_prelude = false
+    match result {
+        Ok(gave) => Ok(Checked { input, shown: gave.iter().map(fn(one) { self.shows(one) }).to_list() }),
+        Err(message) => {
+            input.undo(self)
+            if found.all.len() == 0 {
+                found.all.push((self.at, message))
+            }
+            Err(one_a_place(by_place(found.all)).iter().map(fn(one) { Problem { at: one.0, message: one.1, is_syntax: false } }).to_list())
+        }
+    }
+}
+
+/// What is wrong with the statements so far, where all of it is wanted.
+class Wrong { var all: List<(Pos, Str)> }
+
+/// They in the order of the program; those at one place as they were found.
+fn by_place(problems: List<(Pos, Str)>) -> List<(Pos, Str)> {
+    var sorted: List<(Pos, Str)> = []
+    for one in problems {
+        let later = (0..sorted.len()).iter().find(fn(i) { one.0.is_before(sorted[i].0) })
+        sorted.insert(later.unwrap_or(sorted.len()), one)
+    }
+    list(sorted)
+}
+
+/// The first of those at each place: a type's `where` is the code of two functions.
+fn one_a_place(problems: List<(Pos, Str)>) -> List<(Pos, Str)> {
+    var kept: List<(Pos, Str)> = []
+    for (at, message) in problems {
+        if !kept.iter().any(fn(one) { one.0 == at }) {
+            kept.push((at, message))
+        }
+    }
+    kept
+}
+
+/// Forget the last input, before `program` is checked.
+fn Checker.start_input(self, program: List<Stmt>) {
+    self.in_prelude = self.known.types.len() == 0
+    self.unknowns = Unknowns.new()
+    self.top_node = self.unknowns.effects.fresh()
+    if let Some(why) = self.top_never {
+        self.unknowns.effects.pin_never(self.top_node, why)
+    }
+    self.trait_methods = []
+    self.literals = []
+    self.negated = []
+    self.unknown_results = []
+    self.sites = []
+    self.awaits = []
+    self.todos = []
+    self.todo_types = []
+    self.removed = Set()
+    self.user = .Now
+    self.at = match program.get(0) { Some(stmt) => stmt.at, None => Pos { line: 1, col: 1 } }
+    self.forget_input()
+}
+
+/// Check the statements, then what only all of them together show.
+fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, Str> {
+    let gave = self.top(input, found)?
+    if let Some(wrong) = found {
+        if wrong.all.len() > 0 {
+            return Err("")
+        }
+    }
+    self.settle_literals()?
+    self.solve_effects()?
+    self.iters_do_not_recurse(input.program)?
+    self.check_awaits()?
+    self.check_given(input.program)?
+    self.lets_are_set(input)?
+    self.commit(input)?
+    Ok(gave)
+}
+
+fn Checker.top(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, Str> {
+    self.hoist(input.program)?
+    var gave: List<Gave> = []
+    for (i, stmt) in input.program.iter().enumerate() {
+        match self.top_stmt(input, i, stmt, found) {
+            Ok(one) => gave.push(one),
+            Err(message) => {
+                let Some(wrong) = found else { return Err(message) }
+                wrong.all.push((self.at, message))
+                // What was found in it before this (a nested function's unused local, say) stands too.
+                self.strict_in(wrong)
+                self.skip(stmt.kind)
+            }
+        }
+    }
+    self.user = .Now
+    if let Some(wrong) = found {
+        if wrong.all.len() > 0 {
+            return Ok(list(gave))
+        }
+    }
+    self.check_needs()?
+    self.types_keep_their_keys()?
+    Ok(list(gave))
+}
+
+fn Checker.strict_in(self, wrong: Wrong) {
+    for one in replace(self.strict, []) {
+        wrong.all.push(one)
+    }
+}
+
+/// Whose the code of a top-level statement is.
+fn StmtKind.user(self) -> User {
+    match self {
+        .Let { .. } | .Fn(_) | .Unpack { .. } => match self.defined().get(0) { Some(name) => .Global(name), None => .Stored },
+        .Trait(def) => .Trait(def.name.means),
+        _ => .Stored,
+    }
+}
+
+/// Check the statement, the `i`th of the program.
+fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>) -> Result<Gave, Str> {
+    self.at = stmt.at
+    self.uses = Set()
+    self.reads = Set()
+    self.user = stmt.kind.user()
+    let gave = self.top_kind(input, i, stmt)?
+    self.check_instances()?
+    if let Some(wrong) = found {
+        self.strict_in(wrong)
+    } else if let Some((at, message)) = earliest(replace(self.strict, [])) {
+        self.at = at
+        return Err(message)
+    }
+    Ok(gave)
+}
+
+fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str> {
+    match stmt.kind {
+        .Let { .. } | .Fn(_) | .Unpack { .. } => {
+            let _ = self.stmt(stmt.kind)?
+            let names = stmt.kind.defined()
+            // Each global it defines uses what the statement does.
+            for name in names {
+                if let Some(global) = self.known.globals.get(name) {
+                    global.uses = self.uses.copy()
+                }
+                input.note_uses(self.uses, i, user: name)
+            }
+            if !(stmt.kind is .Fn(_)) {
+                input.set_from.insert(i, self.reads.union(self.uses))
+            }
+            Ok(match stmt.kind { .Fn(def) if is_check(def) => .Told(.Nothing), _ => .Globals(names) })
+        }
+        .Type(def) => {
+            let word = match def.body { .Record(_) => "record", .Class(_) => "class", .Resource(_) => "resource", .Enum(_) => "enum", .Refined(_) => "type" }
+            let params = def.generics.iter().map(fn(g) { g.name }).to_list().join(", ")
+            Ok(.Told(.Note("{word} {def.name.means}{if params == "" { "" } else { "<{params}>" }}")))
+        }
+        .Trait(def) => {
+            self.trait_defaults(def)?
+            let title = "trait {def.name.means}"
+            input.note_uses(self.uses, i, user: title)
+            if let Some(info) = self.known.traits.get(def.name.means) {
+                info.uses = self.uses.copy()
+            }
+            Ok(.Told(.Note(title)))
+        }
+        .Impl(def) => {
+            self.impl_bodies(input, i, def)?
+            Ok(.Told(.Note("impl {def.title()}")))
+        }
+        // It keeps nothing, so what it uses may change after it.
+        .Test { name, at, body } => {
+            self.at = at
+            self.test(body)?
+            Ok(.Told(.Test(name)))
+        }
+        .Expr(expr) => {
+            let ty = self.expr(expr)?
+            self.pin(input, i, stmt.at)
+            Ok(.Value(ty))
+        }
+        _ => {
+            let _ = self.stmt(stmt.kind)?
+            self.pin(input, i, stmt.at)
+            Ok(.Told(.Nothing))
+        }
+    }
+}
+
+/// An expression or an assignment can store functions anywhere: what those use has
+/// to stay as it is.
+fn Checker.pin(self, input: Input, i: Int, at: Pos) {
+    self.pinned = self.pinned.union(self.uses)
+    input.note_uses(self.uses, i, user: "code stored on line {at.line}")
+}
+
+/// Check a test's body. Like top-level code, but it can suspend even where a
+/// module's top-level code cannot, and its `?` on an `Err` fails it.
+fn Checker.test(self, body: List<Stmt>) -> Result<Nil, Str> {
+    let outer = replace(self.top_node, self.unknowns.effects.fresh())
+    self.in_test = true
+    // A test calls the file's functions as code that has asked does, so it has to
+    // have fakes of what they call.
+    self.available = Interfaces { known: self.optional.values().map(fn(one) { (one.0, true) }).to_list() }
+    let ty = self.block(body)
+    self.available = NOTHING_KNOWN
+    self.in_test = false
+    self.top_node = outer
+    self.value_unused(body, ty?)
+}
+
+/// Go on as if the top-level statement `kind`, which is wrong, were not there. The
+/// globals it defines get a type that fits anything, so that code that uses them is
+/// not wrong only because it is.
+fn Checker.skip(self, kind: StmtKind) {
+    self.forget_statement()
+    if (kind is .Let { .. } | .Unpack { .. }) {
+        for name in kind.defined() {
+            if !self.known.globals.contains_key(name) {
+                // `<T> T`: each use gets a fresh one, so no two can disagree about it.
+                self.known.globals.insert(name, Global.new(Scheme { params: ["T"], bounds: [[]], ty: .Param(0), effects: 0 }, .Let))
+            }
+        }
+    }
+}
+
+/// Check a trait's default methods: as generic functions of `Self`, a type that has
+/// the trait.
+fn Checker.trait_defaults(self, def: TraitDef) -> Result<Nil, Str> {
+    let Some(info) = self.known.traits.get(def.name.means) else { return Ok(nil) }
+    for (method, known) in def.methods.iter().zip(info.methods) {
+        if !known.has_default {
+            continue
+        }
+        self.at = method.def.at
+        let name = "{def.name.means}.{known.name}"
+        // Its effect parameters as nodes, to see what reaches its own.
+        let effects = self.unknowns.effects
+        let params = (0..known.scheme.effects).iter().map(fn(i) { effects.labelled(name, i) }).to_list()
+        let own_node = effects.fresh()
+        let ty = match known.scheme.ty.with_effects(params) {
+            .Fn { params: takes, ret, .. } => Ty.Fn { params: takes, ret, eff: .Node(own_node) },
+            other => other,
+        }
+        effects.define(name, Provisional { params, own_node })
+        self.trait_methods.push(name)
+        self.method_body(method.def, ty)?
+    }
+    Ok(nil)
+}
+
+/// The type with the nodes `params` for its effect parameters.
+fn Ty.with_effects(self, params: List<Int>) -> Ty {
+    self.with(
+        fn(part) { part.with_effects(params) },
+        effect: fn(eff) { match eff { .Params(numbers) if numbers.len() == 1 => .Node(params[numbers[0]]), _ => eff } },
+    )
+}
+
+fn Checker.method_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
+    self.set_generics(def)?
+    self.function(def, ty)?
+    self.clear_generics()
+    Ok(nil)
+}
+
+/// Check an impl's methods' bodies, for their global names.
+fn Checker.impl_bodies(self, input: Input, i: Int, def: ImplDef) -> Result<Nil, Str> {
+    let target = self.impl_target(def)?
+    for method in def.methods {
+        self.at = method.at
+        let name = method.title()
+        let Some(global) = self.known.globals.get(name) else { continue }
+        self.user = .Global(name)
+        self.uses = Set()
+        self.set_generics(method)?
+        self.self_type = Some(target)
+        self.function(method, global.scheme.ty)?
+        self.self_type = None
+        self.clear_generics()
+        self.uses.insert(def.trait_name.means)
+        global.uses = self.uses.copy()
+        input.note_uses(self.uses, i, user: name)
+    }
+    Ok(nil)
+}
+
+/// What a statement shows, once all is checked.
+fn Checker.shows(self, gave: Gave) -> Shown {
+    match gave {
+        .Told(shown) => shown,
+        .Globals(names) => .Defined(names.iter().map(fn(name) { (name, self.known.globals[name].scheme.shown()) }).to_list()),
+        .Value(ty) => {
+            let known = self.unknowns.settled(ty)
+            if known == .Nil { .Nothing } else { .Value(self.shown(known)) }
+        }
+    }
+}
+
+/// The type of an expression, without running it (`:type`).
+pub fn Checker.type_shown(self, expr: Expr) -> Result<Str, Problem> {
+    let program = [Stmt { at: expr.at, end: expr.at.line, kind: .Expr(expr), public: false }]
+    self.start_input(program)
+    let input = Input.new(program, self)
+    let result = self.settled_type(expr)
+    input.undo(self)
+    result.map_err(fn(message) { Problem { at: self.at, message, is_syntax: false } })
+}
+
+fn Checker.settled_type(self, expr: Expr) -> Result<Str, Str> {
+    let ty = self.expr(expr)?
+    self.settle_literals()?
+    Ok(self.shown(ty))
+}
+
+// What only the whole input shows.
+
+/// Fail if a type defined earlier holds a `Map` (or another type that asks `Eq`,
+/// `Hash` or `Ord` of its arguments) whose key this input changed so that it lacks
+/// it.
+fn Checker.types_keep_their_keys(self) -> Result<Nil, Str> {
+    for (name, info) in self.known.types.iter() {
+        for ty in info.body.types() {
+            self.args_have_traits(ty, info).map_err(fn(e) { "{e} ({name} needs it)" })?
+        }
+    }
+    Ok(nil)
+}
+
+/// Fail if a type written in `ty`, which `holder` holds, lacks a built-in trait it
+/// is asked for.
+fn Checker.args_have_traits(self, ty: Ty, holder: TypeInfo) -> Result<Nil, Str> {
+    if let .Named { name, args } = ty {
+        if let Some(info) = self.known.types.get(name) {
+            for (arg, traits) in args.iter().zip(info.bounds) {
+                for one in traits {
+                    if let Some(which) = auto_named(one) {
+                        let _ = which.check(arg, self.known, Generics { names: holder.generics, bounds: holder.bounds })?
+                    }
+                }
+            }
+        }
+    }
+    for part in ty.parts() {
+        self.args_have_traits(part, holder)?
+    }
+    Ok(nil)
+}
+
+/// Fail if a function taking or making an Iter calls itself, directly or through
+/// others: its code is compiled into its callers, so it cannot (not yet).
+fn Checker.iters_do_not_recurse(self, program: List<Stmt>) -> Result<Nil, Str> {
+    var called: Map<Str, List<Str>> = Map()
+    for stmt in program {
+        if let .Fn(def) = stmt.kind {
+            if def.mentions_iter() {
+                called.insert(def.title(), calls(def.body))
+            }
+        }
+    }
+    for stmt in program {
+        let .Fn(def) = stmt.kind else { continue }
+        let start = def.title()
+        if let Some(through) = way_back(called, start) {
+            self.at = def.at
+            let how = if through == start { "" } else { " (through {through})" }
+            return Err("{start} takes or makes an Iter and calls itself{how}, which its code cannot do (not yet): have it take a function to call for each item")
+        }
+    }
+    Ok(nil)
+}
+
+/// The function that `start` reaches by its calls and that calls `start`.
+fn way_back(called: Map<Str, List<Str>>, start: Str) -> Option<Str> {
+    var seen: Set<Str> = Set()
+    var left = [start]
+    while left.len() > 0 {
+        let name = left.pop()
+        for callee in called.get(name).unwrap_or([]) {
+            if callee == start && called.contains_key(start) {
+                return Some(name)
+            }
+            if called.contains_key(callee) && !seen.contains(callee) {
+                seen.insert(callee)
+                left.push(callee)
+            }
+        }
+    }
+    None
+}
+
+/// Forget what checking a top-level statement left behind.
+pub fn Checker.forget_statement(self) {
+    self.scopes = []
+    self.strict = []
+    self.functions = []
+    self.under = []
+    self.top_loops = 0
+    self.moved = Moves.new()
+    self.handed_on = []
+    self.snapshots = NO_SNAPSHOTS
+    self.in_map_at = false
+    self.available = NOTHING_KNOWN
+    self.available_at_start = NOTHING_KNOWN
+    self.relied_on = Set()
+    self.wanted = None
+    self.diverges = false
+    self.lent_moves = []
+    self.unsure_uses = []
+    self.lent_functions = Map()
+    self.last_lent = None
+    self.loops = []
+    self.lent_places = []
+    self.walked = []
+    self.self_type = None
+    self.written = .Unknown
+    self.in_test = false
+    self.making = None
+    self.clear_generics()
+}
+
+/// Forget that, and what to check once the input is.
+pub fn Checker.forget_input(self) {
+    self.forget_statement()
+    self.instances = []
+    self.given = []
+    self.class_args = []
+    self.copies = []
+    self.needs = []
+}

@@ -1,0 +1,463 @@
+// What an input does to those before it. Their code stays as it is, so nothing that
+// it relies on can change, unless it is defined again too.
+use @/checker/{Checker, User, impl_tag}
+use @/known/{Global, Known, Slot, TypeInfo, TypeParam}
+use @/lexer/Pos
+use @/scope/method_parts
+use @/tree/{ImplDef, Stmt, StmtKind}
+use @/types/Scheme
+use @/written/constants_text
+use @/generic/Seen
+use @/known/TraitInfo
+
+/// An input, and what was defined before it.
+pub class Input {
+    program: List<Stmt>,
+    known: Known,
+    pinned: Set<Str>,
+    gives: Map<User, Set<TypeParam>>,
+    /// Where each global is first used by code that keeps it: the statement, and
+    /// whose code that is.
+    var used_at: Map<Str, (Int, Str)>,
+    /// For each `let`, what it reads and what the functions it calls do.
+    var set_from: Map<Int, Set<Str>>,
+    /// The globals, the traits and the impls it defines.
+    var defined: Set<Str>,
+    var traits: Set<Str>,
+    var impls: Set<(Str, Str)>,
+}
+
+/// Another checker that knows what this one does, between inputs.
+pub fn Checker.fork(self) -> Checker {
+    let other = Checker.new()
+    other.known = self.known.copy()
+    other.pinned = self.pinned.copy()
+    other.gives = self.gives.copy()
+    other
+}
+
+fn Known.copy(self) -> Known {
+    Known { globals: self.globals.copy(), types: self.types.copy(), hold_resources: Map(), hold_lists: Map(), traits: self.traits.copy(), impls: self.impls.copy(), owners: self.owners.copy() }
+}
+
+pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
+    Input {
+        program: list(program),
+        known: checker.known.copy(),
+        pinned: checker.pinned.copy(),
+        gives: checker.gives.copy(),
+        used_at: Map(),
+        set_from: Map(),
+        defined: Set(),
+        traits: Set(),
+        impls: Set(),
+    }
+}
+
+/// Put back what was defined before it.
+pub fn Input.undo(self, checker: Checker) {
+    checker.known = self.known
+    checker.pinned = self.pinned.copy()
+    checker.gives = self.gives.copy()
+}
+
+/// Note that the code of `user`, which the `i`th statement defines, uses `names`.
+pub fn Input.note_uses(self, names: Set<Str>, i: Int, user: Str) {
+    for name in names.iter() {
+        if !self.used_at.contains_key(name) {
+            self.used_at.insert(name, (i, user))
+        }
+    }
+}
+
+/// The globals an impl defines: a method of its type for each of its trait's
+/// methods, its own or the trait's default.
+fn Checker.impl_globals(self, def: ImplDef) -> List<Str> {
+    match self.known.traits.get(def.trait_name.means) {
+        Some(info) => info.methods.iter().map(fn(m) { "{def.target.means}.{m.name}" }).to_list(),
+        None => [],
+    }
+}
+
+/// The globals the statement defines.
+fn Checker.globals_of(self, kind: StmtKind) -> List<Str> {
+    match kind { .Impl(def) => self.impl_globals(def), .Type(_) | .Trait(_) => [], _ => kind.defined() }
+}
+
+fn Checker.note_defined(self, input: Input) {
+    for stmt in input.program {
+        for name in self.globals_of(stmt.kind) {
+            input.defined.insert(name)
+        }
+        match stmt.kind {
+            .Trait(def) => input.traits.insert(def.name.means),
+            .Impl(def) => input.impls.insert((def.trait_name.means, def.target.means)),
+            _ => {}
+        }
+    }
+}
+
+/// The statement that defines the global `name`, and its place.
+fn Checker.definition(self, input: Input, name: Str) -> Option<(Int, Stmt)> {
+    input.program.iter().enumerate().find(fn(one) { self.globals_of(one.1.kind).contains(name) })
+}
+
+/// Fail if a module's `let` calls a function, itself or through others, that reads a
+/// `let` or `var` which is set after it.
+pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
+    var places: Map<Str, Int> = Map()
+    for i in input.set_from.keys() {
+        for name in input.program[i].kind.defined() {
+            places.insert(name, i)
+        }
+    }
+    for (i, from) in input.set_from.iter() {
+        let stmt = input.program[i]
+        let names = stmt.kind.defined()
+        // A module's: only their functions can use a let further down.
+        if !names.iter().any(fn(name) { name.contains("/") }) {
+            continue
+        }
+        if let Some((late, through)) = self.set_later(places, from, i) {
+            self.at = stmt.at
+            let line = input.program[places[late]].at.line
+            return Err("{names[0]} is set before {late} (line {line}), which {through} reads: define {late} first")
+        }
+    }
+    Ok(nil)
+}
+
+/// The first of what the functions `from` read that is set after the `i`th statement,
+/// and which of them reads it.
+fn Checker.set_later(self, places: Map<Str, Int>, from: Set<Str>, i: Int) -> Option<(Str, Str)> {
+    var seen: Set<Str> = Set()
+    var left = from.iter().to_list().sort().iter().map(fn(name) { (name, name) }).to_list()
+    while left.len() > 0 {
+        let (name, through) = left.pop()
+        if let Some(at) = places.get(name) {
+            if at > i {
+                return Some((name, through))
+            }
+            continue
+        }
+        if seen.contains(name) {
+            continue
+        }
+        seen.insert(name)
+        if let Some(global) = self.known.globals.get(name) {
+            for used in global.uses.iter() {
+                left.push((used, through))
+            }
+        }
+    }
+    None
+}
+
+// Who uses what an input changes.
+
+/// Code that is stored by an earlier input, as errors name it.
+let STORED = "code stored by an earlier input"
+
+/// The user of a global, as the person wrote it: an impl's method is its impl.
+fn Input.title(self, user: Str) -> Str {
+    if let (Some(owner), Some((key, _))) = (self.known.owners.get(user), method_parts(user)) {
+        if let Some(info) = self.known.impls.get((owner, key)) {
+            return "impl {info.title}"
+        }
+    }
+    user
+}
+
+/// The earlier globals that `uses` is true for, by their titles, unless they are
+/// defined again now or are gone.
+fn Checker.earlier_users(self, input: Input, uses: fn(Str, Global) -> Bool) -> List<Str> {
+    var names: List<Str> = []
+    for (name, global) in input.known.globals.iter() {
+        if !input.defined.contains(name) && !self.removed.contains(name) && await uses(name, global) {
+            names.push(name)
+        }
+    }
+    names.sort().iter().map(fn(name) { input.title(name) }).to_list()
+}
+
+/// The earlier traits whose default methods use `name`, or whose methods' types
+/// mention it.
+fn Input.trait_users(self, name: Str) -> List<Str> {
+    var users: List<Str> = []
+    for (of, info) in self.known.traits.iter() {
+        let uses = info.uses.contains(name) || info.methods.iter().any(fn(m) { m.scheme.mentions(name) })
+        if uses && !self.traits.contains(of) {
+            users.push("trait {of}")
+        }
+    }
+    users.sort()
+}
+
+/// Everything earlier that uses one of `names`, where `uses` says which globals do.
+fn Checker.users_of(self, input: Input, names: List<Str>, uses: fn(Str, Global) -> Bool) -> List<Str> {
+    var users = list(await self.earlier_users(input, uses))
+    for name in names {
+        for user in input.trait_users(name) {
+            users.push(user)
+        }
+    }
+    if names.iter().any(fn(name) { input.pinned.contains(name) }) {
+        users.push(STORED)
+    }
+    list(users)
+}
+
+/// Fail if `users` is not empty: `change` says what happens to what they use.
+fn no_users(change: Str, users: List<Str>, how: Str = "") -> Result<Nil, Str> {
+    var each: List<Str> = []
+    for user in users {
+        if !each.contains(user) {
+            each.push(user)
+        }
+    }
+    if each.len() == 0 {
+        return Ok(nil)
+    }
+    let (use_it, them) = if each.len() == 1 { ("uses", "it") } else { ("use", "them") }
+    Err("{change}, but {each.join(", ")} {use_it} it: redefine {them} too, in the same input{how}")
+}
+
+/// Keep what the input defines: every global of it needs a known type, and nothing
+/// may change under a user.
+pub fn Checker.commit(self, input: Input) -> Result<Nil, Str> {
+    self.note_defined(input)
+    var definitions: Map<Str, Int> = Map()
+    for (i, stmt) in input.program.iter().enumerate() {
+        for name in self.globals_of(stmt.kind) {
+            if definitions.get(name) == None {
+                definitions.insert(name, i)
+            }
+        }
+    }
+    for name in input.defined.iter().to_list().sort() {
+        self.keeps_type(input, name, definitions.get(name).unwrap_or(0))?
+    }
+    self.keeps_gifts(input)?
+    for stmt in input.program {
+        self.keeps_shape(input, stmt)?
+    }
+    self.keeps_methods(input)?
+    for stmt in input.program {
+        self.keeps_trait(input, stmt)?
+    }
+    Ok(nil)
+}
+
+/// Give the global, which the `at`th statement defines, its type for good.
+fn Checker.keeps_type(self, input: Input, name: Str, at: Int) -> Result<Nil, Str> {
+    let Some(global) = self.known.globals.get(name) else { return Ok(nil) }
+    let stmt = input.program[at]
+    let ty = self.unknowns.settled(global.scheme.ty)
+    if ty.has_vars() {
+        self.at = stmt.at
+        return Err("cannot tell the type of {name} ({ty.shown(names: global.scheme.params)}): add a type, like let xs: List<Int> = []")
+    }
+    // A global variable's functions are no function's effect parameters.
+    let settled = if global.kind == .Fn { ty } else { self.unknowns.effects.settled_type(ty, labels: false) }
+    global.scheme = Scheme { ty: settled, ..global.scheme }
+    let Some(old) = input.known.globals.get(name) else { return Ok(nil) }
+    let Some(change) = global.changed_from(old) else { return Ok(nil) }
+    var users = list(self.users_of(input, [name], fn(_, user) { user.uses.contains(name) }))
+    // This input's code that used it before a `let` changed it (a `fn`'s new type
+    // holds from the input's start).
+    let by_let = stmt.kind is .Let { .. } | .Unpack { .. }
+    if let (true, Some((i, user))) = (by_let, input.used_at.get(name)) {
+        if i < at && user != name {
+            users.push(user)
+        }
+    }
+    self.at = stmt.at
+    no_users("{name} {change}", users, how: if by_let { ", after it" } else { "" })
+}
+
+/// What a call relies on, as text: its name only if a call has to say it.
+fn Slot.text(self) -> Str {
+    let default = match self.default { Some(value) => " = {value.constant_text()}", None => "" }
+    "{if self.named() { self.name } else { "_" }}{default}"
+}
+
+fn slots_text(slots: Option<List<Slot>>) -> Str { match slots { Some(all) => all.iter().map(fn(s) { s.text() }).to_list().join(", "), None => "none" } }
+
+/// How it differs from the `old` one of its name for code that uses it, if it does.
+fn Global.changed_from(self, old: Global) -> Option<Str> {
+    if old.scheme != self.scheme {
+        Some("would change type from {old.scheme.shown()} to {self.scheme.shown()}")
+    } else if old.owns != self.owns {
+        Some("would take its own parameters differently")
+    } else if slots_text(old.slots) != slots_text(self.slots) {
+        Some("would change the names or defaults its calls rely on")
+    } else if self.changes is Some(_) && old.changes == None {
+        Some("would change the Bytes it is given")
+    } else {
+        None
+    }
+}
+
+/// Fail if a function that earlier code gives a resource would not take one now, and
+/// note what this input's code gives one.
+fn Checker.keeps_gifts(self, input: Input) -> Result<Nil, Str> {
+    var gives: Map<User, Set<TypeParam>> = Map()
+    for (user, given) in self.gives.iter() {
+        let is_gone = match user {
+            .Global(name) => input.defined.contains(name) || self.removed.contains(name),
+            .Trait(name) => input.traits.contains(name),
+            _ => false,
+        }
+        if is_gone {
+            continue
+        }
+        gives.insert(user, given.copy())
+        for one in given.iter() {
+            self.still_takes(input, user, one)?
+        }
+    }
+    let note = fn(user: User, of: TypeParam) {
+        var all = gives.get(user).unwrap_or(Set())
+        all.insert(of)
+        gives.insert(user, all)
+    }
+    // Such a value may be anywhere, so from now on its `drop` has to take one: the
+    // generic resources that code giving a resource to a function can make to hold it.
+    let seen = Seen { all: Set() }
+    for one in replace(self.given, []) {
+        // A drop's is kept below, whoever gives it.
+        if one.user != .Now && !one.of.function.ends_with(".drop") {
+            note(one.user, one.of)
+        }
+        let _ = self.refusal_from(one.of, seen)
+    }
+    // A function defined again may make resources that its old code did not.
+    for given in gives.values() {
+        for one in given.iter() {
+            let _ = self.refusal_from(one, seen)
+        }
+    }
+    for one in seen.all.iter() {
+        if one.function.ends_with(".drop") {
+            note(.Stored, one)
+        }
+    }
+    self.gives = gives.copy()
+    Ok(nil)
+}
+
+fn Checker.still_takes(self, input: Input, user: User, one: TypeParam) -> Result<Nil, Str> {
+    // One its type no longer has is no value's.
+    if let Some(global) = self.known.globals.get(one.function) {
+        if one.param >= global.scheme.params.len() {
+            return Ok(nil)
+        }
+    }
+    if self.refusal(one) == None {
+        return Ok(nil)
+    }
+    self.at = match self.definition(input, one.function) { Some((_, stmt)) => stmt.at, None => input.program[0].at }
+    let (who, instead) = match user {
+        .Global(name) => (input.title(name), ": redefine {input.title(name)} too, in the same input"),
+        .Trait(name) => ("trait {name}", ": redefine trait {name} too, in the same input"),
+        _ => ("code of an earlier input", ""),
+    }
+    Err("{one.function} would not take a resource, but {who} gives it one{instead}")
+}
+
+/// Whether values of the type are as those of the `old` one, and made in the same ways.
+fn TypeInfo.is_same(self, old: TypeInfo) -> Bool {
+    let titles = fn(info: TypeInfo) { info.rules.iter().map(fn(rule) { rule.title }).to_list() }
+    let is_shaped = TypeInfo { defaults: [], rules: [], ..self } == TypeInfo { defaults: [], rules: [], ..old }
+    is_shaped && constants_text(self.defaults) == constants_text(old.defaults) && titles(self) == titles(old)
+}
+
+/// A type that changes takes the code that uses it along: its values, and the functions
+/// that make or look into them.
+fn Checker.keeps_shape(self, input: Input, stmt: Stmt) -> Result<Nil, Str> {
+    let .Type(def) = stmt.kind else { return Ok(nil) }
+    let name = def.name.means
+    let (Some(old), Some(new)) = (input.known.types.get(name), self.known.types.get(name)) else { return Ok(nil) }
+    if new.is_same(old) {
+        return Ok(nil)
+    }
+    // The types that hold it, as they were, change with it: a value of one may hold a
+    // value of the old shape.
+    var changed = [name]
+    var i = 0
+    while i < changed.len() {
+        for (outer, info) in input.known.types.iter() {
+            if !changed.contains(outer) && info.body.types().iter().any(fn(ty) { ty.mentions(changed[i]) }) {
+                changed.push(outer)
+            }
+        }
+        i += 1
+    }
+    let users = self.users_of(input, changed, fn(_, user) { changed.iter().any(fn(one) { user.uses.contains(one) || user.scheme.mentions(one) }) })
+    self.at = stmt.at
+    no_users("{name} would change", users)
+}
+
+/// A method that an impl or a type's definition gave goes only if nothing uses it.
+fn Checker.keeps_methods(self, input: Input) -> Result<Nil, Str> {
+    for name in self.removed.iter().to_list().sort() {
+        if input.defined.contains(name) {
+            continue
+        }
+        let users = self.users_of(input, [name], fn(_, user) { user.uses.contains(name) })
+        let why = match input.known.globals.get(name) {
+            Some(global) if global.given => "its type no longer giving it",
+            _ => "its trait no longer having it",
+        }
+        for stmt in input.program.rev() {
+            let of = match stmt.kind { .Impl(def) => def.target.means, .Type(def) => def.name.means, _ => "" }
+            if name.starts_with("{of}.") {
+                self.at = stmt.at
+            }
+        }
+        no_users("{name} would go, {why}", users)?
+    }
+    Ok(nil)
+}
+
+/// A trait that changes takes along its impls and the code that uses it. So does an impl
+/// whose type's arguments need more traits now: code that relied on it.
+fn Checker.keeps_trait(self, input: Input, stmt: Stmt) -> Result<Nil, Str> {
+    match stmt.kind {
+        .Trait(def) => self.keeps_methods_of(input, def.name.means, stmt.at),
+        .Impl(def) => self.keeps_bounds(input, def, stmt.at),
+        _ => Ok(nil),
+    }
+}
+
+fn Checker.keeps_methods_of(self, input: Input, name: Str, at: Pos) -> Result<Nil, Str> {
+    let (Some(old), Some(new)) = (input.known.traits.get(name), self.known.traits.get(name)) else { return Ok(nil) }
+    let text = fn(info: TraitInfo) { info.methods.iter().map(fn(m) { "{m.name} {m.has_default} {m.scheme.shown()} {slots_text(m.slots)}" }).to_list() }
+    if text(old) == text(new) {
+        return Ok(nil)
+    }
+    var users: List<Str> = []
+    for ((of, target), info) in input.known.impls.iter() {
+        if of == name && !input.impls.contains((of, target)) {
+            users.push("impl {info.title}")
+        }
+    }
+    users = list(users.sort())
+    for user in self.users_of(input, [name], fn(user, g) { input.known.owners.get(user) != Some(name) && (g.uses.contains(name) || g.scheme.mentions(name)) }) {
+        users.push(user)
+    }
+    self.at = at
+    no_users("{name} would change", users)
+}
+
+fn Checker.keeps_bounds(self, input: Input, def: ImplDef, at: Pos) -> Result<Nil, Str> {
+    let of = (def.trait_name.means, def.target.means)
+    let (Some(old), Some(new)) = (input.known.impls.get(of), self.known.impls.get(of)) else { return Ok(nil) }
+    let asks_more = new.arg_bounds.iter().zip(old.arg_bounds).any(fn(one) { one.0.iter().any(fn(bound) { !one.1.contains(bound) }) })
+    if !asks_more {
+        return Ok(nil)
+    }
+    let used = impl_tag(trait_name: of.0, key: of.1)
+    self.at = at
+    no_users("impl {def.title()} would change", self.users_of(input, [used], fn(_, user) { user.uses.contains(used) }))
+}

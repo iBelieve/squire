@@ -1,7 +1,7 @@
 //! The part of the compiler that is written in Squire (`lang/parser`): its
-//! lexer, its parser, and packages. This is how the rest, in Rust, calls it,
-//! and reads what it gives: `lexer.rs` its tokens, `parser.rs` its syntax
-//! tree.
+//! lexer, its parser, packages and its type checker. This is how the rest, in
+//! Rust, calls it, and reads what it gives: `lexer.rs` its tokens, `parser.rs`
+//! its syntax tree, `check.rs` what a checked program defines.
 //!
 //! It is a component. On a computer Wasmtime runs it in this process
 //! (`front/host.rs`); in the language's own component
@@ -23,7 +23,9 @@ use host as part;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{component, component_for_browsers};
 
+use crate::check::Facts;
 use crate::lexer::{Pos, SyntaxError};
+use std::fmt;
 use std::rc::Rc;
 
 /// The most source text it takes, in bytes: a Squire string holds no more,
@@ -32,7 +34,7 @@ const LONGEST: usize = (1 << 20) - 1;
 
 /// What it gave for some source: `lang/parser/wire.sq` says how it is
 /// written.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Encoded {
     /// One list, in parts.
     numbers: Vec<Vec<u32>>,
@@ -58,6 +60,16 @@ impl Encoded {
             texts: &self.texts,
             read: vec![None; self.texts.len()],
             floats: &self.floats,
+            facts: None,
+        }
+    }
+
+    /// It, if it is a program that is checked: `facts` is what the checker says of
+    /// the types so far.
+    pub fn checked<'a>(&'a self, facts: Rc<Facts>) -> Reader<'a> {
+        Reader {
+            facts: Some(facts),
+            ..self.reader("")
         }
     }
 }
@@ -70,6 +82,9 @@ pub struct Reader<'a> {
     /// Those already read, which share their text.
     read: Vec<Option<Rc<str>>>,
     floats: &'a [f64],
+    /// For a tree that is checked, whose expressions have what the checker found:
+    /// what is known of their types.
+    pub(crate) facts: Option<Rc<Facts>>,
 }
 
 /// A file, or the files of a package and of the libraries it uses.
@@ -110,6 +125,12 @@ pub struct Problem {
     pub is_syntax: bool,
 }
 
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.pos.line, self.message)
+    }
+}
+
 impl From<SyntaxError> for Problem {
     fn from(e: SyntaxError) -> Problem {
         Problem {
@@ -117,6 +138,122 @@ impl From<SyntaxError> for Problem {
             message: e.message,
             is_syntax: true,
         }
+    }
+}
+
+/// Why code does not check.
+#[derive(Debug)]
+pub struct Refusal {
+    pub problems: Vec<Problem>,
+    /// Where it calls `todo()`, which marks code not written yet.
+    pub todos: Vec<Pos>,
+    /// Whether the source just stopped too soon: more lines could finish it.
+    pub incomplete: bool,
+}
+
+impl Refusal {
+    /// The first problem, as a message: `type error: line 3: ...`.
+    pub fn message(&self) -> String {
+        let problem = self.problems.first().expect("something is wrong with it");
+        match problem.is_syntax {
+            true => format!("syntax error: {problem}"),
+            false => format!("type error: {problem}"),
+        }
+    }
+}
+
+/// What a file that is a component imports.
+pub struct World {
+    /// The code made for its imports, if that is checked with the file's: they use
+    /// each other's types.
+    pub preamble: String,
+    /// The number of its first line.
+    pub line: u32,
+    /// Whether each import waits.
+    pub waits: Vec<bool>,
+    /// The functions of interfaces that may be missing, each with its interface, and
+    /// whether that has to be there to call it, or to be missing.
+    pub optional: Vec<(String, String, bool)>,
+    pub imports: Vec<Import>,
+}
+
+/// A function that a world imports, as calls of it go.
+pub struct Import {
+    pub name: String,
+    pub params: Vec<ImportParam>,
+    /// Whether it can wait.
+    pub is_async: bool,
+}
+
+pub struct ImportParam {
+    pub name: String,
+    /// Whether a call has to name it.
+    pub is_named: bool,
+    /// What it is if a call leaves it out, if one can: a constant, as code.
+    pub default: Option<String>,
+    /// Whether a call can swap it with those beside it.
+    pub is_symmetric: bool,
+}
+
+/// Checks one input after another, each with what those before it define: the
+/// prelude first.
+pub struct Checker(part::Checker);
+
+impl Default for Checker {
+    fn default() -> Checker {
+        Checker(part::Checker::new())
+    }
+}
+
+impl Checker {
+    /// Parse and check code that is no file, whose first line is number `line`. If
+    /// it is the code made for a world's imports, `waits` says whether each of them
+    /// waits.
+    pub fn code(&mut self, source: &str, line: u32, waits: Option<&[bool]>) -> Result<Encoded, Refusal> {
+        fits(source, line).map_err(|e| Refusal {
+            problems: vec![e.into()],
+            todos: Vec::new(),
+            incomplete: false,
+        })?;
+        self.0.code(source, line, waits)
+    }
+
+    /// Read a program's files, to check them next. Gives what [`program`] does after
+    /// its code. `reader` is `sqd.sq`.
+    pub fn read(
+        &mut self,
+        sources: &Sources,
+        world: &[&str],
+        tests: bool,
+        reader: &str,
+    ) -> Result<Encoded, Vec<Problem>> {
+        self.0.read(sources, world, tests, reader)
+    }
+
+    /// Check them, for all that is wrong with them or only the first thing found.
+    pub fn files(&mut self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
+        self.0.files(world, all)
+    }
+
+    /// Another that knows what this one does.
+    pub fn fork(&self) -> Checker {
+        Checker(self.0.fork())
+    }
+
+    /// Whether it can still run.
+    pub fn works(&self) -> bool {
+        self.0.works()
+    }
+
+    /// Forget what the last input defined.
+    pub fn undo(&mut self) {
+        self.0.undo();
+    }
+
+    /// The type of the expression `source`, without running it.
+    pub fn type_of(&mut self, source: &str) -> Result<String, Problem> {
+        fits(source, 1)?;
+        self.0.type_of(source)
     }
 }
 
@@ -186,11 +323,6 @@ fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
 impl<'a> Reader<'a> {
     pub fn number(&mut self) -> u32 {
         *self.numbers.next().expect("all that was written is there")
-    }
-
-    /// Whether all that was written has been read.
-    pub fn at_end(&self) -> bool {
-        self.numbers.clone().next().is_none()
     }
 
     pub fn flag(&mut self) -> bool {
@@ -278,6 +410,44 @@ macro_rules! from_wire {
                 pos: crate::lexer::Pos::new(e.line, e.col),
                 message: e.message,
                 is_syntax: e.is_syntax,
+            }
+        }
+
+        fn refusal(e: $wire::Refusal) -> super::Refusal {
+            super::Refusal {
+                problems: e.problems.into_iter().map(problem).collect(),
+                todos: (e.todos.iter())
+                    .map(|at| crate::lexer::Pos::new(at.line, at.col))
+                    .collect(),
+                incomplete: e.incomplete,
+            }
+        }
+
+        fn world_to_wire(world: &super::World) -> $wire::World {
+            let param = |p: &super::ImportParam| $wire::ImportParam {
+                name: p.name.clone(),
+                is_named: p.is_named,
+                default: p.default.clone(),
+                is_symmetric: p.is_symmetric,
+            };
+            $wire::World {
+                preamble: world.preamble.clone(),
+                line: world.line,
+                waits: world.waits.clone(),
+                optional: (world.optional.iter())
+                    .map(|(name, interface, there)| $wire::OptionalImport {
+                        name: name.clone(),
+                        interface_name: interface.clone(),
+                        when_there: *there,
+                    })
+                    .collect(),
+                imports: (world.imports.iter())
+                    .map(|f| $wire::Import {
+                        name: f.name.clone(),
+                        params: f.params.iter().map(param).collect(),
+                        is_async: f.is_async,
+                    })
+                    .collect(),
             }
         }
 

@@ -1,8 +1,8 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
 pub use crate::lexer::Pos;
-use crate::types::Width;
-use std::cell::{Cell, OnceCell, RefCell};
+use crate::types::{Ty, Width};
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -16,20 +16,28 @@ use std::rc::Rc;
 pub struct At<T> {
     pub pos: Pos,
     pub node: T,
-    /// What the checker says of the list this expression gives, if it is
-    /// anything special (perhaps only once it finds another use of it).
-    pub uses: OnceCell<Uses>,
+    /// What the checker found out about it, once it has checked.
+    pub note: Option<Box<Note>>,
 }
 
-/// How code uses the list that an expression gives.
-pub type Uses = Rc<ListUses>;
-
+/// What the checker found out about an expression.
 #[derive(Debug, Default)]
-pub struct ListUses {
-    /// Whether the expression is a second name for it.
-    pub share: Cell<Share>,
-    /// Whether an item of it changes where it is: `xs` in `xs[0].push(1)`.
-    pub changes: Cell<bool>,
+pub struct Note {
+    /// Its type. Inside a generic function it can hold [`Ty::Param`]s.
+    pub ty: Option<Ty>,
+    /// For a call of a function or a method by name: its type at this call.
+    pub callee: Option<Ty>,
+    /// For the value of `x op= value`: the type of `x`, as a shift's may differ.
+    pub target: Option<Ty>,
+    /// For a `while true` with no `break`, that nothing after it runs.
+    pub endless: bool,
+    /// For a contract's condition or an `old(...)`: the names that it can use besides
+    /// the globals, with their types.
+    pub looks: Option<Vec<(Rc<str>, Ty)>>,
+    /// Whether it is a second name for the list it gives.
+    pub share: Share,
+    /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
+    pub changes: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -52,30 +60,33 @@ impl<T> At<T> {
         At {
             pos,
             node,
-            uses: OnceCell::new(),
+            note: None,
         }
     }
 
     /// How the expression shares the list it gives.
     pub fn share(&self) -> Share {
-        self.uses.get().map_or(Share::No, |uses| uses.share.get())
+        self.note.as_ref().map_or(Share::No, |note| note.share)
     }
 
     /// Whether an item of the list changes where it is.
     pub fn changes(&self) -> bool {
-        self.uses.get().is_some_and(|uses| uses.changes.get())
+        self.note.as_ref().is_some_and(|note| note.changes)
     }
 
-    /// Where that is said, for the checker.
-    pub fn uses(&self) -> &Uses {
-        self.uses.get_or_init(Uses::default)
+    /// The type of a checked expression.
+    pub fn ty(&self) -> &Ty {
+        self.known_ty().expect("the checker has seen it")
     }
 
-    /// Say that the expression shares its list as `share` says, or more.
-    pub fn shares(&self, share: Share) -> Uses {
-        let uses = self.uses();
-        uses.share.set(uses.share.get().max(share));
-        uses.clone()
+    /// Its type, if it is checked.
+    pub fn known_ty(&self) -> Option<&Ty> {
+        self.note.as_ref()?.ty.as_ref()
+    }
+
+    /// For a call of a function by name, the type of that at this call.
+    pub fn callee_ty(&self) -> Option<&Ty> {
+        self.note.as_ref()?.callee.as_ref()
     }
 }
 
@@ -142,15 +153,15 @@ pub enum Expr {
     Nil,
     Bool(bool),
     /// An integer: `-1`, `0xff`. Its type comes from where it is used, so
-    /// the checker notes it (`Int` unless something says otherwise).
-    Int(i128, Rc<Cell<Width>>),
+    /// the checker says it (`Int` unless something says otherwise).
+    Int(i128, Width),
     Float(f64),
-    /// `'a'`, and whether it is a `U8`, not a `Char`: the checker sets that
-    /// where a `U8` is wanted.
-    Char(char, Rc<Cell<bool>>),
+    /// `'a'`, and whether it is a `U8`, not a `Char`, as the checker says where
+    /// a `U8` is wanted.
+    Char(char, bool),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
-    List(Vec<At<Expr>>, Rc<Cell<Owns>>),
+    List(Vec<At<Expr>>, Owns),
     Var(Rc<str>),
     /// An enum's case: `.Folder`, `Kind.Folder` or `None`. One that holds a
     /// value is what a [`Expr::Call`] calls: `Some(1)`.
@@ -165,12 +176,12 @@ pub enum Expr {
     Range(Box<At<Expr>>, Box<At<Expr>>),
     /// `f(args)`. Calling a type's name, `Counter(args)`, runs its static
     /// function `new`: the checker notes its global name (`Counter.new`).
-    Call(Box<At<Expr>>, Box<Args>, RefCell<Option<Rc<str>>>),
+    Call(Box<At<Expr>>, Box<Args>, Option<Rc<str>>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
     /// or else the built-in `f(x, args)`; or `Type.f(args)`, a static
     /// function (`fn Type.f(...)`, no self). The checker notes which, so
     /// that the code runs what it was checked against.
-    Method(Box<At<Expr>>, Rc<str>, Box<Args>, RefCell<Callee>),
+    Method(Box<At<Expr>>, Rc<str>, Box<Args>, Callee),
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
     /// The code of a function that has an `ensures`, after which the rest of
@@ -182,15 +193,15 @@ pub enum Expr {
     /// round, and ends the first time it does not fit the pattern.
     WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Rc<Block>),
     /// `for name in items { ... }`. For a loop over a Stream, the checker
-    /// fills in the `while let` it is ([`over_stream`]).
-    For(Rc<str>, Box<At<Expr>>, Rc<Block>, OnceCell<Box<At<Expr>>>),
+    /// adds the `while let` it is, which has the same body.
+    For(Rc<str>, Box<At<Expr>>, Rc<Block>, Option<Box<At<Expr>>>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
     /// `Name { field: value, ..base }`, a record or a case with named fields,
     /// and the fields left out that have defaults, with those (the checker
     /// fills them in).
-    Record(Maker, Fields, Option<Box<At<Expr>>>, OnceCell<Box<Filled>>),
+    Record(Maker, Fields, Option<Box<At<Expr>>>, Option<Box<Filled>>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -215,7 +226,7 @@ pub struct CaseName {
     pub owner: Option<Rc<str>>,
     /// The enum's name and its own, `Kind.Folder`: what its values are
     /// called as the interpreter runs.
-    full: RefCell<Rc<str>>,
+    full: Rc<str>,
 }
 
 impl CaseName {
@@ -223,7 +234,7 @@ impl CaseName {
     pub fn implied(name: Rc<str>) -> Box<CaseName> {
         let shown: Rc<str> = format!(".{name}").into();
         Box::new(CaseName {
-            full: RefCell::new(shown.clone()),
+            full: shown.clone(),
             shown,
             name,
             owner: None,
@@ -233,7 +244,7 @@ impl CaseName {
     /// The case `name` of `owner`, written `shown`.
     pub fn of(owner: Rc<str>, name: Rc<str>, shown: Rc<str>) -> Box<CaseName> {
         Box::new(CaseName {
-            full: RefCell::new(format!("{owner}.{name}").into()),
+            full: format!("{owner}.{name}").into(),
             shown,
             name,
             owner: Some(owner),
@@ -241,13 +252,13 @@ impl CaseName {
     }
 
     /// Note that it is `owner`'s.
-    pub fn note(&self, owner: &str) {
-        self.full.replace(format!("{owner}.{}", self.name).into());
+    pub fn note(&mut self, owner: &str) {
+        self.full = format!("{owner}.{}", self.name).into();
     }
 
     /// `Kind.Folder`, once it is checked.
     pub fn full(&self) -> Rc<str> {
-        self.full.borrow().clone()
+        self.full.clone()
     }
 
     /// Another, with nothing of what the checker noted.
@@ -332,8 +343,8 @@ pub struct Filled {
 
 impl Filled {
     /// The fields left out of `filled`'s, if the checker filled any in.
-    pub fn defaults(filled: &OnceCell<Box<Filled>>) -> &[(Rc<str>, At<Expr>)] {
-        filled.get().map_or(&[], |filled| &filled.defaults)
+    pub fn defaults(filled: &Option<Box<Filled>>) -> &[(Rc<str>, At<Expr>)] {
+        filled.as_ref().map_or(&[], |filled| &filled.defaults)
     }
 }
 
@@ -348,7 +359,7 @@ pub fn param_bit(i: usize) -> u64 {
 }
 
 /// Whether each type argument of a call is a resource.
-pub type TypeArgs = Rc<[Cell<Owns>]>;
+pub type TypeArgs = Vec<Owns>;
 
 /// Whether a type written in a function is a resource, or holds one: in a
 /// generic function, that can depend on its type arguments.
@@ -362,10 +373,10 @@ pub struct Owns {
 
 /// Those of `args` (as bits) that are resources, in a call where the type
 /// parameters `resources` are.
-pub fn resource_args(args: &[Cell<Owns>], resources: u64) -> u64 {
+pub fn resource_args(args: &[Owns], resources: u64) -> u64 {
     args.iter()
         .enumerate()
-        .filter(|(_, owns)| owns.get().given(resources))
+        .filter(|(_, owns)| owns.given(resources))
         .fold(0, |bits, (i, _)| bits | param_bit(i))
 }
 
@@ -391,10 +402,10 @@ pub struct Args {
     pub variables: Vec<Option<Rc<str>>>,
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
-    pub defaults: OnceCell<Vec<(usize, At<Expr>)>>,
+    pub defaults: Vec<(usize, At<Expr>)>,
     /// If it calls a generic function by name: whether each of its type
     /// arguments is a resource (the checker says).
-    pub resources: OnceCell<TypeArgs>,
+    pub resources: TypeArgs,
 }
 
 impl Args {
@@ -414,17 +425,15 @@ impl Args {
             variables: given.iter().zip(&names).map(variable).collect(),
             names,
             given,
-            defaults: OnceCell::new(),
-            resources: OnceCell::new(),
+            defaults: Vec::new(),
+            resources: Vec::new(),
         })
     }
 
     /// The type parameters (as bits) of the function it calls that stand
     /// for resources, in a call where those in `resources` do.
     pub fn resources(&self, resources: u64) -> u64 {
-        self.resources
-            .get()
-            .map_or(0, |args| resource_args(args, resources))
+        resource_args(&self.resources, resources)
     }
 
     /// Whether any names its parameter.
@@ -436,7 +445,7 @@ impl Args {
     /// those given, and the defaults of those left out.
     pub fn all(&self) -> Vec<&At<Expr>> {
         let mut all: Vec<&At<Expr>> = self.given.iter().collect();
-        for (at, value) in self.defaults.get().into_iter().flatten() {
+        for (at, value) in &self.defaults {
             all.insert(*at, value);
         }
         all
@@ -598,12 +607,12 @@ pub enum BinOp {
 impl Expr {
     /// An integer literal, of a type to be inferred.
     pub fn int(n: i128) -> Expr {
-        Expr::Int(n, Rc::new(Cell::new(Width::S64)))
+        Expr::Int(n, Width::S64)
     }
 
     /// A character literal: a `Char`, unless the checker finds it is a byte.
     pub fn char(c: char) -> Expr {
-        Expr::Char(c, Rc::new(Cell::new(false)))
+        Expr::Char(c, false)
     }
 
     /// Another expression like this one, with nothing of what the checker
@@ -619,7 +628,7 @@ impl Expr {
             Expr::Float(x) => Expr::Float(*x),
             Expr::Char(c, _) => Expr::char(*c),
             Expr::Str(s) => Expr::Str(s.clone()),
-            Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
+            Expr::List(items, _) => Expr::List(all(items)?, Owns::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
                 Expr::Unary(UnOp::Neg, Box::new(at(e)?))
@@ -630,7 +639,7 @@ impl Expr {
                     return None;
                 }
                 let args = Args::plain(all(&args.given)?);
-                Expr::Call(Box::new(at(callee)?), args, RefCell::default())
+                Expr::Call(Box::new(at(callee)?), args, None)
             }
             Expr::Record(name, fields, None, _) => {
                 let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
@@ -638,7 +647,7 @@ impl Expr {
                     Maker::Record(name) => Maker::Record(name.clone()),
                     Maker::Case(case) => Maker::Case(case.fresh()),
                 };
-                Expr::Record(name, fields.collect::<Option<_>>()?, None, OnceCell::new())
+                Expr::Record(name, fields.collect::<Option<_>>()?, None, None)
             }
             _ => return None,
         })
@@ -1067,6 +1076,8 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
+    /// Its type, once it is checked.
+    pub ty: Option<Ty>,
     /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
     /// when the type is defined again.
     pub layout: bool,
@@ -1208,31 +1219,9 @@ pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
 }
 
 /// The name, which no program can write, that a loop over a Stream gives
-/// the Stream.
+/// the Stream: `for await x in xs { ... }` is
+/// `while let Some(x) = await LOOP_STREAM.next() { ... }`.
 pub const LOOP_STREAM: &str = "(stream)";
-
-/// The loop that `for await name in LOOP_STREAM { body }` is, at `pos`:
-/// `while let Some(name) = await LOOP_STREAM.next() { body }`.
-pub fn over_stream(name: &Rc<str>, body: &Rc<Block>, pos: Pos) -> At<Expr> {
-    let item = match &**name {
-        "_" => Pattern::Any,
-        _ => Pattern::Bind(name.clone()),
-    };
-    let some = Pattern::Case(
-        CaseName::of("Option".into(), "Some".into(), "Some".into()),
-        Some(Box::new(item)),
-    );
-    let stream = At::new(pos, Expr::Var(LOOP_STREAM.into()));
-    let next = Expr::Method(
-        Box::new(stream),
-        "next".into(),
-        Box::default(),
-        RefCell::default(),
-    );
-    let next = At::new(pos, Expr::Await(Box::new(At::new(pos, next))));
-    let loops = Expr::WhileLet(Box::new(At::new(pos, some)), Box::new(next), body.clone());
-    At::new(pos, loops)
-}
 
 /// The types of the items and of the error of the Stream that the function
 /// `def` writes, if it does: its result is one, and it yields.
@@ -1263,15 +1252,13 @@ pub fn yields(block: &Block) -> bool {
 pub fn calls(block: &Block) -> Vec<Rc<str>> {
     let mut out = Vec::new();
     walk(block, true, &mut |node, _| match node {
-        Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, &*new.borrow()) {
+        Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, new) {
             (_, Some(f)) => out.push(f.clone()),
             (Expr::Var(name), None) => out.push(name.clone()),
             _ => {}
         },
-        Node::Expr(Expr::Method(_, _, _, chosen)) => {
-            if let Callee::Method(f) | Callee::Static(f) = &*chosen.borrow() {
-                out.push(f.clone());
-            }
+        Node::Expr(Expr::Method(_, _, _, Callee::Method(f) | Callee::Static(f))) => {
+            out.push(f.clone());
         }
         _ => {}
     });

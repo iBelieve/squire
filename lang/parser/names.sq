@@ -501,8 +501,8 @@ fn Names.value(self, name: Name) {
 
 /// The enum's name in `case`, if it says one.
 fn Names.case(self, case: CaseName) {
-    if let Some(owner) = case.owner {
-        self.global(owner)
+    if !case.is_implied() {
+        self.global(case.owner)
     }
 }
 

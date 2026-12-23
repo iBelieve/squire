@@ -10,8 +10,10 @@
 //
 // Changing how a thing is written takes a new seed (tools/seed.sh), as the
 // parser in it writes the old way. Adding a kind of thing does not.
+// wire_checked.sq has what a tree that is checked says besides.
+use @/checker/Checker
 use @/lexer/{Token, Piece, Pos}
-use @/package/{Faked, Kind, Parsed, Program}
+use @/package/{Faked, Kind, Parsed, Placed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
 use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
@@ -26,10 +28,13 @@ pub class Writer {
     var floats: List<Float>,
     /// The number of each of the texts.
     var known: Map<Str, U32>,
+    /// For a tree that is checked: what the types noted in it turned out to be. Then
+    /// each expression has its note too (wire_checked.sq).
+    solved: Option<Checker>,
 }
 
-pub fn Writer.new() -> Writer {
-    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map() }
+pub fn Writer.new(solved: Option<Checker> = None) -> Writer {
+    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map(), solved }
 }
 
 /// The parts of the numbers, the texts and the floats.
@@ -38,23 +43,23 @@ pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
     (self.parts, self.texts, self.floats)
 }
 
-fn Writer.put(self, n: U32) {
+pub fn Writer.put(self, n: U32) {
     if self.numbers.len() == PART {
         self.parts.push(take(self.numbers))
     }
     self.numbers.push(n)
 }
 
-fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
+pub fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
 
-fn Writer.count(self, n: Int) { self.put(u32(n)) }
+pub fn Writer.count(self, n: Int) { self.put(u32(n)) }
 
 fn Writer.u64(self, n: U64) {
     self.put(u32(n & 0xffff_ffff))
     self.put(u32(n >> 32))
 }
 
-fn Writer.text(self, text: Str) {
+pub fn Writer.text(self, text: Str) {
     let n = match self.known.get(text) {
         Some(n) => n,
         None => {
@@ -75,7 +80,7 @@ fn Writer.float(self, x: Float) {
     self.floats.push(x)
 }
 
-fn Writer.pos(self, at: Pos) {
+pub fn Writer.pos(self, at: Pos) {
     self.put(at.line)
     self.put(at.col)
 }
@@ -86,7 +91,7 @@ fn Writer.span(self, start: U32, end: U32) {
     self.put(end)
 }
 
-fn Writer.names(self, names: List<Str>) {
+pub fn Writer.names(self, names: List<Str>) {
     self.count(names.len())
     for name in names {
         self.text(name)
@@ -217,16 +222,20 @@ fn Writer.asks(self, file: File) {
 /// A program's code. Before each statement is which file it is in, whose
 /// source its spans are of.
 pub fn Writer.program(self, program: Program) {
-    self.count(program.stmts.len())
-    for one in program.stmts {
+    self.placed(program.stmts)
+    self.faked(program)
+}
+
+pub fn Writer.placed(self, stmts: List<Placed>) {
+    self.count(stmts.len())
+    for one in stmts {
         self.count(one.file)
         self.one_stmt(one.stmt)
     }
-    self.count(program.private.len())
-    for method in program.private {
-        self.text(method.name)
-        self.count(method.file)
-    }
+}
+
+/// The fakes of a program.
+pub fn Writer.faked(self, program: Program) {
     self.count(program.fakes.len())
     for Faked { name, at, end, fns, types, says_available } in program.fakes {
         self.text(name)
@@ -519,6 +528,9 @@ fn Writer.function(self, def: Function) {
         }
     }
     self.flag(def.of_layout)
+    if self.solved is Some(_) {
+        self.noted_function(def)
+    }
     self.pos(def.at)
     self.span(start: def.start, end: def.end)
     self.optional_type(def.receiver)
@@ -539,7 +551,7 @@ fn Writer.function(self, def: Function) {
     self.stmts(def.body)
 }
 
-fn Writer.optional_text(self, text: Option<Str>) {
+pub fn Writer.optional_text(self, text: Option<Str>) {
     match text {
         None => self.put(0),
         Some(given) => {
@@ -649,9 +661,9 @@ fn Writer.integer(self, n: Integer) {
     self.u64(n.size)
 }
 
-fn Writer.expr(self, expr: Expr) {
+pub fn Writer.expr(self, expr: Expr) {
     self.pos(expr.at)
-    match expr.kind {
+    match self.noted(expr) {
         .Nil => self.put(0),
         .Bool(b) => {
             self.put(1)
@@ -707,12 +719,14 @@ fn Writer.expr(self, expr: Expr) {
             self.put(13)
             self.expr(callee)
             self.args(args)
+            self.called(expr.note)
         }
         .Method { base, name, args } => {
             self.put(14)
             self.expr(base)
             self.text(name)
             self.args(args)
+            self.called(expr.note)
         }
         .Index { base, index } => {
             self.put(15)
@@ -748,6 +762,7 @@ fn Writer.expr(self, expr: Expr) {
             self.text(name)
             self.expr(items)
             self.stmts(body)
+            self.stream_loop(expr.note)
         }
         .Fn(def) => {
             self.put(22)
@@ -774,6 +789,7 @@ fn Writer.expr(self, expr: Expr) {
             self.maker(maker)
             self.values(fields)
             self.optional_expr(base)
+            self.filled(expr.note)
         }
         .Match { subject, arms, form } => {
             self.put(25)
@@ -819,14 +835,17 @@ fn Writer.expr(self, expr: Expr) {
 fn Writer.case(self, case: CaseName) {
     self.text(case.name)
     self.flag(case.bare)
-    match case.owner {
-        None => self.put(0),
-        Some(owner) => {
-            self.put(1)
-            self.name(owner)
-            // How the code wrote it.
-            self.text(owner.text)
+    if case.is_implied() {
+        self.put(0)
+        if self.solved is Some(_) {
+            // What the checker found.
+            self.name(case.owner)
         }
+    } else {
+        self.put(1)
+        self.name(case.owner)
+        // How the code wrote it.
+        self.text(case.owner.text)
     }
 }
 
@@ -864,7 +883,6 @@ fn number_of(op: Op) -> U32 {
         .And => 16,
         .Or => 17,
         .To => 18,
-        .Through => 19,
     }
 }
 
@@ -885,7 +903,7 @@ fn Writer.patterns(self, patterns: List<Pattern>) {
     }
 }
 
-fn Writer.pattern(self, pattern: Pattern) {
+pub fn Writer.pattern(self, pattern: Pattern) {
     match pattern {
         .Any => self.put(0),
         .Bind(name) => {

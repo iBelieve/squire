@@ -1,0 +1,320 @@
+// What names mean where code uses them: variables, functions, and enums' cases.
+use @/refined/UNNAMED
+use @/builtins/builtin
+use @/checker/Checker
+use @/generic/Use
+use @/known/{Body, TypeInfo}
+use @/literals/UnknownResult
+use @/own/{collection, moved_error}
+use @/scope/{Local, own_name}
+use @/tree/{Arg, CaseName}
+use @/types/{Scheme, Ty}
+use @/own/UnsureUse
+
+/// The type of the variable `name`, for one use of it.
+pub fn Checker.variable(self, name: Str) -> Result<Ty, Str> {
+    if name == "_" {
+        return Err(UNNAMED)
+    }
+    if let Some((depth, local)) = self.local(name) {
+        self.not_moved(name, depth, local)?
+        // Used after its list was handed on: both go on with it.
+        self.used_after(name, depth)
+        local.named += 1
+        if depth < self.function_base() {
+            self.captures(name, depth, local)?
+        } else if (self.resolve(local.ty) is .Iter { .. }) {
+            // An Iter is used once: using it moves it.
+            self.move_local(depth, name)
+        }
+        return Ok(local.ty)
+    }
+    if let Some(scheme) = self.scheme_of(name) {
+        self.can_be_called(name)?
+        return Ok(self.instantiate(scheme, name))
+    }
+    Err(self.not_a_value(name))
+}
+
+/// How many scopes are around the function being checked.
+pub fn Checker.function_base(self) -> Int { match self.functions.last() { Some(f) => f.base, None => 0 } }
+
+/// Fail if the local `name` was moved away.
+fn Checker.not_moved(self, name: Str, depth: Int, local: Local) -> Result<Nil, Str> {
+    let Some(moved) = self.moved.all.get((depth, name)) else { return Ok(nil) }
+    let line = moved.at.line
+    if let Some(ty) = moved.unsure {
+        self.unsure_uses.push(UnsureUse { ty, at: self.at, problem: moved_error(name, moved.at) })
+    }
+    if let Some(why) = moved.stale {
+        return Err(why)
+    }
+    if !moved.is_gone {
+        return Ok(nil)
+    }
+    let ty = self.resolve(local.ty)
+    if (ty is .Iter { .. }) {
+        return Err("{name} is an Iter, and line {line} used it: an Iter is used once, so make another")
+    }
+    let problem = moved_error(name, moved.at)
+    match collection(ty) {
+        // One name at a time can change a list.
+        Some(kind) if !self.is_affine(ty) => Err("{problem}: to keep using it, move a copy there: {kind.copy(name)}"),
+        _ => Err(problem),
+    }
+}
+
+/// The function being checked uses `name`, a variable from around it.
+fn Checker.captures(self, name: Str, depth: Int, local: Local) -> Result<Nil, Str> {
+    if self.is_affine(local.ty) {
+        return Err("a function cannot capture the resource {name}: pass it in as a parameter")
+    }
+    let ty = self.resolve(local.ty)
+    if (ty is .Iter { .. }) {
+        return Err("a function cannot capture the Iter {name}: use it where it is made")
+    }
+    // A list lent to a function around, or a function that uses one: each function in
+    // between now uses it.
+    let lent = if local.lender == Some(.Caller) && collection(ty) is Some(_) { Some(name) } else { local.uses_lent }
+    for f in self.functions {
+        if depth < f.base && f.uses_lent == None {
+            f.uses_lent = lent
+        }
+    }
+    // Its list cannot move out of it any more.
+    if local.captured == None {
+        local.captured = Some(self.at.line)
+    }
+    Ok(nil)
+}
+
+/// Why `name`, which nothing defines, is not a value.
+fn Checker.not_a_value(self, name: Str) -> Str {
+    if let Some(found) = builtin(name) {
+        return if found.is_method {
+            "{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead"
+        } else {
+            "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
+        }
+    }
+    if let Some(info) = self.known.types.get(name) {
+        if (info.body is .Refined(_)) {
+            return "{name} is a type: make one with {name}(x), or {name}.from(x)"
+        }
+        if let Some(f) = self.statics_of(name).first() {
+            return "{name} is a type: call {name}.{f}(...), or make one with {name} {{ ... }}"
+        }
+        return match info.body {
+            .Record(_) | .Refined(_) => "{name} is a type: make one with {name} {{ ... }}",
+            .Enum(_) => "{name} is a type: make one with one of its cases, like {case_of(name, info.body)}",
+        }
+    }
+    // Only a module's name has a path, and what it names is there.
+    if name.contains("/") {
+        return "{name} is not set yet when this reads it: define that first, or if two modules' lets need each other's, move one to a third module"
+    }
+    "{name} is not defined{self.as_a_case(name)}"
+}
+
+/// The static functions of the type `name`: `new` for `Counter.new`.
+fn Checker.statics_of(self, name: Str) -> List<Str> {
+    let all = self.known.globals.iter().filter(fn(g) { g.1.is_static && g.0.starts_with("{name}.") })
+    let names = all.map(fn(g) { g.0.byte_slice(start: name.byte_len() + 1, end: g.0.byte_len()) }).to_list()
+    names.sort()
+}
+
+/// Whether `name` is a local or a global: a value, not a type.
+pub fn Checker.is_value(self, name: Str) -> Bool { self.local(name) is Some(_) || self.known.globals.contains_key(name) }
+
+/// Note that the code being checked calls the global `name`, which it does not name.
+pub fn Checker.use_global(self, name: Str) {
+    if self.functions.len() > 0 {
+        self.uses.insert(name)
+    }
+}
+
+/// Fail if the method `f` is another file's own.
+pub fn Checker.visible(self, f: Str) -> Result<Nil, Str> {
+    match self.private.get(f) {
+        Some((from, to)) if self.at.line < from || self.at.line >= to => Err("{f} is private to the file it is in: mark it pub there to call it here"),
+        _ => Ok(nil),
+    }
+}
+
+/// Fail if the function `name` calls an interface that may be missing here: it is one
+/// of its functions, or it `requires` it.
+pub fn Checker.can_be_called(self, name: Str) -> Result<Nil, Str> {
+    let optional = self.optional.get(name)
+    if let Some((of, false)) = optional {
+        if self.available.known.contains((of, false)) {
+            return Ok(nil)
+        }
+        return Err("{name} says why {of} is missing, so it is for where that is known: put this in if !available {of} {{ ... }}, or in the else of an if available {of}")
+    }
+    let why = if optional == None { "which it requires and which may be missing" } else { "which may be missing (its use line says optional)" }
+    var needed = match self.known.globals.get(name) { Some(global) => list(global.requires), None => [] }
+    if let Some((of, _)) = optional {
+        needed.insert(0, of)
+    }
+    for of in needed {
+        self.needs_there(name, of, why)?
+    }
+    Ok(nil)
+}
+
+/// Fail unless the interface `of`, which a call of `name` needs, is there.
+fn Checker.needs_there(self, name: Str, of: Str, why: Str) -> Result<Nil, Str> {
+    self.relied_on.insert(of)
+    if self.available.known.contains((of, true)) {
+        return Ok(nil)
+    }
+    Err("{name} needs {of}, {why}: put this in if available {of} {{ ... }}, or in a function with requires available {of}")
+}
+
+// Generic functions.
+
+/// A copy of the global `name`'s type, `scheme`, for one use: fresh unknowns for its
+/// type parameters, and fresh effect nodes for its effect parameters.
+pub fn Checker.instantiate(self, scheme: Scheme, name: Str) -> Ty {
+    let ty = self.with_fresh_types(scheme, name, .Call)
+    let Some(known) = self.unknowns.effects.function(name) else { return self.unknowns.with_fresh_effects(ty, scheme, name, self.at) }
+    // What its code has worked out of its type so far: a result not known yet must not
+    // turn out to hold a function, whose effect this call could not copy.
+    if let .Fn { ret, .. } = self.unknowns.resolve_deep(scheme.ty) {
+        if ret.has_vars() {
+            self.unknown_results.push(UnknownResult { ty: ret, function: name, at: self.at })
+        }
+    }
+    self.unknowns.copied(ty, known, name, self.at)
+}
+
+/// `instantiate` for a trait's method, whichever impl's runs: by its type, not that of
+/// a default method of the same name.
+pub fn Checker.instantiate_trait_method(self, scheme: Scheme, name: Str) -> Ty {
+    self.unknowns.with_fresh_effects(self.with_fresh_types(scheme, name, .Trait), scheme, name, self.at)
+}
+
+fn Checker.with_fresh_types(self, scheme: Scheme, name: Str, how: Use) -> Ty {
+    if scheme.params.len() == 0 {
+        return scheme.ty
+    }
+    let args = scheme.params.iter().map(fn(_) { self.unknowns.fresh() }).to_list()
+    self.need_all(args, scheme.bounds)
+    self.note_instances(name, args, how)
+    scheme.ty.with_params(args)
+}
+
+// Enums' cases.
+
+/// If an enum has a case named `name`, which is not defined, how to write that.
+pub fn Checker.as_a_case(self, name: Str) -> Str {
+    match self.enums_with(name).first() {
+        Some(owner) => ": the case of {own_name(owner)} is .{name}, or {own_name(owner)}.{name} where nothing says its type",
+        None => "",
+    }
+}
+
+/// The enums that have a case named `name`, by name.
+fn Checker.enums_with(self, name: Str) -> List<Str> {
+    self.known.types.iter().filter(fn(ty) { ty.1.body.case(name) is Some(_) }).map(fn(ty) { ty.0 }).to_list().sort()
+}
+
+/// How to write a case of the enum `name`, as an example.
+pub fn case_of(name: Str, body: Body) -> Str {
+    match body {
+        .Enum(cases) => "{own_name(name)}.{match cases.first() { Some((case, _)) => case, None => "Case" }}",
+        .Record(_) | .Refined(_) => name,
+    }
+}
+
+/// A part of a value: what it is, and what is wanted of it, as far as that is known.
+pub record Part { ty: Ty, wanted: Ty }
+
+/// What a case holds, or a record: one with no name, or some with one.
+pub enum Parts {
+    Nothing,
+    One(Part),
+    Fields(List<(Str, Part)>),
+}
+
+/// The enum that `case` is a case of, where a `wanted` goes.
+fn Checker.owner_of(self, case: CaseName, wanted: Option<Ty>) -> Result<Str, Str> {
+    if !case.is_implied() {
+        return Ok(case.owner.means)
+    }
+    match wanted {
+        Some(.Named { name, .. }) => Ok(name),
+        None | Some(.Var(_)) => {
+            let named = self.enums_with(case.name).iter().map(fn(name) { "{own_name(name)}.{case.name}" }).to_list()
+            Err(if named.len() == 0 {
+                "{case.shown()} is not defined: no enum has a case {case.name}"
+            } else {
+                "nothing here says which enum {case.shown()} is a case of: write {named.join(" or ")}"
+            })
+        }
+        Some(ty) => Err("{case.shown()} is an enum's case, but this should be a {self.shown(ty)}"),
+    }
+}
+
+fn no_case(owner: Str, case: Str, info: TypeInfo) -> Str {
+    match info.body {
+        .Enum(cases) => "{owner} has no case {case} (its cases: {cases.iter().map(fn(c) { c.0 }).to_list().join(", ")})",
+        .Record(_) | .Refined(_) => "{owner} is no enum, so it has no case {case}",
+    }
+}
+
+/// The type that `case` makes, where a `wanted` goes, with fresh unknowns for its enum's
+/// type parameters; and what it holds.
+pub fn Checker.case(self, case: CaseName, wanted: Option<Ty>) -> Result<(Ty, Parts), Str> {
+    let where_it_goes = match wanted { Some(ty) => Some(self.resolve(ty)), None => None }
+    let owner = self.owner_of(case, where_it_goes)?
+    let Some(info) = self.known.types.get(owner) else { return Err("unknown type {owner}") }
+    let Some(held) = info.body.case(case.name) else { return Err(no_case(owner, case: case.name, info)) }
+    case.owner.means = owner
+    let args = self.fresh_args(owner, info)
+    let hints = hints_of(where_it_goes, owner, args)
+    let part = fn(ty: Ty) { Part { ty: ty.with_params(args), wanted: ty.with_params(hints) } }
+    let parts = match held {
+        .Nothing => Parts.Nothing,
+        .One(ty) => Parts.One(part(ty)),
+        .Fields(fields) => Parts.Fields(fields.iter().map(fn(f) { (f.0, part(f.1)) }).to_list()),
+    }
+    Ok((.Named { name: owner, args }, parts))
+}
+
+/// Unknowns for the type parameters of the type `name`, which is used here.
+pub fn Checker.fresh_args(self, name: Str, info: TypeInfo) -> List<Ty> {
+    let args = info.generics.iter().map(fn(_) { self.unknowns.fresh() }).to_list()
+    self.use_type(name)
+    self.well_formed(name, args)
+    args
+}
+
+/// The type arguments that a `wanted` says a value of the type `name` has, or else `args`.
+pub fn hints_of(wanted: Option<Ty>, name: Str, args: List<Ty>) -> List<Ty> {
+    match wanted { Some(.Named { name: of, args: given }) if of == name => given, _ => list(args) }
+}
+
+/// The type of `case`, or of `case(args)`, where a `wanted` goes.
+pub fn Checker.case_made(self, case: CaseName, args: Option<List<Arg>>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let (ty, parts) = self.case(case, wanted)?
+    let shown = case.shown()
+    let part = match (parts, args) {
+        (.Nothing, None) => return Ok(ty),
+        (.Nothing, Some(_)) => return Err("{shown} holds no value: write just {shown}"),
+        (.One(_), None) => return Err("{shown} holds a value: write {shown}(x), or pass fn(x) {{ {shown}(x) }}"),
+        (.Fields(fields), _) => {
+            let each = fields.iter().map(fn(f) { "{f.0}: ..." }).to_list().join(", ")
+            return Err("{shown} holds a value for each of its fields: make one with {shown} {{ {each} }}")
+        }
+        (.One(held), Some(_)) => held,
+    }
+    let given = args.unwrap_or([])
+    let _ = self.arrange(shown, None, given)?
+    if given.len() != 1 {
+        return Err("{shown} holds one value, not {given.len()}")
+    }
+    self.expect_part(given[0].value, part, "the value in {shown}")?
+    self.consume(given[0].value, part.ty)?
+    Ok(ty)
+}

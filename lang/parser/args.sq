@@ -1,0 +1,137 @@
+// The arguments of a call: which parameter each is for, and those left out.
+use @/checker/Checker
+use @/known/Slot
+use @/notes/{Filled, Note}
+use @/tree/{Arg, CaseName, Expr, FieldValue, Name}
+
+/// The name of the argument, if it is just a variable, as its file has it: it is for
+/// the parameter of that name.
+fn Arg.variable(self) -> Option<Str> { match self.value.kind { .Var(name) | .Argument(name) => Some(name.text), _ => None } }
+
+fn CaseName.again(self) -> CaseName { CaseName { owner: Name { text: self.owner.text, means: self.owner.means }, ..self } }
+
+/// A copy of a constant, for one more place that it goes.
+pub fn Expr.again(self) -> Expr {
+    let all = fn(items: List<Expr>) { items.iter().map(fn(e) { e.again() }).to_list() }
+    Expr.of(self.at, match self.kind {
+        .List(items) => .List(all(items)),
+        .Tuple(items) => .Tuple(all(items)),
+        .Negative(value) => .Negative(value.again()),
+        .Case(case) => .Case(case.again()),
+        .Call { callee, args } => .Call { callee: callee.again(), args: args.iter().map(fn(a) { Arg { name: a.name, value: a.value.again() } }).to_list() },
+        .Record { maker, fields, base } => {
+            let copies = fields.iter().map(fn(f) { FieldValue { name: f.name, value: f.value.again() } }).to_list()
+            .Record { maker: match maker { .Case(case) => .Case(case.again()), .Record(_) => maker }, fields: copies, base }
+        }
+        kind => kind,
+    })
+}
+
+/// Check the arguments of a call of `f`, which has the parameters `slots`, if they are
+/// known: that each is named if it has to be, and that what is left out has a default.
+/// What the call leaves out goes in its `note`. Gives every argument that the function
+/// gets, in the order of its parameters.
+pub fn Checker.arranged(self, note: Note, f: Str, slots: Option<List<Slot>>, args: List<Arg>) -> Result<List<Expr>, Str> {
+    let found = self.arrange(f, slots, args)?
+    let filled = match note.filled { Some(filled) => filled, None => Filled { defaults: found, type_args: [] } }
+    note.filled = Some(filled)
+    var all = args.iter().map(fn(a) { a.value }).to_list()
+    for (place, value) in filled.defaults {
+        all.insert(place, value)
+    }
+    Ok(all)
+}
+
+/// The defaults of the parameters that a call leaves out, with their places.
+pub fn Checker.arrange(self, f: Str, slots: Option<List<Slot>>, args: List<Arg>) -> Result<List<(Int, Expr)>, Str> {
+    let named = args.iter().find(fn(a) { a.name is Some(_) })
+    let Some(known) = slots else {
+        let Some(Arg { name: Some(name), .. }) = named else { return Ok([]) }
+        self.at = name.at
+        return Err("{f} has no names for its arguments: leave out {name.name}:")
+    }
+    // Then the call says how many it takes.
+    let are_required = known.iter().all(fn(s) { s.default is None })
+    if are_required && named == None && args.len() != known.len() {
+        return Ok([])
+    }
+    let call = self.at
+    var defaults: List<(Int, Expr)> = []
+    var next = 0
+    for arg in args {
+        let place = match arg.name {
+            Some(name) => {
+                self.at = name.at
+                place_named(name: name.name, f, known, next, skipped: defaults.iter().map(fn(d) { d.0 }).to_list())?
+            }
+            None => {
+                self.at = arg.value.at
+                place_of(arg, f, known, next, given: args.len())?
+            }
+        }
+        self.at = call
+        defaults = defaults + self.defaults_of(f, known, from: next, to: place)?
+        next = place + 1
+    }
+    Ok(defaults + self.defaults_of(f, known, from: next, to: known.len())?)
+}
+
+/// Which parameter the argument that names the parameter `name` is for, if the next one
+/// after those before it is `next`. The call leaves out those `skipped`.
+fn place_named(name: Str, f: Str, slots: List<Slot>, next: Int, skipped: List<Int>) -> Result<Int, Str> {
+    let Some(place) = (0..slots.len()).iter().find(fn(i) { slots[i].name == name }) else {
+        let names = slots.iter().map(fn(s) { s.name }).to_list().join(", ")
+        return Err(if slots.len() == 0 { "{f} has no parameter {name}: it takes none" } else { "{f} has no parameter {name}, only {names}" })
+    }
+    if place >= next {
+        return Ok(place)
+    }
+    Err(if skipped.contains(place) {
+        "{name} goes before {slots[next - 1].name}: arguments are in the order of {f}'s parameters"
+    } else {
+        "{f} gets its argument {name} twice"
+    })
+}
+
+/// Which parameter `arg`, which names none, is for: the next one, unless that has to be
+/// named. The call gives so many.
+fn place_of(arg: Arg, f: Str, slots: List<Slot>, next: Int, given: Int) -> Result<Int, Str> {
+    let Some(slot) = slots.get(next) else {
+        let n = slots.len()
+        return Err("{f} takes {n} argument{if n == 1 { "" } else { "s" }} at most, not {given}")
+    }
+    let (name, variable) = (slot.name, arg.variable())
+    if slot.default is Some(_) {
+        let place = (next..slots.len()).iter().find(fn(i) { Some(slots[i].name) == variable })
+        return match place { Some(found) => Ok(found), None => Err("{name} is optional in {f}, so name it: {name}: ...") }
+    }
+    match slot.twin {
+        Some(twin) if variable != Some(name) =>
+            Err("name this argument of {f}, as {name}: ... ({name} and {twin} are of one type, so nothing would tell if they were swapped)"),
+        _ => Ok(next),
+    }
+}
+
+/// The defaults of the parameters `from` to `to`, which a call of `f` leaves out.
+fn Checker.defaults_of(self, f: Str, slots: List<Slot>, from: Int, to: Int) -> Result<List<(Int, Expr)>, Str> {
+    var found: List<(Int, Expr)> = []
+    for i in from..to {
+        let Some(value) = slots[i].default else { return Err("{f} needs its argument {slots[i].name} too") }
+        // An error about it is the call's.
+        found.push((i, Expr { at: self.at, ..value.again() }))
+    }
+    Ok(found)
+}
+
+/// What to call argument `i` of `f` in an error: by its name if calls have to give it,
+/// or else by its place.
+pub fn argument(f: Str, i: Int, slots: Option<List<Slot>>) -> Str {
+    if let Some(known) = slots {
+        if let Some(slot) = known.get(i) {
+            if slot.named() {
+                return "the argument {slot.name} of {f}"
+            }
+        }
+    }
+    "argument {i + 1} of {f}"
+}

@@ -1,0 +1,542 @@
+// Who owns what: a resource has one owner at a time. What happens to lists is in
+// lists_handed.sq.
+use @/checker/Checker
+use @/lexer/Pos
+use @/lists_handed/{Dest, Snapshots}
+use @/places/{ITEM, Place}
+use @/scope/{Lender, Move, Moves}
+use @/tree/Expr
+use @/types/Ty
+
+/// What holds others and can change in place.
+pub enum Collection { List, Bytes, Map, Set }
+
+/// What errors call it.
+pub fn Collection.noun(self) -> Str {
+    match self {
+        .List => "list",
+        .Bytes => "Bytes",
+        .Map => "Map",
+        .Set => "Set",
+    }
+}
+
+/// Code that copies the one that `place` names.
+pub fn Collection.copy(self, place: Str) -> Str {
+    match self {
+        .List => "list({place})",
+        .Bytes => "bytes({place})",
+        .Map | .Set => "{place}.copy()",
+    }
+}
+
+/// Which `ty`, which is resolved, is, if it is one.
+pub fn collection(ty: Ty) -> Option<Collection> {
+    match ty {
+        .List(_) => Some(.List),
+        .Bytes => Some(.Bytes),
+        .Named { name: "Map", .. } => Some(.Map),
+        .Named { name: "Set", .. } => Some(.Set),
+        _ => None,
+    }
+}
+
+/// The types of the keys and the values of `ty`, which is resolved, if it is a Map.
+pub fn map_types(ty: Ty) -> Option<(Ty, Ty)> { match ty { .Named { name: "Map", args } => Some((args[0], args[1])), _ => None } }
+
+/// What a loop being checked moves.
+pub class LoopMoves {
+    /// How many scopes are outside it.
+    outside: Int,
+    /// What was moved as it started.
+    before: Moves,
+    /// What was moved where it can end.
+    at_breaks: Moves,
+    var can_end: Bool,
+    /// The variables whose lists (or themselves) it changes.
+    var changed: Set<(Int, Str)>,
+    /// The names for lists there were as it started, and how many lists had been
+    /// handed on.
+    names: Snapshots,
+    handed_on: Int,
+}
+
+// Moves.
+
+pub fn moved_error(name: Str, at: Pos) -> Str { "{name} was moved on line {at.line}, so it cannot be used after that" }
+
+/// Note that the local `name`, in the scope at `depth`, moves away here.
+pub fn Checker.move_local(self, depth: Int, name: Str) { self.moved.add(depth, name, Move.sure(self.at)) }
+
+/// `expr`, of type `ty`, is moved: into a variable, a field, an own parameter or a
+/// case, or out of its block. If it is a resource in a variable, that is done with.
+pub fn Checker.consume(self, expr: Expr, ty: Ty) -> Result<Nil, Str> { self.consume_to(.Keep, expr, ty) }
+
+/// As `consume`, into `dest`.
+pub fn Checker.consume_to(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, Str> {
+    if let Some(lent) = self.lent_to(expr) {
+        return Err("this function uses {lent}, a list lent to the function around it, so it cannot be kept: copy the list first (let copy = list({lent})) and use the copy in it")
+    }
+    if self.is_affine(ty) {
+        return self.consume_resource(expr)
+    }
+    self.may_have_moved(expr, ty)
+    // A lent variable of a type not known yet may turn out to be a resource: it is
+    // checked again once the statement is done.
+    if let (Some(name), .Var(_)) = (expr.variable(), self.resolve(ty)) {
+        if let Some((_, local)) = self.local(name) {
+            if local.is_lent || local.lender != None {
+                self.lent_moves.push(LentMove { ty, name, at: self.at, lender: if dest == .Change { local.lender } else { None } })
+            }
+        }
+    }
+    self.hand_on(dest, expr, ty)
+}
+
+/// A lent variable that moved while its type was still unknown.
+pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
+
+pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
+
+fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
+    if let Some(name) = expr.variable() {
+        let Some((depth, local)) = self.local(name) else {
+            return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
+        }
+        if local.is_lent {
+            return Err(lent_error(name))
+        }
+        self.not_lent_place(expr.place(), "moved")?
+        self.move_local(depth, name)
+        return Ok(nil)
+    }
+    match expr.kind {
+        .Field { base, name: field } => {
+            // Out of a record (or a tuple) that the code owns: that is done with too,
+            // and what else it holds drops when its scope ends.
+            let Some(owned) = self.owned_record(base) else {
+                return Err("a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()")
+            }
+            self.consume(base, owned)
+        }
+        .Index { .. } => Err("a resource cannot be moved out of a list"),
+        _ => Ok(nil),
+    }
+}
+
+/// `expr`, of type `ty`, is moved. If that type is not all known yet and may turn
+/// out to be a resource, the variable it is in may be done with: note that, to check
+/// its later uses once the type is known.
+pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
+    let known = self.unknowns.resolve_deep(ty)
+    if !known.has_vars() || self.is_affine(ty) {
+        return
+    }
+    let is_there = match expr.kind {
+        .Var(_) | .Argument(_) => true,
+        .Field { base, .. } => self.owned_record(base) != None,
+        _ => false,
+    }
+    let Some(place) = expr.place() else { return }
+    if let Some((depth, local)) = self.local(place.root) {
+        if is_there && !local.is_lent {
+            match self.moved.all.get((depth, place.root)) {
+                Some(Move { is_gone: true, .. }) => {}
+                _ => self.moved.add(depth, place.root, Move { unsure: Some(known), ..Move.none(self.at) }),
+            }
+        }
+    }
+}
+
+/// The type of the place `expr`, if it is a record or a tuple that the code being
+/// checked owns: a local not lent to it, or a field of one that is records all the
+/// way.
+fn Checker.owned_record(self, expr: Expr) -> Option<Ty> {
+    let ty = match (expr.variable(), expr.kind) {
+        (Some(name), _) => {
+            let (_, local) = self.local(name)?
+            if local.is_lent {
+                return None
+            }
+            local.ty
+        }
+        (None, .Field { base, name }) => {
+            let of = self.owned_record(base)?
+            match self.field_of(of, name) { Ok(field) => field, Err(_) => return None }
+        }
+        _ => return None,
+    }
+    match self.unknowns.concrete(ty) {
+        .Tuple(_) => Some(ty),
+        .Named { name, .. } => if self.known.types.get(name)?.is_class { None } else { Some(ty) },
+        _ => None,
+    }
+}
+
+/// The list lent to a function around that the function value `expr` gives uses,
+/// if it uses one.
+pub fn Checker.lent_to(self, expr: Expr) -> Option<Str> {
+    if let Some(found) = self.lent_to_one(expr) {
+        return Some(found)
+    }
+    for tail in expr.tails() {
+        if let Some(found) = self.lent_to_one(tail) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+fn Checker.lent_to_one(self, expr: Expr) -> Option<Str> {
+    if let .Fn(def) = expr.kind {
+        return self.lent_functions.get(def.at)
+    }
+    let (_, local) = self.local(expr.variable()?)?
+    local.uses_lent
+}
+
+// Lending.
+
+/// Fail if the place (or one inside it, or around it) is lent to the match arm being
+/// checked: what the arm names would change under it.
+pub fn Checker.not_lent_place(self, place: Option<Place>, how: Str) -> Result<Nil, Str> {
+    let Some(changed) = place else { return Ok(nil) }
+    match self.lent_places.iter().find(fn(lent) { lent.0.overlaps(changed) }) {
+        Some((lent, to)) => Err("{lent.shown()} is lent to {to}, so it cannot be {how} in it"),
+        None => Ok(nil),
+    }
+}
+
+/// Fail if a call of `f` is lent one resource twice (or one and a resource inside
+/// it): through either, it could change or take what the other still uses.
+pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Result<Nil, Str> {
+    var places: List<Place> = []
+    for (arg, param) in args.iter().zip(params) {
+        if self.is_affine(param) {
+            if let Some(place) = arg.place() {
+                places.push(place)
+            }
+        }
+    }
+    // Nor what holds a place lent to the match arm being checked: the call could
+    // change that place under the arm.
+    for place in places {
+        let is_in = fn(lent: (Place, Str)) { place.fields.len() < lent.0.fields.len() && place.overlaps(lent.0) }
+        if let Some((lent, to)) = self.lent_places.iter().find(is_in) {
+            return Err("{lent.shown()} is lent to {to}, so {place.shown()} cannot be passed to {f} in it")
+        }
+    }
+    for (i, place) in places.iter().enumerate() {
+        if let Some(other) = places.iter().skip(i + 1).find(fn(p) { place.overlaps(p) }) {
+            let outer = if place.fields.len() <= other.fields.len() { place } else { other }
+            return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
+        }
+    }
+    Ok(nil)
+}
+
+/// Argument `i` of a call of `f` goes to an own parameter: move it now, so later
+/// arguments cannot use it, and fail if an earlier one lends the same resource.
+pub fn Checker.give(self, f: Str, i: Int, args: List<Expr>, params: List<Ty>) -> Result<Nil, Str> {
+    let (arg, ty) = (args[i], params[i])
+    self.consume_to(.Change, arg, ty)?
+    // A list taken by `own` may change in the function: the caller's name for it must
+    // be one that may change it too.
+    if !self.is_affine(ty) && collection(self.resolve(ty)) != None {
+        self.list_may_change(arg)?
+    }
+    let Some(name) = arg.variable() else { return Ok(nil) }
+    for j in 0..i {
+        if self.is_affine(params[j]) && args[j].read_from() == Some(name) {
+            return Err("{name} is given away to {f} and passed to it again: a resource is in one place at a time")
+        }
+    }
+    Ok(nil)
+}
+
+/// The variable that it reads from: `f` in `f`, `f.a` and `f.a.b`.
+fn Expr.read_from(self) -> Option<Str> { match self.kind { .Field { base, .. } => base.read_from(), _ => self.variable() } }
+
+/// Which parameters of the global function `f` take what they are given (`own`);
+/// none for a local function or a function value.
+pub fn Checker.owns_of(self, f: Str) -> List<Bool> {
+    match (self.local(f), self.known.globals.get(f)) { (None, Some(global)) => list(global.owns), _ => [] }
+}
+
+/// The global resource that the place `expr` is, or is in.
+pub fn Checker.global_resource(self, expr: Expr) -> Option<Str> {
+    let root = expr.place()?.root
+    let global = self.known.globals.get(root)?
+    if self.local(root) == None && self.is_affine(global.scheme.ty) { Some(root) } else { None }
+}
+
+// Lists that can change.
+
+/// The kind of collection that `ty` is, if one that does not hold resources.
+pub fn Checker.list_like(self, expr: Expr, ty: Ty) -> Option<Collection> {
+    var known = self.resolve(ty)
+    if known is .Var(_) {
+        // A variable's type may be known when the slot's is not yet.
+        let (_, local) = self.local(expr.variable()?)?
+        known = self.resolve(local.ty)
+    }
+    if self.is_affine(known) { None } else { collection(known) }
+}
+
+/// The list (or other collection) at `shown`, in `root`, is lent, so it cannot be
+/// kept.
+pub fn lent_list_error(shown: Str, root: Str, lender: Lender, kind: Collection, copy: Str) -> Str {
+    match lender {
+        .Caller => "{shown} is lent to this function, so the {kind.noun()} cannot go where it could change: take it with own {root}, or give a copy: {copy}",
+        .Loop => "{root} is an item of a list, so it cannot go where it could change: give a copy: {copy}",
+    }
+}
+
+/// Fail if `name`, being given `value` of type `ty`, could change (`changes`: a var,
+/// or a class's var field) a list that never changes where it is: the program writes a
+/// copy, which shows that a change of one is no change of the other.
+pub fn Checker.not_shared(self, name: Str, value: Expr, ty: Ty, changes: Bool) -> Result<Nil, Str> {
+    // A list of resources moves: the old name cannot be used again.
+    if !changes || self.is_affine(ty) {
+        return Ok(nil)
+    }
+    let Some(kind) = collection(self.resolve(ty)) else { return Ok(nil) }
+    for tail in value.tails() {
+        if self.list_frozen(tail)? == None {
+            continue
+        }
+        if let Some(place) = tail.place() {
+            return Err("{name} could change the {kind.noun()} it is given, but {place.shown()} never changes: give it a copy: {kind.copy(place.copied())}")
+        }
+    }
+    Ok(nil)
+}
+
+/// Who lends the items of the list `expr` that are lists too, if they may change
+/// after a name for one is taken: each is one of the list's places that can change, or
+/// the list is lent. A list made just now, or one that never changes, gives its items
+/// away.
+pub fn Checker.item_lender(self, expr: Expr) -> Result<Option<Lender>, Str> {
+    let Some(place) = expr.place() else { return Ok(None) }
+    if let Some((_, local)) = self.local(place.root) {
+        if place.only_items() && local.lender != None {
+            return Ok(Some(.Loop))
+        }
+    }
+    Ok(if self.list_frozen(expr)? == None { Some(.Loop) } else { None })
+}
+
+/// Fail unless the list (or Bytes) at `expr` may change: one held by a `var`, or by a
+/// class's `var` field. A `let` means the list in it never changes, through that name or
+/// any other. A list that is not in a place (made just now) may change.
+pub fn Checker.list_may_change(self, expr: Expr) -> Result<Nil, Str> {
+    if let Some(problem) = self.list_frozen(expr)? {
+        return Err(problem)
+    }
+    self.names_differ(expr)?
+    // Where an item changes in place, the list has to have it alone.
+    var at = expr
+    while let .Index { base, .. } = at.kind {
+        base.note.item_changes = true
+        at = base
+    }
+    if let Some(place) = expr.place() {
+        if place.only_items() && self.kind_of(place.root) == Some(.Var) {
+            self.note_change(place.root)
+        }
+    }
+    Ok(nil)
+}
+
+/// The type of the variable `root`, a local or a global.
+fn Checker.type_at(self, root: Str) -> Option<Ty> {
+    if let Some((_, local)) = self.local(root) {
+        return Some(local.ty)
+    }
+    Some(self.known.globals.get(root)?.scheme.ty)
+}
+
+/// Why the list (or Bytes) at `expr` cannot change, if it cannot: what holds it is not a
+/// var, an own parameter or a class's var field. A value that is not a place is new, so
+/// it can.
+pub fn Checker.list_frozen(self, expr: Expr) -> Result<Option<Str>, Str> {
+    let Some(place) = expr.place() else {
+        return Ok(match expr.object_field() {
+            Some((field, false)) => Some("the field {field} is not a var, so what it holds cannot change: declare it var {field}"),
+            _ => None,
+        })
+    }
+    if place.only_items() {
+        return Ok(self.root_frozen(place.root))
+    }
+    let Some(root) = self.type_at(place.root) else { return Ok(None) }
+    // The type of what holds the last field that holds the list.
+    let last = (0..place.fields.len()).rev().find(fn(i) { place.fields[i] != ITEM }).unwrap_or(0)
+    var holder = root
+    for field in place.fields.iter().take(last) {
+        if field == ITEM {
+            let list_type = self.resolve(holder)
+            let Some(item) = item_of(list_type) else { return Ok(None) }
+            holder = item
+        } else {
+            holder = self.field_of(holder, field)?
+        }
+    }
+    let field = place.fields[last]
+    let held = match collection(self.resolve(self.field_of(holder, field)?)) { Some(kind) => kind.noun(), None => "list" }
+    if let (Some(of), false) = (self.ruled(holder), self.checked_at_end(if last == 0 { Some(place.root) } else { None })) {
+        return Ok(Some("{of} has an invariant, so only its own methods change what is in its {field}: add one that does this"))
+    }
+    Ok(match self.resolve(holder) {
+        .Tuple(_) => Some("a tuple's parts do not change, so neither does the {held} in .{field}: build a new tuple with a new {held}"),
+        .Named { name, .. } if self.changes_field(name, field) => None,
+        .Named { name, .. } if self.is_class(name) =>
+            Some("the field {field} is not a var, so the {held} in it cannot change: declare it var {field}"),
+        _ => Some("a record's fields do not change, so neither does the {held} in .{field}: build a new record with a new {held}"),
+    })
+}
+
+/// The type of an item of `ty`, which is resolved: a list's, or a Map's value.
+fn item_of(ty: Ty) -> Option<Ty> {
+    if let .List(item) = ty {
+        return Some(item)
+    }
+    Some(map_types(ty)?.1)
+}
+
+fn Checker.is_class(self, name: Str) -> Bool { match self.known.types.get(name) { Some(info) => info.is_class, None => false } }
+
+/// Whether `field` is a `var` field of the class `name`.
+fn Checker.changes_field(self, name: Str, field: Str) -> Bool {
+    match self.known.types.get(name) { Some(info) => info.is_class && info.vars.contains(field), None => false }
+}
+
+/// What the variable `root` is; a list, if it is none of them.
+pub fn Checker.kind_at(self, root: Str) -> Collection {
+    match self.type_at(root) { Some(ty) => collection(self.resolve(ty)).unwrap_or(.List), None => .List }
+}
+
+/// Why the list in the variable `root` cannot change, if it cannot.
+fn Checker.root_frozen(self, root: Str) -> Option<Str> {
+    if let Some((_, local)) = self.local(root) {
+        if local.is_owned || local.changes {
+            return None
+        }
+    }
+    let kind = self.kind_of(root)?
+    if kind == .Var {
+        return None
+    }
+    let held = self.kind_at(root)
+    Some("{root} is not a var, so the {held.noun()} in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {held.copy(root)}")
+}
+
+/// A function cannot change a global list of resources: code that called it may be lent
+/// one of its items.
+pub fn Checker.not_global_list(self, expr: Expr) -> Result<Nil, Str> {
+    match self.global_resource(expr) {
+        Some(root) if self.functions.len() > 0 => Err("{root} is a global, which the session keeps: a function cannot change the resources in it"),
+        _ => Ok(nil),
+    }
+}
+
+/// Fail if what was just moved into the place `expr` was what holds it: a resource would
+/// hold itself, and never be dropped.
+pub fn Checker.not_into_itself(self, expr: Expr) -> Result<Nil, Str> {
+    let Some(place) = expr.place() else { return Ok(nil) }
+    let Some((depth, _)) = self.local(place.root) else { return Ok(nil) }
+    match self.moved.all.get((depth, place.root)) {
+        Some(Move { is_gone: true, .. }) => Err("{place.root} is moved into a place inside itself: a resource cannot hold itself"),
+        _ => Ok(nil),
+    }
+}
+
+// Lists that loops walk.
+
+/// The list a loop walks, `expr`, as a place that can be followed (a variable or a field in
+/// one), and the depth of the variable's scope.
+pub fn Checker.walked_place(self, expr: Expr) -> Option<(Place, Option<Int>)> {
+    let place = expr.place()?
+    if place.fields.contains(ITEM) {
+        return None
+    }
+    let depth = match self.local(place.root) { Some((at, _)) => Some(at), None => None }
+    Some((place, depth))
+}
+
+/// Fail if the list `expr`, which code changes in place, is one that a loop around it
+/// walks.
+pub fn Checker.not_walked(self, expr: Expr) -> Result<Nil, Str> {
+    match self.walked_place(expr) {
+        Some(walked) if self.walked.contains(walked) => Err("{walked.0.shown()} cannot change inside a loop that walks it"),
+        _ => Ok(nil),
+    }
+}
+
+/// The built-in method `name` is called on `target`, with `args` after it, and `types` are
+/// the types of all of them: check that it may change what it does.
+pub fn Checker.list_changes(self, name: Str, target: Expr, args: List<Expr>, types: List<Ty>, item: Option<Int>) -> Result<Nil, Str> {
+    let is_changed = ["push", "insert", "pop"].contains(name)
+    if is_changed || ["push_str", "push_bytes", "set_be", "set_le", "set_bytes"].contains(name) {
+        self.list_may_change(target)?
+        // pop's item is a use of its own.
+        if name != "pop" {
+            self.not_lost(target, types[0])?
+        }
+    }
+    if !is_changed {
+        return Ok(nil)
+    }
+    if self.is_affine(types[0]) {
+        self.not_global_list(target)?
+    }
+    self.not_lent_place(target.place(), "changed")?
+    self.not_walked(target)?
+    if let Some(i) = item {
+        self.consume_to(.Change, args[i - 1], types[i])?
+        self.not_into_itself(target)?
+    }
+    Ok(nil)
+}
+
+// Loops.
+
+/// The loop being checked can end here, by a `break` or as its head is done: what is moved
+/// now is moved after it.
+pub fn Checker.loop_can_end(self) {
+    if let Some(this) = self.loops.last() {
+        this.can_end = true
+        for (key, moved) in self.moved.all.iter() {
+            if key.0 < this.outside {
+                this.at_breaks.add(depth: key.0, key.1, moved)
+            }
+        }
+    }
+}
+
+/// Fail if something defined outside the loop being checked was moved since it started: the
+/// next time round would move it again.
+pub fn Checker.not_moved_again(self, this: LoopMoves) -> Result<Nil, Str> {
+    for ((depth, name), Move { at, is_gone, unsure, .. }) in self.moved.all.iter() {
+        let is_old = match this.before.all.get((depth, name)) {
+            Some(old) => old.is_gone || (!is_gone && old.unsure is Some(_)),
+            None => false,
+        }
+        if depth >= this.outside || is_old || !(is_gone || unsure is Some(_)) {
+            continue
+        }
+        let problem = "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        if let (Some(ty), false) = (unsure, is_gone) {
+            self.unsure_uses.push(UnsureUse { ty, at, problem })
+            continue
+        }
+        self.at = at
+        let is_iter = match self.local(name) { Some((_, local)) => self.resolve(local.ty) is .Iter { .. }, None => false }
+        return Err(if is_iter { "{name} is an Iter, used once, so a loop cannot use it: make it inside the loop" } else { problem })
+    }
+    Ok(nil)
+}
+
+/// A use of what may have moved, and the error it is if that type turns out to be a
+/// resource.
+pub record UnsureUse { ty: Ty, at: Pos, problem: Str }

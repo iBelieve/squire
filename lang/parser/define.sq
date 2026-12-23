@@ -1,0 +1,666 @@
+// What a file defines, before any of its code is checked: its types, then its
+// traits, its impls (impls.sq) and its functions, which so can name each other in
+// any order.
+use @/rules/{claims_of, is_check, kept_by, made_by}
+use @/tree/Claim
+use @/auto_traits/auto_named
+use @/checker/Checker
+use @/known/{Body, Held, TraitInfo, TraitMethod, TypeInfo}
+use @/lexer/Pos
+use @/scope/{BUILT_IN_TYPES, method_parts, own_name}
+use @/tree/{Expr, FieldDef, Function, Stmt, StmtKind, TraitDef, Type, TypeBody, TypeDef}
+use @/types/{Scheme, Ty}
+use @/written/{Sort, generics_of, names_iter}
+use @/auto_traits/Generics
+
+/// The prelude's classes that are values, like a list: one that can change has one
+/// name at a time, and one held by `let` never changes.
+pub let COLLECTIONS = ["Map", "Set"]
+
+/// The prelude's resource that a function which yields can make, and a `for await`
+/// loop reads.
+pub let STREAM = "Stream"
+
+fn starts_with_capital(name: Str) -> Bool {
+    let short = own_name(name)
+    short.byte_len() > 0 && char(short.byte_at(0)).is_ascii_uppercase()
+}
+
+/// `name` with its first letter a capital.
+fn capitalized(name: Str) -> Str {
+    if name.byte_len() == 0 || !char(name.byte_at(0)).is_ascii() {
+        return name
+    }
+    "{char(name.byte_at(0)).to_ascii_uppercase()}{name.byte_slice(start: 1, end: name.byte_len())}"
+}
+
+fn built_in(name: Str) -> Str { "{name} is built in: pick another name" }
+
+/// Define what `block` does, before its statements run.
+pub fn Checker.hoist(self, block: List<Stmt>) -> Result<Nil, Str> {
+    self.define_types(block)?
+    self.define_traits(block)?
+    self.bounds_are_traits(block)?
+    let names = self.names_once(block)?
+    let is_top = self.scopes.len() == 0
+    for stmt in block {
+        if let .Impl(def) = stmt.kind {
+            self.at = stmt.at
+            if !is_top {
+                return Err("impls are defined at the top level, not inside a block")
+            }
+            let result = self.define_impl(def, names)
+            self.clear_generics()
+            result?
+        }
+    }
+    for stmt in block {
+        if let .Fn(def) = stmt.kind {
+            self.at = stmt.at
+            self.not_a_converter(def)?
+            if is_top { self.define_function(def)? } else { self.define_local_function(def)? }
+        }
+    }
+    Ok(nil)
+}
+
+/// The names that a statement defines.
+pub fn StmtKind.defined(self) -> List<Str> {
+    match self {
+        .Let { name, .. } | .Type(TypeDef { name, .. }) | .Trait(TraitDef { name, .. }) => [name.means],
+        .Unpack { pattern, .. } | .LetElse { pattern, .. } => pattern.names().iter().map(fn(name) { name.means }).to_list(),
+        .Fn(def) => [def.title()],
+        .Impl(def) => def.methods.iter().map(fn(m) { m.title() }).to_list(),
+        _ => [],
+    }
+}
+
+/// Fail if the block defines a name twice; the names it defines.
+fn Checker.names_once(self, block: List<Stmt>) -> Result<Set<Str>, Str> {
+    var names: Set<Str> = Set()
+    var impls: Set<(Str, Str)> = Set()
+    for stmt in block {
+        var suffix = ": assign it with NAME = ..., or pick another name"
+        if let .Impl(def) = stmt.kind {
+            self.at = stmt.at
+            let of = (def.trait_name.means, def.target.means)
+            if impls.contains(of) {
+                return Err("impl {def.title()} is here twice")
+            }
+            impls.insert(of)
+            suffix = ": impl {def.title()} defines it too"
+        }
+        for name in stmt.kind.defined() {
+            // `let _ = ...` drops a value on purpose, as often as needed.
+            if name != "_" && names.contains(name) {
+                self.at = stmt.at
+                return Err("{name} is defined twice here{suffix.replace(from: "NAME", to: name)}")
+            }
+            names.insert(name)
+        }
+    }
+    Ok(names)
+}
+
+// Functions.
+
+/// Fail if `def` has the name of a function that comes with its type, but is not that.
+fn Checker.not_a_converter(self, def: Function) -> Result<Nil, Str> {
+    let title = def.title()
+    match method_parts(title) {
+        Some((of, "new" | "from")) if !is_check(def) && self.known.refined(.Named { name: of, args: [] }) is Some(_) =>
+            Err("{title} comes with the type {of}, whose where it checks: pick another name"),
+        _ => Ok(nil),
+    }
+}
+
+/// Make `def`, a function at the top level, known by its signature.
+fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
+    let name = def.title()
+    if let Some((key, _)) = method_parts(name) {
+        // `m[key]`, `==` and the interpreter count on them.
+        if !self.in_prelude && (COLLECTIONS.contains(key) || key == STREAM) && self.known.globals.contains_key(name) {
+            return Err(built_in(name))
+        }
+        if let Some(owner) = self.known.owners.get(name) {
+            return Err("{name} is {owner}'s method for {key}: change it in impl {owner} for {key} {{ ... }}")
+        }
+    }
+    let result = self.define_with(def, .Top(name))
+    self.clear_generics()
+    result?
+    self.requirements_fit(name, def)?
+    self.is_drop_method(name, def)?
+    let Some(global) = self.known.globals.get(name) else { return Ok(nil) }
+    global.is_static = def.is_static()
+    global.owns = def.params.iter().map(fn(p) { p.owned }).to_list()
+    global.changes = if def.changes_raw() { Some(1) } else { None }
+    global.given = def.of_layout || is_check(def)
+    global.requires = def.requires.iter().map(fn(r) { r.name.means }).to_list()
+    global.checks_caller = def.checks_caller()
+    Ok(nil)
+}
+
+/// Whether it changes the Bytes it is lent, its first parameter: only a byte
+/// layout's `write_to` does (layout.sq).
+pub fn Function.changes_raw(self) -> Bool { self.of_layout && self.title().ends_with(".write_to") }
+
+/// Define `def` by the type and the parameters that its signature says.
+fn Checker.define_with(self, def: Function, sort: Sort) -> Result<Nil, Str> {
+    if sort != .Local {
+        self.set_generics(def)?
+    }
+    let ty = self.signature(def, sort)?
+    let .Fn { params, .. } = ty else { return Ok(nil) }
+    let slots = self.slots(def, params)?
+    let name = def.title()
+    self.define(name, ty, .Fn)?
+    match self.local(name) {
+        Some((_, local)) => { local.slots = Some(slots) }
+        None => if let Some(global) = self.known.globals.get(name) { global.slots = Some(slots) },
+    }
+    Ok(nil)
+}
+
+/// Make `def`, a function inside a block, known by its signature.
+fn Checker.define_local_function(self, def: Function) -> Result<Nil, Str> {
+    if def.generics.len() > 0 {
+        return Err("only top-level functions can be generic")
+    }
+    if def.receiver is Some(_) {
+        return Err("methods are defined at the top level, not inside a block")
+    }
+    let name = def.title()
+    self.define_with(def, .Local)?
+    for needed in def.requires {
+        self.at = needed.at
+        return Err("only top-level functions have requires: {name} can call {needed.name.means} if the block it is in is one where that is there")
+    }
+    if def.params.iter().any(fn(p) { p.owned }) {
+        return Err("only top-level functions take own parameters")
+    }
+    Ok(nil)
+}
+
+/// Fail if the function `name` cannot have the `requires` that `def` does.
+fn Checker.requirements_fit(self, name: Str, def: Function) -> Result<Nil, Str> {
+    let is_drop = name.ends_with(".drop")
+    for needed in def.requires {
+        self.at = needed.at
+        let needs = needed.name.means
+        if is_drop {
+            return Err("{name} runs by itself, so it cannot have requires: ask inside it, with if available {needs} {{ ... }}")
+        }
+        if !self.may_be_missing(needs) {
+            return Err("requires available is for an interface that a use optional line names, and {needs} is not one")
+        }
+    }
+    if is_drop && def.checks_caller() {
+        return Err("{name} runs by itself, so it cannot have requires: no call is wrong")
+    }
+    Ok(nil)
+}
+
+/// Whether the interface is one that may be missing (`use optional`).
+pub fn Checker.may_be_missing(self, name: Str) -> Bool { self.optional.values().any(fn(one) { one.0 == name }) }
+
+/// Fail unless `name`, if it is a resource's drop method, is one that can run by
+/// itself as its owner finishes.
+fn Checker.is_drop_method(self, name: Str, def: Function) -> Result<Nil, Str> {
+    let Some((key, "drop")) = method_parts(name) else { return Ok(nil) }
+    let Some(TypeInfo { is_resource: true, .. }) = self.known.types.get(key) else { return Ok(nil) }
+    let gives_nil = match def.ret { None => true, Some(.Named { name: ret, .. }) => ret.means == "Nil", Some(_) => false }
+    let takes_self = def.params.len() == 1 && def.params[0].name == "self" && !def.params[0].owned
+    if !takes_self || !gives_nil {
+        return Err("{key}.drop runs by itself when a {key} is done with, so it is fn {key}.drop(self), taking nothing else and giving back nothing")
+    }
+    if let Some(function) = self.unknowns.effects.function(name) {
+        self.unknowns.effects.pin_never(function.own_node, "{name} runs by itself once its {key} is done with, so it cannot suspend")
+    }
+    Ok(nil)
+}
+
+// Traits.
+
+/// Fail if a trait cannot have the name.
+fn Checker.names_a_new_trait(self, name: Str) -> Result<Nil, Str> {
+    let short = own_name(name)
+    if BUILT_IN_TYPES.contains(short) || auto_named(short) is Some(_) || short == "Self" {
+        return Err(built_in(name))
+    }
+    if !starts_with_capital(name) {
+        return Err("trait names start with a capital letter, like {capitalized(name)}")
+    }
+    if self.known.types.contains_key(name) {
+        return Err("{name} is a type: pick another name for the trait")
+    }
+    Ok(nil)
+}
+
+/// Define the block's traits, after its types and before its impls and functions,
+/// which can name them.
+fn Checker.define_traits(self, block: List<Stmt>) -> Result<Nil, Str> {
+    // Every name first, so methods can name any of them.
+    for stmt in block {
+        let .Trait(def) = stmt.kind else { continue }
+        self.at = stmt.at
+        if self.scopes.len() > 0 {
+            return Err("traits are defined at the top level, not inside a block")
+        }
+        self.names_a_new_trait(def.name.means)?
+        self.known.traits.insert(def.name.means, TraitInfo { methods: [], uses: Set() })
+    }
+    for stmt in block {
+        let .Trait(def) = stmt.kind else { continue }
+        var methods: List<TraitMethod> = []
+        for method in def.methods {
+            self.at = method.def.at
+            let result = self.trait_method(method.def, method.has_body)
+            self.clear_generics()
+            methods.push(result?)
+        }
+        if let Some(info) = self.known.traits.get(def.name.means) {
+            info.methods = methods
+        }
+    }
+    Ok(nil)
+}
+
+fn Checker.trait_method(self, def: Function, has_default: Bool) -> Result<TraitMethod, Str> {
+    self.set_generics(def)?
+    let ty = self.signature(def, .Trait)?
+    let (params, effects) = match ty { .Fn { params, eff: .Params(numbers), .. } => (params, numbers.len()), _ => ([], 0) }
+    let scheme = Scheme { params: self.generics.names, bounds: self.generics.bounds, ty, effects }
+    Ok(TraitMethod { name: def.method_name(), scheme, slots: Some(self.slots(def, params)?), has_default })
+}
+
+/// Fail unless the traits that the block's types ask of their type parameters are
+/// defined, as those are after types.
+fn Checker.bounds_are_traits(self, block: List<Stmt>) -> Result<Nil, Str> {
+    for stmt in block {
+        let .Type(def) = stmt.kind else { continue }
+        self.at = stmt.at
+        for param in def.generics {
+            for name in param.traits {
+                self.is_a_trait(name: name.means, param: param.name)?
+            }
+        }
+    }
+    Ok(nil)
+}
+
+// Types.
+
+/// The block's types, each with where its statement is.
+fn types_in(block: List<Stmt>) -> List<(Pos, TypeDef)> {
+    var defs: List<(Pos, TypeDef)> = []
+    for stmt in block {
+        if let .Type(def) = stmt.kind {
+            defs.push((stmt.at, def))
+        }
+    }
+    defs
+}
+
+/// What the block says of the values of its types, by their names.
+fn rules_in(block: List<Stmt>) -> Map<Str, List<Claim>> {
+    var rules: Map<Str, List<Claim>> = Map()
+    for stmt in block {
+        let .Fn(def) = stmt.kind else { continue }
+        for of in [kept_by(def), made_by(def)] {
+            if let (Some(name), claims) = (of, claims_of(def)) {
+                if claims.len() > 0 {
+                    rules[name] = claims
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// Define the block's records, classes and enums before anything else, so they can
+/// refer to each other (and to themselves) in any order.
+fn Checker.define_types(self, block: List<Stmt>) -> Result<Nil, Str> {
+    // A function type in a type's definition can hold any function.
+    let before = replace(self.written, .Never)
+    let result = self.define_all_types(types_in(block), rules_in(block))
+    self.written = before
+    result
+}
+
+fn Checker.define_all_types(self, defs: List<(Pos, TypeDef)>, rules: Map<Str, List<Claim>>) -> Result<Nil, Str> {
+    let names = Set.from(defs.iter().map(fn(d) { d.1.name.means }))
+    // Every name first, so the types of fields can name any of them.
+    for (at, def) in defs {
+        self.at = at
+        self.names_a_new_type(def, names)?
+        self.known.define_type(def.name.means, TypeInfo { rules: rules.get(def.name.means).unwrap_or([]), ..def.outline() })
+    }
+    for (at, def) in defs {
+        self.at = at
+        self.define_body(def)?
+    }
+    for (at, def) in defs {
+        self.at = at
+        self.does_not_grow(def)?
+    }
+    for (at, def) in defs {
+        self.at = at
+        self.class_holds_no_resource(def)?
+    }
+    if let Some((at, _)) = defs.first() {
+        self.no_class_became_resource(at)?
+    }
+    self.set_defaults(defs.iter().map(fn(d) { d.1 }).filter(fn(def) { def.defaults.len() > 0 }).to_list())
+}
+
+/// Fail if a type cannot have the name or the type parameters that `def` does.
+fn Checker.names_a_new_type(self, def: TypeDef, names: Set<Str>) -> Result<Nil, Str> {
+    if self.scopes.len() > 0 {
+        return Err("records, classes and enums are defined at the top level, not inside a block")
+    }
+    let name = def.name.means
+    self.forget_given(name)
+    let short = own_name(name)
+    // (The prelude defines some of them.)
+    if !self.in_prelude && (COLLECTIONS.contains(short) || BUILT_IN_TYPES.contains(short) || short == STREAM) {
+        return Err(built_in(name))
+    }
+    if !starts_with_capital(name) {
+        return Err("type names start with a capital letter, like {capitalized(name)}")
+    }
+    if short == "Self" {
+        return Err(built_in(name))
+    }
+    if self.is_trait(name) {
+        return Err("{name} is a trait: pick another name")
+    }
+    for generic in def.generics {
+        let param = generic.name
+        // A module or a library does not see the program's own types (the root's, the world's,
+        // and those a block takes), so its type parameters can have their names.
+        let is_seen = !name.contains("/") && (names.contains(param) || self.known.types.contains_key(param))
+        let is_type = BUILT_IN_TYPES.contains(param) || COLLECTIONS.contains(param) || param == "Self" || param == STREAM || is_seen
+        if is_type || self.is_trait(param) {
+            return Err("{param} is a {if is_type { "type" } else { "trait" }}: name {name}'s type parameter something else, like {name}<T>")
+        }
+    }
+    Ok(nil)
+}
+
+/// What an earlier definition of the type gave it goes: the new one gives it again.
+fn Checker.forget_given(self, name: Str) {
+    let given = self.known.globals.iter().filter(fn(global) { global.1.given && global.0.starts_with("{name}.") })
+    for (global, _) in given.to_list() {
+        let _ = self.known.globals.remove(global)
+        self.removed.insert(global)
+    }
+}
+
+fn TypeBody.fields(self) -> List<FieldDef> {
+    match self { .Record(fields) | .Class(fields) | .Resource(fields) => fields, .Enum(_) | .Refined(_) => [] }
+}
+
+/// What is known of the type before the types of its fields are.
+fn TypeDef.outline(self) -> TypeInfo {
+    let generics = generics_of(self.generics)
+    let changing = self.body.fields().iter().filter(fn(f) { f.mutable })
+    TypeInfo {
+        generics: generics.names,
+        bounds: generics.bounds,
+        body: .Record([]),
+        is_class: self.body is .Class(_) | .Resource(_),
+        is_resource: self.body is .Resource(_),
+        vars: changing.map(fn(f) { f.name }).to_list(),
+        defaults: [],
+        rules: [],
+    }
+}
+
+/// Every field in the definition, those of its cases too.
+fn TypeBody.all_fields(self) -> List<FieldDef> {
+    var all = list(self.fields())
+    if let .Enum(cases) = self {
+        for case in cases {
+            if let .Fields(fields) = case.holds {
+                for field in fields {
+                    all.push(field)
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Every type in the definition.
+fn TypeBody.types(self) -> List<Type> {
+    if let .Refined(base) = self {
+        return [base]
+    }
+    var all = self.all_fields().iter().map(fn(f) { f.ty }).to_list()
+    if let .Enum(cases) = self {
+        for case in cases {
+            if let .One(ty) = case.holds {
+                all.push(ty)
+            }
+        }
+    }
+    all
+}
+
+/// Give the type what its definition says it holds.
+fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
+    let name = def.name.means
+    let (from, to) = self.made_lines
+    if def.at.line < from || def.at.line >= to {
+        if let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
+            return Err("{field.name}: names starting with __ are for the code made for a world's imports")
+        }
+    }
+    if def.body.types().iter().any(names_iter) {
+        return Err("{name} cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()")
+    }
+    // Its type parameters are in force in its fields' types.
+    let before = replace(self.generics, generics_of(def.generics))
+    let made = self.body_of(def.body)
+    self.generics = before
+    let body = made?
+    let held = body.types()
+    // A Stream's say what its writer gives, which its type does not.
+    if !held.contains(.Writer) {
+        for (i, generic) in def.generics.iter().enumerate() {
+            if !held.iter().any(fn(ty) { ty.has_param(i) }) {
+                return Err("{name} never uses its type parameter {generic.name}: give a field or case a {generic.name}, or leave {generic.name} out")
+            }
+        }
+    }
+    self.known.define_type(name, TypeInfo { body, ..self.known.types[name] })
+    Ok(nil)
+}
+
+fn Checker.fields_of(self, fields: List<FieldDef>) -> Result<List<(Str, Ty)>, Str> {
+    var all: List<(Str, Ty)> = []
+    for field in fields {
+        all.push((field.name, self.written_type(field.ty)?))
+    }
+    Ok(all)
+}
+
+fn Checker.body_of(self, body: TypeBody) -> Result<Body, Str> {
+    if let .Refined(base) = body {
+        let ty = self.written_type(base)?
+        if !(ty is .Integer(_) | .Float | .Char | .Str) {
+            return Err("a type with a where is made of numbers, Chars or Strs, not {self.shown(ty)}: a record can have a where too")
+        }
+        return Ok(.Refined(ty))
+    }
+    let .Enum(cases) = body else { return Ok(.Record(self.fields_of(body.fields())?)) }
+    var all: List<(Str, Held)> = []
+    for case in cases {
+        if !starts_with_capital(case.name) {
+            return Err("case names start with a capital letter, like {capitalized(case.name)}")
+        }
+        all.push((case.name, match case.holds {
+            .Nothing => .Nothing,
+            .One(ty) => .One(self.written_type(ty)?),
+            .Fields(fields) => .Fields(self.fields_of(fields)?),
+        }))
+    }
+    Ok(.Enum(all))
+}
+
+/// Fail if the type holds itself (through others or not) with type arguments that
+/// are not just its own: `Tree<T>` can hold a `List<Tree<T>>`, but not a
+/// `Tree<List<T>>`, which would hold a `Tree<List<List<T>>>`, and so on without end.
+fn Checker.does_not_grow(self, def: TypeDef) -> Result<Nil, Str> {
+    let name = def.name.means
+    let info = self.known.types[name]
+    for ty in info.body.types() {
+        if let Some(bad) = self.growing(ty, name) {
+            return Err("{name} holds {bad.shown(names: info.generics)}, which holds {name} again: a type that holds itself passes its type parameters on as they are, like {name}<{info.generics.join(", ")}>")
+        }
+    }
+    Ok(nil)
+}
+
+/// A type in `ty` that holds the type `name` (or is it) and takes a type argument
+/// that holds a type parameter but is not one: then each copy of `name` holds a
+/// bigger one. (`Tree<Int>` is fine.)
+fn Checker.growing(self, ty: Ty, name: Str) -> Option<Ty> {
+    if let .Named { name: outer, args } = ty {
+        let grows = args.iter().any(fn(arg) { !(arg is .Param(_)) && arg.any(fn(part) { part is .Param(_) }) })
+        if grows && self.reaches_type(from: outer, to: name) {
+            return Some(ty)
+        }
+    }
+    for part in ty.parts() {
+        if let Some(found) = self.growing(part, name) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+/// Whether the type `from` is `to` or holds it, through any others.
+fn Checker.reaches_type(self, from: Str, to: Str) -> Bool {
+    var seen: Set<Str> = Set()
+    var pending = [from]
+    while pending.len() > 0 {
+        let name = pending.pop()
+        if name == to {
+            return true
+        }
+        if seen.contains(name) {
+            continue
+        }
+        seen.insert(name)
+        if let Some(info) = self.known.types.get(name) {
+            for ty in info.body.types() {
+                for held in named_in(ty) {
+                    pending.push(held)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The records, classes and enums that `ty` names, anywhere in it.
+pub fn named_in(ty: Ty) -> List<Str> {
+    var names: List<Str> = []
+    if let .Named { name, .. } = ty {
+        names.push(name)
+    }
+    for part in ty.parts() {
+        for name in named_in(part) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// The first of the fields that holds a resource.
+fn Checker.resource_in(self, body: Body) -> Option<(Str, Ty)> {
+    match body { .Record(fields) => fields.iter().find(fn(f) { self.is_affine(f.1) }), .Enum(_) | .Refined(_) => None }
+}
+
+/// Fail if a class holds a resource: it can be shared, and a shared holder has no
+/// one moment to drop it. (A record holding one is moved like one, so it has one
+/// owner.)
+fn Checker.class_holds_no_resource(self, def: TypeDef) -> Result<Nil, Str> {
+    let name = def.name.means
+    if def.body is .Class(_) {
+        if let Some((field, ty)) = self.resource_in(self.known.types[name].body) {
+            return Err("a class cannot hold a resource ({field}: {self.shown(ty)}): make {name} a resource too")
+        }
+    }
+    Ok(nil)
+}
+
+/// Nor can one defined earlier, whose field's type just became one.
+fn Checker.no_class_became_resource(self, at: Pos) -> Result<Nil, Str> {
+    for name in self.known.types.keys().to_list().sort() {
+        let info = self.known.types[name]
+        if !info.is_class || info.is_resource {
+            continue
+        }
+        if let Some((field, ty)) = self.resource_in(info.body) {
+            self.at = at
+            return Err("{name} holds {field}: {self.shown(ty)}, which would be a resource: make {name} a resource too, in the same input")
+        }
+    }
+    Ok(nil)
+}
+
+/// The names of the records that the constant `expr` makes.
+fn records_in(expr: Expr) -> List<Str> {
+    var names: List<Str> = []
+    var parts: List<Expr> = []
+    match expr.kind {
+        .List(items) | .Tuple(items) => { parts = list(items) }
+        .Call { args, .. } => { parts = args.iter().map(fn(a) { a.value }).to_list() }
+        .Record { maker, fields, .. } => {
+            if let .Record(name) = maker {
+                names.push(name.means)
+            }
+            parts = fields.iter().map(fn(f) { f.value }).to_list()
+        }
+        _ => {}
+    }
+    for part in parts {
+        for name in records_in(part) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Check the defaults of the fields of `defs`, each after those of the records its
+/// own are made of, and note them for the records that leave them out.
+fn Checker.set_defaults(self, defs: List<TypeDef>) -> Result<Nil, Str> {
+    var pending = list(defs)
+    while pending.len() > 0 {
+        let names = pending.iter().map(fn(def) { def.name.means }).to_list()
+        let is_ready = fn(def: TypeDef) {
+            !def.defaults.iter().any(fn(d) { records_in(d.value).iter().any(fn(made) { names.contains(made) }) })
+        }
+        let Some(def) = pending.iter().find(is_ready) else {
+            self.at = pending[0].defaults[0].value.at
+            return Err("a default of {names[0]} is made with that default again, without end: give the field a value there")
+        }
+        let name = def.name.means
+        pending = pending.iter().filter(fn(other) { other.name.means != name }).to_list()
+        let info = self.known.types[name]
+        let before = replace(self.generics, Generics { names: info.generics, bounds: info.bounds })
+        for field in def.defaults {
+            if let .Record(fields) = info.body {
+                if let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
+                    self.constant(field.value, ty, field.name)?
+                }
+            }
+        }
+        self.generics = before
+        self.known.define_type(name, TypeInfo { defaults: def.defaults, ..info })
+    }
+    Ok(nil)
+}

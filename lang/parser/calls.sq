@@ -1,0 +1,420 @@
+// Calls: of functions, methods and what is built in.
+use @/args/argument
+use @/builtins/{Builtin, builtin, is_place_form}
+use @/checker/Checker
+use @/known/Slot
+use @/notes/{Filled, Note}
+use @/places/Place
+use @/scope/BUILT_IN_TYPES
+use @/tree/{Arg, Expr}
+use @/types/{INT, Ty, option}
+use @/known/TraitMethod
+use @/own/collection
+
+/// The methods of Map and Set that change them, so that need one that may change.
+let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
+
+/// Their methods that only their other methods call: they could break what the class keeps true.
+let COLLECTION_OWN = ["Map.at", "Map.entry_of", "Map.place", "Map.rebuild"]
+
+/// What the code made for a world's imports calls: `__host(import, owns, args...)`.
+let HOST = "__host"
+
+/// A function that code calls: its name, its type here, its parameters, and which of those take what they are
+/// given for good.
+record Called { name: Str, ty: Ty, slots: Option<List<Slot>>, owns: List<Bool> }
+
+/// Note, in `note`, the type arguments chosen since `first` for the generic function called.
+fn Checker.note_type_args(self, note: Note, first: Int) {
+    if self.is_trial {
+        return nil
+    }
+    let types = self.instances.iter().skip(first).map(fn(i) { i.ty }).to_list()
+    if let (true, Some(filled)) = (types.len() > 0, note.filled) {
+        note.filled = Some(Filled { type_args: types, ..filled })
+    }
+}
+
+/// `callee(args)`.
+pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Result<Ty, Str> {
+    let .Var(name) = callee.kind else {
+        let all = self.arranged(note, "this function", None, args)?
+        let ty = self.expr(callee)?
+        return self.call(Called { name: "this function", ty, slots: None, owns: [] }, all)
+    }
+    let of = name.means
+    if !self.is_value(of) && (self.known.types.contains_key(of) || BUILT_IN_TYPES.contains(of)) {
+        // `Counter(args)`: `Counter.new(args)`.
+        if self.known.globals.contains_key("{of}.new") {
+            return self.static_call(note, of, name: "new", args)
+        }
+        let other = match self.known.types.get(of) {
+            Some(info) if info.body is .Record(_) => "or make one with {of} {{ ... }}",
+            _ => "or use one of its cases",
+        }
+        return Err("{of}(...) calls {of}.new, which is not defined: fn {of}.new(...) defines it, {other}")
+    }
+    self.note_read(of)
+    self.call_named(note, of, args)
+}
+
+/// `ty_name.name(args)`: the static function `fn Type.name(...)`.
+fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) -> Result<Ty, Str> {
+    let f = "{of}.{name}"
+    match self.known.globals.get(f) {
+        Some(global) if global.is_static => {}
+        Some(_) => return Err("{f} is a method: call it on a {of}, like x.{name}()"),
+        None => return Err("{of} has no static function {name}: fn {of}.{name}(...) defines one"),
+    }
+    let (called, all) = self.called_global(note, f, args)?
+    let ret = self.call(called, all)?
+    note.callee = Some(.Static(f))
+    Ok(ret)
+}
+
+/// The global function `f`, for a call of it with `args`, and all its arguments.
+fn Checker.called_global(self, note: Note, f: Str, args: List<Arg>) -> Result<(Called, List<Expr>), Str> {
+    self.visible(f)?
+    self.can_be_called(f)?
+    let Some(scheme) = self.scheme_of(f) else { return Err("{f} is not defined") }
+    let first = self.instances.len()
+    let ty = self.instantiate(scheme, f)
+    self.note_callee_type(note, ty)
+    let slots = self.slots_of(f)
+    let owns = self.owns_of(f)
+    let all = self.arranged(note, f, slots, args)?
+    self.note_type_args(note, first)
+    Ok((Called { name: f, ty, slots, owns }, all))
+}
+
+fn Checker.note_callee_type(self, note: Note, ty: Ty) {
+    if !self.is_trial && note.callee_type == None {
+        note.callee_type = Some(ty)
+    }
+}
+
+/// A call of the function named `name`: a variable, a global or a built-in.
+fn Checker.call_named(self, note: Note, name: Str, args: List<Arg>) -> Result<Ty, Str> {
+    if self.scheme_of(name) is None {
+        return self.call_undefined(note, name, args)
+    }
+    let slots = self.slots_of(name)
+    let all = self.arranged(note, name, slots, args)?
+    let first = self.instances.len()
+    let ty = self.variable(name)?
+    self.note_callee_type(note, ty)
+    self.note_type_args(note, first)
+    self.call(Called { name, ty, slots, owns: self.owns_of(name) }, all)
+}
+
+/// `call_named` for a name that the program does not define.
+fn Checker.call_undefined(self, note: Note, name: Str, args: List<Arg>) -> Result<Ty, Str> {
+    let (from, to) = self.made_lines
+    if name == HOST && self.at.line >= from && self.at.line < to {
+        return self.call_import(args.iter().map(fn(a) { a.value }).to_list())
+    }
+    if is_place_form(name, args.len()) {
+        return self.change_place(name, self.arranged(note, name, None, args)?)
+    }
+    let Some(found) = builtin(name) else {
+        let _ = self.variable(name).map_err(fn(_) { "no function named {name}{self.as_a_case(name)}" })?
+        return Err("{name} is not a function")
+    }
+    let all = self.arranged(note, name, found.slots(), args)?
+    if found.is_method {
+        return Err("{name} is a method: write {found.usage}")
+    }
+    // A literal converted is of the type it is converted to: `u64(0xffff_ffff_ffff_ffff)`.
+    let converts_to = match found.rule { .Converts(width) => Some(Ty.Integer(width)), _ => None }
+    var types: List<Ty> = []
+    for arg in all {
+        types.push(match (converts_to, arg.kind) {
+            (Some(ty), .Int(_)) => {
+                self.expect(arg, ty, "the argument")?
+                ty
+            }
+            _ => self.base(self.expr(arg)?),
+        })
+    }
+    self.built_in_takes(name, types)?
+    let ty = found.gives(types, self).map_err(fn(e) { "{name}: {e}" })?
+    if name == "drop" {
+        self.consume(all[0], types[0])?
+    }
+    Ok(ty)
+}
+
+/// `__host(import, owns, args...)`: its type is the import's, which the function made around it says. `owns` is
+/// which arguments the import takes for good, as bits.
+fn Checker.call_import(self, args: List<Expr>) -> Result<Ty, Str> {
+    let Some(index) = args.first() else { return Err("takes an import's index") }
+    self.expect(index, INT, "the import's index")?
+    let Some(Expr { kind: .Int(owns), .. }) = args.get(1) else { return Err("__host takes which arguments it owns second, as a number") }
+    for (i, arg) in args.iter().skip(2).enumerate() {
+        let ty = self.expr(arg)?
+        if owns.size >> min(i, 63) & 1 == 1 {
+            self.consume(arg, ty)?
+        }
+    }
+    // An async import's call waits for it.
+    if let .Int(n) = index.kind {
+        if self.import_waits.get(int(n.size)) == Some(true) {
+            self.reaches(.Suspends, "an async import")
+        }
+    }
+    Ok(self.unknowns.fresh())
+}
+
+/// `take(x.file)` and `replace(x.file, new)`: change a place, giving back what it held, which may be a resource.
+fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
+    let ty = self.changeable_place(name, args[0])?
+    if name == "take" {
+        if collection(self.resolve(ty)) is None && !self.unify(ty, option(self.unknowns.fresh())) {
+            return Err("take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a {self.shown(ty)}: replace(x, new) works on anything")
+        }
+        self.new_in(args[0])
+        return Ok(ty)
+    }
+    self.expect(args[1], ty, "the new value")?
+    let place = args[0].place()
+    if let Some(of) = place {
+        self.not_shared(of.shown(), args[1], ty, changes: true)?
+    }
+    self.consume_to(.Change, args[1], ty)?
+    // The new value is worked out after the place's object, and must not move it: replace(x, eat(x)).
+    if let Some(Place { root, .. }) = place {
+        if self.local(root) is Some(_) {
+            let _ = self.variable(root)?
+        }
+    }
+    self.new_in(args[0])
+    Ok(ty)
+}
+
+/// Fail if a resource is passed to a built-in that would keep or copy it: only print, str and drop take one, and len,
+/// push, insert and pop a list of them.
+fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
+    if types.iter().any(fn(ty) { self.resolve(ty) is .Iter { .. } }) {
+        return Err("{name} cannot take an Iter: use its items, like it.to_list()")
+    }
+    let takes_list = ["len", "push", "insert", "pop"].contains(name) && types.len() > 0 && self.resolve(types[0]) is .List(_) | .Var(_)
+    if ["print", "str", "drop"].contains(name) || takes_list {
+        return Ok(nil)
+    }
+    match types.iter().find(fn(ty) { self.is_affine(ty) }) {
+        Some(ty) => Err("{name} cannot take a resource ({self.shown(ty)})"),
+        None => Ok(nil),
+    }
+}
+
+/// Check the arguments `args` of a call of `called`, for what it gives.
+fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
+    let name = called.name
+    var ty = self.unknowns.concrete(called.ty)
+    if ty is .Var(_) {
+        let given = self.unknowns.fresh_fn(args.iter().map(fn(_) { self.unknowns.fresh() }).to_list(), self.unknowns.fresh())
+        let _ = self.unify(ty, given)
+        ty = given
+    }
+    let .Fn { params, ret, .. } = ty else { return Err("{name} is a {self.shown(ty)}, not a function") }
+    self.calls(ty, name)
+    if params.len() != args.len() {
+        return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
+    }
+    for (i, arg) in args.iter().enumerate() {
+        self.expect(arg, params[i], argument(name, i, called.slots))?
+        if called.owns.get(i) == Some(true) {
+            self.give(name, i, args, params)?
+        }
+    }
+    self.lent_once(name, args, params)?
+    Ok(ret)
+}
+
+// Methods.
+
+/// `base.name(args)`: the method `name` of the type of `base`, or else the built-in `name` with `base` first. On a value
+/// whose type is a type parameter, the method of a trait it must have.
+pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Result<Ty, Str> {
+    // `Counter.new(...)`: a type's name, not a value's.
+    if let .Var(of) = base.kind {
+        if !self.is_value(of.means) && (self.known.types.contains_key(of.means) || BUILT_IN_TYPES.contains(of.means)) {
+            return self.static_call(note, of: of.means, name, args)
+        }
+    }
+    var base_type = self.expr(base)?
+    var ty = self.unknowns.concrete(base_type)
+    // A Port has its own methods, and a U16's.
+    if let Some(of) = self.known.refined(ty) {
+        if !self.is_method_of(ty, name) && (self.is_method_of(of, name) || builtin(name) is Some(_)) {
+            base_type = of
+            ty = of
+        }
+    }
+    if name == "drop" && self.is_affine(ty) {
+        return Err("drop runs by itself when the owner is done with it: drop(x) ends it early")
+    }
+    if let Some(key) = ty.key() {
+        if self.has_method(key, name)? {
+            let method = "{key}.{name}"
+            let (called, all) = self.called_global(note, method, args)?
+            let ret = self.apply_method(called, base, ty, all)?
+            note.callee = Some(.Method(method))
+            return Ok(ret)
+        }
+    }
+    if let .Param(i) = ty {
+        if let Some((trait_name, method)) = self.method_of_param(i, name)? {
+            self.use_type(trait_name)
+            let f = "{trait_name}.{name}"
+            let of = self.instantiate_trait_method(method.scheme, f)
+            self.note_callee_type(note, of)
+            let all = self.arranged(note, f, method.slots, args)?
+            let ret = self.apply_method(Called { name: f, ty: of, slots: method.slots, owns: [] }, base, ty, all)?
+            note.callee = Some(.Trait(name))
+            return Ok(ret)
+        }
+    }
+    if let Some(found) = builtin(name) {
+        return self.built_in_method(note, found, base, base_type, args)
+    }
+    Err(self.no_method(ty, name))
+}
+
+/// Whether the program or the prelude defines a method `name` of `ty`.
+fn Checker.is_method_of(self, ty: Ty, name: Str) -> Bool {
+    let Some(key) = ty.key() else { return false }
+    match self.known.globals.get("{key}.{name}") { Some(global) => !global.is_static, None => false }
+}
+
+/// Whether the type `key` has a method `name` that the program defines, or the prelude.
+fn Checker.has_method(self, key: Str, name: Str) -> Result<Bool, Str> {
+    let method = "{key}.{name}"
+    let Some(global) = self.known.globals.get(method) else { return Ok(false) }
+    // A static function is not a method: a built-in of its name still is.
+    if global.is_static {
+        if builtin(name) is Some(_) {
+            return Ok(false)
+        }
+        return Err("{method} is a static function: call it on the type, like {key}.{name}(...)")
+    }
+    if !self.in_prelude && method == "Map.at" {
+        return Err("Map's method at is its own: write m[key]")
+    }
+    if !self.in_prelude && COLLECTION_OWN.contains(method) {
+        return Err("{key}'s method {name} is its own: use its others, like x.len()")
+    }
+    Ok(true)
+}
+
+/// The method `name` of the traits that the type parameter `param` must have, and which trait's it is.
+fn Checker.method_of_param(self, param: Int, name: Str) -> Result<Option<(Str, TraitMethod)>, Str> {
+    var found: List<(Str, TraitMethod)> = []
+    for trait_name in self.generics.bounds.get(param).unwrap_or([]) {
+        let Some(info) = self.known.traits.get(trait_name) else { continue }
+        if let Some(method) = info.methods.iter().find(fn(m) { m.name == name }) {
+            found.push((trait_name, method))
+        }
+    }
+    if found.len() > 1 {
+        return Err("{name} is a method of both {found[0].0} and {found[1].0}: which one {self.shown(.Param(param))} means is unclear")
+    }
+    Ok(found.first())
+}
+
+/// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it.
+fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
+    let method = called.name
+    let .Fn { params, ret, .. } = called.ty else { return Err("{method} is not a function") }
+    self.calls(called.ty, method)
+    if params.len() != args.len() + 1 {
+        let n = params.len() - 1
+        return Err("{method} takes {n} argument{if n == 1 { "" } else { "s" }}, not {args.len()}")
+    }
+    if !self.unify(base_type, params[0]) {
+        return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
+    }
+    let all = [base] + args
+    for (i, arg) in all.iter().enumerate() {
+        if i > 0 {
+            self.expect(arg, params[i], argument(method, i - 1, called.slots))?
+        }
+        if called.owns.get(i) == Some(true) {
+            self.give(method, i, all, params)?
+        }
+    }
+    self.lent_once(method, all, params)?
+    if COLLECTION_CHANGES.contains(method) {
+        self.list_may_change(base)?
+        // Set.remove says whether it did, and Map.remove what it held.
+        if !method.ends_with(".remove") {
+            self.not_lost(base, base_type)?
+        }
+        self.not_walked(base)?
+    }
+    if let Some(global) = self.known.globals.get(method) {
+        if let Some(i) = global.changes {
+            self.list_may_change(all[i])?
+        }
+    }
+    Ok(ret)
+}
+
+/// `base.name(args)`, where `found` is a built-in and `base` is a `base_type`.
+fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_type: Ty, args: List<Arg>) -> Result<Ty, Str> {
+    let name = found.name
+    if !found.is_method {
+        return Err("{name} is a function, not a method: write {found.usage}")
+    }
+    let all = self.arranged(note, name, found.slots(), args)?
+    note.callee = Some(.Builtin)
+    var types = [base_type]
+    // What a list is given is likely one of its items.
+    let item = match self.resolve(base_type) { .List(of) => Some(of), _ => None }
+    for (i, arg) in all.iter().enumerate() {
+        let ty = self.expr_for(arg, if name == "insert" && i == 0 { Some(INT) } else { item })?
+        types.push(match item { Some(of) if self.resolve(of) == self.resolve(ty) => ty, _ => self.base(ty) })
+    }
+    self.built_in_takes(name, types)?
+    let ty = found.gives(types, self).map_err(fn(e) { "{name}: {e}" })?
+    self.list_changes(name, base, all, types, found.item())?
+    Ok(ty)
+}
+
+/// The pattern to test for with `is`, for a method that Rust's `Option` or `Result` has for that.
+fn tested_with_is(key: Str, method: Str) -> Option<Str> {
+    match (key, method) {
+        ("Option", "is_some") => Some("Some(_)"),
+        ("Option", "is_none") => Some("None"),
+        ("Result", "is_ok") => Some("Ok(_)"),
+        ("Result", "is_err") => Some("Err(_)"),
+        _ => None,
+    }
+}
+
+/// That values of type `ty` have no method `name`, and what to write.
+fn Checker.no_method(self, ty: Ty, name: Str) -> Str {
+    let shown = self.shown(ty)
+    if ty is .Var(_) {
+        return "cannot tell the type of this, for its .{name}(): add a type"
+    }
+    if ty is .Param(_) {
+        return "{shown} has no method {name}: require a trait that has it, like <{shown}: Show>"
+    }
+    let Some(key) = ty.key() else { return "a {shown} has no methods" }
+    "{shown} has no method {name}{self.instead_of(key, name)}"
+}
+
+/// What to write in place of `x.name()`, on a value of the type `key`, which has no such method.
+fn Checker.instead_of(self, key: Str, name: Str) -> Str {
+    // map, filter, sum and the like are methods of Iter.
+    if let (true, Some(global)) = (["List", "Range", "Str"].contains(key), self.known.globals.get("Iter.{name}")) {
+        let makes_iter = match global.scheme.ty { .Fn { ret: .Iter { .. }, .. } => true, _ => false }
+        let source = if key == "Str" { "s.chars()" } else { "xs.iter()" }
+        return ": {name} is a method of Iter, so write {source}.{name}(...){if makes_iter { ".to_list() for a list" } else { "" }}"
+    }
+    if let Some(pattern) = tested_with_is(key, method: name) {
+        return ": write x is {pattern}"
+    }
+    if self.kind_of(name) == Some(.Fn) { ": {name}(x) calls the function {name}" } else { ": fn {key}.{name}(self) defines one" }
+}

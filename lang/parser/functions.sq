@@ -1,0 +1,336 @@
+// The code of functions, and what contracts say of them.
+use @/rules/made_by
+use @/checker/Checker
+use @/define/STREAM
+use @/effects/Why
+use @/lexer/Pos
+use @/own/collection
+use @/scope/{FnContext, Local, Moves}
+use @/tree/{Claim, Expr, Function, Stmt}
+use @/types/{Eff, NEVER, Ty, result}
+use @/walk/{Node, any_node, yields}
+use @/scope/method_parts
+use @/exprs/iter_inside
+
+/// Check a function's body against its type `ty`, where the interfaces it requires are there: each of
+/// which it has to need.
+pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
+    var known = def.requires.iter().map(fn(r) { (r.name.means, true) }).to_list()
+    // A fake's functions are the interface's own.
+    if let Some(name) = def.name {
+        if let (true, Some((of, _))) = (self.faked.contains(name.means), method_parts(name.means)) {
+            known.push((of, true))
+        }
+    }
+    let relied_on = replace(self.relied_on, Set())
+    let before = self.know(known)
+    // What it replaces, it does once it is called.
+    let names = self.snapshots
+    let making = replace(self.making, made_by(def))
+    self.function_body(def, ty)?
+    self.making = making
+    self.snapshots = names
+    self.available = before
+    for needed in def.requires {
+        let of = needed.name.means
+        if !self.relied_on.contains(of) {
+            self.at = needed.at
+            return Err("{match def.name { Some(name) => name.means, None => "this function" }} requires available {of}, but nothing in it needs that: leave requires available {of} out")
+        }
+    }
+    self.relied_on = self.relied_on.union(relied_on)
+    Ok(nil)
+}
+
+/// Fail if a function that takes `params` and gives `ret` has an Iter where none can be.
+fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) -> Result<Nil, Str> {
+    if def.mentions_iter() {
+        if let Some(ty) = params.iter().find(fn(ty) { self.is_affine(ty) }) {
+            return Err("{name} takes or makes an Iter, so it cannot take a resource ({self.shown(ty)}) (not yet): pass it what it needs from the resource")
+        }
+    }
+    for ty in params + [ret] {
+        let known = self.unknowns.resolve_deep(ty)
+        if iter_inside(known) {
+            return Err("an Iter cannot be kept in a {self.shown(known)}: a function takes or makes an Iter itself")
+        }
+    }
+    Ok(nil)
+}
+
+/// A node for the effect of the function `name`.
+fn Checker.node_of(self, eff: Eff, name: Str) -> Int {
+    if let .Node(n) = eff {
+        return n
+    }
+    let n = self.unknowns.effects.fresh()
+    let why = "{name} is a trait's method, and a trait's methods cannot suspend (not yet)"
+    match eff {
+        .Suspends => self.unknowns.effects.flag(n, Why { at: self.at, what: why }),
+        _ if eff == NEVER => self.unknowns.effects.pin_never(n, why),
+        _ => {}
+    }
+    n
+}
+
+fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
+    let name = match def.name { Some(known) => known.means, None => "this function" }
+    let .Fn { params, ret, eff } = self.resolve(ty) else { return Err("{name} is not a function here") }
+    let at = self.at
+    self.iters_fit(name, def, params, ret)?
+    let own_node = self.node_of(eff, name)
+    // A function whose result is an Iter makes one: its body runs as the Iter is used, and yields its
+    // items (or, if it does not yield, its value is the Iter it hands on). One that writes a Stream runs
+    // as the Stream is read, and may suspend then: calling it does not.
+    var yielded: Option<Ty> = None
+    var error: Option<Ty> = None
+    match self.resolve(ret) {
+        .Iter { item, .. } if yields(def.body) => { yielded = Some(item) }
+        .Named { name: of, args } if of == STREAM && yields(def.body) => {
+            self.keeps_params(name, def, params)?
+            yielded = Some(args[0])
+            error = Some(args[1])
+        }
+        _ => {}
+    }
+    let gives = match error { Some(err) => result(ok: .Nil, err), None => ret }
+    let context = FnContext {
+        name,
+        ret: gives,
+        own_node: if error is Some(_) { self.unknowns.effects.fresh() } else { own_node },
+        loops: 0,
+        base: self.scopes.len(),
+        yields: yielded,
+        writes: error is Some(_),
+        uses_lent: None,
+        returns: false,
+        left: Moves.new(),
+    }
+    self.functions.push(context)
+    // An `await` around a function does not reach into its body.
+    let under = replace(self.under, [])
+    self.open_params(name, def, params, at)?
+    // Its body may run after the loops around it end (the run time checks a call while they walk).
+    let walked = replace(self.walked, [])
+    let diverges = replace(self.diverges, false)
+    self.in_map_at = self.in_prelude && name == "Map.at"
+    self.wanted = Some(gives)
+    let found = self.statements_here(def.body)?
+    self.result_given(def.body, found)?
+    self.in_map_at = false
+    self.walked = list(walked)
+    let is_endless = replace(self.diverges, diverges)
+    self.close_scope(is_checked: true)
+    let _ = self.functions.pop()
+    self.last_lent = context.uses_lent
+    self.under = list(under)
+    if yielded is Some(_) {
+        return self.gives_nothing(name, def, found, at)
+    }
+    if self.hands_on(found, ret: gives, at: def.last_at(at)) {
+        return Ok(nil)
+    }
+    self.gives(name, def.body, found, ret: gives, is_endless: is_endless && !context.returns)
+}
+
+/// Where its last line is; `at` if it has none.
+fn Function.last_at(self, at: Pos) -> Pos { match self.body.last() { Some(stmt) => stmt.at, None => at } }
+
+/// Open the scope of the parameters of the function `name`, which is at `at`.
+fn Checker.open_params(self, name: Str, def: Function, params: List<Ty>, at: Pos) -> Result<Nil, Str> {
+    var scope: Map<Str, Local> = Map()
+    for (param, ty) in def.params.iter().zip(params) {
+        self.not_shadowing(param.name, is_fresh: true)?
+        if scope.contains_key(param.name) {
+            return Err("{name} has two parameters named {param.name}")
+        }
+        let local = Local.new(ty, .Let, at)
+        local.is_lent = !param.owned
+        local.is_owned = param.owned
+        local.changes = def.changes_raw() && param.name == "raw"
+        if !param.owned {
+            local.lender = Some(.Caller)
+            local.has = .Some
+        }
+        scope.insert(param.name, local)
+    }
+    self.scopes.push(scope)
+    Ok(nil)
+}
+
+/// Fail unless `found`, what the last line of a function that yields gives, is Nil.
+fn Checker.gives_nothing(self, name: Str, def: Function, found: Ty, at: Pos) -> Result<Nil, Str> {
+    if self.unify(found, .Nil) {
+        return Ok(nil)
+    }
+    self.at = def.last_at(at)
+    Err("{name} yields its items, so its last line has no value, but it is {self.shown(found)}")
+}
+
+/// Whether the function gives `found`, an Iter, as `ret`, its own. Then its items are this one's, and if
+/// its code suspends, so does this one's (not the other way round: the Iter it is given need not suspend).
+fn Checker.hands_on(self, found: Ty, ret: Ty, at: Pos) -> Bool {
+    let (.Iter { item: inner, eff }, .Iter { item, eff: .Node(own_node) }) = (self.resolve(found), self.resolve(ret)) else { return false }
+    if !self.unify(inner, item) {
+        return false
+    }
+    let why = Why { at, what: "the Iter it hands on" }
+    match eff {
+        .Node(n) => self.unknowns.effects.edge(from: n, to: own_node, why),
+        _ if eff == NEVER => {}
+        _ => self.unknowns.effects.flag(own_node, why),
+    }
+    true
+}
+
+/// Fail unless `found`, what the code `body` of the function `name` gives at its end, is the `ret` that the
+/// function should. If it never gives one (`is_endless`), and nothing says what that would be, it is Nil.
+fn Checker.gives(self, name: Str, body: List<Stmt>, found: Ty, ret: Ty, is_endless: Bool) -> Result<Nil, Str> {
+    if is_endless {
+        self.unknowns.settle_as(ty: ret, chosen: .Nil)
+    }
+    if self.fits(found, expected: ret) {
+        return Ok(nil)
+    }
+    if let Some(stmt) = body.last() {
+        self.at = stmt.at
+    }
+    Err("{name} should return {self.shown(ret)}, but its last line is {self.shown(found)}")
+}
+
+/// The function being checked can end here, before its last line.
+pub fn Checker.leaves(self) {
+    if let Some(f) = self.functions.last() {
+        for ((depth, name), moved) in self.moved.all.iter() {
+            f.left.add(depth, name, moved)
+        }
+    }
+}
+
+/// A function's own code, which the check of its `ensures` comes after.
+pub fn Checker.body(self, block: List<Stmt>) -> Result<Ty, Str> {
+    let Some(f) = self.functions.last() else { return Err("only a function has an ensures") }
+    if (self.resolve(f.ret) is .Iter { .. }) {
+        return Err("{f.name} cannot have ensures: it makes an Iter, whose items come after it returns")
+    }
+    let diverges = replace(self.diverges, false)
+    self.wanted = Some(f.ret)
+    let outside = self.scopes.len()
+    self.open_scope()
+    let found = self.statements_here(block)?
+    self.result_given(block, found)?
+    self.close_scope(is_checked: true)
+    for ((depth, name), moved) in f.left.all.iter() {
+        if depth < outside {
+            self.moved.add(depth, name, moved)
+        }
+    }
+    f.left.all.clear()
+    let is_endless = replace(self.diverges, diverges)
+    self.gives(f.name, block, found, ret: f.ret, is_endless: is_endless && !f.returns)?
+    Ok(f.ret)
+}
+
+/// Fail unless the function `def`, which writes a Stream, keeps what it is passed (its parameters' types are
+/// `params`): it runs as the Stream is read, after the call that made it.
+fn Checker.keeps_params(self, name: Str, def: Function, params: List<Ty>) -> Result<Nil, Str> {
+    for (param, given) in def.params.iter().zip(params) {
+        let ty = self.resolve(given)
+        if (ty is .Iter { .. }) {
+            return Err("{name} writes its Stream after the call that made it, and an Iter ends with that call: take a List instead of the Iter {param.name}")
+        }
+        let is_lent = self.is_affine(ty) || collection(ty) is Some(_) || ty is .Param(_) | .Fn { .. }
+        if is_lent && !param.owned {
+            return Err("{name} writes its Stream after the call that made it, so it must keep what it is passed: write own {param.name}")
+        }
+    }
+    Ok(nil)
+}
+
+// Contracts.
+
+/// Check a function's `requires` or `ensures`.
+pub fn Checker.contract(self, claim: Claim) -> Result<Nil, Str> {
+    self.expect(claim.condition, .Bool, "a contract's condition")?
+    self.only_looks(claim.condition)?
+    self.note_looks(claim.condition)
+    for one in claim.shown {
+        let _ = self.expr(one.value)?
+    }
+    Ok(nil)
+}
+
+/// Note the names that `expr`, part of a contract, can use.
+pub fn Checker.note_looks(self, expr: Expr) {
+    if self.is_trial {
+        return
+    }
+    var names: List<(Str, Ty)> = []
+    for scope in self.scopes {
+        for (name, local) in scope.iter() {
+            names.push((name, local.ty))
+        }
+    }
+    expr.note.looks = Some(list(names))
+}
+
+/// Fail if `expr`, part of a contract, does more than look: it leaves the function, or waits.
+pub fn Checker.only_looks(self, expr: Expr) -> Result<Nil, Str> {
+    var does = ""
+    let looks = fn(node: Node) {
+        does = match node {
+            .Stmt(Stmt { kind: .Return(_), .. }) => "return",
+            .Expr(Expr { kind: .Try(_), .. }) => "leave the function with ?",
+            .Expr(Expr { kind: .Await(_), .. }) => "wait",
+            _ => "",
+        }
+        does != ""
+    }
+    if !any_node([Stmt { at: expr.at, end: expr.at.line, public: false, kind: .Expr(expr) }], into_functions: false, looks) {
+        return Ok(nil)
+    }
+    self.at = expr.at
+    Err("a contract only looks at values: it cannot {does}")
+}
+
+/// Fail if `ty`, the type of an `old(...)`, holds an object: that is the same one when the function returns,
+/// with the changes made to it.
+pub fn Checker.stays_old(self, name: Str, ty: Ty) -> Result<Nil, Str> {
+    let held = HeldObjects { checker: self, seen: [] }.first(self.unknowns.resolve_deep(ty))
+    match held {
+        None => Ok(nil),
+        Some(class_name) => Err("{name} would be the same {class_name} as at the end, with its changes: take the old value of what matters in it, like old(x.count)"),
+    }
+}
+
+/// Looks for a class or resource in a type and what it holds: once in each type, as they can hold each other.
+class HeldObjects {
+    checker: Checker,
+    var seen: List<Ty>,
+}
+
+/// The name of the first there is.
+fn HeldObjects.first(self, ty: Ty) -> Option<Str> {
+    let parts = match ty {
+        .List(item) => [item],
+        .Tuple(parts) => parts,
+        .Named { name, args } => {
+            let info = self.checker.known.types.get(name)?
+            if info.is_class {
+                return Some(name)
+            }
+            if self.seen.contains(ty) {
+                return None
+            }
+            self.seen.push(ty)
+            args + info.body.types()
+        }
+        _ => [],
+    }
+    for part in parts {
+        if let Some(found) = self.first(part) {
+            return Some(found)
+        }
+    }
+    None
+}

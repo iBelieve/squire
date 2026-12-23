@@ -91,3 +91,6 @@ strip = true
 # The store's tests replay hundreds of crashes: quick enough only optimized.
 [profile.dev.package.squire-store]
 opt-level = 2
+# So do the interpreter's, which runs every test written in Squire.
+[profile.dev.package.lang]
+opt-level = 1

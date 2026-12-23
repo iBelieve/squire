@@ -1,6 +1,7 @@
 // The syntax tree the parser makes. The rest of the compiler, in Rust, has
 // its own (lang/src/ast.rs), made from this one: see wire.sq.
 use @/lexer/Pos
+use @/notes/{FunctionNote, Note}
 
 /// A name in the code that can mean something of another file's, or that
 /// defines something others can name. Names (names.sq) says what it means.
@@ -217,6 +218,9 @@ pub record Function {
     body: List<Stmt>,
     /// Whether its type's byte layout gives it (layout.sq).
     of_layout: Bool,
+    /// The built-in function that it only calls, if it stands for one.
+    builtin: Option<Str>,
+    note: FunctionNote,
     at: Pos,
     start: U32,
     end: U32,
@@ -232,7 +236,14 @@ pub enum Type {
 
 /// An expression and where it is: for an operator where that is, for `x.f`
 /// where `f` is, for others where they start.
-pub record Expr { at: Pos, kind: ExprKind }
+pub record Expr {
+    at: Pos,
+    kind: ExprKind,
+    /// What the checker finds out about it.
+    note: Note,
+}
+
+pub fn Expr.of(at: Pos, kind: ExprKind) -> Expr { Expr { at, kind, note: Note.new() } }
 
 pub enum ExprKind {
     Nil,
@@ -258,7 +269,7 @@ pub enum ExprKind {
     Binary { op: Op, left: Expr, right: Expr },
     Call { callee: Expr, args: List<Arg> },
     Method { base: Expr, name: Str, args: List<Arg> },
-    /// With a range as the index, a part of it: `xs[a..b]`.
+    /// `xs[a..b]` is `xs.slice(start: a, end: b)`.
     Index { base: Expr, index: Expr },
     Field { base: Expr, name: Str },
     Block(List<Stmt>),
@@ -296,12 +307,19 @@ pub enum Form {
 /// An enum's case, as code names it.
 pub record CaseName {
     name: Str,
-    /// The enum, if the code says: `Kind.Folder`.
-    owner: Option<Name>,
+    /// The enum: `Kind.Folder`. Of one written `.Folder`, the text is empty, and
+    /// the checker finds what it means.
+    owner: Name,
     /// Whether it is written as only its name, `None`, as only the prelude's
     /// enums' can be.
     bare: Bool,
 }
+
+/// Whether the code leaves out the enum: `.Folder`.
+pub fn CaseName.is_implied(self) -> Bool { self.owner.text == "" }
+
+/// As the code writes it.
+pub fn CaseName.shown(self) -> Str { if self.bare { self.name } else { "{self.owner.text}.{self.name}" } }
 
 /// What the `Name` of `Name { ... }` is.
 pub enum Maker {
@@ -309,16 +327,17 @@ pub enum Maker {
     Case(CaseName),
 }
 
+/// As the code writes it.
+pub fn Maker.shown(self) -> Str { match self { .Record(name) => name.means, .Case(case) => case.shown() } }
+
 /// An operator between two values.
 pub enum Op {
     Add, Sub, Mul, Div, Rem,
     Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual,
     BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight,
     And, Or,
-    /// `a..b`.
+    /// `a..b`; `a..=b` is `a..b + 1`.
     To,
-    /// `a..=b`.
-    Through,
 }
 
 /// A number from -(2^64 - 1) to 2^64 - 1. Zero is not negative.

@@ -66,15 +66,16 @@
 //! [`Source::locate`] and [`Source::place`] say which file's line one is.
 
 use crate::ast::Block;
+use crate::check::Checker;
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::fix::{self, Fix};
-use crate::front::{self, Encoded, Problem};
+use crate::front::{self, Encoded, Problem, Refusal};
 use crate::lexer::Pos;
 use crate::module::{Header, Package};
 use crate::parser::{Asks, Outline, ProgramKind};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::{Range, RangeInclusive};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -236,30 +237,6 @@ impl Default for Source {
     }
 }
 
-/// The code of a file of the compiler's own that is added to programs, which
-/// starts at the line `first`. What it defines has names as if it were in a
-/// module `module`: `module/name`.
-pub(crate) fn added(module: &str, text: &str, first: u32) -> Block {
-    let sources = front::Sources {
-        files: vec![front::SourceFile {
-            path: module,
-            package: 0,
-            module,
-            line: first,
-            text,
-        }],
-        packages: vec![front::SourcePackage {
-            name: "",
-            libraries: Vec::new(),
-        }],
-        library: false,
-    };
-    match front::program(&sources, &[], false) {
-        Ok(given) => given.reader("").program(&[text]).block,
-        Err(problems) => panic!("{module}: {problems:?}"),
-    }
-}
-
 impl From<&str> for Source {
     /// A file on its own.
     fn from(text: &str) -> Source {
@@ -299,18 +276,18 @@ impl From<&Source> for Source {
 /// A [`Source`]'s code, as one program.
 pub struct Read {
     pub header: Header,
-    /// Every file's code, with each name replaced by the thing it means:
-    /// the modules' lets, each module's after those of the modules it
-    /// uses, then the rest of the modules, and the root last.
-    pub block: Block,
-    /// Every file's text, the root first: the text the lines of `block` are
+    /// Every file's text, the root first: the text the lines of its code are
     /// lines of.
     pub text: String,
     /// What a package file defines and serves.
     pub exports: Option<crate::export::Exports>,
-    /// The methods only their own file can call.
-    pub private: Private,
-    /// The fakes in `block`, if it was read for its tests.
+    pub faked: AllFaked,
+}
+
+/// The fakes of a program.
+#[derive(Default)]
+pub struct AllFaked {
+    /// Those whose code is there: it was read for its tests.
     pub fakes: Vec<Faked>,
     /// Whether the files have fakes, whatever it was read for.
     pub has_fakes: bool,
@@ -319,7 +296,7 @@ pub struct Read {
     pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
-/// A fake whose code is in a [`Read`]'s block.
+/// A fake whose code is in a program's.
 pub struct Faked {
     /// The interface, as the program calls it.
     pub name: Rc<str>,
@@ -335,10 +312,6 @@ pub struct Faked {
     pub says_available: bool,
 }
 
-/// The methods not marked `pub`, by global name, each with the lines of
-/// the file it is in, which is all that can call it.
-pub type Private = HashMap<Rc<str>, Range<u32>>;
-
 /// Why a [`Source`] is not a program: an error in its syntax, or every one in
 /// how its modules fit together.
 #[derive(Debug)]
@@ -352,6 +325,12 @@ impl Wrong {
 
     pub fn diagnostics(self) -> Vec<Diagnostic> {
         self.0
+    }
+}
+
+impl From<Vec<Problem>> for Wrong {
+    fn from(all: Vec<Problem>) -> Wrong {
+        Wrong(all.into_iter().map(Diagnostic::from).collect())
     }
 }
 
@@ -513,48 +492,58 @@ impl Source {
         Ok(self.outline().map_err(Wrong::message)?.prints)
     }
 
-    /// The files as one program. `world` names what the program's imports
-    /// define (types and interfaces), once that is known: a library cannot
+    /// The files as one program, not checked. `world` names what the program's
+    /// imports define (types and interfaces), once that is known: a library cannot
     /// name them.
-    pub fn read(&self, world: &HashSet<String>) -> Result<Read, Wrong> {
-        let mut outline = self.outline()?;
+    pub fn read(&self, world: &HashSet<String>) -> Result<(Read, Block), Wrong> {
+        let outline = self.outline()?;
         let sources = self.sources();
         let world: Vec<&str> = world.iter().map(String::as_str).collect();
-        let given = front::program(&sources, &world, self.testing)
-            .map_err(|all| Wrong(all.into_iter().map(Diagnostic::from).collect()))?;
+        let given = front::program(&sources, &world, self.testing).map_err(Wrong::from)?;
         let texts: Vec<&str> = sources.files.iter().map(|file| file.text).collect();
         let program = given.reader("").program(&texts);
+        Ok((self.read_as(outline, program.faked), program.block))
+    }
+
+    /// The files as one program, for `checker` to check next ([`Source::check`]).
+    pub fn read_for(&self, checker: &mut Checker, world: &HashSet<String>) -> Result<Read, Wrong> {
+        let outline = self.outline()?;
+        let world: Vec<&str> = world.iter().map(String::as_str).collect();
+        let faked = checker
+            .read(&self.sources(), &world, self.testing)
+            .map_err(Wrong::from)?;
+        Ok(self.read_as(outline, faked))
+    }
+
+    /// Check the program that `checker` read last, which this is: for all that is
+    /// wrong with it, or only the first thing found.
+    pub fn check(
+        &self,
+        checker: &mut Checker,
+        world: Option<&front::World>,
+        all: bool,
+    ) -> Result<crate::check::Checked, Refusal> {
+        let texts: Vec<&str> = self.texts().collect();
+        checker.files(&texts, world, all)
+    }
+
+    /// What the files are besides their code.
+    fn read_as(&self, mut outline: Outline, faked: AllFaked) -> Read {
         let mut text = String::new();
-        for file in &sources.files {
+        for file in &self.sources().files {
             while text.matches('\n').count() + 1 < file.line as usize {
                 text.push('\n');
             }
             text.push_str(file.text);
         }
-        let lines = |file: usize| {
-            let next = sources.files.get(file + 1);
-            sources.files[file].line..next.map_or(u32::MAX, |next| next.line)
-        };
         let exports = std::mem::take(&mut outline.exports);
         let header = self.header_of(outline);
-        let mut block = program.block;
-        let package = self.packages.first().map(|p| p.manifest.package.name.as_str());
-        crate::sqd::add(&mut block, package).map_err(|errors| {
-            let placed = |(pos, message)| Diagnostic::new(Kind::Type, pos, message);
-            Wrong(errors.into_iter().map(placed).collect())
-        })?;
-        Ok(Read {
+        Read {
             exports: matches!(header, Header::Package(..)).then_some(exports),
             header,
-            block,
             text,
-            private: (program.private.into_iter())
-                .map(|(name, file)| (name, lines(file)))
-                .collect(),
-            fakes: program.fakes,
-            has_fakes: program.has_fakes,
-            passed_on: program.passed_on,
-        })
+            faked,
+        }
     }
 
     /// `block`'s statements in line order, those of the program's own
@@ -1487,16 +1476,11 @@ mod tests {
                     ("p/main.sq", text),
                 ]);
                 let source = Source::load(&dir.0.join("p")).unwrap();
-                let read = source
+                let (_, block) = source
                     .read(&HashSet::new())
                     .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message()));
                 let alone = crate::parser::parse(text).unwrap();
-                assert_eq!(
-                    format!("{:?}", read.block),
-                    format!("{alone:?}"),
-                    "{}",
-                    path.display()
-                );
+                assert_eq!(format!("{block:?}"), format!("{alone:?}"), "{}", path.display());
                 seen += 1;
             }
         }

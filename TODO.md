@@ -73,7 +73,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
-- Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
+- Move `lang/src/purity.rs` to Squire (`lang/parser`), and with it the last checks in `lang/src/check.rs`: that contracts only look at values, and which methods can break an `invariant`. `lang/src/rules.rs`, which works out a `where` for data files, then does what `lang/parser/fixed.sq` does too.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
 - Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
@@ -90,8 +91,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
-- Use `use` in the `provide` block of `lang/parser/main.sq`, in place of its five records that copy those of `package.sq` and `lexer.sq`, once its seed is made by a compiler that has it.
+- Use `use` lists over several lines in `lang/parser`.
+- Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
+- Use `use` in the `provide` block of `lang/parser/main.sq`, in place of its records that copy those of `package.sq`, `lexer.sq`, `checking.sq` and `fakes.sq`.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
@@ -116,7 +118,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
-- When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
+- Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
+- Make `squire check` faster. It takes 0.06 to 0.15 s longer for a package the size of `system/shell` or `lib/ext4` than it did with the checker in Rust. The time is spread over the whole checker; the largest single part (17%) is checking each generic function again to see if it can take a resource, which could wait until one is given to it.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
