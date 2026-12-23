@@ -94,11 +94,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
+- When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
+- Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 
 ## System
 

@@ -28,11 +28,60 @@ interface syntax {
     incomplete: bool,
   }
 
+  /// A file, or the files of a package and of the libraries it uses.
+  record sources {
+    /// The root first.
+    files: list<source>,
+    /// The program's own package first; none for a file on its own.
+    packages: list<%package>,
+    /// Whether the program's own package is a library.
+    library: bool,
+  }
+
+  record source {
+    /// Where it is, as the person knows it.
+    path: string,
+    /// Which of the packages it is in.
+    %package: u32,
+    /// Its path in the module tree, `commands/ls`; empty for the root.
+    module: string,
+    /// The number of its first line in the whole program.
+    line: u32,
+    text: string,
+  }
+
+  record %package {
+    name: string,
+    libraries: list<library>,
+  }
+
+  /// What a package calls a library, and which of the packages it is.
+  record library {
+    name: string,
+    %package: u32,
+  }
+
+  /// What is wrong with a program, and where: with its syntax, or what its
+  /// files ask of each other.
+  record problem {
+    line: u32,
+    col: u32,
+    message: string,
+    is-syntax: bool,
+  }
+
   /// The tokens of `source`, whose first line is number `line`.
   lex: func(source: string, line: u32) -> result<encoded, syntax-error>;
 
-  /// The syntax tree of the file `source`, whose first line is number
-  /// `line`. If others can use what it defines (`shared`), it marks that
-  /// `pub`.
-  parse: func(source: string, line: u32, shared: bool) -> result<encoded, syntax-error>;
+  /// The code of a program that is no component, like what a REPL is given,
+  /// whose first line is number `line`.
+  parse: func(source: string, line: u32) -> result<encoded, syntax-error>;
+
+  /// What a program is, apart from its code.
+  outline: func(sources: sources) -> result<encoded, problem>;
+
+  /// A program's code, with each name replaced by what it means: for its
+  /// tests, with its fakes, or without them. `world` names what its imports
+  /// define, once that is known.
+  program: func(sources: sources, %world: list<string>, tests: bool) -> result<encoded, list<problem>>;
 }

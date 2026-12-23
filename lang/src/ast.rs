@@ -280,8 +280,9 @@ pub struct Args {
     pub given: Vec<At<Expr>>,
     /// The parameter each of them names, and where, if it does.
     pub names: Vec<Option<At<Rc<str>>>>,
-    /// Those that are just a variable: its name, as written (a package's
-    /// names change as it is read). It names the parameter of that name.
+    /// Those that name none and are just a variable: its name, as the file
+    /// has it (not as the whole package does). It names the parameter of
+    /// that name.
     pub variables: Vec<Option<Rc<str>>>,
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
@@ -300,13 +301,13 @@ impl Args {
 
     /// Arguments, and the parameters they name.
     pub fn new(given: Vec<At<Expr>>, names: Vec<Option<At<Rc<str>>>>) -> Box<Args> {
-        let variable = |e: &At<Expr>| match &e.node {
-            Expr::Var(name) => Some(name.clone()),
+        let variable = |(e, name): (&At<Expr>, &Option<_>)| match &e.node {
+            Expr::Var(of) if name.is_none() => Some(of.clone()),
             _ => None,
         };
         Box::new(Args {
+            variables: given.iter().zip(&names).map(variable).collect(),
             names,
-            variables: given.iter().map(variable).collect(),
             given,
             defaults: OnceCell::new(),
             resources: OnceCell::new(),
@@ -958,8 +959,8 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
-    /// Its type's byte layout gives it (`crate::layout`): it goes when the
-    /// type is defined again.
+    /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
+    /// when the type is defined again.
     pub layout: bool,
 }
 
@@ -1034,7 +1035,8 @@ pub struct Param {
     /// if it does not.
     pub default: Option<At<Expr>>,
     /// The function changes the Bytes it is lent, which so must be ones the
-    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    /// caller can change. Only a layout's `write_to` does
+    /// (`lang/parser/layout.sq`).
     pub changes: bool,
 }
 
