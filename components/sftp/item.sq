@@ -1,0 +1,73 @@
+// What clients see of a file or folder.
+use dates/{DAY, date, time}
+use terminal/{pad_end, pad_start}
+
+pub record Item {
+    name: Str,
+    /// A file's size, or None for a folder.
+    size: Option<Int>,
+    /// When it last changed, in seconds since 1970, if that is known.
+    modified: Option<Int>,
+}
+
+/// `/` or a zone: the store has no dates for them.
+pub fn Item.top(name: Str) -> Item {
+    Item { name: name, size: None, modified: None }
+}
+
+pub fn Item.is_folder(self) -> Bool {
+    self.size is None
+}
+
+/// Its line for people, as `ls -l` shows it at the time `now`.
+pub fn Item.line(self, now: Int) -> Str {
+    let kind = if self.is_folder() { "drwx------" } else { "-rw-------" }
+    let size = pad_start(str(self.size.unwrap_or(0)), 10)
+    let date = match self.modified {
+        Some(seconds) => date_of(seconds, now),
+        None => "",
+    }
+    "{kind} 1 squire squire {size} {pad_end(date, 12)} {self.name}"
+}
+
+let MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The date `seconds` after the start of 1970, in UTC, as `ls -l` shows it at
+/// the time `now`: with the time of day (`Dec 23 09:46`), or with the year
+/// (`Dec 23  2025`) if it is over half a year ago or still to come.
+fn date_of(seconds: Int, now: Int) -> Str
+    requires seconds >= 0 && now >= 0
+{
+    let (year, month, day) = date(seconds / DAY)
+    let is_recent = seconds <= now && now - seconds < 365 * DAY / 2
+    "{MONTHS[month - 1]} {pad_start(str(day), 2)} {if is_recent { time(seconds) } else { " {year}" }}"
+}
+
+test "lines are as ls shows them" {
+    let now = 1_800_000_000
+    let file = Item { name: "large", size: Some(1048577), modified: Some(now - 3600) }
+    assert_eq(file.line(now), "-rw------- 1 squire squire    1048577 Jan 15 07:00 large")
+    assert_eq(Item.top("user").line(now), "drwx------ 1 squire squire          0              user")
+}
+
+test "dates are as ls shows them" {
+    let now = 1_800_000_000
+    let half_year = 365 * DAY / 2
+    let dates = [
+        (0, 0, "Jan  1 00:00"),
+        (951_782_400, 951_782_400, "Feb 29 00:00"),
+        (951_868_799, 951_868_800, "Feb 29 23:59"),
+        (951_868_800, now, "Mar  1  2000"),
+        (1_798_761_599, now, "Dec 31 23:59"),
+        (now - half_year + 1, now, "Jul 16 20:00"),
+        (now - half_year, now, "Jul 16  2026"),
+        // The clock was set back, or does not know the time.
+        (now, now - 1, "Jan 15  2027"),
+        (now, 0, "Jan 15  2027"),
+    ]
+    for (seconds, at, text) in dates {
+        assert_eq(date_of(seconds, now: at), text)
+    }
+    // Whatever a damaged disk says.
+    let _ = date_of(seconds: 1 << 62, now)
+}

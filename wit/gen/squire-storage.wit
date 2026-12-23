@@ -75,11 +75,25 @@ interface files {
     /// return the version's number, as `File.write` does. If there is no such
     /// file, it is made, once all of `data` has come.
     save: async func(path: string, data: tuple<stream<u8>, future<result<_, string>>>) -> result<u32, string>;
+    /// Begin a new version of the file `path` inside it, as `save` does, but
+    /// for contents that the caller adds a part at a time.
+    draft: func(path: string) -> result<draft, string>;
     /// Save the newest version of the file `path` as the newest of the file
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
     copy: func(path: string, copy-path: string) -> result<u32, string>;
+  }
+
+  /// A version of a file while its contents come. Dropping it leaves the
+  /// file as it was.
+  resource draft {
+    /// Add `data`, at most 1 MiB, to its end. After an error it is over.
+    add: func(data: list<u8>) -> result<_, string>;
+    /// Save what was added as the file's newest version, and return its
+    /// number. If there is no such file, it is made. The draft is over then,
+    /// also after an error.
+    save: func() -> result<u32, string>;
   }
 
   resource file {

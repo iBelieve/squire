@@ -80,11 +80,27 @@ interface Files {
     /// file, it is made, once all of `data` has come.
     fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str>
 
+    /// Begin a new version of the file `path` inside it, as `save` does, but
+    /// for contents that the caller adds a part at a time.
+    fn Folder.draft(self, path: Str) -> Result<Draft, Str>
+
     /// Save the newest version of the file `path` as the newest of the file
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
+    /// A version of a file while its contents come. Dropping it leaves the
+    /// file as it was.
+    resource Draft
+
+    /// Add `data`, at most 1 MiB, to its end. After an error it is over.
+    fn Draft.add(self, data: Bytes) -> Result<Nil, Str>
+
+    /// Save what was added as the file's newest version, and return its
+    /// number. If there is no such file, it is made. The draft is over then,
+    /// also after an error.
+    fn Draft.save(self) -> Result<U32, Str>
 
     resource File
 

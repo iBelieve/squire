@@ -1,0 +1,2 @@
+// The calendar: which day it is, so many days after another.
+package: "squire:dates@0.1.0"

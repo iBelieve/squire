@@ -1,0 +1,66 @@
+// What a client sent, cut into messages.
+
+/// The longest message to take. Clients send 32 KiB of a file at a time.
+let MAX_MESSAGE = 256 * 1024
+
+/// What came, of which the first `done` bytes were given out.
+pub class Inbox {
+    var data: Bytes,
+    var done: Int,
+    invariant 0 <= done && done <= data.len()
+}
+
+pub fn Inbox.new() -> Inbox {
+    Inbox { data: bytes(0), done: 0 }
+}
+
+/// Add `part`, which came next.
+pub fn Inbox.add(self, part: Bytes) -> Nil {
+    var rest = self.data[self.done..self.data.len()]
+    rest.push_bytes(part)
+    self.done = 0
+    self.data = rest
+}
+
+/// The next message, without its length, or None if it has not all come yet.
+pub fn Inbox.next(self) -> Result<Option<Bytes>, Str>
+    ensures Ok(Some(message)) => message.len() > 0
+{
+    let start = self.done + 4
+    if self.data.len() < start {
+        return Ok(None)
+    }
+    let length = int(self.data.u32_be(self.done))
+    if length == 0 || length > MAX_MESSAGE {
+        return Err("a message of {length} bytes")
+    }
+    if self.data.len() < start + length {
+        return Ok(None)
+    }
+    self.done = start + length
+    Ok(Some(self.data[start..start + length]))
+}
+
+test "messages come in parts of any size" {
+    let sent = bytes([0, 0, 0, 2, 7, 8, 0, 0, 0, 1, 9])
+    for size in [1, 3, 11] {
+        let inbox = Inbox()
+        var came = []
+        for part in sent.chunks(size) {
+            inbox.add(part)
+            while let Some(message) = inbox.next()? {
+                came.push(message)
+            }
+        }
+        assert_eq(came, [bytes([7, 8]), bytes([9])])
+    }
+}
+
+test "a message is not empty, nor too long" {
+    let inbox = Inbox()
+    inbox.add(bytes(4))
+    assert_eq(inbox.next(), Err("a message of 0 bytes"))
+    let other = Inbox()
+    other.add(bytes([0, 4, 0, 1]))
+    assert_eq(other.next(), Err("a message of 262145 bytes"))
+}

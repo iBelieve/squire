@@ -1,0 +1,77 @@
+// A file too large to keep, which is open to be read. It comes from the
+// store as it is read, so clients have to take it in order, as `scp` and
+// `sftp` do.
+use @/messages/{Failure, failed}
+
+pub resource LargeFile {
+    size: Int,
+    modified: Option<Int>,
+    parts: Stream<Bytes, Str>,
+    /// What came last, from byte `start` of the file on.
+    var data: Bytes,
+    var start: Int,
+    /// Why no more of it comes. Every read then fails, so that no client
+    /// takes what came for all of it.
+    var failed: Option<Str>,
+}
+
+/// The file of `size` bytes whose contents are `parts`.
+pub fn LargeFile.new(size: Int, modified: Option<Int>, own parts: Stream<Bytes, Str>) -> LargeFile {
+    LargeFile { size: size, modified: modified, parts: parts, data: bytes(0), start: 0, failed: None }
+}
+
+/// How much of it came.
+fn LargeFile.came(self) -> Int {
+    self.start + self.data.len()
+}
+
+/// Get the next part: false at the end.
+fn LargeFile.more(self) -> Result<Bool, Failure> {
+    let why = match await self.parts.next() {
+        Some(Ok(part)) => {
+            if self.came() + part.len() <= self.size {
+                self.data.push_bytes(part)
+                return Ok(true)
+            }
+            // Another version of it than the one that was listed.
+            CHANGED
+        }
+        Some(Err(why)) => why,
+        None => {
+            if self.came() == self.size { return Ok(false) }
+            CHANGED
+        }
+    }
+    self.failed = Some(why)
+    failed(why)
+}
+
+let CHANGED = "the file changed: try again"
+
+/// The `length` bytes from `offset` on, or fewer at the end.
+pub fn LargeFile.read(self, offset: Int, length: Int) -> Result<Bytes, Failure>
+    requires length >= 0
+{
+    if let Some(why) = self.failed {
+        return failed(why)
+    }
+    if offset >= self.size {
+        // Once all of it came, this checks that nothing follows.
+        if self.came() == self.size {
+            let _ = await self.more()?
+        }
+        return Ok(bytes(0))
+    }
+    if offset < self.start {
+        return failed("a large file can only be read in order")
+    }
+    let end = min(offset + length, self.size)
+    while self.came() < end {
+        // What is before `offset` is not asked for again.
+        let passed = min(offset - self.start, self.data.len())
+        self.data = self.data[passed..self.data.len()]
+        self.start += passed
+        let _ = await self.more()?
+    }
+    Ok(self.data[offset - self.start..end - self.start])
+}

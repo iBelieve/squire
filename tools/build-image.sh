@@ -130,6 +130,7 @@ squire_files=(
     services/storage/store.wasm=system/store
     services/terminal/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell
+    services/ssh/sftp.wasm=components/sftp
     services/terminal/terminal.wasm=system/terminal.sq
 )
 for file in "${squire_files[@]}"; do

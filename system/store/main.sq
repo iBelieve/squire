@@ -24,14 +24,17 @@
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
 use @/files/{
-    Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
-    remove, rename, revert, versions, write, write_all,
+    Found, Saving, copy, create_file, create_folder, entries, labels, look, read,
+    read_all, remove, rename, revert, versions, write, write_all,
 }
 use @/place/{Place, Zone}
-use @/store/Store
+use @/store/{PART, Store}
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None
+
+/// Why a draft takes nothing more.
+let OVER = "the draft was saved, or failed, already"
 
 fn store() -> Result<Store<Device>, Str> {
     match opened {
@@ -108,6 +111,30 @@ provide squire:storage/Files {
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
         Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
+    }
+
+    fn Folder.draft(self, path: Str) -> Result<Draft, Str> {
+        Ok(Draft { saving: Some(Saving(store()?, self.place.join(path)?, PART)?) })
+    }
+
+    resource Draft { var saving: Option<Saving> }
+
+    fn Draft.add(self, data: Bytes) -> Result<Nil, Str> {
+        // It is over, unless this succeeds.
+        let saving = take(self.saving).ok_or(OVER)?
+        saving.add(store()?, data)?
+        self.saving = Some(saving)
+        Ok(nil)
+    }
+
+    fn Draft.save(self) -> Result<U32, Str> {
+        Ok(u32(take(self.saving).ok_or(OVER)?.finish(store()?)?))
+    }
+
+    fn Draft.drop(self) {
+        if let Some(saving) = self.saving {
+            if let Some(store) = opened { saving.discard(store) }
+        }
     }
 
     resource File { place: Place }
@@ -309,6 +336,24 @@ test "files are read and saved as streams" {
     assert_eq(await whole(note.read()?)?, bytes("one, two"))
     assert_eq(await note.write(sent(["three"]))?, 2)
     assert_eq(await whole(note.read()?)?, bytes("three"))
+}
+
+test "a file is saved from a draft" {
+    let user = Zones.user()?
+    let draft = user.draft("note")?
+    draft.add(bytes("one, "))?
+    draft.add(bytes("two"))?
+    assert_eq(user.entries()?, [])
+    assert_eq(draft.save()?, 1)
+    assert_eq(user.open_file("note", create: false)?.read_all()?, bytes("one, two"))
+    assert_eq((draft.save(), draft.add(bytes("two"))), (Err(OVER), Err(OVER)))
+    // One that is dropped.
+    drop(draft)
+    let other = user.draft("note")?
+    other.add(bytes("two"))?
+    drop(other)
+    assert_eq(user.open_file("note", create: false)?.versions()?.len(), 1)
+    assert_eq(why(user.draft("../note")), "'..' is not a name for a file or folder")
 }
 
 fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {

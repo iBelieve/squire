@@ -722,19 +722,38 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
 fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
-    source
-        .calls()?
+    let files = source.calls()?;
+    files
         .iter()
-        .try_for_each(|file| unused_in(file, resolve, desc))
+        .try_for_each(|file| unused_in(file, &files, resolve, desc))
 }
 
-fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
-    // What only a test calls, the component does not need.
-    let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
+/// Whether `file` calls the interface it names `ty`, in its tests or outside
+/// them.
+fn mentions(file: &Asks, ty: &str, tested: bool) -> bool {
+    file.mentions.iter().any(|m| m.tested == tested && *m.of == *ty)
+}
+
+/// Whether the component calls the interface `path` in one of `files`.
+fn is_called(files: &[Asks], path: &str) -> bool {
+    files.iter().any(|file| {
+        file.uses.iter().any(|one| {
+            one.interfaces.iter().any(|(name, alias)| {
+                let ty = alias.clone().unwrap_or_else(|| type_name(name));
+                one.path(name) == path && mentions(file, &ty, false)
+            })
+        })
+    })
+}
+
+fn unused_in(file: &Asks, files: &[Asks], resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
-            if !called(&ty) {
+            // What only tests call, the component does not need, unless
+            // another file calls it: a file can be only tests.
+            let is_for_tests = mentions(file, &ty, true) && is_called(files, &one.path(name));
+            if !mentions(file, &ty, false) && !is_for_tests {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,

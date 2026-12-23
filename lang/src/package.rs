@@ -1732,6 +1732,15 @@ mod tests {
                 "p/a.sq:1:27: Timer is an interface this file does not use, though another one does: add `use squire:clock/Timer` at the top of this file"
             ]
         );
+        // A file of tests uses what another one calls.
+        let tests = "pub fn f() -> Int { 1 }\ntest \"it waits\" { await Timer.wait_for(u64(1)) }\n";
+        assert_eq!(
+            files(&format!("use squire:clock/Timer\n{tests}"), "f()"),
+            Vec::<String>::new()
+        );
+        let clock =
+            "use squire:clock/Clock\npub fn f() -> Int { 1 }\ntest \"it is late\" { print(Clock.now()) }\n";
+        assert!(files(clock, "f()")[0].contains("uses squire:clock/Clock but never calls it"));
         let other = files(
             &format!("use squire:clock/Timer as T\n{}", timer.replace("Timer", "T")),
             "await f()",
