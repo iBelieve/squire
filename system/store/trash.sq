@@ -1,10 +1,12 @@
 // The trash: deleted files. They stay for 30 days, so that they can be brought
 // back: each moves to one folder, where its name says when it was deleted, and
 // an attribute where it was.
+use @/history/MOST_DROPPED
 use @/lists/erase
 use @/place/Place
 use @/store/{Store, TRASH}
-use ext4/{Disk, Inode}
+use @/versions/no_versions
+use ext4/{Disk, Inode, formatted}
 
 /// How long they stay, in seconds.
 let STAYS = 30 * 24 * 60 * 60
@@ -88,7 +90,7 @@ fn erase_old<D: Disk>(store: Store<D>, now: Int) -> Result<Bool, Str> {
         }
         left -= 1
         if what == .Goes {
-            erase(store, folder: TRASH, name: entry.name)?
+            erase(store, folder: TRASH, name: entry.name, at_once: MOST_DROPPED)?
         } else {
             store.change(fn() {
                 let folder = store.inode(TRASH)?
@@ -109,4 +111,28 @@ test "a deleted file stays for 30 days" {
     assert_eq(fate(time: deleted + 1, now: deleted), .StartsNow)
     assert_eq(deleted_at(name_for(time: deleted, inode: 12)), Some(deleted))
     assert_eq(deleted_at("other"), None)
+}
+
+test "old files in the trash are erased, a few at a time" {
+    let store = Store.open(formatted(.Plain)?)?
+    let now = 1_800_000_000
+    let old = now - STAYS - 1
+    let inside = fn() { Ok(store.volume.list(store.inode(TRASH)?)?.iter().map(fn(entry) { entry.name }).to_list()) }
+    store.change(fn() {
+        for i in 0..AT_ONCE + 1 {
+            let _ = store.make_file("{TRASH}/{name_for(time: old, inode: i)}", bytes(no_versions()))?
+        }
+        // One of today, and one that is not named like the others.
+        let _ = store.make_file("{TRASH}/{name_for(time: now, inode: 1)}", bytes(no_versions()))?
+        let _ = store.make_file("{TRASH}/other", bytes(0))?
+        Ok(nil)
+    })?
+    assert_eq(erase_old(store, now)?, false)
+    assert_eq(inside()?.len(), 3)
+    assert_eq(erase_old(store, now)?, true)
+    assert_eq(inside()?, ["{now}-1", "other"])
+    // The clock says that the first was deleted in the future: its days start.
+    assert_eq(erase_old(store, now - 10)?, true)
+    let (name, time) = (inside()?[0], now - 10)
+    assert_eq(deleted_at(name), Some(time))
 }

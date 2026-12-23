@@ -100,10 +100,7 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
 }
 
 fn at<D: Disk>(volume: Volume<D>, path: Str) -> Result<Inode, Str> {
-    match volume.find(path)? {
-        Some(inode) => Ok(inode),
-        None => Err("no {path}"),
-    }
+    volume.find(path)?.ok_or("no {path}")
 }
 
 /// The folder `path` is in, and its name there.

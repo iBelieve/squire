@@ -16,12 +16,117 @@ use std::rc::Rc;
 pub struct At<T> {
     pub pos: Pos,
     pub node: T,
+    /// What the checker says of the list this expression gives, if it is
+    /// anything special (perhaps only once it finds another use of it).
+    pub uses: OnceCell<Uses>,
+}
+
+/// How code uses the list that an expression gives.
+pub type Uses = Rc<ListUses>;
+
+#[derive(Debug, Default)]
+pub struct ListUses {
+    /// Whether the expression is a second name for it.
+    pub share: Cell<Share>,
+    /// Whether an item of it changes where it is: `xs` in `xs[0].push(1)`.
+    pub changes: Cell<bool>,
+}
+
+/// How much of a second name for a list an expression is. Two names
+/// share the items until code changes one of them: that one gets items of
+/// its own first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Share {
+    /// None: whatever held the list is done with it.
+    #[default]
+    No,
+    /// One if the list comes out of a value that something else may hold
+    /// too, like `Some(xs)`. The list knows, when the code is compiled.
+    IfHeld,
+    /// One: the list goes on where it is.
+    Yes,
 }
 
 impl<T> At<T> {
     pub fn new(pos: Pos, node: T) -> At<T> {
-        At { pos, node }
+        At {
+            pos,
+            node,
+            uses: OnceCell::new(),
+        }
     }
+
+    /// How the expression shares the list it gives.
+    pub fn share(&self) -> Share {
+        self.uses.get().map_or(Share::No, |uses| uses.share.get())
+    }
+
+    /// Whether an item of the list changes where it is.
+    pub fn changes(&self) -> bool {
+        self.uses.get().is_some_and(|uses| uses.changes.get())
+    }
+
+    /// Where that is said, for the checker.
+    pub fn uses(&self) -> &Uses {
+        self.uses.get_or_init(Uses::default)
+    }
+
+    /// Say that the expression shares its list as `share` says, or more.
+    pub fn shares(&self, share: Share) -> Uses {
+        let uses = self.uses();
+        uses.share.set(uses.share.get().max(share));
+        uses.clone()
+    }
+}
+
+impl At<Expr> {
+    /// If this is the item of a list that is to change where it is, as
+    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
+    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
+        let mut indexes = Vec::new();
+        let mut at = self;
+        while let Expr::Index(base, index) = &at.node
+            && base.changes()
+        {
+            indexes.push(&**index);
+            at = base;
+        }
+        indexes.reverse();
+        (!indexes.is_empty()).then_some((at, indexes))
+    }
+
+    /// Whether evaluating this only reads: no code of the program runs,
+    /// and no list gets a second name.
+    pub fn only_reads(&self) -> bool {
+        self.share() == Share::No
+            && match &self.node {
+                Expr::Nil
+                | Expr::Bool(_)
+                | Expr::Int(..)
+                | Expr::Float(_)
+                | Expr::Char(..)
+                | Expr::Str(_)
+                | Expr::Var(_)
+                | Expr::Case(_) => true,
+                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
+                Expr::Field(base, _) => base.only_reads(),
+                _ => false,
+            }
+    }
+}
+
+/// Whether a list on the way to an item that changes, which `indexes` lead
+/// to ([`At::steps`]), may get a second name after its items became its own:
+/// as an index is worked out, or one of `args`. Then code finds the item
+/// once more, by the same indexes, just before the change.
+pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
+    !indexes.iter().chain(args).all(|expr| expr.only_reads())
+}
+
+/// Whether `arg`, one of `args`, is an item that changes, on such a way.
+pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
+    arg.steps()
+        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {
@@ -68,6 +173,9 @@ pub enum Expr {
     Method(Box<At<Expr>>, Rc<str>, Box<Args>, RefCell<Callee>),
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
+    /// The code of a function that has an `ensures`, after which the rest of
+    /// its body runs: a `return` in it gives this its value.
+    Body(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
@@ -202,6 +310,8 @@ pub enum Form {
     /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
     /// after the `else`.
     IfLetElse,
+    /// `ensures pattern => condition`: the `_` arm is `true`.
+    Ensures,
     /// `value is pattern`: an arm for the pattern that gives true, and a `_`
     /// arm that gives false. It only looks at the value.
     Is,
@@ -275,8 +385,9 @@ pub struct Args {
     pub given: Vec<At<Expr>>,
     /// The parameter each of them names, and where, if it does.
     pub names: Vec<Option<At<Rc<str>>>>,
-    /// Those that are just a variable: its name, as written (a package's
-    /// names change as it is read). It names the parameter of that name.
+    /// Those that name none and are just a variable: its name, as the file
+    /// has it (not as the whole package does). It names the parameter of
+    /// that name.
     pub variables: Vec<Option<Rc<str>>>,
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
@@ -295,13 +406,13 @@ impl Args {
 
     /// Arguments, and the parameters they name.
     pub fn new(given: Vec<At<Expr>>, names: Vec<Option<At<Rc<str>>>>) -> Box<Args> {
-        let variable = |e: &At<Expr>| match &e.node {
-            Expr::Var(name) => Some(name.clone()),
+        let variable = |(e, name): (&At<Expr>, &Option<_>)| match &e.node {
+            Expr::Var(of) if name.is_none() => Some(of.clone()),
             _ => None,
         };
         Box::new(Args {
+            variables: given.iter().zip(&names).map(variable).collect(),
             names,
-            variables: given.iter().map(variable).collect(),
             given,
             defaults: OnceCell::new(),
             resources: OnceCell::new(),
@@ -722,6 +833,8 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(At<Expr>),
+    /// A function's `requires` or `ensures`: it fails if that is not so.
+    Contract(Box<Contract>),
     /// `test "name" { ... }`, at the top level: a unit test, its body an
     /// [`Expr::Block`]. It is checked with the program, but is no part of
     /// it: only [`crate::testing`] and the REPL run it.
@@ -763,6 +876,9 @@ pub enum TypeBody {
     Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and what each holds.
     Enum(Vec<(Rc<str>, Holds<TypeExpr>)>),
+    /// `type Port = U16 where self != 0`: the type it is some of the values
+    /// of. Its `where` is in the functions that make one (`crate::rules`).
+    Refined(TypeExpr),
 }
 
 /// What an enum's case holds, by type.
@@ -867,6 +983,36 @@ impl ImplDef {
     }
 }
 
+/// A `requires` or `ensures`, a statement of the body of its function.
+#[derive(Debug)]
+pub struct Contract {
+    /// Whether it is an `ensures`.
+    pub ensures: bool,
+    /// The function, and what it says: `take requires n > 0`.
+    pub title: Rc<str>,
+    pub condition: At<Expr>,
+    /// What to show the values of if it is false, by how each is written.
+    pub shown: Vec<(Rc<str>, At<Expr>)>,
+}
+
+/// How much of a value a contract's failure shows, in bytes.
+pub const MAX_SHOWN: usize = 200;
+
+impl Contract {
+    /// The parts of what its failure says: before each value shown, and
+    /// after them all.
+    pub fn failure(&self) -> (Vec<String>, &'static str) {
+        let before = |(i, (name, _)): (usize, &(Rc<str>, _))| match i {
+            0 => format!("{}, but {name} is ", self.title),
+            _ => format!(" and {name} is "),
+        };
+        match self.shown[..] {
+            [] => (vec![self.title.to_string()], ", but that is false"),
+            _ => (self.shown.iter().enumerate().map(before).collect(), ""),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Target {
     Var(Rc<str>),
@@ -910,7 +1056,7 @@ pub struct FnDef {
     /// The parameters it treats alike, `symmetric(a, b)`: a call can give
     /// them in any order, so it need not name them.
     pub symmetric: Vec<Rc<str>>,
-    /// The interfaces that have to be there to call it, `requires Clock`,
+    /// The interfaces that have to be there to call it, `requires available Clock`,
     /// each one that a `use optional` line names.
     pub requires: Vec<At<Rc<str>>>,
     pub body: Block,
@@ -921,9 +1067,12 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
-    /// Its type's byte layout gives it (`crate::layout`): it goes when the
-    /// type is defined again.
+    /// Its type's byte layout gives it (`lang/parser/layout.sq`): it goes
+    /// when the type is defined again.
     pub layout: bool,
+    /// Whether it is a method that can change its object, whose class has
+    /// `invariant`s: they are checked when it returns. The checker says so.
+    pub keeps: Cell<bool>,
 }
 
 impl FnDef {
@@ -960,10 +1109,38 @@ impl FnDef {
             .map(|other| &other.name)
     }
 
+    /// Whether it `requires` something of its arguments: whether some calls
+    /// of it are wrong.
+    pub fn checks_caller(&self) -> bool {
+        self.body
+            .stmts
+            .iter()
+            .map_while(|stmt| match &stmt.kind {
+                StmtKind::Contract(contract) => Some(contract),
+                _ => None,
+            })
+            .any(|contract| !contract.ensures)
+    }
+
     /// A method's own name: `show` in `Point.show`.
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");
         name.rsplit_once('.').map_or(name, |(_, m)| m)
+    }
+
+    /// Whether it is what the type `ty` comes with to check its rules
+    /// (`crate::rules`).
+    pub fn checks(&self, ty: &str) -> bool {
+        self.name
+            .as_deref()
+            .and_then(|name| name.split_once('.'))
+            .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
+    }
+
+    /// Whether it comes with a type, to check its rules: no one wrote it.
+    pub fn is_check(&self) -> bool {
+        let unwritten = |p: &Param| p.name.contains(' ');
+        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
     }
 
     /// Whether it is a static function, `fn Counter.new(name: Str)`: one
@@ -984,7 +1161,8 @@ pub struct Param {
     /// if it does not.
     pub default: Option<At<Expr>>,
     /// The function changes the Bytes it is lent, which so must be ones the
-    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    /// caller can change. Only a layout's `write_to` does
+    /// (`lang/parser/layout.sq`).
     pub changes: bool,
 }
 
@@ -1022,10 +1200,10 @@ impl Pattern {
 
 /// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
 /// around it holds.
-pub fn loop_head(iter: &Expr) -> &Expr {
-    match iter {
+pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
+    match &iter.node {
         Expr::Await(inner) => inner,
-        iter => iter,
+        _ => iter,
     }
 }
 
@@ -1072,7 +1250,7 @@ pub fn writes_stream(def: &FnDef) -> Option<(&TypeExpr, &TypeExpr)> {
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
     let mut found = false;
-    walk(block, false, &mut |node| {
+    walk(block, false, &mut |node, _| {
         if let Node::Stmt(StmtKind::Yield(_)) = node {
             found = true;
         }
@@ -1084,7 +1262,7 @@ pub fn yields(block: &Block) -> bool {
 /// too, as the checker chose them (a name may also be a local's).
 pub fn calls(block: &Block) -> Vec<Rc<str>> {
     let mut out = Vec::new();
-    walk(block, true, &mut |node| match node {
+    walk(block, true, &mut |node, _| match node {
         Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, &*new.borrow()) {
             (_, Some(f)) => out.push(f.clone()),
             (Expr::Var(name), None) => out.push(name.clone()),
@@ -1106,18 +1284,18 @@ pub enum Node<'a> {
     Expr(&'a Expr),
 }
 
-/// Visit every statement and expression in `block`, and (if `into_fns`)
+/// Visit every statement and expression in `block`, with where it is, and (if `into_fns`)
 /// in the functions defined in it. A test's code is not the program's: it
 /// is left out.
-pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
     for stmt in &block.stmts {
-        walk_stmt(&stmt.kind, into_fns, visit);
+        walk_stmt(stmt, into_fns, visit);
     }
 }
 
-fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Stmt(kind));
-    match kind {
+fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Stmt(&stmt.kind), stmt.pos);
+    match &stmt.kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
         }
@@ -1142,6 +1320,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
             }
         }
         StmtKind::Expr(expr) => walk_expr(expr, into_fns, visit),
+        StmtKind::Contract(contract) => walk_expr(&contract.condition, into_fns, visit),
         StmtKind::Fn(def) if into_fns => walk(&def.body, into_fns, visit),
         StmtKind::Type(_)
         | StmtKind::Trait(_)
@@ -1153,10 +1332,11 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
     }
 }
 
-fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Expr(expr));
-    let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
-    match expr {
+/// Visit `expr` and all in it, as [`walk`] does a block.
+pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Expr(expr), expr.pos);
+    let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);
+    match &expr.node {
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Int(..)
@@ -1192,7 +1372,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(arg, visit);
             }
         }
-        Expr::Block(block) => walk(block, into_fns, visit),
+        Expr::Block(block) | Expr::Body(block) => walk(block, into_fns, visit),
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);
             walk(then, into_fns, visit);

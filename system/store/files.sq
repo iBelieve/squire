@@ -1,11 +1,11 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, keep_again, load, load_all}
-use @/trash/{clean_up, set_aside}
 use @/lists/{add_version, listed, newest}
 use @/place/Place
-use @/store/{PART, Store}
+use @/store/{PART, Store, TMP}
+use @/trash/{clean_up, set_aside}
 use @/versions/{Saved, Version, no_versions}
-use ext4/{Disk, Inode, MAX_READ}
+use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
 
 /// The extended attribute with a file's labels, one a line.
 let LABELS = "user.squire.labels"
@@ -165,21 +165,22 @@ fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
 /// If the file was removed or moved by then, that stands, and this fails.
 pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
     let draft = Draft.new(store)
-    let result = await write_draft(store, place, data, draft)
+    let result = await write_draft(store, place, data, draft, PART)
     if result is Err(_) {
         draft.discard(store)
     }
     result
 }
 
-fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft) -> Result<Int, Str> {
+/// `write`, with parts of `size` bytes, to `draft`.
+fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft, size: Int) -> Result<Int, Str> {
     let before = store.find(place.path())?
     var part = bytes(0)
     for await more? in data {
         part.push_bytes(more)
-        while part.len() >= PART {
-            draft.add(store, part[0..PART])?
-            part = part[PART..part.len()]
+        while part.len() >= size {
+            draft.add(store, part[0..size])?
+            part = part[size..part.len()]
         }
     }
     if let Some(file) = before {
@@ -283,4 +284,37 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
     })?
     clean_up(store)
     Ok(nil)
+}
+
+/// `parts`, one at a time, and then the error `why` unless that is "".
+fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
+    for part in parts {
+        yield bytes(part)
+    }
+    if why != "" {
+        Err(why)?
+    }
+}
+
+/// Save `parts` as the file `place`, through a draft.
+fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, sent(parts, why), draft, 1000)
+    if result is Err(_) {
+        draft.discard(store)
+    }
+    result
+}
+
+test "large files are saved in parts" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let data = bytes(700)
+    assert_eq(await save_parts(store, place, [data, data, data], "")?, 1)
+    assert_eq(read_all(store, place)?.len(), 2100)
+    // The same contents again are kept once, and none of a draft is left.
+    assert_eq(await save_parts(store, place, [data, bytes(1400)], "")?, 2)
+    assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
+    assert_eq(versions(store, place)?.len(), 2)
+    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
 }

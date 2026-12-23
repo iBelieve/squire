@@ -3,7 +3,7 @@
 use @/versions/{Saved, Version}
 
 /// How many of the newest versions stay, whenever they were saved.
-let NEWEST = 20
+pub let NEWEST = 20
 
 /// A day, in seconds. Days start at midnight UTC.
 let DAY = 24 * 60 * 60
@@ -33,8 +33,8 @@ fn day(version: Version) -> Int {
 
 /// Versions saved at `times`, numbered from 1.
 fn saved_at(times: List<Int>) -> List<Version> {
-    let saved = Saved { hash: "", size: 0 }
-    times.iter().enumerate().map(fn(t) { Version { number: t.0 + 1, saved: saved, time: t.1 } }).to_list()
+    let saved = Saved.of(bytes(0))
+    times.iter().enumerate().map(fn(t) { Version { number: t.0 + 1, saved, time: t.1 } }).to_list()
 }
 
 fn numbers(versions: List<Version>) -> List<Int> {

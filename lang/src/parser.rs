@@ -3,20 +3,21 @@
 //! the rest of the compiler, in Rust, walks from the one it gives.
 //!
 //! What this adds is what the Squire part leaves to the rest of the compiler:
-//! which names are built-in functions' ([`builtin_value`]), the functions of a
-//! record with a byte layout ([`crate::layout`]), and what is short for
-//! something else: `a..=b`, and `xs[a..b]`.
+//! which names are built-in functions' ([`builtin_value`]), and what is short
+//! for something else: `a..=b`, and `xs[a..b]`.
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef,
-    Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Contract, Expr, FieldsPattern, FnDef, Form, Holds,
+    ImplDef, Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef,
+    TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::front::{self, Encoded};
-use crate::layout::{self, Order};
+use crate::export::{Exports, Interface, Kind};
+use crate::front::{self, Reader};
 use crate::lexer::{Pos, SyntaxError};
+use crate::module::{Package, Use, interface_name};
+use crate::package::{Faked, FakedType};
 use crate::session::PRELUDE;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -53,84 +54,241 @@ pub fn case_shown(owner: &str, case: &str) -> String {
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
-    let (block, fakes) = parse_file(source, 1, false)?;
-    match fakes.first() {
-        Some(fake) => Err(SyntaxError {
-            line: fake.pos.line,
-            col: fake.pos.col,
-            message: NO_FAKES.into(),
-            incomplete: false,
-        }),
-        None => Ok(block),
-    }
+    parse_at(source, 1)
 }
 
-/// Why a program has no fakes.
-pub const NO_FAKES: &str = "a fake stands in for an interface the file uses, and this code uses none";
-
-/// Parse a file of a package, its first line being number `line` in the
-/// whole program. If others can use what it defines (`shared`), it marks
-/// that `pub`. Its `fake`s come apart from the rest of it.
-pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<Fake>), SyntaxError> {
-    let mut given = front::parse(source, line, shared)?;
-    let block = given.block();
-    let fakes = given.list(|given| Fake {
-        name: given.text(),
-        pos: given.pos(),
-        end: given.number(),
-        stmts: given.block().stmts,
-    });
-    match given.failed {
-        Some(e) => Err(e),
-        None => Ok((block, fakes)),
-    }
+/// Parse code whose first line is number `line`.
+pub fn parse_at(source: &str, line: u32) -> Result<Block, SyntaxError> {
+    Ok(front::parse(source, line)?.reader(source).block())
 }
 
-/// The functions in `source`, which [`layout::functions`] wrote for a record
-/// on line `line`.
-fn layout_functions(source: &str, line: u32) -> Result<Vec<Rc<FnDef>>, SyntaxError> {
-    let (block, _) = parse_file(source, line, false)?;
-    let functions = block.stmts.into_iter().filter_map(|stmt| match stmt.kind {
-        StmtKind::Fn(def) => Some(def),
-        _ => None,
-    });
-    Ok(functions
-        .map(|mut def| {
-            let made = Rc::get_mut(&mut def).expect("just made");
-            made.layout = true;
-            if made.method_name() == "write_to" {
-                for param in &mut made.params {
-                    param.changes = &*param.name == layout::CHANGED;
-                }
-            }
-            def
-        })
-        .collect())
+/// What a program is, apart from its code.
+#[derive(Debug, Clone)]
+pub struct Outline {
+    pub kind: ProgramKind,
+    /// What the file's `package` line says, if it has one.
+    pub package: Option<Package>,
+    /// Every interface its files use, once.
+    pub uses: Vec<Use>,
+    /// Its root's `provide` and `interface` blocks.
+    pub exports: Exports,
+    /// Whether its code, and not only that of its tests, calls `print`.
+    pub prints: bool,
+    pub files: Vec<Asks>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgramKind {
+    /// One with no interfaces of its own, such as a library.
+    Program,
+    World(String),
+    /// A package file, or a package that provides something.
+    Serves,
+    /// One that uses interfaces.
+    Uses,
+}
+
+/// What a file uses and defines, and what its code asks for.
+#[derive(Debug, Clone)]
+pub struct Asks {
+    pub uses: Vec<Use>,
+    /// The names its `use` lines take from modules, as it calls them, and
+    /// where.
+    pub taken: Vec<(Pos, String)>,
+    pub mentions: Vec<Mention>,
+    pub defined: Vec<Defined>,
+}
+
+/// What a file defines at its top level, or in a fake.
+#[derive(Debug, Clone)]
+pub struct Defined {
+    pub name: Rc<str>,
+    /// Whether other files can use it.
+    pub public: bool,
+    /// Whether it is a type or a trait.
+    pub is_type: bool,
+}
+
+/// `Clock.now` or `available Clock` in a file's code:
+/// `Clock` is an interface, or a type, which looks the same.
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub line: u32,
+    /// `Clock`.
+    pub of: Rc<str>,
+    /// `now` or `available`.
+    pub name: Rc<str>,
+    /// Whether it is in a test or a fake, which are not in what the file
+    /// builds to.
+    pub tested: bool,
+}
+
+/// A program's code, as [`crate::package::Read`] has it.
+pub struct Program {
+    pub block: Block,
+    /// The methods only their own file can call, and which file that is.
+    pub private: Vec<(Rc<str>, usize)>,
+    pub fakes: Vec<Faked>,
+    pub has_fakes: bool,
+    /// What the root's `pub use` lines pass on: its name there, and in
+    /// `block`.
+    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
 }
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
 /// them.
-impl Encoded<'_> {
-    fn block(&mut self) -> Block {
-        let mut stmts = Vec::new();
-        for _ in 0..self.number() {
-            let (pos, end, public) = (self.pos(), self.number(), self.flag());
-            let stmt = |kind| Stmt {
-                pos,
-                end,
-                public,
-                kind,
-            };
-            let kind = self.stmt();
-            stmts.push(stmt(kind));
-            // The functions of a byte layout go after its record.
-            stmts.extend(
-                std::mem::take(&mut self.made)
-                    .into_iter()
-                    .map(|def| stmt(StmtKind::Fn(def))),
-            );
+impl<'a> Reader<'a> {
+    pub fn outline(&mut self) -> Outline {
+        Outline {
+            kind: match self.number() {
+                0 => ProgramKind::Program,
+                1 => ProgramKind::World(self.string()),
+                2 => ProgramKind::Serves,
+                3 => ProgramKind::Uses,
+                kind => unknown("program", kind),
+            },
+            package: self.optional(|p| Package {
+                line: p.line(),
+                name: p.string(),
+                version: p.string(),
+            }),
+            uses: self.list(Self::interface_use),
+            exports: Exports {
+                interfaces: self.list(Self::interface),
+                docs: self.list(|p| (p.string(), p.string())).into_iter().collect(),
+            },
+            prints: self.flag(),
+            files: self.list(|p| Asks {
+                uses: p.list(Self::interface_use),
+                taken: p.list(|p| (p.pos(), p.string())),
+                mentions: p.list(|p| Mention {
+                    line: p.pos().line,
+                    of: p.text(),
+                    name: p.text(),
+                    tested: p.flag(),
+                }),
+                defined: p.list(|p| Defined {
+                    name: p.text(),
+                    public: p.flag(),
+                    is_type: p.flag(),
+                }),
+            }),
         }
-        Block { stmts }
+    }
+
+    /// The code of a program whose files' texts are `sources`.
+    pub fn program(&mut self, sources: &[&'a str]) -> Program {
+        Program {
+            block: Block {
+                stmts: self.list(|p| {
+                    let file = p.count();
+                    p.of_source(sources[file]);
+                    p.whole_stmt()
+                }),
+            },
+            private: self.list(|p| (p.text(), p.count())),
+            fakes: self.list(|p| {
+                let (name, pos) = (p.text(), p.pos());
+                Faked {
+                    name,
+                    pos,
+                    lines: pos.line..=p.number(),
+                    fns: p.list(|p| {
+                        let pos = p.pos();
+                        (p.text(), pos)
+                    }),
+                    types: p.list(|p| FakedType {
+                        name: p.text(),
+                        pos: p.pos(),
+                        is_resource: p.flag(),
+                    }),
+                    says_available: p.flag(),
+                }
+            }),
+            has_fakes: self.flag(),
+            // The seed does not write these, and it reads only the parser,
+            // which passes nothing on.
+            passed_on: match self.at_end() {
+                true => Vec::new(),
+                false => self.list(|p| (p.text(), p.text())),
+            },
+        }
+    }
+
+    /// A count, or the number of a file.
+    fn count(&mut self) -> usize {
+        self.number() as usize
+    }
+
+    fn string(&mut self) -> String {
+        self.text().to_string()
+    }
+
+    fn line(&mut self) -> usize {
+        self.pos().line as usize
+    }
+
+    /// Names, and what each goes by here if not itself.
+    fn used(&mut self) -> Vec<(String, Option<String>)> {
+        self.list(|p| (p.string(), p.optional(Self::string)))
+    }
+
+    fn interface_use(&mut self) -> Use {
+        Use {
+            line: self.line(),
+            optional: self.flag(),
+            package: self.string(),
+            version: self.optional(Self::string),
+            interfaces: self
+                .used()
+                .into_iter()
+                .map(|(name, alias)| (interface_name(&name), alias))
+                .collect(),
+            external_id: self.optional(Self::string),
+        }
+    }
+
+    fn interface(&mut self) -> Interface {
+        let named = |p: &mut Self| {
+            let At { pos, node, .. } = p.named();
+            (node.to_string(), pos.line)
+        };
+        Interface {
+            line: self.pos().line,
+            name: self.string(),
+            kind: match self.number() {
+                0 => Kind::Contract,
+                1 => Kind::Provide,
+                2 => Kind::Serves(self.interface_use()),
+                kind => unknown("block", kind),
+            },
+            fns: self.list(named),
+            methods: self
+                .list(named)
+                .into_iter()
+                .map(|(full, line)| {
+                    let (of, name) = full.split_once('.').expect("a type's function");
+                    (of.to_string(), name.to_string(), line)
+                })
+                .collect(),
+            types: self.list(named),
+            waits: self.list(Self::string),
+        }
+    }
+
+    fn block(&mut self) -> Block {
+        Block {
+            stmts: self.list(Self::whole_stmt),
+        }
+    }
+
+    fn whole_stmt(&mut self) -> Stmt {
+        Stmt {
+            pos: self.pos(),
+            end: self.number(),
+            public: self.flag(),
+            kind: self.stmt(),
+        }
     }
 
     fn stmt(&mut self) -> StmtKind {
@@ -171,6 +329,12 @@ impl Encoded<'_> {
                 let (name, pos) = (self.text(), self.pos());
                 StmtKind::Test(name, At::new(pos, Expr::Block(self.block())))
             }
+            14 => StmtKind::Contract(Box::new(Contract {
+                ensures: self.flag(),
+                title: self.text(),
+                condition: self.expr(),
+                shown: self.values(),
+            })),
             kind => unknown("statement", kind),
         }
     }
@@ -193,11 +357,13 @@ impl Encoded<'_> {
     fn type_def(&mut self) -> TypeDef {
         let (name, pos, source) = (self.text(), self.pos(), self.span().into());
         let (generics, bounds) = self.generics();
-        let plain = |fields: Vec<(Rc<str>, TypeExpr, Mutable)>| {
-            TypeBody::Record(fields.into_iter().map(|(name, ty, _)| (name, ty)).collect())
-        };
         let body = match self.number() {
-            0 => plain(self.fields()),
+            0 => TypeBody::Record(
+                self.fields()
+                    .into_iter()
+                    .map(|(name, ty, _)| (name, ty))
+                    .collect(),
+            ),
             1 => TypeBody::Class(self.fields()),
             2 => TypeBody::Resource(self.fields()),
             3 => TypeBody::Enum(self.list(|p| {
@@ -210,22 +376,7 @@ impl Encoded<'_> {
                 };
                 (name, holds)
             })),
-            4 => {
-                let fields = self.fields();
-                let places = fields.iter().map(|(name, ty, _)| layout::Field {
-                    name: name.clone(),
-                    holds: layout::Holds::of(ty).expect("the parser refuses other types"),
-                    bytes: self.u64()..self.u64(),
-                });
-                let places: Vec<layout::Field> = places.collect();
-                let order = if self.flag() { Order::Big } else { Order::Little };
-                match layout_functions(&layout::functions(&name, order, &places), pos.line) {
-                    Ok(made) => self.made = made,
-                    // So many fields that this is too much source.
-                    Err(e) => self.failed = Some(e),
-                }
-                plain(fields)
-            }
+            4 => TypeBody::Refined(self.ty()),
             kind => unknown("type", kind),
         };
         TypeDef {
@@ -277,6 +428,9 @@ impl Encoded<'_> {
 
     fn function(&mut self) -> FnDef {
         let name = self.optional(Self::text);
+        let layout = self.flag();
+        // What a byte layout's `write_to` writes to, its caller's changes.
+        let writes = layout && name.as_ref().is_some_and(|name| name.ends_with(".write_to"));
         let (pos, source) = (self.pos(), self.span().into());
         let receiver = self.optional(Self::ty);
         let (generics, bounds) = self.generics();
@@ -285,12 +439,15 @@ impl Encoded<'_> {
             receiver,
             generics,
             bounds,
-            params: self.list(|p| Param {
-                name: p.text(),
-                ty: p.optional(Self::ty),
-                own: p.flag(),
-                default: p.optional(Self::expr),
-                changes: false,
+            params: self.list(|p| {
+                let name = p.text();
+                Param {
+                    changes: writes && &*name == "raw",
+                    name,
+                    ty: p.optional(Self::ty),
+                    own: p.flag(),
+                    default: p.optional(Self::expr),
+                }
             }),
             ret: self.optional(Self::ty),
             symmetric: self.names(),
@@ -299,7 +456,8 @@ impl Encoded<'_> {
             source,
             pos,
             builtin: None,
-            layout: false,
+            layout,
+            keeps: Cell::default(),
         }
     }
 
@@ -372,7 +530,7 @@ impl Encoded<'_> {
             27 => Expr::Tuple(self.list(Self::expr)),
             28 => Expr::Case(self.case()),
             29 => {
-                let At { pos, node } = self.named();
+                let At { pos, node, .. } = self.named();
                 let interface = Box::new(At::new(pos, Expr::Var(node)));
                 Expr::Method(
                     interface,
@@ -381,6 +539,7 @@ impl Encoded<'_> {
                     Default::default(),
                 )
             }
+            30 => Expr::Body(self.block()),
             kind => unknown("expression", kind),
         };
         At::new(pos, node)
@@ -391,10 +550,11 @@ impl Encoded<'_> {
         match self.optional(Self::text) {
             None => CaseName::implied(name),
             Some(owner) => {
+                let written = self.text();
                 let shown = if bare {
                     name.clone()
                 } else {
-                    format!("{owner}.{name}").into()
+                    format!("{written}.{name}").into()
                 };
                 CaseName::of(owner, name, shown)
             }
@@ -414,6 +574,7 @@ impl Encoded<'_> {
             1 => Form::IfLet,
             2 => Form::IfLetElse,
             3 => Form::Is,
+            4 => Form::Ensures,
             form => unknown("match", form),
         };
         let subject = self.boxed();
@@ -432,9 +593,13 @@ impl Encoded<'_> {
     }
 
     fn args(&mut self) -> Box<Args> {
-        let args = self.list(|p| (p.optional(Self::named), p.expr()));
-        let (names, given) = args.into_iter().unzip();
-        Args::new(given, names)
+        let mut args = Args::default();
+        for _ in 0..self.number() {
+            args.names.push(self.optional(Self::named));
+            args.variables.push(self.optional(Self::text));
+            args.given.push(self.expr());
+        }
+        Box::new(args)
     }
 
     fn pattern(&mut self) -> Pattern {
@@ -553,6 +718,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         pos,
         builtin: Some(name),
         layout: false,
+        keeps: Cell::default(),
     };
     At::new(pos, Expr::Fn(Rc::new(def)))
 }
@@ -706,7 +872,10 @@ mod tests {
         let fields: String = (0..7000).map(|i| format!("{name}{i}: U8 at {i}, ")).collect();
         let e = parse(&format!("record Wide le {{ {fields} }}")).err();
         let e = e.expect("its functions are too much source");
-        assert!(e.message.starts_with("source text can be at most"), "{e}");
+        assert!(
+            e.message.ends_with("Wide has too many fields for a byte layout"),
+            "{e}"
+        );
     }
 
     #[test]

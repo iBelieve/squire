@@ -211,7 +211,9 @@ fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Ni
 
 /// Write `tree` as the extents of inode `number`, which has `size` bytes
 /// now.
-fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str> {
+fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
+    requires size >= 0
+{
     let block_size = self.superblock.block_size
     let needed = tree.nodes_needed(block_size)
     while tree.nodes.len() > needed {
@@ -266,7 +268,9 @@ fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Ino
 }
 
 /// Write `data` in the file or folder `file` from byte `start` on.
-fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str> {
+fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str>
+    requires start >= 0 && data.len() > 0
+{
     let size = self.superblock.block_size
     if start > MAX_BLOCKS * size - data.len() {
         return Err("a file cannot have bytes at {start}")
@@ -389,7 +393,9 @@ fn Volume<D>.entries_size(self) -> Int {
 }
 
 /// Make `data`, entries without a checksum, block `i` of `folder`.
-fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str> {
+fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str>
+    requires i >= 0 && data.len() == self.entries_size()
+{
     let whole = if self.superblock.seed == None { bytes(data) } else { with_tail(data, folder.seed) }
     self.put_contents(self.inode(folder.number)?, i * self.superblock.block_size, whole)?
     // An index of the names would have to change too. Without one, programs
@@ -501,25 +507,34 @@ fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str, r
         if old.number == inode.number {
             return Ok(nil)
         }
-        if !replace {
-            return taken(new_name)
-        }
-        if old.kind == .Folder && inode.kind != .Folder {
-            return Err("there is a folder named '{new_name}' already")
-        }
-        if old.kind != .Folder && inode.kind == .Folder {
-            return Err("there is something named '{new_name}' already, which is not a folder")
-        }
-        self.unlink(target, new_name)?
+        self.make_way(folder: target, old: old, new: inode, new_name, replace)?
     }
     self.enter(self.now_of_kind(target, .Folder)?, new_name, inode.number, inode.kind)?
     self.leave(self.now_of_kind(from, .Folder)?, name)?
-    if moves {
-        self.put_parent(folder: inode, parent: target)?
-        self.add_links(from, -1)?
-        self.add_links(target, 1)?
+    if moves { self.change_parent(folder: inode, from: from, to: target) } else { Ok(nil) }
+}
+
+/// Say in `folder` and the folders around it that it went from one to the
+/// other.
+fn Volume<D>.change_parent(self, folder: Inode, from: Inode, to: Inode) -> Result<Nil, Str> {
+    self.put_parent(folder: folder, parent: to)?
+    self.add_links(from, -1)?
+    self.add_links(to, 1)
+}
+
+/// Remove `old`, which has the name `name` in `folder`, if `new` can take its
+/// place.
+fn Volume<D>.make_way(self, folder: Inode, old: Inode, new: Inode, name: Str, replace: Bool) -> Result<Nil, Str> {
+    if !replace {
+        return taken(name)
     }
-    Ok(nil)
+    if old.kind == .Folder && new.kind != .Folder {
+        return Err("there is a folder named '{name}' already")
+    }
+    if old.kind != .Folder && new.kind == .Folder {
+        return Err("there is something named '{name}' already, which is not a folder")
+    }
+    self.unlink(folder, name)
 }
 
 /// Whether `folder` is `outer`, or in it.
@@ -560,7 +575,7 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
     let file = self.now_of(inode)?
     var all = self.attributes(file)?.iter().filter(fn(one) { one.name != name }).to_list()
     match value {
-        Some(new) => all.push(Attribute { name: name, value: bytes(new) }),
+        Some(new) => all.push(Attribute { name: name, value: new }),
         None => {}
     }
     let layout = self.superblock

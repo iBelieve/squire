@@ -1,0 +1,45 @@
+// SQLite's databases, read and changed with SQL. Written in Squire from SQLite's own
+// documents: the file format (https://sqlite.org/fileformat.html), the types
+// (https://sqlite.org/datatype3.html) and the language
+// (https://sqlite.org/lang.html). Where they leave something open, it does
+// what the real SQLite does. SQLite's code is in the public domain, and was
+// read to find where the two differed.
+//
+// It gives exactly what SQLite 3.55 does, down to the last digit of a number,
+// also where that is odd: "x" in double quotes is text if nothing has that
+// name.
+//
+// A library cannot reach a file, so the program hands it one, as a type of
+// its own with a `File` impl:
+//
+//     let db = Database.open(MyFile { .. }, journal: MyFile { .. })?
+//     db.execute("INSERT INTO people(name) VALUES (?)", [.Text(name)])?
+//     let rows = db.query("SELECT name FROM people WHERE id = ?", [.Integer(7)])?
+//     while let Some(row) = rows.next()? {
+//         print(row[0].text())
+//     }
+//
+// The second file is the journal, next to the database with `-journal` after
+// its name. What a change overwrites goes there first, as with SQLite, which
+// can finish our journals as we can its own. So all of a statement or a
+// transaction is in the file, or nothing, also when the power fails.
+//
+// A query is on one table, or none, with WHERE, ORDER BY, LIMIT, DISTINCT and
+// aggregates of the whole table. INSERT, UPDATE, DELETE, CREATE and DROP of
+// tables and indexes, transactions and savepoints are all there, but for
+// triggers, views, generated columns, foreign keys, RETURNING and a SELECT in
+// another. What is not there is an error that says so, and so is a file that
+// it would read wrongly: one with changes in a WAL, or with text in UTF-16.
+// Files in WAL mode or with auto_vacuum can only be read. What is in a file
+// is not trusted: a damaged one gives errors, and never stops the program.
+//
+// What it cannot do as SQLite does gives an error, never another answer:
+// - Text, BLOBs and rows have at most 1 MiB.
+// - Text is always UTF-8. A BLOB that is not cannot become text.
+// - Rows to sort, those that DISTINCT tells apart, and the text of
+//   group_concat take at most 16 MiB of memory together.
+// - An expression has at most 200 levels. SQLite allows 1000.
+pub use @/file/File
+pub use @/database/Database
+pub use @/query/Rows
+pub use @/value/Value

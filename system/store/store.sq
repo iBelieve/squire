@@ -1,6 +1,6 @@
 // The file system the store is in, and how it changes.
 use squire:clock/WallClock
-use ext4/{Disk, Inode, Volume}
+use ext4/{Disk, Inode, Volume, formatted}
 
 /// The folder all of it is in, and the file there that says what it is.
 let FORMAT = "/squire/format"
@@ -106,10 +106,7 @@ pub fn Store<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
 
 /// What is at `path` on the disk, or an error if nothing is.
 pub fn Store<D>.inode(self, path: Str) -> Result<Inode, Str> {
-    match self.find(path)? {
-        Some(inode) => Ok(inode),
-        None => Err("there is no such file or folder"),
-    }
+    self.find(path)?.ok_or("there is no such file or folder")
 }
 
 /// All of the small file `file`.
@@ -140,4 +137,49 @@ pub fn Store<D>.make_folders(self, path: Str) -> Result<Nil, Str> {
 fn parted(path: Str) -> (Str, Str) {
     let names = path.split("/")
     (names[0..names.len() - 1].join("/"), names[names.len() - 1])
+}
+
+test "a store is there when the disk is opened again" {
+    let disk = formatted(.Plain)?
+    let store = Store.open(disk)?
+    store.change(fn() {
+        let _ = store.make_file("/squire/zones/user/a", bytes("text"))?
+        // What a crash leaves half done goes.
+        let _ = store.make_file("{TMP}/left", bytes("part"))?
+        Ok(nil)
+    })?
+    let again = Store.open(disk)?
+    assert_eq(again.contents(again.inode("/squire/zones/user/a")?)?, bytes("text"))
+    assert_eq(again.find("{TMP}/left")?, None)
+
+    again.change(fn() {
+        let _ = again.volume.write(again.inode(FORMAT)?, 0, bytes("squire-store 9"))?
+        Ok(nil)
+    })?
+    match Store.open(disk) {
+        Ok(_) => assert(false, "it was opened"),
+        Err(why) => assert_eq(why, "the disk has a Squire store of another version"),
+    }
+}
+
+test "after the disk failed, the store says what the disk has" {
+    let disk = formatted(.Plain)?
+    let store = Store.open(disk)?
+    let make = fn(name: Str) {
+        store.change(fn() {
+            let _ = store.make_file("/squire/{name}", bytes("x"))?
+            Ok(nil)
+        })
+    }
+    disk.left = 0
+    assert_eq(make("a"), Err("the disk failed"))
+    assert(store.unsure, "it is sure of what is there")
+    disk.left = -1
+    assert_eq(store.find("/squire/a")?, None)
+    make("b")?
+    assert(store.find("/squire/b")? != None, "nothing was made")
+}
+
+fake WallClock {
+    fn now() -> U64 { 1_800_000_000 }
 }

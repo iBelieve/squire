@@ -1,8 +1,8 @@
 // Blobs: the contents of files, each in a file named by its hash. A blob has
 // a count of the versions that use it, of any file, and goes with the last.
 use @/store/{PART, Store, TMP}
-use @/versions/Saved
-use ext4/{Disk, Inode, MAX_READ}
+use @/versions/{Hash, Saved}
+use ext4/{Disk, Inode, MAX_READ, formatted}
 use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
@@ -22,7 +22,9 @@ fn path_of(saved: Saved) -> Str {
 
 /// Count one more use of the blob `saved`, which is of `data`, and make it if
 /// it is not there: a change.
-pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str> {
+pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str>
+    requires saved.size == data.len()
+{
     if store.find(path_of(saved))? is Some(_) {
         return keep_again(store, saved)
     }
@@ -130,7 +132,7 @@ pub class Draft {
 
 pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {
     // The disk may work again since these were discarded.
-    for name in replace(store.leftovers, []) {
+    for name in take(store.leftovers) {
         remove_draft(store, name)
     }
     store.drafts += 1
@@ -157,7 +159,7 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
 /// Make it, of which there is some, a blob, unless that is there already, and
 /// count one more use of that: a change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
-    let saved = Saved { hash: self.hasher.finish().hex(), size: self.size }
+    let saved = Saved { hash: Hash(self.hasher.finish().hex()), size: self.size }
     if store.find(path_of(saved))? is Some(_) {
         store.volume.remove(store.inode(TMP)?, self.name)?
         keep_again(store, saved)?
@@ -184,5 +186,38 @@ fn remove_draft<D: Disk>(store: Store<D>, name: Str) -> Nil {
     })
     if removed is Err(_) {
         store.leftovers.push(name)
+    }
+}
+
+test "a blob goes with its last use" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    let there = fn() { Ok(store.find(path_of(saved))? is Some(_)) }
+    assert_eq(store.change(fn() { keep_again(store, saved) }), Err("a version of the file is missing its contents"))
+    store.change(fn() { keep(store, saved, data) })?
+    store.change(fn() { keep(store, saved, data) })?
+    store.change(fn() { keep_again(store, saved) })?
+    assert_eq(uses(store, store.inode(path_of(saved))?)?, Some(3))
+    for left in [2, 1] {
+        store.change(fn() { release(store, saved) })?
+        assert_eq(uses(store, store.inode(path_of(saved))?)?, Some(left))
+    }
+    store.change(fn() { release(store, saved) })?
+    assert(!there()?, "it is still there")
+    // A version whose contents are missing can still go.
+    store.change(fn() { release(store, saved) })?
+}
+
+test "a blob that does not say how many use it stays" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    store.change(fn() { keep(store, saved, data) })?
+    for count in ["", "0", "many"] {
+        store.change(fn() { store.volume.set_attribute(store.inode(path_of(saved))?, USES, bytes(count)) })?
+        store.change(fn() { keep_again(store, saved) })?
+        store.change(fn() { release(store, saved) })?
+        assert_eq(load_all(store, saved)?, data)
     }
 }

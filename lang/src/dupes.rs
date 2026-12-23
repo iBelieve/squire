@@ -352,19 +352,20 @@ fn blocks(program: &Block) -> Vec<&Block> {
 
 fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a FnDef>) {
     let mut defs: Vec<&'a FnDef> = Vec::new();
-    walk(block, false, &mut |node| match node {
+    walk(block, false, &mut |node, _| match node {
         Node::Stmt(StmtKind::Fn(def)) | Node::Expr(Expr::Fn(def)) => defs.push(def),
         Node::Stmt(StmtKind::Impl(imp)) => defs.extend(imp.methods.iter().map(|m| &**m)),
         Node::Stmt(StmtKind::Trait(t)) => {
             defs.extend(t.methods.iter().filter(|m| m.default).map(|m| &*m.def))
         }
-        Node::Expr(Expr::Block(inner)) => out.push(inner),
+        Node::Expr(Expr::Block(inner) | Expr::Body(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
         Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
-    for def in defs {
+    // Those that check a type's rules are not the program's own code.
+    for def in defs.into_iter().filter(|def| !def.is_check()) {
         fns.push(def);
         out.push(&def.body);
         walk_blocks(&def.body, out, fns);
@@ -420,7 +421,7 @@ impl Names {
             for param in &def.params {
                 locals.insert(param.name.clone());
             }
-            walk(&def.body, false, &mut |node| match node {
+            walk(&def.body, false, &mut |node, _| match node {
                 Node::Stmt(StmtKind::Let(name, ..)) => {
                     locals.insert(name.clone());
                 }
@@ -596,6 +597,10 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Contract(contract) => {
+                self.label(format!("contract {}", contract.ensures));
+                self.expr(&contract.condition);
+            }
             StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
@@ -690,7 +695,7 @@ impl Items<'_> {
                 self.expr(base);
                 self.args(args);
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.label(format!("if {}", otherwise.is_some()));
                 self.expr(cond);
@@ -1059,6 +1064,33 @@ print(a([1]) + b([2]) + c([3]))
             branch.replace("xs", "ys")
         );
         assert_eq!(errors(&source).len(), 1);
+    }
+
+    #[test]
+    fn long_rules_of_two_types_are_no_repeat() {
+        let of = |name: &str, base: &str, parts: [&str; 5]| {
+            format!(
+                "type {name} = {base}\n    where {}\n",
+                parts.join(" &&\n        ")
+            )
+        };
+        let low = of(
+            "Low",
+            "Int",
+            ["self > 0", "self < 90", "self != 7", "self != 8", "self != 9"],
+        );
+        let word = of(
+            "Word",
+            "Str",
+            [
+                "self.byte_len() > 0",
+                "!self.contains(\" \")",
+                "self.char_len() < 9",
+                "self != \"a\"",
+                "!self.starts_with(\"-\")",
+            ],
+        );
+        assert_eq!(errors(&format!("{low}{word}")).len(), 0);
     }
 
     #[test]

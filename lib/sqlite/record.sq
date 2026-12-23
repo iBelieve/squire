@@ -1,0 +1,203 @@
+// A row as a table or an index has it: what each value is, then all the
+// values.
+use @/btree/{Cell, varint}
+use @/file/damaged
+use @/node/varint_of
+use @/number/{bits_of, from_bits}
+use @/value/{MAX_SIZE, Value, text_of, too_big}
+
+/// The values of a row. They are read when they are asked for.
+pub class Record {
+    cell: Cell,
+    /// What each value is, as a number that says its size too, and where it
+    /// starts.
+    kinds: List<Int>,
+    places: List<Int>,
+}
+
+/// The size of a value of the kind `kind`.
+fn size_of(kind: Int) -> Result<Int, Str> {
+    match kind {
+        0..=4 => Ok(kind),
+        5 => Ok(6),
+        6 | 7 => Ok(8),
+        8 | 9 => Ok(0),
+        12.. => Ok((kind - 12) / 2),
+        _ => damaged("a value is of the kind {kind}"),
+    }
+}
+
+/// The first `most` values of the row in `cell`, or all if it has fewer.
+pub fn Record.parse(cell: Cell, most: Int) -> Result<Record, Str> {
+    let payload = cell.payload
+    var kinds = []
+    var places = []
+    let (values, first) = varint(payload, 0)?
+    if values < first || values > payload.len() {
+        return damaged("a row's values are not where it says")
+    }
+    var at = first
+    var place = values
+    while at < values && kinds.len() < most {
+        let (kind, next) = varint(payload, at)?
+        let size = size_of(kind)?
+        if next > values || size > payload.len() - place {
+            return damaged("a row's values do not fit in it")
+        }
+        kinds.push(kind)
+        places.push(place)
+        place += size
+        at = next
+    }
+    Ok(Record { cell, kinds, places })
+}
+
+/// The values of no row.
+pub fn no_record() -> Record { only_rowid(0) }
+
+/// Just the rowid of a row.
+pub fn only_rowid(rowid: Int) -> Record {
+    Record { cell: Cell { rowid, payload: bytes(0) }, kinds: [], places: [] }
+}
+
+pub fn Record.rowid(self) -> Int { self.cell.rowid }
+
+/// How many values it has, up to the most it was asked for.
+pub fn Record.len(self) -> Int {
+    self.kinds.len()
+}
+
+/// Value `i`, which it has.
+pub fn Record.value(self, i: Int) -> Result<Value, Str> {
+    let at = self.places[i]
+    let raw = self.cell.payload
+    Ok(match self.kinds[i] {
+        0 => .Null,
+        1 => .Integer(int(raw[at].signed())),
+        2 => .Integer(int(raw.u16_be(at).signed())),
+        3 => .Integer(int(raw[at].signed()) << 16 | int(raw.u16_be(at + 1))),
+        4 => .Integer(int(raw.u32_be(at).signed())),
+        5 => .Integer(int(raw.u16_be(at).signed()) << 32 | int(raw.u32_be(at + 2))),
+        6 => .Integer(raw.u64_be(at).signed()),
+        7 => match from_bits(raw.u64_be(at)) {
+            Some(x) => .Real(x),
+            None => .Null,
+        },
+        8 => .Integer(0),
+        9 => .Integer(1),
+        kind => {
+            let data = raw[at..at + (kind - 12) / 2]
+            if kind % 2 == 0 { .Blob(data) } else { .Text(text_of(data)?) }
+        }
+    })
+}
+
+/// The kind of the integer `n`, and how many bytes it takes. Old formats of
+/// the database have no kinds of their own for 0 and 1.
+fn kind_of(n: Int, format: Int) -> (Int, Int) {
+    let size = if n < 0 { -1 - n } else { n }
+    if size < 2 && n >= 0 && format >= 4 {
+        (8 + n, 0)
+    } else if size < 1 << 7 {
+        (1, 1)
+    } else if size < 1 << 15 {
+        (2, 2)
+    } else if size < 1 << 23 {
+        (3, 3)
+    } else if size < 1 << 31 {
+        (4, 4)
+    } else if size < 1 << 47 {
+        (5, 6)
+    } else {
+        (6, 8)
+    }
+}
+
+/// The row with `values`, for a database whose format is `format`.
+pub fn row_of(values: List<Value>, format: Int) -> Result<Bytes, Str> {
+    var kinds = bytes(0)
+    var body = bytes(0)
+    for value in values {
+        let (kind, data) = match value {
+            .Null => (0, bytes(0)),
+            .Integer(n) => {
+                let (kind, size) = kind_of(n, format)
+                var all = bytes(8)
+                all.set_be(0, n)
+                (kind, all[8 - size..8])
+            }
+            .Real(x) => {
+                var all = bytes(8)
+                all.set_be(0, bits_of(x))
+                (7, all)
+            }
+            .Text(s) => (13 + s.byte_len() * 2, bytes(s)),
+            .Blob(b) => (12 + b.len() * 2, bytes(b)),
+        }
+        // Leave some room for what goes before it.
+        if body.len() + data.len() + kinds.len() > MAX_SIZE - 32 {
+            return too_big()
+        }
+        kinds.push_bytes(varint_of(kind))
+        body.push_bytes(data)
+    }
+    // The size of what is before the values has its own size in it.
+    var size = kinds.len() + 1
+    while size != kinds.len() + varint_of(size).len() {
+        size = kinds.len() + varint_of(size).len()
+    }
+    var row = varint_of(size)
+    row.push_bytes(kinds)
+    row.push_bytes(body)
+    Ok(row)
+}
+
+test "values of every kind" {
+    // A header of 13 bytes, and the kinds in it.
+    let row = Record.parse(Cell { rowid: 1, payload: bytes([
+        u8(13), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15,
+        0xff,
+        0xff, 0xfe,
+        0xff, 0xff, 0xfd,
+        0, 0, 1, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xfb,
+        0x80, 0, 0, 0, 0, 0, 0, 0,
+        0xc0, 0x04, 0, 0, 0, 0, 0, 0,
+        7,
+        'a',
+    ]) }, most: 100)?
+    let values: List<Value> = [
+        .Null, .Integer(-1), .Integer(-2), .Integer(-3), .Integer(256), .Integer(-5),
+        .Integer(-9223372036854775807 - 1), .Real(-2.5), .Integer(0), .Integer(1),
+        .Blob(bytes([u8(7)])), .Text("a"),
+    ]
+    assert_eq(row.len(), values.len())
+    for i in 0..values.len() {
+        assert_eq(row.value(i)?, values[i])
+    }
+}
+
+test "rows as they are written" {
+    let values: List<Value> = [
+        .Null, .Integer(0), .Integer(1), .Integer(-1), .Integer(127), .Integer(128), .Integer(-32768), .Integer(-32769),
+        .Integer(8388608), .Integer(-2147483649), .Integer(140737488355328), .Real(-0.1), .Text("héllo"),
+        .Blob(bytes(200)),
+    ]
+    for (format, size) in [(4, 257), (1, 259)] {
+        let raw = row_of(values, format)?
+        assert_eq(raw.len(), size)
+        let row = Record.parse(Cell { rowid: 1, payload: raw }, most: 100)?
+        for i in 0..values.len() {
+            assert_eq(row.value(i)?, values[i])
+        }
+    }
+    // 126 values: with its own size, what is before them takes 128 bytes.
+    let many = row_of(list(0..127).iter().map(fn(_) -> Value { .Null }).to_list(), 4)?
+    assert_eq((many.len(), many[0], many[1]), (129, u8(0x81), u8(1)))
+}
+
+test "damaged rows are an error" {
+    for raw in [[], [u8(5), 1], [0, 1], [2, 10, 0], [2, 1], [2, 0x81], [3, 0xff, 0xff, 1]] {
+        assert(Record.parse(Cell { rowid: 1, payload: bytes(raw) }, most: 9) is Err(_), "{raw}")
+    }
+}

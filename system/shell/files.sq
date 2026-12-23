@@ -159,3 +159,32 @@ test "commands on files say how they are used" {
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
     assert_eq(await cat(place, ["a"]), Err("there is no storage"))
 }
+
+test "files keep their versions" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    assert_eq(write(place, ["note", "one"])?, ["saved note version 1"])
+    assert_eq(write(place, ["note", "number", "two"])?, ["saved note version 2"])
+    assert_eq((await cat(place, ["note"]))?, ["number two"])
+    assert_eq(versions(place, ["note"])?, [
+        "labels: private, yours",
+        "v1    -                        3 bytes  0123456789abcdef",
+        "v2    -                       10 bytes  0123456789abcdef",
+    ])
+    assert_eq(revert(place, ["note", "1"])?, ["note version 3 is version 1 again"])
+    assert_eq((await cat(place, ["note"]))?, ["one"])
+}
+
+test "files and folders are made, moved and removed" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    assert_eq(mkdir(place, ["a"])?, [])
+    assert_eq(write(place, ["a/x", "hi"])?, ["saved x version 1"])
+    assert_eq(ls(place, ["a"])?, ["-                 x                                2 bytes  v1"])
+    assert_eq(cp(place, ["a/x", "a/y"])?, ["saved y version 1"])
+    assert_eq(mv(place, ["a/x", "a/y"]), Err("a/y is there: mv --replace a/x a/y replaces it"))
+    assert_eq(mv(place, ["--replace", "a/x", "a/y"])?, [])
+    assert_eq(mv(place, ["a/x", "a/z"]), Err("no file a/x"))
+    assert_eq(rm(place, ["a/y"])?, [])
+    assert_eq(ls(place, [])?, ["-                 a/"])
+}

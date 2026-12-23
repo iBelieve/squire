@@ -11,14 +11,24 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use wasmtime::Engine;
 use wasmtime::component::{Component, Linker, Val};
+use wasmtime::{Engine, StoreLimits, StoreLimitsBuilder};
 
 /// A change to a disk.
 #[derive(Clone)]
 pub enum Op {
     Write(u64, Vec<u8>),
     Flush,
+}
+
+impl Op {
+    /// Do it to `disk`.
+    pub fn apply(&self, disk: &mut Arc<Vec<u8>>) {
+        if let Op::Write(sector, data) = self {
+            let at = *sector as usize * SECTOR_SIZE;
+            Arc::make_mut(disk)[at..at + data.len()].copy_from_slice(data);
+        }
+    }
 }
 
 /// The disk the program runs on.
@@ -58,12 +68,15 @@ impl Machine {
             assert!(data.len().is_multiple_of(SECTOR_SIZE), "a write of whole sectors");
             assert!((1..=128).contains(&(data.len() / SECTOR_SIZE)), "a write's size");
             assert!(at + data.len() <= self.data.len(), "a write past the disk's end");
-            Arc::make_mut(&mut self.data)[at..at + data.len()].copy_from_slice(data);
         }
+        op.apply(&mut self.data);
         self.log.push(op);
         Ok(())
     }
 }
+
+/// The memory of an app: `APP_MEMORY` of `crates/runtime`.
+const MEMORY: usize = 64 << 20;
 
 /// More than any run here takes: running out is a loop without end.
 const FUEL: u64 = 200_000_000_000;
@@ -88,7 +101,7 @@ pub fn program() -> &'static (Engine, Component) {
 pub fn run(machine: &mut Machine, args: &[&str], what: &str) -> Result<(), String> {
     let (engine, component) = program();
     let shared = Arc::new(Mutex::new(std::mem::take(machine)));
-    let mut linker = Linker::<()>::new(engine);
+    let mut linker = Linker::<StoreLimits>::new(engine);
     let host = shared.clone();
     linker
         .instance("squire:console/console@0.1.0")
@@ -160,7 +173,9 @@ pub fn run(machine: &mut Machine, args: &[&str], what: &str) -> Result<(), Strin
         .unwrap();
     linker.define_unknown_imports_as_traps(component).unwrap();
 
-    let mut store = wasmtime::Store::new(engine, ());
+    let limits = StoreLimitsBuilder::new().memory_size(MEMORY).build();
+    let mut store = wasmtime::Store::new(engine, limits);
+    store.limiter(|limits| limits);
     store.set_fuel(FUEL).unwrap();
     // Nothing moves the engine's epoch on.
     store.set_epoch_deadline(1);
@@ -219,6 +234,40 @@ pub fn tool(command: &mut Command, codes: &[i32]) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The disks that a crash could leave of `disk` while `log` is done to it:
+/// for each flush, with none, all and some of the writes before it, and
+/// how much of the log was surely done.
+pub fn crashes(disk: &Arc<Vec<u8>>, log: &[Op], rng: &mut Rng) -> Vec<(Arc<Vec<u8>>, usize)> {
+    let mut all = Vec::new();
+    let mut now = disk.clone();
+    let mut start = 0;
+    while start < log.len() {
+        let len = log[start..]
+            .iter()
+            .take_while(|op| matches!(op, Op::Write(..)))
+            .count();
+        all.push((now.clone(), start));
+        // A disk may tear a write between its blocks.
+        let mut some = now.clone();
+        for op in &log[start..start + len] {
+            let Op::Write(sector, data) = op else { continue };
+            for (i, part) in data.chunks(4096).enumerate() {
+                let at = *sector as usize * SECTOR_SIZE + i * 4096;
+                Arc::make_mut(&mut now)[at..at + part.len()].copy_from_slice(part);
+                if rng.below(2) == 0 {
+                    Arc::make_mut(&mut some)[at..at + part.len()].copy_from_slice(part);
+                }
+            }
+        }
+        if len > 0 {
+            all.push((some, start));
+        }
+        start += len + 1;
+    }
+    all.push((now, log.len()));
+    all
 }
 
 /// Change up to 20 bytes of `disk`, in some of `sectors`.

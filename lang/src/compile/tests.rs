@@ -493,19 +493,25 @@ fn bit_operators_on_int() {
 
 #[test]
 fn loops_walk_lists_in_place() {
-    // Changing the list through another name fails as it runs.
-    let (lines, error) =
-        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
+    // Changing the list out of the loop's sight fails as it runs.
+    let rows = "class Rows { var items: List<Int> }
+fn Rows.set(self, at: Int, x: Int) { self.items[at] = x }
+fn Rows.add(self, x: Int) { self.items.push(x) }
+fn Rows.drop_last(self) { let _ = self.items.pop() }
+let rows = Rows { items: [1, 2, 3] }";
+    let (lines, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ print(x)\nrows.set(at: 2, x: 99) }}"
+    ));
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
-    );
+    let (_, error) = agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ rows.drop_last() }} }}"
+    ));
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree(
-        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
-    );
+    agree(&format!(
+        "{rows}\nfor x in rows.items {{ if x == 2 {{ break }} }}\nrows.add(4)\nprint(rows.items)"
+    ));
 }
 
 #[test]
@@ -2025,9 +2031,9 @@ use optional test:abi/Spare
 use optional test:abi/Absent as Other
 
 fn asked(n: Int) -> U32
-    requires Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
+    requires available Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
 
-fn both() -> U32 requires Spare, Other {
+fn both() -> U32 requires available Spare && available Other {
     Other.clear()
     Spare.ask()
 }
@@ -2105,7 +2111,7 @@ fn uses_of_an_optional_interface_are_checked() {
         let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages)?;
         crate::module::Module::check(&desc).map(drop)
     };
-    let needs = "fn needs() -> U32 requires Spare { Spare.ask() }\n";
+    let needs = "fn needs() -> U32 requires available Spare { Spare.ask() }\n";
     let fine = [
         // After a branch that leaves, whichever it is.
         "fn f() -> U32 { if !available Spare { return u32(0) }; Spare.ask() }",
@@ -2119,7 +2125,7 @@ fn uses_of_an_optional_interface_are_checked() {
         "fn f() -> Bool { !available Spare || needs() == u32(1) }",
         "fn f() { var n = 0; while available Spare && n < 3 { n += int(needs()) } }",
         "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
-        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
+        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires available Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
         "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
         "fn f(n: Int) -> U32 { match n { 0 if available Spare => needs(), _ => u32(0) } }",
         // Why it is missing, where it is.
@@ -2135,7 +2141,7 @@ fn uses_of_an_optional_interface_are_checked() {
             misses.push(format!("{code}\n  {e}"));
         }
     }
-    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function that requires Spare";
+    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function with requires available Spare";
     let through =
         "needs needs Spare, which it requires and which may be missing: put this in if available Spare";
     let why = "Spare.why_missing says why Spare is missing, so it is for where that is known: put this in if !available Spare";
@@ -2209,14 +2215,14 @@ fn uses_of_an_optional_interface_are_checked() {
             "fn f() -> U32 { let here = available Spare; if here { Spare.ask() } else { u32(0) } }",
             direct,
         ),
-        ("fn f() -> U32 requires Absent { needs() }", through),
+        ("fn f() -> U32 requires available Absent { needs() }", through),
         (
-            "fn f() -> Int requires Spare { 1 }",
-            "f requires Spare, but nothing in it needs that: leave requires Spare out",
+            "fn f() -> Int requires available Spare { 1 }",
+            "f requires available Spare, but nothing in it needs that: leave requires available Spare out",
         ),
         (
-            "fn f() requires Host { Host.nothing() }",
-            "requires is for an interface that a use optional line names, and Host is not one",
+            "fn f() requires available Host { Host.nothing() }",
+            "requires available is for an interface that a use optional line names, and Host is not one",
         ),
         (
             "fn f() -> Bool { available Host }",
@@ -2224,27 +2230,35 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         ("fn f() -> Bool { available Nope }", "and Nope is not one"),
         (
-            "fn f() -> U32 requires Spare, Spare { needs() }",
+            "fn f() -> U32 requires available Spare && available Spare { needs() }",
             "requires names Spare twice",
         ),
         (
-            "fn f(n: Int) -> Int requires n > 0 { n }",
-            "requires names interfaces that a `use optional` line names",
+            "fn f(n: Int) -> U32 requires n > 0 && available Spare { needs() }",
+            "give this a requires of its own: requires available Spare",
         ),
         (
-            "fn f() -> U32 { fn g() -> U32 requires Spare { needs() }; g() }",
+            "fn f() -> U32 requires Spare { needs() }",
+            "requires takes a condition: write requires available Spare",
+        ),
+        (
+            "fn run(args: List<Str>) -> Result<Nil, Str> requires args.len() > 0 { Ok(nil) }",
+            "the world exports run, which any component can call, so it cannot have requires: check inside it",
+        ),
+        (
+            "fn f() -> U32 { fn g() -> U32 requires available Spare { needs() }; g() }",
             "only top-level functions have requires",
         ),
         (
-            "trait T { fn t(self) -> U32 requires Spare }",
+            "trait T { fn t(self) -> U32 requires available Spare }",
             "T.t is a trait's method, which any code can call",
         ),
         (
-            "resource R { n: Int }\nfn R.drop(self) requires Spare { let _ = needs() }",
+            "resource R { n: Int }\nfn R.drop(self) requires available Spare { let _ = needs() }",
             "R.drop runs by itself",
         ),
         (
-            "fn run(_args: List<Str>) -> Result<Nil, Str> requires Spare { let _ = needs(); Ok(nil) }",
+            "fn run(_args: List<Str>) -> Result<Nil, Str> requires available Spare { let _ = needs(); Ok(nil) }",
             "the world exports run, which any component can call, so it cannot have requires",
         ),
     ];
@@ -2676,6 +2690,22 @@ fn a_package_file_is_checked() {
             "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
         ),
         (
+            "provide Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "provide Points {\n    record Span { lo: Int, hi: Int } where lo <= hi\n    fn f(s: Span) -> Int { s.lo }\n}\n",
+            "line 3: Span has a where, and what another component gives may break it",
+        ),
+        (
+            "interface Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16\n}\n",
+            "line 3: Port has a where, and what another component gives may break it",
+        ),
+        (
+            "type Port = U16 where self != 0\nprovide Points {\n    fn f(p: Port) -> U16 { p }\n}\n",
+            "Port is the file's own type, outside every block",
+        ),
+        (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
             "an exported function cannot be generic",
         ),
@@ -2693,11 +2723,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide points {\n    fn f() -> Int { 1 }\n}\n",
-            "a provide block is named as a type, so Capitalized",
+            "provide and interface blocks are named as types, so Capitalized",
         ),
         (
             "fn f() {\n    provide P {}\n}\n",
-            "a provide block goes at the top level",
+            "provide and interface blocks go at the top level",
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
@@ -2710,6 +2740,14 @@ fn a_package_file_is_checked() {
         (
             "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
             "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int ensures result > n\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int\n        requires n > 0\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
         ),
         (
             "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
@@ -3193,6 +3231,39 @@ fn small_functions_are_compiled_in_place() {
     assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
     for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
         assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_message_is_made_only_where_it_is_used() {
+    // Making this one fails, so that it was made shows.
+    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+        fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
+    let program = |code: &str| {
+        format!(
+            "{start}fn go() -> Result<Nil, Str> {{ let a = long()\nprint(a.byte_len())\n{code}\nOk(nil) }}\nprint(go())"
+        )
+    };
+    for code in [
+        "print(found(1).ok_or(\"{a}{a}\")?)",
+        "print(found(1).expect(\"{a}{a}\"))",
+        "let r: Result<Int, Str> = Ok(1)\nprint(r.expect(\"{a}{a}\"))",
+        "assert(a != \"\", \"{a}{a}\")",
+    ] {
+        let run = compiled(&program(code));
+        assert!(run.1.is_none(), "{code}: {:?}", run.1);
+        let used = code
+            .replace("found(1)", "found(0)")
+            .replace("Ok(1)", "Err(\"no\")")
+            .replace("!=", "==");
+        assert!(compiled(&program(&used)).1.is_some(), "{used}");
+    }
+    // What can fail, or that the code changes before it is used, is made first.
+    for code in [
+        "let xs = [1]\nprint(found(1).ok_or(\"{xs[1]}\")?)",
+        "print(found(1).ok_or(str(1 / 0))?)",
+    ] {
+        assert!(compiled(&program(code)).1.is_some(), "{code}");
     }
 }
 
@@ -4576,6 +4647,10 @@ fn a_package_can_be_a_service() {
             ("make", vec![S32(1), S32(2)]),
             ("make", vec![S32(3), S32(4)]),
             ("later", vec![U32(5)]),
+            ("plan", vec![Str("home"), U32(0)]),
+            ("plan", vec![Str("away"), U32(3)]),
+            ("extend", vec![Prev(3)]),
+            ("extend", vec![Prev(4)]),
         ],
     );
     assert_eq!(
@@ -4583,7 +4658,11 @@ fn a_package_can_be_a_service() {
         [
             "made [Point { x: 1, y: 2 }]",
             "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
-            "later 7"
+            r#"later 7 Counted { what: Point { x: 1, y: 2 }, n: 2 } Counted { what: "a", n: 0 }"#,
+            r#"home, open: Trip { name: "home", from: Stored { x: 1, y: 2 }, end: Open }"#,
+            r#"away, 3 days: Trip { name: "away", from: Stored { x: 1, y: 2 }, end: Closed { days: 3 } }"#,
+            "extend home, open from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
+            "extend away, 3 days from bytes([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02])",
         ]
     );
     // Its contract's name is the manifest's.
@@ -4595,6 +4674,18 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
+    // A type of a module or a library is in the block that takes it, with its
+    // comments.
+    let points = wit.split_once("interface points {").unwrap().1;
+    let trip = "  /// A trip that someone planned.\n  record trip {\n    name: string,\n    /// Where it starts.\n    %from: stored,\n    end: end,\n  }\n";
+    for part in [
+        trip,
+        "  record stored {\n",
+        "    /// Nobody knows yet.\n    open,\n",
+    ] {
+        assert!(points.contains(part), "{wit}");
+    }
+    assert!(wit.contains("  use points.{trip};\n"), "{wit}");
 }
 
 #[test]

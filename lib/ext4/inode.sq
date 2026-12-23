@@ -37,7 +37,7 @@ pub record Inode {
     /// What the checksums of its blocks go on from, on a disk that has them
     /// (checksum.sq).
     seed: U32,
-}
+} where number > 0 && size >= 0 && attribute_block >= 0
 
 pub fn Inode.is_folder(self) -> Bool {
     self.kind == .Folder
@@ -174,7 +174,10 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> =
 
 /// The bytes of a new, empty file or folder, `size` of them, made at `now`,
 /// with the extents `map`.
-pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str> {
+pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
+    requires size >= BASE && map.len() == 60
+    ensures Ok(raw) => raw.len() == size
+{
     var raw = bytes(size)
     Base {
         mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
@@ -182,7 +185,7 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
         links: if folder { 2 } else { 1 },
         accessed: low_time(clamped(seconds: now, size)),
         flags: HAS_EXTENTS,
-        map: bytes(map),
+        map: map,
         ..Base.from_bytes(raw, 0)?
     }.write_to(raw, 0)
     if size >= BASE + EXTRA {
@@ -197,7 +200,10 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
 
 /// `raw`, an inode, changed at `now`: its contents too, or only what else is
 /// known of it.
-pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str> {
+pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str>
+    requires raw.len() >= BASE
+    ensures Ok(new) => new.len() == old(raw.len())
+{
     if raw.len() >= BASE + EXTRA && raw.u16_le(BASE) == 0 {
         raw.set_bytes(BASE, bytes(EXTRA))
         raw.set_le(BASE, u16(EXTRA))

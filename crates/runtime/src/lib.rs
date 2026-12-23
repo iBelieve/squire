@@ -18,7 +18,7 @@
 //!   not compile them at every boot ([`precompiled`]).
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
-//!   (`system/boot.graph`) and the components it names, such as
+//!   (`system/boot.sqd`) and the components it names, such as
 //!   `apps/hello.wasm`.
 //!
 //! The runtime compiles init and starts it with two imports: the console,

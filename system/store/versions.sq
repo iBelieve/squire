@@ -6,16 +6,18 @@ use sha256/sha256
 
 let HEADER = "squire-file 2"
 
+/// A SHA-256 hash in hex.
+pub type Hash = Str where is_hash(self)
+
 /// The contents of a file as it was saved once: a blob's.
 pub record Saved {
-    /// Their SHA-256, in hex.
-    hash: Str,
+    hash: Hash,
     /// How many bytes they are.
     size: Int,
-}
+} where size >= 0
 
 pub fn Saved.of(data: Bytes) -> Saved {
-    Saved { hash: sha256(data).hex(), size: data.len() }
+    Saved { hash: Hash(sha256(data).hex()), size: data.len() }
 }
 
 /// One version of a file.
@@ -68,17 +70,19 @@ pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List
 /// The versions that `text`, whole lines, lists.
 fn parse_lines(text: Bytes) -> Result<List<Version>, Str> {
     var versions = []
-    let lines = text.utf8().unwrap_or("").split("\n")
+    let Some(whole) = text.utf8() else { return corrupt() }
+    let lines = whole.split("\n")
     for line in lines.iter().take(lines.len() - 1) {
         let parts = line.split(" ")
         if parts.len() != 4 {
             return corrupt()
         }
+        let Some(sum) = Hash.from(parts[1]) else { return corrupt() }
         let (number, size, time) = (count(parts[0]), count(parts[2]), count(parts[3]))
-        if number < 1 || !is_hash(parts[1]) || size < 0 || time < 0 {
+        if number < 1 || size < 0 || time < 0 {
             return corrupt()
         }
-        versions.push(Version { number: number, saved: Saved { hash: parts[1], size: size }, time: time })
+        versions.push(Version { number, saved: Saved { hash: sum, size }, time })
     }
     Ok(versions)
 }
@@ -119,4 +123,7 @@ test "versions go to text and back" {
     for bad in ["", "squire-file 2", "squire-file 1\n", "{HEADER}\n1 abc 5 0\n", "{HEADER}\n1 {sum} x 0\n", "{HEADER}\n0 {sum} 5 0\n", "{HEADER}\n1 {sum} 5\n", "{HEADER}\n1 {sum} 5 0"] {
         assert_eq(listed(bad, 100), Err("a file's list of versions is corrupt"))
     }
+    let garbled = bytes(no_versions()) + bytes([u8(0xff), '\n'])
+    let read = fn(start, count) { Ok(garbled[min(start, garbled.len())..min(start + count, garbled.len())]) }
+    assert_eq(parse(read, 100), Err("a file's list of versions is corrupt"))
 }
