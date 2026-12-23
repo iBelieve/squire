@@ -111,7 +111,7 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
             None => .Null,
         }),
         .Negate(of) => Ok(match of.of(row)?.number() {
-            .Integer(n) if n == LEAST => .Real(-float(n)),
+            .Integer(LEAST) => .Real(-float(LEAST)),
             .Integer(n) => .Integer(-n),
             // Not `-x`: SQLite makes 0.0 of 0.0.
             .Real(x) => .Real(0.0 - x),

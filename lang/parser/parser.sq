@@ -2784,8 +2784,7 @@ fn Parser.one_pattern(self) -> Result<Pattern, SyntaxError> {
 /// The pattern that starts with `case`.
 fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     if self.no_record {
-        // No block starts like this.
-        if (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma) {
+        if self.starts_fields() {
             return Err(self.starts_block(".{case.name}"))
         }
     } else if self.eat(.LBrace) {
@@ -2799,6 +2798,11 @@ fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     Ok(.Case { case, inner: Some(inner) })
 }
 
+/// Whether a `{` and a pattern's fields are here: no block starts like this.
+fn Parser.starts_fields(self) -> Bool {
+    (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma)
+}
+
 /// At a `{` after an `is`'s `name`, where a block starts.
 fn Parser.starts_block(self, name: Str) -> SyntaxError {
     self.wrong("{{ starts the block here: put the test in parentheses, like (x is {name} {{ ... }})")
@@ -2810,14 +2814,21 @@ fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
     Ok(match tok {
         .Name("_") => .Any,
         .Name(name) if is_capital(name) => {
-            if self.no_record && self.is(.LBrace) {
+            if self.no_record && self.starts_fields() {
                 return Err(self.starts_block(name))
             }
-            if !self.eat(.LBrace) {
-                self.at -= 1
-                return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
+            match self.peek() {
+                .LBrace if !self.no_record => {
+                    self.at += 1
+                    self.fields_pattern(.Record(Name.of(name)))?
+                }
+                .LParen => {
+                    self.at -= 1
+                    return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
+                }
+                .DotDot | .DotDotEq => return Err(self.wrong("a range in a pattern is between two values that are written out, not a const's: use a condition, like n if n >= {name}")),
+                _ => .Const(Name.of(name)),
             }
-            self.fields_pattern(.Record(Name.of(name)))?
         }
         .Name(name) => .Bind(Name.of(name)),
         .Int(n) => .Int(Integer { negative: false, size: n }),
@@ -2846,7 +2857,7 @@ fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
         }
         _ => {
             self.at -= 1
-            return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a name, a tuple or _)"))
+            return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a const, a name, a tuple or _)"))
         }
     })
 }
