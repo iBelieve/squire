@@ -20,10 +20,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.
-- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Use the room of long names' parts that belong to no file, which a crash can leave. In a root folder of fixed size (FAT12 and FAT16) they take up slots until another system has checked the disk.
 - Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
 - Read exFAT, which SD cards and USB sticks larger than 32 GB have.
-- Say how much room is free.
 - Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
 
 ## Partitions (`lib/disk`)
