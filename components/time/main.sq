@@ -1,0 +1,310 @@
+// Sets the clock of a machine that has none of its own, such as a Raspberry
+// Pi, by asking a time server on the network (NTP).
+//
+// It is part of the network service, whose sockets no other service gets, and
+// the only component that may set the clock (system/init.sqd). Whom it asks is
+// in system/time.sqd.
+//
+// It runs in the background, so a machine without a network boots as fast as
+// any: files saved before the time is known have no date. It asks again every
+// few hours, as the kernel's clock is a little fast or slow. On a machine that
+// has a real-time clock it does nothing.
+use squire:clock/{Clock, SetClock, Timer, WallClock}
+use squire:net/Sockets
+use squire:random/Entropy
+use @/config/{Config, host_and_port, numbers}
+use @/ntp/{request, time_in}
+use dates/date_and_time
+use dns/{addresses, query}
+
+let NTP_PORT = u16(123)
+let DNS_PORT = u16(53)
+
+let SECOND = u64(1_000_000_000)
+
+// How long to wait for an answer, in seconds, and how often to ask a DNS
+// server. A time server is asked once: the next one may do better.
+let ANSWER_SECONDS = 2
+let DNS_TRIES = 3
+
+// The most addresses of a name to ask.
+let MAX_ADDRESSES = 4
+
+// How long to wait before asking again, in seconds: after an answer, at least
+// 4 hours and at most an hour more, so that machines that start together do
+// not keep asking together. After a failure less, but twice as long each time.
+let AFTER_ANSWER = 4 * 3600
+let UP_TO_MORE = 3600
+let AFTER_FAILURE = 15
+let MAX_AFTER_FAILURE = 3600
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let config = Config.from_sqd(args.get(1).ok_or("it needs its configuration")?)?
+    if WallClock.now() != 0 {
+        print("the machine has a clock of its own")
+        return Ok(nil)
+    }
+    let setter = Setter { config: config, is_set: false, failed_last: None, pause: AFTER_FAILURE }
+    while true {
+        let seconds = await setter.step()
+        await Timer.wait_for(u64(seconds) * SECOND)
+    }
+}
+
+class Setter {
+    config: Config,
+    /// Whether the last time worked.
+    var is_set: Bool,
+    /// Why the last time failed, if it did, which is said once.
+    var failed_last: Option<Str>,
+    /// How long to wait after the next failure, in seconds.
+    var pause: Int,
+}
+
+/// Try to set the clock, and return after how many seconds to try again.
+fn Setter.step(self) -> Int {
+    match await time_from(self.config) {
+        Ok(Some(found)) => {
+            SetClock.set(u64(found.now))
+            if !self.is_set {
+                print("it is {date_and_time(found.now / int(SECOND))} UTC, says {found.server}")
+            }
+            self.is_set = true
+            self.failed_last = None
+            self.pause = AFTER_FAILURE
+            AFTER_ANSWER + random_up_to(UP_TO_MORE)
+        }
+        // It has waited for the network a while already.
+        Ok(None) => 0,
+        Err(why) => {
+            if self.failed_last != Some(why) {
+                print("cannot ask for the time, trying again: {why}")
+            }
+            self.is_set = false
+            self.failed_last = Some(why)
+            let pause = self.pause
+            self.pause = min(2 * pause, MAX_AFTER_FAILURE)
+            pause
+        }
+    }
+}
+
+fn random_up_to(most: Int) -> Int {
+    match Entropy.read(2) {
+        Ok(random) => int(random.u16_be(0)) * most / 0xffff,
+        Err(_) => most,
+    }
+}
+
+/// What a server said: the time in nanoseconds since 1970.
+record Found { server: Str, now: Int }
+
+/// The time from the first of the servers that answers. None if the network
+/// has no address yet.
+fn time_from(config: Config) -> Result<Option<Found>, Str> {
+    let Some(settings) = await Sockets.current_settings()? else { return Ok(None) }
+    var why = "there is no time server to ask"
+    for server in config.server {
+        match await ask_server(server, config, settings) {
+            Ok(now) => return Ok(Some(Found { server, now }))
+            Err(e) => { why = "{server}: {e}" }
+        }
+    }
+    Err(why)
+}
+
+/// The time from one of the addresses of `server`.
+fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, Str> {
+    let (host, port) = host_and_port(server, NTP_PORT)?
+    let found = match numbers(host) {
+        Some(address) => [address],
+        None => await look_up(host, config, settings)?,
+    }
+    var why = ""
+    for address in found.iter().take(MAX_ADDRESSES) {
+        match await ask(address_of(address), port) {
+            Ok(now) => return Ok(now)
+            Err(e) => { why = e }
+        }
+    }
+    Err(why)
+}
+
+/// The time in nanoseconds since 1970, from the server at `address`.
+fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
+    let socket = Sockets.udp_bind()?
+    let number = Entropy.read(8)?.u64_be(0)
+    let start = Clock.now()
+    socket.send_to(address, port, request(number))?
+    while let Some(answer) = await receive(socket, address, port, start)? {
+        if let Some(now) = time_in(answer, number, waited: int(Clock.now() - start))? {
+            return Ok(now)
+        }
+    }
+    Err("it does not answer")
+}
+
+/// The addresses of `name`, 4 bytes each.
+fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>, Str> {
+    let (server, port) = dns_server(config, settings)?
+    for _ in 0..DNS_TRIES {
+        let socket = Sockets.udp_bind()?
+        let id = Entropy.read(2)?.u16_be(0)
+        let start = Clock.now()
+        socket.send_to(server, port, query(id, name)?)?
+        while let Some(reply) = await receive(socket, server, port, start)? {
+            if let Some(found) = addresses(reply, id, name)? {
+                return Ok(found)
+            }
+        }
+    }
+    Err("the DNS server does not answer")
+}
+
+/// The configured DNS server, or the network's first.
+fn dns_server(config: Config, settings: Settings) -> Result<(Ipv4Address, U16), Str> {
+    let Some(text) = config.dns else {
+        return Ok((settings.dns_servers.first().ok_or("the network has no DNS server")?, DNS_PORT))
+    }
+    let (host, port) = host_and_port(text, DNS_PORT)?
+    Ok((address_of(numbers(host).ok_or("{host}: a DNS server has to be an address")?), port))
+}
+
+/// The next datagram from `address` and `port`, or None once the time for an
+/// answer to what was sent at `start` is over.
+fn receive(socket: UdpSocket, address: Ipv4Address, port: U16, start: U64) -> Result<Option<Bytes>, Str> {
+    while Clock.now() - start < u64(ANSWER_SECONDS) * SECOND {
+        if let Some(datagram) = await socket.receive_from()? {
+            if datagram.address == address && datagram.port == port {
+                return Ok(Some(datagram.data))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn address_of(numbers: Bytes) -> Ipv4Address
+    requires numbers.len() == 4
+{
+    Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
+}
+
+// A network with a DNS server at 10.0.0.1, which knows `time.test`, at
+// 10.0.0.2 and 10.0.0.3, and time servers there, of which `silent` do not
+// answer. A second goes by for each wait that brings nothing.
+fake Sockets {
+    var has_address = true
+    var silent: List<Int> = []
+    var asked: List<Str> = []
+
+    resource UdpSocket { var answers: List<Datagram> }
+
+    fn current_settings() -> Result<Option<Settings>, Str> {
+        await yield_now()
+        if !has_address { return Ok(None) }
+        let dns = address_of(bytes([10, 0, 0, 1]))
+        Ok(Some(Settings { address: address_of(bytes([10, 0, 0, 9])), prefix_len: 24, gateway: None, dns_servers: [dns] }))
+    }
+
+    fn udp_bind() -> Result<UdpSocket, Str> { Ok(UdpSocket { answers: [] }) }
+
+    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+        asked.push("{address.d}:{port}")
+        if silent.contains(int(address.d)) { return Ok(nil) }
+        let answer = if port == 53 { Sockets.dns_reply(data) } else { Sockets.time_answer(data) }
+        // Last first: someone else's comes before it, and does not count.
+        self.answers.push(Datagram { address, port, data: answer })
+        self.answers.push(Datagram { address, port: 9, data: answer })
+        Ok(nil)
+    }
+
+    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {
+        await yield_now()
+        if self.answers.len() > 0 { return Ok(Some(self.answers.pop())) }
+        time += SECOND
+        Ok(None)
+    }
+
+    /// The query with a reply's flags, and two addresses for its name.
+    fn dns_reply(query: Bytes) -> Bytes {
+        let start = bytes([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0])
+        query[0..2] + bytes([0x81, 0x80, 0, 1, 0, 2]) + query[8..query.len()] + start + bytes([2]) + start + bytes([3])
+    }
+
+    /// 2027-01-15 08:00, which is 0xeef4_5080 seconds after 1900.
+    fn time_answer(request: Bytes) -> Bytes {
+        let now = bytes([0xee, 0xf4, 0x50, 0x80, 0, 0, 0, 0])
+        bytes([0x24, 1]) + bytes(22) + request[40..48] + now + now
+    }
+}
+
+fake Entropy {
+    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+}
+
+fake Clock {
+    var time = u64(5)
+
+    fn now() -> U64 { time }
+}
+
+fake Timer {
+    fn wait_for(_ns: U64) { await yield_now() }
+}
+
+fake WallClock {
+    fn now() -> U64 { 1 }
+}
+
+fake SetClock {
+    var set_to: Option<U64> = None
+
+    fn set(ns: U64) { set_to = Some(ns) }
+}
+
+// 2027-01-15 08:00.
+let THEN = u64(1_800_000_000) * SECOND
+
+fn setter(server: List<Str>, dns: Option<Str> = None) -> Setter {
+    Setter { config: Config { server, dns }, is_set: false, failed_last: None, pause: AFTER_FAILURE }
+}
+
+test "a machine with a clock asks nobody" {
+    assert_eq(await run(["time", "schema squire:time/config/Config\nserver \"time.test\"\n"]), Ok(nil))
+    assert_eq((asked, set_to), ([], None))
+    assert_eq(await run(["time"]), Err("it needs its configuration"))
+}
+
+test "the first server that answers sets the clock" {
+    silent = [2]
+    assert_eq(await setter(["10.0.0.2", "time.test"]).step(), AFTER_ANSWER)
+    assert_eq(asked, ["2:123", "1:53", "2:123", "3:123"])
+    assert_eq(set_to, Some(THEN))
+}
+
+test "ports and a DNS server can be given" {
+    assert_eq(await setter(["time.test:99"], dns: Some("10.0.0.7:53")).step(), AFTER_ANSWER)
+    assert_eq(asked, ["7:53", "2:99"])
+    assert_eq(dns_server(Config { server: [], dns: Some("dns.test") }, (await Sockets.current_settings()?).ok_or("none")?), Err("dns.test: a DNS server has to be an address"))
+}
+
+test "without an answer it tries again, later each time" {
+    silent = [1, 2]
+    let setter = setter(["10.0.0.2", "time.test"])
+    var pauses: List<Int> = []
+    for _ in 0..10 { pauses.push(await setter.step()) }
+    assert_eq(pauses, [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600])
+    assert_eq(setter.failed_last, Some("time.test: the DNS server does not answer"))
+    assert_eq(set_to, None)
+    // Once it works, the next failure starts from the beginning.
+    silent = []
+    assert_eq(await setter.step(), AFTER_ANSWER)
+    silent = [1, 2]
+    assert_eq(await setter.step(), 15)
+}
+
+test "it waits for the network to have an address" {
+    has_address = false
+    assert_eq(await setter(["time.test"]).step(), 0)
+    assert_eq(asked, [])
+}
