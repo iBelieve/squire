@@ -2,16 +2,74 @@
 // program. The rest of the compiler, in lang/src, tests what programs do.
 use @/lexer/SyntaxError
 use @/parser/parse
-use @/tree/{Expr, Op}
+use @/tree/{Expr, Header, Op, Used}
 use @/wire/Writer
 
 /// The names and strings in the tree of `source`, in the order
 /// they are sent: a name that comes again is not there again.
 fn names_in(source: Str, shared: Bool) -> Result<Str, Str> {
+    let file = parse(source, 1, shared).map_err(shown)?
     let writer = Writer.new()
-    writer.file(parse(source, 1, shared).map_err(shown)?)
+    writer.blocks(file)
+    writer.mentions(file.mentions)
+    writer.stmts(file.stmts)
+    var names = Set.from(first_names(file.header).iter()).union(texts_of(writer))
+    for fake in file.fakes {
+        let of_fake = Writer.new()
+        of_fake.stmts(fake.stmts)
+        names.insert(fake.name)
+        names = names.union(texts_of(of_fake))
+    }
+    Ok(names.iter().to_list().join(" "))
+}
+
+fn texts_of(writer: Writer) -> Set<Str> {
     let (_, texts, _) = writer.finish()
-    Ok(texts.join(" "))
+    Set.from(texts.iter())
+}
+
+/// The names in a file's first lines.
+fn first_names(header: Header) -> List<Str> {
+    var names: List<Str> = []
+    if let Some(world) = header.world {
+        names.push(world.name)
+    }
+    if let Some(package) = header.package {
+        names.push(package.name)
+        names.push(package.version)
+    }
+    for one in header.interfaces {
+        names.push(one.package)
+        if let Some(version) = one.version {
+            names.push(version)
+        }
+        for name in used(one.names) {
+            names.push(name)
+        }
+        if let Some(id) = one.id {
+            names.push(id)
+        }
+    }
+    for one in header.items {
+        for part in one.path {
+            names.push(part)
+        }
+        for name in used(one.names) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+fn used(names: List<Used>) -> List<Str> {
+    var all: List<Str> = []
+    for one in names {
+        all.push(one.name)
+        if let Some(alias) = one.alias {
+            all.push(alias)
+        }
+    }
+    all
 }
 
 /// Without the examples of `use` lines, which many errors end with.
@@ -53,7 +111,7 @@ fn grouped(expr: Expr) -> Str {
         .Await(of) => "(await {grouped(of)})",
         .Try(of) => "({grouped(of)}?)",
         .Match { subject, .. } => "({grouped(subject)} is)",
-        .Var(name) => name,
+        .Var(name) => name.text,
         .Int(n) => if n.negative { "-{n.size}" } else { "{n.size}" },
         _ => "..",
     }
@@ -126,11 +184,6 @@ test "types" {
             "record Map<K: Key + Eq, V> {{ entries: List<List<(K, V)>>, f: fn(Int, Str) -> Bool, g: fn() }}",
             "Map K Key Eq V entries List f Int Str Bool g",
         ),
-        (
-            "record Head be {{ magic: Bytes at 0..4, size: U32 at 4, a: U16 at 8, b: U8 at 10, c: Int at 16 }}",
-            "Head magic Bytes size U32 a U16 b U8 c Int",
-        ),
-        ("record Head le {{\n  size: S32 at 4\n  flags: S8 at 8\n}}", "Head size S32 flags S8"),
         ("class Counter {{ var n: Int, let name: Str, step: Int }}", "Counter n Int name Str step"),
         ("resource File {{ var at: Int }}", "File at Int"),
         ("enum Shape {{ Dot, Circle(Int), Box {{ w: Int, h: Int }} }}", "Shape Dot Circle Int Box w h"),
@@ -630,4 +683,13 @@ test "what a module cannot serve" {
             "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
         ),
     ])
+}
+
+test "byte layouts" {
+    // The record's own names are first, then those in the functions it gets.
+    let of = fn(source: Str) { Ok(names_in(source, shared: true)?.split(" Head.size ")[0]) }
+    let big = "record Head be {{ magic: Bytes at 0..4, size: U32 at 4, a: U16 at 8, b: U8 at 10, c: Int at 16 }}"
+    assert_eq(of(big)?, "Head magic Bytes size U32 a U16 b U8 c Int")
+    let little = "record Head le {{\n  size: S32 at 4\n  flags: S8 at 8\n}}"
+    assert_eq(of(little)?, "Head size S32 flags S8")
 }

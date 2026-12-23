@@ -78,10 +78,7 @@ pub fn of(error: &Diagnostic, text: &str) -> Option<Fix> {
     // Whatever a file holds, a fix leaves one that parses (a module, if not
     // a file on its own).
     let (fixed, _) = apply(text, std::slice::from_ref(&fix));
-    let parses = [false, true]
-        .iter()
-        .any(|shared| front::parse(&fixed, 1, *shared).is_ok());
-    parses.then_some(fix)
+    front::parses(&fixed).then_some(fix)
 }
 
 /// `text` with the edits of `fixes` made, and which of the fixes those are.
@@ -599,16 +596,21 @@ fn remove_use(text: &str, line: u32, message: &str) -> Option<Edits> {
     let after = text[start..].find('\n').map_or(text.len(), |n| start + n);
     let tokens = Code::tokens(text, 0)?;
     let code = Code { tokens, here: 0 };
-    // The error names only the line, which could have several.
-    let mut uses = (0..code.tokens.len())
-        .filter(|&i| code.is(i, &Tok::Use) && (start..after).contains(&code.range(i).start));
+    let end_of = |here| code.end(here, |tok| matches!(tok, Tok::Newline | Tok::Semi | Tok::Eof));
+    // The error may be at a name on a later line of its `use`. Its line could
+    // have several.
+    let mut uses = (0..code.tokens.len()).filter(|&i| {
+        code.is(i, &Tok::Use)
+            && code.range(i).start < after
+            && end_of(i).is_some_and(|end| code.range(end).start >= start)
+    });
     let (Some(here), None) = (uses.next(), uses.next()) else {
         return None;
     };
     if here > 0 && code.is(here - 1, &Tok::Pub) {
         return None;
     }
-    let end = code.end(here, |tok| matches!(tok, Tok::Newline | Tok::Semi | Tok::Eof))?;
+    let end = end_of(here)?;
     // A test may call an interface that the rest of the file does not.
     if message.contains("never calls it") && code.names(end..code.tokens.len(), name) {
         return None;

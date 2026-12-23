@@ -70,7 +70,6 @@ pub mod export;
 pub mod fix;
 pub mod front;
 pub mod interp;
-pub mod layout;
 pub mod lexer;
 pub mod module;
 pub mod package;
