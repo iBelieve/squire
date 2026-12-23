@@ -505,12 +505,15 @@ fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str, r
     }
     self.enter(self.now_of_kind(target, .Folder)?, new_name, inode.number, inode.kind)?
     self.leave(self.now_of_kind(from, .Folder)?, name)?
-    if moves {
-        self.put_parent(folder: inode, parent: target)?
-        self.add_links(from, -1)?
-        self.add_links(target, 1)?
-    }
-    Ok(nil)
+    if moves { self.change_parent(folder: inode, from: from, to: target) } else { Ok(nil) }
+}
+
+/// Say in `folder` and the folders around it that it went from one to the
+/// other.
+fn Volume<D>.change_parent(self, folder: Inode, from: Inode, to: Inode) -> Result<Nil, Str> {
+    self.put_parent(folder: folder, parent: to)?
+    self.add_links(from, -1)?
+    self.add_links(to, 1)
 }
 
 /// Remove `old`, which has the name `name` in `folder`, if `new` can take its

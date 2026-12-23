@@ -190,23 +190,21 @@ fake Http {
         Ok(Response { status: u16(200), reason: "OK", headers: request.headers, body: body, truncated: false })
     }
 
-    // Gives back `body`, `step` bytes at a time.
-    resource Incoming { body: Bytes, step: Int, var at: Int }
-
     fn stream(request: Request) -> Result<Incoming, Str> {
         await yield_now()
         asked += 1
         let step = if request.body.len() > 100 { 10_000 } else { 5 }
-        Ok(Incoming { body: bytes(request.body), step: step, at: 0 })
+        Ok(Incoming { head: Head { status: u16(200), reason: "OK", headers: [] }, body: Http.parts(bytes(request.body), step) })
     }
 
-    fn Incoming.head(self) -> Head { Head { status: u16(200), reason: "OK", headers: [] } }
-
-    fn Incoming.read(self) -> Result<Option<Bytes>, Str> {
-        await yield_now()
-        let from = self.at
-        self.at = min(from + self.step, self.body.len())
-        Ok(if from == self.at { None } else { Some(self.body[from..self.at]) })
+    /// `data`, `step` bytes at a time.
+    fn parts(own data: Bytes, step: Int) -> Stream<Bytes, Str> {
+        var at = 0
+        while at < data.len() {
+            await yield_now()
+            yield data[at..min(at + step, data.len())]
+            at += step
+        }
     }
 }
 
