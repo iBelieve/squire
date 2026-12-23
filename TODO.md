@@ -117,6 +117,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
 - When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
+- Run a function next to the code that started it, such as a save that takes its Stream while a program goes on answering. Only `at_once` runs two things at once, and it waits for both. The store has `Folder.draft`, which is given a file's contents a part at a time, because of this.
+- Let `take` take a resource out of an item of a list, as it does out of a variable or a field. `components/sftp` keeps each handle in a resource of its own for that.
+- Let a function give back a lent resource, such as the open file that a number stands for. `components/sftp` looks it up and matches on it in each place.
+- Let `iter` go through a list of resources. Only a `for` loop does.
+- Let functions outside a test call a fake's helpers, so that tests in several files can share what they set up.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.

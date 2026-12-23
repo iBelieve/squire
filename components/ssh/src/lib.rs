@@ -11,8 +11,8 @@
 //! session of a connection gets a shell of its own: on a terminal
 //! (`ssh squire`), for one command (`ssh squire ls`), or for the lines of a
 //! script (`ssh squire < script`). A session can also copy files, as `scp`
-//! and `sftp` do: components/sftp does that. Nothing else SSH can do is there, such as port
-//! forwarding.
+//! and `sftp` do: `components/sftp` answers those. Nothing else SSH can do is
+//! there, such as port forwarding.
 //!
 //! [`session`] is the protocol. Here are the tasks around it, for each
 //! connection: one receives, one sends, and one runs each shell. They share
