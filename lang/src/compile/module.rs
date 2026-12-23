@@ -503,3 +503,31 @@ pub fn sub(inner: CompositeInnerType, is_final: bool, supertype: Option<u32>) ->
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list or Bytes of the compiler's own hold at most 1 MiB.
+    #[test]
+    fn code_and_texts_can_be_long() {
+        let mut m = ModuleBuilder::default();
+        let ty = m.func_type(vec![], vec![]);
+        let func = m.add_func(ty);
+        let mut code = vec![Instruction::Nop; 3 << 20];
+        code.push(Instruction::Call(func));
+        m.define_func(func, Code::func([], &code));
+        m.export_func("run", func);
+        let text: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 251) as u8).collect();
+        m.text(&text);
+        let wasm = m.finish(false).expect("it is written");
+        let bodies = wasmparser::Parser::new(0).parse_all(&wasm).filter_map(|payload| {
+            match payload.expect("it is a module") {
+                wasmparser::Payload::CodeSectionEntry(body) => Some(body.range()),
+                _ => None,
+            }
+        });
+        assert!(bodies.map(|range| range.end - range.start).max() > Some(3 << 20));
+        assert!(wasm.windows(1000).any(|part| part == &text[(2 << 20)..][..1000]));
+    }
+}

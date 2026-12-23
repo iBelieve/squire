@@ -109,9 +109,19 @@ fn Out.byte(self, byte: U8) {
     self.last.push(byte)
 }
 
-fn Out.add(self, more: Bytes) {
-    self.fit(more.len())
-    self.last.push_bytes(more)
+fn Out.add(self, more: Bytes) { self.add_part(more, start: 0, end: more.len()) }
+
+/// Add the bytes of `from` from `start` to `end`. What Rust gives can be longer than a
+/// piece.
+fn Out.add_part(self, from: Bytes, start: Int, end: Int) {
+    var at = start
+    while end - at > LONGEST {
+        self.fit(LONGEST)
+        self.last.push_bytes(from[at..at + LONGEST])
+        at += LONGEST
+    }
+    self.fit(end - at)
+    self.last.push_bytes(from[at..end])
 }
 
 /// Add `n` as WebAssembly writes an unsigned number: seven bits in a byte, the lowest
@@ -185,11 +195,11 @@ fn Kept.write(self, code: Code, to: Out) -> Result<Nil, Str> {
     var done = 0
     for start in code.funcs {
         let (func, end) = code.bytes.leb_at(int(start))
-        to.add(code.bytes[done..int(start)])
+        to.add_part(code.bytes, start: done, end: int(start))
         to.number(self.number(func)?)
         done = end
     }
-    to.add(code.bytes[done..code.bytes.len()])
+    to.add_part(code.bytes, start: done, end: code.bytes.len())
     Ok(nil)
 }
 
