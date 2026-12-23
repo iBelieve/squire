@@ -43,6 +43,12 @@ pub fn Inode.is_folder(self) -> Bool {
     self.kind == .Folder
 }
 
+/// Whether it has contents that are found in another way than by extents, as
+/// files of ext2 and ext3 have.
+pub fn Inode.is_old(self) -> Bool {
+    !self.has_extents && (self.kind == .File || self.kind == .Folder || self.size >= self.map.len())
+}
+
 /// The part of an inode on the disk that all of them have: the fields this
 /// uses.
 pub record Base le {
@@ -93,7 +99,7 @@ let HAS_EXTENTS = u32(0x80000)
 /// index; and of one whose sectors are counted in blocks.
 let FIXED = u32(0x10 | 0x20)
 pub let INDEXED = u32(0x1000)
-let IN_BLOCKS = u32(0x40000)
+pub let IN_BLOCKS = u32(0x40000)
 
 /// What `mode` starts with, for each kind.
 let FILE = 0x8000
@@ -129,11 +135,12 @@ pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
 }
 
 /// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
-/// and, if it has them, checksums that go on from `seed`.
-pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None) -> Result<Inode, Str> {
+/// and, if it has them, checksums that go on from `seed`. Only one that is
+/// `nameless` can have no links.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None, nameless: Bool = false) -> Result<Inode, Str> {
     let base = Base.from_bytes(raw, 0)?
     let mode = int(base.mode)
-    if base.links == 0 || mode == 0 {
+    if base.links == 0 && !nameless || mode == 0 {
         return Err("the file system is damaged: inode {number} is used, but is free")
     }
     let size = u64(base.size_low) | u64(base.size_high) << 32
