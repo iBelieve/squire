@@ -85,6 +85,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
+- Let a pattern name a constant, as in `OFFER => ..`. The kinds of messages in a protocol need a chain of `if`s now, or an enum and a function that makes it.
+- Let an `invariant` mention how long a list of objects or a Map is, as in `connections.len() <= MAX`. Such lists hold objects that can change, though their length does not.
+- Take an item from the front of a list without copying the rest. A queue, such as of frames to send, is copied for each item, and one of Bytes copies those too.
+- Let a method be a function value, as in `packet.and_then(Datagram.from_packet)`. It has to be wrapped in a closure.
+- Let a `fake` use the file's constants for its variables, and have `lazy let`. Its variables are set before them, so a fake that needs more has to make it at the first call.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
@@ -136,6 +141,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+
+## The network stack (`components/netstack`)
+
+- Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
+- Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
+- Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
+- Find out how large packets to a peer can be, and listen to what routers say (ICMP). It sends up to 1,500 bytes, and a path that takes less stalls a connection.
+- Put IP packets together that came in fragments. They are dropped, so a DNS answer that a router split never arrives.
+- Speak IPv6.
 
 ## The shell and SSH
 

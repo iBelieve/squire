@@ -1,0 +1,397 @@
+// Getting an address from the network's DHCP server (RFC 2131): ask who has
+// one, take the first offer, and ask to keep it before it runs out.
+use @/time/SECOND
+use @/wire/dotted
+
+/// The ports of a server and a client.
+pub let SERVER = u16(67)
+pub let CLIENT = u16(68)
+
+/// What the server gave: this machine's address, how many of its bits are
+/// the network's, and what else is there.
+pub record Settings {
+    address: U32,
+    prefix: Int,
+    gateway: Option<U32> = None,
+    dns_servers: List<U32> = [],
+} where prefix is 0..=32
+
+pub fn Settings.to_str(self) -> Str {
+    let gateway = self.gateway.map(dotted).unwrap_or("none")
+    let servers = self.dns_servers.iter().map(dotted).to_list().join(", ")
+    "address {dotted(self.address)}/{self.prefix} from DHCP, gateway {gateway}, DNS {servers}"
+}
+
+/// The bits of an address that are the network's.
+pub fn Settings.mask(self) -> U32 {
+    u32((0xffff_ffff << (32 - self.prefix)) & 0xffff_ffff)
+}
+
+/// Whether `address` is on the network itself, not behind the gateway.
+pub fn Settings.is_near(self, address: U32) -> Bool {
+    (address ^ self.address) & self.mask() == 0
+}
+
+/// Whether `address` is everyone's on the network.
+pub fn Settings.is_for_all(self, address: U32) -> Bool {
+    address == 0xffff_ffff || (self.prefix < 31 && address == self.address | !self.mask())
+}
+
+/// An address that a server offers or gives, and until when.
+record Lease {
+    settings: Settings,
+    server: U32,
+    /// When to ask that server to keep it, when to ask any, and when it ends.
+    renew: Int,
+    rebind: Int,
+    end: Int,
+}
+
+enum Phase {
+    /// It looks for a server.
+    Asking,
+    /// It wants what one offered.
+    Taking(Lease),
+    Has(Lease),
+}
+
+pub class Dhcp {
+    mac: Bytes,
+    /// The number of the exchange, which answers repeat.
+    var id: U32,
+    var phase: Phase,
+    /// How often it sent the same message, and when it sends the next one.
+    var tries: Int,
+    var next: Int,
+}
+
+/// How long to wait for an answer the first time. Each wait is twice as long
+/// as the last, up to `MAX_WAIT`.
+let WAIT = 2 * SECOND
+let MAX_WAIT = 64 * SECOND
+
+/// How often to ask for what was offered before looking for a server again.
+let TRIES = 4
+
+/// The shortest time between two tries to keep an address, and the shortest
+/// time that an address is taken to be good for.
+let KEEP_WAIT = 60 * SECOND
+let MIN_LEASE = 120
+
+/// `id` is random.
+pub fn Dhcp.new(mac: Bytes, id: U32, now: Int) -> Dhcp
+    requires mac.len() == 6
+{
+    Dhcp { mac: bytes(mac), id, phase: .Asking, tries: 0, next: now }
+}
+
+/// The settings, while they are good.
+pub fn Dhcp.settings(self) -> Option<Settings> {
+    match self.phase {
+        .Has(lease) => Some(lease.settings),
+        _ => None,
+    }
+}
+
+/// When `due` has something next.
+pub fn Dhcp.next(self) -> Int {
+    match self.phase {
+        .Has(lease) => min(self.next, lease.end),
+        _ => self.next,
+    }
+}
+
+/// A message to a server at `target`, from the address `source`, or 0.
+pub record Message { source: U32, target: U32, data: Bytes }
+
+/// What to send now, if anything.
+pub fn Dhcp.due(self, now: Int) -> Option<Message> {
+    if now < self.next() {
+        return None
+    }
+    if let .Has(lease) = self.phase {
+        if now >= lease.end {
+            self.start_over(now)
+        }
+    }
+    if let .Taking(_) = self.phase {
+        if self.tries == TRIES {
+            self.start_over(now)
+        }
+    }
+    self.tries += 1
+    self.next = now + min(WAIT << min(self.tries - 1, 8), MAX_WAIT)
+    let all = u32(0xffff_ffff)
+    match self.phase {
+        .Asking => Some(Message { source: 0, target: all, data: self.message(DISCOVER, address: 0, options: bytes(0)) }),
+        .Taking(lease) => {
+            var options = number_option(WANTED, lease.settings.address)
+            options.push_bytes(number_option(SERVER_IS, lease.server))
+            Some(Message { source: 0, target: all, data: self.message(REQUEST, address: 0, options) })
+        }
+        .Has(lease) => {
+            // Half of the time that is left, as the standard says.
+            let end = if now < lease.rebind { lease.rebind } else { lease.end }
+            self.next = min(end, now + max((end - now) / 2, KEEP_WAIT))
+            let address = lease.settings.address
+            let target = if now < lease.rebind { lease.server } else { all }
+            Some(Message { source: address, target, data: self.message(REQUEST, address, options: bytes(0)) })
+        }
+    }
+}
+
+fn Dhcp.start_over(self, now: Int) {
+    self.id = self.id.wrapping_add(1)
+    self.phase = .Asking
+    self.tries = 0
+    self.next = now
+}
+
+/// The fixed part of a message.
+record Header be {
+    kind: U8 at 0,
+    hardware: U8 at 1 = 1,
+    hardware_size: U8 at 2 = 6,
+    id: U32 at 4,
+    /// The address the client has, and the one it gets.
+    client: U32 at 12 = 0,
+    yours: U32 at 16 = 0,
+    mac: Bytes at 28..34,
+    magic: U32 at 236 = 0x6382_5363,
+}
+
+let TO_SERVER = u8(1)
+let TO_CLIENT = u8(2)
+
+/// The options this uses, by their numbers.
+let MASK = 1
+let ROUTER = 3
+let DNS = 6
+let WANTED = 50
+let LEASE = 51
+let KIND = 53
+let SERVER_IS = 54
+let WISHES = 55
+let RENEW = 58
+let REBIND = 59
+let END = 255
+
+/// What a message is.
+pub let DISCOVER = 1
+pub let OFFER = 2
+let REQUEST = 3
+pub let GIVEN = 5
+let REFUSED = 6
+
+fn number_option(number: Int, value: U32) -> Bytes {
+    var raw = bytes([u8(number), 4, 0, 0, 0, 0])
+    raw.set_be(2, value)
+    raw
+}
+
+fn Dhcp.message(self, kind: Int, address: U32, options: Bytes) -> Bytes {
+    var raw = Header { kind: TO_SERVER, id: self.id, client: address, mac: self.mac }.to_bytes()
+    raw.push_bytes(bytes([u8(KIND), 1, u8(kind)]))
+    raw.push_bytes(options)
+    let wishes = [MASK, ROUTER, DNS, LEASE, RENEW, REBIND]
+    raw.push_bytes(bytes([u8(WISHES), u8(wishes.len())]))
+    for wish in wishes {
+        raw.push(u8(wish))
+    }
+    raw.push(u8(END))
+    // Some servers want at least as many bytes as BOOTP had.
+    if raw.len() < 300 {
+        raw.push_bytes(bytes(300 - raw.len()))
+    }
+    raw
+}
+
+/// Take the server's message `raw`.
+pub fn Dhcp.take(self, raw: Bytes, now: Int) -> Result<Nil, Str> {
+    let header = Header.from_bytes(raw, 0)?
+    if header.kind != TO_CLIENT || header.id != self.id || header.mac != self.mac || header.magic != 0x6382_5363 {
+        return Err("a message for another client")
+    }
+    let options = read_options(raw[Header.size()..raw.len()])
+    let kind = options.get(KIND).ok_or("a message of no kind")?
+    let is_kind = fn(number: Int) { kind == bytes([u8(number)]) }
+    match self.phase {
+        .Asking => if is_kind(OFFER) {
+            self.phase = .Taking(lease_in(header.yours, options, now)?)
+            self.tries = 0
+            self.next = now
+        }
+        .Taking(_) | .Has(_) => if is_kind(GIVEN) {
+            let lease = lease_in(header.yours, options, now)?
+            self.phase = .Has(lease)
+            self.tries = 0
+            self.next = lease.renew
+        } else if is_kind(REFUSED) {
+            self.start_over(now)
+        }
+    }
+    Ok(nil)
+}
+
+/// The options in `raw`, by their numbers.
+fn read_options(raw: Bytes) -> Map<Int, Bytes> {
+    var options: Map<Int, Bytes> = Map()
+    var at = 0
+    while at < raw.len() && int(raw[at]) != END {
+        if raw[at] == 0 {
+            at += 1
+            continue
+        }
+        if at + 1 >= raw.len() || at + 2 + int(raw[at + 1]) > raw.len() {
+            break
+        }
+        let end = at + 2 + int(raw[at + 1])
+        options.insert(int(raw[at]), raw[at + 2..end])
+        at = end
+    }
+    options
+}
+
+/// The numbers in option `number`.
+fn numbers(options: Map<Int, Bytes>, number: Int) -> List<U32> {
+    let raw = options.get(number).unwrap_or(bytes(0))
+    (0..raw.len() / 4).iter().map(fn(i) { raw.u32_be(i * 4) }).to_list()
+}
+
+fn lease_in(address: U32, options: Map<Int, Bytes>, now: Int) -> Result<Lease, Str> {
+    let mask = numbers(options, MASK).first().ok_or("no network mask")?
+    let server = numbers(options, SERVER_IS).first().ok_or("no server")?
+    let time = max(int(numbers(options, LEASE).first().ok_or("no end")?), MIN_LEASE)
+    if address == 0 || address >> 28 >= 14 {
+        return Err("no address")
+    }
+    // The times to ask again are the standard's, unless the server says so,
+    // and they make sense.
+    let said = fn(number: Int) { int(numbers(options, number).first().unwrap_or(0)) }
+    let rebind = if said(REBIND) is 1.. && said(REBIND) < time { said(REBIND) } else { time * 7 / 8 }
+    let renew = if said(RENEW) is 1.. && said(RENEW) < rebind { said(RENEW) } else { min(time / 2, rebind) }
+    let settings = Settings {
+        address,
+        prefix: (0..32).iter().filter(fn(bit) { mask >> bit & 1 == 1 }).count(),
+        gateway: numbers(options, ROUTER).first(),
+        dns_servers: numbers(options, DNS),
+    }
+    Ok(Lease {
+        settings,
+        server,
+        renew: now + renew * SECOND,
+        rebind: now + rebind * SECOND,
+        end: now + time * SECOND,
+    })
+}
+
+/// For tests: what a server says to `client`: this network has 24 bits, and the lease
+/// takes `time` seconds.
+pub fn said(client: Dhcp, kind: Int, time: Int) -> Bytes {
+    var raw = Header { kind: TO_CLIENT, id: client.id, yours: 0x0a00_020f, mac: client.mac }.to_bytes()
+    raw.push_bytes(bytes([u8(0), u8(KIND), 1, u8(kind)]))
+    for (number, value) in [
+        (MASK, u32(0xffff_ff00)),
+        (ROUTER, u32(0x0a00_0202)),
+        (DNS, u32(0x0a00_0203)),
+        (SERVER_IS, u32(0x0a00_0202)),
+        (LEASE, u32(time)),
+    ] {
+        raw.push_bytes(number_option(number, value))
+    }
+    raw
+}
+
+let MAC = bytes("client")
+
+/// A client that has an address for 1000 seconds since 0.
+fn with_lease() -> Result<Dhcp, Str> {
+    let client = Dhcp(MAC, 1, 0)
+    let _ = client.due(0)
+    client.take(said(client, kind: OFFER, time: 1000), 0)?
+    let _ = client.due(0)
+    client.take(said(client, kind: GIVEN, time: 1000), 0)?
+    Ok(client)
+}
+
+/// What kind of message it sends at `now`, and from and to whom.
+fn Dhcp.sends(self, now: Int) -> Option<(U8, U32, U32)> {
+    self.due(now).map(fn(message) { (message.data[Header.size() + 2], message.source, message.target) })
+}
+
+test "it asks, takes the offer and has an address" {
+    let client = Dhcp(MAC, 1, 0)
+    let all = u32(0xffff_ffff)
+    assert_eq(client.sends(0), Some((u8(DISCOVER), u32(0), all)))
+    assert_eq(client.sends(1), None)
+    // Nobody answers for a while.
+    assert_eq(client.next(), 2 * SECOND)
+    assert_eq(client.sends(2 * SECOND), Some((u8(DISCOVER), u32(0), all)))
+    assert_eq(client.next(), 6 * SECOND)
+    client.take(said(client, kind: OFFER, time: 1000), 0)?
+    assert_eq(client.settings(), None)
+    let request = client.due(0).ok_or("it asks for nothing")?
+    let options = read_options(request.data[Header.size()..request.data.len()])
+    assert_eq((numbers(options, WANTED), numbers(options, SERVER_IS)), ([u32(0x0a00_020f)], [u32(0x0a00_0202)]))
+    assert_eq(request.data.len(), 300)
+    client.take(said(client, kind: GIVEN, time: 1000), 0)?
+    let settings = client.settings().ok_or("it has no address")?
+    assert_eq(settings.to_str(), "address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3")
+    assert_eq((settings.is_near(0x0a00_0263), settings.is_near(0x0a00_0363)), (true, false))
+    assert_eq((settings.is_for_all(0x0a00_02ff), settings.is_for_all(all), settings.is_for_all(1)), (true, true, false))
+}
+
+test "it asks to keep the address, first its server and then any" {
+    let client = with_lease()?
+    let (mine, server) = (u32(0x0a00_020f), u32(0x0a00_0202))
+    assert_eq(client.next(), 500 * SECOND)
+    assert_eq(client.sends(500 * SECOND), Some((u8(REQUEST), mine, server)))
+    client.take(said(client, kind: GIVEN, time: 1000), 510 * SECOND)?
+    assert_eq(client.next(), 1010 * SECOND)
+    // No answer: again after half of the time left, and then to everyone.
+    assert_eq(client.sends(1010 * SECOND), Some((u8(REQUEST), mine, server)))
+    assert_eq(client.next(), 1010 * SECOND + 187_500 * 1_000_000)
+    assert_eq(client.sends(1400 * SECOND), Some((u8(REQUEST), mine, u32(0xffff_ffff))))
+    assert(client.settings() is Some(_), "it still has it")
+    assert_eq(client.next(), 1460 * SECOND)
+    assert_eq(client.sends(1510 * SECOND), Some((u8(DISCOVER), u32(0), u32(0xffff_ffff))))
+    assert_eq(client.settings(), None)
+}
+
+test "a server that refuses, or says no more, makes it start over" {
+    let client = with_lease()?
+    let old = client.id
+    client.take(said(client, kind: REFUSED, time: 0), 0)?
+    assert_eq((client.settings(), client.id), (None, old + 1))
+    client.take(said(client, kind: OFFER, time: 1000), 0)?
+    for _ in 0..TRIES {
+        assert_eq(client.sends(client.next).map(fn(sent) { sent.0 }), Some(u8(REQUEST)))
+    }
+    assert_eq(client.sends(client.next).map(fn(sent) { sent.0 }), Some(u8(DISCOVER)))
+}
+
+test "it does not take what makes no sense" {
+    let client = Dhcp(MAC, 1, 0)
+    let good = said(client, kind: OFFER, time: 1000)
+    let empty = Header { kind: TO_CLIENT, id: 1, mac: MAC }.to_bytes()
+    let kind = bytes([u8(KIND), 1, u8(OFFER)])
+    for (raw, why) in [
+        (bytes(300), "a message for another client"),
+        (empty, "a message of no kind"),
+        // It is cut off.
+        (empty + bytes([u8(KIND)]), "a message of no kind"),
+        (empty + bytes([u8(KIND), 1]), "a message of no kind"),
+        (empty + kind, "no network mask"),
+        (empty + kind + number_option(MASK, 0), "no server"),
+        (empty + kind + number_option(MASK, 0) + number_option(SERVER_IS, 1), "no end"),
+        (empty + good[Header.size()..good.len()], "no address"),
+    ] {
+        assert_eq(client.take(raw, 0), Err(why))
+    }
+    // The lease is taken only after the offer.
+    client.take(said(client, kind: GIVEN, time: 1000), 0)?
+    assert_eq(client.settings(), None)
+    client.take(good, 0)?
+    client.take(said(client, kind: GIVEN, time: 0) + number_option(RENEW, 90) + number_option(REBIND, 100), 0)?
+    assert_eq((client.next(), client.sends(120 * SECOND).map(fn(sent) { sent.0 })), (90 * SECOND, Some(u8(DISCOVER))))
+}

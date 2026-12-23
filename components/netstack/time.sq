@@ -1,0 +1,7 @@
+// Time, in nanoseconds since the machine's clock started.
+
+pub let MILLISECOND = 1_000_000
+pub let SECOND = 1000 * MILLISECOND
+
+/// Later than any time there will be.
+pub let NEVER = 9223372036854775807

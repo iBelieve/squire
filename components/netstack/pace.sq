@@ -1,0 +1,188 @@
+// How fast a TCP connection sends: how long it waits for an answer
+// (RFC 6298), and how much it has under way (RFC 5681 and 6582).
+use @/time/{MILLISECOND, SECOND}
+
+/// The shortest and the longest wait, and the one before any answer. The
+/// shortest is longer than peers wait before they acknowledge.
+let MIN_WAIT = 200 * MILLISECOND
+let MAX_WAIT = 60 * SECOND
+let FIRST_WAIT = SECOND
+
+/// How long to wait for an acknowledgement before sending again.
+pub class Patience {
+    /// How long answers take, smoothed, and how much that varies. 0 before
+    /// the first.
+    var usual: Int,
+    var spread: Int,
+    /// How often it waited in vain since the last answer.
+    var tries: Int,
+}
+
+pub fn Patience.new() -> Patience {
+    Patience { usual: 0, spread: 0, tries: 0 }
+}
+
+pub fn Patience.wait(self) -> Int
+    ensures result >= MIN_WAIT && result <= MAX_WAIT
+{
+    let once = if self.usual == 0 { FIRST_WAIT } else { self.usual + max(self.spread * 4, MIN_WAIT) }
+    min(min(once, MAX_WAIT) << min(self.tries, 12), MAX_WAIT)
+}
+
+/// An answer took `time`.
+pub fn Patience.learn(self, time: Int)
+    requires time >= 0
+{
+    if self.usual == 0 {
+        self.usual = max(time, 1)
+        self.spread = time / 2
+    } else {
+        self.spread = (self.spread * 3 + (self.usual - time).abs()) / 4
+        self.usual = max((self.usual * 7 + time) / 8, 1)
+    }
+}
+
+/// The most to have under way, whatever the network takes.
+let MAX_FLIGHT = 1 << 20
+
+/// How much to have under way at most, so as not to swamp the network: more
+/// as acknowledgements come, and less when something gets lost.
+pub class Flight {
+    /// The most data in a segment.
+    var mss: Int,
+    var limit: Int,
+    /// Up to here the limit grows fast.
+    var fast_until: Int,
+    /// How many acknowledgements in a row said nothing new.
+    var repeats: Int,
+    /// While making up for a loss: what was sent up to then.
+    var recover: Option<Int>,
+    invariant mss is 1..=65535 && limit >= mss && fast_until >= mss
+}
+
+pub fn Flight.new(mss: Int) -> Flight
+    requires mss is 1..=65535
+{
+    Flight { mss, limit: 10 * mss, fast_until: MAX_FLIGHT, repeats: 0, recover: None }
+}
+
+/// The peer takes segments of `mss` at most.
+pub fn Flight.set_mss(self, mss: Int)
+    requires mss is 1..=65535
+{
+    self.mss = mss
+    self.limit = 10 * mss
+    self.fast_until = MAX_FLIGHT
+}
+
+/// The peer acknowledged `count` more bytes, all before `place`. Gives
+/// whether the segment at `place` is lost too, as it is if a loss is not
+/// made up for yet.
+pub fn Flight.advance(self, count: Int, place: Int) -> Bool
+    requires count > 0
+{
+    self.repeats = 0
+    match self.recover {
+        Some(end) => if place < end {
+            self.limit = max(self.limit - count, 0) + self.mss
+            true
+        } else {
+            self.recover = None
+            self.limit = self.fast_until
+            false
+        }
+        None => {
+            let more = if self.limit < self.fast_until {
+                min(count, 2 * self.mss)
+            } else {
+                max(self.mss * min(count, self.limit) / self.limit, 1)
+            }
+            self.limit = min(self.limit + more, MAX_FLIGHT)
+            false
+        }
+    }
+}
+
+/// The peer acknowledged the same as before, with `under_way` bytes sent, up
+/// to `end`. Gives whether to send the first of them again: the third time
+/// says that it got lost.
+pub fn Flight.repeat(self, under_way: Int, end: Int) -> Bool
+    requires under_way >= 0
+{
+    if self.recover is Some(_) {
+        // Another segment got there, which leaves room for one.
+        self.limit = min(self.limit + self.mss, MAX_FLIGHT)
+        return false
+    }
+    self.repeats += 1
+    if self.repeats < 3 {
+        return false
+    }
+    self.fast_until = max(under_way / 2, 2 * self.mss)
+    self.limit = self.fast_until + 3 * self.mss
+    self.recover = Some(end)
+    true
+}
+
+/// No answer came in time to the `under_way` bytes sent: start over slowly.
+pub fn Flight.time_out(self, under_way: Int)
+    requires under_way >= 0
+{
+    self.fast_until = max(under_way / 2, 2 * self.mss)
+    self.limit = self.mss
+    self.repeats = 0
+    self.recover = None
+}
+
+/// Nothing was under way for a while: what the network took then says little
+/// about now.
+pub fn Flight.rest(self) {
+    self.limit = min(self.limit, 10 * self.mss)
+}
+
+test "the wait follows the answers, and doubles without one" {
+    let patience = Patience()
+    assert_eq(patience.wait(), SECOND)
+    patience.learn(100 * MILLISECOND)
+    assert_eq(patience.wait(), 300 * MILLISECOND)
+    for _ in 0..50 {
+        patience.learn(20 * MILLISECOND)
+    }
+    assert(patience.wait() < 225 * MILLISECOND, "{patience.wait()}")
+    patience.tries = 2
+    assert(patience.wait() > 800 * MILLISECOND, "{patience.wait()}")
+    patience.tries = 100
+    assert_eq(patience.wait(), MAX_WAIT)
+}
+
+test "it speeds up until something gets lost" {
+    let flight = Flight(1000)
+    assert_eq(flight.limit, 10_000)
+    assert(!flight.advance(count: 2000, place: 2000), "nothing is lost")
+    assert_eq(flight.limit, 12_000)
+    // The third repeat sends again what is missing, and only that one does.
+    let again = (0..5).iter().map(fn(_) { flight.repeat(under_way: 12_000, end: 14_000) }).to_list()
+    assert_eq(again, [false, false, true, false, false])
+    assert_eq(flight.limit, 6000 + 3000 + 2000)
+    // Another one is missing, and then none.
+    assert(flight.advance(count: 4000, place: 6000), "the next is lost too")
+    assert_eq(flight.limit, 8000)
+    assert(!flight.advance(count: 8000, place: 14_000), "nothing is lost")
+    assert_eq(flight.limit, 6000)
+    // Slowly now: one segment for each `limit` bytes.
+    assert(!flight.advance(count: 6000, place: 20_000), "nothing is lost")
+    assert_eq(flight.limit, 7000)
+}
+
+test "without any answer it starts over, and after a rest too" {
+    let flight = Flight(1000)
+    flight.time_out(8000)
+    assert_eq((flight.limit, flight.fast_until), (1000, 4000))
+    let _ = flight.advance(count: 1000, place: 0)
+    assert_eq(flight.limit, 2000)
+    flight.limit = 50_000
+    flight.rest()
+    assert_eq(flight.limit, 10_000)
+    flight.set_mss(500)
+    assert_eq(flight.limit, 5000)
+}

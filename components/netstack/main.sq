@@ -1,0 +1,544 @@
+// The network stack: TCP and UDP over IPv4, as an ordinary component.
+//
+// It uses a network driver's `squire:ethernet/Link` (Ethernet frames, which
+// init's graph links to the card's driver), the clock, and entropy, for
+// sequence numbers and ports that strangers cannot guess. It serves
+// `squire:net/Sockets` (system/net.sq), connections and datagrams out, and
+// `squire:net/Listen`, connections from outside. It gets its address from DHCP
+// the first time it is used. The driver and entropy are optional: on a machine
+// without their devices the stack is there, and its calls return errors that
+// say what is missing.
+//
+// Everything about the network is in modules that neither wait nor look at
+// the clock: the stack (stack.sq), its connections (tcp.sq), and what they
+// send (wire.sq). This file has the rest: it moves frames between them and the
+// driver, and waits.
+//
+// There is no task in the background: the stack runs while it serves calls.
+// Between them, nothing answers the network; sending again and the like catch
+// up on the next call.
+//
+// The stack has no notion of who may reach what: that is egress's job
+// (components/egress), and egress is all that init links `Sockets` to. What
+// gets `Listen`, system/init.sqd says.
+use optional squire:ethernet/Link
+use optional squire:random/Entropy
+use squire:clock/Clock
+use @/stack/{Listener as Port, Socket, Stack}
+use @/tcp/{BUFFER, Connection as Tcp}
+use @/time/{MILLISECOND, SECOND}
+use @/dhcp/{DISCOVER, GIVEN, OFFER, said}
+use @/tests/stack as stack_of
+use @/wire/{Datagram as Asked, Packet, framed}
+
+/// The longest a call waits before it returns empty-handed.
+let WAIT = SECOND
+
+/// The longest to wait for frames at a time: what other calls send meanwhile
+/// can be due again sooner than what the wait was for.
+let NAP = 100 * MILLISECOND
+
+/// How long to wait for the link to have room again.
+let ROOM = MILLISECOND
+
+/// How many frames the driver had given when the stack last took some in.
+var seen = u64(0)
+
+/// The most sockets that callers may hold, with those that are over.
+let MAX_HANDLES = 256
+
+/// The stack, which the first call starts.
+var started: Option<Stack> = None
+
+/// How many handles callers have.
+var handles = 0
+
+fn stack() -> Result<Stack, Str> {
+    if let Some(stack) = started {
+        return Ok(stack)
+    }
+    if !available Link {
+        return Err(Link.why_missing().message())
+    }
+    if !available Entropy {
+        return Err(Entropy.why_missing().message())
+    }
+    let mac = Link.mac()?
+    if mac.len() != 6 {
+        return Err("the network driver gave a MAC address that is not 6 bytes")
+    }
+    let stack = Stack(mac, secret: Entropy.read(32)?, now())
+    started = Some(stack)
+    Ok(stack)
+}
+
+fn now() -> Int {
+    int(Clock.now())
+}
+
+fn driver_failed(why: Str) -> Str {
+    "the network driver failed: {why}"
+}
+
+/// Take in what arrived, do what is due, and send. Gives whether anything
+/// arrived: there may be more then.
+fn turn(stack: Stack) -> Result<Bool, Str> {
+    if !available Link {
+        return Err(Link.why_missing().message())
+    }
+    let received = Link.receive().map_err(driver_failed)?
+    seen = received.so_far
+    for frame in received.frames {
+        // What is damaged or for others is no error here.
+        let _ = stack.take(frame, now())
+    }
+    stack.work(now())
+    for line in stack.take_news() {
+        print(line)
+    }
+    let waiting = stack.take_frames()
+    for (i, frame) in waiting.iter().enumerate() {
+        if !Link.send(frame).map_err(driver_failed)? {
+            stack.put_back(waiting.iter().skip(i).map(fn(left) { bytes(left) }).to_list())
+            break
+        }
+    }
+    Ok(received.frames.len() > 0)
+}
+
+/// Run the stack until `is_ready` says so, for `WAIT` at most.
+///
+/// Each call that waits does this. A frame wakes all of them, and the first
+/// to look takes it in for the others. `seen` has the driver end a wait that
+/// begins only after that.
+fn until(stack: Stack, is_ready: fn() -> Bool) -> Result<Nil, Str> {
+    if !available Link {
+        return Err(Link.why_missing().message())
+    }
+    let deadline = now() + WAIT
+    while true {
+        let took_any = turn(stack)?
+        let left = deadline - now()
+        if await is_ready() || left <= 0 {
+            return Ok(nil)
+        }
+        if took_any {
+            // More may keep coming, so the other calls get a turn.
+            await yield_now()
+            continue
+        }
+        let due = if stack.to_send.len() > 0 { ROOM } else { stack.next_due() - now() }
+        await Link.arrival(seen, timeout_ns: u64(max(min(min(due, left), NAP), 0))).map_err(driver_failed)?
+    }
+}
+
+/// Send what a call that does not wait left to send. What it did is done: a
+/// driver that fails now fails the next call instead.
+fn send_out(stack: Stack) {
+    let _ = turn(stack)
+}
+
+/// Whether callers may have another handle: asked before there is anything to
+/// hand out.
+fn has_handle() -> Result<Nil, Str> {
+    if handles < MAX_HANDLES {
+        Ok(nil)
+    } else {
+        Err("{MAX_HANDLES} connections and sockets are held already")
+    }
+}
+
+/// A caller's handle to a connection is gone.
+fn drop_handle(connection: Tcp) {
+    handles -= 1
+    if let Some(stack) = started {
+        stack.leave(connection, now())
+        send_out(stack)
+    }
+}
+
+// What a connection does, for both interfaces.
+
+fn send(connection: Tcp, data: Bytes) -> Result<U32, Str> {
+    let sent = connection.send(data)?
+    send_out(stack()?)
+    Ok(u32(sent))
+}
+
+fn has_room(connection: Tcp) -> Result<Bool, Str> {
+    await until(stack()?, fn() { connection.has_room() })?
+    Ok(connection.has_room())
+}
+
+fn receive_now(connection: Tcp, max_len: U32) -> Result<Option<Bytes>, Str> {
+    let data = connection.receive(min(int(max_len), BUFFER))?
+    if data != None && data != Some(bytes(0)) {
+        // Tell the peer that there is room again.
+        send_out(stack()?)
+    }
+    Ok(data)
+}
+
+fn receive(connection: Tcp, max_len: U32) -> Result<Option<Bytes>, Str> {
+    await until(stack()?, fn() { connection.is_ready() })?
+    receive_now(connection, max_len)
+}
+
+fn close(connection: Tcp) -> Result<Nil, Str> {
+    connection.close()
+    let _ = turn(stack()?)?
+    Ok(nil)
+}
+
+fn from_address(address: Ipv4Address) -> U32 {
+    (u32(address.a) << 24) | (u32(address.b) << 16) | (u32(address.c) << 8) | u32(address.d)
+}
+
+fn to_address(address: U32) -> Ipv4Address {
+    let part = fn(shift: Int) { u8((address >> shift) & 255) }
+    Ipv4Address { a: part(24), b: part(16), c: part(8), d: part(0) }
+}
+
+provide squire:net/Sockets {
+    fn current_settings() -> Result<Option<Settings>, Str> {
+        let stack = stack()?
+        await until(stack, fn() { stack.settings is Some(_) })?
+        Ok(stack.settings.map(fn(settings) {
+            Settings {
+                address: to_address(settings.address),
+                prefix_len: u8(settings.prefix),
+                gateway: settings.gateway.map(to_address),
+                dns_servers: settings.dns_servers.iter().map(to_address).to_list(),
+            }
+        }))
+    }
+
+    resource TcpConnection { tcp: Tcp }
+
+    fn TcpConnection.established(self) -> Result<Bool, Str> {
+        let tcp = self.tcp
+        await until(stack()?, fn() { tcp.established() != Ok(false) })?
+        tcp.established()
+    }
+
+    fn TcpConnection.send(self, bytes: Bytes) -> Result<U32, Str> { send(self.tcp, bytes) }
+
+    fn TcpConnection.has_room(self) -> Result<Bool, Str> { await has_room(self.tcp) }
+
+    fn TcpConnection.receive(self, max: U32) -> Result<Option<Bytes>, Str> { await receive(self.tcp, max) }
+
+    fn TcpConnection.take(self, max: U32) -> Result<Option<Bytes>, Str> {
+        let _ = turn(stack()?)?
+        receive_now(self.tcp, max)
+    }
+
+    fn TcpConnection.close(self) -> Result<Nil, Str> { close(self.tcp) }
+
+    fn TcpConnection.drop(self) { drop_handle(self.tcp) }
+
+    fn tcp_connect(address: Ipv4Address, port: U16) -> Result<TcpConnection, Str> {
+        let stack = stack()?
+        has_handle()?
+        let _ = turn(stack)?
+        let tcp = stack.connect(from_address(address), port, now())?
+        handles += 1
+        send_out(stack)
+        Ok(TcpConnection { tcp })
+    }
+
+    resource UdpSocket { socket: Socket }
+
+    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+        let stack = stack()?
+        stack.send_to(self.socket, from_address(address), port, data, now())?
+        let _ = turn(stack)?
+        Ok(nil)
+    }
+
+    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {
+        let socket = self.socket
+        await until(stack()?, fn() { socket.received.len() > 0 })?
+        Ok(socket.next().map(fn(got) {
+            Datagram { address: to_address(got.address), port: got.port, data: got.data }
+        }))
+    }
+
+    fn UdpSocket.drop(self) {
+        handles -= 1
+        if let Some(stack) = started {
+            stack.unbind(self.socket)
+        }
+    }
+
+    fn udp_bind() -> Result<UdpSocket, Str> {
+        has_handle()?
+        let socket = stack()?.bind()?
+        handles += 1
+        Ok(UdpSocket { socket })
+    }
+}
+
+provide squire:net/Listen {
+    resource Listener { port: Port }
+
+    fn Listener.accept(self) -> Result<Option<Accepted>, Str> {
+        let stack = stack()?
+        let port = self.port
+        var called: Option<Tcp> = None
+        await until(stack, fn() {
+            if has_handle() == Ok(nil) { called = stack.accept(port) }
+            called is Some(_)
+        })?
+        Ok(called.map(fn(tcp) {
+            handles += 1
+            Accepted { tcp }
+        }))
+    }
+
+    fn Listener.drop(self) {
+        handles -= 1
+        if let Some(stack) = started {
+            stack.close_port(self.port)
+            send_out(stack)
+        }
+    }
+
+    fn tcp_listen(port: U16) -> Result<Listener, Str> {
+        has_handle()?
+        let listener = stack()?.listen(port)?
+        handles += 1
+        Ok(Listener { port: listener })
+    }
+
+    resource Accepted { tcp: Tcp }
+
+    fn Accepted.peer(self) -> Result<Str, Str> { Ok(self.tcp.peer()) }
+
+    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str> { send(self.tcp, bytes) }
+
+    fn Accepted.has_room(self) -> Result<Bool, Str> { await has_room(self.tcp) }
+
+    fn Accepted.receive(self, max: U32) -> Result<Option<Bytes>, Str> { await receive(self.tcp, max) }
+
+    fn Accepted.close(self) -> Result<Nil, Str> { close(self.tcp) }
+
+    fn Accepted.drop(self) { drop_handle(self.tcp) }
+}
+
+// A card on a network with a DHCP server, and a machine that repeats what
+// comes to its port 7. That is a stack of its own.
+fake Link {
+    let FAR = u32(0x0a00_0202)
+    var far_stack: Option<Stack> = None
+    var far_port: Option<Port> = None
+    var echoing: List<Tcp> = []
+    // What the DHCP server says next, if there is one.
+    var has_dhcp = true
+    var given: List<Bytes> = []
+    var is_broken = false
+    var so_far = u64(0)
+    // How many more frames the link has room for.
+    var room = 100000
+    // Whether frames for nobody keep coming.
+    var is_noisy = false
+
+    fn far() -> Stack {
+        if let Some(stack) = far_stack { return stack }
+        // Not before the test runs, when what it uses is set.
+        let new = stack_of(FAR, name: 9)
+        far_port = new.listen(7).ok()
+        far_stack = Some(new)
+        new
+    }
+
+    fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
+
+    fn send(frame: Bytes) -> Result<Bool, Str> {
+        if is_broken { return Err("it is broken") }
+        if room == 0 { return Ok(false) }
+        room -= 1
+        let _ = Link.far().take(frame, now())
+        if has_dhcp { Link.give(frame) }
+        Ok(true)
+    }
+
+    // Answer as a DHCP server, if that is asked.
+    fn give(frame: Bytes) {
+        let asked = Packet.from_bytes(frame, 14).and_then(fn(packet) { Asked.from_packet(packet) })
+        if let (Ok(datagram), Some(near)) = (asked, started) {
+            if datagram.target == 67 {
+                let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
+                let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
+                let packet = answer.packet(source: FAR, target: 0xffff_ffff)
+                given.push(framed(0x800, source: Link.far().mac, target: near.mac, data: packet.to_bytes(1)))
+            }
+        }
+    }
+
+    fn receive() -> Result<Received, Str> {
+        if is_broken { return Err("it is broken") }
+        if let Some(port) = far_port {
+            if let Some(called) = Link.far().accept(port) { echoing.push(called) }
+        }
+        for tcp in echoing {
+            match tcp.receive(1000) {
+                Ok(Some(data)) => { let _ = tcp.send(data) }
+                _ => tcp.close(),
+            }
+        }
+        Link.far().work(now())
+        if is_noisy {
+            time += 1_000_000
+            given.push(bytes(60))
+        }
+        let frames = take(given) + Link.far().take_frames()
+        so_far += u64(frames.len())
+        Ok(Received { frames, so_far })
+    }
+
+    fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
+        assert_eq(seen, so_far)
+        await yield_now()
+        // Nothing comes by itself: the time passes.
+        time += max(min(timeout_ns, 5_000_000), 1000)
+        Ok(nil)
+    }
+
+    // A connection to `port` of the machine that repeats.
+    fn connected(port: Int) -> Result<TcpConnection, Str> {
+        let _ = await Sockets.current_settings()?
+        let connection = Sockets.tcp_connect(to_address(FAR), u16(port))?
+        while !await connection.established()? {}
+        Ok(connection)
+    }
+}
+
+fake Entropy {
+    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+}
+
+fake Clock {
+    var time = u64(1_000_000_000)
+
+    fn now() -> U64 { time }
+}
+
+test "it gets an address when it is first used" {
+    let settings = await Sockets.current_settings()?.ok_or("it has none")?
+    assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
+    assert_eq((settings.gateway, settings.dns_servers), (Some(to_address(FAR)), [to_address(FAR + 1)]))
+}
+
+test "without a DHCP server, calls end empty-handed after a second" {
+    has_dhcp = false
+    let start = time
+    assert_eq(await Sockets.current_settings()?, None)
+    assert(time - start is 1_000_000_000..=1_100_000_000, "after {time - start} ns")
+    assert_eq(Sockets.tcp_connect(to_address(FAR), 7).map(fn(_) { nil }), Err("the network stack has no address yet"))
+}
+
+test "a connection carries bytes there and back" {
+    let connection = await Link.connected(7)?
+    assert(await connection.has_room()?, "it is empty")
+    assert_eq(connection.send(bytes("hello"))?, u32(5))
+    var come = bytes(0)
+    while come.len() < 5 {
+        if let Some(more) = await connection.receive(3)? { come.push_bytes(more) }
+    }
+    assert_eq(come.utf8(), Some("hello"))
+    assert_eq(connection.take(9)?, Some(bytes(0)))
+    let start = time
+    assert_eq(await connection.receive(9)?, Some(bytes(0)))
+    assert(time - start is 1_000_000_000..=1_100_000_000, "after {time - start} ns")
+    connection.close()?
+    while let Some(more) = await connection.receive(9)? { assert_eq(more, bytes(0)) }
+    assert_eq(connection.take(9)?, None)
+    drop(connection)
+    assert_eq(handles, 0)
+}
+
+test "a port that nobody has refuses" {
+    let _ = await Sockets.current_settings()?
+    assert_eq((await Link.connected(8)).map(fn(_) { nil }), Err("the connection was refused"))
+}
+
+test "a connection from outside is accepted, and answers" {
+    let _ = await Sockets.current_settings()?
+    let listener = Listen.tcp_listen(22)?
+    assert(await listener.accept()? is None, "nobody called")
+    let caller = Link.far().connect(0x0a00_020f, 22, now())?
+    let accepted = await listener.accept()?.ok_or("nobody called")?
+    assert_eq(accepted.peer()?, "10.0.2.2:{caller.local_port}")
+    assert(await accepted.has_room()?, "it is empty")
+    assert_eq(accepted.send(bytes("hi"))?, u32(2))
+    assert_eq(caller.send(bytes("ho"))?, 2)
+    assert_eq(await accepted.receive(9)?, Some(bytes("ho")))
+    accepted.close()?
+    let _ = await listener.accept()?
+    assert_eq((caller.receive(9)?, caller.receive(9)?), (Some(bytes("hi")), None))
+    assert_eq(handles, 2)
+    drop(accepted)
+    drop(listener)
+    assert_eq(handles, 0)
+    // The port is free again.
+    let _again = Listen.tcp_listen(22)?
+}
+
+test "datagrams arrive one at a time" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = Link.far().bind()?
+    socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    let _ = await socket.receive_from()?
+    let got = theirs.next().ok_or("nothing came")?
+    for text in ["b", "c"] { Link.far().send_to(theirs, got.address, got.port, bytes(text), now())? }
+    for text in ["b", "c"] {
+        assert_eq(await socket.receive_from()?.map(fn(one) { (one.address, one.port, one.data) }), Some((to_address(FAR), theirs.port, bytes(text))))
+    }
+    drop(socket)
+    assert_eq(handles, 0)
+}
+
+test "a call that waits holds up no other" {
+    let connection = await Link.connected(7)?
+    let ends = await at_once([
+        fn() {
+            let _ = await Sockets.current_settings()
+            time
+        },
+        fn() {
+            let quiet = Sockets.udp_bind()
+            if let Ok(socket) = quiet { let _ = await socket.receive_from() }
+            time
+        }
+    ])
+    assert(ends[0] < ends[1] - 900_000_000, "{ends}")
+    is_noisy = true
+    let start = time
+    let socket = Sockets.udp_bind()?
+    assert(await socket.receive_from()? is None, "that was for nobody")
+    assert(time - start < 1_100_000_000, "it took {time - start} ns")
+    drop(connection)
+}
+
+test "a driver that fails fails the call" {
+    let connection = await Link.connected(7)?
+    is_broken = true
+    assert_eq(connection.close(), Err("the network driver failed: it is broken"))
+    assert_eq(await connection.established(), Err("the network driver failed: it is broken"))
+}
+
+test "frames wait until the link has room" {
+    let connection = await Link.connected(7)?
+    room = 0
+    let _ = connection.send(bytes("x"))?
+    assert_eq(await connection.receive(9)?, Some(bytes(0)))
+    room = 1000
+    assert_eq(await connection.receive(9)?, Some(bytes("x")))
+}
+
+test "a caller can hold only so many handles" {
+    handles = MAX_HANDLES
+    let _ = await Sockets.current_settings()?
+    assert_eq(Sockets.udp_bind().map(fn(_) { nil }), Err("256 connections and sockets are held already"))
+}

@@ -99,7 +99,8 @@ jobs:
         # The tests of disks and file systems check them with e2fsprogs and
         # fdisk (on the runner), mtools and dosfstools, and those of
         # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
-        # with Linux, through sudo.
+        # with Linux, and those of the network stack talk to Linux's, through
+        # sudo.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: >
