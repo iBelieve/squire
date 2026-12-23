@@ -528,13 +528,7 @@ fn Parser.test(self) -> Result<StmtKind, SyntaxError> {
 
 /// Whether a `fake Name {` starts here.
 fn Parser.at_fake(self) -> Bool {
-    match self.peek() {
-        .Name("fake") => match (self.ahead(1), self.ahead(2)) {
-            (.Name(_), .LBrace) => true,
-            _ => false,
-        },
-        _ => false,
-    }
+    self.peek() is .Name("fake") && self.ahead(1) is .Name(_) && self.ahead(2) is .LBrace
 }
 
 /// `fake Egress { ... }`, at the word `fake`: its functions come out as the
@@ -921,7 +915,7 @@ fn Parser.params(self, method: Bool, need_self: Bool, named: Bool) -> Result<Lis
             if !named && !need_self {
                 return Err(self.error("only a named function's parameters can be optional: a call of a function value gives them all, {name} too"))
             }
-            if let None = ty {
+            if ty is None {
                 return Err(self.error("give {name} its type before its default, like {name}: Int = 0"))
             }
             Some(self.expr()?)
@@ -960,7 +954,7 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
         if at == params.len() || name == "self" {
             return Err(self.error("symmetric names parameters, and {name} is not one"))
         }
-        if let Some(_) = params[at].default {
+        if params[at].default is Some(_) {
             return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
         }
         if let Some(last) = names.last() {
@@ -1458,7 +1452,7 @@ fn Parser.record(self, maker: Maker) -> Result<ExprKind, SyntaxError> {
     var base: Option<Expr> = None
     let outer = self.open()?
     while !self.at_close(.RBrace) {
-        if let Some(_) = base {
+        if base is Some(_) {
             return Err(self.error("..base comes last in a record"))
         }
         if self.eat(.DotDot) {
@@ -1696,11 +1690,7 @@ fn Parser.one_pattern(self) -> Result<Pattern, SyntaxError> {
 fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     if self.no_record {
         // No block starts like this.
-        let fields = match (self.peek(), self.ahead(1), self.ahead(2)) {
-            (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma) => true,
-            _ => false,
-        }
-        if fields {
+        if (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma) {
             return Err(self.starts_block(".{case.name}"))
         }
     } else if self.eat(.LBrace) {
@@ -1773,7 +1763,7 @@ fn Parser.is_range(self) -> Bool {
         .Int(_) | .Char(_) => self.ahead(1),
         tok => tok,
     }
-    match dots { .DotDot | .DotDotEq => true, _ => false }
+    dots is .DotDot | .DotDotEq
 }
 
 fn Parser.range_pattern(self) -> Result<Pattern, SyntaxError> {
