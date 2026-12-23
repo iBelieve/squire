@@ -380,6 +380,7 @@ fn stmt(kind: StmtKind) -> Stmt {
         pos: POS,
         end: POS.line,
         public: false,
+        comptime: false,
         kind,
     }
 }

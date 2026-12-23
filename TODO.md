@@ -84,6 +84,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
+- Let a `const` hold a Map or a Set, which cannot change once made, so that the keyword sets of `lib/sqlite` are worked out as the program is built. A const holds no class's object now, since its fields could change.
+- Use `const` in `lang/parser` (its keyword list and map), once the seed is made from a parser that knows it.
+- Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
+- Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
+- Reflection on types and `comptime` parameters (step 2 of the comptime design), once the type checker is in Squire.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.

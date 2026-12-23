@@ -168,6 +168,8 @@ impl Suite {
         checker
             .check_program(&read.block)
             .map_err(|e| source.locate(format!("type error: {e}")))?;
+        crate::comptime::build(&mut checker, &[&prelude, &read.block], Some(source.embed()))
+            .map_err(|e| source.locate(format!("type error: {e}")))?;
         Ok(Suite::new(source, checker, vec![prelude, read.block]))
     }
 
@@ -219,6 +221,11 @@ impl Suite {
             })
             .collect();
         tests.sort_by_key(|&i| file.stmts[i].pos.line);
+        // What the constants run counts as tested: it runs at each build.
+        let taken: Rc<Taken> = Rc::default();
+        let all: Vec<&Block> = blocks.iter().collect();
+        // It worked as the file was checked.
+        let _ = crate::comptime::run(&all, Some(source.embed()), Some(taken.clone()));
         Suite {
             source: source.clone(),
             checker,
@@ -227,7 +234,7 @@ impl Suite {
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
-            taken: Rc::default(),
+            taken,
         }
     }
 
@@ -294,6 +301,7 @@ impl Suite {
     /// called one.
     fn with_host(&self) -> (Interp, Rc<Cell<bool>>) {
         let mut interp = Interp::default();
+        interp.set_constants(self.checker.built.clone());
         let missing = Rc::new(Cell::new(false));
         let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
         let host: Rc<dyn Host> = {

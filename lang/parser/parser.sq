@@ -1089,8 +1089,8 @@ fn Parser.public(self) -> Result<Nil, SyntaxError> {
         .Let if self.takes_apart(1) => Err(self.wrong("pub goes with one name: pub let x = ...")),
         .Impl => Err(self.wrong("an impl's methods can be called wherever the type is: it takes no pub")),
         .Let | .Fn | .Record | .Class | .Resource | .Enum | .Trait => Ok(nil),
-        _ if self.at_refined() => Ok(nil),
-        _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum, trait or type")),
+        _ if self.at_refined() || self.at_const() => Ok(nil),
+        _ => Err(self.unexpected("what pub marks: fn, let, const, record, class, resource, enum, trait or type")),
     }
 }
 
@@ -1131,7 +1131,9 @@ fn Parser.stmt_kind(self) -> Result<StmtKind, SyntaxError> {
             .Str(_) | .Interp(_) => self.test(),
             _ => self.expr_stmt(),
         },
+        .Name("comptime") if self.ahead(1) is .Name("assert") => self.comptime_assert(),
         _ if self.at_refined() => Ok(.Type(self.refined()?)),
+        _ if self.at_const() => self.const_stmt(),
         _ => self.expr_stmt(),
     }
 }
@@ -1157,11 +1159,7 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
         self.let_names(pattern.texts())
         return Ok(.Unpack { pattern, value })
     }
-    let name = self.value_name()?
-    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
-    self.expect(.Assign)?
-    self.skip_newlines()
-    let value = self.expr()?
+    let (name, ty, value) = self.defined()?
     match (mutable, ty) {
         // The checker says that a name always fits.
         (false, None) if self.peek_past_newlines() == .Else => self.let_else(at, .Bind(Name.of(name)), value),
@@ -1215,6 +1213,44 @@ fn Parser.expr_stmt(self) -> Result<StmtKind, SyntaxError> {
         _ => return Err(wrong_at(target.at, "can only assign to a variable, an element or a field, like x, xs[i] or c.count")),
     }
     Ok(.Assign { target, op, value: self.expr()? })
+}
+
+/// Whether a `const` starts here: `const` is a name anywhere else.
+fn Parser.at_const(self) -> Bool {
+    match (self.peek(), self.ahead(1)) { (.Name("const"), .Name(_)) => true, _ => false }
+}
+
+/// `const NAME = value`, at the word `const`.
+fn Parser.const_stmt(self) -> Result<StmtKind, SyntaxError> {
+    if self.nesting > 0 {
+        return Err(self.wrong("a const is defined at the top level: inside a block, use let"))
+    }
+    self.at += 1
+    let (name, ty, value) = self.defined()?
+    self.let_names([name])
+    Ok(.Const { name: Name.of(name), ty, value })
+}
+
+/// `name: Type = value`, or `name = value`, after `let`, `var` or `const`.
+fn Parser.defined(self) -> Result<(Str, Option<Type>, Expr), SyntaxError> {
+    let name = self.value_name()?
+    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
+    self.expect(.Assign)?
+    self.skip_newlines()
+    Ok((name, ty, self.expr()?))
+}
+
+/// `comptime assert(condition, message)`, at the word `comptime`.
+fn Parser.comptime_assert(self) -> Result<StmtKind, SyntaxError> {
+    if self.nesting > 0 {
+        return Err(self.wrong("comptime assert goes at the top level: inside a block, use assert"))
+    }
+    self.at += 1
+    let call = self.expr()?
+    match call.kind {
+        .Call { .. } => Ok(.Comptime(call)),
+        _ => Err(wrong_at(call.at, "comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")")),
+    }
 }
 
 /// `test "name" {{ ... }}`, at the word `test`.

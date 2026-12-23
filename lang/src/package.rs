@@ -422,6 +422,14 @@ impl Source {
             .collect()
     }
 
+    /// What reads the files that its `const`s embed ([`crate::comptime`]),
+    /// each from the folder of the file the const is in.
+    pub fn embed(&self) -> Rc<crate::comptime::Embed> {
+        let starts = self.files.iter().zip(self.bases());
+        let starts = starts.map(|(file, base)| (base as u32 + 1, file.path.clone()));
+        crate::comptime::files_embed(starts.collect())
+    }
+
     /// The file a line is in, and its line there.
     fn line(&self, line: u32) -> Option<(usize, u32)> {
         let bases = self.bases();

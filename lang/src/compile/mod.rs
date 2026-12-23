@@ -131,6 +131,9 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     checker
         .check_program(&program)
         .map_err(|e| format!("type error: {e}"))?;
+    let embed = crate::package::Source::from(source).embed();
+    crate::comptime::build(&mut checker, &[&prelude, &program], Some(embed))
+        .map_err(|e| format!("type error: {e}"))?;
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
@@ -494,6 +497,9 @@ type Inst = (Rc<str>, Vec<Ty>, Vec<bool>);
 
 pub struct Compiler<'a> {
     pub checker: &'a Checker,
+    /// The values of the program's `const`s, which the build worked out
+    /// ([`crate::comptime`]).
+    pub built: Rc<crate::comptime::Constants>,
     pub rec: &'a Recorded,
     pub m: ModuleBuilder,
     /// The top-level functions, by name (methods as `Type.name`, an
@@ -623,6 +629,7 @@ impl<'a> Compiler<'a> {
             .collect();
         Compiler {
             checker,
+            built: checker.built.clone(),
             rec,
             m: ModuleBuilder::default(),
             fns,
@@ -706,6 +713,12 @@ impl<'a> Compiler<'a> {
             }
         }
         self.consts = constants(stmts);
+        // A const's number has its value before any code runs.
+        for (name, value) in self.built.iter() {
+            if let Some((_, n)) = value.int() {
+                self.consts.insert(name.clone(), ints::repr(n));
+            }
+        }
         self.consts
             .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
     }

@@ -874,6 +874,13 @@ pub struct Checker {
     /// Whether the code being checked is a test's: `?` works there too, an
     /// `Err` failing the test.
     in_test: bool,
+    /// Whether the top-level statement being checked runs as the program
+    /// is built: a `const` or a `comptime assert` ([`crate::comptime`]).
+    in_const: bool,
+    /// The globals that are `const`s.
+    consts: BTreeSet<Rc<str>>,
+    /// Their values, once [`crate::comptime::build`] worked them out.
+    pub built: Rc<crate::comptime::Constants>,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -1332,6 +1339,7 @@ impl Checker {
                 .and_then(|()| {
                     self.keep_recorded();
                     self.contracts_are_pure(program)?;
+                    self.consts_are_built(program)?;
                     self.note_keepers(program).map_err(|(pos, message)| {
                         self.pos = pos;
                         message
@@ -1479,6 +1487,10 @@ impl Checker {
         self.pos = stmt.pos;
         self.uses.clear();
         self.reads.clear();
+        self.in_const = stmt.comptime;
+        if let (true, StmtKind::Let(name, ..)) = (stmt.comptime, &stmt.kind) {
+            self.consts.insert(name.clone());
+        }
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
         // anywhere (an expression or an assignment).
@@ -1560,7 +1572,8 @@ impl Checker {
                 (Shown::Nothing, None)
             }
         };
-        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+        self.in_const = false;
+        if stmt.comptime || matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
             let mut from = std::mem::take(&mut self.reads);
             for name in defined_names(&stmt.kind) {
                 from.extend(self.globals.get(name).into_iter().flat_map(|g| g.uses.clone()));
@@ -1667,6 +1680,7 @@ impl Checker {
 
     /// Forget what checking a top-level statement left behind.
     fn reset_statement(&mut self) {
+        self.in_const = false;
         self.scopes.clear();
         self.strict.clear();
         self.fns.clear();
@@ -6998,6 +7012,162 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// Whether the `const` or `comptime assert` being checked is, so that
+    /// `embed_bytes` and `embed_text` can be called.
+    pub fn in_const(&self) -> bool {
+        self.in_const
+    }
+
+    /// Fail unless each `const` and `comptime assert` in `program` can be
+    /// worked out as it is built ([`crate::comptime`]): it is pure, reads
+    /// no global but other constants (none but those are set by then), and
+    /// a const holds data that can go into the program as it is.
+    fn consts_are_built(&mut self, program: &Block) -> Checked<()> {
+        if !program.stmts.iter().any(|s| s.comptime) {
+            return Ok(());
+        }
+        // What the program's own lets and vars define: none is set yet.
+        let mut set_later: BTreeMap<&Rc<str>, usize> = BTreeMap::new();
+        for (i, stmt) in program.stmts.iter().enumerate() {
+            if !stmt.comptime && matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+                set_later.extend(defined_names(&stmt.kind).into_iter().map(|n| (n, i)));
+            }
+        }
+        let mut pass = Pass::new(self);
+        let mut found: Option<(Pos, String)> = None;
+        for (i, stmt) in program.stmts.iter().enumerate().filter(|(_, s)| s.comptime) {
+            let (what, expr) = match &stmt.kind {
+                StmtKind::Let(name, _, value, _) => (format!("const {}", own_name(name)), value),
+                StmtKind::Expr(call) => ("comptime assert".to_string(), call),
+                _ => continue,
+            };
+            if let Err(why) = pass.must_be_pure(&[], expr) {
+                found = Some((
+                    why.pos,
+                    format!(
+                        "{what} is worked out as the program is built, so it only works with values, but {why}"
+                    ),
+                ));
+                break;
+            }
+            // The globals it reads, and those that what it calls reads.
+            let mut seen: BTreeSet<Rc<str>> = BTreeSet::new();
+            let mut next: Vec<(Rc<str>, Option<Rc<str>>)> = self
+                .set_from
+                .get(&i)
+                .into_iter()
+                .flatten()
+                .map(|name| (name.clone(), None))
+                .collect();
+            while let Some((name, through)) = next.pop() {
+                if !seen.insert(name.clone()) || self.consts.contains(&name) {
+                    continue;
+                }
+                let global = self.globals.get(&name);
+                if set_later.contains_key(&name) || global.is_some_and(|g| g.kind == Kind::Var) {
+                    let by = match &through {
+                        Some(f) => format!(", through {}", own_name(f)),
+                        None => String::new(),
+                    };
+                    found = Some((
+                        stmt.pos,
+                        format!(
+                            "{what} reads {}{by}, which is set as the program starts, after the build: make it a const too, or work it out inside the {}",
+                            own_name(&name),
+                            if matches!(stmt.kind, StmtKind::Let(..)) {
+                                "const"
+                            } else {
+                                "assert"
+                            }
+                        ),
+                    ));
+                    break;
+                }
+                let uses = global.into_iter().flat_map(|g| &g.uses);
+                let through = through.clone().or_else(|| Some(name.clone()));
+                next.extend(uses.map(|u| (u.clone(), through.clone())));
+            }
+            if found.is_some() {
+                break;
+            }
+            if let StmtKind::Let(name, ..) = &stmt.kind {
+                let scheme = &self.globals[name].scheme;
+                let why = match scheme.params.is_empty() {
+                    true => self.not_data(&scheme.ty.clone(), &mut Vec::new()),
+                    false => Some(format!(
+                        "a type it does not say ({}): give it one, as in const {}: List<Int> = []",
+                        self.display(&scheme.ty),
+                        own_name(name)
+                    )),
+                };
+                if let Some(why) = why {
+                    found = Some((
+                        stmt.pos,
+                        format!("{what} goes into the program as a value, so it holds only data, not {why}"),
+                    ));
+                    break;
+                }
+            }
+        }
+        match found {
+            Some((pos, message)) => {
+                self.pos = pos;
+                Err(message)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// What in a value of `ty` is not data that a const can hold, if
+    /// anything: a function, an Iter, a range, a class's object (a Map's and
+    /// a Set's too) or a resource.
+    fn not_data(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> Option<String> {
+        let (name, args) = match self.resolve(ty) {
+            Ty::Nil | Ty::Bool | Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Bytes => {
+                return None;
+            }
+            Ty::List(item) => return self.not_data(&item, seen),
+            Ty::Tuple(parts) => return parts.iter().find_map(|p| self.not_data(p, seen)),
+            Ty::Range => return Some("a range: make it a list, (0..n).iter().to_list()".into()),
+            Ty::Iter(..) => return Some("an Iter: make it a list with .to_list()".into()),
+            Ty::Writer => return Some("a stream's writer".into()),
+            Ty::Fn(..) => return Some("a function".into()),
+            ty @ (Ty::Var(_) | Ty::Param(_)) => {
+                return Some(format!("a type it does not say ({})", self.display(&ty)));
+            }
+            Ty::Named(name, args) => (name, args),
+        };
+        if let Some(why) = args.iter().find_map(|a| self.not_data(a, seen)) {
+            return Some(why);
+        }
+        if seen.contains(&name) {
+            return None;
+        }
+        let info = self.types.get(&name)?;
+        if info.resource {
+            return Some(format!("a resource ({name})"));
+        }
+        // Its fields can change, and a const cannot: a Map or a Set is
+        // made as the program runs, from a const's list.
+        if info.class {
+            return Some(format!(
+                "an object of the class {name}, which can change: make the const a list, and the {name} from it as the program runs"
+            ));
+        }
+        seen.push(name);
+        match &info.body {
+            Body::Enum(cases) => cases.iter().find_map(|(_, holds)| {
+                holds
+                    .types()
+                    .find_map(|ty| self.not_data(&replace_params(ty, &args), seen))
+            }),
+            Body::Record(fields) => fields
+                .iter()
+                .find_map(|(_, ty)| self.not_data(&replace_params(ty, &args), seen)),
+            Body::Refined(_) => None,
+        }
     }
 
     /// Note which methods in `program` can change an object that has

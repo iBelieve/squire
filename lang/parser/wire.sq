@@ -407,6 +407,16 @@ fn Writer.stmt(self, kind: StmtKind) {
             self.expr(contract.condition)
             self.values(contract.shown)
         }
+        .Const { name, ty, value } => {
+            self.put(15)
+            self.name(name)
+            self.optional_type(ty)
+            self.expr(value)
+        }
+        .Comptime(call) => {
+            self.put(16)
+            self.expr(call)
+        }
     }
 }
 

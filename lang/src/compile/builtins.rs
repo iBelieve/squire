@@ -116,6 +116,12 @@ pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 /// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
 /// after it runs, so the stack holds whatever its type is.
+/// `embed_bytes` and `embed_text` run only in a const, whose value the
+/// build worked out: no code calls them.
+pub fn embedded(_: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    Err("embed_bytes and embed_text run only as the program is built, in a const".into())
+}
+
 pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     if tys.is_empty() {
         f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));

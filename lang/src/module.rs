@@ -1505,6 +1505,11 @@ impl Found {
 
 fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Checked, Found> {
     let blocks = check_file_in(desc, checker, all)?;
+    let all_blocks: Vec<&Block> = blocks.iter().collect();
+    crate::comptime::build(checker, &all_blocks, Some(desc.source.embed())).map_err(|e| match all {
+        true => Found::All(vec![Diagnostic::type_error(&e)]),
+        false => Found::Message(format!("type error: {e}")),
+    })?;
     for (_, name) in desc.exported_resources() {
         let ok = checker.type_info(name).is_some_and(|info| info.class);
         if !ok {
@@ -1932,6 +1937,7 @@ impl Module {
             .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
+        interp.set_constants(checker.built.clone());
         Ok(Module {
             interp,
             programs,

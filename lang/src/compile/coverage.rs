@@ -139,6 +139,8 @@ pub const FORMS: &[&str] = &[
     "expr match with a guard that suspends",
     "expr ?",
     "stmt let",
+    "stmt const",
+    "stmt comptime assert",
     "stmt let tuple",
     "stmt let record",
     "stmt let else",

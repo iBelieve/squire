@@ -137,6 +137,11 @@ pub enum StmtKind {
     Contract(Claim),
     /// `test "name" { ... }`; `at` is where its block is.
     Test { name: Str, at: Pos, body: List<Stmt> },
+    /// `const NAME = value`, at the top level: run as the program is built.
+    Const { name: Name, ty: Option<Type>, value: Expr },
+    /// `comptime assert(...)`, at the top level: the call, run as the
+    /// program is built.
+    Comptime(Expr),
 }
 
 /// What is true whenever a function starts, or ends (`ensures`).

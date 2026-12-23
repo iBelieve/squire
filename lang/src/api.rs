@@ -356,7 +356,12 @@ impl Writer<'_> {
             StmtKind::Trait(def) => ("trait", self.dedented(def.pos, &without_defaults(def))),
             StmtKind::Impl(def) => ("impl", self.dedented(def.pos, header(&def.source))),
             StmtKind::Let(name, _, _, mutable) if &**name != "_" => {
-                (if mutable.0 { "var" } else { "let" }, self.variable(stmt, name))
+                let kind = match (stmt.comptime, mutable.0) {
+                    (true, _) => "const",
+                    (false, true) => "var",
+                    (false, false) => "let",
+                };
+                (kind, self.variable(stmt, name))
             }
             _ => return None,
         };

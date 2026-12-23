@@ -204,7 +204,10 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
     checker.check_program(&prelude).expect("the prelude checks");
     checker.private = read.private;
     let found = match checker.check_program_all(&program) {
-        Ok(_) => Vec::new(),
+        Ok(_) => match crate::comptime::build(&mut checker, &[&prelude, &program], Some(source.embed())) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![Diagnostic::type_error(&e)],
+        },
         Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
     };
     let found = with_todos(found, &checker);
@@ -412,6 +415,31 @@ static CODES: &[Code] = &[
             "cannot have requires: check inside",
             "cannot have requires: no call",
             "a contract's condition",
+        ],
+    },
+    Code {
+        name: "comptime",
+        title: "a const or a comptime assert that cannot be worked out as the program is built",
+        explain: "A const is worked out once, as the program is built, and goes into it as data: no code\n\
+                  runs for it when the program starts, and compiled code holds a list of numbers or\n\
+                  a file's bytes as they are. So it only works with values: what it calls changes\n\
+                  nothing, prints nothing and does not wait, and the only globals it reads are other\n\
+                  consts (a let is set as the program starts, after the build). What it holds is data:\n\
+                  numbers, text, Bytes, lists, records, enums and tuples of those; not a function, an\n\
+                  Iter, a range or a class's object. embed_bytes and embed_text read a file beside the\n\
+                  const's own file, and only a const can call them. A comptime assert is checked as\n\
+                  the program is built: if it fails, so does the build.\n\n\
+                  fn entry(n: U32) -> U32 { ... }\n\
+                  const TABLE: List<U32> = (0..256).iter().map(fn(n) { entry(u32(n)) }).to_list()\n\
+                  comptime assert(TABLE[1] == 0x7707_3096, \"the standard's table\")\n\
+                  const LOGO = embed_bytes(\"logo.bin\")",
+        patterns: &[
+            "is worked out as the program is built",
+            "cannot be worked out as the program is built",
+            "which is set as the program starts, after the build",
+            "goes into the program as a value",
+            "comptime assert failed",
+            "reads a file as the program is built",
         ],
     },
     Code {
@@ -1150,6 +1178,27 @@ mod tests {
                 "list-stays",
             ),
             ("x should be Int, not Str", "type-mismatch"),
+            (
+                "const A is worked out as the program is built, so it only works with values, but calls f, which prints",
+                "comptime",
+            ),
+            (
+                "const A reads L, through g, which is set as the program starts, after the build: make it a const too, or work it out inside the const",
+                "comptime",
+            ),
+            (
+                "const F goes into the program as a value, so it holds only data, not a function",
+                "comptime",
+            ),
+            (
+                "const B cannot be worked out as the program is built: reading x.bin: No such file or directory",
+                "comptime",
+            ),
+            ("comptime assert failed: one is two", "comptime"),
+            (
+                "embed_bytes: embed_bytes reads a file as the program is built, so it goes in a const: const DATA = embed_bytes(\"data.bin\")",
+                "comptime",
+            ),
             ("nope is not defined", "undefined"),
             (crate::check::UNNAMED, "undefined"),
             (

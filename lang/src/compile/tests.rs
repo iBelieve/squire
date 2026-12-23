@@ -17,7 +17,13 @@ fn interpret(source: &str) -> Run {
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
     checker.check_program(&program).expect("the program checks");
+    let embed = crate::package::Source::from(source).embed();
+    let built = crate::comptime::build(&mut checker, &[&prelude, &program], Some(embed));
     let mut interp = Interp::default();
+    if let Err(e) = built {
+        return (Vec::new(), Some(format!("type error: {e}")));
+    }
+    interp.set_constants(checker.built.clone());
     interp.hoist_globals(&prelude);
     let error = interp.run_program(&program).err();
     (interp.output.take(), error)

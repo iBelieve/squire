@@ -309,6 +309,13 @@ pub struct State {
     /// Where `yield` puts its item: the slot of each Iter whose code is
     /// running, the innermost last.
     yielding: RefCell<Vec<Rc<Slot>>>,
+    /// The values of the program's `const`s, worked out as it was built
+    /// ([`crate::comptime`]), by name; None if it was not, as in the REPL,
+    /// where each runs when it is entered, and so does a `comptime assert`.
+    constants: RefCell<Option<Rc<crate::comptime::Constants>>>,
+    /// What reads the files that `embed_bytes` and `embed_text` name, as
+    /// the program is built.
+    embed: RefCell<Option<Rc<crate::comptime::Embed>>>,
 }
 
 /// Where an Iter's code puts the item it yields, for the loop using it;
@@ -677,6 +684,29 @@ impl Interp {
             .collect();
         held.sort_by_key(|(name, _)| *name);
         held.into_iter().map(|(_, value)| value.clone()).collect()
+    }
+
+    /// Give the program the values its `const`s had as it was built: it
+    /// does not work them out again, nor run its `comptime assert`s.
+    pub fn set_constants(&self, constants: Rc<crate::comptime::Constants>) {
+        *self.constants.borrow_mut() = Some(constants);
+    }
+
+    /// Let `embed_bytes` and `embed_text` read files with `embed`.
+    pub fn set_embed(&self, embed: Rc<crate::comptime::Embed>) {
+        *self.embed.borrow_mut() = Some(embed);
+    }
+
+    /// The bytes of the file `path` names, for `embed_bytes` on the line
+    /// running now.
+    pub fn embedded(&self, path: &str) -> Result<Vec<u8>, String> {
+        let embed = self.embed.borrow().clone();
+        match embed {
+            Some(embed) => embed(self.line.get(), path),
+            None => Err(format!(
+                "{path} cannot be read here: a const reads files as its package is built, by squire check, test or squire-mkimage"
+            )),
+        }
     }
 
     /// A global's value.
@@ -1290,7 +1320,22 @@ impl Interp {
     async fn stmt(&self, stmt: &Stmt, env: Option<Env>) -> Eval {
         self.line.set(stmt.pos.line);
         let env = &env;
+        let built = stmt.comptime && env.is_none() && self.constants.borrow().is_some();
         match &stmt.kind {
+            // What the build worked out: an assert that held, a const's value.
+            StmtKind::Expr(_) if built => Ok(Value::Nil),
+            StmtKind::Let(name, ..) if built => {
+                let value = self
+                    .constants
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.get(name).cloned());
+                let Some(value) = value else {
+                    return self.fail(format!("{name} has no value from the build"));
+                };
+                self.define(name, value, env);
+                Ok(Value::Nil)
+            }
             StmtKind::Expr(expr) => self.expr(expr, env).await,
             StmtKind::Let(name, _, value, _) => {
                 let value = self.take(value, env).await?;

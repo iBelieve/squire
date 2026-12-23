@@ -117,7 +117,7 @@ pub fn arity_as_value(name: &str) -> Option<usize> {
     let builtin = find(name).filter(|b| !b.method)?;
     match builtin.name {
         "min" | "max" => Some(2),
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
         name if is_internal(name) => None,
         _ => Some(1),
     }
@@ -139,6 +139,21 @@ pub const PLACE_FORMS: &[(&str, usize)] = &[("take", 1), ("replace", 2)];
 /// Whether a call of `name` with `args` arguments is one of [`PLACE_FORMS`].
 pub fn is_place_form(name: &str, args: usize) -> bool {
     PLACE_FORMS.contains(&(name, args))
+}
+
+/// The type rule of `embed_bytes` and `embed_text`, named `name`, which give
+/// a `made`.
+fn embed_check(c: &mut Checker, args: &[Ty], name: &str, made: Ty) -> Result<Ty, String> {
+    if !c.in_const() {
+        return Err(format!(
+            "{name} reads a file as the program is built, so it goes in a const: const DATA = {name}(\"data.bin\")"
+        ));
+    }
+    if args.len() != 1 {
+        return Err(format!("takes the file's path, not {} arguments", args.len()));
+    }
+    c.want(&args[0], &Ty::Str, "the path")?;
+    Ok(made)
 }
 
 pub const BUILTINS: &[Builtin] = &[
@@ -807,6 +822,41 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match args.first() {
             Some(note) => Err(note.display()),
             None => Err("not written yet".into()),
+        },
+    },
+    Builtin {
+        name: "embed_bytes",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",
+        check: |c, args| embed_check(c, args, "embed_bytes", Ty::Bytes),
+        run: |interp, args| {
+            let bytes = interp.embedded(&args[0].display())?;
+            Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
+                std::rc::Rc::new(bytes),
+            ))))
+        },
+    },
+    Builtin {
+        name: "embed_text",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_text(path: Str) -> Str   in a const: the text of a file beside this one (UTF-8), read as the program is built",
+        check: |c, args| embed_check(c, args, "embed_text", Ty::Str),
+        run: |interp, args| {
+            let path = args[0].display();
+            let bytes = interp.embedded(&path)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Value::Str(text.into())),
+                Err(e) => Err(format!(
+                    "{path} is not UTF-8 text (at byte {}): embed_bytes reads any file",
+                    e.utf8_error().valid_up_to()
+                )),
+            }
         },
     },
     Builtin {
