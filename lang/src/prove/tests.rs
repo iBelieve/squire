@@ -761,6 +761,118 @@ fn numbers_of_cases() {
     );
 }
 
+#[test]
+fn what_an_iter_needs_is_checked_later() {
+    let k = "class K { var n: Int }\n";
+    let program = |needs: &str| {
+        format!(
+            "{NEED}{k}var m = 1\nfn items(k: K, n: Int) -> Iter<Int> requires {needs} {{ yield n + k.n }}\n\
+             fn f(k: K) -> Int {{ k.n = 1\nm = 1\nlet it = items(k: k, n: 1)\nk.n = 0\nm = 0\nit.count() }}\nprint(f(K {{ n: 1 }}))"
+        )
+    };
+    fails(&program("k.n > 0"), "items requires k.n > 0");
+    fails(&program("m > 0"), "items requires m > 0");
+    finds(&program("n > 0"), &["items requires n > 0"], &[]);
+    // It never asks.
+    assert_eq!(
+        mistakes(
+            &program("n > 1")
+                .replace("let it", "let _it")
+                .replace("it.count()", "1")
+        ),
+        []
+    );
+}
+
+#[test]
+fn a_rule_that_takes_itself_to_be_true() {
+    needs_more("record R { n: Int } where need(n) > 0\nfn f(n: Int) -> R { R { n: n } }\nprint(f(0).n)");
+    needs_more(
+        "class R { var n: Int, invariant ok(self), invariant n > 0 }\nfn ok(r: R) -> Bool { need(r.n) > 0 }\n\
+         fn f(n: Int) -> R { R { n: n } }\nprint(f(0).n)",
+    );
+    needs_more("type P = Int where need(self) > 0\nfn f(n: Int) -> P { P(n) }\nprint(f(0))");
+}
+
+#[test]
+fn objects_that_are_compared() {
+    let eq = "class K { var n: Int, invariant n > 0 }\n\
+              impl Eq for K { fn eq(self, other: Self) -> Bool { need(self.n) == need(other.n) } }\n";
+    for code in ["self == o", "[self].contains(o)", "Some(self) == Some(o)"] {
+        needs_more(&format!(
+            "{eq}fn K.f(self, o: K) -> Bool {{ self.n = 0\nlet b = {code}\nself.n = 1\nb }}\nprint(K {{ n: 1 }}.f(K {{ n: 2 }}))"
+        ));
+    }
+    // It may fail, which is a reason to keep the check.
+    finds(
+        "class K { n: Int }\nimpl Eq for K { fn eq(self, other: Self) -> Bool { 1 / self.n == other.n } }\n\
+         fn g(a: K, b: K, n: Int) -> Int requires a == b || n > 0 { n }\n\
+         fn f(a: K, b: K, n: Int) -> Int { if n > 0 { return g(a: a, b: b, n: n) }\n1 }\n\
+         print(f(a: K { n: 0 }, b: K { n: 1 }, n: 1))",
+        &[],
+        &["g requires a == b || n > 0"],
+    );
+}
+
+#[test]
+fn a_rule_that_reads_an_object() {
+    let program = |rule: &str| {
+        format!(
+            "{NEED}class Limits {{ var max: Int }}\nlet CFG = Limits {{ max: 5 }}\nfn most() -> Int {{ CFG.max }}\n\
+             record R {{ n: Int }} where {rule}\n\
+             fn f(r: R) -> Int {{ let m = CFG.max\nneed(m - r.n + 1) }}\n\
+             let r = R {{ n: 5 }}\nCFG.max = 0\nprint(f(r))"
+        )
+    };
+    for rule in ["n <= CFG.max", "n <= most()"] {
+        fails(&program(rule), "need requires n > 0");
+    }
+}
+
+#[test]
+fn a_long_range() {
+    fails(
+        "fn short(n: Int) -> Int requires n < 9_000_000_000_000 { n }\nfn f(r: Range) -> Int { short(r.len()) }\n\
+         print(f(0..9_000_000_000_000))",
+        "short requires n < 9_000_000_000_000",
+    );
+}
+
+#[test]
+fn a_rule_that_runs_before_a_global_is_there() {
+    let most = "let MOST = 3\nfn g() -> Int ensures result <= MOST || result > MOST { 1 }\n";
+    let there = "MOST has no value yet";
+    for (first, then) in [
+        (
+            "let r = R { n: 1 }\nprint(r.n)\n",
+            "record R { n: Int } where n >= g()\n",
+        ),
+        (
+            "print(K { n: 1 } == K { n: 2 })\n",
+            "class K { n: Int }\nimpl Eq for K { fn eq(self, other: Self) -> Bool { g() > self.n + other.n } }\n",
+        ),
+        (
+            "let k = K { n: 1 }\nk.n = 2\n",
+            "class K { var n: Int, invariant g() > 0 && n > 0 }\n",
+        ),
+    ] {
+        fails(&format!("{first}{most}{then}"), there);
+    }
+}
+
+#[test]
+fn where_the_program_never_comes() {
+    let half = "fn half(n: Int) -> Int requires n > 1 { n / 2 }\n";
+    for code in [
+        // Both of these are not true at once, which has nothing to do with
+        // what is asked.
+        "fn f(a: Int, b: Int) -> Int { let c = a * 3\nif a < b { if b < c { if c < a { return half(0) } } }\n1 }\nprint(f(a: 1, b: 2))",
+        "fn f(a: Int, b: Int) -> Int { if a < b { if a * 2 > b * 2 { return half(1 >> a) } }\n1 }\nprint(f(a: 1, b: 2))",
+    ] {
+        assert_eq!(mistakes(&format!("{half}{code}")), [], "{code}");
+    }
+}
+
 /// Made-up numbers, the same ones each time for a `seed`.
 struct Dice(u64);
 
@@ -1129,6 +1241,7 @@ impl Writer {
             "let _ = int(Small(self.n - self.at.len()))",
             "self.n += 1",
         ]);
+        let steps = on(&mut writer, &["bag.n", "cell.n", "k", "bag.n"]);
         let mut out = format!(
             "let TEN = 10\n\
              type Small = Int where {small}\n\
@@ -1143,7 +1256,7 @@ impl Writer {
              fn Bag.drain(self, k: Int) {{ for i in 0..3 {{ if self.items.len() > 1 && self.items.pop() > k {{ self.n = i }} }} }}\n\
              class Held {{ var at: Map<Int, Int>, var n: Int, invariant n == at.len() }}\n\
              fn Held.fill(self, k: Int) {{ for i in 0..min(k, 3) {{ self.at.insert(i, k)\n{healed} }}\nself.n = self.at.len() }}\n\
-             fn steps(cell: Cell, bag: Bag, k: Int) -> Iter<Int> {{ yield 1\ncell.set(k)\nyield 2\nbag.n = k\nyield 3 }}\n\
+             fn steps(cell: Cell, bag: Bag, k: Int) -> Iter<Int>\n             requires {steps}\n{{ yield 1\ncell.set(k)\nyield 2\nbag.n = k\nyield 3 }}\n\
              fn twice(g: fn(Int) -> Int) -> Int {{ await g(1) + await g(2) }}\n\
              fn same(g: fn(Int) -> Int) -> fn(Int) -> Int {{ g }}\n\
              fn pick(k: Int) -> Option<Int>\n\

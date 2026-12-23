@@ -23,7 +23,7 @@ use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unkn
 use super::{Check, Found, Seen, Spot, before_code, generic};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Pattern,
-    Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
+    Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt, yields,
 };
 use crate::builtins::{self, Does};
 use crate::check::{Body, Kind, TypeInfo, is_self, map_types};
@@ -730,7 +730,11 @@ impl<'p, 'a> Walk<'p, 'a> {
         self.work = HARD_WORK;
         let yes = failed == Some(false) && self.follows(&here, Some(&fact));
         self.work = WORK;
-        self.never = !yes && counts && self.follows(&here, Some(&fact.not()));
+        self.never = !yes
+            && counts
+            && self.follows(&here, Some(&fact.not()))
+            // Anything follows where the program never comes.
+            && !self.follows(&here, Some(&Fact::False));
         Ok(yes)
     }
 
@@ -794,7 +798,12 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     fn len(&mut self, val: &Val) -> Sum {
         match val {
-            Val::Thing(t, _) => {
+            Val::Thing(t, ty) => {
+                // A Range is as long as its numbers are apart.
+                if *ty == Ty::Range && !self.parts.contains_key(&(*t, Part::Len)) {
+                    let len = Val::Int(self.between(0, i64::MAX.into()));
+                    self.parts.insert((*t, Part::Len), len);
+                }
                 let len = self.part(*t, Part::Len, &Ty::Int);
                 self.number(&len, &Ty::Int)
             }
@@ -809,7 +818,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 }
                 len
             }
-            _ => self.between(0, LONGEST),
+            _ => self.between(0, i64::MAX.into()),
         }
     }
 
@@ -1411,7 +1420,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                     ty: ty.clone(),
                 },
             );
-            self.learn_rules(&mut s, &val, &ty)?;
+            match &val {
+                // What checks the rules cannot count on them.
+                Val::Thing(t, _) if def.method_name() == crate::rules::KEEPER => drop(s.ruled.insert(*t)),
+                _ if def.method_name() == crate::rules::KEEPER => {}
+                _ => self.learn_rules(&mut s, &val, &ty)?,
+            }
         }
         let before = s.facts.len();
         let exits = self.returns(&mut s, |walk, s| walk.stmts(s, &def.body.stmts))?;
@@ -1967,7 +1981,11 @@ impl Walk<'_, '_> {
             Expr::Binary(op, a, b) => {
                 let left = self.expr(s, a)?;
                 let right = self.expr(s, b)?;
-                self.binary(s, *op, &left, &right, &self.ty(a))
+                let ty = self.ty(a);
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    self.runs_eq(s, &ty)?;
+                }
+                self.binary(s, *op, &left, &right, &ty)
             }
             Expr::And(a, b) => {
                 let left = self.expr(s, a)?;
@@ -3087,6 +3105,18 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Two of the type `ty` are compared, which runs the `eq` of the objects
+    /// in them.
+    fn runs_eq(&mut self, s: &mut State, ty: &Ty) -> Go<()> {
+        let mut changes = Changes::default();
+        let eqs = self.program.equals(Some(ty));
+        eqs.iter().for_each(|name| changes.add(self.program.of(name)));
+        if !eqs.is_empty() {
+            self.may_fail();
+        }
+        self.shows(s, &changes)
+    }
+
     /// Other code runs, which can change `changes`.
     fn calls_out(&mut self, s: &mut State, changes: &Changes) -> Go<()> {
         self.shows(s, changes)?;
@@ -3209,7 +3239,12 @@ impl Walk<'_, '_> {
                 self.stmt(s, stmt)?;
                 continue;
             };
-            let right = self.holds_here(s, &contract.condition)?;
+            // What makes an Iter or a Stream asks for the first item, so it
+            // may find something changed since.
+            let later = yields(&def.body);
+            let right = self.holds_here(s, &contract.condition)?
+                && (!later || (self.program).is_steady(&contract.condition, self.program.is_prelude(def)));
+            self.never &= !later;
             if self.counts {
                 let call = (&raw const e.node, &raw const **contract);
                 *self.found.calls.entry(call).or_insert(true) &= right;
@@ -3221,7 +3256,9 @@ impl Walk<'_, '_> {
             if !right {
                 self.may_fail();
             }
-            self.learn_condition(s, &contract.condition)?;
+            if !later {
+                self.learn_condition(s, &contract.condition)?;
+            }
         }
         let types: Vec<Ty> = def
             .params

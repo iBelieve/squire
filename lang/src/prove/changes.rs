@@ -8,11 +8,12 @@
 use super::generic;
 use super::linear::{HashMap, HashSet};
 use crate::ast::{
-    Args, At, Block, Callee, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk, walk_expr, walk_stmt,
-    yields,
+    Args, At, BinOp, Block, Callee, Contract, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk,
+    walk_expr, walk_stmt, yields,
 };
 use crate::builtins::{self, Does};
-use crate::check::{Checker, Kind, collection, is_self};
+use crate::check::{Body, Checker, EQ, Kind, collection, is_self};
+use crate::rules::KEEPER;
 use crate::types::{Eff, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -29,8 +30,13 @@ pub struct Changes {
     /// Whether what it gives may come from outside the program, so that it
     /// is not the same each time.
     pub outside: bool,
-    /// Whether it reads a global variable.
+    /// Whether it reads something that may change of what is global: a
+    /// variable, or an object.
     pub reads: bool,
+    /// Whether it reads something of any object that may change.
+    pub looks: bool,
+    /// Whether it has a contract to prove, or needs one to be true.
+    pub proves: bool,
     /// The classes with `invariant`s whose objects it uses.
     pub uses: BTreeSet<Rc<str>>,
     /// Whether a resource may end in it, whose `drop` changes what it can. A
@@ -45,6 +51,8 @@ impl Changes {
         self.outside |= other.outside;
         self.ends |= other.ends;
         self.reads |= other.reads;
+        self.looks |= other.looks;
+        self.proves |= other.proves;
         self.fields.extend(other.fields.iter().cloned());
         self.globals.extend(other.globals.iter().cloned());
         self.uses.extend(other.uses.iter().cloned());
@@ -74,6 +82,8 @@ pub struct Doing {
     /// The `drop`s of the resources it has: whoever has one of them, some
     /// code that ran made it.
     drops: BTreeSet<Rc<str>>,
+    /// The functions that check the rules of what it makes or changes.
+    keepers: BTreeSet<Rc<str>>,
 }
 
 impl Doing {
@@ -83,6 +93,7 @@ impl Doing {
         self.values |= other.values;
         self.passed |= other.passed;
         self.drops.extend(other.drops.iter().cloned());
+        self.keepers.extend(other.keepers.iter().cloned());
     }
 }
 
@@ -387,8 +398,14 @@ impl<'a> Program<'a> {
             ) {
                 does.own.all = true;
             }
+            does.own.proves = self.worth(&def.body);
+            if def.keeps.get()
+                && let Some((class, _)) = name.rsplit_once('.')
+            {
+                self.keeps(class, &mut does);
+            }
             // One with nothing to prove assumes nothing of them.
-            if !self.worth(&def.body) && !def.keeps.get() {
+            if !does.own.proves && !def.keeps.get() {
                 does.own.uses.clear();
             }
             // Its code runs as its items are asked for.
@@ -451,8 +468,12 @@ impl<'a> Program<'a> {
         self.by_name = now;
         self.unsteady = (self.checker.types().iter())
             .filter(|(_, info)| {
-                let rules = info.rules.as_ref();
-                rules.is_some_and(|rules| self.of_code(&self.scan(&rules.body, false)).reads)
+                info.rules.as_ref().is_some_and(|rules| {
+                    let does = self.of_code(&self.scan(&rules.body, false));
+                    // What proves something of its parameter takes the rules
+                    // to be true, that are not known to be yet.
+                    does.reads || does.proves && crate::rules::rules(rules).any(|rule| looks_at(rule, None))
+                })
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -494,11 +515,14 @@ impl<'a> Program<'a> {
             // A function that is a value runs only if something that ran
             // made it one.
             self.values_in(std::slice::from_ref(stmt), false, &mut does);
-            if does.calls.is_empty() && does.drops.is_empty() && !does.own.all {
+            if does.calls.is_empty() && does.drops.is_empty() && does.keepers.is_empty() && !does.own.all {
                 continue;
             }
             let mut waits = does.own.all;
-            let mut next: Vec<Rc<str>> = does.calls.into_iter().chain(does.drops).collect();
+            let mut next: Vec<Rc<str>> = (does.calls.into_iter())
+                .chain(does.drops)
+                .chain(does.keepers)
+                .collect();
             while let Some(name) = next.pop() {
                 if self.runs.contains_key(&name) {
                     continue;
@@ -506,7 +530,8 @@ impl<'a> Program<'a> {
                 self.runs.insert(name.clone(), i);
                 for does in [each.get(&name), made.get(&name)].into_iter().flatten() {
                     waits |= does.own.all;
-                    next.extend(does.calls.iter().chain(&does.drops).cloned());
+                    let runs = does.calls.iter().chain(&does.drops).chain(&does.keepers);
+                    next.extend(runs.cloned());
                 }
             }
             // Anything can run while it waits.
@@ -561,6 +586,7 @@ impl<'a> Program<'a> {
             values.own.add(&does.own);
             values.calls.extend(does.calls);
             values.drops.extend(does.drops);
+            values.keepers.extend(does.keepers);
         }
         values.calls.extend(
             named
@@ -689,7 +715,12 @@ impl<'a> Program<'a> {
         match node {
             Node::Stmt(StmtKind::Assign(target, op, _)) => match target {
                 Target::Var(name) => self.sets_var(name, does),
-                Target::Field(base, field) => self.sets_field(base, field, does),
+                Target::Field(base, field) => {
+                    self.sets_field(base, field, does);
+                    if let Some(Ty::Named(name, _)) = base.known_ty() {
+                        self.keeps(name, does);
+                    }
+                }
                 Target::Index(list, _) => {
                     self.sets(list, does);
                     if list
@@ -704,7 +735,13 @@ impl<'a> Program<'a> {
                 }
             },
             Node::Expr(e) => {
-                does.own.reads |= matches!(e, Expr::Var(name) if self.is_var(name));
+                let reads = matches!(e, Expr::Var(name) if self.may_change(name));
+                does.own.reads |= reads;
+                does.own.looks |=
+                    reads || matches!(e, Expr::Field(base, field) if self.is_changed(base, field));
+                if let Expr::Record(Maker::Record(name), ..) = e {
+                    self.keeps(name, does);
+                }
                 does.own.ends |= ty.is_some_and(|ty| self.checker.affine(ty));
                 if let Some(Ty::Named(name, _)) = ty {
                     if self
@@ -731,6 +768,90 @@ impl<'a> Program<'a> {
             .globals()
             .get(name)
             .is_some_and(|global| global.kind == Kind::Var)
+    }
+
+    /// Whether `name` is a global that may not stay as it is: a variable, or
+    /// one with an object in it that can change.
+    fn may_change(&self, name: &str) -> bool {
+        !self.fns.contains_key(name)
+            && (self.checker.globals().get(name)).is_some_and(|global| {
+                let mut seen = HashSet::default();
+                let mut any = |ty: &Ty| match ty {
+                    Ty::Fn(..) => true,
+                    Ty::Named(name, _) => {
+                        (self.checker.types().get(name)).is_none_or(|info| !info.vars.is_empty())
+                    }
+                    _ => false,
+                };
+                global.kind == Kind::Var || self.has(&global.scheme.ty, &mut any, &mut seen)
+            })
+    }
+
+    /// Whether the field `field` of `base` is one of an object, and can
+    /// change.
+    fn is_changed(&self, base: &At<Expr>, field: &Rc<str>) -> bool {
+        match base.known_ty() {
+            Some(Ty::Named(name, _)) => {
+                (self.checker.types().get(name)).is_none_or(|info| info.class && info.vars.contains(field))
+            }
+            Some(Ty::Tuple(_)) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether a `ty` is or holds what `any` looks for, or what is not known.
+    fn has<'t>(&'t self, ty: &'t Ty, any: &mut impl FnMut(&Ty) -> bool, seen: &mut HashSet<&'t str>) -> bool {
+        if any(ty) || matches!(ty, Ty::Param(_) | Ty::Var(_)) {
+            return true;
+        }
+        match ty {
+            Ty::List(item) | Ty::Iter(item, _) => self.has(item, any, seen),
+            Ty::Tuple(tys) => tys.iter().any(|ty| self.has(ty, any, seen)),
+            Ty::Named(name, tys) => {
+                if tys.iter().any(|ty| self.has(ty, any, seen)) {
+                    return true;
+                }
+                let Some(info) = self.checker.types().get(name) else {
+                    return true;
+                };
+                if !seen.insert(name) {
+                    return false;
+                }
+                // What it says of its own parameters is in `tys`.
+                let mut held = |ty: &'t Ty| !matches!(ty, Ty::Param(_)) && self.has(ty, any, seen);
+                match &info.body {
+                    Body::Record(fields) => fields.iter().any(|(_, ty)| held(ty)),
+                    Body::Enum(cases) => cases.iter().any(|(_, holds)| holds.types().any(&mut held)),
+                    Body::Refined(ty) => held(ty),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// What `a == b` runs, for two of the type `ty`: the `eq` of a class.
+    pub fn equals(&self, ty: Option<&Ty>) -> Vec<Rc<str>> {
+        let mut any = |ty: &Ty| matches!(ty, Ty::Named(name, _) if self.is_class(name));
+        let mut eqs = self.checker.trait_methods_named(EQ);
+        if eqs.is_empty() || ty.is_some_and(|ty| !self.has(ty, &mut any, &mut HashSet::default())) {
+            eqs.clear();
+        }
+        eqs
+    }
+
+    /// Whether `condition` is the same whenever it is worked out, for the
+    /// same parameters.
+    pub fn is_steady(&self, condition: &At<Expr>, inside: bool) -> bool {
+        let mut does = Doing::default();
+        self.scan_expr(condition, inside, &mut does);
+        !self.of_code(&does).looks
+    }
+
+    /// The rules of the type `name`, if it has any, are checked.
+    fn keeps(&self, name: &str, does: &mut Doing) {
+        if self.has_rules(name) {
+            does.keepers.insert(format!("{name}.{KEEPER}").into());
+        }
     }
 
     fn sets_var(&self, name: &Rc<str>, does: &mut Doing) {
@@ -770,6 +891,7 @@ impl<'a> Program<'a> {
 
     fn scan_call(&self, e: &Expr, inside: bool, does: &mut Doing) {
         match e {
+            Expr::Binary(BinOp::Eq | BinOp::Ne, a, _) => does.calls.extend(self.equals(a.known_ty())),
             Expr::For(_, iter, ..) => self.goes_through(iter, inside, does),
             // Whether it waits is in the type of the function it is in. If
             // that depends on what it calls, that is a value.
@@ -908,19 +1030,7 @@ impl<'a> Program<'a> {
         else {
             return false;
         };
-        crate::rules::rules(rules).any(|rule| {
-            // Each `self` that is not in a `self.field` may be all of it.
-            let (mut whole, mut ruled) = (0, false);
-            walk_expr(&rule.condition, true, &mut |node, _| match node {
-                Node::Expr(Expr::Field(base, name)) if is_self(base) => {
-                    whole -= 1;
-                    ruled |= **name == *field;
-                }
-                Node::Expr(expr) if is_self(expr) => whole += 1,
-                _ => {}
-            });
-            ruled || whole > 0
-        })
+        crate::rules::rules(rules).any(|rule| looks_at(rule, Some(field)))
     }
 
     fn has_rules(&self, name: &str) -> bool {
@@ -929,6 +1039,22 @@ impl<'a> Program<'a> {
             .get(name)
             .is_some_and(|info| info.rules.is_some())
     }
+}
+
+/// Whether `rule` may say something of the field `field`, or of `self` as a
+/// whole.
+fn looks_at(rule: &Contract, field: Option<&str>) -> bool {
+    // Each `self` that is not in a `self.field` may be all of it.
+    let (mut whole, mut ruled) = (0, false);
+    walk_expr(&rule.condition, true, &mut |node, _| match node {
+        Node::Expr(Expr::Field(base, name)) if is_self(base) => {
+            whole -= 1;
+            ruled |= Some(&**name) == field;
+        }
+        Node::Expr(expr) if is_self(expr) => whole += 1,
+        _ => {}
+    });
+    ruled || whole > 0
 }
 
 /// Whether it is a list, or Bytes.

@@ -361,7 +361,7 @@ fn used(
         .collect();
     let mut names: HashSet<Rc<str>> = roots.iter().cloned().collect();
     // What the language itself calls.
-    names.extend(["drop", "new", crate::rules::KEEPER].map(Rc::from));
+    names.extend(["drop", "new", crate::check::EQ, crate::rules::KEEPER].map(Rc::from));
     for stmt in stmts() {
         if !matches!(stmt.kind, StmtKind::Fn(_) | StmtKind::Test(..)) {
             walk_stmt(stmt, true, &mut |node, _| note_used(&node, &mut names));

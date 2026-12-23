@@ -584,11 +584,16 @@ impl Unknowns {
         let mut taken = vec![false; facts.len()];
         let mut seen: HashSet<Unknown> = HashSet::default();
         let mut next: VecDeque<Unknown> = VecDeque::new();
-        goal.unknowns(&mut |x| {
+        let mut see = |x| {
             if seen.insert(x) {
                 next.push_back(x);
             }
-        });
+        };
+        goal.unknowns(&mut see);
+        // Only whether they can all be true.
+        if matches!(goal, True | False) {
+            facts.iter().for_each(|fact| fact.unknowns(&mut see));
+        }
         while let Some(x) = next.pop_front() {
             let [least, most] = self.bounds.borrow()[x as usize];
             let one = |by: i128, constant: i128| {
