@@ -85,7 +85,8 @@ jobs:
       - name: host tools and apps
         # The tests of disks and file systems check them with e2fsprogs and
         # fdisk (on the runner), mtools and dosfstools, and those of
-        # lib/sqlite with the real SQLite.
+        # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
+        # with Linux, through sudo.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
