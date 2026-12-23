@@ -74,7 +74,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Language
 
-- Give Maps and Sets a hash that nobody outside can predict, with a secret seed. It is the same for all now, so whoever picks the keys can pick ones that collide: an object of 20,000 such names (220 KB of JSON) takes seconds to read, not 20 ms.
 - Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
