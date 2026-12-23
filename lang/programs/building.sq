@@ -1,0 +1,172 @@
+// Building text: what is pushed onto a StrBuilder goes there part by part,
+// but the program must see what it would if each string was made first.
+class Counter { var n: Int }
+fn Counter.next(self) -> Int {
+    self.n += 1
+    self.n
+}
+class Page { out: StrBuilder, var pushes: Int }
+fn Page.put(self, s: Str) { self.out.push(s) }
+fn Page.put_line(self, s: Str) {
+    self.pushes += 1
+    self.put(s)
+    self.out.push("\n")
+}
+fn Page.twice(self, s: Str) {
+    self.out.push(s)
+    self.out.push(s)
+}
+fn Page.maybe(self, s: Str, on: Bool) {
+    if on { self.out.push(s) }
+}
+fn either(a: Str, b: Str, first: Bool) -> Str { if first { a } else { b } }
+fn size(s: Str) -> Int { s.byte_len() }
+
+let c = Counter { n: 0 }
+let text = "héllo, wörld: a string that is longer than thirty-two bytes, so that it takes more than one step"
+let b = StrBuilder()
+b.push("")
+b.push("a")
+b.push("12345678")
+b.push("123456789")
+b.push("1234567890123456")
+b.push("12345678901234567")
+print(b.to_str(), b.byte_len())
+for n in [0, 9, 10, -1, 42, 9223372036854775807, -9223372036854775807 - 1] {
+    b.push("{n}")
+    b.push(str(n))
+    b.push("[{n},{c.next()}]")
+}
+let (big, small, byte) = (u64("18446744073709551615".byte_len()) * 922337203685477580, s8(-128), u8(200))
+b.push("{big} {small} {byte} {u16(65535)} {s32(-5)}")
+for x in [0.0, -0.0, 1.5, 0.1, 0.1 + 0.2, float("1e300"), float("5e-324"), float("-1.7976931348623157e308"), float("1e-7"), 0.000001, 12.25] {
+    b.push("{x};")
+    b.push(str(x))
+}
+b.push("{true}{false}{c.n > 3}|{c.n < 3}")
+for ch in ['a', 'é', '€', '𝄞', '\0'] {
+    b.push("{ch}")
+    b.push(str(ch))
+    b.push_char(ch)
+}
+print(b.to_str(), b.byte_len())
+
+// Parts of strings, of every length and at every place.
+let parts = StrBuilder()
+let plain = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+for len in 0..41 {
+    parts.push(plain.byte_slice(start: len / 2, end: len / 2 + len))
+    parts.push("<{plain.byte_slice(start: 0, end: len)}>")
+}
+parts.push(text.byte_slice(start: 0, end: 3))
+parts.push(text.byte_slice(start: 0, end: text.byte_len()))
+print(parts.to_str(), parts.byte_len())
+
+// Each part is evaluated once, in order, before any is added.
+let order = StrBuilder()
+order.push("{c.next()} {c.next()} {c.next()}")
+order.push("{order.byte_len()} {order.to_str()} {order.byte_len()}")
+fn note_it(b: StrBuilder, s: Str) -> Str {
+    b.push("<{s}>")
+    s.byte_slice(start: 0, end: 1)
+}
+order.push("{note_it(order, "one")}{note_it(order, "two")}")
+order.push(note_it(order, "three"))
+var word = "first"
+fn change() -> Str {
+    word = "second"
+    "changed"
+}
+order.push("{word} {change()} {word}")
+order.push(word.byte_slice(start: 0, end: { word = "third!"; 5 }))
+let xs = [1]
+fn grow(xs: List<Int>) -> List<Int> { xs + [2] }
+order.push("{xs} {grow(xs)} {(1, "a")} {Some("q")} {c.n}")
+print(order.to_str())
+
+// Through functions of the program's own.
+let page = Page { out: StrBuilder(), pushes: 0 }
+page.put_line("{c.next()}, {text.byte_slice(start: 0, end: 6)}")
+page.put_line(text)
+page.put(str(c.next()))
+page.twice("{c.next()};")
+page.maybe("{c.next()} on", true)
+page.maybe("{c.next()} off", false)
+print(page.out.to_str(), page.pushes, c.n)
+print(either(a: "{c.next()}a", b: "{c.next()}b", true), either(a: "x{c.next()}", b: "y{c.next()}z", false), size("{c.next()}é{c.next()}"))
+
+// Bytes that something else has too.
+var bytes_a = bytes("ab")
+let bytes_b = bytes_a
+bytes_a.push_str("{1}{2}")
+bytes_a.push_str("cd".byte_slice(start: 1, end: 2))
+bytes_a.push_bytes(bytes_a)
+print(bytes_a.utf8(), bytes_b.utf8())
+
+// Strings of parts by themselves.
+print("{text}" == text, "{1}", "{1}{2}", "{1}{'x'}{2.0}", "{""}{""}", "{"a"}{"b{"c"}"}d", "{text}{text}{text}{1}".byte_len())
+print(Some("a").ok_or("none in {text} or {word}"))
+
+// UTF-8, with what is not ASCII in every place of a step of 16 bytes.
+for at in 0..35 {
+    let good = StrBuilder()
+    for i in 0..35 { good.push_char(if i == at { 'é' } else { 'a' }) }
+    var raw = bytes(good.to_str())
+    assert(raw.utf8() == Some(good.to_str()), "good at {at}")
+    raw[at] = 0xff
+    assert(raw.utf8() == None, "bad at {at}")
+}
+print(bytes("").utf8(), bytes([0xc3]).utf8(), bytes("0123456789abcdeé").utf8())
+---
+// Parts that wait for other tasks: each is evaluated once, and shown as it
+// was then.
+class Seen { var names: List<Str> }
+let seen = Seen { names: [] }
+let out = StrBuilder()
+fn slow(name: Str) -> Str {
+    seen.names.push(name)
+    await yield_now()
+    seen.names.push("{name} again")
+    name
+}
+fn write(id: Int) -> Int {
+    out.push("{id}: {seen.names} {await slow("a{id}")} {seen.names.len()} {(await slow("b")).byte_slice(start: 0, end: 1)}\n")
+    out.push((await slow("slice {id}")).byte_slice(start: 1, end: { await yield_now(); 4 }))
+    "{seen.names.len()}, {await slow("c")}, {id}".byte_len()
+}
+print(await at_once([fn() { await write(1) }, fn() { await write(22) }]))
+print(out.to_str(), seen.names)
+---
+// Too long, with the string itself short enough.
+let b = StrBuilder()
+let s = bytes(524280).utf8().expect("zeros")
+b.push("{s}{s}")
+print(b.byte_len())
+b.push("{12345678}{12345678}")
+print(b.byte_len())
+b.push("{true}")
+---
+// The string itself too long.
+let b = StrBuilder()
+let s = bytes(524280).utf8().expect("zeros")
+b.push("a")
+b.push("{s}{s}{12345678}{12345678}{1}")
+---
+let s = bytes(524280).utf8().expect("zeros")
+print("{s}{s}{12345678}{12345678}".byte_len())
+print("{s}{s}{12345678}{12345678}{1}".byte_len())
+---
+let b = StrBuilder()
+let s = bytes(1048576).utf8().expect("zeros")
+b.push(s.byte_slice(start: 0, end: 1048575))
+b.push("é")
+---
+let b = StrBuilder()
+b.push("ab".byte_slice(start: 1, end: 3))
+---
+let b = StrBuilder()
+fn n() -> Int { print("not reached"); 1 }
+b.push("{"é".byte_slice(start: 1, end: 2)} {n()}")
+---
+var b = bytes(1048570)
+b.push_bytes(bytes(7))

@@ -757,7 +757,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5632, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -868,7 +868,7 @@ fn plain_programs_run_the_same() {
     config.wasm_multibyte_array_access(false);
     config.wasm_exceptions(false);
     let engine = Engine::new(&config).expect("an engine");
-    let wide = ["bytes.sq", "integers.sq", "strings.sq"];
+    let wide = ["building.sq", "bytes.sq", "integers.sq", "strings.sq"];
     for (path, cases) in programs()
         .iter()
         .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))

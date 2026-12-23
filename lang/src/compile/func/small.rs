@@ -17,9 +17,13 @@
 //! ([`FnGen::can_wait`]; a string of more than 1 MiB can, which is then an
 //! error only if it is used), and the code does nothing before it that could
 //! change what it says ([`Quiet`]).
+//!
+//! Text for a parameter used in one place, as in `out.push("{a}, {b}")`, is
+//! handed over as its parts, so that `push_str` can add each of them with no
+//! string made of them first ([`text`](super::text)).
 
 use super::*;
-use crate::ast::{Filled, Stmt};
+use crate::ast::{Filled, Node, Stmt, walk};
 
 /// The biggest function compiled in place, by [`Size`]. What it calls is
 /// too, as long as they fit in this together. This much takes in a check of
@@ -43,6 +47,8 @@ pub(in crate::compile) struct Small {
     /// Whether its last parameter can be made late: it is used in one place,
     /// and the code only looks at values until then.
     late: bool,
+    /// Whether each parameter is used in one place at most.
+    once: Vec<bool>,
 }
 
 /// The functions being compiled in place, and the locals they use.
@@ -124,9 +130,20 @@ impl FnGen {
         for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
             if small.late && i + 1 == args.len() && self.can_wait(c, arg) {
                 let start = self.code.len();
+                // Its locals are its own until the function's code, where it
+                // goes, is done.
+                let free = std::mem::take(&mut self.inlining.free);
                 self.expr(c, arg)?;
+                let its = std::mem::replace(&mut self.inlining.free, free);
+                locals.extend(its.into_iter().map(|(_, local)| local));
                 let code = self.code.split_off(start);
                 scope.push((param.name.clone(), Binding::Late(code.into())));
+                continue;
+            }
+            if small.once[i]
+                && let Some(parts) = self.text_parts(c, arg, &mut locals)?
+            {
+                scope.push((param.name.clone(), Binding::Text(parts.into())));
                 continue;
             }
             self.expr(c, arg)?;
@@ -178,10 +195,8 @@ impl FnGen {
             }
             f.inlining.names.pop();
             f.inlining.left = left;
-            for local in std::mem::replace(&mut f.inlining.used, used) {
-                let val = f.local_type(local);
-                f.inlining.free.push((val, local));
-            }
+            let locals = std::mem::replace(&mut f.inlining.used, used);
+            f.free_locals(locals);
             Ok(())
         })
     }
@@ -229,6 +244,14 @@ impl FnGen {
         }
     }
 
+    /// The code that used these locals is done.
+    pub(super) fn free_locals(&mut self, locals: Vec<u32>) {
+        for local in locals {
+            let val = self.local_type(local);
+            self.inlining.free.push((val, local));
+        }
+    }
+
     /// Note that the code being compiled in place uses `local`.
     pub(super) fn use_local(&mut self, local: u32) {
         self.inlining.used.push(local);
@@ -256,8 +279,17 @@ impl Size {
             uses: 0,
         };
         let late = quiet.block(&def.body) && quiet.uses == 1;
+        let mut uses = vec![0; def.params.len()];
+        walk(&def.body, true, &mut |node, _| {
+            if let Node::Expr(Expr::Var(name)) = node
+                && let Some(i) = def.params.iter().position(|p| p.name == *name)
+            {
+                uses[i] += 1;
+            }
+        });
         Some(Small {
             late,
+            once: uses.iter().map(|&n| n <= 1).collect(),
             size: s.size,
             leaves: s.leaves,
             types: s.types,
