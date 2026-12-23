@@ -1809,7 +1809,7 @@ fn Parser.claims(self, owner: Option<Str>, params: List<Param>) -> Result<Claims
         let asked = if ends { None } else { interfaces(condition) }
         if let Some(names) = asked {
             for asked_for in names {
-                if needs.iter().any(fn(n) { n.name.text == asked_for.name.text }) {
+                if needs.iter().any(fn(n) { n.name == asked_for.name }) {
                     return Err(wrong_at(asked_for.at, "requires names {asked_for.name.text} twice"))
                 }
                 needs.push(asked_for)
