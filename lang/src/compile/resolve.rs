@@ -238,7 +238,7 @@ impl Resolver {
             Expr::For(name, iter, body, stream) => {
                 self.expr(iter);
                 self.scopes.push(Vec::new());
-                if let Some(stream) = stream.get() {
+                if let Some(stream) = stream {
                     self.bind(&LOOP_STREAM.into(), key(expr), false);
                     self.expr(stream);
                     self.scopes.pop();
@@ -353,7 +353,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
         }
         Expr::For(_, iter, body, stream) => {
             walk(iter, add);
-            match stream.get() {
+            match stream {
                 Some(stream) => walk(stream, add),
                 None => walk_block(body, add),
             }

@@ -41,7 +41,7 @@ pub fn own_package(source: &Source) -> Result<Option<String>, String> {
 /// The packages whose interfaces a package file uses or serves
 /// (`squire:clock`): those whose WIT its own is made with.
 pub fn needs(source: &Source) -> Result<HashSet<String>, String> {
-    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let (read, _) = source.read(&HashSet::new()).map_err(Wrong::message)?;
     let blocks = read.exports.iter().flat_map(|e| &e.interfaces);
     let served = blocks.filter_map(|block| match &block.kind {
         crate::export::Kind::Serves(one) => Some(one),
@@ -557,11 +557,10 @@ fn package_file_in(
     resolve: Resolve,
     check: bool,
 ) -> Result<PackageFile, String> {
-    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let (read, program) = source.read(&HashSet::new()).map_err(Wrong::message)?;
     let (Header::Package(package, uses), Some(exports)) = (&read.header, read.exports) else {
         return Err("this is no package file: nothing in it is a provide or interface block".into());
     };
-    let program = read.block;
     let console = source.prints()?;
     use crate::export::Kind;
     // What `provide squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
@@ -704,7 +703,12 @@ fn package_file_in(
     };
     let file = match suspending.iter().any(|s| *s) {
         false => first,
-        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
+        true => {
+            let mut file = make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?;
+            // Which exports are async says nothing about its code.
+            file.desc.known = first.desc.known;
+            file
+        }
     };
     unused(source, &file.resolve, &file.desc)?;
     Ok(file)
@@ -978,7 +982,8 @@ pub fn describe_as(
                     let iface = &resolve.interfaces[*id];
                     let name = match key {
                         WorldKey::Name(name) => name.clone(),
-                        WorldKey::Interface(_) => match aliases.get(id) {
+                        // A file can use what it serves, by another name.
+                        WorldKey::Interface(_) => match aliases.get(id).filter(|_| imports) {
                             Some(alias) => alias.clone(),
                             None => iface.name.clone().ok_or("an anonymous interface")?,
                         },
@@ -993,10 +998,20 @@ pub fn describe_as(
                 && let Some(id) = iface_id
                 && exported_interfaces.contains(&id)
             {
-                return Err(format!(
-                    "the world imports and exports {}: Squire cannot tell their resources apart yet",
-                    interface.as_deref().unwrap_or("an interface")
-                ));
+                let iface = &resolve.interfaces[id];
+                let used_as = interface.as_deref().map(type_name);
+                let shown = used_as.as_deref().unwrap_or("an interface");
+                let is_resource = |t: &TypeId| matches!(resolve.types[*t].kind, TypeDefKind::Resource);
+                if iface.types.values().any(is_resource) {
+                    return Err(format!(
+                        "the world imports and exports {shown}: Squire cannot tell their resources apart yet"
+                    ));
+                }
+                if used_as == iface.name.as_deref().map(type_name) {
+                    return Err(format!(
+                        "the world imports and exports {shown}: give the one it uses another name, as in `use .. as Other`"
+                    ));
+                }
             }
             let module = match item {
                 WorldItem::Interface { .. } => resolve.name_world_key(key),

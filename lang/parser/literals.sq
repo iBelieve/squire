@@ -1,0 +1,97 @@
+// Number and character literals, whose types the code around them says.
+use @/checker/Checker
+use @/lexer/Pos
+use @/tree/Integer
+use @/types/{Ty, WIDTHS}
+
+pub enum LiteralValue {
+    Int(Integer),
+    Char(Char),
+}
+
+/// A literal, in an expression or a pattern: it must fit its type, once that is
+/// known.
+pub record Literal { ty: Ty, value: LiteralValue, at: Pos }
+
+/// What `function` gave when it was called before its code was checked. If that
+/// turns out to hold a function, whether it suspends was not known.
+pub record UnknownResult { ty: Ty, function: Str, at: Pos }
+
+/// The type of the literal `value`, to be found.
+pub fn Checker.literal(self, value: LiteralValue) -> Ty {
+    let ty = self.unknowns.fresh(can_be: match value { .Int(_) => .Integer, .Char(_) => .Character })
+    self.literals.push(Literal { ty, value, at: self.at })
+    ty
+}
+
+/// How code writes `text`, or the character `c`.
+pub fn quoted(text: Str) -> Str { inside(str([text])) }
+
+pub fn quoted_char(c: Char) -> Str { inside(str([c])) }
+
+/// A list's text, without its brackets.
+fn inside(shown: Str) -> Str { shown.byte_slice(start: 1, end: shown.byte_len() - 1) }
+
+/// Once everything is checked: literals' types left unsolved are `Int` or `Char`,
+/// those of `todo()` are `Nil`, and each literal must fit its type.
+pub fn Checker.settle_literals(self) -> Result<Nil, Str> {
+    self.unknowns.settle()
+    for ty in self.todo_types {
+        self.unknowns.settle_as(ty, chosen: .Nil)
+    }
+    for literal in self.literals {
+        if let Some(problem) = self.misfit(literal) {
+            self.at = literal.at
+            return Err(problem)
+        }
+    }
+    for (ty, at) in self.negated {
+        if let .Integer(width) = self.resolve(ty) {
+            if !width.signed() {
+                self.at = at
+                return Err("cannot negate a {width.name()}: it has no sign")
+            }
+        }
+    }
+    Ok(nil)
+}
+
+/// Why the literal does not fit its type, if it does not.
+fn Checker.misfit(self, literal: Literal) -> Option<Str> {
+    let .Integer(width) = self.resolve(literal.ty) else { return None }
+    match literal.value {
+        .Char(c) if !c.is_ascii() => Some("{quoted_char(c)} is more than one byte, so it is not a U8: only an ASCII character can be one"),
+        .Int(n) if !width.fits(n) => {
+            let hint = match WIDTHS.iter().find(fn(w) { w.fits(n) }) {
+                Some(wider) if width == .S64 => ": a {wider.name()} holds it",
+                _ => "",
+            }
+            Some("{n.shown()} does not fit in {width.a_name()} ({width.min().shown()} to {width.max().shown()}){hint}")
+        }
+        _ => None,
+    }
+}
+
+test "literals fit their types" {
+    let checker = Checker.new()
+    let found = fn(value: LiteralValue, ty: Ty) {
+        checker.literals = []
+        let _ = checker.unify(checker.literal(value), ty)
+        match checker.settle_literals() { Ok(_) => "", Err(e) => e }
+    }
+    let n = fn(size: U64) { LiteralValue.Int(Integer { negative: false, size }) }
+    assert_eq((found(n(255), .Integer(.U8)), found(.Char('a'), .Integer(.U8)), found(.Char('é'), .Char)), ("", "", ""))
+    assert_eq(found(n(256), .Integer(.U8)), "256 does not fit in a U8 (0 to 255)")
+    assert_eq(found(n(1 << 63), .Integer(.S64)), "9223372036854775808 does not fit in an Int (-9223372036854775808 to 9223372036854775807): a U64 holds it")
+    assert_eq(found(.Char('é'), .Integer(.U8)), "'é' is more than one byte, so it is not a U8: only an ASCII character can be one")
+    checker.literals = []
+    checker.negated = [(.Integer(.S8), Pos { line: 1, col: 1 }), (.Integer(.U8), Pos { line: 2, col: 1 })]
+    let todo_type = checker.unknowns.fresh()
+    checker.todo_types = [todo_type]
+    assert_eq(checker.settle_literals(), Err("cannot negate a U8: it has no sign"))
+    assert_eq((checker.at.line, checker.resolve(todo_type)), (2, .Nil))
+}
+
+test "quotes" {
+    assert_eq((quoted("a\n\"é"), quoted_char('\'')), ("\"a\\n\\\"é\"", "'\\''"))
+}

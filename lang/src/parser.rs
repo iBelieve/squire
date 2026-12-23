@@ -2,22 +2,23 @@
 //! (`lang/parser/parser.sq`, which has the grammar): this makes the tree that
 //! the rest of the compiler, in Rust, walks from the one it gives.
 //!
-//! What this adds is what the Squire part leaves to the rest of the compiler:
-//! which names are built-in functions' ([`builtin_value`]), and what is short
-//! for something else: `a..=b`, and `xs[a..b]`.
+//! A tree that is checked also says what the checker found (`check.rs` reads the
+//! rest of that).
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, CaseName, Contract, Expr, FieldsPattern, FnDef, Form, Holds,
-    ImplDef, Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef,
-    TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, FnDef, Form,
+    Holds, ImplDef, Maker, Mutable, Note, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target,
+    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
+use crate::check::reader::width;
 use crate::export::{Exports, Interface, Kind};
 use crate::front::{self, Reader};
 use crate::lexer::{Pos, SyntaxError};
 use crate::module::{Package, Use, interface_name};
-use crate::package::{Faked, FakedType};
+use crate::package::{AllFaked, Faked, FakedType};
 use crate::session::PRELUDE;
-use std::cell::{Cell, OnceCell};
+use crate::types::{Ty, Width};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -123,16 +124,10 @@ pub struct Mention {
     pub tested: bool,
 }
 
-/// A program's code, as [`crate::package::Read`] has it.
+/// A program's code, not checked, and its fakes.
 pub struct Program {
     pub block: Block,
-    /// The methods only their own file can call, and which file that is.
-    pub private: Vec<(Rc<str>, usize)>,
-    pub fakes: Vec<Faked>,
-    pub has_fakes: bool,
-    /// What the root's `pub use` lines pass on: its name there, and in
-    /// `block`.
-    pub passed_on: Vec<(Rc<str>, Rc<str>)>,
+    pub faked: AllFaked,
 }
 
 /// The kinds of things have the numbers that `lang/parser/wire.sq` gives
@@ -179,14 +174,25 @@ impl<'a> Reader<'a> {
     /// The code of a program whose files' texts are `sources`.
     pub fn program(&mut self, sources: &[&'a str]) -> Program {
         Program {
-            block: Block {
-                stmts: self.list(|p| {
-                    let file = p.count();
-                    p.of_source(sources[file]);
-                    p.whole_stmt()
-                }),
-            },
-            private: self.list(|p| (p.text(), p.count())),
+            block: self.placed(sources),
+            faked: self.faked(),
+        }
+    }
+
+    /// The code of a program, each statement of which is in one of `sources`.
+    pub fn placed(&mut self, sources: &[&'a str]) -> Block {
+        Block {
+            stmts: self.list(|p| {
+                let file = p.count();
+                p.of_source(sources[file]);
+                p.whole_stmt()
+            }),
+        }
+    }
+
+    /// The fakes of a program.
+    pub fn faked(&mut self) -> AllFaked {
+        AllFaked {
             fakes: self.list(|p| {
                 let (name, pos) = (p.text(), p.pos());
                 Faked {
@@ -206,12 +212,7 @@ impl<'a> Reader<'a> {
                 }
             }),
             has_fakes: self.flag(),
-            // The seed does not write these, and it reads only the parser,
-            // which passes nothing on.
-            passed_on: match self.at_end() {
-                true => Vec::new(),
-                false => self.list(|p| (p.text(), p.text())),
-            },
+            passed_on: self.list(|p| (p.text(), p.text())),
         }
     }
 
@@ -309,7 +310,9 @@ impl<'a> Reader<'a> {
             6 => StmtKind::Impl(Rc::new(self.impl_def())),
             7 => StmtKind::Fn(Rc::new(self.function())),
             8 => {
-                let target = match self.expr().node {
+                let mut target = self.expr();
+                let ty = target.note.as_mut().and_then(|note| note.ty.take());
+                let target = match target.node {
                     Expr::Var(name) => Target::Var(name),
                     Expr::Index(list, index) => Target::Index(*list, *index),
                     Expr::Field(base, field) => Target::Field(*base, field),
@@ -319,7 +322,11 @@ impl<'a> Reader<'a> {
                     let op = p.number();
                     bin_op(op).expect("an assignment's operator is one on two values")
                 });
-                StmtKind::Assign(target, op, self.expr())
+                let mut value = self.expr();
+                if let Some(note) = &mut value.note {
+                    note.target = ty;
+                }
+                StmtKind::Assign(target, op, value)
             }
             9 => StmtKind::Return(self.optional(Self::expr)),
             10 => StmtKind::Yield(self.expr()),
@@ -327,7 +334,22 @@ impl<'a> Reader<'a> {
             12 => StmtKind::Continue,
             13 => {
                 let (name, pos) = (self.text(), self.pos());
-                StmtKind::Test(name, At::new(pos, Expr::Block(self.block())))
+                let block = self.block();
+                // The type of its last expression, which only a test that never gets
+                // to its end has.
+                let ty = match block.stmts.last().map(|stmt| &stmt.kind) {
+                    Some(StmtKind::Expr(last)) => last.known_ty().cloned(),
+                    _ => Some(Ty::Nil),
+                };
+                let mut body = At::new(pos, Expr::Block(block));
+                body.note = self.is_checked().then(|| {
+                    Note {
+                        ty,
+                        ..Note::default()
+                    }
+                    .into()
+                });
+                StmtKind::Test(name, body)
             }
             14 => StmtKind::Contract(Box::new(Contract {
                 ensures: self.flag(),
@@ -429,6 +451,7 @@ impl<'a> Reader<'a> {
     fn function(&mut self) -> FnDef {
         let name = self.optional(Self::text);
         let layout = self.flag();
+        let (ty, builtin) = self.noted_function();
         // What a byte layout's `write_to` writes to, its caller's changes.
         let writes = layout && name.as_ref().is_some_and(|name| name.ends_with(".write_to"));
         let (pos, source) = (self.pos(), self.span().into());
@@ -455,7 +478,8 @@ impl<'a> Reader<'a> {
             body: self.block(),
             source,
             pos,
-            builtin: None,
+            builtin,
+            ty,
             layout,
             keeps: Cell::default(),
         }
@@ -474,21 +498,19 @@ impl<'a> Reader<'a> {
         Box::new(self.expr())
     }
 
-    fn expr(&mut self) -> At<Expr> {
-        let pos = self.pos();
+    pub(crate) fn expr(&mut self) -> At<Expr> {
+        let (pos, mut note) = (self.pos(), self.note());
         let node = match self.number() {
             0 => Expr::Nil,
             1 => Expr::Bool(self.flag()),
-            2 => Expr::int(self.integer()),
+            2 => Expr::Int(self.integer(), width(note.as_deref())),
             3 => Expr::Float(self.float()),
-            4 => Expr::char(self.char()),
+            4 => Expr::Char(self.char(), width(note.as_deref()) == Width::U8),
             5 => Expr::Str(self.text()),
-            6 => Expr::List(self.list(Self::expr), Rc::default()),
-            7 => Expr::Var(self.text()),
-            8 => {
-                let name = self.text();
-                return builtin_value(At::new(pos, Expr::Var(name)));
-            }
+            6 => Expr::List(self.list(Self::expr), self.owns_items(note.as_deref())),
+            // A name that is an argument may be short for a function, but then a tree
+            // that is checked has that.
+            7 | 8 => Expr::Var(self.text()),
             9 => Expr::Unary(UnOp::Not, self.boxed()),
             10 => Expr::Unary(UnOp::Neg, self.boxed()),
             11 => Expr::Await(self.boxed()),
@@ -500,13 +522,23 @@ impl<'a> Reader<'a> {
                     (_, 16) => Expr::And(left, right),
                     (_, 17) => Expr::Or(left, right),
                     (_, 18) => Expr::Range(left, right),
-                    (_, 19) => Expr::Range(left, Box::new(after(*right, pos))),
                     _ => unknown("operator", op),
                 }
             }
-            13 => Expr::Call(self.boxed(), self.args(), Default::default()),
-            14 => Expr::Method(self.boxed(), self.text(), self.args(), Default::default()),
-            15 => indexed(self.boxed(), self.expr()),
+            13 => {
+                let (callee, mut args) = (self.boxed(), self.args());
+                let runs = match self.called(&mut args) {
+                    Callee::Static(name) => Some(name),
+                    _ => None,
+                };
+                Expr::Call(callee, args, runs)
+            }
+            14 => {
+                let (base, name, mut args) = (self.boxed(), self.text(), self.args());
+                let runs = self.called(&mut args);
+                Expr::Method(base, name, args, runs)
+            }
+            15 => Expr::Index(self.boxed(), self.boxed()),
             16 => Expr::Field(self.boxed(), self.text()),
             17 => Expr::Block(self.block()),
             18 => Expr::If(self.boxed(), self.block(), self.optional(Self::boxed)),
@@ -515,7 +547,11 @@ impl<'a> Reader<'a> {
                 let (pattern, value, body) = self.fitting();
                 Expr::WhileLet(Box::new(pattern), Box::new(value), Rc::new(body))
             }
-            21 => Expr::For(self.text(), self.boxed(), Rc::new(self.block()), OnceCell::new()),
+            21 => {
+                let (name, items, body) = (self.text(), self.boxed(), Rc::new(self.block()));
+                let stream = self.stream_loop(&body);
+                Expr::For(name, items, body, stream)
+            }
             22 => Expr::Fn(Rc::new(self.function())),
             23 => Expr::Interp(self.list(|p| match p.flag() {
                 false => Piece::Text(p.text()),
@@ -523,7 +559,9 @@ impl<'a> Reader<'a> {
             })),
             24 => {
                 let (maker, fields) = (self.maker(), self.values());
-                Expr::Record(maker, fields, self.optional(Self::boxed), OnceCell::new())
+                let base = self.optional(Self::boxed);
+                let filled = self.filled(&maker);
+                Expr::Record(maker, fields, base, filled)
             }
             25 => self.matching(),
             26 => Expr::Try(self.boxed()),
@@ -531,24 +569,29 @@ impl<'a> Reader<'a> {
             28 => Expr::Case(self.case()),
             29 => {
                 let At { pos, node, .. } = self.named();
+                let asks = Callee::Static(format!("{node}.{AVAILABLE}").into());
+                if let Some(note) = &mut note {
+                    note.callee = Some(Ty::func(Vec::new(), Ty::Bool));
+                }
                 let interface = Box::new(At::new(pos, Expr::Var(node)));
-                Expr::Method(
-                    interface,
-                    AVAILABLE.into(),
-                    Default::default(),
-                    Default::default(),
-                )
+                Expr::Method(interface, AVAILABLE.into(), Default::default(), asks)
             }
             30 => Expr::Body(self.block()),
             kind => unknown("expression", kind),
         };
-        At::new(pos, node)
+        At { pos, node, note }
     }
 
     fn case(&mut self) -> Box<CaseName> {
         let (name, bare) = (self.text(), self.flag());
         match self.optional(Self::text) {
-            None => CaseName::implied(name),
+            None => {
+                let mut case = CaseName::implied(name);
+                if self.is_checked() {
+                    case.note(&self.text());
+                }
+                case
+            }
             Some(owner) => {
                 let written = self.text();
                 let shown = if bare {
@@ -602,7 +645,7 @@ impl<'a> Reader<'a> {
         Box::new(args)
     }
 
-    fn pattern(&mut self) -> Pattern {
+    pub(crate) fn pattern(&mut self) -> Pattern {
         match self.number() {
             0 => Pattern::Any,
             1 => Pattern::Bind(self.text()),
@@ -652,93 +695,10 @@ fn bin_op(op: u32) -> Option<BinOp> {
         13 => BinOp::BitXor,
         14 => BinOp::Shl,
         15 => BinOp::Shr,
-        20 => BinOp::Same,
-        21 => BinOp::NotSame,
+        19 => BinOp::Same,
+        20 => BinOp::NotSame,
         _ => return None,
     })
-}
-
-/// The end of the range `a..=last`, whose operator is at `pos`: a Range has
-/// none of its own kind, so it is `a..last + 1`.
-fn after(last: At<Expr>, pos: Pos) -> At<Expr> {
-    match last.node {
-        Expr::Int(n, _) => At::new(last.pos, Expr::int(n + 1)),
-        node => {
-            let last = At::new(last.pos, node);
-            let one = At::new(last.pos, Expr::int(1));
-            At::new(pos, Expr::Binary(BinOp::Add, Box::new(last), Box::new(one)))
-        }
-    }
-}
-
-/// The argument `expr`, where the name of a built-in function is a
-/// function that calls it: `u32` in `xs.iter().map(u32)` is
-/// `fn(x) { u32(x) }`, which the checker, the interpreter and the compiler
-/// then take as any other. Only a parameter or a loop's variable can have
-/// a built-in function's name too, and `expr` is not one: the parser says.
-fn builtin_value(expr: At<Expr>) -> At<Expr> {
-    let Expr::Var(name) = &expr.node else {
-        return expr;
-    };
-    let Some(arity) = crate::builtins::arity_as_value(name) else {
-        return expr;
-    };
-    let (pos, name) = (expr.pos, name.clone());
-    // Names no program can write, so they hide none of its own.
-    let params: Vec<Rc<str>> = (0..arity).map(|i| format!("{name} {i}").into()).collect();
-    let var = |name: &Rc<str>| At::new(pos, Expr::Var(name.clone()));
-    let call = Expr::Call(
-        Box::new(var(&name)),
-        Args::plain(params.iter().map(var).collect()),
-        Default::default(),
-    );
-    let params = params.into_iter().map(|name| Param {
-        name,
-        ty: None,
-        own: false,
-        default: None,
-        changes: false,
-    });
-    let def = FnDef {
-        name: None,
-        receiver: None,
-        generics: Vec::new(),
-        bounds: Vec::new(),
-        params: params.collect(),
-        ret: None,
-        symmetric: Vec::new(),
-        requires: Vec::new(),
-        body: Block {
-            stmts: vec![Stmt {
-                pos,
-                end: pos.line,
-                public: false,
-                kind: StmtKind::Expr(At::new(pos, call)),
-            }],
-        },
-        source: name.clone(),
-        pos,
-        builtin: Some(name),
-        layout: false,
-        keeps: Cell::default(),
-    };
-    At::new(pos, Expr::Fn(Rc::new(def)))
-}
-
-/// `base[index]`: an item, or with a range written there a part, which is
-/// short for `base.slice(start: a, end: b)`. On its own, so that nested
-/// expressions take less stack.
-#[inline(never)]
-fn indexed(base: Box<At<Expr>>, index: At<Expr>) -> Expr {
-    match index.node {
-        Expr::Range(start, end) => {
-            let name = |e: &At<Expr>, name: &str| Some(At::new(e.pos, name.into()));
-            let names = vec![name(&start, "start"), name(&end, "end")];
-            let args = Args::new(vec![*start, *end], names);
-            Expr::Method(base, "slice".into(), args, Default::default())
-        }
-        _ => Expr::Index(base, Box::new(index)),
-    }
 }
 
 #[cfg(test)]

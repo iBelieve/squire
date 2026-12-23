@@ -927,20 +927,18 @@ mod load {
                 )));
             };
             let source = Source::load(&folder).map_err(error)?;
-            let program = source.read(&HashSet::new()).map_err(|e| error(e.message()))?;
-            let public =
-                program.block.stmts.iter().any(|stmt| {
-                    stmt.public && matches!(&stmt.kind, StmtKind::Type(def) if *def.name == *record)
-                });
+            let (_, block) = source.read(&HashSet::new()).map_err(|e| error(e.message()))?;
+            let public = block
+                .stmts
+                .iter()
+                .any(|stmt| stmt.public && matches!(&stmt.kind, StmtKind::Type(def) if *def.name == *record));
             if !public {
                 return Err(error(format!(
                     "{} has no `pub record {record}`",
                     folder.display()
                 )));
             }
-            Schema::new(&name, &record, &program.block)
-                .map(Some)
-                .map_err(error)
+            Schema::new(&name, &record, &block).map(Some).map_err(error)
         }
     }
 

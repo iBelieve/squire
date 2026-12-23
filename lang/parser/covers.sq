@@ -1,0 +1,379 @@
+// What the arms of a match leave out.
+use @/checker/Checker
+use @/known/{Held, TypeInfo}
+use @/lexer/Pos
+use @/tree/{Arm, FieldPattern, Integer, Maker, Pattern}
+use @/types/{Ty, Width}
+
+// Ranges of numbers.
+
+/// The numbers, or the characters by their numbers, that a pattern takes.
+pub record Numbers { chars: Bool, start: Option<Integer>, end: Option<Integer>, included: Bool }
+
+/// Those that `pattern` takes, if it is one of numbers. (A character can be a U8.)
+pub fn Pattern.numbers(self) -> Option<Numbers> {
+    match self {
+        .Int(n) => Some(Numbers { chars: false, start: Some(n), end: Some(n), included: true }),
+        .Char(c) => Pattern.Int(Integer { negative: false, size: u64(c) }).numbers(),
+        .Range { chars, start, end, included } => Some(Numbers { chars, start, end, included }),
+        _ => None,
+    }
+}
+
+/// The last of them, if they end.
+fn Numbers.last(self) -> Option<Integer> {
+    let end = self.end?
+    Some(if self.included { end } else { end.previous() })
+}
+
+pub fn Numbers.contains(self, n: Integer) -> Bool {
+    let starts = match self.start { Some(start) => !n.is_less(start), None => true }
+    starts && match self.last() { Some(last) => !last.is_less(n), None => true }
+}
+
+/// Whether all of them come before all of `other`.
+fn Numbers.is_before(self, other: Numbers) -> Bool {
+    match (self.last(), other.start) { (Some(last), Some(start)) => last.is_less(start), _ => false }
+}
+
+/// As code writes it.
+fn Numbers.shown(self) -> Str {
+    let end = fn(n: Option<Integer>) { match n { Some(one) => one.shown(is_char: self.chars), None => "" } }
+    "{end(self.start)}{if self.included { "..=" } else { ".." }}{end(self.end)}"
+}
+
+// What no arm takes.
+
+/// Patterns for some values, one for each.
+record Row { heads: List<Pattern> }
+
+fn Row.rest(self) -> List<Pattern> { self.heads.iter().skip(1).to_list() }
+
+fn is_wild(pattern: Pattern) -> Bool { pattern is .Any | .Bind(_) }
+
+/// The patterns between the `|`s in it, or itself.
+fn Pattern.each(self) -> List<Pattern> {
+    let .Or(either) = self else { return [self] }
+    var all: List<Pattern> = []
+    for one in either {
+        all = all + one.each()
+    }
+    all
+}
+
+/// The rows that a value fits whose head is one of `count` parts: `parts` gives the patterns
+/// of those, or None if the row's head does not fit.
+fn fitting(rows: List<Row>, count: Int, parts: fn(Pattern) -> Option<List<Pattern>>) -> List<Row> {
+    var fits: List<Row> = []
+    for row in rows {
+        let inner = if is_wild(row.heads[0]) { Some((0..count).iter().map(fn(_) { Pattern.Any }).to_list()) } else { await parts(row.heads[0]) }
+        if let Some(found) = inner {
+            fits.push(Row { heads: found + row.rest() })
+        }
+    }
+    fits
+}
+
+/// A value of type `ty` that none of `patterns` matches, as a pattern (`_` for any), if there
+/// is one.
+pub fn Checker.missing(self, patterns: List<Pattern>, ty: Ty) -> Option<Str> {
+    let rows = patterns.iter().map(fn(p) { Row { heads: [p] } }).to_list()
+    self.missing_in(rows, [ty])?.first()
+}
+
+/// Values of `types`, one of each, that no row (a pattern for each) matches, as patterns, if
+/// there are some. The cases of an enum, `true` and `false`, a tuple's parts and a record's
+/// fields are tried one by one; any other value only `_` or a name surely matches.
+fn Checker.missing_in(self, given: List<Row>, types: List<Ty>) -> Option<List<Str>> {
+    if types.len() == 0 {
+        return if given.len() == 0 { Some([]) } else { None }
+    }
+    // A row for each pattern between |s.
+    var rows: List<Row> = []
+    for row in given {
+        for head in row.heads[0].each() {
+            rows.push(Row { heads: [head] + row.rest() })
+        }
+    }
+    if rows.len() == 0 {
+        return Some(types.iter().map(fn(_) { "_" }).to_list())
+    }
+    // A row of names and _ matches everything.
+    if rows.iter().any(fn(row) { row.heads.iter().all(is_wild) }) {
+        return None
+    }
+    let rest = types.iter().skip(1).to_list()
+    // No row looks into this value: only the rows' other parts can leave something out, so
+    // try those, not every case of this one.
+    if rows.iter().all(fn(row) { is_wild(row.heads[0]) }) {
+        return self.missing_after("_", fitting(rows, 0, fn(_) { None }), rest)
+    }
+    let ty = self.base(types[0])
+    match ty {
+        .Bool => {
+            for b in [true, false] {
+                let fits = fitting(rows, 0, fn(p) { if p == Pattern.Bool(b) { Some([]) } else { None } })
+                if let Some(found) = self.missing_after("{b}", fits, rest) {
+                    return Some(found)
+                }
+            }
+            None
+        }
+        .Tuple(parts) => {
+            let fits = fitting(rows, parts.len(), fn(p) { match p { .Tuple(inner) => Some(inner), _ => None } })
+            let found = self.missing_in(fits, parts + rest)?
+            Some(["({found.iter().take(parts.len()).to_list().join(", ")})"] + found.iter().skip(parts.len()).to_list())
+        }
+        .Named { name, args } => {
+            match self.known.types.get(name) {
+                Some(info) if !info.is_class => self.missing_case(rows, name, info, args, rest),
+                _ => self.missing_after("_", fitting(rows, 0, fn(_) { None }), rest),
+            }
+        }
+        _ => self.missing_number(rows, ty, rest),
+    }
+}
+
+/// `first`, a value that `rows` fit, if values of `rest` are left out of those; and them.
+fn Checker.missing_after(self, first: Str, rows: List<Row>, rest: List<Ty>) -> Option<List<Str>> {
+    let found = self.missing_in(rows, rest)?
+    Some([first] + found)
+}
+
+/// `missing_in` for an enum or a record, which is as an enum with one case.
+fn Checker.missing_case(self, rows: List<Row>, name: Str, info: TypeInfo, args: List<Ty>, rest: List<Ty>) -> Option<List<Str>> {
+    let (cases, is_enum) = match info.body {
+        .Enum(cases) => (cases, true),
+        .Record(fields) => ([(name, Held.Fields(fields))], false),
+        // `ty` is what it is made of.
+        .Refined(_) => ([], false),
+    }
+    for (case, held) in cases {
+        let types = held.types().iter().map(fn(ty) { ty.with_params(args) }).to_list()
+        let fits = fitting(rows, types.len(), fn(p) { p.parts_of(case, held) })
+        let Some(found) = self.missing_in(fits, types + rest) else { continue }
+        let shown = if is_enum && !is_bare(name) { ".{case}" } else { case }
+        let value = match held {
+            .Nothing => shown,
+            .One(_) => "{shown}({found[0]})",
+            .Fields(fields) => missing_fields(shown, fields, found),
+        }
+        return Some([value] + found.iter().skip(types.len()).to_list())
+    }
+    None
+}
+
+/// Whether code writes the cases of the enum `name` with no dot.
+fn is_bare(name: Str) -> Bool { name == "Option" || name == "Result" }
+
+/// The patterns that it has for the parts of `case`, which holds `held`, if it is of that case.
+fn Pattern.parts_of(self, case: Str, held: Held) -> Option<List<Pattern>> {
+    match (self, held) {
+        (.Case { case: of, inner }, _) if of.name == case => Some(match inner { Some(part) => [part], None => [] }),
+        (.Fields { maker, fields, .. }, .Fields(def)) if maker.own_name() == case => Some(def.iter().map(fn(f) { field_of(fields, f.0) }).to_list()),
+        _ => None,
+    }
+}
+
+/// The record's name, or the case's without its enum.
+fn Maker.own_name(self) -> Str { match self { .Record(name) => name.means, .Case(case) => case.name } }
+
+/// The pattern for the field `name`: `_` if they leave it out.
+fn field_of(fields: List<FieldPattern>, name: Str) -> Pattern {
+    match fields.iter().find(fn(f) { f.name == name }) { Some(field) => field.pattern, None => .Any }
+}
+
+/// A pattern of `name` with the pattern `found` for each of its `fields`, leaving out those that
+/// match anything: `Rect { filled: true, .. }`.
+fn missing_fields(name: Str, fields: List<(Str, Ty)>, found: List<Str>) -> Str {
+    var parts = fields.iter().zip(found).filter(fn(f) { f.1 != "_" }).map(fn(f) { "{f.0.0}: {f.1}" }).to_list()
+    if parts.len() < fields.len() {
+        parts.push("..")
+    }
+    if parts.len() == 0 { "{name} {{}}" } else { "{name} {{ {parts.join(", ")} }}" }
+}
+
+/// The least and the greatest number of `ty`, if it is one of integers. A type not known yet can
+/// turn out to be any of them.
+fn Checker.ends_of(self, ty: Ty) -> Option<(Integer, Integer)> {
+    match ty {
+        .Integer(width) => Some((width.min(), width.max())),
+        _ if self.unknowns.can_be(ty) == Some(.Integer) => Some((Width.S64.min(), Width.U64.max())),
+        _ => None,
+    }
+}
+
+/// `missing_in` for a number, by the stretches that every pattern takes whole or not at all; or
+/// for a value that nothing here looks into.
+fn Checker.missing_number(self, rows: List<Row>, ty: Ty, rest: List<Ty>) -> Option<List<Str>> {
+    let Some((least, most)) = self.ends_of(ty) else { return self.missing_after("_", fitting(rows, 0, fn(_) { None }), rest) }
+    let starts = starts_in(rows, least, most)
+    for (i, first) in starts.iter().enumerate() {
+        let last = match starts.get(i + 1) { Some(next) => next.previous(), None => most }
+        let takes = fn(p: Pattern) {
+            match p.numbers() {
+                Some(range) if range.contains(first) => Some(no_patterns()),
+                _ => None,
+            }
+        }
+        // One that goes on to the type's end is any other.
+        let value = if first == least || last == most { "_" } else if first == last { first.shown() } else { "{first.shown()}..={last.shown()}" }
+        if let Some(found) = self.missing_after(value, fitting(rows, 0, takes), rest) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+fn no_patterns() -> List<Pattern> { [] }
+
+/// Where the stretches from `least` to `most` start.
+fn starts_in(rows: List<Row>, least: Integer, most: Integer) -> List<Integer> {
+    var starts = [least]
+    for row in rows {
+        let Some(range) = row.heads[0].numbers() else { continue }
+        let after = match range.last() { Some(last) if last.is_less(most) => Some(last.next()), _ => None }
+        for start in [range.start, after] {
+            let Some(n) = start else { continue }
+            if n.is_less(least) || most.is_less(n) || starts.contains(n) {
+                continue
+            }
+            starts.insert(starts.iter().filter(fn(one) { one.is_less(n) }).count(), n)
+        }
+    }
+    starts
+}
+
+// Ranges that leave out one number, by mistake.
+
+/// A range written with `..`, the number after it, and which part of the value it is for.
+record Gap { at: Pos, place: Str, range: Numbers, end: Integer }
+
+/// Fail if a range written with `..` in a pattern of `arms` leaves out just the one value before
+/// where another starts, `0..9` and then `10..=20`, and no arm has it: `..=` was meant.
+pub fn Checker.no_gaps(self, arms: List<Arm>) -> Result<Nil, Str> {
+    // Where one ends just before the next, if both can be asked of one value: `(0..9, true)` and
+    // `(10.., false)` cannot.
+    var gaps: List<Gap> = []
+    for arm in arms {
+        if !leaves_out(arm.pattern) {
+            continue
+        }
+        for other in arms {
+            for gap in adjacent(arm.pattern, other.pattern, place: "") {
+                gaps.push(Gap { at: arm.at, ..gap })
+            }
+        }
+    }
+    // An arm may have the number, or ask for it in its condition.
+    for arm in arms {
+        for (place, range) in taken(arm.pattern, "", with_any: arm.guard is Some(_)) {
+            let is_left = fn(gap: Gap) {
+                let is_inside = gap.place == place || gap.place.starts_with("{place}.")
+                !(is_inside && (match range { Some(numbers) => numbers.contains(gap.end), None => true }))
+            }
+            gaps = gaps.iter().filter(is_left).to_list()
+        }
+    }
+    if gaps.len() == 0 {
+        return Ok(nil)
+    }
+    // The first in the code.
+    var first = gaps[0]
+    for gap in gaps {
+        if gap.at.is_before(first.at) || (gap.at == first.at && gap.end.is_less(first.end)) {
+            first = gap
+        }
+    }
+    self.at = first.at
+    let (range, end) = (first.range, first.end.shown())
+    let with = Numbers { included: true, ..range }
+    Err("{range.shown()} leaves out {end}, and no arm has it, though one starts at {first.end.next().shown()}: write {with.shown()}, or give {end} an arm")
+}
+
+/// Whether it has a range written with `..` that has an end.
+fn leaves_out(pattern: Pattern) -> Bool {
+    match pattern {
+        .Range { included, end, .. } => !included && end is Some(_),
+        .Or(parts) | .Tuple(parts) => parts.iter().any(leaves_out),
+        .Case { inner: Some(inner), .. } => leaves_out(inner),
+        .Fields { fields, .. } => fields.iter().any(fn(f) { leaves_out(f.pattern) }),
+        _ => false,
+    }
+}
+
+/// Whether one value can fit both `a` and `b`, of one type.
+fn overlap(a: Pattern, b: Pattern) -> Bool symmetric(a, b) {
+    match (a, b) {
+        (.Or(either), other) | (other, .Or(either)) => either.iter().any(fn(p) { overlap(p, other) }),
+        (.Any | .Bind(_), _) | (_, .Any | .Bind(_)) => true,
+        (.Tuple(ours), .Tuple(theirs)) => ours.iter().zip(theirs).all(fn(p) { overlap(p.0, p.1) }),
+        (.Case { case, inner }, .Case { case: other, inner: held }) => case.name == other.name && match (inner, held) {
+            (Some(p), Some(q)) => overlap(p, q),
+            (None, None) => true,
+            _ => false,
+        },
+        (.Fields { maker, fields, .. }, .Fields { maker: other, fields: theirs, .. }) =>
+            maker.own_name() == other.own_name() && fields.iter().all(fn(f) { overlap(f.pattern, field_of(theirs, f.name)) }),
+        (.Str(one), .Str(two)) => one == two,
+        (.Bool(one), .Bool(two)) => one == two,
+        _ => match (a.numbers(), b.numbers()) {
+            (Some(one), Some(two)) => !one.is_before(two) && !two.is_before(one),
+            _ => false,
+        },
+    }
+}
+
+/// Each range in `a` that is written with `..` and ends just before where a number or a range in
+/// `b` starts. They are for the same part of the value (`place`, and in it), and its other parts
+/// can fit both.
+fn adjacent(a: Pattern, b: Pattern, place: Str) -> List<Gap> symmetric(a, b) {
+    var gaps: List<Gap> = []
+    match (a, b) {
+        (.Or(either), _) => for one in either { gaps = gaps + adjacent(one, b, place) },
+        (_, .Or(either)) => for one in either { gaps = gaps + adjacent(a, one, place) },
+        (.Tuple(ours), .Tuple(theirs)) => for i in 0..ours.len() {
+            if (0..ours.len()).iter().all(fn(j) { j == i || overlap(ours[j], theirs[j]) }) {
+                gaps = gaps + adjacent(ours[i], theirs[i], "{place}.{i}")
+            }
+        },
+        (.Case { case, inner: Some(p) }, .Case { case: other, inner: Some(q) }) if case.name == other.name => {
+            gaps = adjacent(p, q, "{place}.{case.name}")
+        }
+        (.Fields { maker, fields, .. }, .Fields { maker: other, fields: theirs, .. }) if maker.own_name() == other.own_name() => for field in fields {
+            if fields.iter().all(fn(f) { f.name == field.name || overlap(f.pattern, field_of(theirs, f.name)) }) {
+                gaps = gaps + adjacent(field.pattern, field_of(theirs, field.name), "{place}.{maker.own_name()}.{field.name}")
+            }
+        },
+        (.Range { chars, start, end: Some(end), included: false }, _) => if let Some(Numbers { start: Some(next), .. }) = b.numbers() {
+            if next == end.next() {
+                gaps = [Gap { at: Pos { line: 0, col: 0 }, place, range: Numbers { chars, start, end: Some(end), included: false }, end }]
+            }
+        },
+        _ => {}
+    }
+    gaps
+}
+
+/// Each number and range of numbers in the pattern, with which part of the value matched it is
+/// for (`place`, or in it). With `with_any`, also the parts where it takes anything, with no range.
+fn taken(pattern: Pattern, place: Str, with_any: Bool) -> List<(Str, Option<Numbers>)> {
+    var all: List<(Str, Option<Numbers>)> = []
+    match pattern {
+        .Or(either) => for one in either { all = all + taken(one, place, with_any) },
+        .Tuple(parts) => for (i, part) in parts.iter().enumerate() { all = all + taken(part, "{place}.{i}", with_any) },
+        .Case { case, inner: Some(inner) } => { all = taken(inner, "{place}.{case.name}", with_any) }
+        .Fields { maker, fields, rest } => {
+            let name = maker.own_name()
+            for field in fields {
+                all = all + taken(field.pattern, "{place}.{name}.{field.name}", with_any)
+            }
+            if with_any && rest {
+                all.push(("{place}.{name}", None))
+            }
+        }
+        _ if is_wild(pattern) => if with_any { all.push((place, None)) },
+        _ => if let Some(range) = pattern.numbers() { all.push((place, Some(range))) },
+    }
+    all
+}
