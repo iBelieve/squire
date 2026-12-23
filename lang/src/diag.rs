@@ -379,6 +379,7 @@ static CODES: &[Code] = &[
         patterns: &[
             "a contract only looks at values",
             "at the end, with its changes: take the old value",
+            "so it cannot use",
             "cannot have ensures",
             "cannot have requires: check inside",
             "cannot have requires: no call",

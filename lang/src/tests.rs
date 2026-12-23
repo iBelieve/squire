@@ -3110,6 +3110,10 @@ fn contracts_say_what_is_true_of_a_call() {
             "type error: a.xs is a var field, so what it holds stays in it: keep a copy: list(a.xs)",
         ),
         ("fn f(a: A) ensures old(list(a.xs)) == a.xs { a.n = 1 }", ""),
+        (
+            "fn f(n: Option<Int>, a: Option<A>) ensures old((n, a)).0 == n {}",
+            "type error: old((n, a)) would be the same A as at the end, with its changes: take the old value of what matters in it, like old(x.count)",
+        ),
         // A condition only looks.
         (
             "fn f(n: Option<Int>) -> Option<Int> requires n? > 0 { n }",
@@ -3179,6 +3183,40 @@ fn contracts_say_what_is_true_of_a_call() {
         (
             "fn f(own xs: List<Int>) -> List<Int> ensures xs.len() > 0 { xs }",
             "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        // old(...) knows no name of the condition's own.
+        (
+            "fn f(x: Int, own xs: List<Int>) -> List<Int> ensures result.iter().all(fn(x) { old(x) > 0 }) { [x] }",
+            "syntax error: old(...) is what something was when the function was called, so it cannot use x, which the condition names",
+        ),
+        (
+            "fn f(n: Int) -> Option<Int> ensures Some(m) => old(\"{m}\") == \"1\" { Some(n) }",
+            "syntax error: old(...) is what something was when the function was called, so it cannot use m, which the condition names",
+        ),
+        (
+            "fn f(n: Option<Int>) -> Bool ensures match n { Some(m) => old(m) > 0, None => true } { true }",
+            "syntax error: old(...) is what something was when the function was called, so it cannot use m, which the condition names",
+        ),
+        (
+            "fn f(n: Int) -> Int ensures old(result) > 0 { n }",
+            "syntax error: old(...) is what something was when the function was called, so it cannot use result, which the condition names",
+        ),
+        (
+            "fn f(xs: List<Int>) -> Bool ensures xs.iter().all(fn(x) { x > 0 }) || old(xs.iter().any(fn(x) { x < 0 })) { true }",
+            "",
+        ),
+        // A way out before the last line counts too.
+        (
+            "fn keep(own xs: List<Int>) -> Int { xs.len() }; fn f(own xs: List<Int>, quick: Bool) -> Int ensures xs.len() > 0 { if quick { return keep(xs) }; 1 }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        (
+            "fn keep(own xs: List<Int>) -> Result<Int, Str> { Ok(xs.len()) }; fn f(own xs: List<Int>, quick: Bool) -> Result<Int, Str> ensures xs.len() > 0 { if quick { return Ok(keep(xs)? + 1) }; Ok(1) }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        (
+            "fn keep(own xs: List<Int>) -> Int { xs.len() }; fn f(own xs: List<Int>, own ys: List<Int>, quick: Bool) -> Int ensures ys.len() >= 0 { if quick { return keep(xs) }; keep(xs) }",
+            "",
         ),
         (
             "fn f(n: Int) -> Int ensures n > 0 { \"a\" }",
