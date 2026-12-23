@@ -1,6 +1,6 @@
 // A to-do list, kept in memory: the first service written in Squire.
 // The shell's `todo` command calls it through the graph
-// (system/boot.graph), and system/tests/todo-client.sq uses it too.
+// (system/boot.sqd), and system/tests/todo-client.sq uses it too.
 //
 // The file defines what it offers: its package line names the WIT
 // package, and `provide Todos` is the interface, with its types and its

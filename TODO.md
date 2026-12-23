@@ -87,7 +87,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
-- Hold the prelude to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Read data files with `from_sqd` in the REPL, too. Only files and packages can.
+- Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
 - Keep functions that only tests use apart from the program's own. They are part of the component's code now.
 - Add `example` lines, and count one as the test that an export needs.
