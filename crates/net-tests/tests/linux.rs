@@ -343,9 +343,11 @@ fn forged_frames_do_no_harm() {
             done(guest, callers).await;
             guest.set_faults(GOOD);
             // Enough time for what is left of those connections to end, and
-            // then one that lets `accept` see that it is late.
+            // then one that lets `accept` see that it is late. If it saw
+            // that before, nobody takes this one. It has to be gone before
+            // the port is listened on again, or it takes a caller's place.
             guest.sleep(Duration::from_secs(12)).await;
-            spawn(|| drop(connected(7)));
+            done(guest, on_linux(|| drop(connected(7)))).await;
         };
         futures::join!(accept, connect, last);
         guest.drop(listener).await;
