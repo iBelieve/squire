@@ -30,7 +30,7 @@ pub fn Room.give_back(self, size: Int) {
 test "there is only so much room" {
     let room = Room()
     room.take(ROOM - 1)?
-    assert(room.take(2).is_err(), "too much")
+    assert(room.take(2) is Err(_), "too much")
     room.give_back(1)
     room.take(2)?
     assert_eq(room.left, 0)

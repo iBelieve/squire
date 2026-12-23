@@ -460,5 +460,5 @@ test "affinities and casts" {
     assert_eq(Value.Text(".5").cast(.Integer), Ok(.Integer(0)))
     assert_eq(Value.Text("1.5e1").cast(.Numeric), Ok(.Integer(15)))
     assert_eq(Value.Real(4.0).cast(.Numeric), Ok(.Real(4.0)))
-    assert_eq(Value.Blob(bytes([u8(255)])).cast(.Text).is_err(), true)
+    assert(Value.Blob(bytes([u8(255)])).cast(.Text) is Err(_), "it is not UTF-8")
 }

@@ -115,6 +115,6 @@ test "values of every kind" {
 
 test "damaged rows are an error" {
     for raw in [[], [u8(5), 1], [0, 1], [2, 10, 0], [2, 1], [2, 0x81], [3, 0xff, 0xff, 1]] {
-        assert(Record.parse(Cell { rowid: 1, payload: bytes(raw) }, most: 9).is_err(), "{raw}")
+        assert(Record.parse(Cell { rowid: 1, payload: bytes(raw) }, most: 9) is Err(_), "{raw}")
     }
 }

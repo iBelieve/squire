@@ -233,6 +233,6 @@ test "numbers of one to nine bytes" {
     ] {
         assert_eq(varint(bytes(raw), 0), Ok((number, raw.len())))
     }
-    assert(varint(bytes([u8(0x81)]), 0).is_err(), "it has no end")
-    assert(varint(bytes(0), 0).is_err(), "there is none")
+    assert(varint(bytes([u8(0x81)]), 0) is Err(_), "it has no end")
+    assert(varint(bytes(0), 0) is Err(_), "there is none")
 }

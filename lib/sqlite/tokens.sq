@@ -271,6 +271,6 @@ test "tokens" {
         .Constant(.Integer(12)), .Parameter(Some(3)), .End,
     ])
     for wrong in ["'a", "x'0'", "x'0g'", "1a", "1e", "0x", "0x12345678123456789", "a # b", "!"] {
-        assert(tokens(wrong).is_err(), wrong)
+        assert(tokens(wrong) is Err(_), wrong)
     }
 }
