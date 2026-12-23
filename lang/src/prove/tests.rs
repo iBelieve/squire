@@ -848,6 +848,16 @@ fn what_a_const_is() {
 }
 
 #[test]
+fn either_of_two_trees() {
+    needs_more(
+        "enum Tree { Leaf(Int), Pair { left: Tree, right: Tree } }\n\
+         fn f(t: Tree, n: Int) -> Int { let u = match t { .Leaf(_) => t, .Pair { left, right } => if n > 0 { left } else { right } }\n\
+         match u { .Leaf(m) => need(m), .Pair { left: _, right: _ } => 1 } }\n\
+         print(f(t: Tree.Leaf(0), n: 1))",
+    );
+}
+
+#[test]
 fn a_long_range() {
     fails(
         "fn short(n: Int) -> Int requires n < 9_000_000_000_000 { n }\nfn f(r: Range) -> Int { short(r.len()) }\n\

@@ -73,6 +73,8 @@ const LONGEST: i128 = (1 << 32) - 1;
 const FUEL: usize = 150_000;
 /// How many proofs it tries for one function.
 const TRIES: usize = 6_000;
+/// How far it looks into the cases of two values that may be either.
+const NESTED: usize = 2;
 /// The biggest function a call is followed into, by its expressions.
 const SMALL: usize = 60;
 /// How far into calls it follows.
@@ -286,6 +288,8 @@ pub struct Walk<'p, 'a> {
     quotients: HashMap<(Sum, Sum), (Sum, Sum)>,
     fuel: usize,
     tries: usize,
+    /// How far into the cases of two values it is.
+    nested: usize,
     /// How hard to look for the next proof.
     work: usize,
 }
@@ -366,6 +370,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             quotients: HashMap::default(),
             fuel: FUEL,
             tries: TRIES,
+            nested: 0,
             work: WORK,
         }
     }
@@ -1330,6 +1335,14 @@ impl<'p, 'a> Walk<'p, 'a> {
                             .filter(|w| sums[*w].known().is_none_or(|n| n == i as i128))
                             .collect();
                         let Some(first) = can.first() else { continue };
+                        // A tree can go on for good: past what is known of
+                        // it, each is only one of its type.
+                        let known =
+                            |w: &usize| matches!(&each[*w], Val::Case(_, held, _) if held.contains_key(&i));
+                        if self.nested >= NESTED && !can.iter().any(known) {
+                            continue;
+                        }
+                        self.nested += 1;
                         let mut vals: Vec<Vec<Val>> = Vec::new();
                         for w in 0..each.len() {
                             let from = if can.contains(&w) { w } else { *first };
@@ -1342,6 +1355,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                             self.one(&each, ty, new)
                         });
                         let whole: Vec<Val> = whole.collect();
+                        self.nested -= 1;
                         held.insert(i, whole);
                     }
                     return Val::Case(case, Rc::new(held), ty.clone());
