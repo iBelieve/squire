@@ -88,6 +88,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- HTTP: turn a response's JSON into a record of the app's own, `response.json()`. It needs a JSON library that can fill in records.
+- HTTP: read the rest of a streamed body in one call, as Bytes or text, up to a limit.
 - Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
