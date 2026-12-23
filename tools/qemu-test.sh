@@ -5,7 +5,8 @@
 # system/boot.sqd (the drivers, the store, the network and the shell),
 # and then:
 #
-# - shell: system/tests/ts.sqd, two TypeScript apps, each composed with
+# - shell: a machine without a clock, which asks a time server that this
+#   script runs. system/tests/ts.sqd: two TypeScript apps, each composed with
 #   the WASI adapter, that run on one copy of SpiderMonkey, a shared module
 #   the boot image has precompiled. Then the test types into the serial
 #   console: commands for the shell (one reads entropy through the
@@ -167,11 +168,19 @@ for ((i = 0; i < 100; i++)); do
     [[ -s "$net/ports" ]] && break
     sleep 0.1
 done
-read -r https_port dns_port <"$net/ports" || fail "the network test's servers did not start"
+read -r https_port dns_port time_port <"$net/ports" || fail "the network test's servers did not start"
 test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 long_body=$(printf 'x%.0s' {1..40000})
 sed -e "s/@LONG_BODY@/$long_body/g" -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.sqd" >"$net/net.sqd"
+
+# Whom a machine without a clock asks for the time.
+cat >"$net/time.sqd" <<SQD
+schema squire:time/config/Config
+server "time.test:$time_port"
+dns: "10.0.2.2:$dns_port"
+SQD
+export SQUIRE_TIME_CONFIG="$net/time.sqd"
 
 # The key that may log in over SSH, and the server's own.
 ssh-keygen -q -t ed25519 -N '' -C test-key -f "$net/ssh-key" || fail "ssh-keygen could not make the test key"
@@ -283,7 +292,10 @@ PY
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through, and presses the power button.
 shell_typist() {
+    local today
     wait_for_line "wasm: init finished" || return 0
+    today=$(date -u +%Y-%m-%d)
+    wait_for_match "^\\[time\\] it is 20[0-9-]{8} [0-9:]{5} UTC, says time\\.test:[0-9]+\$" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -402,6 +414,8 @@ shell_typist() {
     printf 'cd crate/box\r'
     printf 'ls\r'
     wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +13 bytes  v1\$" || return 0
+    # It is from today, though the machine has no clock: a time server said so.
+    wait_for_match "^($today|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}  moved\\.txt " || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
     printf 'rm crate/box\r'
@@ -636,6 +650,10 @@ expected_boot=(
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
     "[init] spawned ssh"
+    # What sets the clock of a machine that has none.
+    "wasm: time ("
+    "[init] started time: clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
+    "[init] spawned time"
 )
 
 # Then, on the shell's machine: the TypeScript apps, and what is typed.
@@ -959,12 +977,16 @@ $compiled"
 # $testnet has more options for QEMU's second network.
 # Sets $serial, and $ran: how many seconds the kernel ran after init.
 first_boot() {
-    local machine=$1 graphs=$2
+    local machine=$1 graphs=$2 options=
     shift 2
-    [[ "$machine" == shell ]] || log="$log.$machine"
+    if [[ "$machine" == shell ]]; then
+        options="test-no-rtc "
+    else
+        log="$log.$machine"
+    fi
     disk="$target_dir/squire/test-disk-$machine.img"
     cp "${boot_image%.img}-fresh-disk.img" "$disk"
-    boot "test-exit-after=$seconds -- $graphs" "${machine}_typist" \
+    boot "test-exit-after=$seconds $options-- $graphs" "${machine}_typist" \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
         -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet"
     check_disk
@@ -1116,6 +1138,8 @@ demos_machine() {
     check_compiled "" "beat hello pong ping ping+pong spinner"
     check_failures "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 wasm: init failed: 1 step failed"
+    # It has a real-time clock, so no time server is asked.
+    has_line "[time] the machine has a clock of its own" || fail "expected the clock to be left alone"
     # Every call was timed over both kinds of link.
     for app in ping ping-fused; do
         for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
@@ -1198,8 +1222,8 @@ wasm: init failed: 12 steps failed"
     # the granted names only (egress never looked up the name it was not
     # granted), and fetch's request.
     dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
-    [[ "$dns_asked" == "squire.test wrong-name.test " ]] ||
-        fail "expected DNS questions for squire.test and wrong-name.test only, got: $dns_asked"
+    [[ "$dns_asked" =~ ^"squire.test "("time.test ")?"wrong-name.test "$ ]] ||
+        fail "expected DNS questions for squire.test and wrong-name.test, and time.test from the shell's machine, only, got: $dns_asked"
     for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
         grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
     done

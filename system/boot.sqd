@@ -174,3 +174,18 @@ instance ssh {
         config: "system/ssh.conf"
     }
 }
+
+instance time {
+    component: "services/network/time.wasm"
+    link clock { from: .Kernel }
+    link console { from: .Kernel }
+    link entropy { from: .Instance("virtio-rng") }
+    link "set-clock" { from: .Kernel }
+    link sockets { from: .Instance("netstack") }
+    link timer { from: .Kernel }
+    link "wall-clock" { from: .Kernel }
+    run {
+        background: true
+        config: "system/time.sqd"
+    }
+}

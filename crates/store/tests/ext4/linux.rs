@@ -8,7 +8,7 @@ use crate::common::{Judges, bytes, judges, sum, tools, write_sparse};
 use crate::machine::crashes;
 use crate::read::{expected, make_tree};
 use crate::write::{Model, Script, in_threads, kinds, same};
-use crate::{Machine, Rng, read, run, tool, walk};
+use crate::{Machine, Op, Rng, damage, read, run, tool, walk};
 use rustix::fs::{
     AtFlags, CWD, Dev, FallocateFlags, FileType, Mode, Timespec, Timestamps, XattrFlags, fallocate,
     lgetxattr, llistxattr, lremovexattr, lsetxattr, mknodat, syncfs, utimensat,
@@ -103,6 +103,11 @@ impl Judges {
     /// `work` gets. Gives the disk after it.
     fn mounted<T>(&self, disk: &[u8], options: &str, work: impl FnOnce(&Path) -> T) -> (T, Arc<Vec<u8>>) {
         let (path, at) = (self.dir.join("mounted.img"), self.dir.join("mounted"));
+        // A new file each time. Other programs, such as udev, can keep the last
+        // mount's loop device open for a moment after it: a mount of the same
+        // file would get that device, and with it what it still knows of the
+        // last disk.
+        let _ = fs::remove_file(&path);
         write_sparse(&path, disk);
         fs::create_dir_all(&at).unwrap();
         let options = format!("loop,errors=remount-ro{options}");
@@ -588,21 +593,31 @@ fn files_can_be_larger_than_the_disk() {
 /// Where the superblock says that the journal has changes to replay.
 const RECOVERS: (usize, u8) = (1024 + 0x60, 4);
 
-/// `args`, for `mke2fs`, for a disk without the feature `orphan_file` unless
-/// they ask for it: newer versions turn it on otherwise.
-fn without_orphan_file(args: &[&str]) -> Vec<String> {
-    let mut args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    match args.iter().position(|arg| arg == "-O") {
-        // Only the last -O counts.
-        Some(i) if !args[i + 1].contains("orphan_file") => args[i + 1] += ",^orphan_file",
-        Some(_) => {}
-        None => args.extend(["-O", "^orphan_file"].map(String::from)),
+/// Make a file or folder in `at` that has no name any more, but is there for as
+/// long as it is open.
+fn open_without_name(at: &Path, i: usize) -> File {
+    let path = at.join("without a name");
+    if i.is_multiple_of(8) {
+        fs::create_dir(&path).unwrap();
+        let folder = File::open(&path).unwrap();
+        fs::remove_dir(&path).unwrap();
+        return folder;
     }
-    args
+    let file = File::create_new(&path).unwrap();
+    // Some in many pieces, and some with a block of attributes.
+    for piece in 0..[1, 3, 20][i % 3] {
+        file.write_all_at(&bytes(5000, i as u8), piece * 40_000).unwrap();
+    }
+    if i % 4 == 1 {
+        set_attribute(&path, "user.long", &[i as u8; 600]);
+    }
+    fs::remove_file(&path).unwrap();
+    file
 }
 
 /// The disk as it is while Linux uses it has changes that are only in its
-/// journal, as after a crash. The library finishes them.
+/// journal, as after a crash, and files that only programs that have them open
+/// still know of. The library finishes the changes, and removes the files.
 #[test]
 fn it_finishes_the_journal_of_linux() {
     as_root("it_finishes_the_journal_of_linux", || {
@@ -614,11 +629,10 @@ fn it_finishes_the_journal_of_linux() {
                 let kind = &kinds[seed % kinds.len()];
                 let options = ["", ",data=journal"][seed / kinds.len()];
                 let mut script = Script::new(5000 + seed as u64, kind);
-                let args = without_orphan_file(&kind.args);
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let empty = judges.empty(&args, 64);
+                let empty = judges.empty(&kind.args, 64);
                 let (copies, _) = judges.mounted(&empty, options, |at| {
                     let mut copies = Vec::new();
+                    let mut open = Vec::new();
                     for _ in 0..4 {
                         script.lines.clear();
                         for _ in 0..4 {
@@ -626,34 +640,59 @@ fn it_finishes_the_journal_of_linux() {
                             script.commit();
                         }
                         change_all(at, &script);
+                        open.extend((0..40).map(|i| open_without_name(at, i)));
                         change(at, "commit");
                         let disk = fs::read(judges.dir.join("mounted.img")).unwrap();
                         copies.push((Arc::new(disk), script.model.lines()));
                     }
                     copies
                 });
+                let last = copies.len() - 1;
                 for (i, (disk, wanted)) in copies.into_iter().enumerate() {
                     let what = format!("{}, seed {seed}, copy {i}", kind.name);
                     assert!(
                         disk[RECOVERS.0] & RECOVERS.1 != 0,
                         "{what}: nothing is to be replayed"
                     );
-                    if kind.args.iter().any(|arg| arg.contains("orphan_file")) {
-                        // Linux may have left files without a name there, so the
-                        // library leaves such a disk to e2fsck.
-                        let why = "the file system has features that cannot be written yet (00010000)";
-                        let mut machine = Machine::on(&disk);
-                        assert_eq!(run(&mut machine, &["change"], &what), Err(why.into()), "{what}");
-                        assert!(machine.log.is_empty(), "{what}");
+                    same(&walk(&judges.repaired(&disk), &what), &wanted, &what);
+                    let finish = |disk: &Arc<Vec<u8>>, what: &str| {
+                        let mut machine = Machine::on(disk);
+                        assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+                        judges.check(&machine.data, false, what);
+                        same(&walk(&machine.data, what), &wanted, what);
+                        machine
+                    };
+                    let machine = finish(&disk, &what);
+                    assert!(!machine.log.is_empty(), "{what}");
+
+                    if i < last {
                         continue;
                     }
-                    judges.check(&disk, true, &what);
-                    same(&walk(&judges.checked(), &what), &wanted, &what);
-                    let mut machine = Machine::on(&disk);
-                    assert_eq!(run(&mut machine, &["change"], &what), Ok(()), "{what}");
-                    assert!(!machine.log.is_empty(), "{what}");
-                    judges.check(&machine.data, false, &what);
-                    same(&walk(&machine.data, &what), &wanted, &what);
+                    // That can be cut short, at any moment, or go wrong.
+                    let mut rng = Rng(seed as u64 + 1);
+                    for _ in 0..5 {
+                        // All of the disks a crash can leave take too much
+                        // memory.
+                        let from = rng.below(machine.log.len());
+                        let mut before = disk.clone();
+                        for op in &machine.log[..from] {
+                            op.apply(&mut before);
+                        }
+                        let is_flush = |op: &Op| matches!(op, Op::Flush);
+                        let rest = &machine.log[from..];
+                        let end = rest.iter().position(is_flush).unwrap();
+                        for (disk, at) in crashes(&before, &rest[..end], &mut rng) {
+                            let at = from + at;
+                            finish(&disk, &format!("{what}, which crashed after {at}"));
+                        }
+                    }
+                    let sectors: Vec<u64> = machine.reads.into_iter().collect();
+                    for round in 0..10 {
+                        let mut disk = disk.to_vec();
+                        damage(&mut disk, &sectors, &mut rng);
+                        let what = format!("{what}, damage {round}");
+                        let _ = run(&mut Machine::on(&Arc::new(disk)), &["change"], &what);
+                    }
                 }
             },
         );

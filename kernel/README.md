@@ -37,7 +37,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
-| `src/rtc.rs` | Real-time clock |
+| `src/rtc.rs` | The date and time: what was set, or the real-time clock |
 | `src/power.rs`, `src/psci.rs`, `src/restart.rs`, `src/power_button.rs` | Power off and restart, through PSCI or a Raspberry Pi's power manager, and the power button |
 | `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, boot image tar reader), unit tested on the host |
 | `font/` | The font for the display: the ASCII part of Spleen, by Frederic Cambus (BSD 2-Clause) |

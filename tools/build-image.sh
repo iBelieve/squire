@@ -28,6 +28,9 @@
 # ~/.config/squire/ssh-host-key), so that clients see the same machine after
 # every build. The image holds that key: keep it to yourself.
 #
+# SQUIRE_TIME_CONFIG names a file to use instead of system/time.sqd, which
+# says which time servers a machine without a clock asks.
+#
 # Next to it, it makes a fresh disk (out-fresh-disk.img, with a partition
 # for Squire's store: ext4; needs e2fsprogs) holding the components in disk_files, for the
 # shell to run from storage. tools/qemu-run.sh copies it to a disk of its
@@ -102,6 +105,7 @@ cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
 files=("system/boot.sqd=$root/system/boot.sqd" "system/demos.sqd=$root/system/demos.sqd")
+files+=("system/time.sqd=${SQUIRE_TIME_CONFIG:-$root/system/time.sqd}")
 for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
@@ -118,6 +122,7 @@ squire_files=(
     system/init.wasm=system/init
     services/todo/todo.wasm=components/todo.sq
     services/network/http.wasm=components/http
+    services/network/time.wasm=components/time
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
     apps/beat.wasm=apps/beat.sq
