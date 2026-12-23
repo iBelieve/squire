@@ -383,6 +383,7 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for the items it moves: few near the end.
         walks: false,
         method: true,
+        effect: Does::Changes,
         compile: compiled::insert,
         doc: "xs.insert(i, x)     put x in the list xs before item i (or at the end, if i is its length)",
         check: |c, args| {
