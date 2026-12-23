@@ -4,10 +4,10 @@
 //! A `requires`, `ensures`, `where` or `invariant` is checked as the
 //! program runs. Many are plainly true: `at` is at least 0 as it started
 //! there and only grew, or the caller has just asked whether `n <
-//! xs.len()`. The prover follows each function's code ([`walk`]), noting
+//! xs.len()`. The prover follows each function's code (`walk`), noting
 //! what is known at each place about the whole numbers in it (what the
 //! `if`s around it say, what the contracts of what it calls promise, how
-//! long a list is), and asks its arithmetic ([`linear`]) whether the
+//! long a list is), and asks its arithmetic (`linear`) whether the
 //! condition follows. Nobody writes a proof, and one it cannot find is no
 //! error: that check stays, as before.
 //!
