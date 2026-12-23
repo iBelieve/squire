@@ -1,49 +1,46 @@
-// Runs queries on the database that the disk is, as the tests in ../main.rs
-// tell it to:
+// Runs statements on the database that is on the disk, as the tests in
+// ../main.rs tell it to:
 //
-//     program JOURNAL QUERY...    JOURNAL is `journal` if the file is to
-//                                 have one next to it
+//     program LOG STATEMENT...    LOG is `log` if the database is to have a
+//                                 write-ahead log next to it
 //
-// A query is SQL, with the values of its parameters after it, and `|?` before
-// each. It prints a line for each query's columns, and one for each row: as
-// ../judge.py does.
-use squire:block/BlockDevice
-use sqlite/{Database, File, Value}
+// The database and its journal are each in a half of the disk (disk.sq). A
+// statement is SQL, with the values of its parameters after it, and `|?`
+// before each; `reopen` opens the database again, and `run` and more runs
+// all that is in it. It prints a line for each query's columns and one for
+// each row, or how many rows changed: as ../judge.py does.
+use @/disk/Part
+use sqlite/{Database, Value}
 
-let SECTOR = 512
-
-record Device { journal: Bool }
-
-impl File for Device {
-    fn size(self) -> Result<Int, Str> {
-        Ok(int(BlockDevice.sectors()?) * SECTOR)
-    }
-
-    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> {
-        let first = at / SECTOR
-        let end = (at + count + SECTOR - 1) / SECTOR
-        let data = BlockDevice.read(u64(first), u32(end - first))?
-        let skipped = at - first * SECTOR
-        Ok(data[skipped..skipped + count])
-    }
-
-    fn has_journal(self) -> Result<Bool, Str> { Ok(self.journal) }
+fn open(log: Bool) -> Result<Database<Part>, Str> {
+    Database.open(file: Part { of_journal: false, log }, journal: Part { of_journal: true, log })
 }
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
-    let db = Database.open(Device { journal: args[1] == "journal" })?
-    for query in args.iter().skip(2) {
+    let log = args[1] == "log"
+    var db = open(log)?
+    for text in args.iter().skip(2) {
         print("query")
-        if let Err(why) = show(db, query) {
+        if text == "reopen" {
+            db = open(log)?
+        } else if let Err(why) = show(db, text) {
             print("error {why}")
         }
     }
     Ok(nil)
 }
 
-fn show(db: Database<Device>, query: Str) -> Result<Nil, Str> {
-    let parts = query.split("|?")
+fn show(db: Database<Part>, text: Str) -> Result<Nil, Str> {
+    let parts = text.split("|?")
     let parameters = parts.iter().skip(1).map(fn(s) -> Value { .Text(s) }).to_list()
+    if parts[0].starts_with("run ") {
+        return db.run(parts[0].byte_slice(start: 4, end: parts[0].byte_len()))
+    }
+    if !parts[0].starts_with("SELECT") && !parts[0].starts_with("\u{feff}SELECT") {
+        let changes = db.execute(parts[0], parameters)?
+        print("changes {changes} {db.last_rowid}")
+        return Ok(nil)
+    }
     let rows = db.query(parts[0], parameters)?
     print("columns {rows.columns.join("|").replace(from: "\n", to: " ")}")
     while let Some(row) = rows.next()? {

@@ -1,0 +1,824 @@
+// Changing the rows of a table: each change goes to the table's tree and to
+// those of its indexes, after what the constraints say was checked.
+use @/bind/{Binder, Given}
+use @/btree/Cursor
+use @/code/{Code, Row}
+use @/file/{File, damaged}
+use @/number/{MOST, exact_int}
+use @/pages/Pages
+use @/record/{Record, no_record, only_rowid, row_of}
+use @/schema/{Conflict, Index, Table, is_schema, no_table}
+use @/tree/{Order, Tree, Wanted}
+use @/value/{Affinity, Collation, Value, same_name}
+
+/// An index, to change it along with its table.
+class Keeper<F: File> {
+    name: Str,
+    tree: Tree<F>,
+    /// What an entry has before what says which row it is of.
+    parts: List<Code>,
+    filter: Option<Code>,
+    unique: Bool,
+    conflict: Option<Conflict>,
+    /// In a table without rowids: the columns of the primary key that come
+    /// after the parts, and where in an entry each of that key's is.
+    more: List<Int>,
+    key_places: List<Int>,
+}
+
+/// A change of a row: of which columns, by their numbers, and what they
+/// become. The number after the last is the rowid's.
+pub class Setter {
+    sets: List<(Int, Code)>,
+    filter: Option<Code>,
+}
+
+/// What an INSERT does instead of failing, and for which keys: that of the
+/// table is -1, and those of indexes have their number.
+pub class Rescue {
+    keys: List<Int>,
+    setter: Option<Setter>,
+}
+
+/// What a CHECK has, and the columns in it.
+class Check {
+    name: Str,
+    code: Code,
+    uses: Set<Int>,
+}
+
+/// A row there is.
+class Old {
+    id: Wanted,
+    rowid: Int,
+    values: List<Value>,
+}
+
+/// A table, to change its rows.
+pub class Target<F: File> {
+    table: Table,
+    tree: Tree<F>,
+    keepers: List<Keeper<F>>,
+    checks: List<Check>,
+    /// What a column is when a statement does not say; NULL without one. One
+    /// that can't be worked out is only an error when it is needed.
+    initials: List<Option<Result<Code, Str>>>,
+    /// The columns by their place in a row.
+    slots: List<Int>,
+    /// The columns of the primary key, without rowids.
+    key: List<Int>,
+    /// The schema format of the database.
+    format: Int,
+    /// The greatest rowid there ever was, if the table counts them.
+    var greatest: Int,
+    /// The rowid of the last row that was added.
+    var last: Option<Int>,
+    /// How many rows changed.
+    var changes: Int,
+    /// What the constraint says that failed, if one did.
+    var failed: Option<Conflict>,
+    /// Whether the types in the row under way were looked at.
+    var typed: Bool,
+}
+
+pub fn Target<F>.new(pages: Pages<F>, table: Table, given: Given) -> Result<Target<F>, Str> {
+    if is_schema(table.name) {
+        return Err("table {table.name} may not be modified")
+    }
+    if let Some(why) = table.fixed {
+        return Err("{why}: the table can only be read")
+    }
+    // These can have no parameters.
+    let alone = Given { values: [], now: given.now }
+    var checks = []
+    for (name, expr) in table.checks {
+        let binder = Binder(table, table.name, alone)
+        let code = binder.bind(expr)?.code
+        checks.push(Check { name: name, code: code, uses: binder.uses.copy() })
+    }
+    let constants = Binder(no_table(), "", alone)
+    var initials = []
+    for column in table.columns {
+        initials.push(match column.initial {
+            Some(expr) => Some(match constants.bind(expr) {
+                Ok(bound) => Ok(bound.code),
+                Err(why) => Err(why),
+            }),
+            None => None,
+        })
+    }
+    var keepers = []
+    for index in table.indexes {
+        keepers.push(Keeper(pages, table, index, alone)?)
+    }
+    var order = None
+    var key = []
+    var slots = list(0..table.columns.len())
+    if let Some(primary) = table.key() {
+        order = Some(Order { collations: list(primary.collations), descending: list(primary.descending) })
+        key = list(primary.columns)
+        slots = list(primary.columns)
+        for i in 0..table.columns.len() {
+            if !primary.columns.contains(i) {
+                slots.push(i)
+            }
+        }
+    }
+    Ok(Target {
+        table: table,
+        tree: Tree { pages: pages, root: table.root, order: order },
+        keepers: keepers,
+        checks: checks,
+        initials: initials,
+        slots: slots,
+        key: key,
+        format: int(pages.header()?.schema_format),
+        greatest: 0,
+        last: None,
+        changes: 0,
+        failed: None,
+        typed: false,
+    })
+}
+
+fn Keeper<F>.new(pages: Pages<F>, table: Table, index: Index, given: Given) -> Result<Keeper<F>, Str> {
+    let binder = Binder { with_time: false, with_rowid: false, as_written: true, ..Binder(table, table.name, given) }
+    var parts = []
+    var collations = []
+    var descending = []
+    for part in index.parts {
+        // Only a column has a collation of its own here.
+        let code = binder.bind(part.of)?.code
+        let natural = match code {
+            .Column(i) => table.columns[i].collation,
+            _ => Collation.Binary,
+        }
+        parts.push(code)
+        collations.push(part.collation.unwrap_or(natural))
+        descending.push(part.descending)
+    }
+    binder.with_rowid = true
+    let filter = match index.filter {
+        Some(expr) => Some(binder.bind(expr)?.code),
+        None => None,
+    }
+    var more = []
+    var key_places = []
+    match table.key() {
+        None => {
+            collations.push(.Binary)
+            descending.push(false)
+        }
+        Some(key) => {
+            for (i, column) in key.columns.iter().enumerate() {
+                let collation = key.collations[i]
+                let there = list(0..parts.len()).iter().find(fn(p) { parts[p] == .Column(column) && collations[p] == collation })
+                if there is None {
+                    more.push(column)
+                    collations.push(collation)
+                    // Those of a constraint were made before the order of the
+                    // table was known.
+                    descending.push(key.descending[i] && !index.name.starts_with("sqlite_autoindex_"))
+                }
+                key_places.push(there.unwrap_or(parts.len() + more.len() - 1))
+            }
+        }
+    }
+    Ok(Keeper {
+        name: index.name,
+        tree: Tree { pages: pages, root: index.root, order: Some(Order { collations: list(collations), descending }) },
+        parts: list(parts),
+        filter: filter,
+        unique: index.unique,
+        conflict: index.conflict,
+        more: more,
+        key_places: key_places,
+    })
+}
+
+/// `value` as it is written for a column with `affinity`: whole numbers take
+/// less room as integers. It is a number with a point again when it is read.
+fn stored(value: Value, affinity: Affinity) -> Value {
+    match value {
+        .Real(x) if affinity == .Real => match exact_int(x) {
+            Some(n) if n.abs() < 1 << 47 && !(n == 0 && 1.0 / x < 0.0) => .Integer(n),
+            _ => value,
+        },
+        _ => value,
+    }
+}
+
+/// The entry for `row`, or None if it has none.
+fn Keeper<F>.entry(self, row: Row) -> Result<Option<List<Value>>, Str> {
+    if let Some(filter) = self.filter {
+        if !filter.holds(row, false)? {
+            return Ok(None)
+        }
+    }
+    var values = []
+    for part in self.parts {
+        values.push(match part {
+            .Column(i) => stored(part.of(row)?, row.table.columns[i].affinity),
+            _ => part.of(row)?,
+        })
+    }
+    if row.table.has_rowid {
+        values.push(row.rowid())
+    } else {
+        for column in self.more {
+            values.push(stored(row.column(column)?, row.table.columns[column].affinity))
+        }
+    }
+    Ok(Some(values))
+}
+
+/// Add the entry of `row`, if it has one.
+fn Keeper<F>.add(self, row: Row, format: Int) -> Result<Nil, Str> {
+    let Some(entry) = self.entry(row)? else { return Ok(nil) }
+    self.add_entry(entry, format)
+}
+
+fn Keeper<F>.add_entry(self, entry: List<Value>, format: Int) -> Result<Nil, Str> {
+    let found = self.tree.find(.Key(list(entry)))?
+    if found.exact {
+        return damaged("the index {self.name} has an entry for a row that is not there")
+    }
+    self.tree.insert(found, rowid: 0, row_of(entry, format)?)
+}
+
+fn Keeper<F>.remove_entry(self, entry: List<Value>) -> Result<Nil, Str> {
+    let wanted = Wanted.Key(list(entry))
+    let found = self.tree.find(wanted)?
+    if !found.exact {
+        return damaged("the index {self.name} has no entry for a row")
+    }
+    self.tree.remove(found, wanted)
+}
+
+/// The row that has the same as `row` in this index, if there can only be
+/// one.
+fn Keeper<F>.same_as(self, row: Row) -> Result<Option<Wanted>, Str> {
+    if !self.unique {
+        return Ok(None)
+    }
+    let Some(entry) = self.entry(row)? else { return Ok(None) }
+    let key = entry[0..self.parts.len()]
+    // NULL is not the same as another NULL.
+    if key.iter().any(fn(value) { value.is_null() }) {
+        return Ok(None)
+    }
+    let found = self.tree.find(.Key(list(key)))?
+    if !found.exact {
+        return Ok(None)
+    }
+    let other = Record.parse(self.tree.cell_at(found)?, most: entry.len())?
+    if other.len() < entry.len() {
+        return damaged("an entry of the index {self.name} has too few values")
+    }
+    if row.table.has_rowid {
+        return match other.value(entry.len() - 1)? {
+            .Integer(n) => Ok(Some(.Rowid(n))),
+            _ => damaged("an entry of the index {self.name} has no rowid"),
+        }
+    }
+    var id = []
+    for place in self.key_places {
+        id.push(other.value(place)?)
+    }
+    Ok(Some(.Key(id)))
+}
+
+/// A row of the table with `values`, which is not in it yet.
+fn Target<F>.row(self, values: List<Value>, rowid: Int) -> Row {
+    Row { values: Some(list(values)), ..Row(self.table, only_rowid(rowid)) }
+}
+
+/// What says which row it is.
+fn Target<F>.id_of(self, values: List<Value>, rowid: Int) -> Wanted {
+    if self.table.has_rowid {
+        .Rowid(rowid)
+    } else {
+        .Key(self.key.iter().map(fn(column) { values[column] }).to_list())
+    }
+}
+
+/// What says which row `row`, one of the table's, is.
+pub fn Target<F>.id_in(self, row: Row) -> Result<Wanted, Str> {
+    if self.table.has_rowid {
+        return Ok(.Rowid(row.record.rowid()))
+    }
+    var key = []
+    for column in self.key {
+        key.push(row.column(column)?)
+    }
+    Ok(.Key(key))
+}
+
+fn is_same(a: Wanted, b: Wanted) -> Bool symmetric(a, b) {
+    match (a, b) {
+        (.Rowid(n), .Rowid(m)) => n == m,
+        (.Key(x), .Key(y)) => x.iter().zip(y).all(fn(both) { both.0.compare(both.1, .Binary) == 0 }),
+        _ => false,
+    }
+}
+
+/// The bytes of a row of the table with `values`.
+fn Target<F>.payload(self, values: List<Value>) -> Result<Bytes, Str> {
+    var all = []
+    for column in self.slots {
+        // The cell has the rowid already.
+        all.push(if self.table.rowid_column == Some(column) {
+            Value.Null
+        } else {
+            stored(values[column], self.table.columns[column].affinity)
+        })
+    }
+    row_of(all, self.format)
+}
+
+/// The row `id`, if it is there.
+fn Target<F>.load(self, id: Wanted) -> Result<Option<Old>, Str> {
+    let found = self.tree.find(id)?
+    if !found.exact {
+        return Ok(None)
+    }
+    let row = Row(self.table, Record.parse(self.tree.cell_at(found)?, most: self.slots.len())?)
+    var values = []
+    for i in 0..self.table.columns.len() {
+        values.push(row.column(i)?)
+    }
+    Ok(Some(Old { id, rowid: row.record.rowid(), values }))
+}
+
+/// A constraint failed, and `conflict` says what to do.
+fn Target<F>.fail<T>(self, conflict: Conflict, why: Str) -> Result<T, Str> {
+    self.failed = Some(conflict)
+    Err(why)
+}
+
+/// `values` as the columns take them; None if the row is to be left out.
+/// `over` is what the statement says to do about conflicts, and `changed`
+/// which columns it changes: like SQLite, nothing is checked that is only
+/// about others.
+fn Target<F>.checked(self, own values: List<Value>, rowid: Int, over: Option<Conflict>, changed: Option<List<Int>>) -> Result<Option<List<Value>>, Str> {
+    let is_changed = fn(i: Int) { changed.unwrap_or([i]).contains(i) }
+    var filled = []
+    for (i, column) in self.table.columns.iter().enumerate() {
+        if self.table.rowid_column == Some(i) {
+            continue
+        }
+        values[i] = values[i].with_affinity(column.affinity)
+        let Some(constraint) = column.not_null else { continue }
+        if !values[i].is_null() || !is_changed(i) {
+            continue
+        }
+        let conflict = over.unwrap_or(constraint)
+        if conflict == .Ignore {
+            return Ok(None)
+        }
+        let code = self.initials[i]
+        if conflict != .Replace || code is None {
+            return self.fail(if conflict == .Replace { .Abort } else { conflict }, self.null_in(i))
+        }
+        if let Some(found) = code {
+            values[i] = found?.of(Row(self.table, no_record()))?.with_affinity(column.affinity)
+            filled.push(i)
+        }
+    }
+    // What it is without a value can be NULL too.
+    for i in filled {
+        if values[i].is_null() {
+            return self.fail(.Abort, self.null_in(i))
+        }
+    }
+    let row = self.row(values, rowid)
+    self.typed = false
+    for check in self.checks {
+        if changed != None && !check.uses.iter().any(is_changed) {
+            continue
+        }
+        // SQLite only looks at the types when it needs them.
+        self.check_types(row)?
+        if !check.code.holds(row, true)? {
+            let conflict = over.unwrap_or(.Abort)
+            if conflict == .Ignore {
+                return Ok(None)
+            }
+            return self.fail(if conflict == .Replace { .Abort } else { conflict }, "CHECK constraint failed: {check.name}")
+        }
+    }
+    Ok(Some(values))
+}
+
+fn Target<F>.null_in(self, i: Int) -> Str {
+    "NOT NULL constraint failed: {self.table.name}.{self.table.columns[i].name}"
+}
+
+/// Fail if a STRICT table can't have what is in `row`, unless that was looked
+/// at already.
+fn Target<F>.check_types(self, row: Row) -> Result<Nil, Str> {
+    if self.table.strict && !self.typed {
+        for (i, column) in self.table.columns.iter().enumerate() {
+            if !takes(column.kind, row.column(i)?) {
+                return Err("cannot store such a value in the {column.kind} column {self.table.name}.{column.name}")
+            }
+        }
+    }
+    self.typed = true
+    Ok(nil)
+}
+
+/// Whether a column of the type `kind` in a STRICT table takes `value`.
+fn takes(kind: Str, value: Value) -> Bool {
+    match value {
+        .Null => true,
+        _ if same_name(kind, "ANY") => true,
+        .Integer(_) => same_name(kind, "INT") || same_name(kind, "INTEGER"),
+        .Real(_) => same_name(kind, "REAL"),
+        .Text(_) => same_name(kind, "TEXT"),
+        .Blob(_) => same_name(kind, "BLOB"),
+    }
+}
+
+/// The row that already has what a new `row` has in key `key`: -1 for the
+/// table's own, and else the number of an index. Unless it is `old`, the row
+/// that changes.
+fn Target<F>.rival(self, key: Int, row: Row, id: Wanted, old: Option<Wanted>) -> Result<Option<Wanted>, Str> {
+    let found = if key >= 0 {
+        self.keepers[key].same_as(row)?
+    } else if self.tree.find(id)?.exact {
+        Some(id)
+    } else {
+        None
+    }
+    if let (Some(a), Some(b)) = (found, old) {
+        // The table can take another key for the same: 'A' and 'a'.
+        if is_same(a, b) || key < 0 && self.tree.find(b)?.is_at(self.tree.find(a)?) {
+            return Ok(None)
+        }
+    }
+    Ok(found)
+}
+
+/// What to do about a conflict in key `key`.
+fn Target<F>.conflict_of(self, key: Int, over: Option<Conflict>) -> Conflict {
+    if let Some(conflict) = over {
+        return conflict
+    }
+    if key >= 0 {
+        return self.keepers[key].conflict.unwrap_or(.Abort)
+    }
+    match self.table.keys.iter().find(fn(k) { k.0.primary }) {
+        Some((primary, _)) if !self.table.has_rowid || self.table.rowid_column != None => primary.conflict.unwrap_or(.Abort),
+        _ => .Abort,
+    }
+}
+
+/// The columns or parts of key `key`, for an error.
+fn Target<F>.key_name(self, key: Int) -> Str {
+    if key >= 0 {
+        return "index {self.keepers[key].name} of {self.table.name}"
+    }
+    match self.table.rowid_column {
+        Some(i) => "{self.table.name}.{self.table.columns[i].name}",
+        None if self.table.has_rowid => "{self.table.name}.rowid",
+        None => self.key.iter().map(fn(i) { "{self.table.name}.{self.table.columns[i].name}" }).to_list().join(", "),
+    }
+}
+
+/// All the table's keys, in the order they are looked at: the rowid, and then
+/// from the newest index to the oldest, but those of an ON CONFLICT REPLACE
+/// at the end. That matters if one says to fail and
+/// another to leave the row out.
+fn Target<F>.all_keys(self) -> List<Int> {
+    let count = self.keepers.len()
+    var made = list(0..count).iter().map(fn(i) { count - 1 - i }).to_list()
+    // The primary key of a table without rowids is an index like the others.
+    let primary = self.table.keys.iter().find(fn(k) { k.0.primary })
+    let at = match primary {
+        Some((_, number)) if !self.table.has_rowid => count - self.table.keys.iter().filter(fn(k) { k.1 < number }).count(),
+        _ => 0,
+    }
+    made.insert(at, -1)
+    let is_last = fn(key: Int) { self.conflict_of(key, None) == .Replace && (key >= 0 || !self.table.has_rowid) }
+    var all = made.iter().filter(fn(key) { !is_last(key) }).to_list()
+    for key in made {
+        if is_last(key) {
+            all.push(key)
+        }
+    }
+    all
+}
+
+/// Make room for the new row `row`, as each constraint says. Gives false if
+/// it is to be left out. `old` is the row that changes, if one does.
+fn Target<F>.settle(self, row: Row, id: Wanted, old: Option<Wanted>, over: Option<Conflict>, rescues: List<Rescue>) -> Result<Bool, Str> {
+    var later = []
+    // First what there is something else to do about, in that order; then
+    // those that can leave the row out or fail, before any row goes.
+    let rescue_of = fn(key: Int) { rescues.iter().find(fn(r) { r.keys.contains(key) }) }
+    var turns = []
+    for rescue in rescues {
+        for key in rescue.keys {
+            if !turns.contains(key) {
+                turns.push(key)
+            }
+        }
+    }
+    for key in self.all_keys() {
+        if rescue_of(key) is None {
+            turns.push(key)
+        }
+    }
+    for key in turns {
+        let conflict = self.conflict_of(key, over)
+        let rescue = rescue_of(key)
+        if key >= 0 || !self.table.has_rowid {
+            self.check_types(row)?
+        }
+        if conflict == .Replace && rescue is None {
+            later.push(key)
+            continue
+        }
+        let Some(rival) = self.rival(key, row, id, old)? else { continue }
+        if let Some(found) = rescue {
+            if let Some(setter) = found.setter {
+                self.check_types(row)?
+                var other = list(row.values.unwrap_or([]))
+                other.push(row.rowid())
+                self.update(rival, setter, over: Some(.Abort), other)?
+            }
+            return Ok(false)
+        }
+        if conflict == .Ignore {
+            return Ok(false)
+        }
+        return self.fail(conflict, "UNIQUE constraint failed: {self.key_name(key)}")
+    }
+    self.check_types(row)?
+    for key in later {
+        if let Some(rival) = self.rival(key, row, id, old)? {
+            let _ = self.remove(rival)?
+        }
+    }
+    Ok(true)
+}
+
+/// The rowid of a row that does not say which.
+fn Target<F>.next_rowid(self) -> Result<Int, Str> {
+    let there = self.tree.greatest()?
+    let greatest = if self.table.counted {
+        max(there.unwrap_or(0), self.greatest)
+    } else {
+        there.unwrap_or(0)
+    }
+    if greatest < MOST {
+        return Ok(greatest + 1)
+    }
+    if !self.table.counted {
+        // Any that is free.
+        var seed = self.changes + self.tree.pages.version * 7919 + 1
+        for _ in 0..100 {
+            seed = (seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) & MOST
+            let n = max(1, seed >> 1)
+            if !self.tree.find(.Rowid(n))?.exact {
+                return Ok(n)
+            }
+        }
+    }
+    Err("the table {self.table.name} is full: it has the greatest rowid there is")
+}
+
+/// Add a row with `values`, one for each column. `given` is its rowid, if
+/// the statement says it.
+pub fn Target<F>.insert(self, own values: List<Value>, given: Option<Int>, over: Option<Conflict>, rescues: List<Rescue>) -> Result<Nil, Str> {
+    let rowid = match given {
+        Some(n) => n,
+        None if self.table.has_rowid => self.next_rowid()?,
+        None => 0,
+    }
+    if let Some(i) = self.table.rowid_column {
+        values[i] = .Integer(rowid)
+    }
+    // What a table counts, it counts also if the row is left out.
+    if self.table.counted {
+        self.greatest = max(self.greatest, rowid)
+    }
+    let Some(new) = self.checked(values, rowid, over, None)? else { return Ok(nil) }
+    let row = self.row(new, rowid)
+    let id = self.id_of(new, rowid)
+    if !self.settle(row, id, None, over, rescues)? {
+        return Ok(nil)
+    }
+    self.tree.insert(self.tree.find(id)?, rowid, self.payload(new)?)?
+    for keeper in self.keepers {
+        keeper.add(row, self.format)?
+    }
+    if self.table.has_rowid {
+        self.last = Some(rowid)
+    }
+    self.changes += 1
+    Ok(nil)
+}
+
+/// What a rowid given as `value` is.
+pub fn rowid_of(value: Value) -> Result<Int, Str> {
+    match value.with_affinity(.Integer) {
+        .Integer(n) => Ok(n),
+        _ => Err("datatype mismatch: a rowid is an integer"),
+    }
+}
+
+/// Change the row `id` as `setter` says, unless it is gone. `other` is the
+/// row that an INSERT could not add.
+pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Conflict>, other: List<Value>) -> Result<Nil, Str> {
+    let Some(old) = self.load(given)? else { return Ok(nil) }
+    // It can be written in another way: 'A' for 'a'.
+    let id = self.id_of(old.values, old.rowid)
+    let before = Row { other: list(other), ..self.row(old.values, old.rowid) }
+    if let Some(filter) = setter.filter {
+        if !filter.holds(before, false)? {
+            return Ok(nil)
+        }
+    }
+    var values = list(old.values)
+    var rowid = old.rowid
+    for (column, code) in setter.sets {
+        let value = code.of(before)?
+        if column == values.len() {
+            rowid = rowid_of(value)?
+        } else {
+            values[column] = value
+        }
+    }
+    if let Some(i) = self.table.rowid_column {
+        values[i] = .Integer(rowid)
+    }
+    let Some(new) = self.checked(values, rowid, over, Some(setter.sets.iter().map(fn(set) { set.0 }).to_list()))? else { return Ok(nil) }
+    let row = self.row(new, rowid)
+    let new_id = self.id_of(new, rowid)
+    if !self.settle(row, new_id, Some(id), over, [])? {
+        return Ok(nil)
+    }
+    for keeper in self.keepers {
+        let was = keeper.entry(before)?
+        let becomes = keeper.entry(row)?
+        if was == becomes {
+            continue
+        }
+        if let Some(entry) = was {
+            keeper.remove_entry(entry)?
+        }
+        if let Some(entry) = becomes {
+            keeper.add_entry(entry, self.format)?
+        }
+    }
+    let place = self.tree.find(id)?
+    if place.is_at(self.tree.find(new_id)?) {
+        self.tree.replace(place, rowid, self.payload(new)?)?
+    } else {
+        self.tree.remove(place, id)?
+        self.tree.insert(self.tree.find(new_id)?, rowid, self.payload(new)?)?
+    }
+    self.changes += 1
+    Ok(nil)
+}
+
+/// Remove the row `id`, if it is there.
+fn Target<F>.remove(self, id: Wanted) -> Result<Bool, Str> {
+    let Some(old) = self.load(id)? else { return Ok(false) }
+    let row = self.row(old.values, old.rowid)
+    for keeper in self.keepers {
+        if let Some(entry) = keeper.entry(row)? {
+            keeper.remove_entry(entry)?
+        }
+    }
+    self.tree.remove(self.tree.find(id)?, id)?
+    Ok(true)
+}
+
+/// Remove the row `id` for a DELETE.
+pub fn Target<F>.delete(self, id: Wanted) -> Result<Nil, Str> {
+    if self.remove(id)? {
+        self.changes += 1
+    }
+    Ok(nil)
+}
+
+/// Remove all rows.
+pub fn Target<F>.delete_all(self) -> Result<Nil, Str> {
+    self.changes += self.tree.clear()?
+    for keeper in self.keepers {
+        let _ = keeper.tree.clear()?
+    }
+    Ok(nil)
+}
+
+/// The row of `sqlite_sequence`, which this is, about the table `name`, and the
+/// greatest rowid it had.
+pub fn Target<F>.count_of(self, name: Str) -> Result<Option<(Wanted, Int)>, Str> {
+    let rows = Cursor.open(self.tree.pages, self.tree.root, true)?
+    while let Some(cell) = rows.next()? {
+        let row = Row(self.table, Record.parse(cell, most: 2)?)
+        if row.column(0)? == .Text(name) {
+            return Ok(Some((.Rowid(cell.rowid), row.column(1)?.as_int())))
+        }
+    }
+    Ok(None)
+}
+
+/// Add an entry for each row to index `i`, which is new.
+pub fn Target<F>.fill_index(self, i: Int, row: Row) -> Result<Nil, Str> {
+    let keeper = self.keepers[i]
+    if keeper.same_as(row)? is Some(_) {
+        return Err("UNIQUE constraint failed: {self.key_name(i)}")
+    }
+    keeper.add(row, self.format)
+}
+
+/// Whether each of `parts`, which compare as `collations` say, is one of
+/// `wanted` and the other way around, and there are as many. A wanted one that does not say how it
+/// compares can be any.
+fn Target<F>.fits(self, wanted: List<(Code, Option<Collation>)>, parts: List<Code>, collations: List<Collation>) -> Bool {
+    // SQLite never finds the rowid in an index here.
+    let rowid = match self.table.rowid_column {
+        Some(i) => Code.Column(i),
+        None => Code.Rowid,
+    }
+    let is_one = fn(w: (Code, Option<Collation>), i: Int) { w.0 != rowid && w.0 == parts[i] && w.1.unwrap_or(collations[i]) == collations[i] }
+    let places = list(0..parts.len())
+    wanted.len() == parts.len() && places.iter().all(fn(i) { wanted.iter().any(fn(w) { is_one(w, i) }) }) &&
+        wanted.iter().all(fn(w) { places.iter().any(fn(i) { is_one(w, i) }) })
+}
+
+/// The keys that ON CONFLICT with `target` is about: all for None, and else
+/// the first that fits. `filter` is its WHERE.
+pub fn Target<F>.keys_for(self, target: Option<List<(Code, Option<Collation>)>>, filter: Option<Code>) -> Result<List<Int>, Str> {
+    let Some(wanted) = target else {
+        return Ok(self.all_keys().iter().filter(fn(i) { i < 0 || self.keepers[i].unique }).to_list())
+    }
+    let is_rowid = match if wanted.len() == 1 { wanted.first() } else { None } {
+        Some((.Column(i), None)) => self.table.rowid_column == Some(i),
+        Some((.Rowid, None)) => true,
+        _ => false,
+    }
+    if is_rowid {
+        return Ok([-1])
+    }
+    for i in self.all_keys() {
+        let fits = if i < 0 {
+            match self.tree.order {
+                Some(order) => self.fits(wanted, self.key.iter().map(fn(column) -> Code { .Column(column) }).to_list(), order.collations),
+                None => false,
+            }
+        } else {
+            let keeper = self.keepers[i]
+            let collations = match keeper.tree.order {
+                Some(order) => order.collations,
+                None => [],
+            }
+            keeper.unique && (keeper.filter is None || keeper.filter == filter) && self.fits(wanted, keeper.parts, collations)
+        }
+        if fits {
+            return Ok([i])
+        }
+    }
+    Err("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
+}
+
+/// Whether SQLite would copy the rows of `source` with their rowids if all
+/// of them are added to this table, instead of giving them new ones. It does
+/// if this one is empty and both are alike.
+pub fn Target<F>.takes_rowids_of(self, source: Target<F>) -> Result<Bool, Str> {
+    let (table, other) = (self.table, source.table)
+    let with_rowids = fn(t: Table) { t.has_rowid && t.rowid_column is None }
+    if !with_rowids(table) || !with_rowids(other) || table.root == other.root {
+        return Ok(false)
+    }
+    if self.keepers.len() == 0 || table.columns.len() != other.columns.len() || table.strict && !other.strict {
+        return Ok(false)
+    }
+    for (i, a) in table.columns.iter().enumerate() {
+        let b = other.columns[i]
+        let alike = a.affinity == b.affinity && a.collation == b.collation && (a.not_null is None || b.not_null != None) &&
+            (i == 0 || a.written == b.written) && (!table.strict || same_name(a.kind, "ANY") || a.affinity != .Blob || !same_name(b.kind, "ANY"))
+        if !alike {
+            return Ok(false)
+        }
+    }
+    let has_like = fn(keeper: Keeper<F>) { source.keepers.iter().any(fn(k) { k.is_like(keeper) }) }
+    let checks = self.checks.iter().zip(source.checks).all(fn(both) { both.0.code == both.1.code }) &&
+        !self.checks.iter().any(fn(check) { check.uses.contains(table.columns.len()) })
+    let alike = self.keepers.iter().all(has_like) && (self.checks.len() == 0 || checks && self.checks.len() == source.checks.len())
+    Ok(alike && self.tree.greatest()? is None)
+}
+
+/// Whether it has the same entries for the same rows, in the same order.
+fn Keeper<F>.is_like(self, other: Keeper<F>) -> Bool {
+    let same_order = match (self.tree.order, other.tree.order) {
+        (Some(a), Some(b)) => a.collations == b.collations && a.descending == b.descending,
+        _ => false,
+    }
+    same_order && self.unique == other.unique && self.conflict == other.conflict && self.parts == other.parts &&
+        self.filter == other.filter
+}

@@ -1,0 +1,225 @@
+// The rollback journal: what the pages that a transaction changes had
+// before. It is durable before the database changes, and emptied when all
+// changes are durable. So after a crash at any moment, either the journal
+// has all it takes to go back, or the transaction is done. SQLite's own
+// format, so that it can finish what this was cut off in, and the other way
+// around.
+use @/file/{File, Queue, read_all}
+
+/// The start of a part of the journal. A transaction has more than one part
+/// if it changed the database before its end.
+record Start be {
+    magic: Bytes at 0..8
+    /// How many pages follow. All to the end if it is the greatest there is.
+    count: U32 at 8
+    /// Where the sums of the pages begin.
+    nonce: U32 at 12
+    /// How many pages the database had.
+    pages: U32 at 16
+    /// Each part starts at a multiple of this, and its first page is this
+    /// far from there.
+    sector: U32 at 20
+    page_size: U32 at 24
+}
+
+let MAGIC = bytes([u8(0xd9), 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+let ALL = 0xffff_ffff
+
+/// The largest sector of the disks there are: what a disk loses when the
+/// power fails while it writes the start is in the same one.
+let SECTOR = 4096
+
+/// The number of the page that nothing uses: SQLite locks bytes of it.
+pub fn lock_page(size: Int) -> Int {
+    0x4000_0000 / size + 1
+}
+
+/// The sum that comes after a page's bytes, to tell whether all of it was
+/// written.
+fn sum_of(nonce: U32, data: Bytes) -> U32 {
+    var sum = nonce
+    var at = data.len() - 200
+    while at > 0 {
+        sum = sum.wrapping_add(u32(data[at]))
+        at -= 200
+    }
+    sum
+}
+
+/// The journal of the transaction under way.
+pub class Journal<F: File> {
+    file: F,
+    queue: Queue<F>,
+    page_size: Int,
+    /// Where in it each page's bytes are.
+    var places: Map<Int, Int>,
+    /// Where the last part starts, how many pages it has, and where the
+    /// next page goes.
+    var start: Int,
+    var count: Int,
+    var end: Int,
+    var nonce: U32,
+}
+
+pub fn Journal<F>.new(file: F, page_size: Int) -> Journal<F> {
+    Journal { file, queue: Queue(file), page_size, places: Map(), start: 0, count: 0, end: 0, nonce: 0 }
+}
+
+/// Whether it has page `number`.
+pub fn Journal<F>.has(self, number: Int) -> Bool {
+    self.places.contains_key(number)
+}
+
+/// Page `number` as it was, which it has.
+pub fn Journal<F>.page(self, number: Int) -> Result<Bytes, Str> {
+    read_all(self.file, at: self.places[number], count: self.page_size)
+}
+
+/// Begin a part, for a database that had `pages` pages. `seed` should be
+/// another number for each transaction.
+pub fn Journal<F>.begin(self, pages: Int, seed: Int) -> Result<Nil, Str> {
+    if self.end == 0 && self.file.size()? > 0 {
+        self.file.set_size(0)?
+    }
+    self.start = (self.end + SECTOR - 1) / SECTOR * SECTOR
+    self.count = 0
+    self.nonce = u32(seed.wrapping_mul(0x9e37_79b9) & ALL)
+    var first = bytes(SECTOR)
+    let start = Start {
+        magic: bytes(MAGIC),
+        count: 0,
+        nonce: self.nonce,
+        pages: u32(pages),
+        sector: u32(SECTOR),
+        page_size: u32(self.page_size),
+    }
+    start.write_to(first, 0)
+    self.end = self.start + SECTOR
+    self.file.set_size(self.end)?
+    self.queue.write(self.start, first)
+}
+
+/// Make room for `count` pages, before they are added.
+pub fn Journal<F>.make_room(self, count: Int) -> Result<Nil, Str> {
+    self.file.set_size(self.end + count * (self.page_size + 8))
+}
+
+/// Add page `number`, which has the bytes `data`.
+pub fn Journal<F>.add(self, number: Int, data: Bytes) -> Result<Nil, Str> {
+    var entry = bytes(4)
+    entry.set_be(0, u32(number))
+    entry.push_bytes(data)
+    entry.push_bytes(bytes(4))
+    entry.set_be(4 + data.len(), sum_of(self.nonce, data))
+    self.queue.write(self.end, entry)?
+    self.places.insert(number, self.end + 4)
+    self.end += entry.len()
+    self.count += 1
+    Ok(nil)
+}
+
+/// Make the part durable: first its pages, and then how many there are, so
+/// that it never has more than it says.
+pub fn Journal<F>.seal(self) -> Result<Nil, Str> {
+    self.queue.send()?
+    self.file.flush()?
+    var count = bytes(4)
+    count.set_be(0, u32(self.count))
+    self.file.write(at: self.start + 8, count)?
+    self.file.flush()
+}
+
+/// Empty it: the transaction is done.
+pub fn Journal<F>.finish(self) -> Result<Nil, Str> {
+    self.forget()
+    self.file.set_size(0)?
+    self.file.flush()
+}
+
+/// Begin again, whatever the file has.
+pub fn Journal<F>.forget(self) -> Nil {
+    self.places.clear()
+    self.queue.data = bytes(0)
+    self.end = 0
+}
+
+/// Take back what a transaction that did not end changed in `file`, if
+/// `journal` has one.
+pub fn recover<F: File>(file: F, journal: F) -> Result<Nil, Str> {
+    let size = journal.size()?
+    // SQLite can also end a transaction with zeros at the start.
+    if size == 0 || read_all(journal, at: 0, count: 1)?[0] == 0 {
+        return Ok(nil)
+    }
+    // Then it is of another database, which was in the same place.
+    if file.size()? == 0 {
+        journal.set_size(0)?
+        return journal.flush()
+    }
+    if size >= 8 && read_all(journal, at: size - 8, count: 8)? == MAGIC {
+        return Err("the journal is of a change to more than one database: only SQLite can finish it")
+    }
+    var at = 0
+    var next = start_at(journal, at, size)?
+    let Some(first) = next else {
+        journal.set_size(0)?
+        return journal.flush()
+    }
+    file.set_size(int(first.pages) * int(first.page_size))?
+    let sector = int(first.sector)
+    while let Some(start) = next {
+        // Only the first part counts for what all have in common.
+        let part = Start { count: start.count, nonce: start.nonce, ..first }
+        let end = take_back(file, journal, part, at: at + sector, size)?
+        next = None
+        if let Some(after) = end {
+            at = (after + sector - 1) / sector * sector
+            next = start_at(journal, at, size)?
+        }
+    }
+    file.flush()?
+    journal.set_size(0)?
+    journal.flush()
+}
+
+/// The start of a part at byte `at` of a journal of `size` bytes, if there
+/// is one.
+fn start_at<F: File>(journal: F, at: Int, size: Int) -> Result<Option<Start>, Str> {
+    if at + 28 > size {
+        return Ok(None)
+    }
+    let start = Start.from_bytes(read_all(journal, at: at, count: 28)?, 0)?
+    let is_size = fn(n: U32, least: Int) { int(n) >= least && int(n) <= 65536 && n & n - 1 == 0 }
+    if at == 0 && start.magic == MAGIC && start.page_size == 0 {
+        return Err("the journal is of an SQLite before 3.5.8: only SQLite can finish it")
+    }
+    let fits = start.magic == MAGIC && is_size(start.sector, 32) && is_size(start.page_size, 512)
+    Ok(if fits && at + int(start.sector) <= size { Some(start) } else { None })
+}
+
+/// Write the pages of the part that starts with `start` back to `file`. They
+/// are from byte `at` of the journal on. Gives where they end, or None if
+/// not all of them are there: then nothing after it was used.
+fn take_back<F: File>(file: F, journal: F, start: Start, at: Int, size: Int) -> Result<Option<Int>, Str> {
+    let page_size = int(start.page_size)
+    var place = at
+    var left = if int(start.count) == ALL { (size - at) / (page_size + 8) } else { int(start.count) }
+    while left > 0 {
+        if place + page_size + 8 > size {
+            return Ok(None)
+        }
+        let number = int(read_all(journal, at: place, count: 4)?.u32_be(0))
+        let data = read_all(journal, at: place + 4, count: page_size)?
+        let sum = read_all(journal, at: place + 4 + page_size, count: 4)?.u32_be(0)
+        let there = number <= int(start.pages)
+        if number == 0 || number == lock_page(page_size) || there && sum != sum_of(start.nonce, data) {
+            return Ok(None)
+        }
+        if there {
+            file.write(at: (number - 1) * page_size, data)?
+        }
+        place += page_size + 8
+        left -= 1
+    }
+    Ok(Some(place))
+}

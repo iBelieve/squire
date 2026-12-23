@@ -1,0 +1,342 @@
+// The grammar of the statements that change a database, and of
+// transactions.
+use @/parser/{Expr, Parser, Select, in_main}
+use @/schema/{Conflict, Index, Part, Table, read_index, read_table}
+use @/value/same_name
+
+pub enum Statement {
+    Select(Select),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
+    /// `sql` is the statement as the database keeps it.
+    /// `refused` is why it can't be made, if there is not one like it yet.
+    CreateTable { table: Table, unless_exists: Bool, sql: Str, refused: Option<Str> },
+    CreateIndex { index: Index, on: Str, unless_exists: Bool, sql: Str, refused: Option<Str> },
+    /// Whether it is a table, and not an index.
+    /// There is no name if it is of a database that isn't there, which is
+    /// fine with IF EXISTS.
+    Drop { table: Bool, name: Option<Str>, if_exists: Bool },
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(Str),
+    Release(Str),
+    /// ROLLBACK TO.
+    GoBack(Str),
+}
+
+/// Where the rows of an INSERT come from.
+pub enum Rows {
+    Values(List<List<Expr>>),
+    Select(Select),
+    Default,
+}
+
+pub record Insert {
+    table: Str,
+    alias: Str,
+    /// What the statement says to do about conflicts.
+    conflict: Option<Conflict>,
+    columns: Option<List<Str>>,
+    rows: Rows,
+    upserts: List<Upsert>,
+}
+
+/// ON CONFLICT .. DO of an INSERT.
+pub record Upsert {
+    /// The key it is about, or None for any.
+    target: Option<List<Part>>,
+    filter: Option<Expr>,
+    /// None for DO NOTHING.
+    update: Option<Change>,
+}
+
+/// SET and WHERE: the columns, and what each becomes.
+pub record Change {
+    sets: List<(Str, Expr)>,
+    filter: Option<Expr>,
+}
+
+pub record Update {
+    table: Str,
+    alias: Str,
+    conflict: Option<Conflict>,
+    change: Change,
+}
+
+pub record Delete {
+    table: Str,
+    alias: Str,
+    filter: Option<Expr>,
+}
+
+/// The statement that comes next, up to a semicolon or the end.
+pub fn Parser.statement(self) -> Result<Statement, Str> {
+    self.parameters = 0
+    self.timed = false
+    self.refused = None
+    let read = self.any_statement()?
+    match (read, self.refused) {
+        (.CreateTable { .. } | .CreateIndex { .. }, _) | (_, None) => Ok(read),
+        (_, Some(why)) => Err(why),
+    }
+}
+
+fn Parser.any_statement(self) -> Result<Statement, Str> {
+    let start = self.peek()
+    if start == .Word("SELECT") {
+        return Ok(.Select(self.select()?))
+    }
+    self.advance()
+    match start {
+        .Word("INSERT") => {
+            let conflict = self.or_conflict()?
+            Ok(.Insert(self.insert(conflict)?))
+        }
+        .Word("REPLACE") => Ok(.Insert(self.insert(Some(.Replace))?)),
+        .Word("UPDATE") => Ok(.Update(self.update()?)),
+        .Word("DELETE") => Ok(.Delete(self.delete()?)),
+        .Word("CREATE") => self.create(),
+        .Word("DROP") => {
+            let table = self.word("TABLE")
+            if !table {
+                self.expect_word("INDEX")?
+            }
+            let if_exists = self.word("IF")
+            if if_exists {
+                self.expect_word("EXISTS")?
+            }
+            let (database, name) = self.qualified()?
+            if if_exists && !same_name(database, "main") {
+                return Ok(.Drop { table, name: None, if_exists })
+            }
+            Ok(.Drop { table, name: Some(in_main(database, name)?), if_exists })
+        }
+        .Word("BEGIN") => {
+            // When it locks the database does not matter: there is only one
+            // program with it.
+            if !self.word("DEFERRED") && !self.word("IMMEDIATE") {
+                let _ = self.word("EXCLUSIVE")
+            }
+            self.transaction()?
+            Ok(.Begin)
+        }
+        .Word("COMMIT" | "END") => {
+            self.transaction()?
+            Ok(.Commit)
+        }
+        .Word("ROLLBACK") => {
+            self.transaction()?
+            if !self.word("TO") {
+                return Ok(.Rollback)
+            }
+            Ok(.GoBack(self.savepoint()?))
+        }
+        .Word("SAVEPOINT") => Ok(.Savepoint(self.name()?)),
+        .Word("RELEASE") => Ok(.Release(self.savepoint()?)),
+        .Word(word) => Err("{word} is not supported yet"),
+        _ => {
+            self.at -= 1
+            self.wrong()
+        }
+    }
+}
+
+/// Read TRANSACTION, which means nothing, and a name after it.
+fn Parser.transaction(self) -> Result<Nil, Str> {
+    if self.word("TRANSACTION") {
+        match self.peek() {
+            .Word("TO") | .Sign(_) | .End => {}
+            _ => { let _ = self.name()? }
+        }
+    }
+    Ok(nil)
+}
+
+/// The name of a savepoint, which can have the word SAVEPOINT before it.
+fn Parser.savepoint(self) -> Result<Str, Str> {
+    let _ = self.word("SAVEPOINT")
+    self.name()
+}
+
+/// Read OR and what to do about conflicts, if it is there.
+fn Parser.or_conflict(self) -> Result<Option<Conflict>, Str> {
+    if self.word("OR") { Ok(Some(self.conflict()?)) } else { Ok(None) }
+}
+
+fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
+    self.expect_word("INTO")?
+    let table = self.name_in_main()?
+    let alias = if self.word("AS") { self.name()? } else { table }
+    var columns = None
+    if self.sign("(") {
+        columns = Some(self.names()?)
+    }
+    let rows: Rows = if self.word("DEFAULT") {
+        self.expect_word("VALUES")?
+        .Default
+    } else if self.word("VALUES") {
+        var all: List<List<Expr>> = []
+        while true {
+            self.expect_sign("(")?
+            let row = self.list()?
+            if row.len() == 0 {
+                self.at -= 1
+                return self.wrong()
+            }
+            if all.len() > 0 && row.len() != all[0].len() {
+                return Err("all VALUES must have the same number of terms")
+            }
+            all.push(row)
+            if !self.sign(",") {
+                break
+            }
+        }
+        .Values(all)
+    } else {
+        let select = self.select()?
+        // SQLite takes this for a join.
+        let is_open = select.table != None && select.filter is None && select.order.len() == 0 && select.limit is None
+        if is_open && self.peek() == .Word("ON") {
+            return self.wrong()
+        }
+        .Select(select)
+    }
+    var upserts: List<Upsert> = []
+    while !(rows is .Default) && self.word("ON") {
+        if upserts.len() > 0 && upserts[upserts.len() - 1].target is None {
+            return Err("only the last ON CONFLICT can be without a key")
+        }
+        upserts.push(self.upsert()?)
+    }
+    self.no_returning()?
+    Ok(Insert { table, alias, conflict, columns, rows, upserts })
+}
+
+fn Parser.no_returning(self) -> Result<Nil, Str> {
+    if self.word("RETURNING") { Err("RETURNING is not supported yet") } else { Ok(nil) }
+}
+
+/// Names of columns, up to the parenthesis after them.
+fn Parser.names(self) -> Result<List<Str>, Str> {
+    var names = [self.name()?]
+    while self.sign(",") {
+        names.push(self.name()?)
+    }
+    self.expect_sign(")")?
+    Ok(names)
+}
+
+fn Parser.upsert(self) -> Result<Upsert, Str> {
+    self.expect_word("CONFLICT")?
+    let target = if self.sign("(") { Some(self.parts(text_names: false)?) } else { None }
+    let filter = if target is Some(_) && self.word("WHERE") { Some(self.expr()?) } else { None }
+    self.expect_word("DO")?
+    if self.word("NOTHING") {
+        return Ok(Upsert { target, filter, update: None })
+    }
+    self.expect_word("UPDATE")?
+    Ok(Upsert { target, filter, update: Some(self.change()?) })
+}
+
+/// Read SET, and WHERE if it is there.
+fn Parser.change(self) -> Result<Change, Str> {
+    self.expect_word("SET")?
+    var sets = []
+    while true {
+        if self.peek() == .Sign("(") {
+            for set in self.several()? {
+                sets.push(set)
+            }
+        } else {
+            let name = self.name()?
+            self.expect_sign("=")?
+            sets.push((name, self.expr()?))
+        }
+        if !self.sign(",") {
+            break
+        }
+    }
+    if self.peek() == .Word("FROM") {
+        return Err("UPDATE with FROM is not supported yet")
+    }
+    let filter = if self.word("WHERE") { Some(self.expr()?) } else { None }
+    Ok(Change { sets, filter })
+}
+
+/// Read `(a, b) = (1, 2)`.
+fn Parser.several(self) -> Result<List<(Str, Expr)>, Str> {
+    self.advance()
+    let names = self.names()?
+    self.expect_sign("=")?
+    if names.len() == 1 {
+        return Ok([(names[0], self.expr()?)])
+    }
+    self.expect_sign("(")?
+    if self.peek() == .Word("SELECT") {
+        return Err("SET to what a SELECT gives is not supported yet")
+    }
+    let exprs = self.list()?
+    if exprs.len() != names.len() {
+        return Err("{names.len()} columns assigned {exprs.len()} values")
+    }
+    Ok(names.iter().zip(exprs).to_list())
+}
+
+/// The table that a statement changes, and the name it has for it.
+fn Parser.changed_table(self) -> Result<(Str, Str), Str> {
+    let table = self.name_in_main()?
+    let alias = if self.word("AS") { self.name()? } else { table }
+    self.not_indexed()?
+    Ok((table, alias))
+}
+
+fn Parser.update(self) -> Result<Update, Str> {
+    let conflict = self.or_conflict()?
+    let (table, alias) = self.changed_table()?
+    let change = self.change()?
+    self.no_returning()?
+    Ok(Update { table, alias, conflict, change })
+}
+
+fn Parser.delete(self) -> Result<Delete, Str> {
+    self.expect_word("FROM")?
+    let (table, alias) = self.changed_table()?
+    let filter = if self.word("WHERE") { Some(self.expr()?) } else { None }
+    self.no_returning()?
+    Ok(Delete { table, alias, filter })
+}
+
+fn Parser.create(self) -> Result<Statement, Str> {
+    let unique = self.word("UNIQUE")
+    let table = !unique && self.word("TABLE")
+    if !table && !self.word("INDEX") {
+        return match self.peek() {
+            .Word(word) if !unique => Err("CREATE {word} is not supported yet"),
+            _ => self.wrong(),
+        }
+    }
+    let unless_exists = self.word("IF")
+    if unless_exists {
+        self.expect_word("NOT")?
+        self.expect_word("EXISTS")?
+    }
+    if self.ahead(1) == .Sign(".") {
+        let _ = self.name_in_main()?
+        self.at -= 1
+    }
+    let first = self.at
+    let name = self.name()?
+    if table {
+        if self.peek() == .Word("AS") {
+            return Err("CREATE TABLE AS SELECT is not supported yet")
+        }
+        let read = read_table(self, name, root: 0, new: true)?
+        let sql = "CREATE TABLE {self.text_between(first: first, end: self.at)}"
+        return Ok(.CreateTable { table: read, unless_exists, sql, refused: self.refused })
+    }
+    let (on, index) = read_index(self, name, root: 0, unique)?
+    let sql = "CREATE{if unique { " UNIQUE" } else { "" }} INDEX {self.text_to_next(first)}"
+    Ok(.CreateIndex { index, on, unless_exists, sql, refused: self.refused })
+}

@@ -1,42 +1,152 @@
-// A database, and the queries it answers.
-use @/file/{File, Pages}
-use @/parser/parse_select
-use @/query/{Query, Rows}
-use @/schema/{Table, find_table, no_table}
-use @/value/{Value, lower}
+// A database, the queries it answers and the statements that change it.
+use @/bind/Given
+use @/change/{run_delete, run_insert, run_update}
+use @/create/{SEQUENCE, create_index, create_table, drop_thing}
+use @/file/{File, Memory}
+use @/pages/Pages
+use @/parser/Parser
+use @/query/{Query, Rows, Turn}
+use @/schema/{Conflict, Table, Thing, find_table, no_table, things}
+use @/statements/{Insert, Statement}
+use @/value/{Value, lower, real}
+use @/write/{Setter, Target}
 
 /// The most tables whose columns are kept.
 let KEPT = 100
 
-/// A database, to read it.
+/// A database.
 pub class Database<F: File> {
     file: F,
+    journal: F,
     var pages: Pages<F>,
-    /// The tables that queries used, by their names in lower case.
+    /// All there is in it, and the tables that statements used, by their
+    /// names in lower case.
+    var things: Option<List<Thing>>,
     var tables: Map<Str, Table>,
+    /// Whether BEGIN or SAVEPOINT began a transaction, and whether it was
+    /// the latter: then it ends with that savepoint.
+    var active: Bool,
+    var by_savepoint: Bool,
+    turn: Turn,
+    /// The rowid of the row that was added last; 0 before there is one.
+    var last_rowid: Int,
 }
 
-/// The database in `file`, or why it cannot be read.
-pub fn Database<F>.open(file: F) -> Result<Database<F>, Str> {
-    Ok(Database { file: file, pages: Pages.open(file)?, tables: Map() })
+/// The database in `file`, or why it cannot be read. `journal` is the file
+/// next to it with the same name and `-journal` after it: it is empty but
+/// during a change. If it is not, a change was cut off, which is taken back
+/// now.
+pub fn Database<F>.open(file: F, journal: F) -> Result<Database<F>, Str> {
+    Ok(Database {
+        file: file,
+        journal: journal,
+        pages: Pages.open(file: file, journal: journal)?,
+        things: None,
+        tables: Map(),
+        active: false,
+        by_savepoint: false,
+        turn: Turn { taken: false },
+        last_rowid: 0,
+    })
 }
 
 /// The rows that `sql`, a SELECT, gives, with `parameters` for each `?` in
 /// it, in their order. Put what a user typed there, and never in `sql`.
 ///
-/// It sees the database as it is now. The file must not change before the
-/// last row was read.
+/// It sees the database as it is now. If that changes before the last row
+/// was read, the rest of the rows can have the change or not; if a table comes
+/// or goes, or a transaction is taken back, the rest is an error.
+///
+/// A database can be used by one task at a time: it is an error for another
+/// to use it while one does.
 pub fn Database<F>.query(self, sql: Str, parameters: List<Value> = []) -> Result<Rows<F>, Str> {
-    let select = parse_select(sql)?
-    if !self.pages.is_current()? {
-        self.pages = Pages.open(self.file)?
-        self.tables.clear()
+    self.turn.take()?
+    let rows = self.rows_of(sql, parameters)
+    self.turn.taken = false
+    rows
+}
+
+fn Database<F>.rows_of(self, sql: Str, parameters: List<Value>) -> Result<Rows<F>, Str> {
+    let parser = Parser(sql)?
+    let .Select(select) = parser.only_statement()? else {
+        return Err("only a SELECT gives rows: use execute")
     }
+    let given = self.given(parser, parameters)?
+    self.refresh()?
     let table = match select.table {
         Some((name, _)) => self.table(name)?,
         None => no_table(),
     }
-    Rows(Query(select, table, parameters)?, self.pages)
+    Rows(Query(select, table, given)?, self.pages, self.turn)
+}
+
+/// Run `sql`, a statement that is not a SELECT, with `parameters` as for
+/// `query`. Gives how many rows it added, changed or removed.
+///
+/// Without a transaction that BEGIN began, all it does is durable when this
+/// returns, also if the power fails right after. After an error, none of it
+/// happened, unless the statement says OR FAIL.
+pub fn Database<F>.execute(self, sql: Str, parameters: List<Value> = []) -> Result<Int, Str> {
+    let parser = Parser(sql)?
+    let statement = parser.only_statement()?
+    self.run_one(parser, statement, parameters)
+}
+
+/// Run the statements in `sql`, with a semicolon after each, until one
+/// fails. Those before it stay done.
+pub fn Database<F>.run(self, sql: Str) -> Result<Nil, Str> {
+    let parser = Parser(sql)?
+    while true {
+        while parser.sign(";") {}
+        if parser.peek() == .End {
+            return Ok(nil)
+        }
+        let statement = parser.statement()?
+        if parser.peek() != .End {
+            parser.expect_sign(";")?
+        }
+        let _ = self.run_one(parser, statement, [])?
+    }
+}
+
+/// The statement, if there is only one.
+fn Parser.only_statement(self) -> Result<Statement, Str> {
+    let statement = self.statement()?
+    let _ = self.sign(";")
+    if self.peek() == .End { Ok(statement) } else { self.wrong() }
+}
+
+/// What the statement that `parser` has read is given.
+fn Database<F>.given(self, parser: Parser, parameters: List<Value>) -> Result<Given, Str> {
+    if parameters.len() != parser.parameters {
+        return Err("the statement has {parser.parameters} parameters, and was given {parameters.len()} values")
+    }
+    // What is not a number is NULL in SQL.
+    let values = parameters.iter().map(fn(value) {
+        match value {
+            .Real(x) => real(x),
+            _ => value,
+        }
+    }).to_list()
+    Ok(Given { values, now: if parser.timed { self.file.now()? } else { 0 } })
+}
+
+/// See what others changed in the file, unless a transaction is under way.
+fn Database<F>.refresh(self) -> Result<Nil, Str> {
+    if self.active && !self.pages.broken || !self.active && self.pages.is_current()? {
+        return Ok(nil)
+    }
+    let lost = self.active
+    self.active = false
+    self.forget_tables()
+    self.pages = Pages.open(file: self.file, journal: self.journal)?
+    if lost { Err("the disk failed, and the transaction was taken back") } else { Ok(nil) }
+}
+
+fn Database<F>.forget_tables(self) -> Nil {
+    self.pages.shape += 1
+    self.things = None
+    self.tables.clear()
 }
 
 fn Database<F>.table(self, name: Str) -> Result<Table, Str> {
@@ -44,7 +154,15 @@ fn Database<F>.table(self, name: Str) -> Result<Table, Str> {
     if let Some(table) = self.tables.get(key) {
         return Ok(table)
     }
-    let table = find_table(self.pages, name)?
+    let all = match self.things {
+        Some(all) => all,
+        None => {
+            let all = things(self.pages)?
+            self.things = Some(list(all))
+            all
+        }
+    }
+    let table = find_table(all, name, int(self.pages.header()?.schema_format))?
     if self.tables.len() >= KEPT {
         self.tables.clear()
     }
@@ -52,18 +170,280 @@ fn Database<F>.table(self, name: Str) -> Result<Table, Str> {
     Ok(table)
 }
 
-record Empty {}
+fn Database<F>.run_one(self, parser: Parser, statement: Statement, parameters: List<Value>) -> Result<Int, Str> {
+    self.turn.take()?
+    let result = self.do_one(parser, statement, parameters)
+    self.turn.taken = false
+    result
+}
 
-impl File for Empty {
-    fn size(self) -> Result<Int, Str> { Ok(0) }
+fn Database<F>.do_one(self, parser: Parser, statement: Statement, parameters: List<Value>) -> Result<Int, Str> {
+    let given = self.given(parser, parameters)?
+    self.refresh()?
+    match statement {
+        .Select(_) => { return Err("a SELECT gives rows: use query") }
+        .Begin => {
+            if self.active {
+                return Err("cannot start a transaction within a transaction")
+            }
+            self.active = true
+            self.by_savepoint = false
+        }
+        .Commit => {
+            if !self.active {
+                return Err("cannot commit - no transaction is active")
+            }
+            self.active = false
+            self.commit()?
+        }
+        .Rollback => {
+            if !self.active {
+                return Err("cannot rollback - no transaction is active")
+            }
+            self.go_back()?
+        }
+        .Savepoint(name) => {
+            if !self.active {
+                self.active = true
+                self.by_savepoint = true
+            }
+            self.pages.save(Some(name))
+        }
+        .Release(name) => {
+            let i = self.savepoint(name)?
+            if i == 0 && self.by_savepoint {
+                self.active = false
+                self.commit()?
+            } else {
+                self.pages.forget_saves(i)
+            }
+        }
+        .GoBack(name) => {
+            let i = self.savepoint(name)?
+            self.forget_tables()
+            self.pages.go_back(i)?
+        }
+        _ => { return self.change(statement, given) }
+    }
+    Ok(0)
+}
 
-    fn read(self, _at: Int, _count: Int) -> Result<Bytes, Str> { Err("it is empty") }
+fn Database<F>.savepoint(self, name: Str) -> Result<Int, Str> {
+    match self.pages.find_save(name) {
+        Some(i) => Ok(i),
+        None => Err("no such savepoint: {name}"),
+    }
+}
 
-    fn has_journal(self) -> Result<Bool, Str> { Ok(false) }
+/// End the transaction, with what it changed.
+fn Database<F>.commit(self) -> Result<Nil, Str> {
+    let result = self.pages.commit()
+    if result is Err(_) {
+        self.forget_tables()
+    }
+    result
+}
+
+/// End the transaction, without what it changed.
+fn Database<F>.go_back(self) -> Result<Nil, Str> {
+    self.active = false
+    self.forget_tables()
+    self.pages.rollback()
+}
+
+/// How a statement ended that changes the database.
+class Outcome {
+    result: Result<Int, Str>,
+    /// What the constraint says that failed, if one did.
+    failed: Option<Conflict>,
+}
+
+/// Run a statement that changes the database: all of it, or nothing.
+fn Database<F>.change(self, statement: Statement, given: Given) -> Result<Int, Str> {
+    self.pages.check_changeable()?
+    self.pages.version += 1
+    if self.active {
+        self.pages.save(None)
+    }
+    let outcome = self.perform(statement, given)
+    let keeps = outcome.result is Ok(_) || outcome.failed == Some(.Fail)
+    if self.pages.broken || !keeps && self.active && outcome.failed == Some(.Rollback) {
+        self.go_back()?
+    } else if !keeps && !self.active {
+        self.pages.rollback()?
+    } else if !self.active {
+        self.commit()?
+    } else {
+        let last = self.pages.saves.len() - 1
+        if !keeps {
+            self.pages.go_back(last)?
+        }
+        self.pages.forget_saves(last)
+    }
+    outcome.result
+}
+
+fn Database<F>.perform(self, statement: Statement, given: Given) -> Outcome {
+    let result = match statement {
+        .Insert(what) => { return self.with_target(what.table, statement, given) }
+        .Update(what) => { return self.with_target(what.table, statement, given) }
+        .Delete(what) => { return self.with_target(what.table, statement, given) }
+        _ => self.reshape(statement, given),
+    }
+    self.forget_tables()
+    Outcome { result, failed: None }
+}
+
+/// Run a statement that changes which tables and indexes there are.
+fn Database<F>.reshape(self, statement: Statement, given: Given) -> Result<Int, Str> {
+    self.pages.make_first()?
+    match statement {
+        .CreateTable { table, unless_exists, sql, refused } => create_table(self.pages, table, unless_exists, sql, refused, given.now)?,
+        .CreateIndex { index, on, unless_exists, sql, refused } => create_index(self.pages, index, on, unless_exists, sql, refused, given)?,
+        .Drop { table, name: Some(name), if_exists } => drop_thing(self.pages, table, name, if_exists)?,
+        _ => {}
+    }
+    Ok(0)
+}
+
+/// Run a statement that changes the rows of the table `name`.
+fn Database<F>.with_target(self, name: Str, statement: Statement, given: Given) -> Outcome {
+    let target = match self.target(name, given) {
+        Ok(target) => target,
+        Err(why) => { return Outcome { result: Err(why), failed: None } }
+    }
+    let result = match self.change_rows(target, statement, given) {
+        Ok(_) => Ok(target.changes),
+        Err(why) => Err(why),
+    }
+    if let Some(rowid) = target.last {
+        self.last_rowid = rowid
+    }
+    Outcome { result, failed: target.failed }
+}
+
+fn Database<F>.target(self, name: Str, given: Given) -> Result<Target<F>, Str> {
+    let table = self.table(name)?
+    // What a column is without a value can be the time.
+    let time = if table.timed && given.now == 0 { self.file.now()? } else { given.now }
+    Target(self.pages, table, Given { values: [], now: time })
+}
+
+fn Database<F>.change_rows(self, target: Target<F>, statement: Statement, given: Given) -> Result<Nil, Str> {
+    match statement {
+        .Insert(what) => self.insert(target, what, given),
+        .Update(what) => run_update(target, what, given),
+        .Delete(what) => run_delete(target, what, given),
+        _ => Ok(nil),
+    }
+}
+
+fn Database<F>.insert(self, target: Target<F>, what: Insert, given: Given) -> Result<Nil, Str> {
+    let source = match what.rows {
+        .Select(select) => match select.table {
+            Some((name, _)) => self.table(name)?,
+            None => no_table(),
+        },
+        _ => no_table(),
+    }
+    if !target.table.counted {
+        return run_insert(target, what, source, given)
+    }
+    // The greatest rowid there ever was is in a table of its own.
+    let nothing = Given { values: [], now: 0 }
+    let counts = Target(self.pages, self.table(SEQUENCE)?, nothing)?
+    let count = counts.count_of(target.table.name)?
+    let before = match count {
+        Some((_, n)) => n,
+        None => 0,
+    }
+    target.greatest = before
+    // It stays as it was after an error, also one that keeps the rows before.
+    run_insert(target, what, source, given)?
+    match count {
+        Some((id, _)) if target.greatest != before => {
+            counts.update(id, Setter { sets: [(1, .Constant(.Integer(target.greatest)))], filter: None }, None, [])?
+        }
+        None => counts.insert([.Text(target.table.name), .Integer(target.greatest)], None, None, [])?,
+        _ => {}
+    }
+    Ok(nil)
+}
+
+fn empty() -> Result<Database<Memory>, Str> {
+    Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))
+}
+
+/// The first values of all rows that are left of `rows`.
+fn firsts(rows: Rows<Memory>) -> Result<List<Value>, Str> {
+    var all = []
+    while let Some(row) = rows.next()? {
+        all.push(row[0])
+    }
+    Ok(all)
+}
+
+test "a database from nothing" {
+    let db = empty()?
+    db.run("CREATE TABLE t(a UNIQUE, b); INSERT INTO t VALUES (1, 'one'), (2, 'two'); -- done")?
+    assert_eq(db.execute("UPDATE t SET b = b || ? WHERE a = 2", parameters: [.Text("!")]), Ok(1))
+    assert_eq(db.execute("INSERT INTO t VALUES (3, 3), (1, 1)"), Err("UNIQUE constraint failed: index sqlite_autoindex_t_1 of t"))
+    assert_eq(firsts(db.query("SELECT b FROM t")?)?, [.Text("one"), .Text("two!")])
+    assert_eq(db.last_rowid, 3)
+    // Another one sees it, and the first sees what that changes.
+    let other = Database.open(file: db.file, journal: db.journal)?
+    assert_eq(other.execute("DELETE FROM t WHERE a = 1"), Ok(1))
+    assert_eq(firsts(db.query("SELECT a FROM t")?)?, [.Integer(2)])
+    assert_eq(db.journal.size(), Ok(0))
+}
+
+test "changes while rows are read" {
+    for end in ["", " WITHOUT ROWID"] {
+        let db = empty()?
+        db.run("CREATE TABLE t(a INT PRIMARY KEY, b){end}")?
+        for i in 0..40 {
+            let _ = db.execute("INSERT INTO t VALUES (?, 1)", parameters: [.Integer(i)])?
+        }
+        let rows = db.query("SELECT a FROM t")?
+        var seen = []
+        while let Some(row) = rows.next()? {
+            seen.push(row[0])
+            let _ = db.execute("DELETE FROM t WHERE a = ?", parameters: [row[0]])?
+        }
+        assert_eq(seen.len(), 40)
+        assert_eq(db.query("SELECT count(*) FROM t")?.next()?, Some([.Integer(0)]))
+
+        db.run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")?
+        let again = db.query("SELECT a FROM t")?
+        assert_eq(again.next()?, Some([.Integer(1)]))
+        // One that fails changes nothing.
+        assert(db.run("INSERT INTO t VALUES (9, 9), (2, 2)") is Err(_), "2 is there")
+        db.run("INSERT INTO t VALUES (0, 0), (4, 4)")?
+        assert_eq(again.next()?, Some([.Integer(2)]))
+        db.run("DROP TABLE t")?
+        assert(again.next() is Err(_), "the table is gone")
+    }
+}
+
+test "a disk that fails and works again" {
+    for count in 0..12 {
+        let db = empty()?
+        db.run("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)")?
+        db.file.writes = Some(count % 3)
+        db.journal.writes = Some(count / 3)
+        let failed = db.run("UPDATE t SET a = a + 10") is Err(_)
+        db.file.writes = None
+        db.journal.writes = None
+        let there = firsts(db.query("SELECT a FROM t")?)?
+        let old: List<Value> = [.Integer(1), .Integer(2)]
+        let new: List<Value> = [.Integer(11), .Integer(12)]
+        assert(there == new || failed && there == old, "all of it or nothing")
+        assert_eq(db.execute("INSERT INTO t VALUES (3)"), Ok(1))
+    }
 }
 
 test "a parameter that is not a number is NULL" {
-    let db = Database.open(Empty {})?
+    let db = empty()?
     let parameters: List<Value> = [.Real(0.0 / 0.0), .Real(0.5)]
     let rows = db.query("SELECT typeof(?1), 1 < ?1, round(?1, 2), ?1 || '', ?2", parameters)?
     assert_eq(rows.next()?, Some([.Text("null"), .Null, .Null, .Null, .Real(0.5)]))

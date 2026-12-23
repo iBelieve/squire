@@ -6035,18 +6035,6 @@ impl Checker {
             Some(error) => (Rc::new(Ty::result(Ty::Nil, error.clone())), self.effects.fresh()),
             None => (ret, own),
         };
-        self.fns.push(FnCtx {
-            ret: (*ret).clone(),
-            own,
-            loops: 0,
-            base: self.scopes.len(),
-            yields: yields.clone(),
-            writes: writes.is_some(),
-            uses_lent: None,
-            returns: false,
-        });
-        // An `await` around a function does not reach into its body.
-        let under = std::mem::take(&mut self.under);
         let mut scope = HashMap::new();
         for (param, ty) in def.params.iter().zip(params.iter()) {
             self.not_shadowing(&param.name, true)?;
@@ -6061,6 +6049,18 @@ impl Checker {
             }
             scope.insert(param.name.clone(), local);
         }
+        self.fns.push(FnCtx {
+            ret: (*ret).clone(),
+            own,
+            loops: 0,
+            base: self.scopes.len(),
+            yields: yields.clone(),
+            writes: writes.is_some(),
+            uses_lent: None,
+            returns: false,
+        });
+        // An `await` around a function does not reach into its body.
+        let under = std::mem::take(&mut self.under);
         self.scopes.push(scope);
         let diverges = std::mem::take(&mut self.diverges);
         // Its body may run after the loops around it end (the run time

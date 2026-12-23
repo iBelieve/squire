@@ -1,0 +1,525 @@
+// A database's pages: reading them, and changing them all or not at all.
+//
+// Changes gather in memory, and go to the file when the transaction ends,
+// or before when they are many. Before the file changes, what it had goes
+// to the journal (journal.sq). In a transaction there can be savepoints,
+// which say how to take back what changed since them.
+use @/btree/Page
+use @/file/{File, Queue, damaged, read_all}
+use @/journal/{Journal, recover}
+use @/value/same_name
+
+/// The first 100 bytes of a database.
+pub record Header be {
+    magic: Bytes at 0..16
+    /// 1 stands for 65536.
+    page_size: U16 at 16
+    /// 1, or 2 if a write-ahead log can go with it.
+    write_version: U8 at 18
+    read_version: U8 at 19
+    /// How many bytes at the end of each page are for something else.
+    reserved: U8 at 20
+    /// 64, 32 and 32 in every database: how much of a page a cell can take.
+    fractions: Bytes at 21..24
+    /// Changes with each change to the database.
+    changes: U32 at 24
+    pages: U32 at 28
+    /// The first page of the list of free ones, and how many there are.
+    free: U32 at 32
+    free_count: U32 at 36
+    /// Changes with each change to the tables and indexes there are.
+    schema: U32 at 40
+    schema_format: U32 at 44
+    /// Not 0 if pages can move, to make the file smaller.
+    largest_root: U32 at 52
+    /// 1 is UTF-8.
+    encoding: U32 at 56
+    /// What `changes` was when `pages` was last right.
+    pages_valid_for: U32 at 92
+    /// The version of SQLite that changed it last.
+    version: U32 at 96
+}
+
+pub let HEADER = 100
+pub let SCHEMA_FORMAT = 4
+
+/// The version of SQLite that this does the same as.
+let VERSION = 3_055_000
+
+/// A new database's pages have this size.
+let NEW_SIZE = 4096
+
+/// The most pages that are kept, and the most bytes of them.
+let KEPT = 256
+let KEPT_BYTES = 4194304
+
+/// The most bytes of changed pages in memory.
+let CHANGED_BYTES = 4194304
+
+/// The most bytes that savepoints keep to go back to.
+let SAVED_BYTES = 4194304
+
+/// What a page had at a savepoint.
+enum Before {
+    /// What it had when the transaction began.
+    Clean,
+    Was(Bytes),
+}
+
+/// What it takes to take back what changed since some moment.
+class Save {
+    /// None for one of a statement's own.
+    name: Option<Str>,
+    /// How many pages there were.
+    count: Int,
+    var pages: Map<Int, Before>,
+}
+
+/// The pages of a database, numbered from 1.
+pub class Pages<F: File> {
+    file: F,
+    journal: Journal<F>,
+    /// A page's size in bytes: a power of 2, from 512 to 65536.
+    size: Int,
+    /// How many of them a page uses.
+    usable: Int,
+    /// How many there are.
+    var count: Int,
+    /// Why nothing can change, if so.
+    fixed: Option<Str>,
+    /// Whether a write-ahead log can go with it.
+    logged: Bool,
+    /// What the file's header has for its count of changes.
+    var changes: U32,
+    /// The size of the file.
+    var bytes: Int,
+    /// The pages kept, by their number: the one read first at the front.
+    var kept: Map<Int, Page>,
+    /// Those that changed since the transaction began, or since they last
+    /// went to the file.
+    var changed: Map<Int, Page>,
+    /// How many there were when the transaction began.
+    var before: Int,
+    var saves: List<Save>,
+    /// How many bytes those can still keep.
+    var room: Int,
+    /// Changes with each statement that changes something.
+    var version: Int,
+    /// Changes when a table may have gone, or be another.
+    var shape: Int,
+    /// Whether the file may be anything after an error, so that it has to be
+    /// opened again.
+    var broken: Bool,
+}
+
+pub fn Pages<F>.open(file: F, journal: F) -> Result<Pages<F>, Str> {
+    if file.has_log()? {
+        return Err("the database has a write-ahead log, with changes that only SQLite can read")
+    }
+    recover(file: file, journal: journal)?
+    let size = file.size()?
+    if size == 0 {
+        return Ok(Pages.with(file, journal, header: new_header(), count: 0, bytes: 0))
+    }
+    let Some(header) = read_header(file, size)? else { return Err("this is not an SQLite database") }
+    let page_size = size_of(header)
+    if page_size < 512 || page_size & page_size - 1 != 0 {
+        return damaged("its pages cannot be of {page_size} bytes")
+    }
+    let usable = page_size - int(header.reserved)
+    if usable < 480 {
+        return damaged("its pages have only {usable} bytes to use")
+    }
+    if header.read_version > 2 || int(header.schema_format) > SCHEMA_FORMAT {
+        return Err("the database is of a newer kind than this can read")
+    }
+    // 0 is for a database that never had a table.
+    if header.encoding > 1 {
+        return Err("the database has its text in UTF-16, which this cannot read")
+    }
+    let there = size / page_size
+    let counted = header.pages != 0 && header.pages_valid_for == header.changes
+    let count = if counted { int(header.pages) } else { there }
+    if count > there || count == 0 {
+        return damaged("it should have {count} pages, and the file has {there}")
+    }
+    Ok(Pages.with(file, journal, header, count: count, bytes: size))
+}
+
+fn Pages<F>.with(file: F, journal: F, header: Header, count: Int, bytes: Int) -> Pages<F> {
+    let size = size_of(header)
+    Pages {
+        file: file,
+        journal: Journal(journal, size),
+        size: size,
+        usable: size - int(header.reserved),
+        count: count,
+        fixed: if header.write_version != 1 || header.read_version != 1 {
+            Some("the database is in WAL mode, or of a newer kind: it can only be read")
+        } else if header.largest_root != 0 {
+            Some("the database makes its file smaller by itself (auto_vacuum): it can only be read")
+        } else {
+            None
+        },
+        logged: header.read_version == 2,
+        changes: header.changes,
+        bytes: bytes,
+        kept: Map(),
+        changed: Map(),
+        before: count,
+        saves: [],
+        room: SAVED_BYTES,
+        version: 0,
+        shape: 0,
+        broken: false,
+    }
+}
+
+fn size_of(header: Header) -> Int {
+    if header.page_size == 1 { 65536 } else { int(header.page_size) }
+}
+
+fn new_header() -> Header {
+    Header {
+        magic: bytes("SQLite format 3\0"),
+        page_size: u16(NEW_SIZE),
+        write_version: 1,
+        read_version: 1,
+        reserved: 0,
+        fractions: bytes([u8(64), 32, 32]),
+        changes: 0,
+        pages: 0,
+        free: 0,
+        free_count: 0,
+        schema: 0,
+        schema_format: 0,
+        largest_root: 0,
+        encoding: 1,
+        pages_valid_for: 0,
+        version: u32(VERSION),
+    }
+}
+
+fn read_header<F: File>(file: F, size: Int) -> Result<Option<Header>, Str> {
+    if size < HEADER {
+        return Ok(None)
+    }
+    let header = Header.from_bytes(read_all(file, at: 0, count: HEADER)?, 0)?
+    Ok(if header.magic == bytes("SQLite format 3\0") { Some(header) } else { None })
+}
+
+/// Whether the file is sure to be what this left it as, or found. With a
+/// write-ahead log it can change and count no change.
+pub fn Pages<F>.is_current(self) -> Result<Bool, Str> {
+    let size = self.file.size()?
+    if self.broken || self.logged || size != self.bytes || self.journal.file.size()? != 0 || self.file.has_log()? {
+        return Ok(false)
+    }
+    if size == 0 {
+        return Ok(true)
+    }
+    match read_header(self.file, size)? {
+        Some(header) => Ok(header.changes == self.changes),
+        None => Ok(false),
+    }
+}
+
+/// The header as it is in the transaction under way.
+pub fn Pages<F>.header(self) -> Result<Header, Str> {
+    if self.count == 0 { Ok(new_header()) } else { Header.from_bytes(self.plain(1)?.raw, 0) }
+}
+
+/// Make `header` the header.
+pub fn Pages<F>.set_header(self, header: Header) -> Result<Nil, Str> {
+    let first = self.change(1)?
+    header.write_to(first.raw, 0)
+    Ok(nil)
+}
+
+/// Page `number`, whatever it has.
+pub fn Pages<F>.plain(self, number: Int) -> Result<Page, Str> {
+    if let Some(page) = self.changed.get(number) {
+        return Ok(page)
+    }
+    if let Some(page) = self.kept.get(number) {
+        return Ok(page)
+    }
+    let page = Page.new(number, self.read(number)?)
+    self.keep(page)
+    Ok(page)
+}
+
+/// Page `number`, one of a tree's.
+pub fn Pages<F>.page(self, number: Int) -> Result<Page, Str> {
+    let page = self.plain(number)?
+    page.check(self.usable)?
+    Ok(page)
+}
+
+/// The bytes of page `number`, which are not kept.
+pub fn Pages<F>.read(self, number: Int) -> Result<Bytes, Str> {
+    if number < 1 || number > self.count {
+        return damaged("it points to page {number}, which it does not have")
+    }
+    if let Some(page) = self.changed.get(number) {
+        return Ok(bytes(page.raw))
+    }
+    read_all(self.file, at: (number - 1) * self.size, count: self.size)
+}
+
+fn Pages<F>.keep(self, page: Page) -> Nil {
+    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) {
+        if let Some(first) = self.kept.keys().find(fn(_) { true }) {
+            let _ = self.kept.remove(first)
+        }
+    }
+    self.kept.insert(page.number, page)
+}
+
+/// Fail unless there can be changes.
+pub fn Pages<F>.check_changeable(self) -> Result<Nil, Str> {
+    match self.fixed {
+        Some(why) => Err(why),
+        None => Ok(nil),
+    }
+}
+
+/// Whether page `number` is not what it was when the transaction began.
+fn Pages<F>.is_touched(self, number: Int) -> Bool {
+    number > self.before || self.changed.contains_key(number) || self.journal.has(number)
+}
+
+/// Keep what page `number` has for the last savepoint, before it changes.
+fn Pages<F>.note(self, number: Int) -> Result<Nil, Str> {
+    let Some(save) = self.saves.last() else { return Ok(nil) }
+    if number > save.count || save.pages.contains_key(number) {
+        return Ok(nil)
+    }
+    if self.is_touched(number) {
+        if self.room < self.size {
+            return Err("a statement changes too much that changed before in the same transaction: commit more often")
+        }
+        self.room -= self.size
+        save.pages.insert(number, .Was(bytes(self.plain(number)?.raw)))
+    } else {
+        save.pages.insert(number, .Clean)
+    }
+    Ok(nil)
+}
+
+/// Page `number`, to change it.
+pub fn Pages<F>.change(self, number: Int) -> Result<Page, Str> {
+    self.note(number)?
+    let page = self.plain(number)?
+    self.put(page)
+    Ok(page)
+}
+
+/// Page `number`, all zeros, to change it. Nothing used what it had.
+pub fn Pages<F>.blank(self, number: Int) -> Result<Page, Str> {
+    if number < 1 || number > self.count {
+        return damaged("a free page is page {number}, which it does not have")
+    }
+    self.note(number)?
+    let page = Page.new(number, bytes(self.size))
+    self.put(page)
+    Ok(page)
+}
+
+fn Pages<F>.put(self, page: Page) -> Nil {
+    if !self.changed.contains_key(page.number) {
+        let _ = self.kept.remove(page.number)
+    }
+    self.changed.insert(page.number, page)
+}
+
+/// Make a database of nothing one with a first page.
+pub fn Pages<F>.make_first(self) -> Result<Nil, Str> {
+    if self.count > 0 {
+        return Ok(nil)
+    }
+    self.count = 1
+    let first = self.blank(1)?
+    new_header().write_to(first.raw, 0)
+    first.clear(table: true, leaf: true, self.usable)
+    Ok(nil)
+}
+
+/// Write changes to the file now, if there are too many to keep. No page may
+/// be in use that is to change.
+pub fn Pages<F>.settle(self) -> Result<Nil, Str> {
+    if self.changed.len() * self.size <= CHANGED_BYTES {
+        return Ok(nil)
+    }
+    self.write_out()?
+    self.keep_changed()
+    Ok(nil)
+}
+
+/// Write what changed to the file, after what it had to the journal.
+fn Pages<F>.write_out(self) -> Result<Nil, Str> {
+    // Until this is done, only the journal knows.
+    self.broken = true
+    let numbers = self.changed.keys().to_list().sort()
+    let old = numbers.iter().filter(fn(n) { n <= self.before && !self.journal.has(n) }).to_list()
+    // Even with no page in it, it says how many pages there were.
+    if old.len() > 0 || self.journal.end == 0 {
+        self.journal.begin(pages: self.before, seed: int(self.changes) * 7919 + self.journal.end + self.bytes)?
+        self.journal.make_room(old.len())?
+        for number in old {
+            self.journal.add(number, read_all(self.file, at: (number - 1) * self.size, count: self.size)?)?
+        }
+        self.journal.seal()?
+    }
+    if self.bytes != self.count * self.size {
+        self.bytes = self.count * self.size
+        self.file.set_size(self.bytes)?
+    }
+    let queue = Queue(self.file)
+    for number in numbers {
+        queue.write((number - 1) * self.size, self.changed[number].raw)?
+    }
+    queue.send()?
+    self.broken = false
+    Ok(nil)
+}
+
+/// What changed is in the file now.
+fn Pages<F>.keep_changed(self) -> Nil {
+    for page in self.changed.values().to_list() {
+        self.keep(page)
+    }
+    self.changed.clear()
+}
+
+/// End the transaction, with all its changes durable. After an error, only
+/// opening the database again tells whether they are.
+pub fn Pages<F>.commit(self) -> Result<Nil, Str> {
+    self.forget_saves(0)
+    if self.changed.len() == 0 && self.journal.end == 0 {
+        return Ok(nil)
+    }
+    let changes = self.changes.wrapping_add(1)
+    self.set_header(Header {
+        changes: changes,
+        pages: u32(self.count),
+        pages_valid_for: changes,
+        version: u32(VERSION),
+        ..self.header()?
+    })?
+    self.write_out()?
+    self.broken = true
+    self.file.flush()?
+    self.journal.finish()?
+    self.broken = false
+    self.changes = changes
+    self.before = self.count
+    self.keep_changed()
+    Ok(nil)
+}
+
+/// End the transaction, with none of its changes.
+pub fn Pages<F>.rollback(self) -> Result<Nil, Str> {
+    self.version += 1
+    self.forget_saves(0)
+    self.changed.clear()
+    self.count = self.before
+    if self.journal.end > 0 {
+        self.broken = true
+        self.kept.clear()
+        self.journal.forget()
+        recover(file: self.file, journal: self.journal.file)?
+        self.bytes = self.file.size()?
+        self.broken = false
+    }
+    Ok(nil)
+}
+
+/// Whether something changed since the transaction began.
+pub fn Pages<F>.is_changed(self) -> Bool {
+    self.changed.len() > 0 || self.journal.end > 0
+}
+
+/// Begin a savepoint called `name`, or one of a statement's own.
+pub fn Pages<F>.save(self, name: Option<Str>) -> Nil {
+    self.saves.push(Save { name, count: self.count, pages: Map() })
+}
+
+/// Take back all changes since savepoint `i`, which stays. Those after it
+/// go.
+pub fn Pages<F>.go_back(self, i: Int) -> Result<Nil, Str> {
+    self.version += 1
+    let count = self.saves[i].count
+    while self.saves.len() > i {
+        let save = self.saves.pop()
+        for (number, before) in save.pages.iter() {
+            self.put_back(number, before)?
+        }
+        if self.saves.len() == i {
+            self.count = count
+            self.save(save.name)
+            break
+        }
+    }
+    for number in self.changed.keys().to_list() {
+        if number > count {
+            let _ = self.changed.remove(number)
+        }
+    }
+    for number in self.kept.keys().to_list() {
+        if number > count {
+            let _ = self.kept.remove(number)
+        }
+    }
+    Ok(nil)
+}
+
+fn Pages<F>.put_back(self, number: Int, before: Before) -> Result<Nil, Str> {
+    let _ = self.changed.remove(number)
+    let _ = self.kept.remove(number)
+    match before {
+        .Was(raw) => {
+            self.room += self.size
+            self.changed.insert(number, Page.new(number, bytes(raw)))
+        }
+        .Clean if self.journal.has(number) => {
+            self.changed.insert(number, Page.new(number, self.journal.page(number)?))
+        }
+        .Clean => {}
+    }
+    Ok(nil)
+}
+
+/// Forget savepoint `i` and those after it. What changed stays, and can be
+/// taken back with the savepoint before them.
+pub fn Pages<F>.forget_saves(self, i: Int) -> Nil {
+    while self.saves.len() > i {
+        let save = self.saves.pop()
+        let outer = if i > 0 { self.saves.last() } else { None }
+        for (number, before) in save.pages.iter() {
+            let wanted = match outer {
+                Some(other) => number <= other.count && !other.pages.contains_key(number),
+                None => false,
+            }
+            if let (true, Some(other)) = (wanted, outer) {
+                other.pages.insert(number, before)
+            } else if let .Was(_) = before {
+                self.room += self.size
+            }
+        }
+    }
+}
+
+/// The last savepoint called `name`.
+pub fn Pages<F>.find_save(self, name: Str) -> Option<Int> {
+    var i = self.saves.len() - 1
+    while i >= 0 {
+        if let Some(other) = self.saves[i].name {
+            if same_name(name, other) {
+                return Some(i)
+            }
+        }
+        i -= 1
+    }
+    None
+}

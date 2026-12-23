@@ -45,10 +45,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Write to databases, with transactions and SQLite's own journal. It can only read them.
-- Read a database that has a journal next to it. It is refused, even when what is in the journal no longer counts.
+- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
+- Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
+- Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
+- Finish a journal of a transaction over several databases, or of an SQLite before 3.5.8. Both are an error.
+- Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
+- `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
 - Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
-- Use indexes, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table.
+- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them.
 - Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
 - Views, virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.

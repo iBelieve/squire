@@ -65,7 +65,16 @@ fn first_of<T>(all: List<Option<T>>) -> Option<T> {
 pub class Binder {
     table: Table,
     name: Str,
-    parameters: List<Value>,
+    given: Given,
+    /// Whether `excluded` is a row that an INSERT could not add.
+    with_excluded: Bool,
+    /// Whether the time can be used here, and the rowid: an index can't have
+    /// the time, and has the rowid only in its WHERE.
+    with_time: Bool,
+    var with_rowid: Bool,
+    /// Whether the code for `+a` or `a COLLATE x` is another than that for
+    /// `a`: the parts of an index are looked for by how they are written.
+    as_written: Bool,
     /// What the query gives, by the names it has for them.
     aliases: List<(Str, Expr)>,
     /// Whether those names can be used here.
@@ -75,6 +84,33 @@ pub class Binder {
     var aggregates: List<Aggregate>,
     /// How many of a row's values are needed.
     var most: Int,
+    /// The columns that were in it; the number after the last is the rowid's.
+    var uses: Set<Int>,
+}
+
+/// What a statement is given: the values of its parameters, and the time.
+pub class Given {
+    values: List<Value>,
+    now: Int,
+}
+
+/// To bind expressions about a row of `table`, without aggregates.
+pub fn Binder.new(table: Table, name: Str, given: Given) -> Binder {
+    Binder {
+        table: table,
+        name: name,
+        given: given,
+        with_excluded: false,
+        with_time: true,
+        with_rowid: true,
+        as_written: false,
+        aliases: [],
+        with_aliases: false,
+        with_aggregates: false,
+        aggregates: [],
+        most: 0,
+        uses: Set(),
+    }
 }
 
 fn plain(code: Code, explicit: Option<Collation>) -> Bound {
@@ -84,7 +120,12 @@ fn plain(code: Code, explicit: Option<Collation>) -> Bound {
 pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
     match expr {
         .Constant(value) => Ok(plain(.Constant(value), None)),
-        .Parameter(n) => Ok(plain(.Constant(self.parameters[n - 1]), None)),
+        .Parameter(n) => match self.given.values.get(n - 1) {
+            Some(value) => Ok(plain(.Constant(value), None)),
+            None => Err("there can be no parameters here"),
+        },
+        .Now(_) if !self.with_time => Err("non-deterministic functions prohibited in index expressions"),
+        .Now(moment) => Ok(plain(.Constant(.Text(moment.text(self.given.now))), None)),
         .Name { table, name, quotes } => self.column(table, name, quotes),
         .Unary { op, of } => {
             let bound = self.bind(of)?
@@ -93,7 +134,9 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
                 .Invert => plain(.Invert(bound.code), bound.explicit),
                 .Negate => plain(negated(bound.code), bound.explicit),
                 // It only takes the affinity away.
-                .Plus => Bound { affinity: None, ..bound },
+                .Plus => {
+                    Bound { code: self.marked(bound.code), affinity: None, explicit: bound.explicit, column: bound.column }
+                }
             })
         }
         .Binary { op: .Is, left, right } if self.truth_in(right) != None => self.truth(of: left, right, false),
@@ -138,9 +181,17 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             let affinity = Affinity.of_cast(name)
             Ok(Bound { code: .Cast { of: bound.code, affinity }, affinity: Some(affinity), ..bound })
         }
-        .Collate { of, name } => Ok(Bound { explicit: Some(Collation.named(name)?), ..self.bind(of)? }),
+        .Collate { of, name } => {
+            let bound = self.bind(of)?
+            Ok(Bound { code: self.marked(bound.code), explicit: Some(Collation.named(name)?), ..bound })
+        }
         .Call { name, arguments, distinct, all } => self.call(name, arguments, distinct, all),
     }
+}
+
+/// `code`, for something that gives the same but is written in another way.
+fn Binder.marked(self, code: Code) -> Code {
+    if self.as_written { .Coalesce([code]) } else { code }
 }
 
 /// Whether `expr` is true, if a number in it says so and the rest of it does
@@ -204,7 +255,13 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
         Some(t) => "no such column: {t}.{name}",
         None => "no such column: {name}",
     }
+    if let (true, "excluded") = (self.with_excluded, lower(table.unwrap_or(""))) {
+        return self.excluded(name)
+    }
     if let Some(t) = table {
+        if !self.with_rowid {
+            return Err("the \".\" operator prohibited in index expressions")
+        }
         if self.name == "" || !same_name(t, self.name) {
             return Err(missing)
         }
@@ -214,6 +271,7 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
         if self.table.rowid_column != Some(i) {
             self.most = max(self.most, column.place + 1)
         }
+        let _ = self.uses.insert(if self.table.rowid_column == Some(i) { self.table.columns.len() } else { i })
         return Ok(Bound {
             code: .Column(i),
             affinity: Some(column.affinity),
@@ -221,8 +279,13 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
             column: Some(column.collation),
         })
     }
-    if self.table.is_rowid(name) {
-        return Ok(Bound { code: .Rowid, affinity: Some(.Integer), explicit: None, column: Some(.Binary) })
+    if self.with_rowid && self.table.is_rowid(name) {
+        let _ = self.uses.insert(self.table.columns.len())
+        let code = match self.table.rowid_column {
+            Some(i) => Code.Column(i),
+            None => Code.Rowid,
+        }
+        return Ok(Bound { code, affinity: Some(.Integer), explicit: None, column: Some(.Binary) })
     }
     if table != None {
         return Err(missing)
@@ -239,6 +302,23 @@ fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<
             Some(b) => Ok(plain(.Constant(.Integer(if b { 1 } else { 0 })), None)),
             None => Err(missing),
         },
+    }
+}
+
+/// The column `name` of the row that an INSERT could not add.
+fn Binder.excluded(self, name: Str) -> Result<Bound, Str> {
+    let columns = self.table.columns
+    match self.table.column(name) {
+        Some(i) => Ok(Bound {
+            code: .Other(i),
+            affinity: Some(columns[i].affinity),
+            explicit: None,
+            column: Some(columns[i].collation),
+        }),
+        // The rowid is after the columns.
+        None if self.table.is_rowid(name) =>
+            Ok(Bound { code: .Other(columns.len()), affinity: Some(.Integer), explicit: None, column: Some(.Binary) }),
+        None => Err("no such column: excluded.{name}"),
     }
 }
 
