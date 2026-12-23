@@ -6,6 +6,7 @@ use @/number/LEAST
 use @/pages/Pages
 use @/parser/{Expr, Parser}
 use @/record/Record
+use @/select/Select
 use @/value/{Affinity, Collation, Value, lower, same_name}
 
 /// What to do about a row that a constraint does not allow.
@@ -82,8 +83,6 @@ pub class Table {
     counted: Bool,
     /// Whether columns only take values of their type.
     strict: Bool,
-    /// Whether its columns or its constraints can take the time.
-    timed: Bool,
     /// What each CHECK has, and its name or how it is written.
     checks: List<(Str, Expr)>,
     /// Those that have an index of their own or are the table's order, and
@@ -93,6 +92,16 @@ pub class Table {
     /// Why it cannot change, if so: it has something this does not know.
     var fixed: Option<Str>,
 }
+
+pub record View {
+    name: Str,
+    /// The names of its columns, if they are not those that it gives.
+    columns: Option<List<Str>>,
+    select: Select,
+}
+
+/// What a query can read.
+pub enum Relation { Table(Table), View(View) }
 
 /// What a query without FROM is on.
 pub fn no_table() -> Table {
@@ -104,7 +113,6 @@ pub fn no_table() -> Table {
         rowid_column: None,
         counted: false,
         strict: false,
-        timed: false,
         checks: [],
         keys: [],
         indexes: [],
@@ -163,6 +171,29 @@ pub fn things<F: File>(pages: Pages<F>) -> Result<List<Thing>, Str> {
     Ok(all)
 }
 
+/// The view called `name`, if there is one.
+pub fn find_view(all: List<Thing>, name: Str) -> Result<Option<View>, Str> {
+    let Some(found) = all.iter().find(fn(t) { same_name(t.name, name) && t.kind == "view" }) else { return Ok(None) }
+    let Some(sql) = found.sql else { return damaged("the view {found.name} makes no sense") }
+    let parser = Parser(sql)?
+    parser.expect_word("CREATE")?
+    parser.expect_word("VIEW")?
+    let _ = parser.name()?
+    let view = read_view(parser, found.name)?
+    match parser.refused {
+        Some(why) => Err(why),
+        None if parser.peek() == .End => Ok(Some(view)),
+        None => parser.wrong(),
+    }
+}
+
+/// Read a CREATE VIEW statement after the view's name.
+pub fn read_view(parser: Parser, name: Str) -> Result<View, Str> {
+    let columns = if parser.sign("(") { Some(parser.names()?) } else { None }
+    parser.expect_word("AS")?
+    Ok(View { name, columns, select: parser.select()? })
+}
+
 /// The table called `name`, with its indexes. `format` is the schema format
 /// of the database.
 pub fn find_table(all: List<Thing>, name: Str, format: Int) -> Result<Table, Str> {
@@ -173,7 +204,7 @@ pub fn find_table(all: List<Thing>, name: Str, format: Int) -> Result<Table, Str
         return Err("no such table: {name}")
     }
     if found.kind == "view" {
-        return Err("{found.name} is a view: queries of views are not supported yet")
+        return Err("cannot modify {found.name} because it is a view")
     }
     let Some(sql) = found.sql else { return damaged("the table {found.name} makes no sense") }
     let table = parse_table(sql, name: found.name, root: found.root)?
@@ -430,7 +461,6 @@ fn Reader.table(self, root: Int, has_rowid: Bool, strict: Bool) -> Result<Table,
         rowid_column: if has_rowid { self.rowid_column } else { None },
         counted: self.counted,
         strict: strict,
-        timed: self.parser.timed,
         checks: replace(self.checks, []),
         keys: keys,
         indexes: [],
@@ -690,7 +720,7 @@ fn Reader.default(self, name: Str, kind: Str) -> Result<(Value, Option<Expr>), S
             digits = digits.replace(from: other, to: "")
         }
         let number = if digits.starts_with("-") { digits.byte_slice(start: 1, end: digits.byte_len()) } else { digits }
-        if bytes(number).iter().all(fn(b) { b.is_ascii_digit() }) {
+        if bytes(number).iter().all(U8.is_ascii_digit) {
             return Ok((.Text(digits), Some(expr)))
         }
     }
@@ -718,6 +748,7 @@ fn is_constant(expr: Expr) -> Bool {
             sides && arms.iter().all(fn(arm) { is_constant(arm.0) && is_constant(arm.1) })
         }
         .Call { arguments, .. } => every(arguments),
+        .Query(_) | .Exists(_) | .InQuery { .. } => false,
     }
 }
 

@@ -215,7 +215,7 @@ fn Checker.is_drop_method(self, name: Str, def: Function) -> Result<Nil, Str> {
         return Err("{key}.drop runs by itself when a {key} is done with, so it is fn {key}.drop(self), taking nothing else and giving back nothing")
     }
     if let Some(function) = self.unknowns.effects.function(name) {
-        self.unknowns.effects.pin_never(function.own_node, "{name} runs by itself once its {key} is done with, so it cannot suspend")
+        self.unknowns.effects.pin_never(function.own_node, "{name} runs by itself once its {key} is done with, so it cannot suspend", self.at)
     }
     Ok(nil)
 }

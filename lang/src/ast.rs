@@ -509,6 +509,9 @@ pub enum Pattern {
     Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
+    /// `OFFER`: the value of a const. Only in code that is not checked: the
+    /// checker puts the value in its place.
+    Const(Rc<str>),
     /// `.Case` or `.Case(pattern)`.
     Case(Box<CaseName>, Option<Box<Pattern>>),
     /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with
@@ -1200,11 +1203,16 @@ pub struct Param {
     pub changes: bool,
 }
 
+/// Whether a function's type is written `sync fn(...)`: one that cannot
+/// suspend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsSync(pub bool);
+
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Named(Rc<str>, Vec<TypeExpr>),
-    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
+    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
 }
@@ -1294,18 +1302,32 @@ pub enum Node<'a> {
     Expr(&'a Expr),
 }
 
-/// Visit every statement and expression in `block`, with where it is, and (if `into_fns`)
+/// What a [`Node`] is besides its code.
+#[derive(Clone, Copy)]
+pub struct Seen<'a> {
+    pub pos: Pos,
+    /// An expression's type, if it is checked.
+    pub ty: Option<&'a Ty>,
+}
+
+/// Visit every statement and expression in `block`, and (if `into_fns`)
 /// in the functions defined in it. A test's code is not the program's: it
 /// is left out.
-pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Seen<'a>)) {
     for stmt in &block.stmts {
         walk_stmt(stmt, into_fns, visit);
     }
 }
 
-/// Visit `stmt` and all in it, as [`walk`] does a block.
-pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
-    visit(Node::Stmt(&stmt.kind), stmt.pos);
+/// [`walk`] of one statement.
+pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Seen<'a>)) {
+    visit(
+        Node::Stmt(&stmt.kind),
+        Seen {
+            pos: stmt.pos,
+            ty: None,
+        },
+    );
     match &stmt.kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
@@ -1344,8 +1366,14 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
 }
 
 /// Visit `expr` and all in it, as [`walk`] does a block.
-pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
-    visit(Node::Expr(expr), expr.pos);
+pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Seen<'a>)) {
+    visit(
+        Node::Expr(expr),
+        Seen {
+            pos: expr.pos,
+            ty: expr.known_ty(),
+        },
+    );
     let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);
     match &expr.node {
         Expr::Nil

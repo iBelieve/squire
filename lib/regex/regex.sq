@@ -1,0 +1,205 @@
+// What a program does with patterns.
+use @/dfa/Dfa
+use @/program/{Thread, Walker, byte_or_end, compile, side_of}
+use @/syntax/parse
+
+/// A pattern, ready to be looked for.
+pub class Regex {
+    /// The names of the groups, by number.
+    names: List<Option<Str>>,
+    /// Finds where a text that fits ends.
+    ends: Dfa,
+    /// Finds where it starts, from its end.
+    starts: Dfa,
+    /// Finds where its groups are.
+    walker: Walker,
+}
+
+/// What was found: the bytes from `start` to `end` of the text it is in.
+pub record Match { start: Int, end: Int, text: Str }
+
+/// What was found, with what each group of the pattern found.
+pub record Groups {
+    text: Str,
+    /// Where each group starts and ends, or -1 twice.
+    slots: List<Int>,
+    names: List<Option<Str>>,
+} where slots.len() == 2 * names.len() && are_places(text, slots)
+
+/// Whether each two of `slots` are the start and the end of a part of `text`,
+/// or both -1.
+fn are_places(text: Str, slots: List<Int>) -> Bool {
+    slots.iter().chunks(2).all(fn(two) {
+        two == [-1, -1] || two.len() == 2 && two[0] <= two[1] && two.iter().all(fn(at) { is_between(text, at) })
+    })
+}
+
+/// Whether byte `at` of `text` is the first of a character, or its end.
+fn is_between(text: Str, at: Int) -> Bool {
+    at == text.byte_len() || at >= 0 && at < text.byte_len() && text.byte_at(at) & 0xc0 != 0x80
+}
+
+/// Read a pattern. An error says what is wrong with it, and where.
+pub fn Regex.parse(pattern: Str) -> Result<Regex, Str> {
+    let read = parse(pattern)?
+    let program = compile(read.node, backwards: false)?
+    let backwards = compile(read.node, backwards: true)?
+    Ok(Regex { names: read.names, ends: Dfa(program), starts: Dfa(backwards), walker: Walker(program) })
+}
+
+/// A pattern that finds `text` itself, whatever is in it.
+pub fn escape(text: Str) -> Str {
+    let out = StrBuilder()
+    for c in text {
+        if r"\.+*?()|[]{}^$&~-".contains(str(c)) {
+            out.push_char('\\')
+        }
+        out.push_char(c)
+    }
+    out.to_str()
+}
+
+/// Whether the pattern is anywhere in `text`.
+pub fn Regex.is_in(self, text: Str) -> Bool { self.ends.end_of(text, from: 0, any: true) is Some(_) }
+
+/// The first place in `text` where the pattern fits.
+pub fn Regex.find(self, text: Str) -> Option<Match> { self.find_from(text, 0) }
+
+/// The first place where the pattern fits at byte `from` of `text` or later. A
+/// character has to start there. What is before it still counts for `^` and
+/// `\b`.
+pub fn Regex.find_from(self, text: Str, from: Int) -> Option<Match>
+    requires is_between(text, from)
+    ensures result.map(fn(found) { found.start >= from }).unwrap_or(true)
+{
+    self.ends.end_of(text, from, any: false).map(fn(end) {
+        let start = self.starts.start_of(text, from, end).expect("what ends somewhere starts somewhere")
+        Match { start, end, text: text.byte_slice(start: start, end: end) }
+    })
+}
+
+/// All places in `text` where the pattern fits, from the first to the last.
+/// They do not overlap.
+pub fn Regex.find_all(self, text: Str) -> Iter<Match> {
+    var from = 0
+    var last = -1
+    while from <= text.byte_len() {
+        let Some(found) = self.find_from(text, from) else { return }
+        from = found.end
+        if found.start == found.end {
+            // The empty text is not found right after another, and again and
+            // again at one place.
+            from += if from < text.byte_len() { text.char_at_byte(from).len_utf8() } else { 1 }
+        }
+        if found.start < found.end || found.start != last {
+            yield found
+        }
+        last = found.end
+    }
+}
+
+/// The first place in `text` where the pattern fits, with its groups. This
+/// takes longer than `find`.
+pub fn Regex.groups(self, text: Str) -> Option<Groups> {
+    self.find(text).map(fn(found) { self.groups_at(text, found) })
+}
+
+/// All places in `text` where the pattern fits, with their groups.
+pub fn Regex.groups_all(self, text: Str) -> Iter<Groups> {
+    for found in self.find_all(text) {
+        yield self.groups_at(text, found)
+    }
+}
+
+/// The groups of `found`, which is in `text`.
+fn Regex.groups_at(self, text: Str, found: Match) -> Groups {
+    let start = found.start
+    if self.names.len() == 1 {
+        return Groups { text, slots: [start, found.end], names: self.names }
+    }
+    let program = self.walker.program
+    let none = [-1].repeat(program.slots)
+    // Those of the one that fits, once there is one.
+    var best = none
+    var threads = [Thread { step: program.start, slots: none }]
+    var before = side_of(byte_or_end(text, start - 1))
+    var at = start
+    while threads.len() > 0 {
+        let byte = byte_or_end(text, at)
+        let after = side_of(byte)
+        let reached = self.walker.walk(threads, before, after, at)
+        threads = []
+        for thread in reached {
+            match program.steps[thread.step] {
+                .Byte(ways) => {
+                    for way in ways {
+                        if way.bytes.has(byte) {
+                            threads.push(Thread { step: way.next, ..thread })
+                        }
+                    }
+                }
+                .Found => {
+                    // What comes later counts less.
+                    best = thread.slots
+                    break
+                }
+                .Both { .. } | .At { .. } | .Note { .. } => {}
+            }
+        }
+        before = after
+        at += 1
+    }
+    Groups { text, slots: best, names: self.names }
+}
+
+/// What group `number` found, or None if it is not in what was found, as
+/// `(b)` in `a|(b)`. Groups count from 1, by their `(`. 0 is all of it.
+pub fn Groups.get(self, number: Int) -> Option<Match>
+    requires number >= 0 && number < self.names.len()
+{
+    let start = self.slots[2 * number]
+    let end = self.slots[2 * number + 1]
+    if start < 0 { None } else { Some(Match { start, end, text: self.text.byte_slice(start: start, end: end) }) }
+}
+
+/// What the group with this name found, as `(?<name>b)`.
+pub fn Groups.named(self, name: Str) -> Option<Match>
+    requires self.names.contains(Some(name))
+{
+    let place = self.names.iter().enumerate().find(fn(n) { n.1 == Some(name) })
+    self.get(place.expect("the pattern has a group {name}").0)
+}
+
+/// The text of group `number`, or "" if it is not in what was found.
+pub fn Groups.text_of(self, number: Int) -> Str
+    requires number >= 0 && number < self.names.len()
+{
+    self.get(number).map(fn(found) { found.text }).unwrap_or("")
+}
+
+/// `text` with what `with` gives in place of each text that the pattern finds.
+pub fn Regex.replace(self, text: Str, with: fn(Groups) -> Str) -> Str {
+    let out = StrBuilder()
+    var done = 0
+    for found in self.find_all(text) {
+        out.push(text.byte_slice(start: done, end: found.start))
+        out.push(await with(self.groups_at(text, found)))
+        done = found.end
+    }
+    out.push(text.byte_slice(start: done, end: text.byte_len()))
+    out.to_str()
+}
+
+/// What is between the texts that the pattern finds.
+pub fn Regex.split(self, text: Str) -> List<Str>
+    ensures result.len() > 0
+{
+    var out = []
+    var done = 0
+    for found in self.find_all(text) {
+        out.push(text.byte_slice(start: done, end: found.start))
+        done = found.end
+    }
+    out.push(text.byte_slice(start: done, end: text.byte_len()))
+    out
+}

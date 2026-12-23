@@ -1,0 +1,11 @@
+// A product with a number that is one of three.
+record L { last: Int
+bits: Int
+sect: Int } where bits is 12 | 16 | 32 && last >= 2 && (last + 1) * bits <= sect * 512 * 8
+fn f(c: Int, s: Int) -> Option<L> {
+  let bits = if c < 4085 { 12 } else { 16 }
+  let last = c + 1
+  if c < 1 || c > 60000 || (last + 1) * bits > s * 512 * 8 { return None }
+  Some(L { last: last, bits: bits, sect: s })
+}
+print(f(c: 4, s: 12) is Some(_))

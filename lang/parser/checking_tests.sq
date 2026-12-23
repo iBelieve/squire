@@ -164,6 +164,9 @@ test "a record of data has a function that reads it" {
     let calls = "record T {{}}\nrecord U {{}}\ntrait Load {{ fn load(self, s: Str) -> Bool {{ T.from_sqd(s) is Ok(_) }} }}\nimpl Load for T {{ fn load(self, s: Str) -> Bool {{ U.from_sqd(s) is Ok(_) }} }}\ntest \"t\" {{ let _ = T.from_sqd(\"\")? }}"
     let both = texts_of([("", calls)], None)?
     assert_eq((both.contains("T.from_sqd"), both.contains("U.from_sqd")), (true, true))
+    // Or it is passed on, with no call of its own.
+    let passed = "record T {{}}\nfn f(s: Str) {{\n    let read = T.from_sqd\n    let _ = read(s)\n}}"
+    assert_eq((texts_of([("", passed)], None)?.contains("T.from_sqd"), wrong_with([("", passed)])), (true, "nothing"))
     assert_eq(wrong_with(reads("record T {{}}\nfn T.from_sqd(_s: Str) -> Int {{ 1 }}")), "nothing")
 }
 

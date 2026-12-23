@@ -3,20 +3,7 @@
 // ask it.
 use @/database/Database
 use @/file/Memory
-use @/tests/answer
-
-/// What `sql` does to `db`, as text.
-fn outcome(db: Database<Memory>, sql: Str) -> Str {
-    let result = if sql.starts_with("SELECT") { answer(db, sql) } else { count(db, sql) }
-    match result {
-        Ok(text) => text,
-        Err(why) => "error: {why}",
-    }
-}
-
-fn count(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
-    Ok("{db.execute(sql)?}")
-}
+use @/tests/outcome
 
 /// Run statements on a new database, and compare what each does.
 fn check(statements: List<(Str, Str)>) -> Result<Nil, Str> {
@@ -422,7 +409,7 @@ test "what an INSERT does instead of failing" {
         ("INSERT INTO t AS u VALUES (9, 'x', 8, 0) ON CONFLICT(b) DO UPDATE SET c = u.c || '!'", "1"),
         ("INSERT INTO t AS u VALUES (9, 'x', 8, 0) ON CONFLICT(b) DO UPDATE SET c = t.c || '!'", "error: no such column: t.c"),
         ("INSERT INTO t(b) SELECT b FROM t WHERE true ON CONFLICT(b) DO UPDATE SET d = excluded.a", "2"),
-        ("INSERT INTO t(b) SELECT b FROM t ON CONFLICT(b) DO UPDATE SET d = excluded.a", "error: syntax error near ON"),
+        ("INSERT INTO t(b) SELECT b FROM t ON CONFLICT(b) DO UPDATE SET d = excluded.a", "error: a JOIN clause is required before ON or USING"),
         ("INSERT INTO t DEFAULT VALUES ON CONFLICT DO NOTHING", "error: syntax error near ON"),
         ("SELECT * FROM t", "1, 'x', 'only a!', 3; 2, 'y', 'only b', 3"),
         ("INSERT INTO t VALUES (1, 'q', 8, 0) ON CONFLICT(rowid) DO UPDATE SET d = 'rowid'", "1"),
@@ -536,7 +523,7 @@ test "statements that make no sense" {
         ("INSERT INTO t VALUES (1, 2) ON CONFLICT (a DO NOTHING", "error: syntax error near DO"),
         ("INSERT INTO t VALUES (1, 2) ON CONFLICT DO SOMETHING", "error: syntax error near SOMETHING"),
         ("INSERT INTO t VALUES (1, 2) ON CONFLICT DO UPDATE a", "error: syntax error near a"),
-        ("INSERT INTO t SELECT * FROM t ON CONFLICT DO NOTHING", "error: syntax error near ON"),
+        ("INSERT INTO t SELECT * FROM t ON CONFLICT DO NOTHING", "error: a JOIN clause is required before ON or USING"),
         ("INSERT OR NOTHING INTO t VALUES (1, 2)", "error: syntax error near NOTHING"),
         ("INSERT INTO other.t VALUES (1, 2)", "error: no such database: other"),
         ("DELETE t", "error: syntax error near t"),
@@ -569,7 +556,7 @@ test "constraints that make no sense" {
         ("CREATE TABLE t(a CONSTRAINT)", "error: syntax error near )"),
         ("CREATE TABLE t(a DEFAULT)", "error: syntax error near )"),
         ("CREATE TABLE t(a DEFAULT (1)", "error: the statement is not complete"),
-        ("CREATE TABLE t(a DEFAULT left)", "error: LEFT is not supported yet"),
+        ("CREATE TABLE t(a DEFAULT left)", "error: syntax error near left"),
         ("CREATE TABLE u(a DEFAULT -'x' NULL ON CONFLICT FAIL)", "0"),
         ("CREATE TABLE t(a NOT NULL ON CONFLICT NOTHING)", "error: syntax error near NOTHING"),
         ("CREATE TABLE t(a PRIMARY)", "error: syntax error near )"),
@@ -644,5 +631,73 @@ test "rows and entries on many pages" {
         ("DELETE FROM t", "22"),
         ("DROP TABLE w", "0"),
         ("SELECT count(*) FROM t", "0"),
+    ])?
+}
+
+test "a key that has a column twice" {
+    check([
+        ("CREATE TABLE t(a REAL, b, PRIMARY KEY (a COLLATE NOCASE, a, b)) WITHOUT ROWID", "0"),
+        ("INSERT INTO t VALUES (4, 1), ('k', 7)", "2"),
+        ("UPDATE t SET b = b + 1, a = 2.5 WHERE a = 4", "1"),
+        ("SELECT * FROM t", "2.5, 2; 'k', 7"),
+        ("DELETE FROM t WHERE b = 7", "1"),
+        ("SELECT * FROM t", "2.5, 2"),
+    ])?
+}
+
+test "a table that goes while a query is read" {
+    let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    for sql in ["CREATE TABLE b(x)", "INSERT INTO b VALUES (1)", "CREATE TABLE t(a)", "INSERT INTO t VALUES (1), (2)"] {
+        let _ = db.execute(sql)?
+    }
+    let later = db.query("SELECT 1 UNION ALL SELECT x FROM b")?
+    let inside = db.query("SELECT (SELECT x FROM b WHERE v.column1 > 0) FROM (VALUES (1), (2)) AS v")?
+    assert(later.next()? is Some(_), "the first row")
+    assert(inside.next()? is Some(_), "the first row")
+    for sql in ["DROP TABLE b", "CREATE TABLE c(y)", "INSERT INTO c VALUES ('of another table')"] {
+        let _ = db.execute(sql)?
+    }
+    assert(later.next() is Err(_), "the table is gone")
+    assert(inside.next() is Err(_), "the table is gone")
+}
+
+test "queries in statements that change a table" {
+    check([
+        ("CREATE TABLE t(a, b)", "0"),
+        ("CREATE TABLE u(a, c)", "0"),
+        ("INSERT INTO u VALUES (1, 'one'), (2, 'two')", "2"),
+        ("INSERT INTO t SELECT u.a, x.c FROM u JOIN u AS x ON u.a < x.a", "1"),
+        ("INSERT INTO t VALUES ((SELECT count(*) FROM t), 0), ((SELECT count(*) FROM t), 0)", "2"),
+        ("SELECT * FROM t", "1, 'two'; 1, 0; 1, 0"),
+        ("WITH x(n) AS (SELECT 5 UNION ALL SELECT 6) INSERT INTO t SELECT n, n FROM x", "2"),
+        ("UPDATE t SET b = (SELECT c FROM u WHERE u.a = t.a) WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)", "3"),
+        ("WITH x(n) AS (SELECT 5) DELETE FROM t WHERE a IN x", "1"),
+        ("DELETE FROM t WHERE a > (SELECT avg(a) FROM t)", "1"),
+        ("SELECT * FROM t", "1, 'one'; 1, 'one'; 1, 'one'"),
+        ("INSERT INTO t SELECT * FROM t WHERE 1 ON CONFLICT DO NOTHING", "3"),
+        ("CREATE TABLE k(a INTEGER PRIMARY KEY, c)", "0"),
+        ("INSERT INTO k VALUES (1, 'old')", "1"),
+        ("INSERT INTO k VALUES (1, 'new') ON CONFLICT DO UPDATE SET c = (SELECT k.c || excluded.c)", "1"),
+        ("SELECT * FROM k", "1, 'oldnew'"),
+    ])?
+}
+
+test "views" {
+    check([
+        ("CREATE TABLE t(a, b)", "0"),
+        ("INSERT INTO t VALUES (1, 'x'), (2, 'y')", "2"),
+        ("CREATE VIEW v(n, m) AS SELECT a + 1, b FROM t", "0"),
+        ("SELECT n, m FROM v WHERE n > 2", "3, 'y'"),
+        ("SELECT v.m, t.b FROM v JOIN t ON v.n = t.a", "'x', 'y'"),
+        ("CREATE VIEW v AS SELECT 1", "error: there is already a view named v"),
+        ("CREATE VIEW IF NOT EXISTS v AS SELECT 1", "0"),
+        ("DROP TABLE v", "error: use DROP VIEW to delete view v"),
+        ("DROP VIEW t", "error: use DROP TABLE to delete table t"),
+        ("INSERT INTO v VALUES (1, 2)", "error: cannot modify v because it is a view"),
+        ("DROP VIEW v", "0"),
+        ("SELECT * FROM v", "error: no such table: v"),
+        ("CREATE VIEW a AS SELECT * FROM b", "0"),
+        ("CREATE VIEW b AS SELECT * FROM a", "0"),
+        ("SELECT * FROM a", "error: view a is circularly defined"),
     ])?
 }

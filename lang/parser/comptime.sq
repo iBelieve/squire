@@ -10,7 +10,7 @@ use @/checker/Checker
 use @/lexer/Pos
 use @/notes/{Filled, FunctionNote, Note}
 use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Maker, Name, Needed, Param, Part, Pattern, Stmt, StmtKind, Type}
-use @/types/Ty
+use @/types/{NEVER, Ty}
 use @/walk/calls
 
 /// A call of a function with a comptime type parameter, `of`: the name it calls it
@@ -239,7 +239,7 @@ fn written(ty: Ty) -> Type {
         .List(item) => .Named { name: Name.of("List"), args: [written(item)] },
         .Iter { item, .. } => .Named { name: Name.of("Iter"), args: [written(item)] },
         .Tuple(parts) => .Tuple(all(parts)),
-        .Fn { params, ret, .. } => .Fn { params: all(params), ret: Some(written(ret)) },
+        .Fn { params, ret, eff } => .Fn { params: all(params), ret: Some(written(ret)), is_sync: eff == NEVER },
         .Named { name, args } => .Named { name: Name.of(name), args: all(args) },
         _ => .Named { name: Name.of(ty.shown()), args: [] },
     }
@@ -434,6 +434,7 @@ fn Copier.pattern(self, pattern: Pattern) -> Pattern {
         .Case { case, inner } => .Case { case: fresh_case(case), inner: inner.map(fn(p) { self.pattern(p) }) },
         .Fields { maker, fields, rest } =>
             .Fields { maker: self.maker(maker), fields: fields.iter().map(fn(f) { FieldPattern { name: f.name, pattern: self.pattern(f.pattern) } }).to_list(), rest },
+        .Const(name) => .Const(fresh(name)),
         .Tuple(parts) => .Tuple(all(parts)),
         .Or(either) => .Or(all(either)),
         _ => pattern,
@@ -449,7 +450,7 @@ fn Copier.ty(self, ty: Type) -> Type {
             Some(given) => written(given),
             None => .Named { name: fresh(name), args: all(args) },
         },
-        .Fn { params, ret } => .Fn { params: all(params), ret: self.optional_type(ret) },
+        .Fn { params, ret, is_sync } => .Fn { params: all(params), ret: self.optional_type(ret), is_sync },
         .Tuple(parts) => .Tuple(all(parts)),
     }
 }

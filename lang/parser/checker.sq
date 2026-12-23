@@ -230,13 +230,13 @@ pub class Checker {
     var in_const: Bool,
     /// The globals that are `const`s.
     var consts: Set<Str>,
+    /// Those of earlier inputs that this one defines again, further down: a match before that
+    /// cannot tell which of their values it is about.
+    var redefined: Set<Str>,
     /// Whether a top-level `let` of data may stay a `let`: anywhere but in a program's
     /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
     /// a seed knows `const`.
     var data_lets: Bool,
-    /// Whether each statement of the input is a fake's, whose lets stand in for an
-    /// interface's: a fake holds no consts.
-    var in_fakes: List<Bool>,
     var comptime: Comptime,
     /// Whether it checks a copy of a function with a comptime type parameter in which a
     /// `comptime for` has no fields to go over: a local may be unused there.
@@ -313,8 +313,8 @@ pub fn Checker.new() -> Checker {
         is_trial: false,
         in_const: false,
         consts: Set(),
+        redefined: Set(),
         data_lets: true,
-        in_fakes: [],
         comptime: Comptime.new(),
         in_fieldless_copy: false,
     }
@@ -572,6 +572,8 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         } else {
             wrong.push((site.at, if site.what == LOOP_ITER {
                 "this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+            } else if (match site.eff { .Node(n) => self.unknowns.effects.is_up_to_functions(n), _ => false }) {
+                "{site.what} can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)"
             } else {
                 "{site.what} can suspend, so its call needs `await` before it: other tasks may run while it waits"
             }))
@@ -719,7 +721,7 @@ test "a loop's Iter that suspends" {
     let checker = in_function([])
     checker.reaches(.Suspends, LOOP_ITER)
     assert_eq((checker.own_node(), wrong(checker.check_awaits()).starts_with("this loop's Iter")), (checker.top_node, true))
-    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's")
+    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's", checker.at)
     assert(wrong(checker.solve_effects()).starts_with("it is a module's"), "it says why")
 }
 

@@ -9,14 +9,16 @@
 //! error and its explanation sit side by side. Every error the tests make
 //! must have a code of its own: `tests.rs` fails on [`OTHER`].
 
-use crate::ast::Block;
+use crate::ast::{Block, StmtKind};
 use crate::check::Checker;
 use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
+use crate::prove::Proofs;
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::rc::Rc;
 
 /// A kind of error, named so that it never changes.
 pub struct Code {
@@ -182,15 +184,17 @@ pub fn json_str(text: &str) -> String {
 /// Then, once it has no other errors, every repeat of
 /// [`dupes::LIMIT`] code lines or more ([`dupes`]).
 pub fn check_program(source: impl Into<Source>) -> Vec<Diagnostic> {
-    match checked_program(source) {
+    match checked_program(source, true) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
 /// `source`, a program (or a library), parsed and checked; or its errors (a syntax
-/// error alone, or every type error and `todo()`, in line order).
-pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnostic>> {
+/// error alone, or every type error and `todo()`, in line order). With
+/// `prove`, the contracts that are never true somewhere are errors too: that
+/// takes longer.
+pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked, Vec<Diagnostic>> {
     let source = source.into();
     let (mut checker, prelude) = Checker::new();
     let read = (source.read_for(&mut checker, &HashSet::new())).map_err(Wrong::diagnostics)?;
@@ -206,12 +210,42 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
     {
         return Err(with_todos(vec![Diagnostic::from(problem)], &checker));
     }
+    let mut blocks = vec![prelude.block, program];
+    let mistakes = match prove {
+        true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
+        false => Vec::new(),
+    };
+    let program = blocks.pop().expect("the program");
     Ok(Checked {
         source: read.text,
         program: source.own_code(program),
         todos: with_todos(Vec::new(), &checker),
+        mistakes,
         checker,
     })
+}
+
+/// The names of the functions that a program, or a library, marks `pub`.
+pub fn public(program: &Block) -> Vec<Rc<str>> {
+    let public = program.stmts.iter().filter(|stmt| stmt.public);
+    public
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => def.name.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An error for each contract that is never true somewhere.
+pub fn mistakes(proofs: &Proofs) -> Vec<Diagnostic> {
+    let error = |(at, what): &(Pos, String)| Diagnostic::new(Kind::Type, *at, what.clone());
+    proofs.never().iter().map(error).collect()
+}
+
+/// The error that stops the build of code with one, if there is any.
+pub fn mistake(proofs: &Proofs) -> Option<String> {
+    let (at, what) = proofs.never().first()?;
+    Some(format!("type error: line {}: {what}", at.line))
 }
 
 /// A file's own code, parsed and checked with no errors: what the checks
@@ -222,14 +256,18 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
+    /// The contracts in it that are never true somewhere, if asked for.
+    pub mistakes: Vec<Diagnostic>,
     /// What checked it, which knows its types.
     pub checker: Checker,
 }
 
 impl Checked {
-    /// Every error in it: its `todo()`s and its repeats, in line order.
+    /// Every error in it: its `todo()`s, its contracts that are never true
+    /// and its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found = self.todos.clone();
+        found.extend(self.mistakes.clone());
         found.extend(dupes::diagnostics(&self.source, &self.program));
         found.sort_by_key(|d| (d.line, d.col));
         found
@@ -407,6 +445,22 @@ static CODES: &[Code] = &[
             "cannot have requires: check inside",
             "cannot have requires: no call",
             "a contract's condition",
+        ],
+    },
+    Code {
+        name: "never-true",
+        title: "a contract that is false whenever the program comes there",
+        explain: "What the code says before this makes the condition false each time: the call, or the record\n\
+                  made here, would stop the program. Ask first, as any other value could come, or change what\n\
+                  is passed or what the contract says. For an ensures, there is a way through the function\n\
+                  that gives what it says it never gives.\n\n\
+                  fn half(n: Int) -> Int requires n > 1 { n / 2 }\n\
+                  half(1)                          // never true\n\
+                  if n < 0 { half(n) }             // never true\n\
+                  if n > 1 { half(n) } else { 0 }",
+        patterns: &[
+            ", which is never true here",
+            ", but there is a way through it that never makes that so",
         ],
     },
     Code {
@@ -660,7 +714,8 @@ static CODES: &[Code] = &[
                   file's tests. Its functions have the types the interface gives them (it can leave some out,\n\
                   and add helpers of its own for the tests), and it defines a resource for each one it hands\n\
                   out: resource Connection { ... }, with the fields it wants. The interface's records and\n\
-                  enums are there already.",
+                  enums are there already. Its variables are set before the file's lets, which can call it:\n\
+                  they can use the file's consts, and consts of its own, but not those lets.",
         patterns: &[
             "a fake stands in for",
             "two fakes of",
@@ -874,7 +929,10 @@ static CODES: &[Code] = &[
         title: "a call that can suspend without await, or await on one that cannot",
         explain: "A call that can suspend (it waits, so other tasks run) is marked with await, so readers\n\
                   see where the world may change. await before a call that cannot suspend is an error too.\n\n\
-                  let body = await fetch(url)",
+                  let body = await fetch(url)\n\n\
+                  A function can be passed one that suspends, and calls it with await: it then suspends\n\
+                  if that one does. If it should not, say so in the type, and call it without await:\n\n\
+                  fn until(is_ready: sync fn() -> Bool) { while !is_ready() { await yield_now() } }",
         patterns: &[
             "the loop needs `await`",
             "so it needs `await`",
@@ -886,7 +944,8 @@ static CODES: &[Code] = &[
         name: "cannot-suspend",
         title: "code that can suspend where nothing may",
         explain: "Some places run without waiting: a trait's methods, a record's function fields, a\n\
-                  module's top-level code. A function that can suspend cannot go there (not yet).",
+                  module's top-level code. A function that can suspend cannot go there (not yet). Nor can it\n\
+                  go to a parameter whose type is sync fn(...): its function calls it without waiting.",
         patterns: &[
             "cannot suspend",
             "a function that can suspend cannot go",
@@ -970,6 +1029,25 @@ static CODES: &[Code] = &[
             "ignores nothing",
             "and no arm has it",
             "only what always fits",
+        ],
+    },
+    Code {
+        name: "const-pattern",
+        title: "a name in a pattern that is not a const it can match",
+        explain: "In a pattern, a name that starts with a capital is a const, and the pattern fits its\n\
+                  value. A name that starts with a small letter is new: it fits anything, and names it.\n\
+                  A match has to say what its arms leave out, so the const is a number, a character, a\n\
+                  Str or a Bool, worked out with no function and no shift, though u8(1) is fine.\n\
+                  Any other value goes in a condition.\n\n\
+                  const OFFER: U8 = 2\n\
+                  const ACK: U8 = 5\n\
+                  match kind { OFFER => \"offer\", ACK => \"ack\", _ => \"other\" }\n\
+                  match kind { k if k == last() => \"last\", _ => \"other\" }",
+        patterns: &[
+            "a name with a capital is a const",
+            "so a const in a pattern is",
+            "is a type, not a const",
+            "which of its values to fit",
         ],
     },
     Code {
@@ -1122,6 +1200,7 @@ static CODES: &[Code] = &[
             "has no field",
             "has no case",
             "has no static function",
+            "has no function",
             "holds no value",
             "unknown",
         ],
@@ -1130,7 +1209,8 @@ static CODES: &[Code] = &[
         name: "wrong-use",
         title: "a function, method, type or case used the wrong way",
         explain: "Built-ins are either functions or methods, never both; types are made with Name { ... };\n\
-                  cases that hold a value are called with it. The message names the right form.",
+                  cases that hold a value are called with it. The message names the right form. A function\n\
+                  defined on a type is a value by its whole name: ps.iter().map(Point.norm).",
         patterns: &[
             "is a static function",
             "runs by itself",
@@ -1151,6 +1231,7 @@ static CODES: &[Code] = &[
             "is an enum, not a record",
             "is an enum: match on it",
             "takes own parameters, so it is only called",
+            "changes what it is given, so it is only called",
             "Self is the type",
             "first parameter is self",
         ],
@@ -1383,10 +1464,10 @@ mod tests {
         assert_eq!(found, [(2, "todo"), (4, "type-mismatch"), (5, "todo")]);
         // A build in CI refuses it, so none ships; elsewhere it builds.
         let unfinished = source.split("let x").next().unwrap();
-        let err = crate::compile::build(unfinished, true).unwrap_err();
+        let err = crate::compile::build(unfinished, true, false).unwrap_err();
         assert_eq!(err, format!("type error: line 2: {TODO_MESSAGE} (CI refuses it)"));
         assert_eq!(Diagnostic::from_message(&err).code, "todo");
-        assert!(crate::compile::build(unfinished, false).is_ok());
+        assert!(crate::compile::build(unfinished, false, false).is_ok());
     }
 
     #[test]

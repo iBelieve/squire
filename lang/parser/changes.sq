@@ -6,6 +6,7 @@ use @/lexer/Pos
 use @/scope/method_parts
 use @/tree/{Function, ImplDef, Stmt, StmtKind}
 use @/types/Scheme
+use @/const_patterns/value_of
 use @/written/constants_text
 use @/generic/Seen
 use @/known/TraitInfo
@@ -294,6 +295,10 @@ fn Checker.keeps_type(self, input: Input, name: Str, at: Int) -> Result<Nil, Str
     let settled = if global.kind == .Fn { ty } else { self.unknowns.effects.settled_type(ty, labels: false) }
     global.scheme = Scheme { ty: settled, ..global.scheme }
     let Some(old) = input.known.globals.get(name) else { return Ok(nil) }
+    if old.value is Some(_) && old.value != global.value {
+        self.at = stmt.at
+        no_users("{name} would have another value", self.users_of(input, [value_of(name)], fn(_, user) { user.uses.contains(value_of(name)) }))?
+    }
     let Some(change) = global.changed_from(old) else { return Ok(nil) }
     var users = list(self.users_of(input, [name], fn(_, user) { user.uses.contains(name) }))
     // This input's code that used it before a `let` changed it (a `fn`'s new type

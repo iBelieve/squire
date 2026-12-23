@@ -127,7 +127,6 @@ fn lines_of(sources: Sources, file: Int) -> (U32, U32) {
 fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer, Refusal> {
     let checker = self.checker
     let stmts = program.iter().map(fn(one) { one.stmt }).to_list()
-    checker.in_fakes = program.iter().map(fn(one) { one.in_fake }).to_list()
     let Checked { input, shown } = checker.check(stmts, wants_all).map_err(fn(problems) { Refusal { problems, todos: checker.todos, incomplete: false } })?
     self.input = Some(input)
     let writer = Writer.new(solved: Some(checker))

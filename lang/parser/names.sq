@@ -552,7 +552,7 @@ fn Names.ty(self, ty: Type) {
             }
             self.types(args)
         }
-        .Fn { params, ret } => {
+        .Fn { params, ret, .. } => {
             self.types(params)
             self.optional_type(ret)
         }
@@ -582,7 +582,7 @@ fn Names.exposes(self, what: Str, ty: Type, generics: List<Generic>) {
                 self.exposes(what, arg, generics)
             }
         }
-        .Fn { params, ret } => {
+        .Fn { params, ret, .. } => {
             for param in params {
                 self.exposes(what, param, generics)
             }
@@ -990,6 +990,7 @@ fn Names.pattern(self, pattern: Pattern) {
             }
         }
         .Bind(name) => self.define(name.text),
+        .Const(name) => self.value(name),
         .Tuple(parts) | .Or(parts) => {
             for part in parts {
                 self.pattern(part)

@@ -22,7 +22,7 @@ pub record Partition {
     kind: PartitionKind,
     /// Its name; "" in an MBR, which has none.
     name: Str,
-}
+} where start >= 0
 
 /// What a partition is for.
 pub enum PartitionKind {
@@ -193,7 +193,10 @@ fn logical<D: Disk>(disk: D, partitions: List<Partition>) -> Result<List<Partiti
                     })
                 }
             }
-            next = table.link.map(fn(link) { outer.start + int(link.start) })
+            next = match table.link {
+                Some(link) => Some(outer.start + int(link.start)),
+                None => None,
+            }
         }
         check_overlaps(used)?
     }
@@ -215,7 +218,9 @@ record Table {
 }
 
 /// The table in sector `here` of an extended partition.
-fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str> {
+fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str>
+    requires here >= 0
+{
     let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
     if sector.u16_le(510) != MBR_MAGIC {
         return damaged()
@@ -253,7 +258,9 @@ fn starts_file_system(sector: Bytes) -> Bool {
 
 /// The header of the copy of `disk`'s GPT whose header is in sector `here`,
 /// or None if it is damaged.
-fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str> {
+fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str>
+    requires here >= 0
+{
     let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
     let header = Header.from_bytes(sector, 0)?
     if header.magic != bytes("EFI PART") || int(header.size) < 92 || int(header.size) > SECTOR {
@@ -570,7 +577,7 @@ const SIZE = 40
 /// A disk with a GPT of two partitions. `first` changes the header of its
 /// first copy, and `second` that of the second, before their checksums are
 /// put in.
-fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes {
+fn with_gpt(first: sync fn(Header) -> Header, second: sync fn(Header) -> Header) -> Bytes {
     var entry = bytes(128)
     entry.set_bytes(0, bytes([u8(1)]))
     entry.set_le(32, u64(5))
@@ -601,8 +608,8 @@ fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes 
     var disk = mbr([(PROTECTIVE, 1, SIZE - 1)]) + bytes((SIZE - 1) * SECTOR)
     disk.set_bytes(2 * SECTOR, entries)
     disk.set_bytes((SIZE - 2) * SECTOR, entries)
-    disk.set_bytes(SECTOR, header_sector(await first(header)))
-    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(await second(last)))
+    disk.set_bytes(SECTOR, header_sector(first(header)))
+    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(second(last)))
     disk
 }
 

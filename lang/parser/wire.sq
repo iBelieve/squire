@@ -597,8 +597,8 @@ fn Writer.ty(self, ty: Type) {
             self.name(name)
             self.types(args)
         }
-        .Fn { params, ret } => {
-            self.put(1)
+        .Fn { params, ret, is_sync } => {
+            self.put(if is_sync { 3 } else { 1 })
             self.types(params)
             self.optional_type(ret)
         }
@@ -947,6 +947,14 @@ pub fn Writer.pattern(self, pattern: Pattern) {
             self.put(5)
             self.flag(b)
         }
+        // Code that is checked has its value.
+        .Const(name) => match self.solved {
+            Some(checker) => self.pattern(checker.with_values(pattern)),
+            None => {
+                self.put(11)
+                self.name(name)
+            }
+        },
         .Range { chars, start, end, included } => {
             self.put(6)
             self.flag(chars)

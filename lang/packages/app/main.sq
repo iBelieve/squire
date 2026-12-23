@@ -28,6 +28,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(middle(p, Point.at(x: 5, y: 6)), Bend.Left(p), corner(.Left(p)), corner(.Right))
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
     print(Circle.new(1) == Circle.new(1), Shape.Round(Circle.new(1)) == .Round(Circle.new(1)), Circle.new(1) === Circle.new(1))
+    print(["4,5"].iter().map(Point.parse).to_list(), [2, 3].iter().map(Circle.new).map(Circle.name).to_list())
     print(Circle.new(9).name(), shapes_of([.Square(1), .Round(Circle.new(1))]))
     print(shapes_of, name_of(Shape.Square(1)))
     let wide = Shape.Oblong { width: 4, height: 2 }
