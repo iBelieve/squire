@@ -6,6 +6,7 @@
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
 //! squire api [--json] [--wit DIR] FILE...     what each offers other code, as signatures
+//! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -31,6 +32,10 @@
 //! fixing these can show more. So does the check for duplicate code
 //! (`duplicate-code`): a run of statements, 5 code lines or more, that
 //! repeats another.
+//!
+//! `check` runs the prover, as a release build does: a contract that is never
+//! true somewhere is an error (`never-true`), which a debug build would only
+//! find as it runs.
 //!
 //! Some errors have a fix, the edits that do what the message asks: an unused
 //! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
@@ -59,6 +64,9 @@
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
 //! FILE can also be any folder, for every program in it.
+//!
+//! `prove` lists the contracts of each file or package, and which of them
+//! a release build does not check, as they cannot fail: see [`prove`].
 
 use lang::api::{self, Api};
 use lang::data::{self, Schema};
@@ -67,13 +75,14 @@ use lang::dupes;
 use lang::fix::Fix;
 use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
+mod prove;
 mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,6 +92,7 @@ fn main() -> ExitCode {
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
         Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
+        Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -91,7 +101,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `fix`, `health`, `test` and `api` are asked.
+/// What `check`, `fix`, `health`, `test`, `api` and `prove` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
@@ -145,7 +155,8 @@ fn files(args: &[String]) -> Result<Options, ExitCode> {
 
 /// `file`, read, parsed and checked against the WIT files in `wit`; an
 /// error of its own (exit with 2) if it cannot be read or its world found.
-fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
+/// `prove` is as for [`diag::checked_program`].
+fn read(file: &str, wit: &Path, prove: bool) -> Result<(Source, Checked), ExitCode> {
     let failed = |e: String| {
         eprintln!("{e}");
         ExitCode::from(2)
@@ -154,7 +165,7 @@ fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
         return Err(failed(format!("{file} is a data file, with no code in it")));
     }
     let source = Source::load(Path::new(file)).map_err(failed)?;
-    let checked = checked_source(&source, wit).map_err(|e| failed(format!("{file}: {e}")))?;
+    let checked = checked_source(&source, wit, prove).map_err(|e| failed(format!("{file}: {e}")))?;
     Ok((source, checked))
 }
 
@@ -208,7 +219,7 @@ fn check(options: &Options) -> ExitCode {
             }
             continue;
         }
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, true) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -249,7 +260,7 @@ fn fix(options: &Options) -> ExitCode {
         // fixes that undo each other end up where they were.
         let mut before = BTreeSet::new();
         for _ in 0..ROUNDS {
-            let (source, checked) = match read(file, &options.wit) {
+            let (source, checked) = match read(file, &options.wit, false) {
                 Ok(read) => read,
                 Err(code) => return code,
             };
@@ -331,7 +342,7 @@ fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
     for file in &options.files {
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -485,17 +496,18 @@ type Checked = Result<diag::Checked, Vec<Diagnostic>>;
 
 /// `source`, parsed and checked, as a program or as a component whose
 /// world is in `wit`; an error of its own if its world cannot be found.
-fn checked_source(source: &Source, wit: &Path) -> Result<Checked, String> {
+/// `prove` is as for [`diag::checked_program`].
+fn checked_source(source: &Source, wit: &Path, prove: bool) -> Result<Checked, String> {
     if matches!(source.header(), Ok(lang::module::Header::Program)) {
-        return Ok(diag::checked_program(source));
+        return Ok(diag::checked_program(source, prove));
     }
-    lang::wit::checked_file(source, wit)
+    lang::wit::checked_file(source, wit, prove)
 }
 
 /// Every error in `source`, as `check` finds them.
 #[cfg(test)]
 fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>, String> {
-    Ok(match checked_source(&source.into(), wit)? {
+    Ok(match checked_source(&source.into(), wit, true)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -504,7 +516,7 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
 fn print_api(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for (i, file) in options.files.iter().enumerate() {
-        let (source, checked) = match read(file, &options.wit) {
+        let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -729,7 +741,7 @@ mod tests {
     fn code_with_errors_still_has_its_signatures() {
         let api = |text: &str| {
             let source = Source::from(text);
-            let checked = checked_source(&source, &wit()).unwrap();
+            let checked = checked_source(&source, &wit(), false).unwrap();
             let (found, errors) = api_of("a.sq", &source, &checked);
             (found.map(|api| api.text()), errors)
         };
@@ -817,7 +829,7 @@ mod tests {
     fn health_lists_repeats_below_the_limit() {
         let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
         let source = Source::from(source);
-        let Ok(Ok(checked)) = checked_source(&source, &wit()) else {
+        let Ok(Ok(checked)) = checked_source(&source, &wit(), false) else {
             panic!("it checks")
         };
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);

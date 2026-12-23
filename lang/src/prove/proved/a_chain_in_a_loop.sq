@@ -1,0 +1,33 @@
+// What a call promises, held on to in a loop.
+class T {
+  var last: Int,
+  var n: Int,
+}
+fn T.has(self, x: Int) -> Bool { x >= 2 && x <= self.last }
+fn T.after(self, x: Int) -> Result<Option<Int>, Str>
+    ensures Ok(next) => self.has(x) && self.has(next.unwrap_or(2))
+{
+  if !self.has(x) || self.last < 2 { return Err("no") }
+  self.n += 1
+  if self.has(x + 1) { Ok(Some(x + 1)) } else { Ok(None) }
+}
+fn T.of(self, x: Int, index: Int) -> Result<Int, Str>
+    ensures Ok(c) => self.has(c)
+{
+  var here = x
+  var i = 0
+  if !self.has(here) || index > self.last { return Err("a") }
+  while i < index {
+    let Some(next) = self.after(here)? else { return Err("b") }
+    here = next
+    i += 1
+  }
+  Ok(here)
+}
+fn T.of2(self, x: Int) -> Result<Int, Str>
+    ensures Ok(c) => self.has(c)
+{
+    let Some(next) = self.after(x)? else { return Err("b") }
+    Ok(next)
+}
+print(T { last: 5, n: 0 }.of(x: 2, index: 1), T { last: 5, n: 0 }.of2(2))

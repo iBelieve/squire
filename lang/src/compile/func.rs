@@ -22,6 +22,7 @@ use crate::ast::{
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
+use crate::prove::Check;
 use crate::types::{Ty, Width};
 use crate::value::Floats;
 use std::collections::BTreeMap;
@@ -812,7 +813,7 @@ impl FnGen {
                 None => Ok(()),
             }
         })?;
-        match def.keeps.get() {
+        match Self::keeps(c, def) {
             true => self.keeping(c, &def.body, &params[0])?,
             false => self.block_in_scope(c, &def.body)?,
         }
@@ -1086,6 +1087,12 @@ impl FnGen {
         self.keep_rules(c, ty)?;
         self.emit(I::Drop);
         Ok(())
+    }
+
+    /// Whether the method `def`, as it returns, checks the invariants of its
+    /// object.
+    pub(super) fn keeps(c: &Compiler, def: &FnDef) -> bool {
+        def.keeps.get() && !c.proofs.proved(Check::Kept(def))
     }
 
     /// Fail if the value on the stack, a `ty`, breaks one of its rules. It
@@ -1721,7 +1728,7 @@ impl FnGen {
                     field_index: index,
                 });
                 // A method's own object is checked when it returns.
-                if !is_self(object) {
+                if !is_self(object) && !c.proofs.proved(Check::Set(&raw const value.node)) {
                     self.emit(I::LocalGet(o));
                     self.keep_rules(c, &ty)?;
                     self.emit(I::Drop);
@@ -1866,6 +1873,9 @@ impl FnGen {
                     None => self.emit(I::I32Const(0)),
                 }
                 self.leave(c)?;
+            }
+            StmtKind::Contract(contract) if c.proofs.proved(Check::Contract(&raw const **contract)) => {
+                self.emit(I::I32Const(0));
             }
             StmtKind::Contract(contract) => {
                 self.expr(c, &contract.condition)?;
@@ -2311,7 +2321,9 @@ impl FnGen {
                     }
                 }
                 self.emit(I::StructNew(st));
-                if let Maker::Record(_) = name {
+                if let Maker::Record(_) = name
+                    && !c.proofs.proved(Check::Made(&raw const e.node))
+                {
                     self.keep_rules(c, &ty)?;
                 }
             }
@@ -2708,6 +2720,7 @@ impl FnGen {
         if !c.fns.contains_key(name) {
             return Err(format!("{name} is not a function the compiler knows"));
         }
+        c.expected(name)?;
         if iter::inlined(&c.fns[name]) {
             return self.inline_call(c, e, name, receiver, args);
         }
@@ -3737,7 +3750,6 @@ impl FnGen {
         Ok(())
     }
 
-    /// Whether the two values of type `ty` on the stack are equal, as an i32.
     /// Mix the value of `ty` on the stack into the hash under it.
     pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
@@ -3755,10 +3767,12 @@ impl FnGen {
         Ok(())
     }
 
-    /// Compare the two values of type `ty`, which has `Ord`, on the stack,
+    /// Compare the two values of type `ty`, which has `Ord` or is a Map's
+    /// key, on the stack,
     /// as `value::compare` does: -1, 0 or 1 as the first comes before, with
     /// or after the second, or 2 if a NaN has no place.
     pub(super) fn compare(&mut self, c: &mut Compiler, ty: &Ty, floats: Floats) -> Gen {
+        note(|| format!("compare {}", kind(c.checker, ty)));
         let val = c.val(ty);
         let (val, less, more) = match ty {
             Ty::Str => {
@@ -3767,7 +3781,7 @@ impl FnGen {
             }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
             Ty::Int | Ty::Sized(_) => (val, I::I64LtS, I::I64GtS),
-            Ty::Char => (val, I::I32LtU, I::I32GtU),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => (val, I::I32LtU, I::I32GtU),
             Ty::Float if floats == Floats::Numbers => (val, I::F64Lt, I::F64Gt),
             Ty::Float => (ValType::I64, I::I64LtS, I::I64GtS),
             ty => {

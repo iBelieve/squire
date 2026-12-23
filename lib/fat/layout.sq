@@ -33,7 +33,11 @@ pub record Layout {
     /// Whether the first sector says that the volume was not closed, as some
     /// systems do there and not in the table.
     unclosed: Bool,
-} where bits is 12 | 16 | 32 && cluster_sectors > 0
+} where bits is 12 | 16 | 32 && cluster_sectors > 0 && last >= 2 &&
+    table >= 0 && tables >= 0 && root >= 0 && root_sectors >= 0 && data >= 0 &&
+    active.unwrap_or(0) >= 0 && info.unwrap_or(0) >= 0 &&
+    // The table has an entry for each cluster.
+    table_sectors >= 0 && (last + 1) * bits <= table_sectors * SECTOR * 8
 
 /// The first sector, up to where FAT32 differs from the others.
 record Boot le {
@@ -179,7 +183,10 @@ pub fn Layout.cluster_size(self) -> Int {
 }
 
 /// The first sector of cluster `number`.
-pub fn Layout.sector_of(self, number: Int) -> Int {
+pub fn Layout.sector_of(self, number: Int) -> Int
+    requires number >= 2
+    ensures result >= 0
+{
     self.data + (number - 2) * self.cluster_sectors
 }
 

@@ -1052,8 +1052,9 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
-/// How two values of `ty`, a record or tuple, compare: by the first field
-/// or part that differs (see [`FnGen::compare`]).
+/// How two values of `ty` compare (see [`FnGen::compare`]): a record or
+/// tuple by the first field or part that differs, an enum by its case and
+/// then what that holds.
 pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String> {
     let kind = match floats {
         Floats::Numbers => "compare",
@@ -1061,24 +1062,70 @@ pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String>
     };
     let val = c.val(ty);
     helper(c, kind, ty, vec![val, val], Some(ValType::I32), |c, f| {
-        let Lowered::Record { ty: st, fields } = c.lower(ty) else {
-            return Err(format!("cannot order {ty}s"));
-        };
         let result = f.local(ValType::I32);
-        for (i, (_, held)) in fields.iter().enumerate() {
-            for side in 0..2 {
-                f.emit(I::LocalGet(side));
-                f.emit(I::StructGet {
-                    struct_type_index: st,
-                    field_index: i as u32,
-                });
-            }
+        // Return how the two on the stack compare, unless they are equal.
+        let decide = |c: &mut Compiler, f: &mut FnGen, held: &Ty| {
             f.compare(c, held, floats)?;
             f.emit(I::LocalTee(result));
             f.open(I::If(BlockType::Empty));
             f.emit(I::LocalGet(result));
             f.emit(I::Return);
             f.close();
+            Ok::<_, String>(())
+        };
+        let both = |f: &mut FnGen, struct_type_index: u32, field_index: u32| {
+            for side in 0..2 {
+                f.emit(I::LocalGet(side));
+                f.emit(I::StructGet {
+                    struct_type_index,
+                    field_index,
+                });
+            }
+        };
+        if *ty == Ty::Range {
+            for field in 0..2 {
+                both(f, rt::ty::range, field);
+                decide(c, f, &Ty::Int)?;
+            }
+            f.emit(I::I32Const(0));
+            return Ok(());
+        }
+        match c.lower(ty) {
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, held)) in fields.iter().enumerate() {
+                    both(f, st, i as u32);
+                    decide(c, f, held)?;
+                }
+            }
+            Lowered::Enum { base, cases } => {
+                // The tags compare as code points do.
+                both(f, base, 0);
+                decide(c, f, &Ty::Char)?;
+                for (k, (_, body)) in cases.iter().enumerate() {
+                    let Some(body) = body else { continue };
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::StructGet {
+                        struct_type_index: base,
+                        field_index: 0,
+                    });
+                    f.emit(I::I32Const(k as i32));
+                    f.emit(I::I32Eq);
+                    f.open(I::If(BlockType::Empty));
+                    for (i, held) in body.fields() {
+                        for side in 0..2 {
+                            f.emit(I::LocalGet(side));
+                            f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                            f.emit(I::StructGet {
+                                struct_type_index: body.ty,
+                                field_index: i,
+                            });
+                        }
+                        decide(c, f, held)?;
+                    }
+                    f.close();
+                }
+            }
+            _ => return Err(format!("cannot order {ty}s")),
         }
         f.emit(I::I32Const(0));
         Ok(())

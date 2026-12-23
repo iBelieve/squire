@@ -1,0 +1,31 @@
+// A loop that steps by a multiple of the size of an entry, and one that
+// builds the next level out of whole entries.
+fn node(entries: Bytes, k: Int) -> Int requires entries.len() % 12 == 0 && k > 0 { entries.len() + k }
+fn one(n: Int, per: Int) -> Int requires n >= 0 && n < 1000 && per >= 2 && per < 1000 {
+    let entries = bytes(n * 12)
+    let full = per * 12
+    var at = 0
+    var s = 0
+    while at < entries.len() {
+        let part = entries[at..min(at + full, entries.len())]
+        s += node(part, k: 1)
+        at += full
+    }
+    s
+}
+fn two(n: Int, per: Int) -> Int requires n >= 0 && n < 1000 && per >= 2 && per < 1000 {
+    var entries = bytes(n * 12)
+    let full = per * 12
+    while entries.len() > 48 {
+        var above = bytes(0)
+        var at = 0
+        while at < entries.len() {
+            above.push_bytes(bytes(10))
+            above.push_bytes(bytes(2))
+            at += full
+        }
+        entries = above
+    }
+    node(entries, k: 1)
+}
+print(one(n: 5, per: 7), two(n: 5, per: 7))

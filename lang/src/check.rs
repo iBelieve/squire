@@ -21,7 +21,7 @@ use crate::rules;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 /// How a name was defined.
@@ -613,10 +613,31 @@ impl Facts {
             // The whole of self is all of its fields, but for where it is
             // only what one field is of.
             let mut whole = 0;
+            // What stays so whatever happens to the field it is of: how many
+            // items it has, and a field of its object that no code can set.
+            let mut steady: HashSet<*const Expr> = HashSet::new();
+            let type_of = |place: &Expr| match place {
+                Expr::Field(base, field) if is_self(base) => {
+                    fields.iter().find(|(f, _)| f == field).map(|(_, ty)| ty)
+                }
+                _ => None,
+            };
             walk_expr(&rule.condition, true, &mut |node, _| match node {
-                Node::Expr(Expr::Field(base, field)) if is_self(base) => {
+                Node::Expr(Expr::Field(object, of))
+                    if type_of(object).is_some_and(|ty| self.is_fixed(ty, of)) =>
+                {
+                    steady.insert(&raw const object.node);
+                }
+                Node::Expr(Expr::Method(list, name, ..))
+                    if &**name == "len" && type_of(list).is_some_and(|ty| collection(ty).is_some()) =>
+                {
+                    steady.insert(&raw const list.node);
+                }
+                Node::Expr(e @ Expr::Field(base, field)) if is_self(base) => {
                     whole -= 1;
-                    read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                    if !steady.contains(&(&raw const *e)) {
+                        read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                    }
                 }
                 Node::Expr(expr) if is_self(expr) => whole += 1,
                 _ => {}
@@ -637,8 +658,25 @@ impl Facts {
         Ok(())
     }
 
+    /// Whether the field `of` of an object of type `ty` stays what it is made
+    /// with, as does all in it.
+    fn is_fixed(&self, ty: &Ty, of: &str) -> bool {
+        let Ty::Named(name, _) = ty else {
+            return false;
+        };
+        let Some(info) = self.types.get(name).filter(|info| info.class) else {
+            return false;
+        };
+        let Body::Record(fields) = &info.body else {
+            return false;
+        };
+        let field = fields.iter().find(|(field, _)| &**field == of);
+        !info.vars.iter().any(|var| **var == *of)
+            && field.is_some_and(|(_, ty)| self.changing_in(ty, &mut Vec::new()).is_none())
+    }
+
     /// A class with a field that can change that values of `ty` are, or
-    /// hold.
+    /// hold. A Map is a value, for all that the prelude has a class for it.
     fn changing_in(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Rc<str>> {
         let Ty::Named(name, args) = ty else {
             return match ty {
@@ -652,10 +690,13 @@ impl Facts {
         }
         seen.push(ty.clone());
         let info = self.type_info(name)?;
+        let args = args.iter().find_map(|arg| self.changing_in(arg, seen));
+        if collection(ty).is_some() {
+            return args;
+        }
         if info.class && !info.vars.is_empty() {
             return Some(name.clone());
         }
-        let args = args.iter().find_map(|arg| self.changing_in(arg, seen));
         args.or_else(|| info.body.types().find_map(|part| self.changing_in(part, seen)))
     }
 }

@@ -41,7 +41,7 @@ const FUEL: u64 = 50_000_000_000;
 const MAX_PRINTED: usize = 16 << 20;
 
 /// The stack tests run on: the interpreter recurses deeply.
-const STACK: usize = 256 << 20;
+pub(crate) const STACK: usize = 256 << 20;
 
 pub fn run(options: Options, only: Option<String>) -> ExitCode {
     let tests = programs(&options.files)
@@ -213,7 +213,7 @@ fn test_file(
 ) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
-    if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
+    if let Err(errors) = checked_source(&source, &options.wit, false).map_err(in_file)? {
         totals.broken += 1;
         shown(&source, &errors, options.json).for_each(show);
         return Ok(());

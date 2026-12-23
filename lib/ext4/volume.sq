@@ -1,6 +1,6 @@
 use @/attributes/{Attribute, in_block, in_inode}
 use @/blocks/Blocks
-use @/directory/{Entry, entries, inode_of, without_tail}
+use @/directory/{Entry, TAIL, entries, inode_of, without_tail}
 use @/extents/{Run, find_run}
 use @/inode/{Inode, sealed}
 use @/journal/Journal
@@ -27,6 +27,7 @@ pub class Volume<D: Disk> {
     var failed: Option<Str>,
     /// The time that what changes gets, in seconds since 1970.
     var now: Int,
+    invariant blocks.size == superblock.block_size && blocks.count == superblock.blocks
 }
 
 /// The file system on `disk`, to read it, or why it cannot be read.
@@ -61,14 +62,13 @@ pub fn Volume<D>.root(self) -> Result<Inode, Str> {
 /// The inode a folder's entry is for.
 pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
     let layout = self.superblock
-    if number < 1 || number > layout.inodes {
-        return Err("the file system is damaged: it has no inode {number}")
-    }
     Inode.parse(number, self.raw_inode(number)?, layout.block_size, seed: layout.seed)
 }
 
-/// The bytes of inode `number`, one of the disk's.
-pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str> {
+/// The bytes of inode `number`.
+pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str>
+    ensures Ok(raw) => number > 0 && raw.len() == self.superblock.inode_size
+{
     let (block, at) = self.place_of(number)?
     let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
     if let Some(seed) = self.superblock.seed {
@@ -79,12 +79,12 @@ pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str> {
     Ok(raw)
 }
 
-/// The block with inode `number`, one of the disk's, and where in it.
+/// The block with inode `number`, and where in it.
 pub fn Volume<D>.place_of(self, number: Int) -> Result<(Int, Int), Str>
-    requires number >= 1 && number <= self.superblock.inodes
+    ensures Ok((block, _)) => number > 0 && block >= 0
 {
     let layout = self.superblock
-    let (group, index) = self.group_of(number)
+    let (group, index) = self.group_of(number)?
     let offset = index * layout.inode_size
     Ok((self.group(group)?.inode_table + offset / layout.block_size, offset % layout.block_size))
 }
@@ -140,6 +140,7 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
 /// without its checksum, and its number in the folder.
 pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str>
     requires from >= 0
+    ensures Ok(Some((i, block))) => i >= from && block.len() == self.entries_size()
 {
     if folder.kind != .Folder {
         return Err("inode {folder.number} is not a folder")
@@ -156,12 +157,21 @@ pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(
     Ok(None)
 }
 
+/// How many bytes of a folder's block its entries take: all but those of the
+/// checksum.
+pub fn Volume<D>.entries_size(self) -> Int {
+    let size = self.superblock.block_size
+    if self.superblock.seed == None { size } else { size - TAIL }
+}
+
 /// How many blocks the contents of `file` take, holes included.
 pub fn Volume<D>.blocks_of(self, file: Inode) -> Int {
     (file.size + self.superblock.block_size - 1) / self.superblock.block_size
 }
 
-pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
+pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str>
+    requires block >= 0 && block < self.blocks_of(file)
+{
     if !file.has_extents {
         return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
     }
@@ -176,26 +186,40 @@ pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes
     if start < 0 || count < 0 || count > MAX_READ {
         return Err("a read is of 0 to {MAX_READ} bytes of a file, not {count} from {start}")
     }
-    let size = self.superblock.block_size
     let length = min(count, max(0, file.size - start))
     var data = bytes(0)
     while data.len() < length {
-        let at = start + data.len()
-        let missing = length - data.len()
-        let run = self.run(file, at / size)?
-        // Of this run: some of the first block may be before `at`.
-        let skipped = at % size
-        // The whole blocks read for it have to fit in Bytes.
-        let taken = min(missing, min(run.count * size, MAX_READ) - skipped)
-        data.push_bytes(match run.start {
-            Some(from) => {
-                let read = self.blocks.read(start: from, count: (skipped + taken + size - 1) / size)?
-                if skipped == 0 && read.len() == taken { read } else { read[skipped..skipped + taken] }
-            }
-            None => bytes(taken),
-        })
+        data.push_bytes(self.read_some(file, start: start + data.len(), most: length - data.len())?)
     }
     Ok(data)
+}
+
+/// Those of the `most` bytes from byte `start` of `file` that are in one run.
+fn Volume<D>.read_some(self, file: Inode, start: Int, most: Int) -> Result<Bytes, Str>
+    requires start >= 0 && most > 0 && most <= MAX_READ && start + most <= file.size
+    ensures Ok(data) => data.len() > 0 && data.len() <= most
+{
+    let size = self.superblock.block_size
+    let run = self.run(file, start / size)?
+    // Some of the first block may be before `start`.
+    let skipped = start % size
+    // The whole blocks read for it have to fit in Bytes.
+    let taken = min(most, min(run.count * size, MAX_READ) - skipped)
+    match run.start {
+        Some(from) => {
+            let read = self.blocks.read(start: from, count: (skipped + taken + size - 1) / size)?
+            Ok(part(read, start: skipped, count: taken))
+        }
+        None => Ok(bytes(taken)),
+    }
+}
+
+/// The `count` bytes of `data` from `start`, with no copy if that is all of it.
+fn part(data: Bytes, start: Int, count: Int) -> Bytes
+    requires start >= 0 && count >= 0 && start + count <= data.len()
+    ensures result.len() == count
+{
+    if start == 0 && data.len() == count { data } else { data[start..start + count] }
 }
 
 /// Where the link `link` leads: a path, from its own folder unless it
