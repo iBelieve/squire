@@ -18,7 +18,7 @@ use crate::types::Width;
 use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

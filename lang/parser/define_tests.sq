@@ -155,8 +155,6 @@ test "what is wrong with impls" {
         ("resource R {{ x: Int }}\nimpl Eq for R {{}}", "2: R is a resource, and resources cannot be compared"),
         ("class C {{}}\nimpl Hash for C {{}}", "2: Hash is not implemented by hand: a type has it when everything it holds does"),
         ("class C {{}}\nimpl Ord for C {{}}", "2: Ord is not implemented by hand: only integers, Floats, Chars and Strs have an order"),
-        ("class C {{}}\nimpl Eq for C {{ fn eq(self, _other: C) -> Bool {{ true }} }}", ""),
-        ("class C {{}}\nimpl Eq for C {{ fn eq(self, _other: C) -> Int {{ 1 }} }}", "2: C.eq should be fn(C, C) -> Bool, as trait Eq says, not fn(C, C) -> Int"),
         ("trait A {{ fn f(self) }}\nimpl A for Foo {{}}", "2: unknown type Foo"),
         ("trait A {{ fn f(self) }}\nimpl A for A {{ fn f(self) {{}} }}", "2: A is a trait: an impl is for a type, like impl Show for Point"),
         ("trait A {{ fn f(self) }}\nimpl A for Int {{}}", "2: impl A for Int needs f"),

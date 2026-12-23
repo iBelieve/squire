@@ -19,7 +19,8 @@ pub class Input {
     /// Where each global is first used by code that keeps it: the statement, and
     /// whose code that is.
     var used_at: Map<Str, (Int, Str)>,
-    /// For each `let`, what it reads and what the functions it calls do.
+    /// For each `let`, what it reads, what the functions it calls do, and the impls it
+    /// relies on.
     var set_from: Map<Int, Set<Str>>,
     /// The globals, the traits and the impls it defines.
     var defined: Set<Str>,
@@ -51,6 +52,13 @@ pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
         defined: Set(),
         traits: Set(),
         impls: Set(),
+    }
+}
+
+/// The `i`th statement, if it is a `let`, relies on the impls in `uses` too.
+pub fn Input.also_sets_from(self, i: Int, uses: Set<Str>) {
+    if let Some(from) = self.set_from.get(i) {
+        self.set_from.insert(i, from.union(uses))
     }
 }
 
@@ -111,6 +119,7 @@ pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
             places.insert(name, i)
         }
     }
+    let run = self.run_by_impls()
     for (i, from) in input.set_from.iter() {
         let stmt = input.program[i]
         let names = stmt.kind.defined()
@@ -118,7 +127,7 @@ pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
         if !names.iter().any(fn(name) { name.contains("/") }) {
             continue
         }
-        if let Some((late, through)) = self.set_later(places, from, i) {
+        if let Some((late, through)) = self.set_later(places, run, from, i) {
             self.at = stmt.at
             let line = input.program[places[late]].at.line
             return Err("{names[0]} is set before {late} (line {line}), which {through} reads: define {late} first")
@@ -127,9 +136,19 @@ pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// What a call through a trait, or `==`, may run: the methods of each impl, by its tag.
+fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
+    let run: Map<Str, List<Str>> = Map()
+    for ((of, key), _) in self.known.impls.iter() {
+        let methods = match self.known.traits.get(of) { Some(info) => info.methods, None => [] }
+        run.insert(impl_tag(trait_name: of, key), methods.iter().map(fn(m) { "{key}.{m.name}" }).to_list())
+    }
+    run
+}
+
 /// The first of what the functions `from` read that is set after the `i`th statement,
 /// and which of them reads it.
-fn Checker.set_later(self, places: Map<Str, Int>, from: Set<Str>, i: Int) -> Option<(Str, Str)> {
+fn Checker.set_later(self, places: Map<Str, Int>, run: Map<Str, List<Str>>, from: Set<Str>, i: Int) -> Option<(Str, Str)> {
     var seen: Set<Str> = Set()
     var left = from.iter().to_list().sort().iter().map(fn(name) { (name, name) }).to_list()
     while left.len() > 0 {
@@ -148,6 +167,10 @@ fn Checker.set_later(self, places: Map<Str, Int>, from: Set<Str>, i: Int) -> Opt
             for used in global.uses.iter() {
                 left.push((used, through))
             }
+        }
+        for method in run.get(name).unwrap_or([]) {
+            // An impl is not what reads it: the method is.
+            left.push((method, if through == name { method } else { through }))
         }
     }
     None

@@ -1,6 +1,6 @@
 // A whole input: a program, or what someone wrote at the REPL's prompt.
 use @/rules/is_check
-use @/auto_traits/{Generics, auto_named}
+use @/auto_traits/{Generics, Looked, auto_named}
 use @/changes/Input
 use @/checker/{Checker, User, earliest}
 use @/effects/Provisional
@@ -150,7 +150,7 @@ fn Checker.top(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, S
             return Ok(list(gave))
         }
     }
-    self.check_needs()?
+    self.check_needs(input)?
     self.types_keep_their_keys()?
     Ok(list(gave))
 }
@@ -176,6 +176,7 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     self.uses = Set()
     self.reads = Set()
     self.user = stmt.kind.user()
+    self.let_at = if (stmt.kind is .Let { .. } | .Unpack { .. }) { Some(i) } else { None }
     let gave = self.top_kind(input, i, stmt)?
     self.check_instances()?
     if let Some(wrong) = found {
@@ -389,7 +390,7 @@ fn Checker.args_have_traits(self, ty: Ty, holder: TypeInfo) -> Result<Nil, Str> 
             for (arg, traits) in args.iter().zip(info.bounds) {
                 for one in traits {
                     if let Some(which) = auto_named(one) {
-                        let _ = which.check(arg, self, Generics { names: holder.generics, bounds: holder.bounds })?
+                        which.check(arg, self, Generics { names: holder.generics, bounds: holder.bounds }, Looked.new())?
                     }
                 }
             }
@@ -481,4 +482,5 @@ pub fn Checker.forget_input(self) {
     self.class_args = []
     self.copies = []
     self.needs = []
+    self.let_at = None
 }

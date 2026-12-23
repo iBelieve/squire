@@ -5,7 +5,7 @@
 //
 // A method that finds something wrong gives back only the message: `at` says
 // where, as it is where the code being checked is.
-use @/auto_traits/{Auto, Generics, auto_named}
+use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
@@ -57,6 +57,8 @@ pub record Needs {
     at: Pos,
     /// The code it is for: which impls it relies on are noted there.
     user: User,
+    /// The top-level `let` it is in, by its place in the program.
+    let_at: Option<Int>,
     /// The type parameters in force there.
     generics: Generics,
 }
@@ -103,6 +105,8 @@ pub class Checker {
     /// which count only if nothing else is wrong.
     var strict: List<(Pos, Str)>,
     var needs: List<Needs>,
+    /// The top-level `let` being checked, by its place in the program.
+    var let_at: Option<Int>,
     var user: User,
     /// The globals that the top-level statement being checked reads or calls
     /// outside functions, and those it does inside, which run again later.
@@ -239,6 +243,7 @@ pub fn Checker.new() -> Checker {
         moved: Moves.new(),
         strict: [],
         needs: [],
+        let_at: None,
         user: .Now,
         reads: Set(),
         uses: Set(),
@@ -368,7 +373,7 @@ pub fn Checker.is_trait(self, name: Str) -> Bool { auto_named(name) is Some(_) |
 
 /// Note that `ty` must have the trait: checked once the input is.
 pub fn Checker.need(self, ty: Ty, trait_name: Str) {
-    self.needs.push(Needs { ty, trait_name, at: self.at, user: self.user_now(), generics: self.generics })
+    self.needs.push(Needs { ty, trait_name, at: self.at, user: self.user_now(), let_at: self.let_at, generics: self.generics })
 }
 
 /// Note that each of the `types` must have the traits that `bounds` has for it.
@@ -388,7 +393,7 @@ pub fn Checker.user_now(self) -> User { if self.functions.len() == 0 { .Now } el
 pub fn Checker.require(self, ty: Ty, which: Auto) -> Result<Nil, Str> {
     let known = self.unknowns.settled(ty)
     if !known.has_vars() {
-        let _ = which.check(known, self, self.generics)?
+        which.check(known, self, self.generics, Looked.new())?
     }
     self.need(ty, which.name())
     Ok(nil)
@@ -404,12 +409,16 @@ pub fn Checker.require_order(self, ty: Ty, what: Str) -> Result<Nil, Str> {
 
 /// Check that the types that the input chose have the traits they need, and note
 /// the impls that each relies on.
-pub fn Checker.check_needs(self) -> Result<Nil, Str> {
+pub fn Checker.check_needs(self, input: Input) -> Result<Nil, Str> {
     let needs = replace(self.needs, [])
     for one in needs {
         self.at = one.at
-        let used = self.satisfies(one.ty, one.trait_name, one.generics)?
-        for name in used {
+        let looked = Looked.new()
+        self.satisfies(one.ty, one.trait_name, one.generics, looked)?
+        if let Some(i) = one.let_at {
+            input.also_sets_from(i, looked.uses)
+        }
+        for name in looked.uses.iter() {
             match one.user {
                 .Now => {}
                 .Stored => self.pinned.insert(name),
@@ -422,40 +431,37 @@ pub fn Checker.check_needs(self) -> Result<Nil, Str> {
 }
 
 /// Fail unless `ty` has the trait, where the type parameters `generics` are in
-/// force: the impls (and types) that says so.
-pub fn Checker.satisfies(self, ty: Ty, trait_name: Str, generics: Generics) -> Result<List<Str>, Str> {
+/// force. The impls (and types) that say so go in `looked`.
+pub fn Checker.satisfies(self, ty: Ty, trait_name: Str, generics: Generics, looked: Looked) -> Result<Nil, Str> {
     let given = self.unknowns.settled(ty)
     let known = self.known.refined(given).unwrap_or(given)
     if let Some(which) = auto_named(trait_name) {
-        let looked = which.check(known, self, generics)?
-        return Ok(looked.iter().to_list())
+        return which.check(known, self, generics, looked)
     }
     let shown = known.shown(names: generics.names)
     match known {
         .Var(_) => Err("cannot tell which type should implement {trait_name} here: add a type"),
-        .Param(i) if generics.asks(i, trait_name) => Ok([]),
+        .Param(i) if generics.asks(i, trait_name) => Ok(nil),
         .Param(_) => Err("{shown} does not implement {trait_name}: require it, like <{shown}: {trait_name}>"),
-        _ => self.satisfied_by_impl(known, trait_name, generics, shown),
+        _ => self.satisfied_by_impl(known, trait_name, generics, looked),
     }
 }
 
-/// `satisfies` for a type that is no parameter and that `shown` shows.
-fn Checker.satisfied_by_impl(self, ty: Ty, trait_name: Str, generics: Generics, shown: Str) -> Result<List<Str>, Str> {
+/// `satisfies` for a type that is no parameter.
+fn Checker.satisfied_by_impl(self, ty: Ty, trait_name: Str, generics: Generics, looked: Looked) -> Result<Nil, Str> {
+    let shown = ty.shown(names: generics.names)
     let Some(key) = ty.key() else { return Err("a {shown} cannot implement {trait_name}") }
     let Some(info) = self.known.impls.get((trait_name, key)) else {
         return Err("{shown} does not implement {trait_name}: impl {trait_name} for {key} {{ ... }} adds it")
     }
     self.impl_takes_no_resource(ty, trait_name)?
-    var used = [impl_tag(trait_name, key)]
+    looked.uses.insert(impl_tag(trait_name, key))
     for (arg, needs) in ty.parts().iter().zip(info.arg_bounds) {
         for need in needs {
-            let more = self.satisfies(arg, trait_name: need, generics).map_err(fn(e) { "{e} (impl {info.title} needs it, for {shown})" })?
-            for name in more {
-                used.push(name)
-            }
+            self.satisfies(arg, trait_name: need, generics, looked).map_err(fn(e) { "{e} (impl {info.title} needs it, for {shown})" })?
         }
     }
-    Ok(used)
+    Ok(nil)
 }
 
 /// Fail if a trait is asked of a type that holds a resource through a type
@@ -641,11 +647,11 @@ test "types have the traits that are asked of them" {
     checker.known.impls.insert(("Show", "Int"), ImplInfo { arg_bounds: [], title: "Show for Int" })
     checker.need(.List(INT), "Show")
     checker.need(.List(INT), "Eq")
-    checker.check_needs()?
+    checker.check_needs(Input.new([], checker))?
     let used = match checker.known.globals.get("f") { Some(f) => f.uses.iter().to_list(), None => [] }
     assert_eq((used, checker.needs.len()), (["impl Show for List", "impl Show for Int"], 0))
     let generics = Generics { names: ["T", "U"], bounds: [["Show"], []] }
-    let why = fn(ty: Ty) { wrong(checker.satisfies(ty, "Show", generics)) }
+    let why = fn(ty: Ty) { wrong(checker.satisfies(ty, "Show", generics, Looked.new())) }
     assert_eq((why(.Param(0)), why(.Param(1))), ("", "U does not implement Show: require it, like <U: Show>"))
     assert_eq(why(.List(.Str)), "Str does not implement Show: impl Show for Str {{ ... }} adds it (impl Show for List<T> needs it, for List<Str>)")
     assert_eq(why(.Tuple([INT, INT])), "a (Int, Int) cannot implement Show")
@@ -656,7 +662,7 @@ test "types have the traits that are asked of them" {
         checker.need(INT, "Show")
     }
     checker.known.traits.insert("Show", TraitInfo { methods: [], uses: Set() })
-    checker.check_needs()?
+    checker.check_needs(Input.new([], checker))?
     assert_eq(checker.pinned.len(), 1)
 }
 
