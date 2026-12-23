@@ -45,7 +45,8 @@
 #   limit. In squire.sqd, a console app uses the to-do service, both
 #   written in Squire, and another calls a service that waits on the timer,
 #   several calls at once, until the service traps. crash.sqd runs a component that traps on purpose in
-#   Winch's code, three ways (system/tests/crash.wat): Winch's code raises
+#   Winch's code, three ways (system/tests/crash.wat), and another in
+#   Cranelift's, seven ways (system/tests/crash-gc.wat): native code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
 #   reports the trap the instruction raised. Meanwhile OpenSSH's client logs
 #   in to the machine (tools/ssh-test.sh), with a key made for the test.
@@ -202,6 +203,7 @@ for graph in $shell_graphs $demos_graphs $tests_graphs; do
     esac
 done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
+image_files+=("system/tests/crash-gc.wasm=$root/system/tests/crash-gc.wat")
 image_files+=("system/tests/pong.wasm=$root/components/pong.sq")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
@@ -399,7 +401,7 @@ shell_typist() {
     printf 'cp numbers.txt copy.txt\r'
     wait_for_line "saved copy.txt version 1" || return 0
     printf 'versions copy.txt\r'
-    wait_for_match "^v1 +$large_size bytes  $large_hash\$" || return 0
+    wait_for_match "^v1 +20[0-9: -]{14} +$large_size bytes  $large_hash\$" || return 0
     # Folders: a file moved into one, which moves into another, where a second
     # file replaces the first; and all of it removed.
     printf 'mkdir box\r'
@@ -557,6 +559,9 @@ boot() {
     [[ "$typed" == yes ]] || fail "the typing did not get through before the kernel powered off"
 }
 
+# Where Squire's partition starts on a disk that tools/build-image.sh made.
+partition_at=$((1 << 20))
+
 # The disk is whole after QEMU powers off: e2fsck finds nothing to fix.
 check_disk() {
     local e2fsck copy
@@ -568,13 +573,13 @@ check_disk() {
     # checks the disk as recovered.
     copy="$log.disk"
     cp --sparse=always "$disk" "$copy"
-    "$e2fsck" -y -E journal_only "$copy" >"$log.e2fsck" 2>&1 || {
+    "$e2fsck" -y -E journal_only "$copy?offset=$partition_at" >"$log.e2fsck" 2>&1 || {
         (($? <= 1)) || {
             sed 's/^/  ! /' "$log.e2fsck"
             fail "e2fsck could not recover the disk's journal"
         }
     }
-    "$e2fsck" -fn "$copy" >"$log.e2fsck" 2>&1 || {
+    "$e2fsck" -fn "$copy?offset=$partition_at" >"$log.e2fsck" 2>&1 || {
         sed 's/^/  ! /' "$log.e2fsck"
         fail "e2fsck found the disk damaged"
     }
@@ -602,10 +607,13 @@ expected_boot=(
     "wasm: virtio-blk ("
     # The block driver, written in Squire, sets its device up as it starts,
     # as the entropy driver below does.
-    "[virtio-blk] virtio-blk driver ready: 256 MiB"
+    "[virtio-blk] virtio-blk driver ready: 258 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
+    # What finds Squire's partition on the disk, for the store.
+    "wasm: disks ("
+    "[init] started disks (restarts if it traps): block-device <- virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel"
+    "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -642,7 +650,7 @@ expected_boot=(
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
+    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, wall-clock <- kernel, zones <- store"
     "[init] spawned ssh"
     # What sets the clock of a machine that has none.
     "wasm: time ("
@@ -720,9 +728,9 @@ expected_shell=(
     "saved note.txt version 2"
     "note.txt version 3 is version 1 again"
     "labels: private"
-    "v1            5 bytes  a7937b64b8caa58f"
-    "v2            6 bytes  16367aacb67a4a01"
-    "v3            5 bytes  a7937b64b8caa58f"
+    "5 bytes  a7937b64b8caa58f"
+    "6 bytes  16367aacb67a4a01"
+    "5 bytes  a7937b64b8caa58f"
     "saved copy.txt version 1"
     # hello.wasm from the disk
     "wasm: compiled hello ("
@@ -915,6 +923,30 @@ expected_tests=(
     "[init] started divide: console <- kernel"
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
+    # The same in Cranelift's code, with traps from reading through null.
+    "wasm: Winch cannot compile crash-gc ("
+    "wasm: compiled crash-gc ("
+    "[init] started gc-unreachable: console <- kernel"
+    "[gc-unreachable] trapping with unreachable"
+    "wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    "[init] started gc-memory: console <- kernel"
+    "[gc-memory] trapping with a load past the end of memory"
+    "wasm: gc-memory trapped: wasm trap: out of bounds memory access"
+    "[init] started gc-divide: console <- kernel"
+    "[gc-divide] trapping with a division by zero"
+    "wasm: gc-divide trapped: wasm trap: integer divide by zero"
+    "[init] started gc-null-struct: console <- kernel"
+    "[gc-null-struct] trapping with a field of a null struct"
+    "wasm: gc-null-struct trapped: wasm trap: null reference"
+    "[init] started gc-null-call: console <- kernel"
+    "[gc-null-call] trapping with a call through a null reference"
+    "wasm: gc-null-call trapped: wasm trap: null reference"
+    "[init] started gc-empty-entry: console <- kernel"
+    "[gc-empty-entry] trapping with a call through an empty table entry"
+    "wasm: gc-empty-entry trapped: wasm trap: uninitialized element"
+    "[init] started gc-recursion: console <- kernel"
+    "[gc-recursion] trapping with endless recursion"
+    "wasm: gc-recursion trapped: wasm trap: call stack exhausted"
 )
 
 # The lines (or the start of them) in $@ must appear in $log, in this order.
@@ -1055,8 +1087,8 @@ shell_machine() {
         mnt=$(mktemp -d -t squire-mnt.XXXXXX)
         copy="$log.mount.img"
         cp --sparse=always "$disk" "$copy"
-        sudo mount -o loop "$copy" "$mnt"
-        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
+        sudo mount -o "loop,offset=$partition_at" "$copy" "$mnt"
+        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f2)
         blob="$mnt/squire/blobs/${newest:0:2}/$newest"
         [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
         [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
@@ -1082,6 +1114,7 @@ shell_machine() {
     check_disk
     expect_in_order \
         "wasm: virtio-blk (" \
+        "wasm: disks (" \
         "wasm: store (" \
         "wasm: keeping compiled components on disk, through store" \
         "wasm: pl011 (" \
@@ -1172,7 +1205,7 @@ tests_machine() {
     testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
-    check_compiled "rogue-driver crash" "fetch gc todo-client alarm alarm-client hello spinner"
+    check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1193,7 +1226,21 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 [init] memory failed: trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] divide failed: trapped: wasm trap: integer divide by zero
-wasm: init failed: 12 steps failed"
+wasm: gc-unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] gc-unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+wasm: gc-memory trapped: wasm trap: out of bounds memory access
+[init] gc-memory failed: trapped: wasm trap: out of bounds memory access
+wasm: gc-divide trapped: wasm trap: integer divide by zero
+[init] gc-divide failed: trapped: wasm trap: integer divide by zero
+wasm: gc-null-struct trapped: wasm trap: null reference
+[init] gc-null-struct failed: trapped: wasm trap: null reference
+wasm: gc-null-call trapped: wasm trap: null reference
+[init] gc-null-call failed: trapped: wasm trap: null reference
+wasm: gc-empty-entry trapped: wasm trap: uninitialized element
+[init] gc-empty-entry failed: trapped: wasm trap: uninitialized element
+wasm: gc-recursion trapped: wasm trap: call stack exhausted
+[init] gc-recursion failed: trapped: wasm trap: call stack exhausted
+wasm: init failed: 19 steps failed"
     grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
     grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
     # What a login runs shows there, and not on the console. The spinner that
@@ -1236,7 +1283,8 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
+        "[init] left out disks: it needs squire:block/block-device@0.1.0: virtio-blk is not there: the machine has no virtio-blk" \
+        "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] terminal-shell-egress finished" \
         "[init] spawned terminal" \
@@ -1277,6 +1325,6 @@ cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
-- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's code reached Wasmtime.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.
 PASS

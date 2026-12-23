@@ -28,7 +28,8 @@
 // A program's own tests can have a small disk in memory: `formatted(.Plain)`.
 pub use disk/Disk
 pub use @/volume/{Volume, MAX_READ}
+pub use @/groups/FULL
 pub use @/inode/{Inode, Kind}
 pub use @/directory/Entry
 pub use @/attributes/Attribute
-pub use @/memory/{Format, Memory, formatted}
+pub use @/memory/{Format, Memory, formatted, inode_at}

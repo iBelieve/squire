@@ -134,6 +134,20 @@ impl Tools {
         fs::read(self.dir.join("check.img")).unwrap()
     }
 
+    /// How many bytes are free on `disk`, by `fsck.fat`'s count.
+    fn free(&self, disk: &[u8], what: &str) -> u64 {
+        let (_, said) = self.fsck(disk, "-n");
+        // "check.img: 12 files, 345/6789 clusters"
+        let mut lines = said.lines().filter_map(|line| line.strip_suffix(" clusters"));
+        let counts = lines
+            .next()
+            .and_then(|line| line.rsplit(' ').next()?.split_once('/'));
+        let (used, all) = counts.unwrap_or_else(|| panic!("{what}: {said}"));
+        let number = |text: &str| text.parse::<u64>().unwrap();
+        let sector = u16::from_le_bytes([disk[11], disk[12]]);
+        (number(all) - number(used)) * u64::from(sector) * u64::from(disk[13])
+    }
+
     /// Fail unless `fsck.fat` finds nothing wrong with `disk`.
     fn check(&self, disk: &[u8], what: &str) {
         let (code, said) = self.fsck(disk, "-n");

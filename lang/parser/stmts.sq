@@ -1,0 +1,409 @@
+// Statements, and the blocks they are in.
+use @/refined/UNNAMED
+use @/checker/Checker
+use @/flow/NO_ELSE
+use @/own/map_types
+use @/places/ITEM
+use @/tree/{Expr, Function, Op, Pattern, Stmt, StmtKind, Type}
+use @/types/{INT, Ty}
+use @/lexer/Pos
+use @/places/last_value
+use @/patterns/always_fits
+
+/// The type of what a block gives.
+pub fn Checker.block(self, body: List<Stmt>) -> Result<Ty, Str> {
+    self.open_scope()
+    let available = self.available
+    let ty = self.statements_here(body)?
+    self.available = available
+    self.close_scope(is_checked: true)
+    Ok(ty)
+}
+
+/// `block`, where a `wanted` goes.
+pub fn Checker.block_for(self, body: List<Stmt>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    self.wanted = wanted
+    self.block(body)
+}
+
+/// `block`, in the scope that is open.
+pub fn Checker.statements_here(self, body: List<Stmt>) -> Result<Ty, Str> {
+    let outer = replace(self.available_at_start, self.available)
+    let ty = self.statements(body)?
+    self.available_at_start = outer
+    Ok(ty)
+}
+
+fn Checker.statements(self, body: List<Stmt>) -> Result<Ty, Str> {
+    let wanted = replace(self.wanted, None)
+    self.hoist(body)?
+    var ty = Ty.Nil
+    var ended: Option<U32> = None
+    for (i, stmt) in body.iter().enumerate() {
+        self.at = stmt.at
+        if let Some(line) = ended {
+            if !(stmt.kind is .Fn(_) | .Type(_) | .Trait(_) | .Impl(_)) {
+                return Err("this never runs: the code on line {line} leaves the block first")
+            }
+        }
+        self.diverges = false
+        let is_last = i + 1 == body.len()
+        if let (true, .Expr(_)) = (is_last, stmt.kind) {
+            self.wanted = wanted
+        }
+        ty = self.stmt(stmt.kind)?
+        if self.diverges {
+            ended = Some(stmt.at.line)
+        }
+        if let .Expr(value) = stmt.kind {
+            // The block's value moves out of it. A list is handed on only where it gets a name (the code
+            // taking the block's value hands on the lists in its tails): the value may only be read, as in
+            // `(if c { xs } else { ys }).len()`. One in a name of this block is handed on here: the name ends
+            // with the block.
+            if is_last { self.consume_to(.Through, value, ty)? } else { self.not_dropped(value, ty)? }
+        }
+    }
+    Ok(ty)
+}
+
+/// A short name for an expression in an error: `save(...)`.
+fn Expr.described(self) -> Str {
+    match self.kind {
+        .Call { callee: Expr { kind: .Var(name), .. }, .. } => "{name.means}(...)",
+        .Call { .. } => "this call",
+        .Method { name, .. } => ".{name}(...)",
+        .Await(inner) => "await {inner.described()}",
+        _ => "this",
+    }
+}
+
+/// Whether a value of type `ty` holds nothing to drop by mistake: `Nil`, or lists and tuples of it, like what
+/// `at_once` gives for functions that give nothing.
+fn holds_nothing(ty: Ty) -> Bool {
+    match ty { .Nil => true, .List(item) => holds_nothing(item), .Tuple(items) => items.iter().all(holds_nothing), _ => false }
+}
+
+/// Fail if the value of `expr`, a statement whose value nothing takes, is not `Nil`: a result dropped by mistake (an
+/// error from a save, say). `let _ = f()` drops one on purpose.
+fn Checker.not_dropped(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
+    let known = self.unknowns.resolve_deep(ty)
+    if holds_nothing(known) || (known is .Var(_) && self.unknowns.can_be(known) == Some(.Anything)) {
+        return Ok(nil)
+    }
+    Err("the {self.shown(known)} {expr.described()} gives is not used: use it, or drop it on purpose with let _ = ...")
+}
+
+/// Nothing takes the value of `body` (a loop's, or an if's without an else): fail if its last line gives one, which
+/// would be dropped.
+pub fn Checker.value_unused(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
+    if let Some(value) = last_value(body) {
+        self.at = value.at
+        self.not_dropped(value, ty)?
+    }
+    Ok(nil)
+}
+
+/// Check a statement: the type of what it gives.
+pub fn Checker.stmt(self, kind: StmtKind) -> Result<Ty, Str> {
+    match kind {
+        .Expr(value) => return self.expr(value),
+        .Return(value) => return self.return_type(value),
+        .Break | .Continue => return self.leaves_round(is_break: kind is .Break),
+        .Contract(claim) => self.contract(claim)?,
+        .Let { name, ty, value, mutable } => self.let_one(name.means, ty, value, mutable)?,
+        .Unpack { pattern, value } => {
+            let looked = self.unpacked(value)?
+            always_fits(pattern)?
+            self.names_of(pattern, looked)?
+        }
+        .LetElse { at, pattern, value, otherwise } => self.let_else(pattern, at, value, otherwise)?,
+        .Fn(def) => self.named_function(def)?,
+        .Assign { target, op, value } => self.assignment(target, op, value)?,
+        .Yield(value) => self.yields_item(value)?,
+        // Defined before the program's statements; checked at the top level.
+        .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
+    }
+    Ok(.Nil)
+}
+
+fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: Bool) -> Result<Nil, Str> {
+    let ty = match written {
+        Some(one) => {
+            let ty = self.written_type(one)?
+            self.expect(value, ty, name)?
+            ty
+        }
+        None => self.expr(value)?,
+    }
+    // A function using a lent list may have a let name, which it cannot be kept through either.
+    let uses_lent = if is_var { None } else { self.lent_to(value) }
+    if uses_lent == None {
+        self.consume_to(if is_var { .Change } else { .Let }, value, ty)?
+    }
+    if (self.resolve(ty) is .Iter { .. }) {
+        if is_var {
+            return Err("{name} is an Iter, used once, so it cannot be a var: let {name} = ...")
+        }
+        if self.scopes.len() == 0 {
+            return Err("{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement")
+        }
+    }
+    // `old(x)`: no name in the source is like it.
+    if name.contains("(") {
+        self.only_looks(value)?
+        self.note_looks(value)
+        self.stays_old(name, ty)?
+    }
+    self.not_shared(name, value, ty, changes: is_var)?
+    let has = self.has_of(value, ty)
+    // A let name for a list in a place that can change: but `old(x)` is meant to have the old one.
+    let of = if is_var || name.contains("(") || self.list_like(value, ty) is None { [] } else { self.changing_places(value)? }
+    self.define(name, ty, if is_var { .Var } else { .Let })?
+    if let Some(local) = self.newest(name) {
+        local.has = has
+        for place in of {
+            self.note_name(name, place)
+        }
+    }
+    if let (Some(_), Some((_, local))) = (uses_lent, self.local(name)) {
+        local.uses_lent = uses_lent
+    }
+    Ok(nil)
+}
+
+/// `let pattern = value else { otherwise }`, whose pattern is at `at`.
+fn Checker.let_else(self, pattern: Pattern, at: Pos, value: Expr, otherwise: List<Stmt>) -> Result<Nil, Str> {
+    let looked = self.unpacked(value)?
+    // It leaves, so what it moves does not count after it.
+    let (moved, names) = (self.moved.copy(), self.snapshots)
+    self.diverges = false
+    let _ = self.block(otherwise)?
+    if !self.diverges && !ends_in_todo(otherwise) {
+        self.at = at
+        return Err("the else of this let goes on, with no value for its names: end it with return, break or continue")
+    }
+    self.diverges = false
+    self.moved = moved
+    self.snapshots = names
+    self.at = at
+    self.names_of(pattern, looked)?
+    self.may_not_fit(pattern, looked.ty, NO_ELSE)
+}
+
+/// Whether the block ends by calling `todo`, which stops the program.
+fn ends_in_todo(body: List<Stmt>) -> Bool {
+    match last_value(body) { Some(Expr { kind: .Call { callee, .. }, .. }) => callee.variable() == Some("todo"), _ => false }
+}
+
+/// The code of a function that is defined by name.
+fn Checker.named_function(self, def: Function) -> Result<Nil, Str> {
+    let name = def.title()
+    if let Some((_, local)) = self.local(name) {
+        self.note_function(def, local.ty)
+        let here = replace(self.available, self.available_at_start)
+        self.function(def, local.ty)?
+        self.available = here
+        local.uses_lent = take(self.last_lent)
+        return Ok(nil)
+    }
+    let Some(global) = self.known.globals.get(name) else { return Err("{name} is not defined") }
+    let ty = global.scheme.ty
+    self.note_function(def, ty)
+    self.set_generics(def)?
+    self.function(def, ty)?
+    self.clear_generics()
+    self.last_lent = None
+    Ok(nil)
+}
+
+// Leaving.
+
+fn Checker.return_type(self, value: Option<Expr>) -> Result<Ty, Str> {
+    let Some(f) = self.functions.last() else { return Err("return outside a function") }
+    if f.yields is Some(_) {
+        if value is Some(_) {
+            return Err(if f.writes {
+                "this function yields to its Stream, so return takes no value: return ends the Stream, and Err(e)? ends it with an error"
+            } else {
+                "this function yields its items, so return takes no value: return ends the Iter"
+            })
+        }
+        self.diverges = true
+        return Ok(self.unknowns.fresh())
+    }
+    if (self.resolve(f.ret) is .Iter { .. }) {
+        return Err("this function hands on the Iter on its last line, so it cannot return early (not yet)")
+    }
+    if let Some(given) = value {
+        f.returns = true
+        self.expect(given, f.ret, "the returned value")?
+        self.consume(given, f.ret)?
+    } else {
+        self.want(found: .Nil, expected: f.ret, "the returned value")?
+    }
+    self.leaves()
+    self.diverges = true
+    // Nothing after it runs: it fits any type.
+    Ok(self.unknowns.fresh())
+}
+
+fn Checker.yields_item(self, value: Expr) -> Result<Nil, Str> {
+    let f = self.functions.last()
+    let item = match f { Some(one) => one.yields, None => None }
+    if let Some(ty) = item {
+        self.expect(value, ty, "the item yielded")?
+        return self.consume(value, ty)
+    }
+    match f {
+        Some(one) if self.resolve(one.ret) is .Iter { .. } => Err("a closure cannot make an Iter yet: use a named function"),
+        _ => Err("yield is for a function whose result is an Iter or a Stream, like fn evens() -> Iter<Int>"),
+    }
+}
+
+/// `break` or `continue`.
+fn Checker.leaves_round(self, is_break: Bool) -> Result<Ty, Str> {
+    let loops = match self.functions.last() { Some(f) => f.loops, None => self.top_loops }
+    if loops == 0 {
+        return Err("{if is_break { "break" } else { "continue" }} outside a loop")
+    }
+    // What was moved here is moved when the loop goes round again (continue), or after it (break); the code after
+    // this branch runs only if it was not taken.
+    if is_break {
+        self.loop_can_end()
+    } else if let Some(this) = self.loops.last() {
+        self.not_moved_again(this)?
+    }
+    self.diverges = true
+    Ok(self.unknowns.fresh())
+}
+
+// Assigning.
+
+/// `target = value`, or `target op= value`.
+fn Checker.assignment(self, target: Expr, op: Option<Op>, value: Expr) -> Result<Nil, Str> {
+    match target.kind {
+        .Index { base, index } => self.assign_item(items: base, index, op, value),
+        .Field { base, name } => self.assign_field(base, name, op, value),
+        _ => self.assign_variable(target, op, value),
+    }
+}
+
+/// `value` becomes the value of a place of type `ty`, which `what` is.
+fn Checker.assign(self, ty: Ty, op: Option<Op>, value: Expr, what: Str) -> Result<Nil, Str> {
+    let Some(does) = op else { return self.expect(value, ty, what) }
+    let of = self.base(ty)
+    let given = self.base(self.expr_for(value, Some(of))?)
+    let gives = self.arithmetic(does, l: of, r: given)?
+    self.want(found: gives, expected: ty, what)
+}
+
+/// `value`, of type `ty`, goes into a place, or an item of a list. `x op= v` only reads v: a list in it does not move.
+fn Checker.moves_in(self, op: Option<Op>, value: Expr, ty: Ty) -> Result<Nil, Str> {
+    if op == None || self.list_like(value, ty) == None {
+        self.consume_to(.Change, value, ty)?
+    }
+    Ok(nil)
+}
+
+fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> Result<Nil, Str> {
+    let name = target.variable().unwrap_or("_")
+    if name == "_" {
+        return Err(UNNAMED)
+    }
+    match self.kind_of(name) {
+        Some(.Var) => {}
+        Some(.Let) => return Err("{name} cannot change: define it with var {name} = ... to make it a variable"),
+        Some(.Fn) => return Err("{name} is a function: redefine it with fn"),
+        None => return Err("{name} is not defined: var {name} = ... defines it"),
+    }
+    // Assigning a variable that was moved fills it again, also with what it moved into: f = step(f).
+    self.filled_again(name, op)
+    let ty = self.variable(name)?
+    self.note_change(name)
+    self.not_lent_place(target.place(), "changed")?
+    self.note_type(target, ty)
+    self.assign(ty, op, value, name)?
+    if op == None {
+        self.not_shared(name, value, ty, changes: true)?
+    }
+    self.moves_in(op, value, ty)?
+    self.filled_again(name, op)
+    if op == None {
+        self.new_in(target)
+    }
+    Ok(nil)
+}
+
+fn Checker.filled_again(self, name: Str, op: Option<Op>) {
+    if let (None, Some((depth, _))) = (op, self.local(name)) {
+        let _ = self.moved.all.remove((depth, name))
+    }
+}
+
+fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Expr) -> Result<Nil, Str> {
+    let of = self.expr(items)?
+    let ty = self.resolve(of)
+    if let Some((key, item)) = map_types(ty) {
+        self.expect(index, key, "the key")?
+        self.consume(index, key)?
+        self.assign(item, op, value, "the value")?
+        self.list_may_change(items)?
+        self.not_lost(items, of)?
+        self.not_walked(items)?
+        if self.is_affine(item) {
+            return Err("a class cannot hold a resource ({self.shown(item)}), so a Map cannot either")
+        }
+        self.moves_in(op, value, item)?
+        self.use_global("Map.insert")
+        if op is Some(_) {
+            self.use_global("Map.at")
+        }
+        return Ok(nil)
+    }
+    let item = match ty {
+        .List(one) => one,
+        .Bytes => Ty.Integer(.U8),
+        .Str => return Err("strings cannot change: build a new one"),
+        .Var(_) => return Err("cannot tell what this is a list of: add a type"),
+        _ => return Err("cannot assign into a {self.shown(ty)}"),
+    }
+    self.expect(index, INT, "the index")?
+    self.assign(item, op, value, "the element")?
+    self.list_may_change(items)?
+    self.not_lost(items, of)?
+    self.not_walked(items)?
+    if self.is_affine(item) {
+        if !items.is_place() {
+            return Err("the resources in this list would end with it: put the list in a variable first")
+        }
+        self.not_global_list(items)?
+        self.not_lent_place(match items.place() { Some(place) => Some(place.under(ITEM)), None => None }, "changed")?
+    }
+    self.moves_in(op, value, item)?
+    self.not_into_itself(items)
+}
+
+fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Expr) -> Result<Nil, Str> {
+    let (holder, ty) = self.changeable_field(base, field)?
+    // A method's own object is checked when it returns.
+    if let (Some(of), false) = (self.ruled(holder), self.checked_at_end(base.variable())) {
+        if base.variable() == Some("self") {
+            return Err(self.unchecked_change(of, base, field))
+        }
+        self.keeps_rules(of, holder)
+    }
+    // A function cannot tell whether code that called it is looking at what this replaces.
+    if let (true, Some(root)) = (self.functions.len() > 0 && self.is_affine(ty), self.global_resource(base)) {
+        return Err("{root} is a global, which the session keeps: a function cannot swap the resources in it")
+    }
+    self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, "changed")?
+    self.assign(ty, op, value, "the field {field}")?
+    if op == None {
+        self.not_shared(field, value, ty, changes: true)?
+    }
+    self.moves_in(op, value, ty)?
+    if let (None, Some(place)) = (op, base.place()) {
+        self.new_in_place(place.under(field))
+    }
+    self.not_into_itself(base)
+}

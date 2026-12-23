@@ -20,6 +20,9 @@ record Narrow le {
     checksum: U16 at 0x1e
 }
 
+/// The error of a change that needs more blocks than are free.
+pub let FULL = "the disk is full"
+
 /// Where a descriptor's own checksum is.
 let SUM_AT = 0x1e
 
@@ -322,7 +325,7 @@ pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), S
             None => {}
         }
     }
-    Err("the disk is full")
+    Err(FULL)
 }
 
 /// Give back the `count` blocks from block `start`.

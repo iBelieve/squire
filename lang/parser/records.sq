@@ -1,0 +1,237 @@
+// Records, and the fields of what has some.
+use @/builtins/builtin
+use @/checker/Checker
+use @/define/{COLLECTIONS, STREAM}
+use @/known/TypeInfo
+use @/lookup/{Part, case_of, hints_of}
+use @/notes/{Filled, Note}
+use @/own/collection
+use @/tree/{CaseName, Expr, FieldValue}
+use @/types/Ty
+
+/// Those of the fields `def` that are not `given`, if any: `x, y`.
+pub fn left_out<T>(def: List<(Str, T)>, given: List<Str>) -> Option<Str> {
+    let missing = def.iter().map(fn(f) { f.0 }).filter(fn(name) { !given.contains(name) }).to_list()
+    if missing.len() == 0 { None } else { Some(missing.join(", ")) }
+}
+
+/// That `name`, whose fields are `def`, has no field `field`.
+pub fn no_field<T>(name: Str, field: Str, def: List<(Str, T)>) -> Str {
+    "{name} has no field {field} (its fields: {def.iter().map(fn(f) { f.0 }).to_list().join(", ")})"
+}
+
+/// Why `Name { ..base }` cannot be made: it would copy a resource.
+pub fn copied_resource(name: Str) -> Str { "..x copies the rest of x's fields, and a resource is not copied: give {name} every field" }
+
+/// Whether the code being checked may use the fields of the type `name`: a Map's and a Set's are
+/// for the prelude's methods.
+pub fn Checker.may_look_into(self, name: Str) -> Bool { self.in_prelude || !(COLLECTIONS.contains(name) || name == STREAM) }
+
+/// The fields of the type `name`, of which code makes one.
+fn Checker.record_made(self, name: Str) -> Result<(TypeInfo, List<(Str, Ty)>), Str> {
+    let Some(info) = self.known.types.get(name) else { return Err("unknown type {name}{self.as_a_case(name)}") }
+    let .Record(def) = info.body else {
+        return Err("{name} is an enum, not a record: make one with one of its cases, like {case_of(name, info.body)}")
+    }
+    if def.iter().any(fn(f) { f.0.starts_with("__") }) {
+        return Err("{name} is a resource the world imports: make one with {name}(...), if it has a constructor")
+    }
+    if !self.may_look_into(name) {
+        return Err("{name}'s fields are its own: make one with {name}() or {name}.from(...)")
+    }
+    Ok((info, def))
+}
+
+/// The type of `name { fields, ..base }`, whose note is `note`, where a `wanted` goes.
+pub fn Checker.record(self, name: Str, fields: List<FieldValue>, base: Option<Expr>, note: Note, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let (info, def) = self.record_made(name)?
+    // A generic record's type arguments: unknowns, found from its fields (or from where it goes).
+    let args = self.fresh_args(name, info)
+    let hints = hints_of(match wanted { Some(ty) => Some(self.resolve(ty)), None => None }, name, args)
+    let ty = Ty.Named { name, args }
+    if info.is_class && !info.is_resource && args.len() > 0 {
+        self.class_args.push(ty)
+    }
+    // Its drop runs without a call: for these type arguments too. A later input may be what
+    // defines it.
+    if info.is_resource && args.len() > 0 {
+        self.note_instances("{name}.drop", args, .Call)
+    }
+    for field in fields {
+        let Some((_, held)) = def.iter().find(fn(f) { f.0 == field.name }) else { return Err(no_field(name, field: field.name, def)) }
+        let part = Part { ty: held.with_params(args), wanted: held.with_params(hints) }
+        self.expect_part(field.value, part, "the field {field.name}")?
+        // A class's var field can change the list it is given.
+        if info.is_class && info.vars.contains(field.name) {
+            self.not_shared(field.name, field.value, part.ty, changes: true)?
+            self.consume_to(.Change, field.value, part.ty)?
+        } else {
+            self.consume(field.value, part.ty)?
+        }
+    }
+    if let Some(rest) = base {
+        self.expect(rest, ty, "the record after ..")?
+        // A generic record's type arguments may be known only later in the statement: checked
+        // then too.
+        if self.is_affine(ty) {
+            return Err(copied_resource(name))
+        }
+        if self.unknowns.resolve_deep(ty).has_vars() {
+            self.copies.push((ty, name, self.at))
+        }
+    } else {
+        self.fields_left_out(name, info, args, fields, note)?
+    }
+    if info.rules.len() > 0 {
+        self.keeps_rules(name, ty)
+    }
+    Ok(ty)
+}
+
+/// Fill the fields that a record of the type `name` leaves out with their defaults, as if they
+/// were written here, so that a generic record's are of this one's type.
+fn Checker.fields_left_out(self, name: Str, info: TypeInfo, args: List<Ty>, given: List<FieldValue>, note: Note) -> Result<Nil, Str> {
+    let .Record(def) = info.body else { return Ok(nil) }
+    var names = given.iter().map(fn(f) { f.name }).to_list()
+    var defaults: List<(Int, Expr)> = []
+    for (i, (field, _)) in def.iter().enumerate() {
+        if let Some(default) = info.defaults.iter().find(fn(f) { f.name == field }) {
+            if !names.contains(field) {
+                defaults.push((i, default.value.again()))
+                names.push(field)
+            }
+        }
+    }
+    let filled = match note.filled { Some(known) => known, None => Filled { defaults, type_args: if info.is_resource { list(args) } else { [] } } }
+    note.filled = Some(filled)
+    for (i, value) in filled.defaults {
+        self.expect(value, def[i].1.with_params(args), "the field {def[i].0}")?
+    }
+    match left_out(def, names) {
+        Some(missing) => Err("{name} needs {missing} too (or ..other to copy the rest from another {name})"),
+        None => Ok(nil),
+    }
+}
+
+/// The type of `case { fields }`, a case with named fields, where a `wanted` goes.
+pub fn Checker.case_with_fields(self, case: CaseName, fields: List<FieldValue>, base: Option<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let (ty, parts) = self.case(case, wanted)?
+    let name = case.shown()
+    let def = match parts {
+        .Fields(def) => def,
+        .One(_) => return Err("{name} holds a value with no name: write {name}(x)"),
+        .Nothing => return Err("{name} holds no value: write just {name}"),
+    }
+    if base is Some(_) {
+        return Err("{name} is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case")
+    }
+    for field in fields {
+        let Some((_, part)) = def.iter().find(fn(f) { f.0 == field.name }) else { return Err(no_field(name, field: field.name, def)) }
+        self.expect_part(field.value, part, "the field {field.name}")?
+        self.consume(field.value, part.ty)?
+    }
+    match left_out(def, fields.iter().map(fn(f) { f.name }).to_list()) { Some(missing) => Err("{name} needs {missing} too"), None => Ok(ty) }
+}
+
+// Fields.
+
+/// The type of `expr`, which is `base.field`.
+pub fn Checker.field(self, expr: Expr, base: Expr, field: Str) -> Result<Ty, Str> {
+    let holder = self.expr(base)?
+    let ty = self.field_of(holder, field)?
+    // A resource made just for this ends as soon as its field is read.
+    if !base.is_place() && self.is_affine(ty) {
+        return Err("the resource in .{field} would end with the one holding it: put that in a variable first")
+    }
+    if let (None, Some(_), .Named { name, .. }) = (expr.place(), collection(self.resolve(ty)), self.resolve(holder)) {
+        if let Some(TypeInfo { is_class: true, vars, .. }) = self.known.types.get(name) {
+            expr.note.object_field = Some(vars.contains(field))
+        }
+    }
+    Ok(ty)
+}
+
+/// The type of `.field` of a `ty`.
+pub fn Checker.field_of(self, ty: Ty, field: Str) -> Result<Ty, Str> {
+    if field.starts_with("__") {
+        return Err("{field} is the world's: only the code made for a world's imports can use a field starting with __")
+    }
+    let known = self.unknowns.concrete(ty)
+    match known {
+        .Named { name, args } => self.field_of_type(known, name, args, field),
+        .Tuple(parts) => {
+            let place = match field.parse_int() { Ok(i) => parts.get(i), Err(_) => None }
+            match place { Some(part) => Ok(part), None => Err("a {self.shown(ty)} has no part {field}: its parts are .0 to .{parts.len() - 1}") }
+        }
+        .Var(_) => Err("cannot tell the type of this, for its .{field}: add a type"),
+        _ => {
+            let is_own = match known.key() { Some(key) => self.known.globals.contains_key("{key}.{field}"), None => false }
+            let is_built_in = match builtin(field) { Some(found) => found.is_method, None => false }
+            Err("a {self.shown(known)} has no field {field}{if is_own || is_built_in { ": call the method, like x.{field}()" } else { "" }}")
+        }
+    }
+}
+
+/// `field_of` for `ty`, the type `name` with the type arguments `args`.
+fn Checker.field_of_type(self, ty: Ty, name: Str, args: List<Ty>, field: Str) -> Result<Ty, Str> {
+    if !self.may_look_into(name) {
+        return Err("{name}'s fields are its own: use its methods, like x.len()")
+    }
+    let Some(info) = self.known.types.get(name) else { return Err("unknown type {name}") }
+    if let .Refined(base) = info.body {
+        return self.field_of(base, field)
+    }
+    let .Record(fields) = info.body else { return Err("{self.shown(ty)} is an enum: match on it to see what it holds") }
+    let Some((_, held)) = fields.iter().find(fn(f) { f.0 == field }) else { return Err(no_field(name, field, fields)) }
+    self.use_type(name)
+    Ok(held.with_params(args))
+}
+
+/// The types of `base` and `base.field`, which code changes.
+pub fn Checker.changeable_field(self, base: Expr, field: Str) -> Result<(Ty, Ty), Str> {
+    let holder = self.expr(base)?
+    let ty = self.field_of(holder, field)?
+    // A resource made just for this would never be dropped.
+    if !base.is_place() && self.is_affine(holder) {
+        return Err("the resource whose .{field} changes is made just for this: put it in a variable first")
+    }
+    let .Named { name, .. } = self.resolve(holder) else { return Err("only a class's var fields can change, not .{field}") }
+    let Some(info) = self.known.types.get(name) else { return Err("unknown type {name}") }
+    if !info.is_class {
+        return Err("a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{base.variable().unwrap_or("x")} }}")
+    }
+    if !info.vars.contains(field) {
+        return Err("the field {field} of {name} does not change: declare it var {field} to make it change")
+    }
+    Ok((holder, ty))
+}
+
+/// The type of the place that `take` or `replace` (`f`) changes: a `var` or a changeable field.
+pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
+    if let Some(root) = self.global_resource(place) {
+        return Err("{root} is a global, which the session keeps: define it again to change what it holds")
+    }
+    let ty = match (place.variable(), place.kind) {
+        (Some(name), _) => match self.kind_of(name) {
+            // take and replace give back what was there: a read too.
+            Some(.Var) => {
+                self.note_read(name)
+                self.note_change(name)
+                self.variable(name)?
+            }
+            Some(_) => return Err("{f} changes {name}, so define it with var {name} = ..."),
+            None if builtin(name) is None => return Err("{name} is not defined"),
+            None => return Err("{f} changes a variable or a field, like {f}(x.file)"),
+        },
+        (None, .Field { base, name }) => {
+            let (holder, held) = self.changeable_field(base, name)?
+            match self.ruled(holder) {
+                Some(of) if !self.checked_at_end(base.variable()) => return Err(self.unchecked_change(of, base, name)),
+                _ => held,
+            }
+        }
+        _ => return Err("{f} changes a variable or a field, like {f}(x.file)"),
+    }
+    self.not_lent_place(place.place(), "changed")?
+    Ok(ty)
+}

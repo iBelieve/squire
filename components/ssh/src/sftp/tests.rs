@@ -20,6 +20,17 @@ struct Parts(Vec<u8>);
 
 const BAD: &[u8] = b"bad!";
 
+/// 2027-01-15 08:00.
+const NOW: u64 = 1_800_000_000;
+
+/// When some files changed. It is not known of the others.
+const DATES: [(&str, u64); 4] = [
+    ("user/dated", NOW - 60),
+    ("user/dated/file", 951_782_399),
+    ("user/dated/large", NOW - 3600),
+    ("user/dated/late", 1 << 32),
+];
+
 impl Reading for Parts {
     async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
         if self.0.starts_with(BAD) {
@@ -62,6 +73,10 @@ impl Files for Memory {
     type Reading = Parts;
     type Saving = Draft;
 
+    fn now(&self) -> u64 {
+        NOW
+    }
+
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String> {
         let folder = path.join("/") + "/";
         let files = self.0.borrow();
@@ -70,6 +85,10 @@ impl Files for Memory {
             (!name.contains('/')).then(|| Entry {
                 name: name.into(),
                 size: data.as_ref().map(|d| d.len() as u64),
+                modified: DATES
+                    .iter()
+                    .find(|(dated, _)| dated == path)
+                    .map(|&(_, date)| date),
             })
         });
         Ok(inside.collect())
@@ -250,7 +269,7 @@ fn a_large_file_passes_through() {
     let answer = ask(&mut sftp, 17, |m| m.string(b"notes"));
     assert_eq!(
         answer.0,
-        reply(ATTRIBUTES, 7).attributes(Some(large.len() as u64)).0
+        reply(ATTRIBUTES, 7).attributes(Some(large.len() as u64), None).0
     );
     assert_eq!(open(&mut sftp, "notes", READ), Err(STATUS_FAILURE));
     assert_eq!(rename(&mut sftp, "notes", "moved"), STATUS_FAILURE);
@@ -314,6 +333,7 @@ fn a_large_file_that_is_cut_off_has_no_end() {
     for (listed, came) in [(64, 65), (64, 63)] {
         let mut file = Large {
             size: (listed * PART) as u64,
+            modified: None,
             parts: Parts(bytes(came * PART)),
             data: Vec::new(),
             start: 0,
@@ -424,7 +444,7 @@ fn a_part_of_a_large_file_cannot_change() {
     let handle = open(&mut sftp, "large", OPEN_WRITE).unwrap();
     assert_eq!(write(&mut sftp, &handle, 0, b"start"), STATUS_OK);
     let answer = ask(&mut sftp, 17, |m| m.string(b"large"));
-    assert_eq!(answer.0, reply(ATTRIBUTES, 7).attributes(Some(2 << 20)).0);
+    assert_eq!(answer.0, reply(ATTRIBUTES, 7).attributes(Some(2 << 20), None).0);
     assert_eq!(open(&mut sftp, "large", READ), Err(STATUS_FAILURE));
     let resize = |m: Writer| u64_(m.string(&handle).u32(ATTRIBUTE_SIZE), 6);
     assert_eq!(code(ask(&mut sftp, 10, resize)), STATUS_FAILURE);
@@ -502,6 +522,143 @@ fn a_folder_is_listed_to_its_end() {
     }
 }
 
+/// A session with the files and folders that have `DATES`.
+fn dated() -> Sftp<Memory> {
+    let (sftp, files) = session();
+    let sizes = [None, Some(3), Some(MAX_KEPT as usize + 1), Some(0)];
+    for ((path, _), size) in DATES.iter().zip(sizes) {
+        files.0.borrow_mut().insert(path.to_string(), size.map(bytes));
+    }
+    sftp
+}
+
+/// The two times among the attributes in `answer`, if they are there.
+fn times(answer: Writer) -> Option<(u32, u32)> {
+    assert_eq!(answer.0[0], ATTRIBUTES);
+    let mut fields = Reader(&answer.0[5..]);
+    let flags = fields.u32().unwrap();
+    if flags & ATTRIBUTE_SIZE != 0 {
+        fields.u64().unwrap();
+    }
+    fields.u32().unwrap();
+    let times = (flags & ATTRIBUTE_TIMES != 0).then(|| (fields.u32().unwrap(), fields.u32().unwrap()));
+    assert!(fields.0.is_empty());
+    times
+}
+
+#[test]
+fn files_and_folders_have_the_stores_dates() {
+    let mut sftp = dated();
+    let recent = NOW as u32 - 60;
+    let hour_ago = NOW as u32 - 3600;
+    for (path, date) in [
+        ("dated", Some(recent)),
+        ("dated/file", Some(951_782_399)),
+        ("dated/large", Some(hour_ago)),
+        // Too late for 32 bits.
+        ("dated/late", None),
+        ("notes", None),
+        ("/user", None),
+        ("/", None),
+    ] {
+        for stat in [7, 17] {
+            let answer = ask(&mut sftp, stat, |m| m.string(path.as_bytes()));
+            assert_eq!(times(answer), date.map(|date| (date, date)), "{path}");
+        }
+    }
+    // Open ones too.
+    for (path, date) in [("dated/file", 951_782_399), ("dated/large", hour_ago)] {
+        let handle = open(&mut sftp, path, READ).unwrap();
+        let answer = ask(&mut sftp, 8, |m| m.string(&handle));
+        assert_eq!(times(answer), Some((date, date)));
+    }
+    let answer = ask(&mut sftp, 11, |m| m.string(b"dated"));
+    let handle = Reader(&answer.0[5..]).string().unwrap().to_vec();
+    let answer = ask(&mut sftp, 8, |m| m.string(&handle));
+    assert_eq!(times(answer), Some((recent, recent)));
+}
+
+#[test]
+fn a_file_with_unsaved_changes_has_no_date() {
+    let mut sftp = dated();
+    let handle = open(&mut sftp, "dated/file", OPEN_WRITE).unwrap();
+    let look = |sftp: &mut Sftp<Memory>| {
+        let by_handle = times(ask(sftp, 8, |m| m.string(&handle)));
+        assert_eq!(times(ask(sftp, 17, |m| m.string(b"dated/file"))), by_handle);
+        by_handle
+    };
+    assert!(look(&mut sftp).is_some());
+    write(&mut sftp, &handle, 0, b"new");
+    assert_eq!(look(&mut sftp), None);
+    close(&mut sftp, &handle);
+    let answer = ask(&mut sftp, 17, |m| m.string(b"dated/file"));
+    assert!(times(answer).is_some());
+}
+
+#[test]
+fn a_listing_shows_dates() {
+    let mut sftp = dated();
+    let answer = ask(&mut sftp, 11, |m| m.string(b"dated"));
+    let handle = Reader(&answer.0[5..]).string().unwrap().to_vec();
+    let expected = [
+        (
+            "file",
+            Some(3),
+            DATES[1].1,
+            "-rw------- 1 squire squire          3 Feb 28  2000 file",
+        ),
+        (
+            "large",
+            Some(MAX_KEPT + 1),
+            DATES[2].1,
+            "-rw------- 1 squire squire    1048577 Jan 15 07:00 large",
+        ),
+        (
+            "late",
+            Some(0),
+            DATES[3].1,
+            "-rw------- 1 squire squire          0 Feb  7  2106 late",
+        ),
+    ];
+    let start = reply(NAME, 7).u32(3);
+    let expected = expected
+        .into_iter()
+        .fold(start, |answer, (name, size, date, line)| {
+            let answer = answer.string(name.as_bytes()).string(line.as_bytes());
+            answer.attributes(size, Some(date))
+        });
+    assert_eq!(ask(&mut sftp, 12, |m| m.string(&handle)).0, expected.0);
+    assert_eq!(
+        long_name(&Entry::top("user"), NOW),
+        "drwx------ 1 squire squire          0              user"
+    );
+}
+
+#[test]
+fn dates_are_as_ls_shows_them() {
+    let half_year = 365 * 24 * 60 * 60 / 2;
+    for (seconds, now, text) in [
+        (0, 0, "Jan  1 00:00"),
+        (951_782_400, 951_782_400, "Feb 29 00:00"),
+        (951_868_799, 951_868_800, "Feb 29 23:59"),
+        (951_868_800, NOW, "Mar  1  2000"),
+        (1_798_761_599, NOW, "Dec 31 23:59"),
+        (1_798_761_600, NOW, "Jan  1 00:00"),
+        (NOW - half_year + 1, NOW, "Jul 16 20:00"),
+        (NOW - half_year, NOW, "Jul 16  2026"),
+        // The clock was set back, or does not know the time.
+        (NOW, NOW - 1, "Jan 15  2027"),
+        (NOW, 0, "Jan 15  2027"),
+        (4_107_542_400, 0, "Mar  1  2100"),
+        // 2370 has the same calendar as 1970.
+        (12_622_780_800, 0, "Jan  1  2370"),
+    ] {
+        assert_eq!(date(seconds, now), text);
+    }
+    // Whatever a damaged disk says.
+    date(u64::MAX, 0);
+}
+
 #[test]
 fn folders_and_files_are_made_moved_and_removed() {
     let (mut sftp, files) = session();
@@ -551,7 +708,7 @@ fn a_file_is_there_before_it_is_saved() {
     let handle = open(&mut sftp, "new", UPLOAD).unwrap();
     write(&mut sftp, &handle, 0, b"abc");
     let answer = ask(&mut sftp, 17, |m| m.string(b"new"));
-    assert_eq!(answer.0, reply(ATTRIBUTES, 7).attributes(Some(3)).0);
+    assert_eq!(answer.0, reply(ATTRIBUTES, 7).attributes(Some(3), None).0);
     let permissions = |m: Writer| m.string(b"new").u32(ATTRIBUTE_PERMISSIONS).u32(0o644);
     assert_eq!(code(ask(&mut sftp, 9, permissions)), STATUS_OK);
     let reader = open(&mut sftp, "new", READ).unwrap();
