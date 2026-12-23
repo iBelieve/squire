@@ -36,7 +36,7 @@ use @/trash/{deleted_from, restore}
 use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 
 /// What a file is like that nothing was saved to.
-let NOTHING = FileInfo { size: 0, version: 0, unversioned: false }
+const NOTHING = FileInfo { size: 0, version: 0, unversioned: false }
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None

@@ -22,12 +22,12 @@ record Start be {
     page_size: U32 at 24
 }
 
-let MAGIC = bytes([u8(0xd9), 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
-let ALL = 0xffff_ffff
+const MAGIC = bytes([u8(0xd9), 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+const ALL = 0xffff_ffff
 
 /// The largest sector of the disks there are: what a disk loses when the
 /// power fails while it writes the start is in the same one.
-let SECTOR = 4096
+const SECTOR = 4096
 
 /// The number of the page that nothing uses: SQLite locks bytes of it.
 pub fn lock_page(size: Int) -> Int {

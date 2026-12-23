@@ -7,9 +7,9 @@
 use squire:clock/Clock
 
 // How many rounds go by between looks at the clock.
-let rounds_per_look: U64 = 4096
+const rounds_per_look: U64 = 4096
 
-let second: U64 = 1000000000
+const second: U64 = 1000000000
 
 fn progress(seconds: U64, rounds: U64) -> Str {
     "{seconds} s: {rounds} rounds"

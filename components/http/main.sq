@@ -21,33 +21,33 @@ use squire:net/Egress
 use http/{Header, Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body `send` reads (system/net.sq says so too).
-let MAX_BODY = 256 * 1024
+const MAX_BODY = 256 * 1024
 
 // The longest a request and its response may take, or with `stream` its
 // headers, in seconds. Egress limits each write and read, but a server that
 // takes or sends a byte now and then would never end.
-let MAX_SECONDS = 60
+const MAX_SECONDS = 60
 
 // How much of a request it writes at a time, looking at the clock between.
-let PIECE = 16 * 1024
+const PIECE = 16 * 1024
 
 // The most connections it keeps. The network stack has few for all apps
 // together.
-let MAX_KEPT = 2
+const MAX_KEPT = 2
 
 // The longest it keeps one without a request, in seconds: less than the
 // network stack does.
-let MAX_IDLE = 25
+const MAX_IDLE = 25
 
 let pool = Pool { kept: [] }
 
 // The most responses an app may have coming in at once: each has one of the
 // network stack's few sockets, which all apps share.
-let MAX_OPEN = 8
+const MAX_OPEN = 8
 
 // The longest a streamed body may bring nothing, in seconds, even if other
 // bytes come, such as the sizes of chunks.
-let MAX_QUIET = 30
+const MAX_QUIET = 30
 
 let places = Places { taken: 0 }
 

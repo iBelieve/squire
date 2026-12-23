@@ -55,6 +55,17 @@ pub fn of(error: &Diagnostic, text: &str) -> Option<Fix> {
                 vec![(code.range(code.here), "let".into())],
             )
         }
+        "use-const" => {
+            let code = Code::at(text, at)?;
+            // After its `pub`, if it has one.
+            let at = if code.is(code.here, &Tok::Pub) {
+                code.here + 1
+            } else {
+                code.here
+            };
+            code.is(at, &Tok::Let).then_some(())?;
+            ("make it a const".into(), vec![(code.range(at), "const".into())])
+        }
         "unused-value" => unused_value(&Code::at(text, at)?, message)?,
         "argument-names" => argument_name(&Code::at(text, at)?, message)?,
         "needs-await" => needs_await(&Code::at(text, at)?, message)?,

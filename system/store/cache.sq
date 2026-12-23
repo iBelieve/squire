@@ -3,7 +3,7 @@ use @/store/{PART, Store, TMP}
 use @/versions/is_hash
 use ext4/Disk
 
-let CACHE = "/squire/compile-cache"
+const CACHE = "/squire/compile-cache"
 
 fn check_key(key: Str) -> Result<Nil, Str> {
     if is_hash(key) { Ok(nil) } else { Err("a compile cache key is 64 lowercase hex digits") }

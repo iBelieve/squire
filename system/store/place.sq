@@ -11,10 +11,10 @@ pub enum Zone {
 }
 
 /// The folder every zone is in.
-pub let ZONES = "/squire/zones"
+pub const ZONES = "/squire/zones"
 
 /// The longest path of a place.
-let MAX_PATH = 3000
+const MAX_PATH = 3000
 
 /// A folder or file in a zone, which may not exist.
 pub record Place {

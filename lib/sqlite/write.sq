@@ -116,7 +116,7 @@ pub fn Target<F>.new(pages: Pages<F>, table: Table, given: Given) -> Result<Targ
     var slots = list(0..table.columns.len())
     if let Some(primary) = table.key() {
         order = Some(Order { collations: list(primary.collations), descending: list(primary.descending) })
-        key = list(primary.columns)
+        key = primary.columns
         slots = list(primary.columns)
         for i in 0..table.columns.len() {
             if !primary.columns.contains(i) {

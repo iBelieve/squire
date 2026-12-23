@@ -341,7 +341,7 @@ error: division by zero
 10240 3906250
 0 -16384 127
 ---
-error: later has no value yet (its definition has not run)
+5
 ---
 error: division by zero
 ---
