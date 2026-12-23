@@ -21,6 +21,8 @@ pub record Superblock {
     /// have changes to replay.
     journal: Int,
     recovers: Bool,
+    /// Whether it was found to have errors.
+    has_errors: Bool,
     /// The first inode on the list of those to remove or cut (orphans.sq), or
     /// 0; and the file that lists others, if it has any.
     orphans: Int,
@@ -195,6 +197,7 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         label: label(raw.label),
         journal: int(raw.journal),
         recovers: raw.incompat & RECOVER != 0,
+        has_errors: raw.state & ERRORS != 0,
         orphans: int(raw.orphans),
         orphan_file: raw.orphan_list(),
         huge_files: raw.read_only & HUGE_FILES != 0,
@@ -242,7 +245,7 @@ fn OnDisk.check_writable(self) -> Result<Nil, Str> {
     }
     // What the journal has to replay can still change this.
     if self.incompat & RECOVER == 0 && self.state & ERRORS != 0 {
-        return Err("the file system has errors to repair, with e2fsck, before it can be written to")
+        return has_errors()
     }
     Ok(nil)
 }
@@ -310,6 +313,10 @@ fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
         return damaged_superblock()
     }
     Ok(nil)
+}
+
+pub fn has_errors<T>() -> Result<T, Str> {
+    Err("the file system has errors to repair, with e2fsck, before it can be written to")
 }
 
 pub fn damaged_superblock<T>() -> Result<T, Str> {
@@ -389,6 +396,7 @@ fn small() -> Superblock {
         label: "",
         journal: 8,
         recovers: false,
+        has_errors: false,
         orphans: 0,
         orphan_file: None,
         huge_files: true,

@@ -43,6 +43,12 @@ pub fn Inode.is_folder(self) -> Bool {
     self.kind == .Folder
 }
 
+/// Whether it has contents that are found in another way than by extents, as
+/// files of ext2 and ext3 have.
+pub fn Inode.is_old(self) -> Bool {
+    !self.has_extents && (self.kind == .File || self.kind == .Folder || self.size >= self.map.len())
+}
+
 /// The part of an inode on the disk that all of them have: the fields this
 /// uses.
 pub record Base le {
@@ -93,7 +99,7 @@ let HAS_EXTENTS = u32(0x80000)
 /// index; and of one whose sectors are counted in blocks.
 let FIXED = u32(0x10 | 0x20)
 pub let INDEXED = u32(0x1000)
-let IN_BLOCKS = u32(0x40000)
+pub let IN_BLOCKS = u32(0x40000)
 
 /// What `mode` starts with, for each kind.
 let FILE = 0x8000

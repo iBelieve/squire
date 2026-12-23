@@ -114,6 +114,9 @@ fn Volume<D>.finish(self, number: Int) -> Result<Int, Str> {
     var raw = self.raw_inode(number)?
     let next = int(raw.u32_le(NEXT_AT))
     let file = Inode.parse(number, raw, layout.block_size, seed: layout.seed, nameless: true)?
+    if file.is_old() {
+        return Err("the file system was removing a file of ext2 or ext3, inode {number}: let e2fsck finish that")
+    }
     if file.links == 0 {
         self.free(file)?
         return Ok(next)

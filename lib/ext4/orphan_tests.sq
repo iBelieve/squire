@@ -163,6 +163,32 @@ test "a crash while they are removed leaves the rest for the next time" {
     }
 }
 
+test "files that may not change, or that are very large, are cut too" {
+    let left = left(.Plain)?
+    // It may only be added to, and its sectors are counted in blocks.
+    let flags = inode_at(left.cut) + 0x20
+    left.disk.data.set_le(flags, left.disk.data.u32_le(flags) | 0x20 | 0x40000)
+    change_inode(left.disk, number: left.cut, next: left.gone, links: 1, size: Some(1500))
+    change_superblock(left.disk, at: FIRST, value: left.cut)
+    let _ = Volume.open_to_write(left.disk)?
+    // Two blocks, and one of attributes.
+    assert_eq(left.disk.data.u32_le(inode_at(left.cut) + 0x1c), 3)
+}
+
+test "files without extents are left to e2fsck" {
+    let left = left(.Plain)?
+    for number in [left.gone, left.cut] {
+        let flags = inode_at(number) + 0x20
+        left.disk.data.set_le(flags, u32(0))
+        change_superblock(left.disk, at: FIRST, value: number)
+        let why = "the file system was removing a file of ext2 or ext3, inode {number}: let e2fsck finish that"
+        match Volume.open_to_write(left.disk) {
+            Ok(_) => assert(false, "it was opened"),
+            Err(refused) => assert_eq(refused, why),
+        }
+    }
+}
+
 test "files that cannot be on a list are damage" {
     let damaged = "the file system is damaged: the files it was removing make no sense. Let e2fsck repair it"
     let refused = fn(disk: Memory) {
