@@ -157,6 +157,19 @@ fn closures_count() {
 }
 
 #[test]
+fn an_underscore_is_no_name() {
+    let error = "type error: _ is no name: it drops a value on purpose, so give the value a name to use it";
+    for code in [
+        "fn f() -> Int { let _ = 5; _ + 1 }",
+        "fn f() { var _ = 5; _ = 7 }",
+        "record P { x: Int }; fn f(p: P) -> Int { let _ = p; _.x }",
+    ] {
+        assert_eq!(eval(&[code]).last().unwrap(), error, "{code}");
+    }
+    assert_eq!(eval(&["let _ = 5", "_ + 1"]).last().unwrap(), error);
+}
+
+#[test]
 fn type_errors_stop_a_program_before_it_runs() {
     assert_eq!(
         one("1 + \"a\""),

@@ -545,6 +545,8 @@ fn go() -> Result<Nil, Str> {
     print(kept.name)
     let made = Some("e").map(fn(name) { File { name: name } })
     print(made is Some(_))
+    let as_error = Some(1).ok_or(File { name: "error" })
+    print(as_error is Ok(_))
     let _f = open("").ok_or("no f")?
     Ok(nil)
 }

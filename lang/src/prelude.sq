@@ -625,7 +625,7 @@ fn Option<T>.and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
 // The value, or this error if there is none:
 //
 //     let port = ports.get(name).ok_or("no port for {name}")?
-fn Option<T>.ok_or<E>(own self, error: E) -> Result<T, E> {
+fn Option<T>.ok_or<E>(own self, own error: E) -> Result<T, E> {
     match self {
         Some(value) => Ok(value)
         None => Err(error)

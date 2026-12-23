@@ -2820,6 +2820,9 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if name == "_" {
+            return Err(UNNAMED.into());
+        }
         if let Some((depth, _)) = self.local_at(name)
             && let Some(Move {
                 pos,
@@ -5782,6 +5785,7 @@ impl Checker {
             }
             StmtKind::Assign(target, op, value) => {
                 match target {
+                    Target::Var(name) if &**name == "_" => return Err(UNNAMED.into()),
                     Target::Var(name) => {
                         match self.kind_of(name) {
                             Some(Kind::Var) => {}
@@ -8666,6 +8670,10 @@ fn called(name: &Rc<str>) -> Rc<str> {
         _ => name.clone(),
     }
 }
+
+/// The error for code that reads `_`, or assigns it.
+pub(crate) const UNNAMED: &str =
+    "_ is no name: it drops a value on purpose, so give the value a name to use it";
 
 /// Whether a function's parameter `own` has the name `wanted` that its
 /// trait or contract gives it.

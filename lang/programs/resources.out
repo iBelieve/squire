@@ -253,6 +253,8 @@ closing d
 Ok("d") Some(0)
 d
 true
+closing error
+true
 closing e
 closing d
 closing c

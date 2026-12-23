@@ -979,6 +979,7 @@ static CODES: &[Code] = &[
             "there is no record named",
             "has no part",
             "is not defined",
+            "_ is no name",
             "nothing here says which enum",
             "no function named",
             "unknown type",
@@ -1083,6 +1084,7 @@ mod tests {
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
+            (crate::check::UNNAMED, "undefined"),
             (
                 "List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)",
                 "undefined",
