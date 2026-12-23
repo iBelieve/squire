@@ -66,7 +66,7 @@ fn test(rng: &mut Rng, tables: &[usize]) -> String {
         rng,
         &["", "", "", "", "", "", " COLLATE NOCASE", " COLLATE BINARY"],
     );
-    match rng.below(13) {
+    match rng.below(15) {
         0..=3 => format!("{one} = {}{collate}", other(rng)),
         4 => format!(
             "{one} {} {}{collate}",
@@ -103,6 +103,15 @@ fn test(rng: &mut Rng, tables: &[usize]) -> String {
             )
         }
         10 => format!("{one} {} {}", pick(rng, &["<>", "IS NOT"]), value(rng)),
+        12 | 13 => {
+            let (name, columns, _) = ALL[rng.below(4)];
+            let what = ["EXISTS (SELECT 1", "NOT EXISTS (SELECT 1", "3 < (SELECT count(*)"][rng.below(3)];
+            let (y, z) = (pick(rng, columns), pick(rng, columns));
+            format!(
+                "{what} FROM {name} AS y WHERE y.{y} = {one} AND y.{z} IS NOT {})",
+                value(rng)
+            )
+        }
         // This build of SQLite never finds that a BLOB is LIKE something.
         _ => format!(
             "quote({one}) {} '%{}%'",

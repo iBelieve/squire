@@ -65,7 +65,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
 - Row values such as `(a, b) = (1, 2)`, window functions (`OVER`), `ORDER BY` in an aggregate, and functions as tables, such as `json_each(x)`.
 - Use more of the indexes: those with a `WHERE`, those of expressions, a different one for each side of an `OR`, and the start of a text for `LIKE 'abc%'` and `GLOB 'abc*'`.
-- Use an index for `GROUP BY` and `DISTINCT`, so that nothing has to be kept or sorted, and to sort only by what an index does not. Sorted rows are also only found by an index of the first table.
+- Use an index for `GROUP BY` and `DISTINCT`, so that nothing has to be kept or sorted, and to sort only by what an index does not.
 - Know more about the tables when a plan is chosen. It takes 10 rows for each value of an index, whatever is in it: `ANALYZE` and its `sqlite_stat1` are not there.
 - Put a `WHERE` into the query in `FROM` or the view that it is about. Now such a query gives all its rows, and they are filtered after that.
 - Merge a query in `FROM` into the one around it, as SQLite does. Besides being slower, it shows in one place: `SELECT x, count(*) FROM (SELECT 5 AS x FROM t) WHERE 0` gives 5 for `x` in SQLite, and NULL here.

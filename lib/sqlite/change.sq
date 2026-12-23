@@ -277,25 +277,24 @@ fn matching<F: File>(target: Target<F>, name: Str, filter: Option<Expr>, given: 
 
 /// `ids` in the order of the table.
 fn Table.in_order(self, ids: List<Wanted>) -> List<Wanted> {
-    let order = match self.key() {
-        None => [Direction { collation: .Binary, descending: false, nulls_first: true }],
-        Some(key) => key.collations.iter().zip(key.descending).map(fn(both) {
-            Direction { collation: both.0, descending: both.1, nulls_first: !both.1 }
-        }).to_list(),
+    let Some(key) = self.key() else {
+        return ids.sort_by(fn(id) {
+            match id {
+                .Rowid(n) => n,
+                .Key(_) => 0,
+            }
+        })
     }
-    var entries = ids.iter().map(fn(id) {
-        let keys = match id {
-            .Rowid(n) => [Value.Integer(n)],
-            .Key(values) => values,
-        }
-        Entry { row: [], keys, size: 0 }
+    let order = key.collations.iter().zip(key.descending).map(fn(both) {
+        Direction { collation: both.0, descending: both.1, nulls_first: !both.1 }
     }).to_list()
-    sorted(entries, order).iter().map(fn(entry) {
-        match entry.keys[0] {
-            .Integer(n) if self.has_rowid => Wanted.Rowid(n),
-            _ => Wanted.Key(entry.keys),
+    var entries = []
+    for id in ids {
+        if let .Key(values) = id {
+            entries.push(Entry { row: [], keys: values, size: 0 })
         }
-    }).to_list()
+    }
+    sorted(entries, order).iter().map(fn(entry) { Wanted.Key(entry.keys) }).to_list()
 }
 
 pub fn run_update<F: File>(target: Target<F>, what: Update, given: Given) -> Result<Nil, Str> {
