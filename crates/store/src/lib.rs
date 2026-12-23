@@ -286,7 +286,10 @@ impl Store {
     pub fn copy(&mut self, zone: Zone, from: &str, to: &str) -> Result<u32, String> {
         self.in_zone(zone, |s, root| {
             let folders = s.instance.squire_storage_files().folder();
-            flat(folders.call_copy(&mut s.store, root, from, to))
+            let call = s
+                .store
+                .run_concurrent(async |store| folders.call_copy(store, root, from.into(), to.into()).await);
+            flat(block_on(call).flatten())
         })
     }
 

@@ -62,10 +62,14 @@ fn parts<D: Disk>(store: Store<D>, saved: Saved) -> Stream<Bytes, Str> {
     }
 }
 
+pub fn too_many<T>(size: Int) -> Result<T, Str> {
+    Err("{size} bytes are too many to read at once: more than 1 MiB has to be read as a stream")
+}
+
 /// The contents of the blob `saved`, if they are at most `MAX_READ`.
 pub fn load_all<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
     if saved.size > MAX_READ {
-        return Err("{saved.size} bytes are too many to read at once: more than 1 MiB has to be read as a stream")
+        return too_many(saved.size)
     }
     let data = store.contents(find(store, saved)?)?
     if Saved.of(data) != saved { corrupt() } else { Ok(data) }

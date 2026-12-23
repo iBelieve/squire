@@ -85,8 +85,7 @@ provide squire:storage/Files {
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(.File { .. }) => {}
-            Some(.Data(_)) => { return Err("{path} changes in place, and has no versions") }
+            Some(.File { .. } | .Data(_)) => {}
             Some(.Folder) => { return Err("{path} is a folder") }
             None => {
                 if !create {
@@ -127,7 +126,7 @@ provide squire:storage/Files {
     }
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
-        Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
+        Ok(u32((await copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?))?))
     }
 
     resource File { place: Place }
@@ -281,7 +280,7 @@ test "files move, and go" {
     user.rename(old_path: "a", new_path: "docs/b", replace: false)?
     assert_eq(user.open_file("docs/b", create: false)?.read_all()?, bytes("text"))
     user.rename(old_path: "docs", new_path: "papers", replace: false)?
-    assert_eq(user.copy(path: "papers/b", copy_path: "c")?, 1)
+    assert_eq((await user.copy(path: "papers/b", copy_path: "c"))?, 1)
     assert_eq(user.rename(old_path: "c", new_path: "papers/b", replace: false), Err("there is something named 'b' already"))
     user.rename(old_path: "c", new_path: "papers/b", replace: true)?
     user.remove("papers/b")?
@@ -334,7 +333,30 @@ test "a file that changes in place has no versions" {
     let _ = user.open_file("note", create: true)?
     assert_eq(why(user.open_data("docs", create: true)), "docs is a folder")
     assert_eq(why(user.open_data("note", create: true)), "note has versions, and does not change in place")
-    assert_eq(why(user.open_file("db", create: true)), "db changes in place, and has no versions")
+
+    // As a file it can be read, and copied to one that has versions.
+    db.write(0, bytes("one"))?
+    let file = user.open_file("db", create: false)?
+    assert_eq((file.read_all()?, file.labels()?), (bytes("one"), ["private"]))
+    assert_eq((await whole(file.read()?))?, bytes("one"))
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 1)
+    db.set_size(20_000)?
+    db.write(15_000, bytes("two"))?
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 2)
+    let copied = (await whole(user.open_file("copy", create: false)?.read()?))?
+    assert_eq((copied.len(), copied[0..4], copied[15_000..15_004]), (20_000, bytes("one\0"), bytes("two\0")))
+    let refused = "that file changes in place, and has no versions"
+    assert_eq(file.write_all(bytes("new")), Err(refused))
+    assert_eq((await user.copy(path: "note", copy_path: "db")), Err("that file was never saved"))
+    assert_eq((await user.copy(path: "copy", copy_path: "db")), Err(refused))
+    assert_eq((await user.copy(path: "db", copy_path: "db")), Err(refused))
+    assert_eq((await user.save("db", sent(["new"]))), Err(refused))
+    assert_eq((file.versions() is Err(_), file.revert(1) is Err(_)), (true, true))
+
+    // What takes its place while it is read is not taken for it.
+    let reading = file.read()?
+    user.rename(old_path: "note", new_path: "db", replace: true)?
+    assert((await whole(reading)) is Err(_), "it is another file")
 }
 
 test "a cache entry is there once all its parts are" {

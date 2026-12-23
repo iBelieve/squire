@@ -768,8 +768,7 @@ fn files_that_change_in_place_are_no_files_with_versions() {
     assert!(store.create_data(user, "note").is_err());
     assert!(store.write(user, "a.db", b"hi").is_err());
     assert!(store.write_all(user, "a.db", b"hi").is_err());
-    assert!(store.read(user, "a.db", None).is_err());
-    assert!(store.copy(user, "a.db", "b.db").is_err());
+    assert!(store.read(user, "a.db", Some(1)).is_err());
     assert!(store.copy(user, "note", "a.db").is_err());
 
     // It has no bytes past its end, and new ones are zeros.
@@ -785,6 +784,21 @@ fn files_that_change_in_place_are_no_files_with_versions() {
     assert!(contents(&mut store, "a.db") == expected);
     assert_eq!(store.read_data(user, "a.db", 9000, 5).unwrap(), b"");
 
+    // It can be read as a file, and copied to one with versions.
+    assert!(store.read(user, "a.db", None).unwrap() == expected);
+    assert!(store.read_all(user, "a.db").unwrap() == expected);
+    assert_eq!(store.copy(user, "a.db", "note"), Ok(2));
+    assert!(store.read(user, "note", None).unwrap() == expected);
+
+    // Also if that takes more than one part.
+    store.create_data(user, "big.db").unwrap();
+    store.resize_data(user, "big.db", 700_000).unwrap();
+    store.write_data(user, "big.db", 262_000, &[7; 300_000]).unwrap();
+    assert_eq!(store.copy(user, "big.db", "big"), Ok(1));
+    assert!(store.read(user, "big", None).unwrap() == contents(&mut store, "big.db"));
+    store.remove(user, "big").unwrap();
+    store.remove(user, "big.db").unwrap();
+
     // It moves as other files do.
     store.rename(user, "a.db", "c.db", false).unwrap();
     assert!(contents(&mut store, "c.db") == expected);
@@ -795,7 +809,7 @@ fn files_that_change_in_place_are_no_files_with_versions() {
     let info: Vec<_> = info
         .map(|(name, i)| (name, i.size, i.versions, i.in_place))
         .collect();
-    assert_eq!(info, [("c.db", 9000, 0, true), ("note", 2, 1, false)]);
+    assert_eq!(info, [("c.db", 9000, 0, true), ("note", 9000, 2, false)]);
     store.remove(user, "c.db").unwrap();
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after files changed in place");

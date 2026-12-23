@@ -36,7 +36,7 @@ interface Files {
         /// How many versions it has.
         versions: U32,
         /// Whether it changes in place: then it has no versions, and
-        /// `open_data` opens it.
+        /// `open_data` opens it to change it.
         in_place: Bool,
     }
 
@@ -66,7 +66,7 @@ interface Files {
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str>
 
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`.
+    /// `create`. One that changes in place can only be read as a File.
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
 
     /// The file `path` inside it that changes in place, which has to exist,
@@ -91,7 +91,10 @@ interface Files {
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
-    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+    ///
+    /// One that changes in place is copied a part at a time, to a file with
+    /// versions. What is written to it meanwhile can be in the copy or not.
+    async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
 
     resource File
 
@@ -100,7 +103,9 @@ interface Files {
 
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong.
+    /// an error instead, and what came before it may be wrong. A file that
+    /// changes in place has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
 
     /// Its newest version's contents, which can be at most 1 MiB.
@@ -131,7 +136,7 @@ interface Files {
     /// A file that changes in place, for a database: one that reads and
     /// writes small parts of a large file, and that has its own way to keep
     /// it whole. It has no versions, and nothing checks what is read. As a
-    /// File it cannot be opened, saved over or copied.
+    /// File it can be read and copied, and not saved over.
     resource Data
 
     /// Its size in bytes.

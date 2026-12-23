@@ -5,7 +5,7 @@
 // there. Where it has none, the write is a change like all others, which goes
 // through the file system's journal: so a crash never shows what the disk had
 // there before.
-use @/files/{any_file, make_empty}
+use @/files/{any_file, is_at, make_empty}
 use @/place/Place
 use @/store/{PART, Store}
 use ext4/{Disk, Inode, MAX_READ}
@@ -37,6 +37,25 @@ pub fn data_size<D: Disk>(store: Store<D>, place: Place) -> Result<Int, Str> {
 /// it ends.
 pub fn read_data<D: Disk>(store: Store<D>, place: Place, offset: Int, count: Int) -> Result<Bytes, Str> {
     store.volume.read(data(store, place)?, start: offset, count: count)
+}
+
+/// All that `file`, the one at `place`, has, a part at a time. Others can
+/// change it between two parts: it ends where the file did at first, or
+/// where it ends by then.
+pub fn parts<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Stream<Bytes, Str> {
+    var at = 0
+    while at < file.size {
+        if !is_at(store, place, file)? {
+            Err("the file was removed or moved while it was read")?
+        }
+        let part = read_data(store, place, offset: at, count: min(PART, file.size - at))?
+        if part.len() == 0 {
+            break
+        }
+        at += part.len()
+        yield part
+        await yield_now()
+    }
 }
 
 /// Write `new` in the file `place` from byte `offset` on.

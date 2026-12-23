@@ -1,6 +1,6 @@
 // Folders and files in the zones.
-use @/blobs/{Draft, keep, load, load_all}
-use @/data/is_data
+use @/blobs/{Draft, keep, load, load_all, too_many}
+use @/data/{is_data, parts}
 use @/place/Place
 use @/store/{PART, Store, TMP}
 use @/versions/{Saved, no_versions, parse}
@@ -116,7 +116,7 @@ pub fn make_empty<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> 
 
 /// The labels of the file `place`.
 pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
-    for attribute in store.volume.attributes(file(store, place)?)? {
+    for attribute in store.volume.attributes(any_file(store, place)?)? {
         if attribute.name == LABELS {
             return match attribute.value.utf8() {
                 Some(text) => Ok(text.split("\n")),
@@ -132,8 +132,13 @@ pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, S
     listed(store, file(store, place)?)
 }
 
-/// The contents of the file `place`: version `number`, or the newest.
+/// The contents of the file `place`: version `number`, or the newest. One
+/// that changes in place has no number.
 pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Stream<Bytes, Str>, Str> {
+    let there = any_file(store, place)?
+    if number is None && is_data(store, there)? {
+        return Ok(parts(store, place, there))
+    }
     let versions = versions(store, place)?
     match number {
         Some(n) => load(store, version(versions, n)?),
@@ -147,9 +152,13 @@ fn nothing() -> Stream<Bytes, Str> {
     }
 }
 
-/// The contents of the newest version of the file `place`, which can be at
-/// most `MAX_READ`.
+/// The contents of the newest version of the file `place`, or of one that
+/// changes in place, which can be at most `MAX_READ`.
 pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
+    let there = any_file(store, place)?
+    if is_data(store, there)? {
+        return if there.size > MAX_READ { too_many(there.size) } else { store.contents(there) }
+    }
     let versions = versions(store, place)?
     if versions.len() == 0 { Ok(bytes(0)) } else { load_all(store, versions[versions.len() - 1]) }
 }
@@ -179,6 +188,10 @@ pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str
 /// `write`, with parts of `size` bytes, to `draft`.
 fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft, size: Int) -> Result<Int, Str> {
     let before = store.find(place.path())?
+    if before is Some(_) {
+        // It fails before all of `data` came if it can't be saved.
+        let _ = file(store, place)?
+    }
     var part = bytes(0)
     for await more? in data {
         part.push_bytes(more)
@@ -203,7 +216,7 @@ fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, S
 }
 
 /// Whether `file` is still the one at `place`.
-fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
+pub fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
     match store.find(place.path())? {
         Some(there) => Ok(there.number == file.number),
         None => Ok(false),
@@ -237,9 +250,13 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
     })
 }
 
-/// Save the newest version of the file `from` as the newest of the file
-/// `to`, which is made if it is not there. Gives the version's number.
+/// Save the newest version of the file `from`, or what one that changes in
+/// place has, as the newest of the file `to`, which is made if it is not
+/// there. Gives the version's number.
 pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
+    if is_data(store, any_file(store, from)?)? {
+        return await write(store, to, read(store, from, None)?)
+    }
     let versions = versions(store, from)?
     if versions.len() == 0 {
         return Err("that file was never saved")

@@ -53,12 +53,13 @@ pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     Ok(lines)
 }
 
-/// `cp`: save a file's newest version as another's.
+/// `cp`: save a file's newest version, or what one that changes in place
+/// has, as another's newest.
 pub fn cp(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     if args.len() != 2 {
         return Err("takes a file and the path of the copy")
     }
-    let version = place.copy(from: args[0], to: args[1])?
+    let version = (await place.copy(from: args[0], to: args[1]))?
     Ok(["saved {last_name(args[1])} version {version}"])
 }
 
@@ -149,7 +150,7 @@ test "commands on files say how they are used" {
     let place = Place()
     assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
     assert_eq(await cat(place, []), Err("takes a file"))
-    assert_eq(cp(place, ["a"]), Err("takes a file and the path of the copy"))
+    assert_eq(await cp(place, ["a"]), Err("takes a file and the path of the copy"))
     assert_eq(write(place, []), Err("takes a file and its text"))
     let mv_usage = "takes a path and its new one, and --replace before them to replace a file"
     assert_eq(mv(place, ["a"]), Err(mv_usage))
@@ -180,7 +181,7 @@ test "files and folders are made, moved and removed" {
     assert_eq(mkdir(place, ["a"])?, [])
     assert_eq(write(place, ["a/x", "hi"])?, ["saved x version 1"])
     assert_eq(ls(place, ["a"])?, ["-                 x                                2 bytes  v1"])
-    assert_eq(cp(place, ["a/x", "a/y"])?, ["saved y version 1"])
+    assert_eq((await cp(place, ["a/x", "a/y"]))?, ["saved y version 1"])
     assert_eq(mv(place, ["a/x", "a/y"]), Err("a/y is there: mv --replace a/x a/y replaces it"))
     assert_eq(mv(place, ["--replace", "a/x", "a/y"])?, [])
     assert_eq(mv(place, ["a/x", "a/z"]), Err("no file a/x"))

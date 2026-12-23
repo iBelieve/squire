@@ -38,7 +38,7 @@ interface files {
     /// How many versions it has.
     versions: u32,
     /// Whether it changes in place: then it has no versions, and
-    /// `open_data` opens it.
+    /// `open_data` opens it to change it.
     in-place: bool,
   }
 
@@ -63,7 +63,7 @@ interface files {
     /// return it.
     create-folder: func(path: string) -> result<folder, string>;
     /// The file `path` inside it, which has to exist, or is made empty if
-    /// `create`.
+    /// `create`. One that changes in place can only be read as a File.
     open-file: func(path: string, create: bool) -> result<file, string>;
     /// The file `path` inside it that changes in place, which has to exist,
     /// or is made empty if `create`.
@@ -85,7 +85,10 @@ interface files {
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more
     /// room, however large they are.
-    copy: func(path: string, copy-path: string) -> result<u32, string>;
+    ///
+    /// One that changes in place is copied a part at a time, to a file with
+    /// versions. What is written to it meanwhile can be in the copy or not.
+    copy: async func(path: string, copy-path: string) -> result<u32, string>;
   }
 
   resource file {
@@ -93,7 +96,9 @@ interface files {
     name: func() -> result<string, string>;
     /// Its newest version's contents. The last part comes once all of them
     /// were found to match their hash: if they do not, the stream ends with
-    /// an error instead, and what came before it may be wrong.
+    /// an error instead, and what came before it may be wrong. A file that
+    /// changes in place has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
     read: async func() -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
     /// Its newest version's contents, which can be at most 1 MiB.
     read-all: func() -> result<list<u8>, string>;
@@ -118,7 +123,7 @@ interface files {
   /// A file that changes in place, for a database: one that reads and
   /// writes small parts of a large file, and that has its own way to keep
   /// it whole. It has no versions, and nothing checks what is read. As a
-  /// File it cannot be opened, saved over or copied.
+  /// File it can be read and copied, and not saved over.
   resource data {
     /// Its size in bytes.
     size: func() -> result<u64, string>;

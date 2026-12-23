@@ -120,7 +120,7 @@ pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str>
 
 pub fn Place.copy(self, from: Str, to: Str) -> Result<U32, Str> {
     let top = self.top()?
-    self.steps[top].folder.copy(path: from, copy_path: to)
+    await self.steps[top].folder.copy(path: from, copy_path: to)
 }
 
 // Which step is the folder the shell is in.
