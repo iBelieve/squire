@@ -19,6 +19,10 @@ pub enum Ty {
     Str,
     /// A buffer of bytes (WIT's `list<u8>`), which can change.
     Bytes,
+    /// Sixteen bytes that code works on at once: `s.u8x16_at(i)`.
+    U8x16,
+    /// Which of sixteen bytes something holds for: `v.equals(' ')`.
+    Mask16,
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
@@ -230,6 +234,8 @@ impl Ty {
             "Char" => Ty::Char,
             "Str" => Ty::Str,
             "Bytes" => Ty::Bytes,
+            "U8x16" => Ty::U8x16,
+            "Mask16" => Ty::Mask16,
             "Range" => Ty::Range,
             _ => Width::named(name)?.ty(),
         })
@@ -357,6 +363,8 @@ impl fmt::Display for Show<'_> {
             Ty::Int => f.write_str("Int"),
             Ty::Sized(width) => f.write_str(width.name()),
             Ty::Bytes => f.write_str("Bytes"),
+            Ty::U8x16 => f.write_str("U8x16"),
+            Ty::Mask16 => f.write_str("Mask16"),
             Ty::Float => f.write_str("Float"),
             Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),

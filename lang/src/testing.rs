@@ -139,9 +139,12 @@ pub struct Failure {
 }
 
 /// The statements of `file` that set its globals.
+/// The consts come first: they have their values before any code runs.
 pub(crate) fn lets(file: &Block) -> Vec<&Stmt> {
     let is_let = |s: &&Stmt| matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..));
-    file.stmts.iter().filter(is_let).collect()
+    let mut lets: Vec<&Stmt> = file.stmts.iter().filter(is_let).collect();
+    lets.sort_by_key(|s| !s.comptime);
+    lets
 }
 
 /// If `message` is the error of reading a global in `unset`, why that is
@@ -162,6 +165,12 @@ impl Suite {
         let checked = source
             .check(&mut checker, None, false)
             .map_err(|refusal| source.locate(refusal.message()))?;
+        crate::comptime::build(
+            &mut checker,
+            &[&prelude.block, &checked.block],
+            Some(source.embed()),
+        )
+        .map_err(|e| source.locate(format!("type error: {e}")))?;
         Ok(Suite::new(source, checker, vec![prelude.block, checked.block]))
     }
 
@@ -212,6 +221,11 @@ impl Suite {
             })
             .collect();
         tests.sort_by_key(|&i| file.stmts[i].pos.line);
+        // What the constants run counts as tested: it runs at each build.
+        let taken: Rc<Taken> = Rc::default();
+        let all: Vec<&Block> = blocks.iter().collect();
+        // It worked as the file was checked.
+        let _ = crate::comptime::run(&all, Some(source.embed()), Some(taken.clone()));
         Suite {
             source: source.clone(),
             checker,
@@ -220,7 +234,7 @@ impl Suite {
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
-            taken: Rc::default(),
+            taken,
         }
     }
 
@@ -287,6 +301,7 @@ impl Suite {
     /// called one.
     fn with_host(&self) -> (Interp, Rc<Cell<bool>>) {
         let mut interp = Interp::default();
+        interp.set_constants(self.checker.built.clone());
         let missing = Rc::new(Cell::new(false));
         let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
         let host: Rc<dyn Host> = {

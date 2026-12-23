@@ -136,13 +136,13 @@ fn quarter(n: Int) -> Result<Int, Str> {
     Ok(q)
 }
 print(quarter(8), quarter(6), quarter(5))
-let none: List<Str> = []
+const none: List<Str> = []
 print([1, 2, 3].last(), none.last(), ["a"].last())
 ---
 // What to do with the value of an Option or a Result, without a match.
 fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
-let one = Some(4)
-let none: Option<Int> = None
+const one = Some(4)
+const none: Option<Int> = None
 print(one.map(fn(n) { "<{n}>" }), none.map(fn(n) { "<{n}>" }))
 print(one.and_then(fn(n) { half(n).ok() }), Some(5).and_then(fn(n) { half(n).ok() }), none.and_then(fn(n) { half(n).ok() }))
 print(one.ok_or("nothing"), none.ok_or("nothing"), none.ok_or(7))
@@ -167,7 +167,7 @@ fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n
 print(half(5).expect("they are all even"))
 ---
 // A list taken out of an Option or a Result changes on its own.
-let o = Some([1])
+const o = Some([1])
 var a = o.expect("x")
 a.push(2)
 let r: Result<List<Int>, Str> = o.ok_or("x")
@@ -176,7 +176,7 @@ b.push(3)
 var c = r.ok().unwrap_or([])
 c.push(4)
 var e = [5]
-let none: Option<Int> = None
+const none: Option<Int> = None
 let failed = none.ok_or(list(e))
 e.push(6)
 print(o, r, a, b, c, e, failed)

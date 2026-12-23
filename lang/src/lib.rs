@@ -72,6 +72,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod dupes;

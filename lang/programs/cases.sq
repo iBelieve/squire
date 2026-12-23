@@ -30,7 +30,7 @@ fn next(s: Step) -> Result<Step, Step> {
         .Stop => return Err(.Stop),
     }
 }
-let plan = Plan { first: .Go }
+const plan = Plan { first: .Go }
 let w = Walker { step: .Go, past: [] }
 w.step = .Turn(4)
 w.past.push(.Stop)
@@ -38,7 +38,7 @@ w.past.push(turn(0))
 w.past[0] = .Turn(9)
 print(plan, w, w.step == .Turn(4), w.past.contains(.Go))
 print(next(.Go), next(.Turn(3)), next(.Stop) == Err(.Stop))
-let steps: List<(Step, Int)> = [(.Go, 1), (.Turn(2), 2)]
+const steps: List<(Step, Int)> = [(.Go, 1), (.Turn(2), 2)]
 print(steps, steps.iter().map(fn(s) { s.0 }).to_list() == [.Go, .Turn(2)])
 var at: Step = .Go
 var seen = Map()

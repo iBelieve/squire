@@ -263,6 +263,9 @@ fn Checker.new_loop(self) -> LoopMoves {
         changed: Set(),
         names: self.snapshots,
         handed_on: self.handed_on.len(),
+        names_after: NO_SNAPSHOTS,
+        names_again: NO_SNAPSHOTS,
+        places_changed: [],
     }
 }
 
@@ -272,7 +275,10 @@ fn Checker.end_loop(self) -> Result<Nil, Str> {
     if !self.diverges {
         self.not_moved_again(this)?
         self.not_changed_again(this)?
+        self.goes_round(this)
     }
+    // All that it changes is known now.
+    self.names_still_follow(this)?
     // The next time round uses what this one handed on.
     for one in self.handed_on.iter().skip(this.handed_on).filter(fn(h) { h.depth < this.outside }) {
         one.note.shares(.Yes)
@@ -282,7 +288,7 @@ fn Checker.end_loop(self) -> Result<Nil, Str> {
     // before it still is.
     self.moved = if this.can_end { this.at_breaks } else { this.before }
     // The body may not run at all.
-    self.snapshots = self.snapshots.with(this.names)
+    self.snapshots = self.snapshots.with(this.names).with(this.names_after).with(this.names_again)
     self.diverges = !this.can_end
     Ok(nil)
 }
@@ -307,7 +313,9 @@ pub fn Checker.while_type(self, cond: Expr, body: List<Stmt>, note: Note) -> Res
     // The condition runs again each time round, like the body; but a break or continue in
     // it is the loop's around this one.
     let this = self.new_loop()
+    self.heads.push(this)
     let known = self.condition(cond)?
+    let _ = self.heads.pop()
     self.loops.push(this)
     if !(cond.kind is .Bool(true)) {
         self.loop_can_end()
@@ -327,7 +335,9 @@ pub fn Checker.while_type(self, cond: Expr, body: List<Stmt>, note: Note) -> Res
 /// `while let pattern = value { body }`, whose pattern is at `at`.
 pub fn Checker.while_let_type(self, pattern: Pattern, at: Pos, value: Expr, body: List<Stmt>) -> Result<Ty, Str> {
     let this = self.new_loop()
+    self.heads.push(this)
     let looked = self.subject(value)?
+    let _ = self.heads.pop()
     self.loops.push(this)
     self.loop_can_end()
     let lent = self.start_match(pattern, at, value, looked, "this while let")?
@@ -360,7 +370,8 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let walked = if is_list { if is_lent { None } else { self.walked_place(walks) } } else { self.walked_by_iter(walks, ty) }
     // An item that is itself a list, of a list that can change (or is lent), is lent to the
     // body: it could change after.
-    let lender = if is_list && !is_lent && collection(self.resolve(item)) is Some(_) { self.item_lender(walks)? } else { None }
+    let has_lists = is_list && !is_lent && collection(self.resolve(item)) is Some(_)
+    let lender = if has_lists { self.item_lender(walks)? } else { None }
     // The body may change an item where it is, and the loop goes on with the items the list had
     // as it started.
     if lender is Some(_) {
@@ -370,6 +381,9 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let local = Local.new(item, .Let, self.at)
     local.is_lent = is_lent
     local.lender = lender
+    if let (true, Some(walked_at)) = (has_lists, walks.place()) {
+        local.item_of = Some(walked_at.under(ITEM))
+    }
     if is_list {
         local.has = .Some
     }

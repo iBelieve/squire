@@ -12,7 +12,7 @@ use @/value/{Value, lower, real}
 use @/write/{Setter, Target}
 
 /// The most tables whose columns are kept.
-let KEPT = 100
+const KEPT = 100
 
 /// A database.
 pub class Database<F: File> {

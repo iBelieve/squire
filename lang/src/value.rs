@@ -45,6 +45,10 @@ pub enum Value {
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
     Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
+    /// Sixteen bytes, which do not change.
+    U8x16(Rc<[u8; 16]>),
+    /// Which of sixteen bytes something holds for: the first is the lowest bit.
+    Mask16(u16),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -530,6 +534,15 @@ impl Value {
                 }
                 out.push_str("])");
             }
+            Value::U8x16(bytes) => {
+                out.push_str("u8x16([");
+                for (i, byte) in bytes.iter().enumerate() {
+                    _ = write!(out, "{}0x{byte:02x}", if i > 0 { ", " } else { "" });
+                }
+                out.push_str("])");
+            }
+            // The first byte's comes first.
+            Value::Mask16(bits) => _ = write!(out, "mask16({:016b})", bits.reverse_bits()),
             Value::Char(c) => out.push_str(&quote_char(*c)),
             Value::Str(s) => out.push_str(&quote(s)),
             Value::List(items) => {
@@ -939,7 +952,9 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Iter(_)
         | Value::Writer(_)
         | Value::List(_)
-        | Value::Bytes(_) => {
+        | Value::Bytes(_)
+        | Value::U8x16(_)
+        | Value::Mask16(_) => {
             return Err("this value cannot be hashed".into());
         }
     })
@@ -1051,6 +1066,8 @@ fn equal_at<E>(
             *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
+        (Value::U8x16(a), Value::U8x16(b)) => a == b,
+        (Value::Mask16(a), Value::Mask16(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => *a as f64 == *b,
         (Value::Char(a), Value::Char(b)) => a == b,

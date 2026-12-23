@@ -63,7 +63,7 @@ pub fn Checker.record(self, name: Str, fields: List<FieldValue>, base: Option<Ex
         self.expect_part(field.value, part, "the field {field.name}")?
         // A class's var field can change the list it is given.
         if info.is_class && info.vars.contains(field.name) {
-            self.not_shared(field.name, field.value, part.ty, changes: true)?
+            self.not_shared(field.name, field.value, part.ty)?
             self.consume_to(.Change, field.value, part.ty)?
         } else {
             self.consume(field.value, part.ty)?
