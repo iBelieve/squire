@@ -148,14 +148,13 @@ record Line { connection: Connection, place: Place }
 /// How many responses are coming in.
 class Places {
     var taken: Int,
+    invariant 0 <= taken && taken <= MAX_OPEN
 }
 
 /// One of them, until it is dropped.
 resource Place {}
 
-fn Places.take(self) -> Result<Place, Str>
-    ensures self.taken <= MAX_OPEN
-{
+fn Places.take(self) -> Result<Place, Str> {
     if self.taken >= MAX_OPEN {
         return Err("{MAX_OPEN} requests are under way already: read their responses to the end, or drop them")
     }
@@ -163,9 +162,7 @@ fn Places.take(self) -> Result<Place, Str>
     Ok(Place {})
 }
 
-fn Place.drop(self)
-    ensures places.taken >= 0
-{
+fn Place.drop(self) {
     places.taken -= 1
 }
 

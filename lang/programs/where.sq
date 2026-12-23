@@ -1,0 +1,164 @@
+// A type of some of another's values.
+type Port = U16 where self != 0
+type Percent = Int where self is 0..=100
+type Slug = Str where self.char_len() > 0 && !self.contains(" ")
+type Ratio = Float
+    where self >= 0.0 && self < 1.5
+type Vowel = Char where self is 'a' | 'e' | '0'..='9'
+
+fn Port.is_low(self) -> Bool { self < 1024 }
+fn listen(port: Port) -> Str { "on {port}" }
+fn after(port: U16) -> U16 { port + 1 }
+fn either(c: Bool, port: Port) -> U16 { if c { port } else { 7 } }
+fn one_of(n: Int, port: Port, plain: U16) -> U16 { match n { 0 => port, 1 => plain, _ => 9 } }
+fn number(x: U16) -> Result<Port, Str> {
+    match Port.from(x) { Some(port) => Ok(port), None => Err("no port {x}") }
+}
+fn same<T: Eq + Hash>(a: T, b: T) -> Bool { a == b && a.hash() == b.hash() }
+
+let web: Port = 80
+print(listen(web), listen(443), after(web), either(true, web), either(false, web))
+print(one_of(0, port: web, plain: 1), one_of(1, port: web, plain: 1), one_of(2, port: web, plain: 1))
+print(web + 1, web == 80, 80 == web, web != 0, web < 81, -Percent(3), !web, web << 2)
+print(web.is_low(), web, "{web}", str(web), u32(web), min(web, 3))
+let zero: U16 = 0
+print(Port.from(zero), Port.from(5), number(8080), number(zero))
+let all: List<Port> = [1, 2, Port(3)]
+print(all, all.iter().map(fn(p) { int(p) }).sum(), all.contains(2))
+var names: Map<Port, Str> = Map.new()
+names[web] = "web"
+names.insert(443, "tls")
+print(names[80], names.get(443), same(a: web, b: 80), Some(web) == Some(80))
+print(match web { 80 => "web", 443 => "tls", _ => "?" })
+let slug: Slug = "a-b"
+print(slug, slug + "!", slug.byte_len(), slug.starts_with("a"))
+for c in slug { print(c) }
+let half: Ratio = 0.5
+let vowel: Vowel = 'e'
+print(half * 3.0, vowel, u32(vowel))
+var level: Percent = 5
+level = Percent(level * 2)
+level = 50
+print(level, Percent.from(level + 51))
+
+// A record's, checked however it is made.
+record Span { lo: Int, hi: Int = 10 }
+    where lo <= hi && self.hi < 1000
+let span = Span { lo: 1 }
+print(span, Span { lo: 3, ..span }, Span { lo: 3, hi: 3 })
+record Pair<T> { a: T, b: T, n: Int } where n > 0
+print(Pair { a: "x", b: "y", n: 1 }, Pair { a: web, b: 3, n: 1 }.a + 1)
+record Lines { all: List<Str>, len: Int } where all.iter().all(fn(line) { line.byte_len() <= len })
+print(Lines { all: ["a", "bcd"], len: 3 })
+
+// Names anywhere else.
+fn where_to(type: Int, where: Int) -> Int { type + where }
+let invariant = where_to(type: 1, where: 2)
+print(invariant)
+record Named { invariant: Int, type: Str }
+class Thing { invariant: Int, var where: Int, invariant invariant < where }
+print(Named { invariant: 1, type: "a" }, Thing { invariant: 1, where: 2 }.where)
+---
+// A class's hold when it is made, and after each method that changes it.
+class Account {
+    limit: Int,
+    var balance: Int,
+    var log: List<Int>,
+    invariant 0 <= balance && balance <= limit
+    invariant log.len() < 3
+}
+fn Account.new(limit: Int) -> Account { Account { limit, balance: 0, log: [] } }
+fn Account.add(self, n: Int) -> Int {
+    // Not in between.
+    self.balance += 1000
+    self.balance += n - 1000
+    if n > 50 { return n }
+    self.note(n)
+    self.balance
+}
+fn Account.note(self, n: Int) { self.log.push(n) }
+fn Account.move(self, to: Account, n: Int) {
+    self.balance -= n
+    to.balance += n
+}
+let a = Account.new(100)
+let b = Account.new(10)
+print(a.add(60), a.add(10))
+a.move(b, 10)
+print(a.balance, b.balance, a.log)
+a.balance = 1
+print(a.balance)
+a.move(b, 1)
+---
+class Account { var log: List<Int>, invariant log.len() < 2 }
+fn Account.note(self, n: Int) { self.log.push(n) }
+fn Account.both(self) { self.note(1); self.note(2) }
+Account { log: [] }.both()
+---
+class Account { var n: Int, invariant n > 0 }
+fn Account.sub(self, by: Int) -> Int { self.n -= by; if by > 3 { return self.n }; 0 }
+let a = Account { n: 9 }
+print(a.sub(5))
+print(a.sub(5))
+---
+class Account { var n: Int, invariant n > 0 }
+let a = Account { n: 9 }
+a.n -= 9
+---
+class Account { var n: Int, invariant n > 0 }
+print(Account { n: 0 })
+---
+class Box<T> { var items: List<T>, var n: Int, invariant items.len() == n }
+fn Box<T>.push(self, item: T) -> Nil { self.items.push(item); self.n += 1 }
+fn Box<T>.lose(self) -> Nil { self.n -= 1 }
+let box = Box { items: ["a"], n: 1 }
+box.push("b")
+print(box.items, box.n)
+box.lose()
+---
+trait Fill { fn fill(self) }
+class Cup { var n: Int, invariant n < 9 }
+impl Fill for Cup { fn fill(self) { self.n += 5 } }
+fn twice<T: Fill>(x: T) -> Nil { x.fill(); x.fill() }
+twice(Cup { n: 0 })
+---
+// One that waits, and one with a function it is passed.
+class Box { var n: Int, invariant n % 2 == 0 }
+fn Box.wait(self) -> Int { self.n += 1; await yield_now(); self.n += 1; self.n }
+fn Box.each(self, f: fn(Int) -> Int) { self.n = await f(self.n) }
+let box = Box { n: 2 }
+print(await box.wait())
+box.each(fn(n) { n * 3 })
+print(box.n)
+box.each(fn(n) { n + 1 })
+---
+resource File { name: Str, var size: Int, invariant size >= 0 }
+fn File.drop(self) { print("close {self.name}") }
+fn File.cut(self, n: Int) { self.size -= n }
+fn File.close(own self) -> Int { self.size }
+fn use_it() {
+    let file = File { name: "a", size: 3 }
+    file.cut(2)
+    print(file.size)
+    print(File { name: "b", size: 4 }.close())
+    file.cut(2)
+}
+use_it()
+---
+type Port = U16 where self != 0
+let zero: U16 = 0
+print(Port(zero))
+---
+type Slug = Str where self.char_len() > 0
+fn slug(text: Str) -> Slug { Slug(text) }
+print(slug("a"))
+print(slug(""))
+---
+record Span { lo: Int, hi: Int } where lo <= hi
+fn wider(span: Span, by: Int) -> Span { Span { lo: span.lo - by, ..span } }
+print(wider(Span { lo: 1, hi: 2 }, 3))
+print(wider(Span { lo: 1, hi: 2 }, -3))
+---
+record Pair<T> { a: T, b: T, n: Int } where n > 0
+fn pair<T>(a: T, n: Int) -> Pair<T> { Pair { a, b: a, n } }
+print(pair("a", 1).b, pair(1, 0).b)

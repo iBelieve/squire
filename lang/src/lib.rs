@@ -74,6 +74,7 @@ pub mod module;
 pub mod package;
 pub mod parser;
 pub mod purity;
+pub mod rules;
 pub mod session;
 pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.

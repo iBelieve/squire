@@ -780,10 +780,12 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         .collect();
     let defined = |ty: &str| {
         tokens.windows(2).any(|w| {
-            matches!(
-                w[0].tok,
-                Tok::Record | Tok::Class | Tok::Resource | Tok::Enum | Tok::Trait
-            ) && matches!(&w[1].tok, Tok::Ident(name) if **name == *ty)
+            let defines = match &w[0].tok {
+                Tok::Record | Tok::Class | Tok::Resource | Tok::Enum | Tok::Trait => true,
+                Tok::Ident(word) => &**word == "type",
+                _ => false,
+            };
+            defines && matches!(&w[1].tok, Tok::Ident(name) if **name == *ty)
         })
     };
     for (ty, line) in named(&tokens) {

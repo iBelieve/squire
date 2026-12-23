@@ -5,18 +5,18 @@ use sha256/sha256
 
 let HEADER = "squire-file 1"
 
+/// A SHA-256 hash in hex.
+pub type Hash = Str where is_hash(self)
+
 /// The contents of a file as it was saved once: a blob's.
 pub record Saved {
-    /// Their SHA-256, in hex.
-    hash: Str,
+    hash: Hash,
     /// How many bytes they are.
     size: Int,
-}
+} where size >= 0
 
-pub fn Saved.of(data: Bytes) -> Saved
-    ensures is_hash(result.hash)
-{
-    Saved { hash: sha256(data).hex(), size: data.len() }
+pub fn Saved.of(data: Bytes) -> Saved {
+    Saved { hash: Hash(sha256(data).hex()), size: data.len() }
 }
 
 /// The line for it.
@@ -67,10 +67,11 @@ fn parse_lines(text: Bytes) -> Result<List<Saved>, Str> {
             Ok(size) => size,
             Err(_) => -1,
         }
-        if parts.len() != 2 || !is_hash(parts[0]) || size < 0 {
+        let Some(sum) = Hash.from(parts[0]) else { return corrupt() }
+        if parts.len() != 2 || size < 0 {
             return corrupt()
         }
-        versions.push(Saved { hash: parts[0], size: size })
+        versions.push(Saved { hash: sum, size })
     }
     Ok(versions)
 }

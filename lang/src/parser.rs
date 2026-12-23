@@ -16,7 +16,7 @@ use crate::front::{self, Encoded};
 use crate::layout::{self, Order};
 use crate::lexer::{Pos, SyntaxError};
 use crate::session::PRELUDE;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -232,6 +232,7 @@ impl Encoded<'_> {
                 }
                 plain(fields)
             }
+            5 => TypeBody::Refined(self.ty()),
             kind => unknown("type", kind),
         };
         TypeDef {
@@ -306,6 +307,7 @@ impl Encoded<'_> {
             pos,
             builtin: None,
             layout: false,
+            keeps: Cell::default(),
         }
     }
 
@@ -561,6 +563,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         pos,
         builtin: Some(name),
         layout: false,
+        keeps: Cell::default(),
     };
     At::new(pos, Expr::Fn(Rc::new(def)))
 }

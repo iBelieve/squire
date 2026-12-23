@@ -413,6 +413,13 @@ fn stand_in(
     edits
 }
 
+/// Why the type `ty` of an interface cannot have a `where`.
+fn has_a_where(ty: &str) -> String {
+    format!(
+        "{ty} has a where, and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+    )
+}
+
 /// Take a package file's blocks out of `body` (the file, its header
 /// lines blanked): see the module's documentation.
 pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
@@ -771,7 +778,17 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         }
                     }
                     j = type_close + 1;
+                    let after = tokens[j..close].iter().find(|t| t.tok != Tok::Newline);
+                    if after.is_some_and(|t| matches!(&t.tok, Tok::Ident(word) if &**word == "where")) {
+                        return err(exports.lines[&ty], &has_a_where(&ty));
+                    }
                     continue;
+                }
+                Tok::Ident(word) if &**word == "type" => {
+                    let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
+                        return err(token.line, "expected the type's name");
+                    };
+                    return err(token.line, &has_a_where(ty));
                 }
                 Tok::Class | Tok::Resource => {
                     let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
@@ -1069,7 +1086,7 @@ impl<'a> Contract<'a> {
                         .iter()
                         .flat_map(|(_, holds)| holds.types())
                         .any(|t| self.has_stream(t, seen)),
-                    TypeBody::Class(_) | TypeBody::Resource(_) => false,
+                    TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => false,
                 }
             }
             TypeExpr::Fn(..) => false,
@@ -1086,7 +1103,7 @@ impl<'a> Contract<'a> {
                 .iter()
                 .flat_map(|(_, holds)| holds.types())
                 .for_each(|t| self.named(t, &mut out)),
-            TypeBody::Class(_) | TypeBody::Resource(_) => {}
+            TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => {}
         }
         out
     }
@@ -1221,6 +1238,7 @@ impl<'a> Contract<'a> {
         // The records of an enum's cases with named fields, after it.
         let mut records = String::new();
         match &def.body {
+            TypeBody::Refined(_) => unreachable!("refused where its block is read"),
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));

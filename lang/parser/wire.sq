@@ -288,6 +288,10 @@ fn Writer.type_def(self, def: TypeDef) {
             }
             self.flag(big_endian)
         }
+        .Refined(base) => {
+            self.put(5)
+            self.ty(base)
+        }
     }
     self.values(def.defaults)
 }

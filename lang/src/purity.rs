@@ -374,6 +374,14 @@ impl<'a> Pass<'a> {
         self.summaries[name].purity()
     }
 
+    /// Whether the method `name` can change its object, or something in it.
+    pub fn changes_self(&mut self, name: &Rc<str>) -> bool {
+        self.ask(name, None);
+        self.settle();
+        let changes = &self.summaries[name].changes;
+        changes.contains_key(&Seen::Param(0)) || changes.contains_key(&Seen::Within(0))
+    }
+
     /// Fail unless `expr` is pure, with where and why. `names` are the names
     /// it can use besides the globals, with their types: a function's
     /// parameters, say. A call of a function in one of them is refused, as

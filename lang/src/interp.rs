@@ -11,6 +11,8 @@ use crate::ast::{
     Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
+use crate::check::is_self;
+use crate::rules::KEEPER;
 use crate::types::Width;
 use crate::value::{Closure, Held, IterCall, Object, Record, Value, clip, equal};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -226,6 +228,8 @@ pub struct Types {
     classes: HashSet<Rc<str>>,
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
+    /// The methods that check the rules of the records above that have some.
+    keepers: HashMap<Rc<str>, Rc<str>>,
     /// The named fields of the cases that have them, by the whole names of
     /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
@@ -680,7 +684,21 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
+            // Its checks come with it.
+            let keeper: Rc<str> = format!("{}.{KEEPER}", def.name).into();
+            let ruled = program.stmts.iter().any(|stmt| match &stmt.kind {
+                StmtKind::Fn(f) => f.name.as_ref() == Some(&keeper) && f.source == def.source,
+                _ => false,
+            });
+            let mut types = self.types.borrow_mut();
+            let keepers = &mut Rc::make_mut(&mut types).keepers;
+            match ruled {
+                true => keepers.insert(def.name.clone(), keeper),
+                false => keepers.remove(&def.name),
+            };
+            drop(types);
             match &def.body {
+                TypeBody::Refined(_) => {}
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
                     Rc::make_mut(&mut self.types.borrow_mut())
@@ -1264,8 +1282,8 @@ impl Interp {
                 }
                 Ok(Value::Nil)
             }
-            StmtKind::Assign(Target::Field(base, field), op, value) => {
-                let base = self.expr(base, env).await?;
+            StmtKind::Assign(Target::Field(place, field), op, value) => {
+                let base = self.expr(place, env).await?;
                 let mut value = self.take(value, env).await?;
                 let Value::Object(object) = base else {
                     return self.fail(format!("only an object's fields can change, not .{field}"));
@@ -1280,6 +1298,11 @@ impl Interp {
                     Some(old) if old.holds_resource() => self.deferred.borrow_mut().push(old),
                     Some(_) => {}
                     None => return self.fail(format!("{} has no field {field}", object.name)),
+                }
+                // A method's own object is checked when it returns.
+                if !is_self(place) {
+                    let name = object.name.clone();
+                    self.keep_rules(&name, &Value::Object(object)).await?;
                 }
                 Ok(Value::Nil)
             }
@@ -2216,7 +2239,7 @@ impl Interp {
             };
             out.push((field.clone(), value));
         }
-        Ok(match name {
+        let made = match name {
             Maker::Case(case) => Value::Case(case.full(), Some(Held::with_fields(case, out.into()))),
             Maker::Record(name) if types.classes.contains(name) => Value::Object(Rc::new(Object {
                 name: name.clone(),
@@ -2227,7 +2250,11 @@ impl Interp {
                     .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
             })),
             Maker::Record(name) => Value::record(name.clone(), out.into()),
-        })
+        };
+        if let Maker::Record(name) = name {
+            self.keep_rules(name, &made).await?;
+        }
+        Ok(made)
     }
 
     /// Fail if `contract` does not hold. Apart from the other statements, as
@@ -2255,6 +2282,15 @@ impl Interp {
             Some(f) => Box::pin(self.apply(&f, args, 0)).await,
             None => self.fail(format!("no method {name}")),
         }
+    }
+
+    /// Fail if `value`, of the type `name`, breaks one of its rules.
+    async fn keep_rules(&self, name: &str, value: &Value) -> Result<(), Flow> {
+        let keeper = self.types.borrow().keepers.get(name).cloned();
+        if let Some(keeper) = keeper {
+            self.call_method(&keeper, vec![value.clone()]).await?;
+        }
+        Ok(())
     }
 
     /// Call the global function `name`.
@@ -2408,6 +2444,7 @@ impl Interp {
         // A function made in another's code is in that call still.
         let resources = resources | resources_in(&f.env);
         let scope = Scope::of_call(f.env.clone(), resources);
+        let changes = def.keeps.get().then(|| args[0].clone());
         for (param, arg) in def.params.iter().zip(args) {
             if !param.own {
                 scope.lent.borrow_mut().push(param.name.clone());
@@ -2426,7 +2463,14 @@ impl Interp {
         let mut result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
-            self.block_in(&def.body, &Some(scope)).await
+            let result = self.block_in(&def.body, &Some(scope)).await;
+            match changes {
+                Some(object) if matches!(result, Ok(_) | Err(Flow::Return(_))) => {
+                    let name = self.type_key(&object).unwrap_or_default();
+                    Box::pin(self.keep_rules(&name, &object)).await.and(result)
+                }
+                _ => result,
+            }
         };
         self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
@@ -2444,7 +2488,7 @@ impl Interp {
         match result {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Error(mut e)) => {
-                if e.frames.len() < 8 {
+                if e.frames.len() < 8 && !def.is_check() {
                     e.frames.push(Frame {
                         def: def.clone(),
                         line: e.line,

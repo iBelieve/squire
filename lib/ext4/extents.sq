@@ -13,7 +13,7 @@ use disk/Disk
 pub record Run {
     start: Option<Int>,
     count: Int,
-}
+} where count > 0
 
 let MAGIC = u16(0xf30a)
 
@@ -61,7 +61,7 @@ fn damaged<T>() -> Result<T, Str> {
 /// nodes go on from `seed`.
 pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, end: Int) -> Result<Run, Str>
     requires block >= 0 && block < end
-    ensures Ok(run) => run.count >= 1 && block + run.count <= end
+    ensures Ok(run) => block + run.count <= end
 {
     var node = bytes(root)
     var depth = check_node(node)?
@@ -160,14 +160,14 @@ pub record Piece {
     start: Int,
     count: Int,
     written: Bool,
-}
+} where block >= 0 && start >= 0 && count > 0
 
 fn Piece.end(self) -> Int { self.block + self.count }
 
 /// The part of the piece from the file's block `from` to its block `to`,
-/// both in it or at its end.
+/// the first in it and the second in it or at its end.
 fn Piece.part(self, from: Int, to: Int) -> Piece
-    requires self.block <= from && from <= to && to <= self.end()
+    requires self.block <= from && from < to && to <= self.end()
 {
     Piece { block: from, start: self.start + from - self.block, count: to - from, ..self }
 }
@@ -215,6 +215,9 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
         }
         let extent = Extent.from_bytes(node, at)?
         let length = int(extent.length)
+        if length == 0 {
+            return damaged()
+        }
         let written = length <= UNWRITTEN
         let piece = Piece {
             block: int(extent.block),
@@ -222,7 +225,7 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
             count: if written { length } else { length - UNWRITTEN },
             written: written,
         }
-        if piece.count == 0 || piece.block < self.end() || !blocks.has(start: piece.start, count: piece.count) {
+        if piece.block < self.end() || !blocks.has(start: piece.start, count: piece.count) {
             return damaged()
         }
         if self.pieces.len() >= MAX_READ {
@@ -258,7 +261,7 @@ fn Tree.up_to(self, block: Int) -> Int {
 /// to the next one.
 pub fn Tree.find(self, block: Int, end: Int) -> Piece
     requires block >= 0 && block < end
-    ensures result.block == block && result.count >= 1 && result.end() <= end
+    ensures result.block == block && result.end() <= end
 {
     let next = self.up_to(block)
     if next > 0 && self.pieces[next - 1].end() > block {
@@ -281,9 +284,7 @@ pub fn Tree.goal(self, block: Int) -> Option<Int> {
 }
 
 /// Put `piece` in the tree, in place of what it had for those blocks.
-pub fn Tree.put(self, piece: Piece) -> Nil
-    requires piece.block >= 0 && piece.count >= 1
-{
+pub fn Tree.put(self, piece: Piece) -> Nil {
     if piece.block >= self.end() {
         self.add(piece)
         return nil

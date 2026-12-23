@@ -1,0 +1,57 @@
+on 80 on 443 81 80 7
+80 1 9
+81 true true true true -3 65455 320
+true 80 80 80 80 3
+None Some(5) Ok(8080) Err("no port 0")
+[1, 2, 3] 6 true
+web Some("tls") true true
+web
+a-b a-b! 3 true
+a
+-
+b
+1.5 e 101
+50 None
+Span { lo: 1, hi: 10 } Span { lo: 3, hi: 10 } Span { lo: 3, hi: 3 }
+Pair { a: "x", b: "y", n: 1 } 81
+Lines { all: ["a", "bcd"], len: 3 }
+3
+Named { invariant: 1, type: "a" } 2
+---
+60 70
+60 10 [10]
+1
+error: Account needs 0 <= balance && balance <= limit, but balance is 11 and limit is 10
+---
+error: Account needs log.len() < 2, but log.len() is 2
+---
+4
+error: Account needs n > 0, but n is -1
+---
+error: Account needs n > 0, but n is 0
+---
+error: Account needs n > 0, but n is 0
+---
+["a", "b"] 2
+error: Box needs items.len() == n, but items.len() is 2 and n is 1
+---
+error: Cup needs n < 9, but n is 10
+---
+4
+12
+error: Box needs n % 2 == 0, but n is 13
+---
+1
+close b
+4
+error: File needs size >= 0, but size is -1
+---
+error: Port needs self != 0, but self is 0
+---
+a
+error: Slug needs self.char_len() > 0, but self is ""
+---
+Span { lo: -2, hi: 2 }
+error: Span needs lo <= hi, but lo is 4 and hi is 2
+---
+error: Pair needs n > 0, but n is 0

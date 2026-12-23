@@ -17,10 +17,10 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece,
-    StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern,
+    Piece, StmtKind, Target, UnOp,
 };
-use crate::check::{map_types, type_key};
+use crate::check::{is_self, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -737,7 +737,10 @@ impl FnGen {
                 None => Ok(()),
             }
         })?;
-        self.block_in_scope(c, &def.body)?;
+        match def.keeps.get() {
+            true => self.keeping(c, &def.body, &params[0])?,
+            false => self.block_in_scope(c, &def.body)?,
+        }
         if self.writer.is_some() {
             // Its last line has no value.
             self.emit(I::Drop);
@@ -982,6 +985,36 @@ impl FnGen {
         self.emit(I::LocalSet(result));
         self.close();
         self.emit(I::LocalGet(result));
+        Ok(())
+    }
+
+    /// The code `block` of a method that changes its object, a `ty`, and
+    /// after it the check of the object's rules.
+    fn keeping(&mut self, c: &mut Compiler, block: &Block, ty: &Ty) -> Gen {
+        self.body(c, block)?;
+        let object = self.lookup("self").ok_or("a method without a self")?;
+        self.get(&object);
+        self.keep_rules(c, ty)?;
+        self.emit(I::Drop);
+        Ok(())
+    }
+
+    /// Fail if the value on the stack, a `ty`, breaks one of its rules. It
+    /// stays there.
+    fn keep_rules(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        let Ty::Named(name, args) = ty else {
+            return Ok(());
+        };
+        if c.checker.type_info(name).is_none_or(|info| info.rules.is_none()) {
+            return Ok(());
+        }
+        let keeper = format!("{name}.{}", crate::rules::KEEPER).into();
+        let func = c.instance(&keeper, args.to_vec(), Vec::new())?;
+        let value = self.local(c.val(ty));
+        self.emit(I::LocalTee(value));
+        self.emit(I::Call(func));
+        self.emit(I::Drop);
+        self.emit(I::LocalGet(value));
         Ok(())
     }
 
@@ -1478,6 +1511,12 @@ impl FnGen {
                     struct_type_index: st,
                     field_index: index,
                 });
+                // A method's own object is checked when it returns.
+                if !is_self(object) {
+                    self.emit(I::LocalGet(o));
+                    self.keep_rules(c, &ty)?;
+                    self.emit(I::Drop);
+                }
                 self.emit(I::I32Const(0));
             }
             StmtKind::Assign(Target::Var(name), op, value) => {
@@ -2016,6 +2055,9 @@ impl FnGen {
                     }
                 }
                 self.emit(I::StructNew(st));
+                if let Maker::Record(_) = name {
+                    self.keep_rules(c, &ty)?;
+                }
             }
             // Each part moved in as it comes: what is taken drops if a
             // later part leaves.

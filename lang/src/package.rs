@@ -1448,6 +1448,7 @@ impl Names<'_, '_> {
                         .iter()
                         .flat_map(|(_, holds)| holds.types().cloned())
                         .collect(),
+                    TypeBody::Refined(base) => vec![base.clone()],
                 };
                 held.extend(bounds(&def.bounds));
                 (def.name.clone(), held, &def.generics)
@@ -1529,6 +1530,7 @@ impl Names<'_, '_> {
                         holds.types_mut().for_each(|t| n.ty(t));
                     }
                 }
+                TypeBody::Refined(base) => n.ty(base),
             }
         });
         def.defaults.iter_mut().for_each(|(_, value)| self.expr(value));
@@ -2355,6 +2357,26 @@ mod tests {
         // The programs in a folder: packages by their folders.
         let found = sources(&dir.0, &|p| p.ends_with("near")).unwrap();
         assert_eq!(found, [dir.0.join("geo"), dir.0.join("p")]);
+    }
+
+    /// A type's rules go with it to the files that use it.
+    #[test]
+    fn types_with_rules_are_used_from_other_files() {
+        let a = "pub type Port = U16 where self != 0\n\
+                 pub fn Port.is_low(self) -> Bool { self < 1024 }\n\
+                 pub record Span { lo: Int, hi: Int } where lo <= hi\n\
+                 pub class Count { var n: Int, invariant n > 0 }\n\
+                 pub fn Count.add(self) { self.n += 1 }\n\
+                 type Mine = Int where self > 0\n\
+                 pub fn mine(n: Int) -> Bool { Mine.from(n) == None }\n";
+        let main = "use @/a/{Count, Port, Span}\nlet p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert!(found.is_empty(), "{found:#?}");
+        assert_eq!(
+            one("use @/a/Port\nlet p: Port = 0\nprint(p)", a),
+            "p/main.sq:2:15: 0 is not a value of Port: Port needs self != 0"
+        );
+        assert_eq!(one("print(Mine(1))", a), "p/main.sq:1:7: no function named Mine");
     }
 
     #[test]

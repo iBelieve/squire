@@ -10,9 +10,12 @@
 //            "(" params ")" ["->" type] [alike] {contract} block
 //                                                    (with TYPE: a method if self is
 //                                                     first, else a static function)
-//          | "record" NAME "{" {NAME ":" type ","} "}"
+//          | "record" NAME [tparams] "{" {NAME ":" type ["=" expr] ","} "}" ["where" expr]
+//          | "type" NAME "=" type "where" expr        (of `self`; `type` and `where` are names
+//                                                     anywhere else)
 //          | "record" NAME ("le" | "be") "{" {NAME ":" type "at" INT [".." INT] ","} "}"
-//          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
+//          | ("class" | "resource") NAME [tparams] "{" {["let" | "var"] NAME ":" type ["=" expr] ","}
+//            {"invariant" expr ","} "}"
 //          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
 //          | "trait" NAME "{" {method [block] ","} "}"
 //          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
@@ -75,6 +78,7 @@
 // `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
 // and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 use @/contracts/{Contracts, RESULT, interfaces, mixed_in, shown_in}
+use @/rules/{Rule, converters, keeper, own_field}
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Expr, ExprKind, Fake, FieldDef, FieldPattern}
 use @/tree/{FieldValue, Form, Function, Generic, Holds, ImplDef, Integer, Maker, Method, Named, Op, Param}
@@ -122,11 +126,16 @@ class Parser {
     var in_ensures: Bool,
     /// The `let`s of the `old(...)`s in the function's contracts so far.
     var olds: List<Stmt>,
+    /// The fields of the type whose `where` or `invariant` this is: their
+    /// names are those of `self`.
+    var own_fields: List<Str>,
+    /// The functions of the type just parsed, to go after it.
+    var made: List<Function>,
     shared: Bool,
 }
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
-    Parser { source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false, olds: [], shared }
+    Parser { source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false, olds: [], own_fields: [], made: [], shared }
 }
 
 /// The cases of the prelude's enums (lang/src/prelude.sq), which need no dot,
@@ -347,7 +356,11 @@ fn Parser.stmts(self, end: Tok) -> Result<List<Stmt>, SyntaxError> {
         if self.at_fake() {
             self.fake()?
         } else {
-            stmts.push(self.stmt()?)
+            let stmt = self.stmt()?
+            stmts.push(stmt)
+            for def in replace(self.made, []) {
+                stmts.push(Stmt { kind: .Fn(def), ..stmt })
+            }
         }
         match self.peek() {
             .Newline | .Semi => {}
@@ -416,7 +429,8 @@ fn Parser.public(self) -> Result<Nil, SyntaxError> {
         .Let if self.takes_apart(1) => Err(self.wrong("pub goes with one name: pub let x = ...")),
         .Impl => Err(self.wrong("an impl's methods can be called wherever the type is: it takes no pub")),
         .Let | .Fn | .Record | .Class | .Resource | .Enum | .Trait => Ok(nil),
-        _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum or trait")),
+        _ if self.at_refined() => Ok(nil),
+        _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum, trait or type")),
     }
 }
 
@@ -457,6 +471,7 @@ fn Parser.stmt_kind(self) -> Result<StmtKind, SyntaxError> {
             .Str(_) | .Interp(_) => self.test(),
             _ => self.expr_stmt(),
         },
+        _ if self.at_refined() => Ok(.Type(self.refined()?)),
         _ => self.expr_stmt(),
     }
 }
@@ -612,6 +627,7 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
     }
     self.expect(.LBrace)?
     var defaults: List<FieldValue> = []
+    var rules: List<Rule> = []
     let body: TypeBody = if keyword == .Enum {
         .Enum(self.cases(name)?)
     } else {
@@ -619,6 +635,15 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
         var places: List<Place> = []
         let outer = self.open()?
         while !self.at_close(.RBrace) {
+            if keyword != .Record && self.at_invariant() {
+                self.at += 1
+                rules.push(self.rule(name, fields)?)
+                self.separator(.RBrace)?
+                continue
+            }
+            if rules.len() > 0 {
+                return Err(self.error("an invariant goes after all the fields of {name}"))
+            }
             if keyword == .Record && self.is(.Var) {
                 return Err(self.error("a record's fields do not change: make {name} a class to give it var fields"))
             }
@@ -644,6 +669,12 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
         if ordered && fields.len() == 0 {
             return Err(self.wrong("{name} has no fields, so it has no byte layout"))
         }
+        if keyword == .Record && self.eat_word("where") {
+            if ordered {
+                return Err(self.wrong("a record with a byte layout takes no where: check what {name}.decode gives"))
+            }
+            rules.push(self.rule(name, fields)?)
+        }
         match keyword {
             .Class => .Class(fields),
             .Resource => .Resource(fields),
@@ -651,7 +682,61 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
             _ => .Record(fields),
         }
     }
-    Ok(TypeDef { name, generics, body, defaults, at, start, end: self.end() })
+    let end = self.end()
+    if rules.len() > 0 {
+        self.made.push(keeper(name, generics, rules, at, start, end))
+    }
+    Ok(TypeDef { name, generics, body, defaults, at, start, end })
+}
+
+/// Whether an `invariant` starts here, and not a field of that name.
+fn Parser.at_invariant(self) -> Bool { self.is_word("invariant") && self.ahead(1) != .Colon }
+
+/// Whether a `type Port = ...` starts here.
+fn Parser.at_refined(self) -> Bool {
+    match (self.peek(), self.ahead(1)) { (.Name("type"), .Name(_)) => true, _ => false }
+}
+
+/// `type NAME = BASE where condition`, at the word `type`: the values of BASE
+/// that the condition is true of.
+fn Parser.refined(self) -> Result<TypeDef, SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    self.at += 1
+    let name = self.new_name()?
+    if !is_capital(name) {
+        return Err(wrong_at(at, "type names start with a capital letter: {name} does not"))
+    }
+    if self.is(.Lt) {
+        return Err(self.wrong("a type with a where takes no type parameters"))
+    }
+    self.expect(.Assign)?
+    self.skip_newlines()
+    let base = self.ty()?
+    if !self.eat_word("where") {
+        return Err(self.unexpected("where, and what is true of every {name}, like where self != 0"))
+    }
+    let rule = self.rule(name, [])?
+    let end = self.end()
+    for def in converters(name, base, rule, at, start, end) {
+        self.made.push(def)
+    }
+    Ok(TypeDef { name, generics: [], body: .Refined(base), defaults: [], at, start, end })
+}
+
+/// What a `where` or `invariant` says of every value of the type `owner`, as
+/// a statement that fails if it is false. `fields` are the type's.
+fn Parser.rule(self, owner: Str, fields: List<FieldDef>) -> Result<Rule, SyntaxError> {
+    let (at, first) = (self.pos(), self.at)
+    let own_fields = replace(self.own_fields, fields.iter().map(fn(f) { f.name }).to_list())
+    let locals = self.add_locals(["self"])
+    let condition = self.head()?
+    self.drop_locals(locals)
+    self.own_fields = list(own_fields)
+    if let Some(name) = mixed_in(condition) {
+        return Err(wrong_at(at, "what is true of every {owner} cannot depend on whether {name} is there"))
+    }
+    Ok(Rule { at, end: self.tokens[self.at - 1].at.line, title: "{owner} needs {self.text_from(first)}", condition })
 }
 
 /// The name of a field of `owner`, which has `fields` so far, and the colon
@@ -1543,7 +1628,7 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {
                 return Ok(Expr { at, kind: self.record(.Record(name))? })
             }
-            return Ok(Expr { at, kind: .Var(name) })
+            return Ok(self.named(name, at))
         }
         .Interp(pieces) => {
             self.at += 1
@@ -1564,6 +1649,12 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
     }
     self.at += 1
     Ok(Expr { at, kind })
+}
+
+/// What the name at `at` stands for: in a type's `where` or `invariant`, its
+/// fields are those of `self`.
+fn Parser.named(self, name: Str, at: Pos) -> Expr {
+    if self.own_fields.contains(name) && !self.locals.contains(name) { own_field(name, at) } else { Expr { at, kind: .Var(name) } }
 }
 
 /// `(a)`, or a tuple: `(a, b)`.
@@ -1619,7 +1710,7 @@ fn Parser.record(self, maker: Maker) -> Result<ExprKind, SyntaxError> {
                 self.skip_newlines()
                 self.expr()?
             } else {
-                Expr { at, kind: .Var(field) }
+                self.named(field, at)
             }
             fields.push(FieldValue { name: field, value })
         }
@@ -1646,6 +1737,7 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
     let parser = Parser.new(self.source, lex_code(self.source, start, end, at)?, shared: false)
     parser.nesting = self.nesting
     parser.locals = list(self.locals)
+    parser.own_fields = list(self.own_fields)
     match parser.expr() {
         Ok(expr) if parser.is(.Eof) => Ok(expr),
         Ok(_) => Err(parser.error("expected }} in the string, found {parser.peek().shown()}")),
