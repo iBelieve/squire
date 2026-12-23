@@ -160,13 +160,13 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
     Ok(())
 }
 
-/// Print `errors`, in `source`, a line each.
-fn show(source: &Source, errors: &[Diagnostic], json: bool) {
+/// Print `errors`, in `source`, a line each (in JSON, with their fixes).
+pub fn show(source: &Source, errors: &[Diagnostic], json: bool) {
     for error in errors {
-        let (path, error) = source.place(error);
+        let (path, placed) = source.place(error);
         match json {
-            true => println!("{}", error.json(path)),
-            false => println!("{}", error.show(path)),
+            true => println!("{}", placed.json(path, source.fix(error).as_ref())),
+            false => println!("{}", placed.show(path)),
         }
     }
 }
@@ -678,9 +678,9 @@ mod tests {
         );
         write(
             "p/once.sq",
-            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires Dice, Coin { Dice.roll() + Coin.flip() }\n",
+            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires available Dice && available Coin { Dice.roll() + Coin.flip() }\n",
         );
-        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires Coin,\n        Dice { once() + once() }\n";
+        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires available Coin &&\n        available Dice { once() + once() }\n";
         let fakes = "fake Coin { fn flip() -> U32 { u32(0) } }\nfake Dice {\n    fn roll() -> U32 { u32(3) }\n    fn both() -> U32 { Dice.roll() + Dice.roll() }\n}\ntest \"t\" { assert_eq(twice(), Dice.both()) }\n";
         write("p/twice.sq", &format!("{twice}{fakes}"));
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
@@ -862,6 +862,11 @@ mod tests {
         for (code, calls, want) in [
             ("fn f() { }", "", vec![(1, "a call")]),
             ("fn f() { }", "f()", vec![]),
+            (
+                "fn f(n: Int) -> Int requires n > 0 && n < 9 { n }",
+                "assert_eq(f(1), 1)",
+                vec![],
+            ),
             (
                 "fn f(x: Bool) { if x { print(1) } }",
                 "f(true)",

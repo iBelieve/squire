@@ -358,7 +358,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Stmt(StmtKind::Trait(t)) => {
             defs.extend(t.methods.iter().filter(|m| m.default).map(|m| &*m.def))
         }
-        Node::Expr(Expr::Block(inner)) => out.push(inner),
+        Node::Expr(Expr::Block(inner) | Expr::Body(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
         Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
@@ -596,6 +596,10 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Contract(contract) => {
+                self.label(format!("contract {}", contract.ensures));
+                self.expr(&contract.condition);
+            }
             StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
@@ -690,7 +694,7 @@ impl Items<'_> {
                 self.expr(base);
                 self.args(args);
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.label(format!("if {}", otherwise.is_some()));
                 self.expr(cond);

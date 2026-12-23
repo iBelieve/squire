@@ -144,7 +144,7 @@ impl FnGen {
                 }
                 found
             }
-            Expr::Block(block) => self.block_has_sites(c, block),
+            Expr::Block(block) | Expr::Body(block) => self.block_has_sites(c, block),
             Expr::If(cond, then, otherwise) => {
                 self.has_sites(c, cond)
                     | self.block_has_sites(c, then)

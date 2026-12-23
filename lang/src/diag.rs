@@ -12,6 +12,7 @@
 use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
+use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
 use crate::parser::prelude;
@@ -124,10 +125,33 @@ impl Diagnostic {
         )
     }
 
-    /// As one JSON object, for tools.
-    pub fn json(&self, file: &str) -> String {
+    /// As one JSON object, for tools, with the edits of its fix if it has
+    /// one: each says what to write instead of the text from `line` and `col`
+    /// to `end_line` and `end_col`.
+    pub fn json(&self, file: &str, fix: Option<&Fix>) -> String {
+        let fix = fix.map_or(String::new(), |fix| {
+            let edits: Vec<String> = fix
+                .edits
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"text\":{}}}",
+                        e.start.line,
+                        e.start.col,
+                        e.end.line,
+                        e.end.col,
+                        json_str(&e.text)
+                    )
+                })
+                .collect();
+            format!(
+                ",\"fix\":{{\"title\":{},\"edits\":[{}]}}",
+                json_str(&fix.title),
+                edits.join(",")
+            )
+        });
         format!(
-            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}}}",
+            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}{fix}}}",
             json_str(file),
             self.line,
             self.col,
@@ -349,16 +373,42 @@ static CODES: &[Code] = &[
                   same while the program runs. What another component calls (run, an export) cannot have\n\
                   requires, nor can a trait's methods: ask inside those.\n\n\
                   use optional squire:clock/Clock\n\
-                  fn stamp() -> Str requires Clock { \"at {Clock.now()}\" }\n\
+                  fn stamp() -> Str requires available Clock { \"at {Clock.now()}\" }\n\
                   fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
         patterns: &[
             "which may be missing",
             "which it requires and which may be missing",
             "a use optional line names",
-            "cannot have requires",
+            "cannot have requires: ask inside",
             "have requires:",
-            "but nothing in it needs that: leave requires",
+            "but nothing in it needs that: leave requires available",
             "so it is for where that is known",
+        ],
+    },
+    Code {
+        name: "contract",
+        title: "a requires or an ensures that cannot be checked",
+        explain: "requires says what is true whenever a function is called, and ensures what is true\n\
+                  whenever it returns: result is what it gives, and old(x) is what x was when it was\n\
+                  called. Both are checked each time it runs. Their conditions only look at values: what\n\
+                  they call changes nothing, prints nothing and does not wait (the REPL shows whether\n\
+                  a function is pure: type its name). An\n\
+                  ensures can be of one kind of result: ensures Some(i) => i < xs.len() says nothing of None. An\n\
+                  old value is a plain one, not an object, which is the same one at the end. What anyone\n\
+                  can call (an export, a trait's method) and what runs by itself (drop) cannot have\n\
+                  requires: those check what they get, and give an Err or a None.\n\n\
+                  fn Account.take(self, n: Int) -> Int\n    \
+                  requires n > 0 && n <= self.balance\n    \
+                  ensures self.balance == old(self.balance) - n\n\
+                  { ... }",
+        patterns: &[
+            "a contract only looks at values",
+            "at the end, with its changes: take the old value",
+            "so it cannot use",
+            "cannot have ensures",
+            "cannot have requires: check inside",
+            "cannot have requires: no call",
+            "a contract's condition",
         ],
     },
     Code {
@@ -701,6 +751,7 @@ static CODES: &[Code] = &[
                   let body = await fetch(url)",
         patterns: &[
             "the loop needs `await`",
+            "so it needs `await`",
             "needs `await` before it",
             "nothing after this `await` can suspend",
         ],
@@ -1095,7 +1146,7 @@ mod tests {
                 "untested-export",
             ),
             (
-                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function that requires Clock",
+                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function with requires available Clock",
                 "optional-interface",
             ),
             ("anything new", "type"),
@@ -1128,8 +1179,14 @@ mod tests {
         assert_eq!(d.code, "type");
         assert_eq!(d.show("a.sq"), "a.sq:3:7: type error[type]: say \"hi\"\n\tand go");
         assert_eq!(
-            d.json("a.sq"),
+            d.json("a.sq", None),
             r#"{"file":"a.sq","line":3,"col":7,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
+        );
+        let source = Source::from("fn f() -> Int { var x = 1; x }");
+        let found = check_program(&source);
+        assert_eq!(
+            found[0].json("a.sq", source.fix(&found[0]).as_ref()),
+            r#"{"file":"a.sq","line":1,"col":17,"kind":"type","code":"var-never-changes","message":"x never changes: define it with let x = ...","fix":{"title":"make it a let","edits":[{"line":1,"col":17,"end_line":1,"end_col":20,"text":"let"}]}}"#
         );
         assert_eq!(json_str("\u{1}é"), "\"\\u0001é\"");
         let d = Diagnostic::from_message("type error: line 4: x is never used: use it");
