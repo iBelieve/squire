@@ -1,4 +1,4 @@
-//! What the tests that use e2fsprogs share.
+//! What the tests that check disks with other tools share.
 
 // Each test file uses some of it.
 #![allow(dead_code)]
@@ -42,42 +42,48 @@ pub fn write_sparse(path: &Path, image: &[u8]) {
     }
 }
 
+/// Find the tools `names`, of the packages `packages`, and a folder for the
+/// files of `test`; or skip it (`None`).
+pub fn tools<const N: usize>(
+    test: &str,
+    packages: &str,
+    names: [&str; N],
+) -> Option<([PathBuf; N], PathBuf)> {
+    let paths = std::env::var("PATH").unwrap_or_default();
+    let folders: Vec<PathBuf> = std::env::split_paths(&paths)
+        .chain(
+            [
+                "/sbin",
+                "/usr/sbin",
+                "/opt/homebrew/opt/e2fsprogs/sbin",
+                "/usr/local/opt/e2fsprogs/sbin",
+            ]
+            .map(PathBuf::from),
+        )
+        .collect();
+    let found = names.map(|name| folders.iter().map(|dir| dir.join(name)).find(|p| p.is_file()));
+    if found.iter().any(Option::is_none) {
+        let names = names.join(", ");
+        if std::env::var("SQUIRE_REQUIRE_JUDGES").as_deref() == Ok("1") {
+            panic!("{names} are needed ({packages})");
+        }
+        eprintln!("skipping: not all of {names} found (install {packages})");
+        return None;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some((found.map(Option::unwrap), dir))
+}
+
 /// Find e2fsprogs, or skip (`None`).
 pub fn judges(test: &str) -> Option<Judges> {
-    let find = |name: &str| {
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::split_paths(&path)
-            .chain(
-                [
-                    "/sbin",
-                    "/usr/sbin",
-                    "/opt/homebrew/opt/e2fsprogs/sbin",
-                    "/usr/local/opt/e2fsprogs/sbin",
-                ]
-                .map(PathBuf::from),
-            )
-            .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
-    };
-    match (find("mke2fs"), find("e2fsck"), find("debugfs")) {
-        (Some(mke2fs), Some(e2fsck), Some(debugfs)) => {
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-            std::fs::create_dir_all(&dir).unwrap();
-            Some(Judges {
-                mke2fs,
-                e2fsck,
-                debugfs,
-                dir,
-            })
-        }
-        _ if std::env::var("SQUIRE_REQUIRE_JUDGES").as_deref() == Ok("1") => {
-            panic!("mke2fs, e2fsck and debugfs are needed (e2fsprogs)")
-        }
-        _ => {
-            eprintln!("skipping: mke2fs, e2fsck and debugfs not found (install e2fsprogs)");
-            None
-        }
-    }
+    let ([mke2fs, e2fsck, debugfs], dir) = tools(test, "e2fsprogs", ["mke2fs", "e2fsck", "debugfs"])?;
+    Some(Judges {
+        mke2fs,
+        e2fsck,
+        debugfs,
+        dir,
+    })
 }
 
 impl Judges {
