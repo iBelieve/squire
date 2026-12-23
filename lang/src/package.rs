@@ -1584,6 +1584,23 @@ mod tests {
             ),
             "p/a.sq:1:1: a/x is set before a/y (line 4), which a/f reads: define a/y first"
         );
+        // What == runs, itself or in a function.
+        let name = "class Name { n: Int }\nimpl Eq for Name { fn eq(self, o: Name) -> Bool { self.n % base == o.n % base } }";
+        let same = "Name { n: 1 } == Name { n: 11 }";
+        assert_eq!(
+            one(
+                "use @/a/x\nprint(x)",
+                &format!("{name}\npub let x = {same}\nlet base = 10")
+            ),
+            "p/a.sq:3:1: a/x is set before a/base (line 4), which a/Name.eq reads: define a/base first"
+        );
+        assert_eq!(
+            one(
+                "use @/a/x\nprint(x)",
+                &format!("{name}\npub let x = f()\nfn f() -> Bool {{ {same} }}\nlet base = 10")
+            ),
+            "p/a.sq:3:1: a/x is set before a/base (line 5), which a/f reads: define a/base first"
+        );
         let main = format!("use @/a/x\nprint(x)\n{RUN}");
         let circle = |b: &str| {
             errors(&[

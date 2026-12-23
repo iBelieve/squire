@@ -6,6 +6,7 @@
 // A method that finds something wrong gives back only the message: `at` says
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
+use @/changes/Input
 use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
