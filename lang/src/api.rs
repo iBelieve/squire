@@ -70,8 +70,9 @@ pub struct Item {
 /// What a function does that its source does not say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
-    /// `pure`, `not pure` or `pure if its arguments are`.
-    pub purity: &'static str,
+    /// `pure`, `not pure` or `pure if its arguments are`; none for a
+    /// function of an `interface`, whose code is somewhere else.
+    pub purity: Option<&'static str>,
     /// Whether a call of it needs `await`, or, if it makes an Iter, a loop
     /// over that.
     pub suspends: bool,
@@ -82,9 +83,13 @@ impl Facts {
     /// What is worth a comment after the signature: not that a function is
     /// impure, which most are.
     fn comment(&self) -> String {
+        // An `interface` says itself what suspends: `async fn`.
+        let Some(purity) = self.purity else {
+            return String::new();
+        };
         let mut notes = Vec::new();
-        if self.purity != Purity::NOT {
-            notes.push(self.purity);
+        if purity != Purity::NOT {
+            notes.push(purity);
         }
         match (self.suspends, self.makes_iter) {
             (true, false) => notes.push("suspends"),
@@ -226,13 +231,19 @@ impl Writer<'_> {
                 }
                 if let Some(mut item) = self.item(stmt) {
                     // As the library calls it, if not as its module does.
-                    if defined(stmt).is_some_and(|d| d == global) && item.name != **name {
-                        let note = format!("Here it is called `{name}`.");
+                    let own = crate::package::own_name(global);
+                    if own != &**name {
+                        let note = match defined(stmt) {
+                            Some(_) => {
+                                item.name = format!("{name}{}", &item.name[own.len()..]);
+                                format!("Here it is called `{}`.", item.name)
+                            }
+                            None => format!("Here `{own}` is called `{name}`."),
+                        };
                         item.doc = match item.doc.is_empty() {
                             true => note,
                             false => format!("{}\n\n{note}", item.doc),
                         };
-                        item.name = name.to_string();
                     }
                     items.push(item);
                 }
@@ -261,8 +272,17 @@ impl Writer<'_> {
 
     /// All that a file on its own defines.
     fn all(&mut self, read: &Read) -> Vec<Item> {
-        let stmts = read.block.stmts.iter();
-        stmts.filter_map(|s| self.item(s)).collect()
+        let mut items = Vec::new();
+        for stmt in &read.block.stmts {
+            match &stmt.kind {
+                StmtKind::Unpack(pattern, _) => {
+                    let names = pattern.names();
+                    items.extend(names.into_iter().map(|name| self.unpacked(stmt, name)));
+                }
+                _ => items.extend(self.item(stmt)),
+            }
+        }
+        items
     }
 
     /// A `provide` or `interface` block.
@@ -293,7 +313,28 @@ impl Writer<'_> {
             file: file.into(),
             line,
             facts: None,
-            items: inside.into_iter().filter_map(|s| self.item(s)).collect(),
+            items: inside
+                .into_iter()
+                .filter_map(|stmt| {
+                    let mut item = self.item(stmt)?;
+                    // A contract has no code, so it says all that is known.
+                    if block.kind == Kind::Contract && item.kind == "fn" {
+                        let suspends = block
+                            .waits
+                            .iter()
+                            .any(|name| **name == **defined(stmt).expect("named"));
+                        if suspends {
+                            item.signature.insert_str(0, "async ");
+                        }
+                        item.facts = item.facts.map(|facts| Facts {
+                            purity: None,
+                            suspends,
+                            ..facts
+                        });
+                    }
+                    Some(item)
+                })
+                .collect(),
         }
     }
 
@@ -343,6 +384,21 @@ impl Writer<'_> {
         })
     }
 
+    /// The variable `name`, which `stmt` takes out of a tuple or a record.
+    fn unpacked(&self, stmt: &Stmt, name: &Rc<str>) -> Item {
+        let (file, line) = self.source.place_line(stmt.pos.line);
+        Item {
+            kind: "let",
+            name: name.to_string(),
+            doc: self.doc(stmt.pos.line),
+            signature: self.typed(format!("let {name}"), name),
+            file: file.into(),
+            line,
+            facts: None,
+            items: Vec::new(),
+        }
+    }
+
     fn facts(&mut self, name: &Rc<str>) -> Option<Facts> {
         let scheme = &self.checker?.globals().get(name)?.scheme;
         // The programs that use a library implement its traits too, so what
@@ -354,7 +410,7 @@ impl Writer<'_> {
             purity => purity,
         };
         Some(Facts {
-            purity: purity.brief(),
+            purity: Some(purity.brief()),
             suspends: scheme.suspends(),
             makes_iter: matches!(&scheme.ty, Ty::Fn(_, ret, _) if matches!(**ret, Ty::Iter(..))),
         })
@@ -363,15 +419,27 @@ impl Writer<'_> {
     /// The line that defines the variable `name`. If its value takes more
     /// lines, its type says enough.
     fn variable(&self, stmt: &Stmt, name: &Rc<str>) -> String {
-        let line = self.lines[stmt.pos.line as usize - 1].trim();
-        if stmt.end == stmt.pos.line {
-            return line.into();
+        let (first, last) = (stmt.pos.line as usize - 1, stmt.end as usize);
+        if first + 1 == last {
+            return self.lines[first].trim().into();
         }
-        let start = line.split_once('=').map_or(line, |(start, _)| start).trim_end();
-        let known = self.checker.and_then(|c| c.globals().get(name));
-        match known.filter(|_| !start.contains(':')) {
-            Some(global) => format!("{start}: {}", global.scheme),
-            None => start.into(),
+        let text = self.lines[first..last].join("\n");
+        let text = text.trim_start();
+        let tokens = lex(text).unwrap_or_default();
+        let equals = tokens.iter().find(|t| t.tok == Tok::Assign);
+        let start = text[..equals.map_or(text.len(), |t| t.pos)].trim_end();
+        match tokens.iter().any(|t| t.tok == Tok::Colon && t.pos < start.len()) {
+            true => self.dedented(stmt.pos, start),
+            false => self.typed(start.into(), name),
+        }
+    }
+
+    /// `start`, which defines the variable `name`, with its type if that is
+    /// known.
+    fn typed(&self, start: String, name: &Rc<str>) -> String {
+        match self.checker.and_then(|c| c.globals().get(name)) {
+            Some(global) => format!("{start}: {}", as_written(&global.scheme.to_string())),
+            None => start,
         }
     }
 
@@ -431,6 +499,14 @@ fn defined(stmt: &Stmt) -> Option<&Rc<str>> {
 /// The name of what `stmt` defines, as its file has it: `Url.parse`.
 fn own_name(stmt: &Stmt) -> Option<&str> {
     defined(stmt).map(|name| crate::package::own_name(name))
+}
+
+/// The type `ty`, whose names are those of the whole program, with the names
+/// that its files have: `List<Url>` for `List<url/Url>`.
+fn as_written(ty: &str) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '/');
+    let words = ty.split_inclusive(|c| !in_name(c));
+    words.map(crate::package::own_name).collect()
 }
 
 /// The type that the function `name` is one of.
@@ -586,10 +662,8 @@ impl Item {
             self.line
         );
         if let Some(facts) = &self.facts {
-            out.push_str(&format!(
-                ",\"purity\":\"{}\",\"suspends\":{}",
-                facts.purity, facts.suspends
-            ));
+            let purity = facts.purity.map_or("null".into(), json_str);
+            out.push_str(&format!(",\"purity\":{purity},\"suspends\":{}", facts.suspends));
         }
         if matches!(self.kind, "provide" | "interface") {
             out.push_str(&format!(",\"items\":{}", items_json(&self.items)));
@@ -663,6 +737,11 @@ let sizes = [
     1.0,
     2.0,
 ]
+let pair: (
+    Int,
+    Str,
+) = (1, "=")
+let (left, right) = (1, "r")
 fn each(sizes: List<Float>, f: fn(Float) -> Float) -> Float { await f(sizes[0]) }
 fn later() -> Int {
     await yield_now()
@@ -705,6 +784,15 @@ fn say(
 let small = 2
 
 let sizes: List<Float>
+
+let pair: (
+    Int,
+    Str,
+)
+
+let left: Int
+
+let right: Str
 
 fn each(sizes: List<Float>, f: fn(Float) -> Float) -> Float // pure if its arguments are
 
@@ -834,6 +922,59 @@ provide Notes {
 "#;
         let api = of(&source.into(), None, None).unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(api.text(), want);
+    }
+
+    #[test]
+    fn a_contract_says_what_suspends_and_nothing_is_known_of_its_code() {
+        let source = r#"package acme:notes@0.1.0
+
+interface Archive {
+    fn keep(text: Str)
+    async fn wait(text: Str)
+}
+"#;
+        let source = Source::from(source);
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+        let checked = crate::wit::checked_file(&source, &wit).unwrap();
+        let checked = checked.unwrap_or_else(|e| panic!("{e:?}"));
+        let api = of(&source, None, Some(&checked.checker)).unwrap_or_else(|e| panic!("{}", e.message()));
+        let want = "package acme:notes@0.1.0\n\ninterface Archive {\n    fn keep(text: Str)\n\n    async fn wait(text: Str)\n}\n";
+        assert_eq!(api.text(), want);
+        let suspends = api.items[0].items.iter().map(|item| item.facts.unwrap().suspends);
+        assert_eq!(suspends.collect::<Vec<_>>(), [false, true]);
+        assert!(api.json("a.sq", 0).contains(r#""purity":null,"suspends":true"#));
+    }
+
+    #[test]
+    fn a_library_s_names_are_those_its_users_write() {
+        let dir = std::env::temp_dir().join(format!("squire-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("package.sqd", "package: \"acme:links@0.1.0\"\n"),
+            ("lib.sq", "pub use @/m/{Url as Link, Loud, table}\n"),
+            (
+                "m.sq",
+                "pub record Url { n: Int }\npub fn Url.parse(n: Int) -> Url { Url { n: n } }\npub trait Loud { fn loud(self) -> Int }\nimpl Loud for Url { fn loud(self) -> Int { self.n } }\npub let table = [\n    Url { n: 1 },\n]\n",
+            ),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let source = Source::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let shown = text(&source, None);
+        for part in [
+            "/// Here it is called `Link`.\npub record Url { n: Int }\n",
+            "/// Here it is called `Link.parse`.\npub fn Url.parse(n: Int) -> Url // pure\n",
+            "/// Here `Url` is called `Link`.\nimpl Loud for Url\n",
+            "\npub let table: List<Url>\n",
+        ] {
+            assert!(shown.contains(part), "{part} is not in {shown}");
+        }
+        let api = of(&source, None, None).unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(
+            names(&api.items),
+            ["Link", "Link.parse", "Loud for Url", "Loud", "table"]
+        );
     }
 
     #[test]
