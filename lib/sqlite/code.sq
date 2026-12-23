@@ -1,5 +1,6 @@
 // Expressions that are ready to be worked out for a row: names are columns,
 // and comparisons know how to compare.
+use @/scan/size_of
 use @/functions/Function
 use @/number/LEAST
 use @/parser/Binary
@@ -61,8 +62,11 @@ pub record Arm { test: Code, rule: Rule, then: Code }
 /// A query in an expression, and what it gave if that is always the same.
 pub class Sub {
     query: Query,
+    /// The tables of the query around it that it is about, each as a bit.
+    tables: Int,
     var value: Option<Value>,
     var all: Option<Members>,
+    var given: Option<List<Value>>,
 }
 
 /// The values a query gave, as `key_of` has them, and whether NULL was one.
@@ -270,6 +274,28 @@ fn Sub.has(self, value: Value, rule: Rule, row: Row) -> Result<Value, Str> {
         return Ok(truth(true))
     }
     Ok(if members.with_null { .Null } else { truth(false) })
+}
+
+/// All values that its query gives, in no order.
+pub fn Sub.values(self, row: Row) -> Result<List<Value>, Str> {
+    if let Some(known) = self.given {
+        return Ok(known)
+    }
+    let around = row.around_it()?
+    let before = around.room.mark()
+    let next = (around.start)(self.query, row)?
+    var all = []
+    while let Some(values) = next()? {
+        around.room.take(size_of(values))?
+        all.push(values[0])
+    }
+    if self.query.reaches {
+        around.room.leave(before)
+    } else {
+        around.room.keep(before)
+        self.given = Some(all)
+    }
+    Ok(all)
 }
 
 /// All that its query gives.

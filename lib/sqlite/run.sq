@@ -68,8 +68,8 @@ pub class Walk<F: File> {
 
 pub fn Walk<F>.new(single: Single, run: Run<F>, outer: Option<Row>) -> Walk<F> {
     let around = run.around(outer)
-    let levels = single.sources.iter().enumerate().map(fn(numbered) { Level(numbered.1, run, around, once: numbered.0 == 0) }).to_list()
-    let joined = if levels.len() > 1 { levels.iter().map(fn(level) { level.nothing() }).to_list() } else { [] }
+    let levels = single.places.iter().enumerate().map(fn(numbered) { Level(single.sources[numbered.1], run, around, once: numbered.0 == 0) }).to_list()
+    let joined = if levels.len() > 1 { single.sources.iter().map(fn(source) { source.nothing(around) }).to_list() } else { [] }
     let row = Row { joined: list(joined), around: Some(around), ..Row.missing(no_table()) }
     Walk { single: single, levels: levels, row: row, at: 0, begun: false, alone: None }
 }
@@ -140,7 +140,7 @@ fn Walk<F>.step(self) -> Result<Option<Row>, Str> {
 
 fn Walk<F>.put(self, row: Row) -> Nil {
     if self.levels.len() > 1 {
-        self.row.joined[self.at] = row
+        self.row.joined[self.single.places[self.at]] = row
     }
 }
 
@@ -169,7 +169,7 @@ fn Walk<F>.next_alone(self) -> Result<Bool, Str> {
             self.alone = Some(i)
             self.at = i
             for k in 0..i {
-                self.row.joined[k] = self.levels[k].nothing()
+                self.row.joined[self.single.places[k]] = self.levels[k].nothing()
             }
             self.levels[i].restart()?
             return Ok(true)
@@ -335,6 +335,9 @@ fn Lines<F>.find_groups(self, terms: List<Term>) -> Result<List<Row>, Str> {
             self.room.take(group.shown.size())?
         }
         group.exists = true
+        if single.quick && group.tallies[0].count > 0 {
+            break
+        }
     }
     var rows = []
     for entry in sorted(entries, terms.iter().map(fn(term) { term.how }).to_list()) {
@@ -356,16 +359,17 @@ fn Lines<F>.group(self, row: Row) -> Group {
 /// The row of a query of a whole table without rows, where the aggregates
 /// gave `results`.
 fn Walk<F>.without(self, results: List<Value>) -> Row {
-    let nothing = self.levels.iter().map(fn(level) { level.nothing() }).to_list()
+    let around = self.row.around.expect("a row of a query")
+    let nothing = self.single.sources.iter().map(fn(source) { source.nothing(around) }).to_list()
     let row = if nothing.len() == 1 { nothing[0] } else { self.row }
     Row { aggregates: results, joined: if nothing.len() > 1 { list(nothing) } else { [] }, ..row }
 }
 
 /// A row, and what it is sorted by.
-class Entry { row: List<Value>, keys: List<Value>, size: Int }
+pub class Entry { row: List<Value>, keys: List<Value>, size: Int }
 
 /// A limit that is more than can be sorted.
-const NO_LIMIT = 1_000_000
+pub const NO_LIMIT = 1_000_000
 
 /// The first `needed` rows of `lines` by `terms`, or all if that is not less
 /// than twice `NO_LIMIT`.
@@ -529,7 +533,7 @@ fn Feed<F>.prepare(self) -> Result<Nil, Str> {
     let .Parts { lines, .. } = self.spring else { return Ok(nil) }
     let entries = if query.parts.len() == 1 {
         let terms = query.parts[0].1.order
-        if terms.len() == 0 {
+        if terms.len() == 0 || query.parts[0].1.sorted {
             return Ok(nil)
         }
         lines.sort(terms, self.needed())?
@@ -720,7 +724,7 @@ fn Loop<F>.next(self) -> Result<Option<List<Value>>, Str> {
 }
 
 /// `entries` in the order of `order`. Those that are equal stay as they are.
-fn sorted(own entries: List<Entry>, order: List<Direction>) -> List<Entry> {
+pub fn sorted(own entries: List<Entry>, order: List<Direction>) -> List<Entry> {
     var all = entries
     var width = 1
     // Runs of `width` are in order: two at a time become one.

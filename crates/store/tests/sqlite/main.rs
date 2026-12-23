@@ -9,6 +9,7 @@
 mod joins;
 #[path = "../common/machine.rs"]
 mod machine;
+mod planner;
 mod queries;
 mod statements;
 mod write;
@@ -270,6 +271,30 @@ fn joins_give_what_they_give_in_sqlite() {
                         database,
                         &some,
                         &format!("made-up joins, seed {seed}, round {round}"),
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn planned_queries_give_what_they_give_in_sqlite() {
+    let Some(judge) = Judge::find("planner") else {
+        return;
+    };
+    let database = judge.make(planner::TABLES);
+    std::thread::scope(|scope| {
+        for seed in write::setting("SEED", 1)..write::setting("SEED", 1) + 4 {
+            let (judge, database) = (&judge, &database);
+            scope.spawn(move || {
+                let mut rng = Rng(seed);
+                for round in 0..write::setting("ROUNDS", 3) {
+                    let some: Vec<String> = (0..200).map(|_| planner::made_up(&mut rng)).collect();
+                    judge.compare(
+                        database,
+                        &some,
+                        &format!("made-up plans, seed {seed}, round {round}"),
                     );
                 }
             });

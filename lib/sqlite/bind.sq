@@ -101,6 +101,8 @@ pub class Binder {
     var aggregates: List<Aggregate>,
     /// The last table that was in what was bound, or -1.
     var highest: Int,
+    /// All of them, each as a bit.
+    var tables: Int,
     /// Whether there was a column of this query, and of one around it.
     var local: Bool,
     var reaches: Bool,
@@ -118,6 +120,8 @@ pub class Given {
     with_queries: Bool,
     /// Gives the table or the view with a name.
     find: fn(Str) -> Result<Relation, Str>,
+    /// About how many rows a table has.
+    size: fn(Table) -> Int,
     /// Gets the roots of the tables that the queries read.
     reads: Reads,
     /// The tables of its own WITH, if it is not a SELECT.
@@ -133,6 +137,7 @@ pub fn Given.alone(clock: Clock) -> Given {
         clock: clock,
         with_queries: false,
         find: fn(name) { Err("no such table: {name}") },
+        size: fn(_) { 1000 },
         reads: Reads(),
         with: [],
         views: [],
@@ -225,6 +230,7 @@ pub fn Binder.empty(given: Given) -> Binder {
         with_aggregates: false,
         aggregates: [],
         highest: -1,
+        tables: 0,
         local: false,
         reaches: false,
         complex: false,
@@ -343,7 +349,12 @@ fn Binder.query_in(self, select: Select, needs: Needs) -> Result<Sub, Str> {
         return Err("subqueries prohibited here")
     }
     self.complex = true
-    Ok(Sub { query: Query(select, self.given, Some(self), self.scope, needs)?, value: None, all: None })
+    let before = self.tables
+    self.tables = 0
+    let query = Query(select, self.given, Some(self), self.scope, needs)?
+    let tables = self.tables
+    self.tables = before | tables
+    Ok(Sub { query, tables, value: None, all: None, given: None })
 }
 
 /// `code`, for something that gives the same but is written in another way.
@@ -607,6 +618,7 @@ fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct
         None => None,
     }
     self.highest = max(self.highest, inside.highest)
+    self.tables = self.tables | inside.tables
     if inside.reaches {
         self.reaches = true
         // One that is only about a query around this one is of that.

@@ -206,21 +206,30 @@ pub fn Cursor<F>.restart(self, root: Int) -> Result<Nil, Str> {
     self.enter(root)
 }
 
-/// Go to after a cell that was found, or to before the one that would come
-/// after it: `path` has the pages from the root to it, and which of their
-/// cells or children it is.
-pub fn Cursor<F>.go_after(self, path: List<(Int, Int)>, exact: Bool) -> Result<Nil, Str> {
-    self.path = []
-    self.seen = 0
-    for (i, (number, at)) in path.iter().enumerate() {
-        self.enter(number)?
-        let step = self.path[i]
-        let is_here = exact && i == path.len() - 1
-        step.next = match step.page.leaf {
-            true => if is_here { at + 1 } else { at },
-            // Child `at` was entered; cell `at` comes after it.
-            false => if is_here { at * 2 + 2 } else { at * 2 + 1 },
+/// Go to between those of the tree's cells that `is_before` is true for,
+/// which have to be the first of it, and the others. `backward` is whether
+/// `previous` is used from there, and not `next`.
+pub fn Cursor<F>.go_between(self, root: Int, backward: Bool, is_before: fn(Page, Int) -> Result<Bool, Str>) -> Result<Nil, Str> {
+    self.restart(root)?
+    while let Some(step) = self.path.last() {
+        let page = step.page
+        var low = 0
+        var high = page.count
+        while low < high {
+            let middle = (low + high) / 2
+            if await is_before(page, middle)? {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         }
+        if page.leaf {
+            step.next = low
+            break
+        }
+        // Child `low` is gone into, and is done after that.
+        step.next = if backward { low * 2 } else { low * 2 + 1 }
+        self.enter(page.child(low)?)?
     }
     Ok(nil)
 }
@@ -261,6 +270,29 @@ pub fn Cursor<F>.next(self) -> Result<Option<Cell>, Str> {
     Ok(None)
 }
 
+/// The cell before the last one that this gave, or None before the first.
+/// `go_between` says where it starts.
+pub fn Cursor<F>.previous(self) -> Result<Option<Cell>, Str> {
+    while let Some(step) = self.path.last() {
+        let page = step.page
+        step.next -= 1
+        let n = step.next
+        if n < 0 {
+            let _ = self.path.pop()
+        } else if page.leaf {
+            return Ok(Some(read_cell(self.pages, page, n)?))
+        } else if n % 2 == 0 {
+            self.enter(page.child(n / 2)?)?
+            if let Some(child) = self.path.last() {
+                child.next = if child.page.leaf { child.page.count } else { child.page.count * 2 + 1 }
+            }
+        } else if !page.table {
+            return Ok(Some(read_cell(self.pages, page, n / 2)?))
+        }
+    }
+    Ok(None)
+}
+
 /// The row with the rowid `rowid` of the table with the root `root`.
 pub fn find_row<F: File>(pages: Pages<F>, root: Int, rowid: Int) -> Result<Option<Cell>, Str> {
     var number = root
@@ -276,6 +308,23 @@ pub fn find_row<F: File>(pages: Pages<F>, root: Int, rowid: Int) -> Result<Optio
         number = page.child(i)?
     }
     damaged("a table's pages go in a circle")
+}
+
+/// About how many rows or entries there are in the tree with the root `root`:
+/// as many as if each node was like those in the middle.
+pub fn Pages<F>.rows_in(self, root: Int, table: Bool) -> Int {
+    var number = root
+    var rows = 1
+    for _ in 0..self.count {
+        let Ok(page) = tree_page(self, number, table) else { break }
+        rows = rows * (page.count + if page.leaf { 0 } else { 1 })
+        if page.leaf || rows > 1 << 40 {
+            return rows
+        }
+        let Ok(child) = page.child(page.count / 2) else { break }
+        number = child
+    }
+    1000
 }
 
 test "numbers of one to nine bytes" {

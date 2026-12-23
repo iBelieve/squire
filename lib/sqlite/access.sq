@@ -1,0 +1,636 @@
+// How to find the rows of the tables of a query: by an index, a rowid or a
+// table made for the query, and in which order to go through the tables.
+//
+// All that has to be true for a row is tested again when it was found, so
+// what is here only has to find every row that can fit, each once.
+use @/code/{Code, Rule, Sub}
+use @/plan/{Direction, Joining, Source, Term}
+use @/schema/{Index, Table}
+use @/value/Collation
+
+/// An order in which there are rows: that of a table or of an index.
+pub class Path {
+    root: Int,
+    /// Whether its entries are the rows of the table.
+    is_table: Bool,
+    /// The columns of its entries. The number after the last is the rowid's.
+    columns: List<Int>,
+    /// How those it is sorted by compare: of a table without rowids, more
+    /// come after them.
+    collations: List<Collation>,
+    descending: List<Bool>,
+    /// No two entries have the same in as many of the first, unless one is
+    /// NULL; 0 if they can.
+    unique: Int,
+}
+
+/// The order of the rows of `table` itself.
+fn Table.path(self) -> Path {
+    let columns = match self.key() {
+        None => { return Path { root: self.root, is_table: true, columns: [self.columns.len()], collations: [.Binary], descending: [false], unique: 1 } }
+        Some(key) => key,
+    }
+    Path {
+        root: self.root,
+        is_table: true,
+        columns: list(columns.columns),
+        collations: list(columns.collations),
+        descending: list(columns.descending),
+        unique: columns.columns.len(),
+    }
+}
+
+/// The order of `index`, one of `table`; None if it does not have all rows,
+/// or has something other than columns.
+fn Index.path(self, table: Table) -> Option<Path> {
+    if self.filter is Some(_) {
+        return None
+    }
+    var columns = []
+    var collations = []
+    var descending = []
+    for part in self.parts {
+        let .Name { table: None, name, .. } = part.of else { return None }
+        let Some(i) = table.column(name) else { return None }
+        columns.push(table.normal(i))
+        collations.push(part.collation.unwrap_or(table.columns[i].collation))
+        descending.push(part.descending)
+    }
+    let unique = if self.unique { columns.len() } else { 0 }
+    match table.key() {
+        None => {
+            columns.push(table.columns.len())
+            collations.push(.Binary)
+            descending.push(false)
+        }
+        Some(key) => {
+            for (i, column) in key.columns.iter().enumerate() {
+                let is_there = list(0..self.parts.len()).iter().any(fn(k) { columns[k] == column && collations[k] == key.collations[i] })
+                if !is_there {
+                    columns.push(column)
+                    collations.push(key.collations[i])
+                    descending.push(key.descending[i] && !self.name.starts_with("sqlite_autoindex_"))
+                }
+            }
+        }
+    }
+    Some(Path { root: self.root, is_table: false, columns, collations, descending, unique })
+}
+
+/// The rowid has only one number, also if it is a column.
+fn Table.normal(self, column: Int) -> Int {
+    if self.rowid_column == Some(column) { self.columns.len() } else { column }
+}
+
+/// How a column has to compare.
+enum Test {
+    Equal,
+    /// IS, which finds NULL too.
+    Is,
+    Less,
+    More,
+}
+
+/// What a column is compared with.
+pub enum Asked {
+    One(Code),
+    /// Any of these.
+    List(List<Code>),
+    /// Any that a query gives.
+    Query(Sub),
+}
+
+/// Something about a column that has to be true.
+record Demand {
+    source: Int,
+    column: Int,
+    test: Test,
+    /// Whether it can also be the same, for `Less` and `More`.
+    or_equal: Bool,
+    asked: Asked,
+    rule: Rule,
+    /// The tables that have to be there to know what it is compared with.
+    tables: Int,
+}
+
+/// Where the rows of a path start or end.
+pub record Limit { value: Code, or_equal: Bool, rule: Rule }
+
+/// The part of a path that can have rows.
+pub class Access {
+    path: Path,
+    /// What the first columns have to be, and whether NULL is that too.
+    equal: List<(Asked, Rule, Bool)>,
+    /// What the next one has to be more, or less, than.
+    more: Option<Limit>,
+    less: Option<Limit>,
+    var backward: Bool,
+    /// Whether the entries have all that the query needs.
+    covering: Bool,
+}
+
+/// A column, and what it has to be the same as.
+pub record Match { column: Int, value: Code, rule: Rule }
+
+/// How the rows of a table are found for each of the tables before it.
+pub enum Look {
+    /// All are gone through.
+    All,
+    /// By a rowid.
+    Rowid(Code),
+    Path(Access),
+    /// In a table made for it.
+    Made(List<Match>),
+}
+
+/// Something that has to be true.
+pub record Condition {
+    code: Code,
+    /// The last table in it, or -1.
+    last: Int,
+    /// The tables in it.
+    tables: Int,
+    /// The table whose ON it is, if that is one of an outer join.
+    outer: Option<Int>,
+    /// The first table it can be tested at.
+    from: Int,
+}
+
+fn bit(i: Int) -> Int { 1 << i }
+
+/// The tables of a query that the code is about.
+pub fn Code.tables(self) -> Int {
+    let all = fn(codes: List<Code>) { codes.iter().reduce(0, fn(sum, code) { sum | code.tables() }) }
+    match self {
+        .Constant(_) | .Outer(_) | .Other(_) | .Aggregate(_) => 0,
+        .Column(_) | .Rowid => 1,
+        .Of { source, .. } => bit(source),
+        .RowidOf(source) => bit(source),
+        .Query(sub) | .Exists(sub) => sub.tables,
+        .InQuery { of, sub, .. } => of.tables() | sub.tables,
+        .Not(of) | .Negate(of) | .Invert(of) => of.tables(),
+        .And { left, right } | .Or { left, right } | .Math { left, right, .. } | .Compare { left, right, .. } => left.tables() | right.tables(),
+        .Between { of, low, high, .. } => all([of, low, high]),
+        .In { of, items, .. } => of.tables() | all(items),
+        .Truth { of, .. } | .Cast { of, .. } => of.tables(),
+        .Case { base, arms, other } => {
+            let first = base.map(fn(code) { code.tables() }).unwrap_or(0)
+            arms.iter().reduce(first | other.tables(), fn(sum, arm) { sum | arm.test.tables() | arm.then.tables() })
+        }
+        .Coalesce(codes) => all(codes),
+        .Call { arguments, .. } => all(arguments),
+    }
+}
+
+/// The table and the column that the code is, if it is just that.
+fn Code.place(self, sources: List<Source>) -> Option<(Int, Int)> {
+    let (source, column) = match self {
+        .Column(column) => (0, column),
+        .Of { source, column } => (source, column),
+        .Rowid => { return Some((0, sources[0].named.table.columns.len())) }
+        .RowidOf(source) => { return Some((source, sources[source].named.table.columns.len())) }
+        _ => { return None }
+    }
+    Some((source, sources[source].named.table.normal(column)))
+}
+
+/// What the code asks for of columns. That can be less than it says.
+fn Code.demands(self, sources: List<Source>) -> List<Demand> {
+    let ask = fn(of: Code, test: Test, or_equal: Bool, asked: Asked, rule: Rule, tables: Int) {
+        let all: List<Demand> = match of.place(sources) {
+            // It has to be known before the table is read.
+            Some((source, column)) if tables & bit(source) == 0 => [Demand { source, column, test, or_equal, asked, rule, tables }],
+            _ => [],
+        }
+        all
+    }
+    match self {
+        .Compare { op, left, right, rule } => {
+            let (test, turned, or_equal) = match op {
+                .Equal => (Test.Equal, Test.Equal, true),
+                .Is => (Test.Is, Test.Is, true),
+                .Less => (Test.Less, Test.More, false),
+                .LessEqual => (Test.Less, Test.More, true),
+                .Greater => (Test.More, Test.Less, false),
+                .GreaterEqual => (Test.More, Test.Less, true),
+                _ => { return [] }
+            }
+            ask(left, test, or_equal, .One(right), rule, right.tables()) + ask(right, turned, or_equal, .One(left), rule, left.tables())
+        }
+        .Between { of, low, high, low_rule, high_rule } =>
+            ask(of, .More, true, .One(low), low_rule, low.tables()) + ask(of, .Less, true, .One(high), high_rule, high.tables()),
+        .In { of, items, rule } => ask(of, .Equal, true, .List(items), rule, items.iter().reduce(0, fn(sum, code) { sum | code.tables() })),
+        .InQuery { of, sub, rule } => ask(of, .Equal, true, .Query(sub), rule, sub.tables),
+        .Or { .. } => match self.either() {
+            Some((of, items, rule)) => Code.In { of, items, rule }.demands(sources),
+            None => [],
+        },
+        _ => [],
+    }
+}
+
+/// The column that has to be the same as one of the values, if that is what
+/// an OR says.
+fn Code.either(self) -> Option<(Code, List<Code>, Rule)> {
+    match self {
+        .Or { left, right } => {
+            let (Some((of, items, rule)), Some((other, more, second))) = (left.either(), right.either()) else { return None }
+            if of == other && rule == second { Some((of, items + more, rule)) } else { None }
+        }
+        .Compare { op: .Equal, left: .Column(_) | .Of { .. } | .Rowid | .RowidOf(_), .. } => {
+            let .Compare { left, right, rule, .. } = self else { return None }
+            Some((left, [right], rule))
+        }
+        .In { of, items, rule } => Some((of, items, rule)),
+        _ => None,
+    }
+}
+
+/// Whether the values of a path have the order in which `rule` compares
+/// them: it can turn them into others first.
+fn Table.keeps_order(self, column: Int, collation: Collation, rule: Rule) -> Bool {
+    if column == self.columns.len() {
+        return true
+    }
+    let stored = self.columns[column].affinity
+    let is_same = rule.affinity == .Blob || rule.affinity == .Text && stored == .Text || rule.affinity.is_numeric() && stored.is_numeric()
+    is_same && rule.collation == collation
+}
+
+/// How long something takes, in rows of a table that are read one after
+/// another.
+const SEEK = 3.0
+const FEW = 10.0
+
+/// How many values are thought to be in a query after IN.
+const IN_QUERY = 25.0
+
+fn log2(x: Float) -> Float {
+    var left = x
+    var n = 0.0
+    while left > 1.0 {
+        left = left / 2.0
+        n += 1.0
+    }
+    n
+}
+
+/// A way to find rows, and how long that takes each time, and once.
+record Choice { look: Look, cost: Float, once: Float }
+
+/// Tables in an order.
+record Plan {
+    places: List<Int>,
+    looks: List<Look>,
+    tables: Int,
+    cost: Float,
+    rows: Float,
+}
+
+/// The most plans that are looked at further.
+const BEST = 6
+
+/// What the rows should be sorted by, and how many of them are needed.
+pub record Wish { terms: List<Term>, limit: Option<Int> }
+
+/// Chooses how to go through the tables of a FROM.
+class Planner {
+    sources: List<Source>,
+    /// What can be asked of each, and how many tests there are besides.
+    demands: List<List<Demand>>,
+    paths: List<List<Path>>,
+    /// The first of those that can change places with each.
+    groups: List<Int>,
+}
+
+/// Work out how to go through the tables, and where to test `conditions`.
+/// Gives whether the rows come in the order of `wish`.
+pub fn Joining.settle(self, conditions: List<Condition>, wish: Wish) -> Bool {
+    let planner = self.planner(conditions)
+    let free = planner.search(None)
+    let size = if free.rows > 2.0 { free.rows * log2(free.rows) * 0.5 } else { 0.0 }
+    var plan = free
+    var is_sorted = false
+    // After all others come the rows of a RIGHT JOIN without a partner.
+    let can_sort = !self.sources.iter().any(fn(s) { s.named.join.right })
+    if wish.terms.len() > 0 && can_sort {
+        let ordered = planner.search(Some(wish.terms))
+        let part = match wish.limit {
+            Some(n) if float(n) < ordered.rows => max(float(n), 1.0) / ordered.rows,
+            _ => 1.0,
+        }
+        if ordered.places.len() > 0 && ordered.cost * part <= free.cost + size {
+            plan = ordered
+            is_sorted = true
+        }
+    }
+    self.places = list(plan.places)
+    self.rows = plan.rows
+    for (at, i) in plan.places.iter().enumerate() {
+        self.sources[i].look = plan.looks[at]
+    }
+    self.place(conditions)
+    is_sorted
+}
+
+/// Test each of `conditions` after the last of its tables.
+fn Joining.place(self, conditions: List<Condition>) -> Nil {
+    for condition in conditions {
+        if let Some(i) = condition.outer {
+            self.sources[i].on.push(condition.code)
+            continue
+        }
+        var last = max(condition.from, 0)
+        for (at, i) in self.places.iter().enumerate() {
+            if condition.tables & bit(i) != 0 {
+                last = max(last, at)
+            }
+        }
+        self.sources[self.places[last]].filters.push(condition.code)
+    }
+}
+
+fn Joining.planner(self, conditions: List<Condition>) -> Planner {
+    let has_right = self.sources.iter().any(fn(s) { s.named.join.right })
+    var demands: List<List<Demand>> = self.sources.iter().map(fn(_) -> List<Demand> { [] }).to_list()
+    for condition in conditions {
+        for demand in condition.code.demands(self.sources) {
+            let how = self.sources[demand.source].named.join
+            // What a WHERE says of a table of an outer join, a row without
+            // a partner has to be tested for too.
+            let is_known = match condition.outer {
+                Some(i) => i == demand.source,
+                None => !how.left && !how.right && demand.source >= condition.from,
+            }
+            if is_known {
+                demands[demand.source].push(demand)
+            }
+        }
+    }
+    var groups = []
+    var first = 0
+    for (i, source) in self.sources.iter().enumerate() {
+        let how = source.named.join
+        let is_after = i > 0 && self.sources[i - 1].named.join.left
+        if has_right || how.left || how.cross || is_after {
+            first = i
+        }
+        groups.push(first)
+    }
+    Planner { sources: self.sources, demands: demands, paths: self.sources.iter().map(fn(s) { s.paths() }).to_list(), groups: groups }
+}
+
+fn Source.paths(self) -> List<Path> {
+    if !(self.rows is .Table) || self.named.table.root == 0 {
+        return []
+    }
+    let table = self.named.table
+    var all = [table.path()]
+    if self.not_indexed {
+        return all
+    }
+    for index in table.indexes {
+        if let Some(path) = index.path(table) {
+            all.push(path)
+        }
+    }
+    all
+}
+
+/// The best order of the tables. With `terms`, the rows have to come sorted
+/// by them; there may be no such plan, which then has no tables.
+fn Planner.search(self, terms: Option<List<Term>>) -> Plan {
+    var plans = [Plan { places: [], looks: [], tables: 0, cost: 0.0, rows: 1.0 }]
+    for at in 0..self.sources.len() {
+        // Those of one group come before the next.
+        let first = self.groups[at]
+        var next = []
+        for plan in plans {
+            for i in first..self.sources.len() {
+                if self.groups[i] != first || plan.tables & bit(i) != 0 {
+                    continue
+                }
+                let choice = match terms {
+                    Some(wanted) if at == 0 => self.sorted_look(i, wanted),
+                    _ => Some(self.look(i, plan)),
+                }
+                if let Some(found) = choice {
+                    next.push(plan.then(i, found, self.rows_of(i, tables: plan.tables)))
+                }
+            }
+        }
+        plans = next.sort_by(fn(plan) { plan.cost }).iter().take(BEST).to_list()
+    }
+    plans.first().unwrap_or(Plan { places: [], looks: [], tables: 0, cost: 0.0, rows: 0.0 })
+}
+
+/// The same with table `i` after it, which gives `rows` for each row.
+fn Plan.then(self, i: Int, choice: Choice, rows: Float) -> Plan {
+    Plan {
+        places: self.places + [i],
+        looks: self.looks + [choice.look],
+        tables: self.tables | bit(i),
+        cost: self.cost + choice.once + self.rows * choice.cost,
+        rows: self.rows * rows,
+    }
+}
+
+/// What is asked of table `i`, and known after `tables`.
+fn Planner.known(self, i: Int, tables: Int) -> List<Demand> {
+    self.demands[i].iter().filter(fn(d) { d.tables & tables == d.tables }).to_list()
+}
+
+/// How many rows of table `i` fit those of `tables`, about.
+fn Planner.rows_of(self, i: Int, tables: Int) -> Float {
+    let source = self.sources[i]
+    var rows = source.size
+    for demand in self.known(i, tables) {
+        let count = demand.asked.count()
+        if demand.test == .Equal || demand.test == .Is {
+            let is_only = self.paths[i].iter().any(fn(path) { path.unique == 1 && path.columns[0] == demand.column })
+            rows = min(rows, (if is_only { 1.0 } else { FEW }) * count)
+        } else {
+            rows = rows / 4.0
+        }
+    }
+    max(rows, 0.5)
+}
+
+fn Asked.count(self) -> Float {
+    match self {
+        .One(_) => 1.0,
+        .List(items) => float(items.len()),
+        .Query(_) => IN_QUERY,
+    }
+}
+
+/// The fastest way to find the rows of table `i` for each of those of
+/// `plan`.
+fn Planner.look(self, i: Int, plan: Plan) -> Choice {
+    let source = self.sources[i]
+    let known = self.known(i, tables: plan.tables)
+    // The rows of a query are kept to go through them again.
+    let is_query = source.rows is .Query(_)
+    var best = if is_query && plan.places.len() > 0 {
+        Choice { look: .All, cost: source.size * 0.5, once: source.size * 3.0 }
+    } else {
+        Choice { look: .All, cost: source.size, once: 0.0 }
+    }
+    for path in self.paths[i] {
+        let access = source.access(path, known)
+        if access.equal.len() == 0 && access.more is None && access.less is None {
+            continue
+        }
+        let found = Choice { look: access.look(source.named.table), cost: source.cost(access), once: 0.0 }
+        if found.cost < best.cost {
+            best = found
+        }
+    }
+    let matches = source.matches(known)
+    if plan.places.len() > 0 && matches.len() > 0 && !source.named.join.right && !source.not_indexed {
+        let once = source.size * (if is_query { 4.0 } else { 2.0 })
+        let found = Choice { look: .Made(matches), cost: 1.0 + min(source.size, FEW) * 0.5, once }
+        if found.once + plan.rows * found.cost < best.once + plan.rows * best.cost {
+            best = found
+        }
+    }
+    best
+}
+
+/// A way to go through table `i`, the first, in the order of `terms`.
+fn Planner.sorted_look(self, i: Int, terms: List<Term>) -> Option<Choice> {
+    let source = self.sources[i]
+    let table = source.named.table
+    var best: Option<Choice> = None
+    for path in self.paths[i] {
+        let access = source.access(path, self.known(i, tables: 0))
+        let Some(backward) = access.sorts(terms, i, self.sources) else { continue }
+        access.backward = backward
+        let is_all = path.is_table && !backward && access.equal.len() == 0 && access.more is None && access.less is None
+        let look = if is_all { Look.All } else { access.look(table) }
+        let found = Choice { look, cost: source.cost(access), once: 0.0 }
+        best = match best {
+            Some(other) if other.cost <= found.cost => best,
+            _ => Some(found),
+        }
+    }
+    best
+}
+
+/// What can be looked up in a table made for that.
+fn Source.matches(self, known: List<Demand>) -> List<Match> {
+    var all = []
+    if self.rows is .Current(_) {
+        return all
+    }
+    for demand in known {
+        if let (.Equal, .One(value)) = (demand.test, demand.asked) {
+            // Without another table in it, it leaves out most rows anyway.
+            if demand.tables != 0 {
+                all.push(Match { column: demand.column, value, rule: demand.rule })
+            }
+        }
+    }
+    all
+}
+
+/// The part of `path` that has the rows for what is `known`.
+fn Source.access(self, path: Path, known: List<Demand>) -> Access {
+    let table = self.named.table
+    let of = fn(k: Int, test: fn(Test) -> Bool) {
+        known.iter().find(fn(d) { d.column == path.columns[k] && test(d.test) && table.keeps_order(d.column, path.collations[k], d.rule) })
+    }
+    var equal = []
+    while equal.len() < path.collations.len() {
+        let Some(demand) = of(equal.len(), fn(test) { test == .Equal || test == .Is }) else { break }
+        equal.push((demand.asked, demand.rule, demand.test == .Is))
+    }
+    let limit = fn(wanted: Test) {
+        if equal.len() == path.collations.len() {
+            return None
+        }
+        of(equal.len(), fn(test) { test == wanted }).and_then(fn(demand) {
+            match demand.asked {
+                .One(value) => Some(Limit { value, or_equal: demand.or_equal, rule: demand.rule }),
+                _ => None,
+            }
+        })
+    }
+    let covering = !self.named.join.right && self.named.used.iter().all(fn(column) { path.columns.contains(table.normal(column)) })
+    Access { path: path, equal: list(equal), more: limit(.More), less: limit(.Less), backward: false, covering: covering || path.is_table }
+}
+
+/// The same, or just the rowid if it is only that.
+fn Access.look(self, table: Table) -> Look {
+    if self.path.is_table && table.has_rowid {
+        if let Some((.One(code), _, false)) = self.equal.first() {
+            return .Rowid(code)
+        }
+    }
+    .Path(self)
+}
+
+/// How long it takes to go through `access`, about.
+fn Source.cost(self, access: Access) -> Float {
+    let path = access.path
+    var seeks = 1.0
+    var rows = self.size
+    for (i, (asked, _, _)) in access.equal.iter().enumerate() {
+        seeks = seeks * asked.count()
+        rows = min(rows, if i + 1 == path.unique { 1.0 } else { FEW / float(i + 1) })
+    }
+    if access.more is Some(_) {
+        rows = rows / 4.0
+    }
+    if access.less is Some(_) {
+        rows = rows / 4.0
+    }
+    let each = if access.covering { 1.0 } else { 1.0 + SEEK }
+    // One of a unique key is better than all others.
+    seeks * (SEEK + log2(self.size) * 0.1 + rows * each)
+}
+
+/// Whether going through it gives rows sorted by `terms`, and if so whether
+/// that is backward. The table is number `i` of `sources`.
+fn Access.sorts(self, terms: List<Term>, i: Int, sources: List<Source>) -> Option<Bool> {
+    let path = self.path
+    var at = 0
+    // What is the same in all rows does not matter.
+    while at < self.equal.len() && self.equal[at].0 is .One(_) {
+        at += 1
+    }
+    if at < self.equal.len() {
+        return None
+    }
+    let at_first = at
+    var backward: Option<Bool> = None
+    for term in terms {
+        let Some((source, column)) = term.code.place(sources) else { return None }
+        if source != i {
+            return None
+        }
+        if list(0..at_first).iter().any(fn(k) { path.columns[k] == column && path.collations[k] == term.how.collation }) {
+            continue
+        }
+        // Only one row of the table has all of a path.
+        if at == path.collations.len() {
+            continue
+        }
+        if path.columns[at] != column || !term.how.fits(path.collations[at], column == sources[i].named.table.columns.len()) {
+            return None
+        }
+        let turned = term.how.descending != path.descending[at]
+        if backward == Some(!turned) {
+            return None
+        }
+        backward = Some(turned)
+        at += 1
+    }
+    Some(backward.unwrap_or(false))
+}
+
+/// Whether what is in the order of `collation`, one way or the other, has
+/// the order it says.
+fn Direction.fits(self, collation: Collation, is_rowid: Bool) -> Bool {
+    is_rowid || self.collation == collation && self.nulls_first != self.descending
+}

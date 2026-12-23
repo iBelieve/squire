@@ -29,9 +29,14 @@ fn tables() -> Result<Database<Memory>, Str> {
 fn check(queries: List<(Str, Str)>) -> Result<Nil, Str> {
     let db = tables()?
     for (sql, want) in queries {
-        assert_eq((sql, outcome(db, sql)), (sql, want))
+        assert_eq((sql, unordered(sql, rows: outcome(db, sql))), (sql, unordered(sql, rows: want)))
     }
     Ok(nil)
+}
+
+/// `rows` in an order that does not depend on the plan, unless `sql` says one.
+fn unordered(sql: Str, rows: Str) -> Str {
+    if sql.contains("ORDER BY") { rows } else { rows.split("; ").sort_by(fn(row) { row }).join("; ") }
 }
 
 test "joins, and the names in them" {
