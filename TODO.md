@@ -46,6 +46,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## SQLite in Squire (`lib/sqlite`)
 
 - Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
 - `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
 - Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
 - Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
@@ -86,6 +87,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Hold the prelude to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
+- Keep functions that only tests use apart from the program's own. They are part of the component's code now.
+- Add `example` lines, and count one as the test that an export needs.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.

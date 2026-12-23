@@ -98,21 +98,7 @@ fn Parser.any_statement(self) -> Result<Statement, Str> {
         .Word("UPDATE") => Ok(.Update(self.update()?)),
         .Word("DELETE") => Ok(.Delete(self.delete()?)),
         .Word("CREATE") => self.create(),
-        .Word("DROP") => {
-            let table = self.word("TABLE")
-            if !table {
-                self.expect_word("INDEX")?
-            }
-            let if_exists = self.word("IF")
-            if if_exists {
-                self.expect_word("EXISTS")?
-            }
-            let (database, name) = self.qualified()?
-            if if_exists && !same_name(database, "main") {
-                return Ok(.Drop { table, name: None, if_exists })
-            }
-            Ok(.Drop { table, name: Some(in_main(database, name)?), if_exists })
-        }
+        .Word("DROP") => self.drop(),
         .Word("BEGIN") => {
             // When it locks the database does not matter: there is only one
             // program with it.
@@ -141,6 +127,22 @@ fn Parser.any_statement(self) -> Result<Statement, Str> {
             self.wrong()
         }
     }
+}
+
+fn Parser.drop(self) -> Result<Statement, Str> {
+    let table = self.word("TABLE")
+    if !table {
+        self.expect_word("INDEX")?
+    }
+    let if_exists = self.word("IF")
+    if if_exists {
+        self.expect_word("EXISTS")?
+    }
+    let (database, name) = self.qualified()?
+    if if_exists && !same_name(database, "main") {
+        return Ok(.Drop { table, name: None, if_exists })
+    }
+    Ok(.Drop { table, name: Some(in_main(database, name)?), if_exists })
 }
 
 /// Read TRANSACTION, which means nothing, and a name after it.
@@ -177,23 +179,7 @@ fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
         self.expect_word("VALUES")?
         .Default
     } else if self.word("VALUES") {
-        var all: List<List<Expr>> = []
-        while true {
-            self.expect_sign("(")?
-            let row = self.list()?
-            if row.len() == 0 {
-                self.at -= 1
-                return self.wrong()
-            }
-            if all.len() > 0 && row.len() != all[0].len() {
-                return Err("all VALUES must have the same number of terms")
-            }
-            all.push(row)
-            if !self.sign(",") {
-                break
-            }
-        }
-        .Values(all)
+        .Values(self.values()?)
     } else {
         let select = self.select()?
         // SQLite takes this for a join.
@@ -212,6 +198,26 @@ fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
     }
     self.no_returning()?
     Ok(Insert { table, alias, conflict, columns, rows, upserts })
+}
+
+/// Read the rows after VALUES.
+fn Parser.values(self) -> Result<List<List<Expr>>, Str> {
+    var all: List<List<Expr>> = []
+    while true {
+        self.expect_sign("(")?
+        let row = self.list()?
+        if row.len() == 0 {
+            self.at -= 1
+            return self.wrong()
+        }
+        if all.len() > 0 && row.len() != all[0].len() {
+            return Err("all VALUES must have the same number of terms")
+        }
+        all.push(row)
+        if !self.sign(",") {
+            return Ok(all)
+        }
+    }
 }
 
 fn Parser.no_returning(self) -> Result<Nil, Str> {

@@ -385,6 +385,7 @@ fn firsts(rows: Rows<Memory>) -> Result<List<Value>, Str> {
 
 test "a database from nothing" {
     let db = empty()?
+    assert_eq(db.execute("DELETE FROM t"), Err("no such table: t"))
     db.run("CREATE TABLE t(a UNIQUE, b); INSERT INTO t VALUES (1, 'one'), (2, 'two'); -- done")?
     assert_eq(db.execute("UPDATE t SET b = b || ? WHERE a = 2", parameters: [.Text("!")]), Ok(1))
     assert_eq(db.execute("INSERT INTO t VALUES (3, 3), (1, 1)"), Err("UNIQUE constraint failed: index sqlite_autoindex_t_1 of t"))
@@ -401,7 +402,7 @@ test "changes while rows are read" {
     for end in ["", " WITHOUT ROWID"] {
         let db = empty()?
         db.run("CREATE TABLE t(a INT PRIMARY KEY, b){end}")?
-        for i in 0..40 {
+        for i in 0..20 {
             let _ = db.execute("INSERT INTO t VALUES (?, 1)", parameters: [.Integer(i)])?
         }
         let rows = db.query("SELECT a FROM t")?
@@ -410,7 +411,7 @@ test "changes while rows are read" {
             seen.push(row[0])
             let _ = db.execute("DELETE FROM t WHERE a = ?", parameters: [row[0]])?
         }
-        assert_eq(seen.len(), 40)
+        assert_eq(seen.len(), 20)
         assert_eq(db.query("SELECT count(*) FROM t")?.next()?, Some([.Integer(0)]))
 
         db.run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")?

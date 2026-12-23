@@ -629,6 +629,22 @@ pub fn rowid_of(value: Value) -> Result<Int, Str> {
     }
 }
 
+/// The values and the rowid of a row after the change. `row` is the row
+/// before it, which has the values and the rowid `old`.
+fn Setter.change(self, row: Row, old: Old) -> Result<(List<Value>, Int), Str> {
+    var values = list(old.values)
+    var rowid = old.rowid
+    for (column, code) in self.sets {
+        let value = code.of(row)?
+        if column == values.len() {
+            rowid = rowid_of(value)?
+        } else {
+            values[column] = value
+        }
+    }
+    Ok((values, rowid))
+}
+
 /// Change the row `id` as `setter` says, unless it is gone. `other` is the
 /// row that an INSERT could not add.
 pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Conflict>, other: List<Value>) -> Result<Nil, Str> {
@@ -641,16 +657,8 @@ pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Confli
             return Ok(nil)
         }
     }
-    var values = list(old.values)
-    var rowid = old.rowid
-    for (column, code) in setter.sets {
-        let value = code.of(before)?
-        if column == values.len() {
-            rowid = rowid_of(value)?
-        } else {
-            values[column] = value
-        }
-    }
+    let (changed, rowid) = setter.change(before, old)?
+    var values = list(changed)
     if let Some(i) = self.table.rowid_column {
         values[i] = .Integer(rowid)
     }
@@ -661,26 +669,26 @@ pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Confli
         return Ok(nil)
     }
     for keeper in self.keepers {
-        let was = keeper.entry(before)?
-        let becomes = keeper.entry(row)?
-        if was == becomes {
-            continue
-        }
-        if let Some(entry) = was {
-            keeper.remove_entry(entry)?
-        }
-        if let Some(entry) = becomes {
-            keeper.add_entry(entry, self.format)?
-        }
+        keeper.change(old: before, new: row, self.format)?
     }
-    let place = self.tree.find(id)?
-    if place.is_at(self.tree.find(new_id)?) {
-        self.tree.replace(place, rowid, self.payload(new)?)?
-    } else {
-        self.tree.remove(place, id)?
-        self.tree.insert(self.tree.find(new_id)?, rowid, self.payload(new)?)?
-    }
+    self.tree.put(old: id, new: new_id, rowid, self.payload(new)?)?
     self.changes += 1
+    Ok(nil)
+}
+
+/// Have the entry of `new`, which was `old`.
+fn Keeper<F>.change(self, old: Row, new: Row, format: Int) -> Result<Nil, Str> {
+    let was = self.entry(old)?
+    let becomes = self.entry(new)?
+    if was == becomes {
+        return Ok(nil)
+    }
+    if let Some(entry) = was {
+        self.remove_entry(entry)?
+    }
+    if let Some(entry) = becomes {
+        self.add_entry(entry, format)?
+    }
     Ok(nil)
 }
 

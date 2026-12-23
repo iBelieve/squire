@@ -131,7 +131,11 @@ pub fn create_index<F: File>(pages: Pages<F>, read: Index, name: Str, unless_exi
     count_change(pages)?
 
     // The table as it is now has the index, with nothing in it.
-    let table = find_table(things(pages)?, on.name, format)?
+    fill_index(pages, find_table(things(pages)?, on.name, format)?, root, given)
+}
+
+/// Add an entry for each row of `table` to its index with the root `root`.
+fn fill_index<F: File>(pages: Pages<F>, table: Table, root: Int, given: Given) -> Result<Nil, Str> {
     let target = Target(pages, table, given)?
     let Some(i) = list(0..table.indexes.len()).iter().find(fn(i) { table.indexes[i].root == root }) else {
         return Err("the index is not there")
@@ -163,11 +167,17 @@ fn forget_in<F: File>(pages: Pages<F>, all: List<Thing>, name: Str, place: Int, 
     Ok(nil)
 }
 
-/// Remove the tree with the root `root`, of a table or an index.
-fn remove_tree<F: File>(pages: Pages<F>, root: Int, table: Bool) -> Result<Nil, Str> {
-    // How it is in order does not matter to remove it.
-    let order = if table { None } else { Some(Order { collations: [], descending: [] }) }
-    Tree { pages: pages, root: root, order: order }.remove_all()
+/// Remove `thing` from the list of all there is, and its rows or entries.
+fn remove_thing<F: File>(pages: Pages<F>, thing: Thing) -> Result<Nil, Str> {
+    if thing.root > 0 {
+        let is_rows = thing.kind == "table" && pages.page(thing.root)?.table
+        // How it is in order does not matter to remove it.
+        let order = if is_rows { None } else { Some(Order { collations: [], descending: [] }) }
+        Tree { pages, root: thing.root, order }.remove_all()?
+    }
+    let tree = list_of(pages)
+    let id = Wanted.Rowid(thing.rowid)
+    tree.remove(tree.find(id)?, id)
 }
 
 /// Whether the table `thing` counts its rowids, also if this can't read it.
@@ -178,9 +188,9 @@ fn is_counted(all: List<Thing>, thing: Thing) -> Bool {
     }
 }
 
-/// Remove the table or index `name`.
-pub fn drop_thing<F: File>(pages: Pages<F>, table: Bool, name: Str, if_exists: Bool) -> Result<Nil, Str> {
-    let all = things(pages)?
+/// The table or index `name` of `all`, to remove it. None if it is not there
+/// and need not be.
+fn to_drop(all: List<Thing>, table: Bool, name: Str, if_exists: Bool) -> Result<Option<Thing>, Str> {
     let kind = if table { "table" } else { "index" }
     let Some(found) = all.iter().find(fn(t) { t.kind == kind && same_name(t.name, name) }) else {
         if table && all.iter().any(fn(t) { t.kind == "view" && same_name(t.name, name) }) {
@@ -189,7 +199,7 @@ pub fn drop_thing<F: File>(pages: Pages<F>, table: Bool, name: Str, if_exists: B
         return if table && is_schema(name) {
             Err("table {name} may not be dropped")
         } else if if_exists {
-            Ok(nil)
+            Ok(None)
         } else {
             Err("no such {kind}: {name}")
         }
@@ -200,18 +210,17 @@ pub fn drop_thing<F: File>(pages: Pages<F>, table: Bool, name: Str, if_exists: B
     if !table && found.sql is None {
         return Err("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
     }
-    let tree = list_of(pages)
+    Ok(Some(found))
+}
+
+/// Remove the table or index `name`.
+pub fn drop_thing<F: File>(pages: Pages<F>, table: Bool, name: Str, if_exists: Bool) -> Result<Nil, Str> {
+    let all = things(pages)?
+    let Some(found) = to_drop(all, table, name, if_exists)? else { return Ok(nil) }
     for thing in all {
-        let goes = if table { same_name(thing.table, found.name) } else { thing.rowid == found.rowid }
-        if !goes {
-            continue
+        if thing.rowid == found.rowid || table && same_name(thing.table, found.name) {
+            remove_thing(pages, thing)?
         }
-        if thing.root > 0 {
-            let is_rows = thing.kind == "table" && pages.page(thing.root)?.table
-            remove_tree(pages, thing.root, is_rows)?
-        }
-        let id = Wanted.Rowid(thing.rowid)
-        tree.remove(tree.find(id)?, id)?
     }
     if table && is_counted(all, found) {
         forget_in(pages, all, SEQUENCE, 0, found.name)?

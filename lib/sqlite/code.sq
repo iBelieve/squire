@@ -123,41 +123,15 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
         }
         .Between { of, low, high, low_rule, high_rule } => {
             let value = of.of(row)?
-            let above = compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true()
-            let below = compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true()
-            Ok(match (above, below) {
-                (Some(false), _) | (_, Some(false)) => truth(false),
-                (Some(_), Some(_)) => truth(true),
-                _ => .Null,
-            })
+            Ok(both(
+                compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true(),
+                compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true(),
+            ))
         }
         .In { of, items, rule } => is_in(of.of(row)?, items, rule, row),
         .Truth { of, wanted, negated } => Ok(truth((of.of(row)?.is_true() == Some(wanted)) != negated)),
-        .Case { base, arms, other } => {
-            let value = match base {
-                Some(code) => Some(code.of(row)?),
-                None => None,
-            }
-            for arm in arms {
-                let fits = match value {
-                    Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
-                    None => arm.test.holds(row, false)?,
-                }
-                if fits {
-                    return arm.then.of(row)
-                }
-            }
-            other.of(row)
-        }
-        .Coalesce(codes) => {
-            for code in codes {
-                let value = code.of(row)?
-                if !value.is_null() {
-                    return Ok(value)
-                }
-            }
-            Ok(.Null)
-        }
+        .Case { base, arms, other } => fitting(base, arms, other: other, row),
+        .Coalesce(codes) => first_there(codes, row),
         .Cast { of, affinity } => of.of(row)?.cast(affinity),
         .Call { function, arguments, collation } => {
             var values = []
@@ -167,6 +141,46 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
             function.call(values, collation)
         }
     }
+}
+
+/// Whether `a` and `b` are true.
+fn both(a: Option<Bool>, b: Option<Bool>) -> Value symmetric(a, b) {
+    if a == Some(false) || b == Some(false) {
+        truth(false)
+    } else if a == None || b == None {
+        .Null
+    } else {
+        truth(true)
+    }
+}
+
+/// What a CASE gives.
+fn fitting(base: Option<Code>, arms: List<Arm>, other: Code, row: Row) -> Result<Value, Str> {
+    let value = match base {
+        Some(code) => Some(code.of(row)?),
+        None => None,
+    }
+    for arm in arms {
+        let fits = match value {
+            Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
+            None => arm.test.holds(row, false)?,
+        }
+        if fits {
+            return arm.then.of(row)
+        }
+    }
+    other.of(row)
+}
+
+/// The first of `codes` that is not NULL.
+fn first_there(codes: List<Code>, row: Row) -> Result<Value, Str> {
+    for code in codes {
+        let value = code.of(row)?
+        if !value.is_null() {
+            return Ok(value)
+        }
+    }
+    Ok(.Null)
 }
 
 /// Whether the expression is true for `row`, or `unknown` if it is NULL. As

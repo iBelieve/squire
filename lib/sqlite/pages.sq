@@ -5,7 +5,7 @@
 // to the journal (journal.sq). In a transaction there can be savepoints,
 // which say how to take back what changed since them.
 use @/btree/Page
-use @/file/{File, Queue, damaged, read_all}
+use @/file/{File, Memory, Queue, damaged, read_all}
 use @/journal/{Journal, recover}
 use @/value/same_name
 
@@ -522,4 +522,58 @@ pub fn Pages<F>.find_save(self, name: Str) -> Option<Int> {
         i -= 1
     }
     None
+}
+
+/// The header of a database with `count` pages of 512 bytes.
+pub fn header_of(count: Int) -> Header {
+    Header {
+        page_size: 512,
+        changes: 1,
+        pages: u32(count),
+        schema_format: 4,
+        pages_valid_for: 1,
+        ..new_header()
+    }
+}
+
+test "a file with a write-ahead log may have changed" {
+    for (version, sure) in [(u8(1), true), (u8(2), false)] {
+        var data = bytes(512)
+        let header = Header { read_version: version, ..header_of(1) }
+        header.write_to(data, 0)
+        assert_eq(Pages.open(file: Memory(data), journal: Memory(bytes(0)))?.is_current()?, sure)
+    }
+}
+
+/// Why a database with this header and `size` bytes cannot be opened.
+fn refused(header: Header, size: Int) -> Str {
+    var data = bytes(size)
+    header.write_to(data, 0)
+    match Pages.open(file: Memory(data), journal: Memory(bytes(0))) {
+        Ok(_) => "",
+        Err(why) => why,
+    }
+}
+
+test "what is no database, or none that this can read" {
+    let header = header_of(1)
+    let damaged = "the database is damaged:"
+    for (wrong, why) in [
+        (header, ""),
+        // What the header has for the count of pages is of an older change.
+        (Header { pages: 7, pages_valid_for: 0, ..header }, ""),
+        (Header { magic: bytes("SQLite format 2\0"), ..header }, "this is not an SQLite database"),
+        (Header { page_size: 0, ..header }, "{damaged} its pages cannot be of 0 bytes"),
+        (Header { page_size: 1000, ..header }, "{damaged} its pages cannot be of 1000 bytes"),
+        (Header { reserved: 40, ..header }, "{damaged} its pages have only 472 bytes to use"),
+        (Header { read_version: 3, ..header }, "the database is of a newer kind than this can read"),
+        (Header { schema_format: 5, ..header }, "the database is of a newer kind than this can read"),
+        (Header { encoding: 2, ..header }, "the database has its text in UTF-16, which this cannot read"),
+        (Header { pages: 2, ..header }, "{damaged} it should have 2 pages, and the file has 1"),
+        (Header { page_size: 1, pages: 0, ..header }, "{damaged} it should have 0 pages, and the file has 0"),
+    ] {
+        assert_eq(refused(wrong, 512), why)
+    }
+    assert_eq(Pages.open(file: Memory(bytes(99)), journal: Memory(bytes(0))) is Err(_), true)
+    assert_eq(Pages.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?.count, 0)
 }

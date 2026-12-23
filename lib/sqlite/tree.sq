@@ -261,28 +261,34 @@ pub fn Tree<F>.remove(self, found: Found, wanted: Wanted) -> Result<Nil, Str> {
         return self.take_out(found, page)
     }
     // The entry before it is in a leaf, and takes its place.
-    var path = list(found.path)
-    var number = page.child(place.i)?
-    while true {
-        let below = tree_page(self.pages, number, false)?
-        path.push(Place { number, i: if below.leaf { below.count - 1 } else { below.count } })
-        if below.leaf {
-            break
-        }
-        if path.len() > MAX_DEPTH {
-            return damaged("an index's pages go in a circle")
-        }
-        number = below.last
-    }
-    let leaf = self.writable(number)?
+    let path = self.path_before(found.path, page.child(place.i)?)?
+    let leaf = self.writable(path[path.len() - 1].number)?
     if leaf.count == 0 {
         return damaged("a page of an index is empty")
     }
     let before = leaf.cell(i: leaf.count - 1, usable: self.pages.usable)?
-    self.take_out(Found { path, exact: true }, leaf)?
+    self.take_out(Found { path: list(path), exact: true }, leaf)?
     // That may have moved it.
     self.replace_cell(self.find(wanted)?, before)?
     self.release_chain(cell, at: 4)
+}
+
+/// Where the last entry below `child` is, a page of an index that comes after
+/// `path`.
+fn Tree<F>.path_before(self, path: List<Place>, child: Int) -> Result<List<Place>, Str> {
+    var all = list(path)
+    var number = child
+    while true {
+        let below = tree_page(self.pages, number, false)?
+        all.push(Place { number, i: if below.leaf { below.count - 1 } else { below.count } })
+        if below.leaf {
+            return Ok(all)
+        }
+        if all.len() > MAX_DEPTH {
+            return damaged("an index's pages go in a circle")
+        }
+        number = below.last
+    }
 }
 
 /// Take the last cell of `found` out of its page, `page`, a leaf.
@@ -312,6 +318,16 @@ pub fn Tree<F>.replace(self, found: Found, rowid: Int, payload: Bytes) -> Result
         self.replace_cell(found, cell)?
     }
     self.release_chain(old, at: start)
+}
+
+/// Put a row where that of `new` belongs, in place of the one of `old`.
+pub fn Tree<F>.put(self, old: Wanted, new: Wanted, rowid: Int, payload: Bytes) -> Result<Nil, Str> {
+    let place = self.find(old)?
+    if place.is_at(self.find(new)?) {
+        return self.replace(place, rowid, payload)
+    }
+    self.remove(place, old)?
+    self.insert(self.find(new)?, rowid, payload)
 }
 
 /// Put the leaf's cell `cell` in the place of the entry that was found.
@@ -411,19 +427,35 @@ fn Tree<F>.share(self, place: Place, page: Page, cells: List<Bytes>, last: Int) 
         numbers.push(number)
     }
 
+    var before = []
+    for i in 0..from {
+        before.push(parent.cell(i, usable)?)
+    }
+    let (filled, final) = self.fill_pages(numbers, page, all, after, before)?
+    var above_all = list(filled)
+    if to == parent.count {
+        return Ok((above_all, final))
+    }
+    for i in to..parent.count {
+        let cell = parent.cell(i, usable)?
+        above_all.push(if i == to { above(final, cell[4..cell.len()]) } else { cell })
+    }
+    Ok((above_all, parent.last))
+}
+
+/// Put `all` on pages like `page`: those of `there`, or more or fewer.
+/// `after` is the child after the last. Adds what the page above has then to
+/// `above_all`, but for the last page, whose number it gives.
+fn Tree<F>.fill_pages(self, there: List<Int>, page: Page, all: List<Bytes>, after: Int, own above_all: List<Bytes>) -> Result<(List<Bytes>, Int), Str> {
+    let usable = self.pages.usable
     let sizes = all.iter().map(size_of).to_list()
     let ends = ends_of(sizes, most: usable - if page.leaf { 8 } else { 12 }, between: !(page.table && page.leaf))
-    numbers = numbers.sort()
+    var numbers = there.sort()
     while numbers.len() > ends.len() {
         self.pages.release(numbers.pop())?
     }
     while numbers.len() < ends.len() {
         numbers.push(self.pages.allocate()?.number)
-    }
-
-    var above_all = []
-    for i in 0..from {
-        above_all.push(parent.cell(i, usable)?)
     }
     var start = 0
     for (i, end) in ends.iter().enumerate() {
@@ -450,15 +482,7 @@ fn Tree<F>.share(self, place: Place, page: Page, cells: List<Bytes>, last: Int) 
             start = end + 1
         }
     }
-    let final = numbers[ends.len() - 1]
-    if to == parent.count {
-        return Ok((above_all, final))
-    }
-    for i in to..parent.count {
-        let cell = parent.cell(i, usable)?
-        above_all.push(if i == to { above(final, cell[4..cell.len()]) } else { cell })
-    }
-    Ok((above_all, parent.last))
+    Ok((above_all, numbers[ends.len() - 1]))
 }
 
 /// Where to split cells of these sizes into pages that have at most `most`
