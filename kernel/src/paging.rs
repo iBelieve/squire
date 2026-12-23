@@ -147,6 +147,8 @@ pub enum MapError {
     /// The block at this address would have to be split, but a table or
     /// something else in use while it is briefly unmapped lies in it.
     SplitInUse(usize),
+    /// Only part of the block at this address would be unmapped.
+    PartOfBlock(usize),
 }
 
 impl fmt::Display for MapError {
@@ -159,12 +161,13 @@ impl fmt::Display for MapError {
             MapError::NotMapped(va) => write!(f, "{va:#x} is not mapped"),
             MapError::KindChange(va) => write!(f, "{va:#x} would change its memory kind"),
             MapError::SplitInUse(va) => write!(f, "the block at {va:#x} is in use and cannot be split"),
+            MapError::PartOfBlock(va) => write!(f, "only part of the block at {va:#x} would be unmapped"),
         }
     }
 }
 
-/// TLB maintenance for [`AddressSpace::protect`]. The kernel's drops the
-/// CPU's TLB entries; tests can count calls.
+/// TLB maintenance for [`AddressSpace::protect`] and [`AddressSpace::unmap`].
+/// The kernel's drops the CPU's TLB entries; tests can count calls.
 pub trait Tlb {
     /// A descriptor translating `va` changed, or went away: no TLB entry
     /// from before may be used after this returns.
@@ -346,6 +349,55 @@ impl<A: TableAllocator> AddressSpace<A> {
             // Permissions only: no break-before-make needed.
             // SAFETY: as above.
             unsafe { *entry = leaf_descriptor(pa, level, perms) };
+            tlb.invalidate(va);
+            return Ok(size);
+        }
+        unreachable!("level 3 entries are always leaves")
+    }
+
+    /// Unmap the `len` bytes mapped at `va`. The whole range must be mapped,
+    /// and in blocks and pages that lie in it: none is split. On an error,
+    /// the part of the range before it is unmapped. The tables stay, for the
+    /// next mapping there.
+    ///
+    /// `tlb` hears of every descriptor that went away. Until this returns,
+    /// what the range mapped to may still be read and written through it.
+    pub fn unmap(&mut self, va: usize, len: usize, tlb: &mut impl Tlb) -> Result<(), MapError> {
+        if !(va | len).is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
+        if end > 1 << VA_BITS {
+            return Err(MapError::OutOfRange);
+        }
+        let mut va = va;
+        while va < end {
+            va += self.unmap_one(va, end, tlb)?;
+        }
+        Ok(())
+    }
+
+    /// Unmap the leaf that starts at `va` and ends by `end`. Returns its
+    /// size.
+    fn unmap_one(&mut self, va: usize, end: usize, tlb: &mut impl Tlb) -> Result<usize, MapError> {
+        let mut table = self.root;
+        for level in 1..=3 {
+            let entry = self.entry(table, va, level);
+            // SAFETY: `entry` points into a live table owned by this tree.
+            let desc = unsafe { *entry };
+            if desc & VALID == 0 {
+                return Err(MapError::NotMapped(va));
+            }
+            if level < 3 && desc & TABLE_OR_PAGE != 0 {
+                table = (desc & ADDRESS_MASK) as usize;
+                continue;
+            }
+            let size = entry_size(level);
+            if !va.is_multiple_of(size) || end - va < size {
+                return Err(MapError::PartOfBlock(va & !(size - 1)));
+            }
+            // SAFETY: as above.
+            unsafe { *entry = 0 };
             tlb.invalidate(va);
             return Ok(size);
         }
@@ -691,6 +743,61 @@ mod tests {
             s.protect(GIB + 1, PAGE_SIZE, Permissions::CODE, &mut tlb),
             Err(MapError::Unaligned)
         );
+    }
+
+    #[test]
+    fn unmap_undoes_map_and_keeps_the_tables() {
+        let mut s = space();
+        let va = GIB + 2 * MIB;
+        s.map(va, 0x8000_1000, 3 * PAGE_SIZE, Permissions::DATA).unwrap();
+        let tables = s.alloc.0.len();
+        let mut tlb = Recorder::default();
+        s.unmap(va + PAGE_SIZE, 2 * PAGE_SIZE, &mut tlb).unwrap();
+        assert_eq!(tlb.invalidated, [va + PAGE_SIZE, va + 2 * PAGE_SIZE]);
+        assert_eq!(s.translate(va), Some((0x8000_1000, Permissions::DATA)));
+        assert_eq!(s.translate(va + PAGE_SIZE), None);
+        assert_eq!(s.translate(va + 2 * PAGE_SIZE), None);
+        // The pages can be mapped again, to other memory, with no new table.
+        s.map(va + PAGE_SIZE, 0x9000_0000, 2 * PAGE_SIZE, Permissions::READ_ONLY)
+            .unwrap();
+        assert_eq!(s.alloc.0.len(), tables);
+        assert_eq!(
+            s.translate(va + PAGE_SIZE + 8),
+            Some((0x9000_0008, Permissions::READ_ONLY))
+        );
+    }
+
+    #[test]
+    fn unmap_refuses_what_it_cannot_do() {
+        let mut s = space();
+        let mut tlb = Recorder::default();
+        s.map(2 * MIB, 2 * MIB, 2 * MIB + PAGE_SIZE, Permissions::DATA)
+            .unwrap();
+        assert_eq!(
+            s.unmap(2 * MIB, PAGE_SIZE, &mut tlb),
+            Err(MapError::PartOfBlock(2 * MIB))
+        );
+        assert_eq!(
+            s.unmap(3 * MIB, MIB, &mut tlb),
+            Err(MapError::PartOfBlock(2 * MIB))
+        );
+        assert_eq!(
+            s.unmap(2 * MIB + 1, PAGE_SIZE, &mut tlb),
+            Err(MapError::Unaligned)
+        );
+        assert_eq!(
+            s.unmap(1 << VA_BITS, PAGE_SIZE, &mut tlb),
+            Err(MapError::OutOfRange)
+        );
+        assert!(tlb.invalidated.is_empty());
+        // The block goes whole, then the page, and nothing is left.
+        assert_eq!(
+            s.unmap(2 * MIB, 2 * MIB + 2 * PAGE_SIZE, &mut tlb),
+            Err(MapError::NotMapped(4 * MIB + PAGE_SIZE))
+        );
+        assert_eq!(tlb.invalidated, [2 * MIB, 4 * MIB]);
+        assert_eq!(s.translate(2 * MIB), None);
+        assert_eq!(s.translate(4 * MIB), None);
     }
 
     #[test]

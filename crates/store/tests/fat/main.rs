@@ -117,22 +117,26 @@ impl Tools {
         command
     }
 
-    /// What `fsck.fat` with `flag` says of `disk`, and the disk after that.
-    fn fsck(&self, disk: &[u8], flag: &str) -> (i32, String, Vec<u8>) {
+    /// How `fsck.fat` with `flag` exits, and what it says, on `disk`: a copy
+    /// of it in the file `check.img`.
+    fn fsck(&self, disk: &[u8], flag: &str) -> (i32, String) {
         let path = self.dir.join("check.img");
         write_sparse(&path, disk);
         let out = Command::new(&self.fsck).arg(flag).arg(&path).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        (
-            out.status.code().unwrap(),
-            said.into_owned(),
-            fs::read(&path).unwrap(),
-        )
+        (out.status.code().unwrap(), said.into_owned())
+    }
+
+    /// `disk` after `fsck.fat -a` repaired it.
+    fn repaired(&self, disk: &[u8], what: &str) -> Vec<u8> {
+        let (code, said) = self.fsck(disk, "-a");
+        assert!(code <= 1, "{what}: {said}");
+        fs::read(self.dir.join("check.img")).unwrap()
     }
 
     /// How many bytes are free on `disk`, by `fsck.fat`'s count.
     fn free(&self, disk: &[u8], what: &str) -> u64 {
-        let (_, said, _) = self.fsck(disk, "-n");
+        let (_, said) = self.fsck(disk, "-n");
         // "check.img: 12 files, 345/6789 clusters"
         let mut lines = said.lines().filter_map(|line| line.strip_suffix(" clusters"));
         let counts = lines
@@ -146,7 +150,7 @@ impl Tools {
 
     /// Fail unless `fsck.fat` finds nothing wrong with `disk`.
     fn check(&self, disk: &[u8], what: &str) {
-        let (code, said, _) = self.fsck(disk, "-n");
+        let (code, said) = self.fsck(disk, "-n");
         assert_eq!(code, 0, "{what}: fsck.fat found problems:\n{said}");
     }
 }

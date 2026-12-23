@@ -511,7 +511,7 @@ fn it_does_not_write_to_what_is_not_in_order() {
     for (kind, at) in [(&FAT12, 37), (&FAT16, 37), (&FAT32, 65), (&FAT16, 1027)] {
         let mut disk = tools.empty(kind).to_vec();
         disk[at] ^= if at < 512 { 1 } else { 0x80 };
-        let (_, said, _) = tools.fsck(&disk, "-n");
+        let (_, said) = tools.fsck(&disk, "-n");
         assert!(said.contains("Dirty bit is set"), "{}: {said}", kind.name);
         let mut machine = Machine::on(&Arc::new(disk));
         let result = run(&mut machine, &["change", "save|/a|0|0"], kind.name);
@@ -535,7 +535,8 @@ fn torn(disk: &mut [u8], ops: &[Op], rng: &mut Rng) {
 }
 
 /// Cut some changes short after each flush, `times` times, with any of the
-/// sectors after it written: there is what was there before the change, or after it.
+/// sectors after it written: there is what was there before the change, or
+/// after it.
 fn crash(test: &str, kind: &Kind, lines: &[String], times: usize) {
     crash_after(test, kind, lines, 0, times);
 }
@@ -548,28 +549,44 @@ fn crash_after(test: &str, kind: &Kind, lines: &[String], first: usize, times: u
     let machine = change(&empty, lines, kind.name);
     // How long the log was after each change.
     let done: Vec<usize> = machine.lines.iter().map(|(_, at)| *at).collect();
-    let mut rng = Rng(77);
-    let mut disk = empty.to_vec();
-    let mut from = 0;
-    while from < machine.log.len() {
-        let flush = machine.log[from..].iter().position(|op| matches!(op, Op::Flush));
-        let end = from + flush.expect("a flush at the end");
-        let now = done.iter().filter(|&&at| at <= from).count();
-        let what = format!("{}, a crash at {from} in {}", kind.name, lines[now]);
-        for _ in 0..if now < first { 0 } else { times } {
-            let mut torn_disk = disk.clone();
-            torn(&mut torn_disk, &machine.log[from..end], &mut rng);
-            tools.check_crashed(torn_disk, &states[now], &states[now + 1], &lines[now], &what);
-        }
-        for op in &machine.log[from..end] {
-            if let Op::Write(sector, data) = op {
-                let at = *sector as usize * SECTOR;
-                disk[at..at + data.len()].copy_from_slice(data);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Each thread goes through the whole log, and checks its share.
+    let share = |thread: usize| {
+        let tools = fat_tools(&format!("{test}-{thread}")).unwrap();
+        let mut disk = empty.to_vec();
+        let mut from = 0;
+        let mut crashes = 0;
+        while from < machine.log.len() {
+            let flush = machine.log[from..].iter().position(|op| matches!(op, Op::Flush));
+            let end = from + flush.expect("a flush at the end");
+            let now = done.iter().filter(|&&at| at <= from).count();
+            let what = format!("{}, a crash at {from} in {}", kind.name, lines[now]);
+            for _ in 0..if now < first { 0 } else { times } {
+                crashes += 1;
+                if crashes % threads != thread {
+                    continue;
+                }
+                let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(crashes as u64));
+                let mut torn_disk = disk.clone();
+                torn(&mut torn_disk, &machine.log[from..end], &mut rng);
+                tools.check_crashed(torn_disk, &states[now], &states[now + 1], &lines[now], &what);
             }
+            for op in &machine.log[from..end] {
+                if let Op::Write(sector, data) = op {
+                    let at = *sector as usize * SECTOR;
+                    disk[at..at + data.len()].copy_from_slice(data);
+                }
+            }
+            from = end + 1;
         }
-        from = end + 1;
-    }
-    assert!(disk == *machine.data);
+        assert!(disk == *machine.data);
+    };
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let share = &share;
+            scope.spawn(move || share(thread));
+        }
+    });
 }
 
 impl Tools {
@@ -591,8 +608,7 @@ impl Tools {
         // What there is to repair is no harm to any file, unless one has two
         // names.
         if !both {
-            let (code, said, repaired) = self.fsck(&disk, "-a");
-            assert!(code <= 1, "{what}: {said}");
+            let repaired = self.repaired(&disk, what);
             self.check(&repaired, what);
             let mut left = walk(&Arc::new(repaired), what);
             // Clusters that nothing uses become files.
@@ -608,7 +624,7 @@ impl Tools {
             assert!(!both || result.is_err(), "{what}");
         } else {
             assert_eq!(result, Ok(()), "{what}");
-            let (_, _, repaired) = self.fsck(&machine.data, "-a");
+            let repaired = self.repaired(&machine.data, what);
             let left = walk(&Arc::new(repaired), what);
             assert!(found.iter().all(|line| left.contains(line)), "{what}");
         }

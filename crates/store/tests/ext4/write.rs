@@ -2,7 +2,7 @@
 //! reader has to find all of it, and a crash at any moment has to leave all
 //! changes of a commit, or none.
 
-use crate::common::{Judges, bytes, judges, sum};
+use crate::common::{Judges, bytes, judges, sum, write_sparse};
 use crate::machine::crashes;
 use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
@@ -14,21 +14,21 @@ use std::sync::Arc;
 
 /// What a disk should have on it.
 #[derive(Clone)]
-struct Model {
+pub struct Model {
     /// What each path is: `files`' key of it, or none if it is a folder.
-    names: BTreeMap<String, Option<usize>>,
-    files: BTreeMap<usize, Node>,
+    pub names: BTreeMap<String, Option<usize>>,
+    pub files: BTreeMap<usize, Node>,
     /// The folders, by path; the root's is "".
-    folders: BTreeMap<String, Node>,
+    pub folders: BTreeMap<String, Node>,
     next: usize,
     now: u64,
 }
 
 /// A file's contents, or none of a folder, and what else is known of it.
 #[derive(Clone, Default)]
-struct Node {
+pub struct Node {
     data: Arc<Vec<u8>>,
-    modified: u64,
+    pub modified: u64,
     attributes: BTreeMap<String, String>,
 }
 
@@ -183,7 +183,7 @@ impl Model {
     }
 
     /// What `walk` should give.
-    fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         let mut sums = BTreeMap::new();
         for (id, node) in &self.files {
             sums.insert(id, sum(&node.data));
@@ -233,13 +233,13 @@ impl Model {
 }
 
 /// Changes picked at random, and what they should make of a disk.
-struct Script {
-    rng: Rng,
-    model: Model,
+pub struct Script {
+    pub rng: Rng,
+    pub model: Model,
     /// The changes, a commit after each batch of them.
-    lines: Vec<String>,
+    pub lines: Vec<String>,
     /// What is on the disk at the start, and after each commit.
-    states: Vec<Model>,
+    pub states: Vec<Model>,
     /// The most bytes that one file's attributes take.
     attributes: usize,
     /// The first time that changes have.
@@ -247,7 +247,7 @@ struct Script {
 }
 
 impl Script {
-    fn new(seed: u64, disk: &DiskKind) -> Script {
+    pub fn new(seed: u64, disk: &DiskKind) -> Script {
         Script {
             rng: Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1)),
             model: Model::new(),
@@ -430,11 +430,33 @@ impl Script {
     }
 
     /// Up to `most` changes, and a commit; or changes that come to nothing.
-    fn batch(&mut self, most: usize) {
+    pub fn batch(&mut self, most: usize) {
+        let before = self.model.clone();
+        self.changes(most);
+        let ends = self.rng.below(8);
+        if ends == 0 {
+            self.lines.push("abort".into());
+            self.model = before;
+        } else if ends == 1
+            && let Some(line) = self.bad_change()
+        {
+            self.lines.push(format!("!{line}"));
+            self.model = before;
+        } else {
+            self.commit();
+        }
+    }
+
+    pub fn commit(&mut self) {
+        self.lines.push("commit".into());
+        self.states.push(self.model.clone());
+    }
+
+    /// Up to `most` changes, which all work.
+    pub fn changes(&mut self, most: usize) {
         let time = self.start + self.states.len() as u64 * 100;
         self.lines.push(format!("time|{time}"));
         self.model.now = time;
-        let before = self.model.clone();
         // So that all fits in the journal, whatever is picked.
         let mut left = 400_000;
         for _ in 0..1 + self.rng.below(most) {
@@ -449,38 +471,25 @@ impl Script {
             self.model.change(&line);
             self.lines.push(line);
         }
-        let ends = self.rng.below(8);
-        if ends == 0 {
-            self.lines.push("abort".into());
-            self.model = before;
-        } else if ends == 1
-            && let Some(line) = self.bad_change()
-        {
-            self.lines.push(format!("!{line}"));
-            self.model = before;
-        } else {
-            self.lines.push("commit".into());
-            self.states.push(self.model.clone());
-        }
     }
 
-    fn args(&self) -> Vec<&str> {
+    pub fn args(&self) -> Vec<&str> {
         let lines = self.lines.iter().map(String::as_str);
         std::iter::once("change").chain(lines).collect()
     }
 }
 
 /// Options for `mke2fs`, and what a disk made with them can hold.
-struct DiskKind {
-    name: &'static str,
-    args: Vec<&'static str>,
+pub struct DiskKind {
+    pub name: &'static str,
+    pub args: Vec<&'static str>,
     attributes: usize,
     start: u64,
     /// The least megabytes that have room for its journal and some files.
-    least: usize,
+    pub least: usize,
 }
 
-fn kinds() -> Vec<DiskKind> {
+pub fn kinds() -> Vec<DiskKind> {
     let with = |rest: &[&'static str]| [&["-q", "-F", "-t", "ext4"], rest].concat();
     vec![
         DiskKind {
@@ -572,13 +581,21 @@ impl Judges {
         Arc::new(fs::read(path).unwrap())
     }
 
+    /// `disk` as `e2fsck` repairs it.
+    pub fn repaired(&self, disk: &[u8]) -> Arc<Vec<u8>> {
+        let path = self.dir.join("repaired.img");
+        write_sparse(&path, disk);
+        tool(Command::new(&self.e2fsck).arg("-fy").arg(&path), &[0, 1]);
+        Arc::new(fs::read(&path).unwrap())
+    }
+
     /// What `check` checked, after its recovery.
     pub fn checked(&self) -> Arc<Vec<u8>> {
         Arc::new(fs::read(self.dir.join("check.img")).unwrap())
     }
 }
 
-fn same(found: &[String], expected: &[String], what: &str) {
+pub fn same(found: &[String], expected: &[String], what: &str) {
     for (a, b) in found.iter().zip(expected) {
         assert_eq!(a, b, "{what}");
     }
@@ -587,7 +604,7 @@ fn same(found: &[String], expected: &[String], what: &str) {
 
 /// Do `work` for each of 0 to `count`, on every core, each thread with
 /// judges of its own.
-fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
+pub fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
     if judges(test).is_none() {
         return;
     }
@@ -911,6 +928,80 @@ fn it_fills_a_disk_and_frees_it() {
             assert_eq!(walk(&machine.data, what), Vec::<String>::new(), "{what}");
         }
         assert_eq!(sizes[0], sizes[1], "{what}: some blocks were lost");
+    });
+}
+
+/// Files that were being cut when the power failed get no longer than they
+/// should be. (Linux does that too quickly to catch it, so `debugfs` makes
+/// these.)
+#[test]
+fn it_goes_on_to_cut_files() {
+    let kinds = kinds();
+    in_threads("ext4-cut", kinds.len(), |i, judges| {
+        let what = kinds[i].name;
+        let mut machine = Machine::on(&judges.empty(&kinds[i].args, 64));
+        let changes = [
+            "change",
+            "time|1800000000",
+            "file|/a",
+            "write|/a|0|300000|1",
+            "file|/b",
+            "scatter|/b|600|8192",
+            "file|/c",
+            "write|/c|0|10|2",
+            "commit",
+        ];
+        assert_eq!(run(&mut machine, &changes, what), Ok(()), "{what}");
+        let path = judges.dir.join("cut.img");
+        fs::write(&path, &*machine.data).unwrap();
+        let number = |name: &str| {
+            let said = judges.debugfs(&path, &format!("stat {name}"));
+            let words: Vec<&str> = said.split_whitespace().collect();
+            assert_eq!(words[0], "Inode:", "{said}");
+            words[1].to_string()
+        };
+        // Each has the next one where it would have the time of its removal.
+        let (a, b, c) = (number("/a"), number("/b"), number("/c"));
+        for command in [
+            "set_inode_field /a size 5000".to_string(),
+            format!("set_inode_field /a dtime @{b}"),
+            "set_inode_field /b size 2000000".into(),
+            format!("set_inode_field /b dtime @{c}"),
+            format!("set_super_value last_orphan {a}"),
+        ] {
+            judges.debugfs(&path, &command);
+        }
+        let disk = Arc::new(fs::read(&path).unwrap());
+        let mut machine = Machine::on(&disk);
+        assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+        judges.check(&machine.data, false, what);
+        let mut b = vec![0; 2_000_000];
+        for at in (0..600).map(|i| i * 8192).filter(|&at| at < 2_000_000) {
+            b[at] = b'!';
+        }
+        let line = |name: &str, data: &[u8]| {
+            format!(
+                "/{name} File 420 0:0 1 1800000000 {} {:016x}",
+                data.len(),
+                sum(data)
+            )
+        };
+        let wanted = [
+            line("a", &bytes(300_000, 1)[..5000]),
+            line("b", &b),
+            line("c", &bytes(10, 2)),
+        ];
+        same(&walk(&machine.data, what), &wanted, what);
+        same(&walk(&judges.repaired(&disk), what), &wanted, what);
+        // What was past the end does not come back.
+        let grow = ["change", "truncate|/a|300000", "commit"];
+        assert_eq!(run(&mut machine, &grow, what), Ok(()), "{what}");
+        let mut a = bytes(300_000, 1);
+        a[5000..].fill(0);
+        assert!(
+            walk(&machine.data, what)[0].ends_with(&format!(" 300000 {:016x}", sum(&a))),
+            "{what}"
+        );
     });
 }
 

@@ -141,9 +141,13 @@ pub trait Platform: squire_sched::Clock {
     /// to show each line safely, the ones after the first indented.
     fn report(&self, prefix: &str, text: &str);
 
-    /// Seconds since 1970-01-01 00:00 UTC, from the real-time clock: for
+    /// Seconds since 1970-01-01 00:00 UTC, or 0 if that is not known: for
     /// `squire:clock/wall-clock`.
     fn unix_time(&self) -> u64;
+
+    /// It is now `ns` nanoseconds after 1970-01-01 00:00 UTC
+    /// (`squire:clock/set-clock`): [`Platform::unix_time`] counts on from there.
+    fn set_unix_time(&self, ns: u64);
 
     /// Make `change` once [`compiled_code_is_saved`], for the instance `asker`
     /// (`squire:power/power`), or say why the machine cannot. By default it
@@ -207,6 +211,9 @@ pub const TIMER: &str = "squire:clock/timer@0.1.0";
 
 /// The wall clock interface, which the kernel provides.
 pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+
+/// The interface that sets the wall clock, which the kernel provides.
+pub const SET_CLOCK: &str = "squire:clock/set-clock@0.1.0";
 
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
@@ -477,6 +484,13 @@ impl capabilities::squire::clock::wall_clock::Host for Guest {
     }
 }
 
+impl capabilities::squire::clock::set_clock::Host for Guest {
+    fn set(&mut self, ns: u64) -> Result<()> {
+        self.platform.set_unix_time(ns);
+        Ok(())
+    }
+}
+
 impl capabilities::squire::power::power::Host for Guest {
     fn off(&mut self) -> Result<Result<(), String>> {
         Ok(self.change_power(PowerChange::Off))
@@ -531,6 +545,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         CLOCK => clock::clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        SET_CLOCK => clock::set_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),

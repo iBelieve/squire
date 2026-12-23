@@ -44,6 +44,7 @@ mod devices;
 mod exceptions;
 mod frame;
 mod framebuffer;
+mod gc_heap;
 mod gic;
 mod heap;
 mod mmu;
@@ -128,6 +129,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         assert_eq!(*b, 55);
         println!("heap: ok");
     }
+    mmu::init_upper();
+    gc_heap::self_test();
     let (free, total) = frame::stats();
     println!(
         "frames: {free} of {total} free ({} MiB)",
@@ -135,7 +138,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     );
 
     gic::init(machine.gic.as_ref().expect("the device tree has no GICv2"));
-    rtc::init(machine.rtc.as_ref());
+    // To test a machine without one: QEMU's `virt` always has it.
+    let no_rtc = cmdline::get(machine.bootargs, "test-no-rtc").is_some();
+    rtc::init(machine.rtc.as_ref().filter(|_| !no_rtc));
     power_button::init(machine.power_button.as_ref());
     devices::init(&machine);
     timer::init(TICK_HZ);
