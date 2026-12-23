@@ -86,6 +86,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
+- See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
+- Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
+- Say which functions are pure outside the REPL too, such as in `squire check --json`.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
