@@ -8534,6 +8534,9 @@ impl Checker {
                     "{method} is a static function: call it on the type, like {key}.{name}(...)"
                 ));
             }
+            if !self.in_prelude && &*method == "Map.at" {
+                return Err("Map's method at is its own: write m[key]".into());
+            }
             if !self.in_prelude && COLLECTION_OWN.contains(&&*method) {
                 return Err(format!(
                     "{key}'s method {name} is its own: use its others, like x.len()"

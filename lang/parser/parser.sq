@@ -690,7 +690,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         let made = self.contract_item(holds)?
         let stmt = Stmt { at: place, end: self.tokens[self.at - 1].at.line, public: false, kind: made }
         stmts.push(stmt)
-        for def in replace(self.made, []) {
+        for def in take(self.made) {
             stmts.push(Stmt { kind: .Fn(def), ..stmt })
         }
         match self.peek() {
@@ -959,7 +959,7 @@ fn Parser.stmts(self, end: Tok) -> Result<List<Stmt>, SyntaxError> {
         } else {
             let stmt = self.stmt()?
             stmts.push(stmt)
-            for def in replace(self.made, []) {
+            for def in take(self.made) {
                 stmts.push(Stmt { kind: .Fn(def), ..stmt })
             }
         }

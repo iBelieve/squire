@@ -154,7 +154,7 @@ pub fn Modules.problems(self) -> List<Problem> {
     }
     var all: List<Problem> = []
     for place in by_place.keys().to_list().sort() {
-        for problem in by_place.at(place) {
+        for problem in by_place[place] {
             all.push(problem)
         }
     }
@@ -230,10 +230,10 @@ fn Modules.offered(self, file: Int, name: Str) -> Result<Item, Str> {
         return if item.public { Ok(item) } else { Err("{name} is private to {path}: mark it pub there to use it here") }
     }
     let names = items.keys().to_list().sort()
-    if let Some(owner) = names.iter().find(fn(n) { items.at(n).cases.contains(name) }) {
+    if let Some(owner) = names.iter().find(fn(n) { items[n].cases.contains(name) }) {
         return Err("{name} is a case of {owner}: use {owner}, which brings its cases along, as {owner}.{name}")
     }
-    let offers = names.iter().filter(fn(n) { items.at(n).public }).to_list()
+    let offers = names.iter().filter(fn(n) { items[n].public }).to_list()
     Err("{path} has no item {name}{if offers.len() == 0 { ": nothing in it is pub" } else { "; it offers {offers.join(", ")}" }}")
 }
 
@@ -243,7 +243,7 @@ pub fn Modules.imports(self) {
     for (i, file) in self.files.iter().enumerate() {
         let items = self.items[i]
         for name in items.keys() {
-            self.scopes[i].insert(name, Meaning { global: items.at(name).global, imported: false })
+            self.scopes[i].insert(name, Meaning { global: items[name].global, imported: false })
         }
         var uses: List<Int> = []
         for one in file.header.items {
