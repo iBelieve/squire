@@ -137,6 +137,14 @@ pub fn Checker.case_with_fields(self, case: CaseName, fields: List<FieldValue>, 
 
 /// The type of `expr`, which is `base.field`.
 pub fn Checker.field(self, expr: Expr, base: Expr, field: Str) -> Result<Ty, Str> {
+    if let .Var(of) = base.kind {
+        if self.is_type(of.means) {
+            return self.type_function(expr, of: of.means, name: field)
+        }
+        if !self.is_value(of.means) && self.is_trait(of.means) {
+            return Err("{of.means}.{field} is a trait's: call it on a value, or pass fn(x) {{ x.{field}() }} instead")
+        }
+    }
     let holder = self.expr(base)?
     let ty = self.field_of(holder, field)?
     // A resource made just for this ends as soon as its field is read.

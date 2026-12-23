@@ -363,7 +363,7 @@ fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
 
 /// The size `text` writes in hexadecimal digits.
 fn parse_hex(text: Str) -> Result<Int, Str> {
-    if text == "" || !text.chars().all(fn(c) { c.is_ascii_hexdigit() }) {
+    if text == "" || !text.chars().all(Char.is_ascii_hexdigit) {
         return Err("a bad chunk size: {printable(text)}")
     }
     var size = 0
