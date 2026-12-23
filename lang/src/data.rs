@@ -183,10 +183,11 @@ pub fn schema_line(text: &str) -> Result<Option<(String, String, Pos)>, Diagnost
     let Some(name) = line.strip_prefix("schema ").map(str::trim_start) else {
         return Ok(None);
     };
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.contains(':') {
+    let name = name.split("//").next().unwrap_or(name).trim();
+    // Nor is a raw string a name, though it starts with a letter.
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.contains(':') || name.contains('"') {
         return Ok(None);
     }
-    let name = name.split("//").next().unwrap_or(name).trim();
     match name.split_once('/') {
         Some((package, path)) if !path.is_empty() && !name.contains([' ', '@']) => {
             Ok(Some((package.into(), path.into(), pos)))

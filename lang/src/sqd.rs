@@ -48,6 +48,7 @@ mod tests {
             host: List<Str> = []
             rule: List<Rule> = []
             tree: List<Tree> = []
+            schema: List<Str> = []
         }";
 
     /// What a test that prints `Settings.from_sqd(text)` prints for each of
@@ -133,6 +134,9 @@ mod tests {
             "folder: r##\"\"#\"##\nskip r\nskip r { deep: true }",
             "skip use\nskip match { deep: true, }",
             "schema acme:backup/Settings",
+            "schema acme:backup/Settings // the \"x\"",
+            "schema \"x:y\"\nschema r\"x:y\"",
+            "schema r#\"x://y\"#",
             // What is wrong.
             "level: Medium",
             "level: .Medium",
@@ -209,6 +213,14 @@ mod tests {
                     assert!(same || syntax || rule, "{file}: {printed}, not {errors:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_field_can_be_called_schema() {
+        for file in ["schema \"x:y\"", "schema r\"x:y\"", "schema r#\"x:y\"#"] {
+            let printed = in_squire(&[file]).remove(0);
+            assert!(printed.ends_with("schema: [\"x:y\"] }"), "{file}: {printed}");
         }
     }
 

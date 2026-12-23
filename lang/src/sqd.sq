@@ -100,8 +100,8 @@ fn SqdScanner.schema_line(self, schema: Str) -> Result<Nil, Str> {
         self.at += 1
     }
     let name = self.text.byte_slice(start: start + 7, end: self.at).trim()
-    // `schema "x:y"` is a field of the file's.
-    if !name.contains(":") || !char(bytes(name)[0]).is_ascii_alphabetic() {
+    // `schema "x:y"` is a field of the file's, and so is `schema r"x:y"`.
+    if !name.contains(":") || name.contains("\"") || !char(bytes(name)[0]).is_ascii_alphabetic() {
         self.at = start
         return Ok(nil)
     }
