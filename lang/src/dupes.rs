@@ -22,7 +22,7 @@
 //! to the limit shows before it is reached.
 
 use crate::ast::{
-    Args, At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk,
+    Args, At, Block, Expr, FnDef, Maker, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk,
 };
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
@@ -361,7 +361,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Expr(Expr::Block(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
         Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
-        Node::Expr(Expr::For(_, _, body)) => out.push(body),
+        Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
     for def in defs {
@@ -632,6 +632,7 @@ impl Items<'_> {
             Expr::List(items, _) => self.exprs("list", items),
             Expr::Tuple(items) => self.exprs("tuple", items),
             Expr::Var(name) => self.name(name),
+            Expr::Case(case) => self.label(format!("case {}", case.full())),
             Expr::Unary(op, e) => {
                 self.label(format!("unary {op:?}"));
                 self.expr(e);
@@ -709,7 +710,7 @@ impl Items<'_> {
                 self.pattern(pattern);
                 self.block(body);
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, _) => {
                 self.label("for");
                 self.bind(name);
                 self.expr(iter);
@@ -726,6 +727,7 @@ impl Items<'_> {
                 }
             }
             Expr::Record(name, fields, base, _) => {
+                let name = made(name);
                 self.label(format!("record {name} {} {}", fields.len(), base.is_some()));
                 for (field, value) in fields {
                     self.label(format!("field {field}"));
@@ -763,13 +765,14 @@ impl Items<'_> {
             Pattern::Str(s) => self.literal("pattern Str", format!("{s:?}")),
             Pattern::Bool(b) => self.literal("pattern Bool", b.to_string()),
             Pattern::Case(case, inner) => {
-                self.label(format!("case {case} {}", inner.is_some()));
+                self.label(format!("case pattern {} {}", case.full(), inner.is_some()));
                 if let Some(inner) = inner {
                     self.pattern(inner);
                 }
             }
             Pattern::Fields(p) => {
-                self.label(format!("fields pattern {} {} {}", p.name, p.fields.len(), p.rest));
+                let name = made(&p.name);
+                self.label(format!("fields pattern {name} {} {}", p.fields.len(), p.rest));
                 for (field, pattern) in &p.fields {
                     self.label(format!("field {field}"));
                     self.pattern(pattern);
@@ -791,12 +794,19 @@ impl Items<'_> {
     }
 }
 
+/// The label of what a `Name { ... }` makes, or takes apart.
+fn made(name: &Maker) -> String {
+    match name {
+        Maker::Record(name) => name.to_string(),
+        Maker::Case(case) => format!("case {}", case.full()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::check::Checker;
     use crate::diag::check_program;
-    use crate::parser::parse;
     use crate::session::PRELUDE;
 
     /// The errors in `source`: their lines and messages.
@@ -1063,7 +1073,7 @@ print(a([1]) + b([2]) + c([3]))
 
     #[test]
     fn the_prelude_has_no_repeats() {
-        let prelude = parse(PRELUDE).expect("the prelude parses");
+        let prelude = crate::parser::prelude();
         Checker::default()
             .check_program(&prelude)
             .expect("the prelude checks");

@@ -1,7 +1,7 @@
 // Folders and files in the zones.
-use @/blobs/{keep, load}
+use @/blobs/{Draft, keep, load, load_all}
 use @/place/Place
-use @/store/Store
+use @/store/{PART, Store}
 use @/versions/{Saved, no_versions, parse}
 use ext4/{Disk, Inode, MAX_READ}
 
@@ -10,9 +10,9 @@ let LABELS = "user.squire.labels"
 
 /// What a place can be.
 pub enum Found {
-    IsFolder,
+    Folder,
     /// How many bytes its newest version has, and how many versions it has.
-    IsFile { size: Int, versions: Int },
+    File { size: Int, versions: Int },
 }
 
 /// What `place` is, if it is there.
@@ -25,11 +25,11 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
 
 fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
-        return Ok(IsFolder)
+        return Ok(.Folder)
     }
     let versions = listed(store, inode)?
     let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
-    Ok(IsFile { size: size, versions: versions.len() })
+    Ok(.File { size: size, versions: versions.len() })
 }
 
 /// The versions that `file` lists.
@@ -107,12 +107,25 @@ pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, S
 }
 
 /// The contents of the file `place`: version `number`, or the newest.
-pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Bytes, Str> {
+pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Stream<Bytes, Str>, Str> {
     let versions = versions(store, place)?
     match number {
         Some(n) => load(store, version(versions, n)?),
-        None => if versions.len() == 0 { Ok(bytes(0)) } else { load(store, versions[versions.len() - 1]) },
+        None => if versions.len() == 0 { Ok(nothing()) } else { load(store, versions[versions.len() - 1]) },
     }
+}
+
+fn nothing() -> Stream<Bytes, Str> {
+    if false {
+        yield bytes(0)
+    }
+}
+
+/// The contents of the newest version of the file `place`, which can be at
+/// most `MAX_READ`.
+pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
+    let versions = versions(store, place)?
+    if versions.len() == 0 { Ok(bytes(0)) } else { load_all(store, versions[versions.len() - 1]) }
 }
 
 fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
@@ -124,20 +137,68 @@ fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
 
 /// Save `data` as the newest version of the file `place`, which is made if
 /// it is not there. Gives the version's number.
-pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
-    // Callers can send more than can be read back.
+///
+/// Other changes happen while it waits for more of `data`. So what came goes
+/// to a draft, a part at a time, and the version is there once all of it is.
+/// If the file was removed or moved by then, that stands, and this fails.
+pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, data, draft)
+    if result.is_err() {
+        draft.discard(store)
+    }
+    result
+}
+
+fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft) -> Result<Int, Str> {
+    let before = store.find(place.path())?
+    var part = bytes(0)
+    for await more? in data {
+        part.push_bytes(more)
+        while part.len() >= PART {
+            draft.add(store, part[0..PART])?
+            part = part[PART..part.len()]
+        }
+    }
+    if let Some(file) = before {
+        if !is_at(store, place, file)? {
+            return Err("the file was removed or moved while it was saved")
+        }
+    }
+    if draft.size == 0 {
+        return write_all(store, place, part)
+    }
+    draft.add(store, part)?
+    store.change(fn() {
+        let there = file_or_new(store, place)?
+        add_version(store, there, draft.keep(store)?)
+    })
+}
+
+/// Whether `file` is still the one at `place`.
+fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
+    match store.find(place.path())? {
+        Some(there) => Ok(there.number == file.number),
+        None => Ok(false),
+    }
+}
+
+/// `write` for `data` that is all there, in one change.
+pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
+    // Callers can send more than Bytes can hold here.
     if data.len() > MAX_READ {
-        return Err("a file can have at most 1 MiB, not {data.len()} bytes")
+        return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
     }
     let saved = Saved.of(data)
     store.change(fn() {
-        let there = match store.find(place.path())? {
-            Some(_) => file(store, place)?,
-            None => make(store, place)?,
-        }
+        let there = file_or_new(store, place)?
         keep(store, saved, data)?
         add_version(store, there, saved)
     })
+}
+
+fn file_or_new<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    if store.find(place.path())? == None { make(store, place) } else { file(store, place) }
 }
 
 /// Make version `number` of the file `place` its newest again. Gives the new
@@ -147,6 +208,16 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
         let there = file(store, place)?
         add_version(store, there, version(listed(store, there)?, number)?)
     })
+}
+
+/// Save the newest version of the file `from` as the newest of the file
+/// `to`, which is made if it is not there. Gives the version's number.
+pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
+    let versions = versions(store, from)?
+    if versions.len() == 0 {
+        return Err("that file was never saved")
+    }
+    store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
 }
 
 fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {

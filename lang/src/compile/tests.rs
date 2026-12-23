@@ -4,8 +4,7 @@
 use crate::check::Checker;
 use crate::interp::Interp;
 use crate::package::Source;
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::parser::{parse, prelude};
 use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 
@@ -13,7 +12,7 @@ use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 type Run = (Vec<String>, Option<String>);
 
 fn interpret(source: &str) -> Run {
-    let prelude = parse(PRELUDE).expect("the prelude parses");
+    let prelude = prelude();
     let program = parse(source).expect("the program parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
@@ -24,7 +23,7 @@ fn interpret(source: &str) -> Run {
     (interp.output.take(), error)
 }
 
-fn engine() -> Engine {
+pub(super) fn engine() -> Engine {
     Engine::new(&config()).expect("an engine")
 }
 
@@ -347,13 +346,13 @@ print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
 enum Shape { Circle(Float), Square(Float), Empty }
 fn area(s: Shape) -> Float {
     match s {
-        Circle(r) => 3.0 * r * r
-        Square(side) => side * side
-        Empty => 0.0
+        .Circle(r) => 3.0 * r * r
+        .Square(side) => side * side
+        .Empty => 0.0
     }
 }
-let shapes = [Circle(1.0), Square(2.0), Empty]
-print(shapes, shapes.iter().map(area).to_list(), Circle(1.0) == Circle(1.0), Empty == Square(1.0))
+let shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
+print(shapes, shapes.iter().map(area).to_list(), Shape.Circle(1.0) == .Circle(1.0), Shape.Empty == .Square(1.0))
 record Node { value: Int, next: Option<Node> }
 let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
@@ -388,7 +387,7 @@ fn opt(b: Bool) -> Str {
 }
 print(opt(true), opt(false))
 enum Color { Red, Green }
-print([Red, Green], Red == Red, Red != Green)
+print([Color.Red, Color.Green], Color.Red == .Red, Color.Red != .Green)
 "#,
     );
 }
@@ -611,7 +610,7 @@ trait Same {
 }
 enum Color { Red, Green }
 impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
-print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
+print([Color.Red.eq(.Red), Color.Red.ne(.Red), Color.Red.ne(.Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
@@ -623,9 +622,9 @@ impl Each for Range {
 fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }
 print((0..3).each(fn(i) { i * 2 }), strs(1..3))
 enum Shape { Dot, Line(Int) }
-impl Show for Shape { fn show(self) -> Str { match self { Dot => ".", Line(n) => str(n) } } }
+impl Show for Shape { fn show(self) -> Str { match self { .Dot => ".", .Line(n) => str(n) } } }
 impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => "none" } } }
-print(all([Some(Line(3)), Some(Dot), None]))
+print(all([Some(Shape.Line(3)), Some(.Dot), None]))
 "##,
     );
 }
@@ -667,24 +666,24 @@ enum Tree { Leaf, Node(Branch) }
 record Branch { left: Tree, value: Int, right: Tree }
 fn insert(t: Tree, v: Int) -> Tree {
     match t {
-        Leaf => Node(Branch { left: Leaf, value: v, right: Leaf })
-        Node(b) => if v < b.value {
-            Node(Branch { left: insert(b.left, v), ..b })
+        .Leaf => .Node(Branch { left: .Leaf, value: v, right: .Leaf })
+        .Node(b) => if v < b.value {
+            .Node(Branch { left: insert(b.left, v), ..b })
         } else {
-            Node(Branch { right: insert(b.right, v), ..b })
+            .Node(Branch { right: insert(b.right, v), ..b })
         }
     }
 }
 fn walk(t: Tree) -> List<Int> {
     match t {
-        Leaf => []
-        Node(b) => walk(b.left) + [b.value] + walk(b.right)
+        .Leaf => []
+        .Node(b) => walk(b.left) + [b.value] + walk(b.right)
     }
 }
-var tree = Leaf
+var tree = Tree.Leaf
 for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = insert(tree, v) }
 print(walk(tree))
-print(insert(Leaf, 1))
+print(insert(.Leaf, 1))
 
 // Floats.
 var x = 1.0
@@ -756,7 +755,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 5120, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1001,7 +1000,7 @@ fn programs_cover_the_language() {
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
     let mut checker = Checker::default();
-    checker.check_program(&parse(PRELUDE).unwrap()).unwrap();
+    checker.check_program(&prelude()).unwrap();
     let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
     checker.check_program(&parse(defs).unwrap()).unwrap();
     let mut samples = vec![
@@ -1215,11 +1214,12 @@ impl Arg {
             Arg::Str(s) => Value::str(s),
             Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
             Arg::Tuple(parts) => Value::tuple(parts.iter().map(|a| a.value(results)).collect()),
-            Arg::Opt(None) => Value::Case("None".into(), None),
-            Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
-            Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
+            Arg::Opt(None) => Value::Case("Option.None".into(), None),
+            Arg::Opt(Some(a)) => Value::Case("Option.Some".into(), Some(Held::new(a.value(results)))),
+            // (The world gives the calls one of each.)
+            Arg::Enum(name) => Value::Case(format!("Color.{}", crate::module::type_name(name)).into(), None),
             Arg::Case(name, held) => Value::Case(
-                crate::module::type_name(name).into(),
+                format!("Shape.{}", crate::module::type_name(name)).into(),
                 held.as_ref().map(|a| Held::new(a.value(results))),
             ),
             Arg::Prev(i) => results[*i].clone(),
@@ -1313,14 +1313,14 @@ fn without_place(line: &str) -> String {
     }
 }
 
-fn world_dir() -> std::path::PathBuf {
+pub(super) fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
 /// The WIT the worlds' files use: the test worlds, the console's, which
 /// a file with `use` lines builds on, and the lifecycle every file's
 /// component exports.
-fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+pub(super) fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
     let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
     let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
     crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
@@ -1329,7 +1329,7 @@ fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
 /// The clock of the tests' `waiter`, and the calls waiting for it: when
 /// each is due, in the order they were made, and the task to wake then (a
 /// component's: the interpreter's host has their results instead).
-struct Waits<T> {
+pub(super) struct Waits<T> {
     now: u32,
     calls: Vec<(u32, u32, T)>,
     made: u32,
@@ -1427,7 +1427,7 @@ where
 }
 
 /// The component's side of the `waiter`.
-type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
+pub(super) type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
 
 /// Wait until `ticks` from now on the clock of `wakers`.
 async fn tick(wakers: Wakers, ticks: u32) {
@@ -1485,7 +1485,7 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
                 return Ok(match func.result {
                     Some(crate::abi::AbiType::Bool) => Value::Bool(args[0].display() == HERE),
                     _ => Value::Case(
-                        "Failed".into(),
+                        "Missing.Failed".into(),
                         Some(crate::value::Held::new(Value::Str("no go".into()))),
                     ),
                 });
@@ -1834,7 +1834,7 @@ async fn together<T: Send>(
 /// What `future` gives, which waits for nothing outside but the clock of
 /// `wakers`: that moves to when the next call is due, each time nothing
 /// else can happen.
-fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
+pub(super) fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
     #[derive(Default)]
     struct Woken(AtomicBool);
@@ -2035,8 +2035,8 @@ fn both() -> U32 requires Spare, Other {
 fn early() -> Str {
     if !available Other {
         return match Other.why_missing() {
-            Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
-            NoProvider | Unsupported(_) => \"?\",
+            .Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
+            .NoProvider | .Unsupported(_) => \"?\",
         }
     }
     Other.clear()
@@ -2072,7 +2072,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
         "use optional test:abi/Spare\n",
         "use optional test:abi/Spare\nuse test:abi/Host\n",
     );
-    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(Red)\n    Ok(nil)");
+    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(.Red)\n    Ok(nil)");
     assert_eq!(optional(&source), [absent, spare]);
     // One import can be optional, and for something, beside another that is
     // not optional.
@@ -2125,7 +2125,7 @@ fn uses_of_an_optional_interface_are_checked() {
         // Why it is missing, where it is.
         "fn f() -> Str { if available Spare { all(); \"\" } else { Spare.why_missing().message() } }",
         "fn f() -> Str { if available Spare && available Absent { return \"\" }; if !available Spare { return Spare.why_missing().message() }; \"\" }",
-        "fn f() -> Bool { available Spare || Spare.why_missing() == NoProvider }",
+        "fn f() -> Bool { available Spare || Spare.why_missing() == .NoProvider }",
         // They are names of their own elsewhere.
         "fn f(available: Bool, requires: Int) -> Int { if available { requires } else { 0 } }",
     ];
@@ -2172,15 +2172,15 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         ("fn f() -> Missing { Spare.why_missing() }", why),
         (
-            "fn f() -> Bool { available Spare && Spare.why_missing() == NoProvider }",
+            "fn f() -> Bool { available Spare && Spare.why_missing() == .NoProvider }",
             why,
         ),
         (
-            "fn f() -> Bool { !available Absent && Spare.why_missing() == NoProvider }",
+            "fn f() -> Bool { !available Absent && Spare.why_missing() == .NoProvider }",
             why,
         ),
         (
-            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == NoProvider } else { true } }",
+            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == .NoProvider } else { true } }",
             why,
         ),
         (
@@ -2406,7 +2406,7 @@ interface points {
   /// The sum of what `xs` have, and `hue`.
   ///
   /// @default xs = [(\"a\", 2)]
-  /// @default hue = (Cool, true)
+  /// @default hue = (.Cool, true)
   counted: func(xs: list<tuple<string, u32>>, hue: tuple<hue, bool>) -> tuple<u32, tuple<hue, bool>>;
 
   later: async func(n: u32) -> u32;
@@ -2498,7 +2498,7 @@ fn defaults_cross_into_other_files() {
 provide Opts {
     record Deep { maxDepth: Int = 3, in: Str }
     enum Mode { Fast, VerySlow(Deep) }
-    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = VerySlow(Deep { in: \"b\" })) -> Str {
+    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = .VerySlow(Deep { in: \"b\" })) -> Str {
         \"{n} {maxSize} {deep} {mode}\"
     }
     fn sub(x: U32, y: U32) -> U32 { x - y }
@@ -2510,7 +2510,7 @@ provide Opts {
     for line in [
         "  /// @default max-size = 3\n",
         "  /// @default deep = Deep { in: \"a{{\\u{200d}\\u{202e}\", max_depth: 3 }\n",
-        "  /// @default mode = VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
+        "  /// @default mode = .VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2636,7 +2636,7 @@ interface P {
 }
 provide Q {
     enum Event { Conn, Other(U32) }
-    fn next() -> Event { Conn }
+    fn next() -> Event { .Conn }
 }
 ";
     let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
@@ -2668,16 +2668,12 @@ fn a_package_file_is_checked() {
             "P is the file's own type, outside every block",
         ),
         (
-            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { Tile(FormTile { side: u32(1) }) }\n}\n",
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { .Tile(FormTile { side: u32(1) }) }\n}\n",
             "Form's case Tile holds a FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
         ),
         (
-            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { Tile { side: t.side } }\n}\n",
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { .Tile { side: t.side } }\n}\n",
             "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
-        ),
-        (
-            "provide Points {\n    enum A { B { x: U32 } }\n    enum C { AB { y: U32 } }\n    fn f(a: A) -> C { AB { y: 1 } }\n}\n",
-            "line 4: C's case AB has the name of a type in the file's WIT, so it cannot have named fields",
         ),
         (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
@@ -2744,7 +2740,7 @@ fn a_package_file_is_checked() {
             "line 6: Q: Pair holds R, and R is a resource of a contract only (interface P)",
         ),
         (
-            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { S }\n}\n",
+            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { .S }\n}\n",
             "line 5: Q: R is a resource of a contract only (interface P)",
         ),
         (
@@ -2772,7 +2768,7 @@ fn a_package_file_is_checked() {
             "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
-            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
+            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { .Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),
         ("let x = 1\n", "defines and serves nothing"),
@@ -3058,6 +3054,7 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         assert!(err.contains(error), "{err}");
     }
     let mut checker = crate::check::Checker::default();
+    checker.check_program(&prelude()).unwrap();
     let err = checker
         .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
         .unwrap_err();
@@ -3093,7 +3090,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, f: true))
+    u32(Host.many(u8(1), 0.0, None, .Dot, f: true))
 }
 ";
     // The world exports more: the file needs them all.
@@ -3435,13 +3432,13 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                 }
                 (_, "maybe") => match args[0] {
                     Value::Bool(true) => Value::Case(
-                        "Some".into(),
+                        "Option.Some".into(),
                         Some(crate::value::Held::new(imported_resource(
                             "Tally",
                             tallies.make(3, &mut lines),
                         ))),
                     ),
-                    _ => Value::Case("None".into(), None),
+                    _ => Value::Case("Option.None".into(), None),
                 },
                 (_, "sum") => {
                     let Value::List(ts) = &args[0] else {

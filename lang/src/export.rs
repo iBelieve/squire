@@ -55,7 +55,9 @@
 //! types, and a resource there gets no fields: whoever serves it has them.
 //! Line numbers stay the same.
 
-use crate::ast::{Args, At, Block, Constant, Expr, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{
+    Args, At, Block, CaseName, Constant, Expr, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr,
+};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use, field_name, type_name};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -959,6 +961,43 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// Whether the function `full` passes a Stream: that goes on after it
+    /// returned, so WIT's function is async.
+    fn passes_stream(&self, full: &str) -> bool {
+        let Some(def) = self.fns.get(full) else {
+            return false;
+        };
+        let mut seen = BTreeSet::new();
+        let types = def.params.iter().filter_map(|p| p.ty.as_ref());
+        types.chain(&def.ret).any(|t| self.has_stream(t, &mut seen))
+    }
+
+    fn has_stream(&self, ty: &TypeExpr, seen: &mut BTreeSet<String>) -> bool {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                if &**name == crate::check::STREAM || args.iter().any(|a| self.has_stream(a, seen)) {
+                    return true;
+                }
+                let Some(def) = self.types.get(&**name) else {
+                    return false;
+                };
+                if !seen.insert(name.to_string()) {
+                    return false;
+                }
+                match &def.body {
+                    TypeBody::Record(fields) => fields.iter().any(|(_, t)| self.has_stream(t, seen)),
+                    TypeBody::Enum(cases) => cases
+                        .iter()
+                        .flat_map(|(_, holds)| holds.types())
+                        .any(|t| self.has_stream(t, seen)),
+                    TypeBody::Class(_) | TypeBody::Resource(_) => false,
+                }
+            }
+            TypeExpr::Fn(..) => false,
+            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.has_stream(p, seen)),
+        }
+    }
+
     /// The types each exported type's fields or cases hold.
     fn holds(&self, def: &TypeDef) -> Vec<String> {
         let mut out = Vec::new();
@@ -1021,6 +1060,21 @@ impl<'a> Contract<'a> {
                         (ok, "_") => format!("result<{ok}>"),
                         (ok, err) => format!("result<{ok}, {err}>"),
                     },
+                    ("Stream", 2) => {
+                        if !matches!(&args[0], TypeExpr::Named(n, a) if &**n == "Bytes" && a.is_empty()) {
+                            return wrong("only a Stream of Bytes can cross a component boundary yet");
+                        }
+                        match arg(1)?.as_str() {
+                            "_" => "tuple<stream<u8>, future<result>>".into(),
+                            "string" => "tuple<stream<u8>, future<result<_, string>>>".into(),
+                            // The kernel's links pass no others (crates/link).
+                            _ => {
+                                return wrong(
+                                    "a Stream that crosses a component boundary can end only with a Str error, or Nil, yet",
+                                );
+                            }
+                        }
+                    }
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
@@ -1275,10 +1329,16 @@ impl<'a> Contract<'a> {
                 (Some(handle), true) => handle,
                 (Some(handle), false) => format!("borrow<{handle}>"),
                 (None, own) => {
-                    if own != self.holds_resource(ty) {
+                    let stream = self.has_stream(ty, &mut BTreeSet::new());
+                    // What writes a Stream keeps all it is passed.
+                    let keeps = own && crate::ast::writes_stream(def).is_some();
+                    if !keeps && own != (stream || self.holds_resource(ty)) {
                         return Err(at(match own {
                             true => {
                                 format!("{name} is own, so it holds resources of this package's contracts")
+                            }
+                            false if stream => {
+                                format!("{name} is or holds a Stream, which a call gives away: mark it own")
                             }
                             false => format!(
                                 "{name} holds resources, which a call cannot lend inside another value: mark it own"
@@ -1306,10 +1366,19 @@ impl<'a> Contract<'a> {
     /// WIT has no defaults for those.
     fn wit_constant(&self, value: &Expr) -> Result<Expr, String> {
         let name = |name: &str| -> Result<Rc<str>, String> { Ok(type_name(&wit_name(name)?).into()) };
+        // What a parameter's type is, its importers know, so a case has no
+        // need of its enum's name; `None` and the like are the same there.
+        let wit_case = |case: &CaseName| -> Result<Box<CaseName>, String> {
+            let owner = case.owner.as_deref().unwrap_or_default();
+            match matches!(owner, "Option" | "Result") {
+                true => Ok(Box::new(case.clone())),
+                false => Ok(CaseName::implied(name(&case.name)?)),
+            }
+        };
         let at = |e: &At<Expr>| Ok::<_, String>(At::new(e.pos, self.wit_constant(e)?));
         let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Result<Vec<_>, _>>();
         Ok(match value {
-            Expr::Var(case) => Expr::Var(name(case)?),
+            Expr::Case(case) => Expr::Case(wit_case(case)?),
             Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Call(case, args, _) => Expr::Call(
@@ -1318,7 +1387,11 @@ impl<'a> Contract<'a> {
                 Default::default(),
             ),
             Expr::Record(record, fields, None, _) => {
-                let defaults = self.types.get(&**record).map_or(&[][..], |def| &def.defaults);
+                let def = match record {
+                    Maker::Record(record) => self.types.get(&**record),
+                    Maker::Case(_) => None,
+                };
+                let defaults = def.map_or(&[][..], |def| &def.defaults);
                 let left_out = defaults
                     .iter()
                     .filter(|(d, _)| !fields.iter().any(|(f, _)| f == d));
@@ -1327,15 +1400,16 @@ impl<'a> Contract<'a> {
                     .chain(left_out)
                     .map(|(field, value)| Ok((field_name(&wit_name(field)?).into(), at(value)?)));
                 Expr::Record(
-                    name(record)?,
+                    match record {
+                        Maker::Record(record) => Maker::Record(name(record)?),
+                        Maker::Case(case) => Maker::Case(wit_case(case)?),
+                    },
                     fields.collect::<Result<_, String>>()?,
                     None,
                     Default::default(),
                 )
             }
-            other => other
-                .constant(&|_| true)
-                .ok_or("a parameter's default is a constant")?,
+            other => other.constant().ok_or("a parameter's default is a constant")?,
         })
     }
 
@@ -1534,18 +1608,19 @@ pub fn wit(
             );
             first = false;
         }
+        // Whether the function `f` waits, so that it is async in WIT.
+        let served = iface.served();
+        let suspending = |f: &str| {
+            let waits = match served {
+                true => suspends(f),
+                false => exports.waits.contains(f),
+            };
+            waits || contract.passes_stream(f)
+        };
         for ty in &own {
             if !first {
                 out.push('\n');
             }
-            let served = iface.served();
-            let suspending = |f: &str| {
-                if served {
-                    suspends(f)
-                } else {
-                    exports.waits.contains(f)
-                }
-            };
             contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
@@ -1574,12 +1649,7 @@ pub fn wit(
             }
             first = false;
             let full = format!("{}.{f}", iface.name);
-            let suspending = if iface.served() {
-                suspends(&full)
-            } else {
-                exports.waits.contains(&full)
-            };
-            contract.func(&mut out, &iface.name, f, *line, suspending)?;
+            contract.func(&mut out, &iface.name, f, *line, suspending(&full))?;
         }
         out.push_str("}\n");
     }

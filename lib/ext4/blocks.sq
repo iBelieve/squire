@@ -1,30 +1,5 @@
 use @/superblock/START
-
-/// What a file system is on: sectors of 512 bytes.
-pub trait Disk {
-    /// How many sectors it has.
-    fn sectors(self) -> Result<Int, Str>
-
-    /// `count` sectors from sector `sector`: 1 to 128.
-    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str>
-
-    /// Write `data`, 1 to 128 whole sectors, from sector `sector` on. The
-    /// disk may keep it in a cache of its own until `flush`. A program that
-    /// only reads its disk can leave this and `flush` out.
-    fn write(self, _sector: Int, _data: Bytes) -> Result<Nil, Str> {
-        Err("this program only reads the disk")
-    }
-
-    /// Return once all that was written will survive a loss of power.
-    fn flush(self) -> Result<Nil, Str> {
-        Err("this program only reads the disk")
-    }
-}
-
-pub let SECTOR = 512
-
-/// The most bytes one read or write of a Disk is of.
-let MAX_REQUEST = 65536
+use disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
 
 /// How many blocks a Blocks keeps.
 let KEPT = 512
@@ -140,7 +115,7 @@ pub fn Blocks<D>.forget_all(self) -> Nil {
 /// Write `data`, whole sectors, from the disk's byte `start` on, by the next
 /// `flush` at the latest.
 pub fn Blocks<D>.queue(self, start: Int, data: Bytes) -> Result<Nil, Str> {
-    let full = self.queued.len() + data.len() > MAX_REQUEST
+    let full = self.queued.len() + data.len() > MAX_SECTORS * SECTOR
     if full || start != self.queued_at + self.queued.len() {
         self.send()?
         self.queued_at = start
@@ -161,18 +136,4 @@ fn Blocks<D>.send(self) -> Result<Nil, Str> {
 pub fn Blocks<D>.flush(self) -> Result<Nil, Str> {
     self.send()?
     self.disk.flush()
-}
-
-/// The `count` bytes from byte `start` of `disk`, both whole sectors.
-pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str> {
-    var data = bytes(0)
-    while data.len() < count {
-        let more = min(count - data.len(), MAX_REQUEST)
-        let part = disk.read(sector: (start + data.len()) / SECTOR, count: more / SECTOR)?
-        if part.len() != more {
-            return Err("the disk gave {part.len()} bytes, not {more}")
-        }
-        data.push_bytes(part)
-    }
-    Ok(data)
 }

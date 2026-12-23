@@ -853,6 +853,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
+            Ty::Writer => put(c, f, "Writer"),
             Ty::Fn(..) => {
                 // Its text is in the closure.
                 let (closure, _) = c.fn_types(ty);
@@ -1062,7 +1063,6 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 Lowered::Enum { base, cases } => {
                     let done = f.open(I::Block(BlockType::Empty));
                     for (k, (case, holds)) in cases.iter().enumerate() {
-                        let case = crate::package::own_name(case);
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
                             struct_type_index: base,
