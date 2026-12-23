@@ -81,6 +81,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
+- Add text to a StrBuilder with no string made first in more cases: `out.push(if a { "x" } else { s.byte_slice(start: 0, end: n) })` and `out.push(x.hex())` still make one.
+- Write Floats that take 16 or 17 digits faster, such as `0.1 + 0.2`. Each takes about 1 µs; one of up to 15 digits takes a tenth of that.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
