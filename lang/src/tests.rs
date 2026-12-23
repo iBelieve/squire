@@ -6501,7 +6501,11 @@ fn tests_are_checked_as_code_is() {
     );
     assert_eq!(
         one("test \"a\" { let _ = Some(1)? }"),
-        "type error: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Option<Int>"
+        "type error: ? in a test needs to say why it fails, which a None does not: write .ok_or(\"why\")? on this Option"
+    );
+    assert_eq!(
+        one("test \"a\" { let _ = 1? }"),
+        "type error: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Int"
     );
     assert_eq!(
         one("test \"a\" { return }"),
