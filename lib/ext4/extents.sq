@@ -4,7 +4,8 @@
 // lead to the nodes below it. All entries are sorted by the file's block
 // they start at. The root is in the inode, the other nodes have a block
 // each.
-use @/disk/{Blocks, Disk}
+use @/blocks/Blocks
+use disk/Disk
 
 /// A run of a file's blocks: where it starts on the disk, or None if it is
 /// all zeros, with nothing on the disk to read; and how many there are.
