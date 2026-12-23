@@ -11,6 +11,9 @@ package squire:storage@0.1.0
 /// one can be read or made the newest again. Contents are checked against
 /// their hash when they are read.
 ///
+/// A file can be of any size, so its contents come and go as streams. For
+/// small ones, `read_all` and `write_all` are less work.
+///
 /// Every function returns a result with a message as the error, so a caller
 /// linked to the store through the kernel gets an error, not a trap, if the
 /// store traps. Folders and files from a store that trapped are gone with
@@ -72,23 +75,39 @@ interface Files {
     /// replaces an empty one.
     fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
 
+    /// Save the newest version of the file `path` as the newest of the file
+    /// `copy_path`, which is made if it is not there, and return the
+    /// version's number. Both are inside it. The contents take no more
+    /// room, however large they are.
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
     resource File
 
     /// Its name, for people: "note.txt".
     fn File.name(self) -> Result<Str, Str>
 
-    /// Its newest version's contents.
-    fn File.read(self) -> Result<Bytes, Str>
+    /// Its newest version's contents. The last part comes once all of them
+    /// were found to match their hash: if they do not, the stream ends with
+    /// an error instead, and what came before it may be wrong.
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
+
+    /// Its newest version's contents, which can be at most 1 MiB.
+    fn File.read_all(self) -> Result<Bytes, Str>
+
+    /// Save `data` as its newest version, and return its number. There is no
+    /// new version until `data` has ended, and none if it ends with an
+    /// error.
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str>
 
     /// Save `data`, at most 1 MiB, as its newest version, and return its
     /// number.
-    fn File.write(self, data: Bytes) -> Result<U32, Str>
+    fn File.write_all(self, data: Bytes) -> Result<U32, Str>
 
     /// Its versions, oldest first.
     fn File.versions(self) -> Result<List<Version>, Str>
 
-    /// The contents of version `number`.
-    fn File.read_version(self, number: U32) -> Result<Bytes, Str>
+    /// The contents of version `number`, as `read` gives them.
+    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str>
 
     /// Make version `number` the newest again, as a new version, and return
     /// the new version's number.

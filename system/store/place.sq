@@ -108,12 +108,7 @@ fn is_control(c: Char) -> Bool {
     code < 0x20 || (code >= 0x7f && code < 0xa0)
 }
 
-fn fails(place: Result<Place, Str>) -> Bool {
-    match place {
-        Ok(_) => false,
-        Err(_) => true,
-    }
-}
+fn fails(place: Result<Place, Str>) -> Bool { place is Err(_) }
 
 test "places are inside their zone" {
     let user = Place.of(.User)?

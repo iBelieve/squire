@@ -16,14 +16,14 @@
 //   a line, so old versions stay.
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
-// - `tmp`: compile cache entries that are not all there yet. Opening the disk
-//   removes them.
+// - `tmp`: blobs and compile cache entries that are not all there yet.
+//   Opening the disk removes them.
 //
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
-use @/files/{Found, create_file, create_folder, entries, labels, look, read, remove, rename, revert, versions, write}
+use @/files/{Found, copy, create_file, create_folder, entries, labels, look, read, read_all, remove, rename, revert, versions, write, write_all}
 use @/place/{Place, Zone}
 use @/store/Store
 
@@ -99,18 +99,30 @@ provide squire:storage/Files {
         rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
     }
 
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
+        Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
+    }
+
     resource File { place: Place }
 
     fn File.name(self) -> Result<Str, Str> {
         Ok(self.place.name)
     }
 
-    fn File.read(self) -> Result<Bytes, Str> {
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
         read(store()?, self.place, None)
     }
 
-    fn File.write(self, data: Bytes) -> Result<U32, Str> {
-        Ok(u32(write(store()?, self.place, data)?))
+    fn File.read_all(self) -> Result<Bytes, Str> {
+        read_all(store()?, self.place)
+    }
+
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place, data))?))
+    }
+
+    fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
+        Ok(u32(write_all(store()?, self.place, data)?))
     }
 
     fn File.versions(self) -> Result<List<Version>, Str> {
@@ -119,7 +131,7 @@ provide squire:storage/Files {
         }).to_list())
     }
 
-    fn File.read_version(self, number: U32) -> Result<Bytes, Str> {
+    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str> {
         read(store()?, self.place, Some(int(number)))
     }
 
