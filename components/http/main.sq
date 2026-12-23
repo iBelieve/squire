@@ -338,13 +338,10 @@ fn Pool.take(self, url: Url) -> Option<Connection> {
 
 /// Keep a connection, and drop the oldest if that is one too many.
 fn Pool.keep(self, own kept: Kept) {
-    var all = reversed(take(self.kept))
-    if all.len() == MAX_KEPT {
-        let _ = all.pop()
+    if self.kept.len() == MAX_KEPT {
+        let _ = self.kept.pop_first()
     }
-    var latest_last = reversed(all)
-    latest_last.push(kept)
-    self.kept = latest_last
+    self.kept.push(kept)
 }
 
 fn reversed(own kept: List<Kept>) -> List<Kept>
@@ -441,9 +438,7 @@ fake Egress {
             return Ok(Some(bytes("HTTP/1.1 200 OK\r\nContent-Length: {self.asked.byte_len()}\r\n\r\n{self.asked}")))
         }
         if answers.len() == 0 || self.closed { return Ok(None) }
-        let first = answers[0]
-        answers = answers[1..answers.len()]
-        Ok(Some(bytes(first)))
+        Ok(Some(bytes(answers.pop_first())))
     }
 
     fn Connection.is_quiet(self) -> Bool { !hung_up && !self.closed }

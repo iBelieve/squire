@@ -51,9 +51,10 @@
 //! that comes along with it (`Buffer`, with a device whose queues take
 //! them). Each function must be as the interface has it, with the names
 //! calls give; the interface's defaults are its own. It can leave
-//! some out, and calling one of those fails the test. Its `let`s and
-//! `var`s are the file's, for tests to set and look at, and start anew for
-//! each test, before the file's own `let`s, which can call the fake. A
+//! some out, and calling one of those fails the test. Its `const`s, `let`s
+//! and `var`s are the file's, for tests to set and look at, and start anew
+//! for each test, before the file's own `let`s, which can call the fake. So
+//! what they start as can use the file's `const`s, but none of its `let`s. A
 //! function the interface does not have (`fn answer`) is a helper for the
 //! tests, `Clock.answer(...)`. An async function's fake lets other tasks run
 //! before it starts, as a call to another component does.

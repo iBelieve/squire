@@ -141,11 +141,10 @@ pub fn Checker.data_is_const(self, input: Input, found: Option<Wrong>) -> Result
         return Ok(nil)
     }
     // The lets that could be consts, with the consts they read: one that reads such a
-    // let could be one too. A fake holds no consts: its lets stand in for the
-    // interface's.
+    // let could be one too.
     var lets: List<(Int, Str, Expr)> = []
     for (i, stmt) in input.program.iter().enumerate() {
-        if stmt.comptime || self.in_fakes.get(i).unwrap_or(false) {
+        if stmt.comptime {
             continue
         }
         if let .Let { name, value, mutable: false, .. } = stmt.kind {

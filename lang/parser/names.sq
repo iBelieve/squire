@@ -990,6 +990,7 @@ fn Names.pattern(self, pattern: Pattern) {
             }
         }
         .Bind(name) => self.define(name.text),
+        .Const(name) => self.value(name),
         .Tuple(parts) | .Or(parts) => {
             for part in parts {
                 self.pattern(part)

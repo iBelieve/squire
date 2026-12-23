@@ -1,0 +1,36 @@
+// Looks for patterns, as the tests in ../main.rs tell it to:
+//
+//     program PATTERN TEXT PATTERN TEXT...
+//
+// For each pattern it prints a line `pattern`, then one for each place where
+// it is in the text: where it starts and ends, and each of its groups does. A
+// pattern that is none gives a line with the error.
+use regex/{Match, Regex}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    for pair in args.iter().skip(1).chunks(2) {
+        print("pattern")
+        match Regex.parse(pair[0]) {
+            Ok(regex) => show(regex, pair[1])?,
+            Err(why) => print("error {why}"),
+        }
+    }
+    Ok(nil)
+}
+
+fn show(regex: Regex, text: Str) -> Result<Nil, Str> {
+    let all = regex.find_all(text).map(place).to_list()
+    if regex.is_in(text) != (all.len() > 0) {
+        return Err("is_in and find_all differ")
+    }
+    let groups = regex.groups_all(text).to_list()
+    if groups.iter().map(fn(g) { g.get(0).map(place).unwrap_or("none") }).to_list() != all {
+        return Err("groups_all and find_all differ")
+    }
+    for found in groups {
+        print("found {(0..regex.names.len()).iter().map(fn(n) { found.get(n).map(place).unwrap_or("-") }).to_list().join(" ")}")
+    }
+    Ok(nil)
+}
+
+fn place(found: Match) -> Str { "{found.start}..{found.end}" }

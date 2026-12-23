@@ -769,6 +769,7 @@ impl Items<'_> {
             Pattern::Range(range) => self.literal("pattern range", range.to_string()),
             Pattern::Str(s) => self.literal("pattern Str", format!("{s:?}")),
             Pattern::Bool(b) => self.literal("pattern Bool", b.to_string()),
+            Pattern::Const(name) => self.literal("pattern const", name.to_string()),
             Pattern::Case(case, inner) => {
                 self.label(format!("case pattern {} {}", case.full(), inner.is_some()));
                 if let Some(inner) = inner {

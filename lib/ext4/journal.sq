@@ -487,35 +487,38 @@ fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int, form: Form) -> Re
             }
             break
         }
-        if header.kind == TAGS {
-            for tag in form.tags_in(raw, self.sequence)? {
-                if !blocks.has(start: tag.to, count: 1) && tag.to != place_of_start(blocks.size).0 {
-                    return damaged()
+        match header.kind {
+            TAGS => {
+                for tag in form.tags_in(raw, self.sequence)? {
+                    if !blocks.has(start: tag.to, count: 1) && tag.to != place_of_start(blocks.size).0 {
+                        return damaged()
+                    }
+                    copies.push(Copy { from: at, transaction: transaction, ..tag })
+                    at = self.after(at)
+                    left -= 1
                 }
-                copies.push(Copy { from: at, transaction: transaction, ..tag })
-                at = self.after(at)
-                left -= 1
             }
-        } else if header.kind == REVOKED {
-            for block in form.revoked_in(raw)? {
-                revokes.insert(block)
+            REVOKED => {
+                for block in form.revoked_in(raw)? {
+                    revokes.insert(block)
+                }
+                if revokes.len() + revoked.len() > MAX_REVOKED {
+                    return needs_repair()
+                }
             }
-            if revokes.len() + revoked.len() > MAX_REVOKED {
-                return needs_repair()
+            END => {
+                for copy in copies {
+                    ended.push(copy)
+                }
+                for block in revokes.iter() {
+                    revoked.insert(block, transaction)
+                }
+                copies = []
+                revokes = Set()
+                transaction += 1
+                self.sequence = self.sequence.wrapping_add(1)
             }
-        } else if header.kind == END {
-            for copy in copies {
-                ended.push(copy)
-            }
-            for block in revokes.iter() {
-                revoked.insert(block, transaction)
-            }
-            copies = []
-            revokes = Set()
-            transaction += 1
-            self.sequence = self.sequence.wrapping_add(1)
-        } else {
-            break
+            _ => break,
         }
     }
     Ok(Ended { copies: ended, revoked: revoked })

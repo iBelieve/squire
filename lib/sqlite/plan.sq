@@ -1,0 +1,1124 @@
+// A SELECT, ready to run: what its names are, and how to get its rows
+// (run.sq).
+use @/bind/{Aggregate, Binder, Bound, Given, rule}
+use @/code/Code
+use @/number/LEAST
+use @/parser/Expr
+use @/schema/{Column, Table, View, no_table}
+use @/scope/{Found, Named, Origin}
+use @/select/{Common, Compound, Core, From, Order, Output, Select}
+use @/value/{Collation, Value, same_name}
+use @/value/Affinity
+use @/bind/QUERY
+use @/parser/Binary
+
+/// How something to sort by compares.
+pub record Direction {
+    collation: Collation,
+    descending: Bool,
+    nulls_first: Bool,
+}
+
+/// Something to sort by.
+pub record Term { code: Code, how: Direction }
+
+/// A column to sort the rows of a compound by.
+pub record By {
+    column: Int,
+    how: Direction,
+    /// Whether the query says which collation. Then SQLite sorts the rows
+    /// once more, after those that are alike are gone.
+    explicit: Bool,
+}
+
+/// Where the rows of something in FROM come from.
+pub enum Rows {
+    Table,
+    Query(Query),
+    /// The row of a recursive query that is looked at now.
+    Current(Recursion),
+}
+
+/// Something in FROM.
+pub class Source {
+    named: Named,
+    rows: Rows,
+    /// What has to be true for one of its rows to join those before it.
+    var on: List<Code>,
+    /// What has to be true for the row that makes. Each is here because this
+    /// is the last table in it.
+    var filters: List<Code>,
+    /// The only rowid that can fit, if there is one.
+    var rowid: Option<Code>,
+    /// How many queries there are from this one out to that with the WITH it
+    /// is of. Its rows are about what is around that one.
+    up: Int,
+}
+
+/// One SELECT without what is done with its rows after that.
+pub class Single {
+    sources: List<Source>,
+    /// What has to be true for any row to be there.
+    once: List<Code>,
+    outputs: List<Code>,
+    collations: List<Collation>,
+    distinct: Bool,
+    /// Whether what it gives has functions or queries in it.
+    complex: Bool,
+    /// What it groups by, if it does. By nothing, all rows are one group.
+    groups: Option<List<Term>>,
+    having: Option<Code>,
+    aggregates: List<Aggregate>,
+    var order: List<Term>,
+}
+
+/// A SELECT, with everything in it found.
+pub class Query {
+    /// The names of what it gives, and as a table: there, no two are the
+    /// same.
+    names: List<Str>,
+    columns: List<Str>,
+    /// What its columns compare as, and those of only its last part.
+    bounds: List<Bound>,
+    last: List<Bound>,
+    /// How its columns compare in it, if it has more than one part.
+    collations: List<Collation>,
+    parts: List<(Compound, Single)>,
+    /// If it has more than one part. Those of one part are sorted there.
+    var order: List<By>,
+    var limit: Option<Code>,
+    offset: Option<Code>,
+    /// Whether it uses the row of a query around it.
+    reaches: Bool,
+    recursion: Option<Recursion>,
+    /// Whether columns of its parts have other affinities.
+    mixed: Bool,
+    /// Whether it is of a WITH that says MATERIALIZED.
+    kept: Bool,
+}
+
+/// What of a query's rows is needed.
+pub enum Needs {
+    /// Those of a table that a query reads.
+    Source,
+    /// If there is any, the first.
+    First,
+    /// Which there are.
+    Members,
+    All,
+}
+
+/// A query that reads its own rows: each of them leads to more.
+pub class Recursion {
+    table: Table,
+    bounds: List<Bound>,
+    /// Gives the first rows.
+    setup: Query,
+    var steps: List<Single>,
+    distinct: Bool,
+    /// The row that a step reads.
+    var row: List<Value>,
+}
+
+/// The tables of a WITH, for what is in the query that it is of.
+pub class Scope {
+    commons: List<Common>,
+    outer: Option<Scope>,
+    /// The query around the one that has it.
+    around: Option<Binder>,
+    /// Those that are being read.
+    var making: List<Str>,
+}
+
+/// The scope in a query with `with`, which is in `outer`.
+pub fn Scope.of(with: List<Common>, outer: Option<Scope>, around: Option<Binder>) -> Option<Scope> {
+    if with.len() == 0 { outer } else { Some(Scope { commons: with, outer: outer, around: around, making: [] }) }
+}
+
+/// What a query is in.
+class Place {
+    given: Given,
+    around: Option<Binder>,
+    scope: Option<Scope>,
+    /// What the rows of its VALUES share, after the first.
+    var first: Option<Planned>,
+}
+
+/// Something that a SELECT gives.
+record Item {
+    name: Str,
+    /// The name it has as a column of a table.
+    column: Str,
+    alias: Option<Str>,
+    expr: Expr,
+    bound: Bound,
+}
+
+/// One SELECT, and what it gives.
+class Planned { single: Single, items: List<Item>, binder: Binder, var reaches: Bool }
+
+/// The most tables in one FROM, as in SQLite.
+const MAX_TABLES = 64
+
+/// The query `select`, in the query `around` and the WITHs of `scope`.
+pub fn Query.new(select: Select, given: Given, around: Option<Binder>, scope: Option<Scope>, needs: Needs) -> Result<Query, Str> {
+    given.reads.enter(QUERY)?
+    let planned = Query.plan(select, given, around, scope)
+    given.reads.leave(QUERY)
+    let query = planned?
+    if needs == .First && query.limit is None {
+        query.limit = Some(.Constant(.Integer(1)))
+    }
+    if needs != .Source {
+        query.arrange(false)
+    }
+    Ok(query)
+}
+
+fn Query.plan(select: Select, given: Given, around: Option<Binder>, scope: Option<Scope>) -> Result<Query, Str> {
+    let place = Place { given: given, around: around, scope: Scope.of(select.with, scope, around), first: None }
+    if select.parts.len() == 1 {
+        let planned = place.single(select.parts[0].1, select.order, None)?
+        return place.query([(.All, planned)], [], select, None)
+    }
+    var parts = []
+    for (how, core) in select.parts {
+        parts.push((how, place.single(core, [], None)?))
+    }
+    // SQLite can do more rows after one with an aggregate, but not one.
+    if parts.len() == 2 && select.parts[1].1.is_row() && parts[0].1.single.aggregates.len() > 0 {
+        return Err("misuse of aggregate in VALUES")
+    }
+    let order = compound_order(select.order, parts)?
+    place.query(parts, order, select, None)
+}
+
+/// The query of `parts`, with the limits of `select`.
+fn Place.query(self, parts: List<(Compound, Planned)>, order: List<By>, select: Select, recursion: Option<Recursion>) -> Result<Query, Str> {
+    let first = parts[0].1.items
+    var reaches = false
+    for (how, part) in parts {
+        if part.items.len() != first.len() {
+            return Err("SELECTs to the left and right of {how.name()} do not have the same number of result columns")
+        }
+        reaches = reaches || part.reaches || part.binder.reaches
+    }
+    let nothing = Binder { scope: self.scope, ..Binder.empty(self.given) }
+    let limit = match select.limit {
+        Some(expr) => Some(nothing.bind(expr)?.code),
+        None => None,
+    }
+    let offset = match select.offset {
+        Some(expr) => Some(nothing.bind(expr)?.code),
+        None => None,
+    }
+    let columns = distinct_names(first.iter().map(fn(item) { item.column }).to_list())
+    // SQLite makes what it sorts again a query in FROM.
+    let is_inside = order.iter().any(fn(by) { by.explicit }) && parts.iter().skip(1).any(fn(part) { part.0 != .All })
+    Ok(Query {
+        names: if is_inside { list(columns) } else { first.iter().map(fn(item) { item.name }).to_list() },
+        columns: columns,
+        bounds: bounds_of(parts)?,
+        last: parts[parts.len() - 1].1.items.iter().map(fn(item) { item.bound }).to_list(),
+        collations: list(0..first.len()).iter().map(fn(i) { collation_of(parts, i) }).to_list(),
+        parts: parts.iter().map(fn(part) { (part.0, part.1.single) }).to_list(),
+        order: list(order),
+        limit: limit,
+        offset: offset,
+        reaches: reaches,
+        recursion: recursion,
+        mixed: list(0..first.len()).iter().any(fn(i) { parts.iter().any(fn(part) { !part.1.items[i].bound.is_like(first[i].bound) }) }),
+        kept: false,
+    })
+}
+
+fn Compound.name(self) -> Str {
+    match self {
+        .All => "UNION ALL",
+        .Union => "UNION",
+        .Except => "EXCEPT",
+        .Intersect => "INTERSECT",
+    }
+}
+
+/// `names`, each with a number if one before it is the same.
+fn distinct_names(names: List<Str>) -> List<Str> {
+    var all: List<Str> = []
+    for (i, given) in names.iter().enumerate() {
+        let name = if same_name(given, "true") || same_name(given, "false") { "column{i + 1}" } else { given }
+        var new = name
+        var n = 0
+        while all.iter().any(fn(other) { same_name(other, new) }) {
+            n += 1
+            new = "{name}:{n}"
+        }
+        all.push(new)
+    }
+    all
+}
+
+/// What the columns of a query of `parts` compare as.
+fn bounds_of(parts: List<(Compound, Planned)>) -> Result<List<Bound>, Str> {
+    var all = []
+    for i in 0..parts[0].1.items.len() {
+        let affinity = affinity_of(parts, i)?
+        all.push(Bound { code: .Constant(.Null), affinity, explicit: None, column: Some(parts[0].1.items[i].bound.collation()) })
+    }
+    Ok(all)
+}
+
+/// The affinity of column `i` of a query of `parts`: that of the first with
+/// any, unless another can give what does not go with that.
+fn affinity_of(parts: List<(Compound, Planned)>, i: Int) -> Result<Option<Affinity>, Str> {
+    let Some(from) = list(0..parts.len()).iter().find(fn(k) { parts[k].1.items[i].bound.affinity is Some(_) }) else { return Ok(None) }
+    let affinity = parts[from].1.items[i].bound.affinity.unwrap_or(.Blob)
+    if parts.len() == 1 || affinity == .Blob {
+        return Ok(Some(affinity))
+    }
+    var kinds = 0
+    for (k, (_, part)) in parts.iter().enumerate() {
+        if k != from {
+            kinds = kinds | part.items[i].bound.kinds(part.items[i].expr, part.binder)?
+        }
+    }
+    let unfit = if affinity == .Text { NUMBERS } else { TEXTS }
+    if kinds & unfit != 0 {
+        return Ok(Some(.Blob))
+    }
+    let is_cast = parts[0].1.items[i].expr is .Cast { .. }
+    Ok(Some(if affinity.is_numeric() && is_cast { .Numeric } else { affinity }))
+}
+
+/// Kinds of values, to be added up.
+const NUMBERS = 1
+const TEXTS = 2
+const BLOBS = 4
+const ANY = 7
+
+/// The kinds of values that `expr` can give, as far as SQLite looks: this is
+/// what `binder` binds it to.
+fn Bound.kinds(self, expr: Expr, binder: Binder) -> Result<Int, Str> {
+    if let .Constant(value) = self.code {
+        if !(expr is .Parameter(_) | .Now(_)) {
+            return Ok(match value {
+                .Null => 0,
+                .Integer(_) | .Real(_) => NUMBERS,
+                .Text(_) => TEXTS,
+                .Blob(_) => BLOBS,
+            })
+        }
+    }
+    Ok(match expr {
+        .Parameter(_) | .Now(_) | .Call { .. } => ANY,
+        .Unary { op: .Plus, of } | .Collate { of, .. } => self.kinds(of, binder)?,
+        .Binary { op: .Join, .. } => TEXTS | BLOBS,
+        .Name { .. } | .Query(_) | .Cast { .. } => match self.affinity {
+            Some(.Text) => TEXTS | BLOBS,
+            None | Some(.Blob) => ANY,
+            _ => NUMBERS | BLOBS,
+        },
+        .Case { arms, other, .. } => {
+            var all = 0
+            for (_, then) in arms {
+                all = all | binder.bind(then)?.kinds(then, binder)?
+            }
+            if let Some(then) = other {
+                all = all | binder.bind(then)?.kinds(then, binder)?
+            }
+            all
+        }
+        _ => NUMBERS,
+    })
+}
+
+/// Whether SQLite takes both to have the same affinity. For a column of a
+/// query, having none is not the same as for a number.
+fn Bound.is_like(self, other: Bound) -> Bool {
+    let is_same = self.affinity is Some(_) || self.is_column() == other.is_column()
+    self.affinity == other.affinity && is_same
+}
+
+fn Bound.is_column(self) -> Bool { self.code is .Column(_) | .Of { .. } }
+
+fn Bound.own_collation(self) -> Option<Collation> {
+    if self.explicit is Some(_) { self.explicit } else { self.column }
+}
+
+/// How column `i` of a query of `parts` compares: as the first that says so.
+fn collation_of(parts: List<(Compound, Planned)>, i: Int) -> Collation {
+    for (_, part) in parts {
+        if let Some(collation) = part.items[i].bound.own_collation() {
+            return collation
+        }
+    }
+    .Binary
+}
+
+/// What the rows of a query of `parts` are sorted by.
+fn compound_order(order: List<Order>, parts: List<(Compound, Planned)>) -> Result<List<By>, Str> {
+    let count = parts[0].1.items.len()
+    var all = []
+    for (i, term) in order.iter().enumerate() {
+        let (by, explicit) = term.by.without_collation()?
+        let column = match column_number(by) {
+            Some(n) => {
+                check_number(n, i, count, "ORDER BY")?
+                n - 1
+            }
+            None => {
+                let found = list(0..parts.len()).iter().map(fn(k) { parts[k].1.item_like(by) }).find(fn(at) { at is Some(_) })
+                found.and_then(fn(at) { at }).ok_or("ORDER BY term {i + 1} does not match any column in the result set")?
+            }
+        }
+        let collation = explicit.unwrap_or(collation_of(parts, column))
+        all.push(By {
+            column,
+            how: Direction { collation, descending: term.descending, nulls_first: term.nulls_first },
+            explicit: explicit is Some(_),
+        })
+    }
+    Ok(all)
+}
+
+/// The rows of `table`, which the statement calls `name`, that `filter` is
+/// true for, with all their values.
+pub fn Single.of_table(table: Table, name: Str, filter: Option<Expr>, given: Given) -> Result<Single, Str> {
+    // Without a rowid, a row can have the columns of its key twice.
+    let most = table.columns.iter().reduce(0, fn(most, column) { max(most, column.place + 1) })
+    let source = given.table(Named { most, ..Named(table, name) })
+    let binder = Binder { sources: [source.named], ..Binder.empty(given) }
+    let from = From { of: .Table { name: table.name, main: true }, alias: None, join: source.named.join, on: None, using: None }
+    let joining = Joining { sources: [source], binder: binder, from: [from], reaches: false }
+    let once = joining.place_filters(filter, binder)?
+    Ok(Single {
+        sources: joining.sources,
+        once: once,
+        outputs: [],
+        collations: [],
+        distinct: false,
+        complex: false,
+        groups: None,
+        having: None,
+        aggregates: [],
+        order: [],
+    })
+}
+
+/// The number of the item that `by` is, by its name or as an expression.
+fn Planned.item_like(self, by: Expr) -> Option<Int> {
+    let items = self.items
+    if let .Name { table: None, name, .. } = by {
+        let named = list(0..items.len()).iter().find(fn(i) {
+            match items[i].alias {
+                Some(alias) => same_name(alias, name),
+                None => false,
+            }
+        })
+        if named is Some(_) {
+            return named
+        }
+    }
+    let Ok(bound) = self.binder.bind(by) else { return None }
+    list(0..items.len()).iter().find(fn(i) { items[i].bound.code == bound.code })
+}
+
+/// The number that something to sort or group by is, if it is just that.
+fn column_number(by: Expr) -> Option<Int> {
+    match by {
+        .Constant(.Integer(n)) => Some(n),
+        .Unary { op: .Negate, of } => match column_number(of) {
+            Some(n) if n != LEAST => Some(-n),
+            _ => None,
+        },
+        .Unary { op: .Plus, of } => column_number(of),
+        _ => None,
+    }
+}
+
+fn check_number(n: Int, i: Int, count: Int, what: Str) -> Result<Nil, Str> {
+    if n < 1 || n > count { Err("{what} term {i + 1} is not from 1 to {count}, the columns there are") } else { Ok(nil) }
+}
+
+/// Plan `core`, whose rows are sorted by `order`. `itself` is the query that it
+/// is a step of, if it is recursive.
+fn Place.single(self, core: Core, order: List<Order>, itself: Option<Recursion>) -> Result<Planned, Str> {
+    let is_row = core.is_row()
+    if let (true, Some(first)) = (is_row, self.first) {
+        return self.row_after(first, core)
+    }
+    self.given.reads.plan(1500)?
+    let joining = self.join(core.from, itself)?
+    let binder = Binder { with_aggregates: true, ..joining.binder }
+    let items = items_of(core.outputs, binder)?
+    let grouped = core.group.len() > 0 || binder.aggregates.len() > 0
+    let more = Binder { aliases: aliases_of(items), with_aliases: true, with_aggregates: false, ..binder }
+    if !grouped && core.having is Some(_) {
+        return Err("HAVING clause on a non-aggregate query")
+    }
+    let once = joining.place_filters(core.filter, more)?
+    var groups = []
+    for (i, expr) in core.group.iter().enumerate() {
+        let (by, explicit) = expr.without_collation()?
+        let bound = match column_number(by) {
+            Some(n) => {
+                check_number(n, i, count: items.len(), "GROUP BY")?
+                more.bind(items[n - 1].expr)?
+            }
+            None => more.bind(by)?,
+        }
+        // One that sorts by as many has their directions.
+        let descending = order.len() == core.group.len() && order[i].descending
+        let how = Direction { collation: explicit.unwrap_or(bound.collation()), descending, nulls_first: !descending }
+        groups.push(Term { code: bound.code, how })
+    }
+    more.with_aggregates = grouped
+    let having = match core.having {
+        Some(expr) => Some(more.bind(expr)?.code),
+        None => None,
+    }
+    let terms = terms_of(order, more, items)?
+    let single = Single {
+        sources: joining.sources,
+        once: once,
+        outputs: items.iter().map(fn(item) { item.bound.code }).to_list(),
+        collations: items.iter().map(fn(item) { item.bound.collation() }).to_list(),
+        distinct: core.distinct,
+        complex: joining.binder.complex || binder.complex,
+        groups: if grouped { Some(groups) } else { None },
+        having: having,
+        aggregates: more.aggregates,
+        order: list(terms),
+    }
+    let planned = Planned { single: single, items: items, binder: more, reaches: joining.reaches || joining.binder.reaches || binder.reaches }
+    if is_row {
+        // Only the first can have aggregates.
+        let after = Binder { with_aliases: false, with_aggregates: false, reaches: false, ..more }
+        self.first = Some(Planned { single: Single { groups: None, aggregates: [], ..single }, binder: after, ..planned })
+    }
+    Ok(planned)
+}
+
+/// Whether it is a row of VALUES: only their columns have no text.
+fn Core.is_row(self) -> Bool { self.outputs[0] is .One { text: "", .. } }
+
+/// The plan of `core`, a row of a VALUES after the first. `like` has what
+/// such rows share.
+fn Place.row_after(self, like: Planned, core: Core) -> Result<Planned, Str> {
+    self.given.reads.plan(300 + 100 * core.outputs.len())?
+    let binder = like.binder
+    binder.complex = false
+    let items = items_of(core.outputs, binder)?
+    let single = Single {
+        outputs: items.iter().map(fn(item) { item.bound.code }).to_list(),
+        collations: items.iter().map(fn(item) { item.bound.collation() }).to_list(),
+        complex: binder.complex,
+        ..like.single
+    }
+    Ok(Planned { single, items, ..like })
+}
+
+fn aliases_of(items: List<Item>) -> List<(Str, Expr)> {
+    var all = []
+    for item in items {
+        if let Some(alias) = item.alias {
+            all.push((alias, item.expr))
+        }
+    }
+    all
+}
+
+/// What an ORDER BY sorts by. `items` are what the query gives.
+fn terms_of(order: List<Order>, binder: Binder, items: List<Item>) -> Result<List<Term>, Str> {
+    var all = []
+    for (i, term) in order.iter().enumerate() {
+        // What says how to compare them can come after the number.
+        let (by, explicit) = term.by.without_collation()?
+        let bound = match column_number(by) {
+            // A number is one of the columns it gives.
+            Some(n) => {
+                check_number(n, i, count: items.len(), "ORDER BY")?
+                items[n - 1].bound
+            }
+            None => binder.order_term(by)?,
+        }
+        let collation = explicit.unwrap_or(bound.collation())
+        all.push(Term { code: bound.code, how: Direction { collation, descending: term.descending, nulls_first: term.nulls_first } })
+    }
+    Ok(all)
+}
+
+/// What `outputs` are.
+fn items_of(outputs: List<Output>, binder: Binder) -> Result<List<Item>, Str> {
+    var items = []
+    for output in outputs {
+        match output {
+            .All(of) => {
+                let count = items.len()
+                for item in binder.all_of(of)? {
+                    items.push(item)
+                }
+                if items.len() == count {
+                    return Err(match of {
+                        Some(table) => "no such table: {table}",
+                        None => "no tables specified",
+                    })
+                }
+            }
+            .One { expr, name: alias, text } => {
+                let bound = binder.bind(expr)?
+                let column = alias.unwrap_or(binder.name_of(expr.collated()).unwrap_or(text))
+                items.push(Item { name: alias.unwrap_or(binder.name_of(expr).unwrap_or(text)), column, alias, expr, bound })
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// The name of the column that `expr` is, as its table has it.
+fn Binder.name_of(self, expr: Expr) -> Option<Str> {
+    let .Name { table, name, .. } = expr else { return None }
+    match self.find(table, name) {
+        Ok(Some(found)) => found.name,
+        Ok(None) => self.outer.and_then(fn(outer) { outer.name_of(expr) }),
+        Err(_) => None,
+    }
+}
+
+/// What `*` stands for, or `of.*`.
+fn Binder.all_of(self, of: Option<Str>) -> Result<List<Item>, Str> {
+    var items = []
+    for (i, source) in self.sources.iter().enumerate() {
+        for (j, column) in source.table.columns.iter().enumerate() {
+            let is_shown = match (source.origins, of) {
+                (Some(origins), Some(table)) => !origins[j].rowid && !origins[j].merged && same_name(origins[j].table, table),
+                (Some(origins), None) => {
+                    let name = origins[j].name
+                    !origins[j].rowid && !origins[0..j].iter().any(fn(before) { before.merged && same_name(before.name, name) })
+                }
+                (None, Some(table)) => same_name(source.name, table),
+                (None, None) => true,
+            }
+            let is_merged = of is None && source.using.iter().any(fn(name) { same_name(name, column.name) })
+            if !is_shown || is_merged {
+                continue
+            }
+            let named = Expr.Name { table: Some(source.name), name: column.name, quotes: .Other }
+            var found = self.shown(i, j: j)?
+            if of is None && self.is_joined_right(i, column.name) {
+                found = self.find(None, column.name)?
+            }
+            let bound = found.expect("a column that is there").bound
+            items.push(Item { name: column.name, column: column.name, alias: None, expr: named, bound })
+        }
+    }
+    Ok(items)
+}
+
+/// Column `j` of table `i`, for `*`. SQLite looks it up by name, and fails if
+/// two have that.
+fn Binder.shown(self, i: Int, j: Int) -> Result<Option<Found>, Str> {
+    let source = self.sources[i]
+    let column = source.table.columns[j].name
+    let (table, name, merged) = match source.origins {
+        Some(origins) => (origins[j].table, origins[j].name, origins[j].merged),
+        None => (source.name, column, false),
+    }
+    if self.sources.len() > 1 && table != "" && !merged {
+        return self.find(Some(table), name)
+    }
+    if self.sources.len() == 1 && source.origins is Some(_) && source.name != "" {
+        let _ = self.find(None, column)?
+    }
+    Ok(Some(self.field(i, j)))
+}
+
+/// Whether table `i` is before a RIGHT or a FULL JOIN, and one after it is
+/// joined by the column `name`.
+fn Binder.is_joined_right(self, i: Int, name: Str) -> Bool {
+    let after = self.sources.iter().skip(i + 1).to_list()
+    after.iter().any(fn(s) { s.join.right }) && after.iter().any(fn(s) { s.using.iter().any(fn(u) { same_name(u, name) }) })
+}
+
+/// The tables of a FROM, on the way to being joined.
+class Joining {
+    sources: List<Source>,
+    binder: Binder,
+    /// The ON of each, which has to be true with those before it.
+    from: List<From>,
+    var reaches: Bool,
+}
+
+/// Find what is in `from`.
+fn Place.join(self, from: List<From>, itself: Option<Recursion>) -> Result<Joining, Str> {
+    if from.len() > MAX_TABLES {
+        return Err("at most {MAX_TABLES} tables in a join")
+    }
+    var sources = []
+    var reaches = false
+    var is_used = false
+    for one in from {
+        let source = match (one.of, itself) {
+            (.Table { name, main: false }, Some(recursion)) if same_name(name, recursion.table.name) => {
+                if is_used {
+                    return Err("multiple references to recursive table: {name}")
+                }
+                is_used = true
+                let named = Named { bounds: Some(recursion.bounds), aliased: true, join: one.join, ..Named(recursion.table, one.alias.unwrap_or(name)) }
+                Source.of(named, .Current(recursion))
+            }
+            _ => self.source(one)?,
+        }
+        if let .Query(query) = source.rows {
+            reaches = reaches || query.reaches
+        }
+        sources.push(source)
+    }
+    let binder = Binder {
+        sources: sources.iter().map(fn(s) { s.named }).to_list(),
+        outer: self.around,
+        level: level_in(self.around),
+        scope: self.scope,
+        ..Binder.empty(self.given)
+    }
+    for (i, one) in from.iter().enumerate() {
+        if one.join.natural {
+            if one.on is Some(_) || one.using is Some(_) {
+                return Err("a NATURAL join may not have an ON or USING clause")
+            }
+            binder.join_naturally(i)
+        } else if let Some(names) = one.using {
+            binder.sources[i].using = list(names)
+        }
+    }
+    Ok(Joining { sources: sources, binder: binder, from: from, reaches: reaches })
+}
+
+fn Source.of(named: Named, rows: Rows) -> Source {
+    Source { named: named, rows: rows, on: [], filters: [], rowid: None, up: 0 }
+}
+
+/// The table that `named` is.
+fn Given.table(self, named: Named) -> Source {
+    self.reads.roots.insert(named.table.root)
+    Source.of(named, .Table)
+}
+
+/// What `from` is.
+fn Place.source(self, from: From) -> Result<Source, Str> {
+    match from.of {
+        .Table { name, main } => {
+            let called = from.alias.unwrap_or(name)
+            if let Some((query, up)) = (if main { None } else { self.common(name)? }) {
+                return Ok(Source { up, ..source_of(query, called, from, None) })
+            }
+            match (self.given.find)(name)? {
+                .Table(table) => Ok(self.given.table(Named { aliased: from.alias is Some(_), join: from.join, ..Named(table, called) })),
+                .View(view) => Ok(source_of(self.view(view)?, called, from, None)),
+            }
+        }
+        .Select(select) => Ok(source_of(Query(select, self.given, self.around, self.scope, .Source)?, from.alias.unwrap_or(""), from, None)),
+        .Group(inside) => {
+            let (query, origins) = self.group(inside)?
+            Ok(source_of(query, from.alias.unwrap_or(""), from, Some(origins)))
+        }
+    }
+}
+
+/// The source that `query` is, by the name `name`.
+fn source_of(query: Query, name: Str, from: From, origins: Option<List<Origin>>) -> Source {
+    let named = Named { bounds: Some(query.bounds), origins, aliased: true, join: from.join, ..Named(table_of(name, query.columns, query.bounds), name) }
+    Source.of(named, .Query(query))
+}
+
+/// A table for the rows of a query.
+fn table_of(name: Str, columns: List<Str>, bounds: List<Bound>) -> Table {
+    let all = columns.iter().enumerate().map(fn(numbered) {
+        Column {
+            name: numbered.1,
+            kind: "",
+            affinity: bounds[numbered.0].affinity.unwrap_or(.Blob),
+            collation: .Binary,
+            place: numbered.0,
+            default: .Null,
+            initial: None,
+            written: "",
+            not_null: None,
+        }
+    }).to_list()
+    Table { name: name, columns: all, ..no_table() }
+}
+
+/// The query with other names for what it gives, if `names` are any.
+fn Query.with_names(self, names: Option<List<Str>>, what: Str) -> Result<Query, Str> {
+    let Some(columns) = names else { return Ok(self) }
+    if columns.len() != self.columns.len() {
+        return Err("{what} has {self.columns.len()} values for {columns.len()} columns")
+    }
+    Ok(Query { columns: distinct_names(columns), ..self })
+}
+
+fn Place.view(self, view: View) -> Result<Query, Str> {
+    let views = self.given.views
+    if views.iter().any(fn(name) { same_name(name, view.name) }) {
+        return Err("view {view.name} is circularly defined")
+    }
+    self.given.views.push(view.name)
+    let query = Query(view.select, Given { with: [], ..self.given }, None, None, .Source)
+    let _ = self.given.views.pop()
+    query?.with_names(view.columns, "view {view.name}")
+}
+
+/// How many queries there are around the one in `around`.
+fn level_in(around: Option<Binder>) -> Int {
+    around.map(fn(b) { b.level + 1 }).unwrap_or(0)
+}
+
+/// The query of a WITH that `name` is, if it is one, and how many queries
+/// there are from here out to that with the WITH.
+fn Place.common(self, name: Str) -> Result<Option<(Query, Int)>, Str> {
+    var scope = self.scope
+    while let Some(here) = scope {
+        for common in here.commons {
+            if !same_name(common.name, name) {
+                continue
+            }
+            if here.making.iter().any(fn(other) { same_name(other, name) }) {
+                return Err("circular reference: {common.name}")
+            }
+            here.making.push(common.name)
+            let query = Place { given: self.given, around: here.around, scope: Some(here), first: None }.make(common)
+            let _ = here.making.pop()
+            let named = query?.with_names(common.columns, "table {common.name}")?
+            return Ok(Some((named, self.up_to(here, named)?)))
+        }
+        scope = here.outer
+    }
+    Ok(None)
+}
+
+/// How many queries there are from here out to that with `scope`, which has
+/// `query`. If that is about a row around it, so are all between.
+fn Place.up_to(self, scope: Scope, query: Query) -> Result<Int, Str> {
+    if !query.reaches {
+        return Ok(0)
+    }
+    let up = level_in(self.around) - level_in(scope.around)
+    if up < 0 {
+        // An aggregate of a query further out has it.
+        return Err("a table of a WITH cannot be used outside its query")
+    }
+    var between = self.around
+    for _ in 0..up {
+        if let Some(binder) = between {
+            binder.reaches = true
+            between = binder.outer
+        }
+    }
+    Ok(up)
+}
+
+/// How often `core` has the table `name` in its FROM.
+fn Core.reads(self, name: Str) -> Bool {
+    self.from.iter().any(fn(from) {
+        match from.of {
+            .Table { name: table, main: false } => same_name(table, name),
+            _ => false,
+        }
+    })
+}
+
+/// The query of a table of a WITH.
+fn Place.make(self, common: Common) -> Result<Query, Str> {
+    let select = common.select
+    let parts = select.parts
+    let hidden = select.with.iter().any(fn(other) { same_name(other.name, common.name) })
+    // The last ones that read the table itself are its steps.
+    let how = parts[parts.len() - 1].0
+    var first = parts.len()
+    while !hidden && first > 1 && (how == .All || how == .Union) && parts[first - 1].0 == how && parts[first - 1].1.reads(common.name) {
+        first -= 1
+    }
+    if first == parts.len() {
+        return Ok(Query { kept: common.kept, ..Query(select, self.given, self.around, self.scope, .Source)? })
+    }
+    let place = Place { given: self.given, around: self.around, scope: Scope.of(select.with, self.scope, self.around), first: None }
+    var planned = []
+    for (op, core) in parts[0..first] {
+        planned.push((op, place.single(core, [], None)?))
+    }
+    let setup = place.query(planned, [], Select { limit: None, offset: None, ..select }, None)?.with_names(common.columns, "table {common.name}")?
+    let recursion = Recursion {
+        table: table_of(common.name, setup.columns, setup.bounds),
+        bounds: setup.bounds,
+        setup: setup,
+        steps: [],
+        distinct: how == .Union,
+        row: [],
+    }
+    var reaches = setup.reaches
+    for (op, core) in parts[first..parts.len()] {
+        let step = place.single(core, [], Some(recursion))?
+        if step.single.groups is Some(_) {
+            return Err("recursive aggregate queries not supported")
+        }
+        reaches = reaches || step.reaches
+        recursion.steps.push(step.single)
+        planned.push((op, step))
+    }
+    let order = compound_order(select.order, planned)?
+    place.query(planned, order, select, Some(recursion))
+}
+
+/// The join in parentheses `from`, and what its columns are of.
+fn Place.group(self, from: List<From>) -> Result<(Query, List<Origin>), Str> {
+    let joining = self.join(from, None)?
+    let binder = joining.binder
+    var items = []
+    var origins = []
+    let add = fn(name: Str, bound: Bound) {
+        Item { name, column: name, alias: None, expr: .Constant(.Null), bound }
+    }
+    for (i, source) in binder.sources.iter().enumerate() {
+        // What the next one is joined by comes before all that is the same.
+        if i + 1 < binder.sources.len() {
+            for name in binder.sources[i + 1].using {
+                let found = binder.find(None, name)?.ok_or("cannot join using column {name} - column not present in both tables")?
+                items.push(add(name, found.bound))
+                origins.push(Origin { table: "", name, merged: true, rowid: false })
+            }
+        }
+        for (j, column) in source.table.columns.iter().enumerate() {
+            let origin = match source.origins {
+                Some(inner) => inner[j],
+                None => Origin { table: source.name, name: column.name, merged: false, rowid: false },
+            }
+            let found = if origin.rowid { Some(binder.field(i, j)) } else { binder.shown(i, j)? }
+            items.push(add(column.name, found.expect("a column that is there").bound))
+            origins.push(origin)
+        }
+        if source.table.has_rowid {
+            let name = ["_ROWID_", "ROWID", "OID"].iter().find(fn(n) { source.table.column(n) is None })
+            if let Some(alias) = name {
+                items.push(add(alias, binder.rowid_field(i).bound))
+                origins.push(Origin { table: source.name, name: alias, merged: false, rowid: true })
+            }
+        }
+    }
+    let once = joining.place_filters(None, binder)?
+    let single = Single {
+        sources: joining.sources,
+        once: once,
+        outputs: items.iter().map(fn(item) { item.bound.code }).to_list(),
+        collations: [],
+        distinct: false,
+        complex: false,
+        groups: None,
+        having: None,
+        aggregates: [],
+        order: [],
+    }
+    let planned = Planned { single: single, items: items, binder: binder, reaches: joining.reaches || binder.reaches }
+    let all = Select { with: [], parts: [], order: [], limit: None, offset: None }
+    Ok((self.query([(.All, planned)], [], all, None)?, origins))
+}
+
+/// Take away what the order of a query in FROM is for if it does not matter,
+/// and give this one the limit of it where SQLite does so: there,
+/// `SELECT * FROM (SELECT a FROM t LIMIT 2) ORDER BY a` gives the two least.
+/// `blocked` is whether SQLite would make it a part of a query where that
+/// can't be.
+fn Query.arrange(self, blocked: Bool) -> Nil {
+    if let Some(recursion) = self.recursion {
+        recursion.setup.arrange(false)
+        for step in recursion.steps {
+            step.arrange(true)
+        }
+        return
+    }
+    if self.parts.len() > 1 {
+        for (_, part) in self.parts {
+            part.arrange(true)
+        }
+        return
+    }
+    let single = self.parts[0].1
+    let blocks = blocked || self.limit is Some(_) || single.is_blocking()
+    let inner = if blocks || single.order.len() == 0 { None } else { self.limited() }
+    if let Some(limited) = inner {
+        let is_plain = limited.parts.len() == 1 || single.order.iter().all(fn(term) { single.outputs.contains(term.code) })
+        if is_plain {
+            self.limit = replace(limited.limit, None)
+        }
+    }
+    single.arrange(blocks)
+}
+
+/// The same for the queries in it.
+fn Single.arrange(self, blocked: Bool) -> Nil {
+    let needs_order = self.aggregates.iter().any(fn(a) { a.kind != .Count && a.kind != .Max && a.kind != .Min })
+    for source in self.sources {
+        let .Query(query) = source.rows else { continue }
+        let is_free = query.limit is None && query.recursion is None && !query.kept
+        if is_free && !needs_order && (self.order.len() > 0 || self.sources.len() > 1) {
+            query.order = []
+            if query.parts.len() == 1 {
+                query.parts[0].1.order = []
+            }
+        }
+        let is_apart = self.groups is Some(_) || query.kept || self.complex && query.parts[0].1.order.len() > 0
+        query.arrange(blocked && !is_apart && query.can_merge())
+    }
+}
+
+/// Whether it can't have the limit of the query it reads.
+fn Single.is_blocking(self) -> Bool {
+    self.distinct || self.groups is Some(_) || self.once.len() > 0 || self.sources.len() != 1 || self.sources[0].filters.len() > 0
+}
+
+/// Whether SQLite can make it a part of the query that reads it.
+fn Query.can_merge(self) -> Bool {
+    let is_simple = self.parts.iter().all(fn(part) {
+        part.0 == .All && !part.1.distinct && part.1.groups is None && part.1.sources.len() > 0
+    })
+    is_simple && !self.kept && self.offset is None && self.recursion is None && (self.parts.len() == 1 || self.order.len() == 0 && !self.mixed)
+}
+
+/// The query it reads that has a limit it can take over.
+fn Query.limited(self) -> Option<Query> {
+    let .Query(inner) = self.parts[0].1.sources[0].rows else { return None }
+    if !inner.can_merge() {
+        return None
+    }
+    if inner.limit is Some(_) {
+        return if inner.parts[0].1.order.len() == 0 { Some(inner) } else { None }
+    }
+    if inner.parts.len() > 1 || inner.parts[0].1.is_blocking() { None } else { inner.limited() }
+}
+
+/// Something that has to be true, the last table in it, and what a rowid has
+/// to be for that.
+record Condition { code: Code, last: Int, rowids: List<(Int, Code)> }
+
+/// Put each part of `filter`, the WHERE that `binder` binds, and of the ONs
+/// where it can be tested first. Gives those that are about no table.
+fn Joining.place_filters(self, filter: Option<Expr>, binder: Binder) -> Result<List<Code>, Str> {
+    let count = self.sources.len()
+    let rights = list(0..count).iter().filter(fn(i) { self.sources[i].named.join.right }).to_list()
+    var once: List<Code> = []
+    for (i, source) in self.sources.iter().enumerate() {
+        var all = []
+        for name in source.named.using {
+            let (left, right) = self.binder.joined_by(i, name)?
+            let code = Code.Compare { op: .Equal, left: left.code, right: right.code, rule: rule(left: left, right: right) }
+            let is_rowid = source.named.table.rowid_column is Some(_) && source.named.table.column(name) == source.named.table.rowid_column
+            all.push(Condition { code, last: i, rowids: if is_rowid { [(i, left.code)] } else { [] } })
+        }
+        if let Some(on) = self.from[i].on {
+            for one in conditions(on, self.binder)? {
+                all.push(one)
+            }
+        }
+        let is_outer = source.named.join.left || source.named.join.right
+        for condition in all {
+            if condition.last > i && (is_outer || rights.len() > 0) {
+                return Err("ON clause references tables to its right")
+            }
+            if is_outer {
+                source.on.push(condition.code)
+                source.look_up(condition, i)
+            } else if let Some(code) = self.put(condition, if rights.len() > 0 { [i] } else { [] }) {
+                once.push(code)
+            }
+        }
+    }
+    if let Some(expr) = filter {
+        for condition in conditions(expr, binder)? {
+            if let Some(code) = self.put(condition, rights) {
+                once.push(code)
+            }
+        }
+    }
+    Ok(once)
+}
+
+/// Test `condition` after its last table, but not before the last of
+/// `rights`: those give rows without what is before them. Gives it back if it
+/// is about none.
+fn Joining.put(self, condition: Condition, rights: List<Int>) -> Option<Code> {
+    let at = max(condition.last, rights.last().unwrap_or(-1))
+    if at < 0 {
+        return Some(condition.code)
+    }
+    let source = self.sources[at]
+    source.filters.push(condition.code)
+    if !source.named.join.left && !source.named.join.right {
+        source.look_up(condition, at)
+    }
+    None
+}
+
+/// Look rows up by their rowid, if `condition` only allows one. The source is
+/// table `i`.
+fn Source.look_up(self, condition: Condition, i: Int) -> Nil {
+    if self.rowid is None && self.rows is .Table {
+        self.rowid = condition.rowids.iter().find(fn(r) { r.0 == i }).map(fn(r) { r.1 })
+    }
+}
+
+/// The parts of `expr` that all have to be true.
+fn conditions(expr: Expr, binder: Binder) -> Result<List<Condition>, Str> {
+    if let .Binary { op: .And, left, right } = expr {
+        if binder.decided(expr) is None {
+            var all = conditions(left, binder)?
+            for one in conditions(right, binder)? {
+                all.push(one)
+            }
+            return Ok(all)
+        }
+    }
+    if let .Binary { op, left, right } = expr {
+        let is_equality = op == .Equal || op == .Is && binder.truth_in(right) is None
+        if is_equality && (left is .Name { .. } || right is .Name { .. }) {
+            return Ok([equality(op, left: left, right: right, binder)?])
+        }
+    }
+    let (bound, last) = binder.bind_apart(expr)?
+    Ok([Condition { code: bound.code, last, rowids: [] }])
+}
+
+/// What `expr` is, and the last table in it, or -1.
+fn Binder.bind_apart(self, expr: Expr) -> Result<(Bound, Int), Str> {
+    self.highest = -1
+    let bound = self.bind(expr)?
+    Ok((bound, self.highest))
+}
+
+/// That `left` and `right` are the same, which can ask for a rowid.
+fn equality(op: Binary, left: Expr, right: Expr, binder: Binder) -> Result<Condition, Str> {
+    let (a, last_a) = binder.bind_apart(left)?
+    let (b, last_b) = binder.bind_apart(right)?
+    var rowids = []
+    for (expr, one, other, last) in [(left, a, b, last_b), (right, b, a, last_a)] {
+        if !(expr is .Name { .. }) {
+            continue
+        }
+        if let Some(i) = binder.rowid_of(one.code) {
+            if last < i {
+                rowids.push((i, other.code))
+            }
+        }
+    }
+    let code = Code.Compare { op, left: a.code, right: b.code, rule: rule(left: a, right: b) }
+    Ok(Condition { code, last: max(last_a, last_b), rowids })
+}
+
+/// The table that `code` is the rowid of.
+fn Binder.rowid_of(self, code: Code) -> Option<Int> {
+    match code {
+        .Rowid => Some(0),
+        .RowidOf(i) => Some(i),
+        .Column(j) if self.sources[0].table.rowid_column == Some(j) => Some(0),
+        .Of { source, column } if self.sources[source].table.rowid_column == Some(column) => Some(source),
+        _ => None,
+    }
+}

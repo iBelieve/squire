@@ -53,8 +53,8 @@ def show(db, query):
     except apsw.Error as error:
         print(f"error {error}")
         return
-    if not sql.startswith(("SELECT", "\ufeffSELECT")):
-        changes = db.changes() if sql[:6].upper() in ("INSERT", "UPDATE", "DELETE", "REPLAC") else 0
+    if not info.description:
+        changes = db.changes() if sql.upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "WITH")) else 0
         print(f"changes {changes} {db.last_insert_rowid()}")
         return
     names = "|".join(column[0] for column in info.description)

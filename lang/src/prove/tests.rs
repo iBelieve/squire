@@ -858,6 +858,24 @@ fn either_of_two_trees() {
 }
 
 #[test]
+fn a_queue() {
+    finds(
+        "class Pool { var kept: List<Int>, invariant kept.len() <= 2 }\n\
+         fn Pool.keep(self, n: Int) { if self.kept.len() == 2 { print(self.kept.pop_first()) }\nself.kept.push(n) }\n\
+         const OPEN = 1\n\
+         fn half(n: Int) -> Int requires n > 0 { n / 2 }\n\
+         fn f(n: Int) -> Int { match n { OPEN => half(n), _ => 0 } }\n\
+         let p = Pool { kept: [] }\nfor i in 0..4 { p.keep(f(i)) }",
+        &[
+            "the invariants that Pool.keep keeps",
+            "half requires n > 0",
+            "the rules of the Pool made here",
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn a_long_range() {
     fails(
         "fn short(n: Int) -> Int requires n < 9_000_000_000_000 { n }\nfn f(r: Range) -> Int { short(r.len()) }\n\

@@ -466,6 +466,8 @@ fn put() {
     files.insert(0, lead)
     for f in files { print(f.name) }
     drop(files.pop())
+    let first = files.pop_first()
+    print("took {first.name}, left {files.len()}")
 }
 put()
 fn too_far() {

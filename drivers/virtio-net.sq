@@ -227,12 +227,11 @@ fake Device {
         if (writes && incoming.len() == 0) || (!writes && !works) {
             return None
         }
-        var chain = self.chains.pop()
+        var chain = self.chains.pop_first()
         let part = chain.pop()
         var written = 0
         if writes {
-            let frame = bytes(incoming[0])
-            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            let frame = incoming.pop_first()
             part.buffer.bytes.set_bytes(0, frame)
             written = frame.len()
         } else {

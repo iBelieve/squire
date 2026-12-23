@@ -55,7 +55,7 @@ fn Expr.worked_out(self, value: Fixed) -> Option<Fixed> {
 }
 
 /// `left op right`, of two values that are not `&&` or `||`'s.
-fn Op.of(self, left: Fixed, right: Fixed) -> Option<Fixed> {
+pub fn Op.of(self, left: Fixed, right: Fixed) -> Option<Fixed> {
     let order = left.order(right)?
     match self {
         .Equal => Some(.Bool(order == 0)),

@@ -509,6 +509,9 @@ pub enum Pattern {
     Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
+    /// `OFFER`: the value of a const. Only in code that is not checked: the
+    /// checker puts the value in its place.
+    Const(Rc<str>),
     /// `.Case` or `.Case(pattern)`.
     Case(Box<CaseName>, Option<Box<Pattern>>),
     /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with

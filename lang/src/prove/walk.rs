@@ -1733,6 +1733,8 @@ impl<'p, 'a> Walk<'p, 'a> {
         };
         match pattern {
             Pattern::Any | Pattern::Bind(_) => Fact::True,
+            // The checker put its value there.
+            Pattern::Const(_) => unknown(self),
             Pattern::Int(n) => {
                 let sum = self.number(val, ty);
                 Fact::same(&sum, &Sum::number(*n)).unwrap_or_else(|| unknown(self))
@@ -3630,11 +3632,15 @@ impl Walk<'_, '_> {
                     let more = walk.len(&vals[0]);
                     len.plus(1, &more)
                 }
-                "pop" => {
+                "pop" | "pop_first" => {
                     let some = Fact::at_least(&len, &one);
                     walk.or_fails(s, some);
-                    out = match (list, len.minus(&one)) {
-                        (Val::Thing(t, _), Some(last)) => walk.part(*t, Part::At(last), ty),
+                    let which = match name {
+                        "pop" => len.minus(&one),
+                        _ => Some(Sum::default()),
+                    };
+                    out = match (list, which) {
+                        (Val::Thing(t, _), Some(which)) => walk.part(*t, Part::At(which), ty),
                         _ => walk.any(ty),
                     };
                     walk.learn_rules(s, &out, ty)?;

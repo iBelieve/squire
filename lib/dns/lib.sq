@@ -152,10 +152,10 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         let start = Start.from_bytes(self.take(START)?, 0).ok()?
         let end = self.at + int(start.size)
         if start.class_ == INTERNET && names.contains(owner) {
-            if start.kind == ADDRESS && start.size == 4 {
-                found.push(self.take(4)?)
-            } else if start.kind == ALIAS {
-                names.push(self.name()?)
+            match start.kind {
+                ADDRESS if start.size == 4 => found.push(self.take(4)?),
+                ALIAS => names.push(self.name()?),
+                _ => {}
             }
         }
         if end > self.message.len() {
