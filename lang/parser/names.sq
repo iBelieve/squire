@@ -151,7 +151,7 @@ pub fn Modules.passed_on(self) -> List<Passed> {
         if one.public {
             for used in one.names {
                 let name = used.alias.unwrap_or(used.name)
-                passed.push(Passed { name, global: self.scopes[0].at(name).global })
+                passed.push(Passed { name, global: self.scopes[0][name].global })
             }
         }
     }
