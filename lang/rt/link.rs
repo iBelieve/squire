@@ -156,6 +156,12 @@ fn compile_fmt(source: &Path, out_dir: &Path) -> Result<Vec<u8>> {
             "-o",
         ])
         .arg(&out)
+        // A panic says where in the source it is: the same wherever that is,
+        // so that a program compiles to the same bytes everywhere.
+        .arg(format!(
+            "--remap-path-prefix={}=lang/rt",
+            source.parent().unwrap_or(Path::new("")).display()
+        ))
         .arg(source)
         // Cargo's flags for this crate's own target are not for this one.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
