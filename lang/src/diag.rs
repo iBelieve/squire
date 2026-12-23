@@ -435,6 +435,24 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "contract-types",
+        title: "a type that a provide or interface block does not have",
+        explain: "What others can call says all of its types, so each one is in a provide or interface block.\n\
+                  In a package, a block can take a record or an enum from a module or a library, with a use\n\
+                  line at its top; the rest of the file then knows the type too. What the type holds is in a\n\
+                  block as well. A class or a resource is defined in its block.\n\n\
+                  provide Syntax {\n\
+                  \u{20}   use @/package/{Problem, Sources}\n\
+                  \u{20}   fn check(sources: Sources) -> List<Problem> { ... }\n\
+                  }",
+        patterns: &[
+            "a contract's types",
+            "a type a contract uses",
+            "a block takes only records and enums",
+            "types come with its contract",
+        ],
+    },
+    Code {
         name: "package-rules",
         title: "something a package's file cannot do",
         explain: "Only main.sq has code that runs by itself: the other files define things. A library's files\n\

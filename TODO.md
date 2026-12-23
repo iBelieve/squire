@@ -68,6 +68,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Use `use` in the `provide` block of `lang/parser/main.sq`, in place of its five records that copy those of `package.sq` and `lexer.sq`, once its seed is made by a compiler that has it.
+- Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.

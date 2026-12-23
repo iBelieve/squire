@@ -4,15 +4,17 @@
 // theirs). lang/src/package.rs says which names a file has.
 use @/lexer/Pos
 use @/package/{Faked, Placed, Problem, Sources}
-use @/tree/{Arg, CaseName, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
+use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
 use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
 
 /// Something a file defines at its top level: a function, a variable, a trait
 /// or a type.
-record Item {
+class Item {
     /// Its name in the whole program.
-    global: Str,
+    var global: Str,
     public: Bool,
+    /// Whether it is a record or an enum, which a contract can take.
+    is_data: Bool,
     /// An enum's cases.
     cases: List<Str>,
 }
@@ -35,6 +37,9 @@ pub class Modules {
     world: Set<Str>,
     /// What each file defines.
     items: List<Map<Str, Item>>,
+    /// The types that the root's blocks take from other files, which are then
+    /// the program's, as the root's own are; and the path of the file of each.
+    var taken: Map<Str, Str>,
     /// What each file's names mean: its own items and its `use` lines'.
     var scopes: List<Map<Str, Meaning>>,
     /// The WIT interfaces some file uses, by the name it goes by, and the path
@@ -81,9 +86,10 @@ pub fn Modules.new(sources: Sources, files: List<File>, codes: List<List<Placed>
             types.insert(ty.at)
         }
     }
-    let items = codes.iter().enumerate().map(fn(code) { defined(sources, code.0, code.1, types) }).to_list()
     Modules {
-        sources, files: list(files), world, items,
+        sources, files: list(files), world,
+        items: codes.iter().enumerate().map(fn(code) { defined(sources, code.0, code.1, types) }).to_list(),
+        taken: Map(),
         scopes: files.iter().map(fn(_) { Map() }).to_list(),
         interfaces, used, order: [], seen: Set(), private: [], faked, left_out, problems: [],
     }
@@ -98,17 +104,18 @@ fn defined(sources: Sources, file: Int, code: List<Placed>, faked: Set<Pos>) -> 
             .Let { name, .. } if name.text == "_" => {}
             .Unpack { pattern, .. } => {
                 for name in pattern.texts() {
-                    items.insert(name, Item { global: sources.global(file, name), public: false, cases: [] })
+                    items.insert(name, Item { global: sources.global(file, name), public: false, is_data: false, cases: [] })
                 }
             }
             .Type(TypeDef { name, body: .Enum(cases), .. }) if !faked.contains(stmt.at) => {
                 let own_cases = cases.iter().map(fn(c) { c.name }).to_list()
-                items.insert(name.text, Item { global: sources.global(file, name.text), public: stmt.public, cases: own_cases })
+                items.insert(name.text, Item { global: sources.global(file, name.text), public: stmt.public, is_data: true, cases: own_cases })
             }
             .Type(_) if faked.contains(stmt.at) => {}
             kind => {
                 if let Some(name) = kind.defines() {
-                    items.insert(name, Item { global: sources.global(file, name), public: stmt.public, cases: [] })
+                    let is_data = kind is .Type(TypeDef { body: .Record(_), .. })
+                    items.insert(name, Item { global: sources.global(file, name), public: stmt.public, is_data, cases: [] })
                 }
             }
         }
@@ -237,8 +244,46 @@ fn Modules.offered(self, file: Int, name: Str) -> Result<Item, Str> {
     Err("{path} has no item {name}{if offers.len() == 0 { ": nothing in it is pub" } else { "; it offers {offers.join(", ")}" }}")
 }
 
+/// Make each type that the root's blocks take from another file the program's,
+/// for the world to find. What is wrong with their `use` lines, `import` says.
+fn Modules.take(self) {
+    for one in self.files[0].header.items {
+        if !one.in_contract {
+            continue
+        }
+        if let Ok(target) = self.target(0, one) {
+            for used in one.names {
+                if let Ok(item) = self.offered(target, used.name) {
+                    let name = own_name(item.global)
+                    if let (Some(file), true) = (self.file_of(item.global), item.is_data && name == used.name) {
+                        item.global = name
+                        self.taken.insert(name, self.sources.files[file].path)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The comments on the types that the root's blocks take from other files.
+pub fn Modules.taken_docs(self) -> List<Doc> {
+    self.take()
+    var docs: List<Doc> = []
+    for name in self.taken.keys() {
+        if let Some(file) = self.file_of(name) {
+            for doc in self.files[file].docs {
+                if doc.of == name || doc.of.starts_with("{name}.") {
+                    docs.push(doc)
+                }
+            }
+        }
+    }
+    docs
+}
+
 /// Work out what each file's names mean, and which files it uses.
 pub fn Modules.imports(self) {
+    self.take()
     var edges: List<List<Int>> = []
     for (i, file) in self.files.iter().enumerate() {
         let items = self.items[i]
@@ -274,7 +319,14 @@ fn Modules.import(self, file: Int, target: Int, one: ItemUse) {
         let here = used.alias.unwrap_or(used.name)
         match self.offered(target, used.name) {
             Ok(item) => {
-                if self.scopes[file].contains_key(here) {
+                if one.in_contract && !item.is_data {
+                    self.wrong(used.at, "a block takes only records and enums from other files, and {here} is neither: define a class or a resource in the block, and call the rest from its functions")
+                } else if one.in_contract && own_name(item.global) != here {
+                    self.wrong(used.at, "{here} is another name of {own_name(item.global)}, and a contract's types go by their own")
+                }
+                if self.scopes[file].contains_key(here) && one.in_contract {
+                    self.wrong(used.at, "{here} is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
+                } else if self.scopes[file].contains_key(here) {
                     let other = if is_type_name(here) { "Other{here}" } else { "other_{here}" }
                     self.wrong(used.at, "{here} is already a name in this file: give this one another, like `use {one.from()}/{used.name} as {other}`")
                 }
@@ -325,7 +377,7 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
             let here = used.alias.unwrap_or(used.name)
             // One with an error of its own has no meaning.
             let known = match self.scopes[file].get(here) { Some(meaning) => meaning.imported, None => false }
-            if known && !one.public && !names.used.contains(here) {
+            if known && !one.public && !one.in_contract && !names.used.contains(here) {
                 self.wrong(used.at, "the file takes {here} from {one.from()} but never uses it: take it out of the use line")
             }
         }
@@ -335,11 +387,16 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
 /// Which package the global name `name` is from; None if it is built in (or
 /// the world's).
 fn Modules.owner(self, name: Str) -> Option<Int> {
+    match self.file_of(name) { Some(file) => Some(self.sources.files[file].package), None => None }
+}
+
+/// Which file defines the global name `name`.
+fn Modules.file_of(self, name: Str) -> Option<Int> {
     let short = own_name(name)
     let found = self.items.iter().enumerate().find(fn(file) {
         match file.1.get(short) { Some(item) => item.global == name, None => false }
     })
-    match found { Some((file, _)) => Some(self.sources.files[file].package), None => None }
+    match found { Some((file, _)) => Some(file), None => None }
 }
 
 /// Where a function is defined, for whose its name is.
@@ -382,6 +439,10 @@ fn Names.meaning(self, name: Str) -> Str {
     // were built in.
     if self.file != 0 && modules.items[0].contains_key(name) {
         self.wrong("{name} is in {modules.sources.files[0].path}, the root, which no other file can use: move it to a module")
+        return name
+    }
+    if let Some(file) = modules.taken.get(name) {
+        self.wrong("{name} is in {file}, and this file does not use it: add a use line for it at the top of this file")
         return name
     }
     let path = modules.interfaces.get(name)

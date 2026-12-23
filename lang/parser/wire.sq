@@ -176,8 +176,9 @@ pub fn Writer.outline(self, program: Parsed, kind: Kind, uses: List<InterfaceUse
     for contract in root.contracts {
         self.contract(contract)
     }
-    self.count(root.docs.len())
-    for Doc { of, text } in root.docs {
+    let docs = program.docs()
+    self.count(docs.len())
+    for Doc { of, text } in docs {
         self.text(of)
         self.text(text)
     }
