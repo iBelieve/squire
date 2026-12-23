@@ -198,7 +198,7 @@ test "rows as they are written" {
         }
     }
     // 126 values: with its own size, what is before them takes 128 bytes.
-    let many = row_of(list(0..127).iter().map(fn(_) -> Value { .Null }).to_list(), 4)?
+    let many = row_of([Value.Null].repeat(127), 4)?
     assert_eq((many.len(), many[0], many[1]), (129, u8(0x81), u8(1)))
 }
 

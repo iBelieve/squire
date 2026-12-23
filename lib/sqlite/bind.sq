@@ -406,7 +406,7 @@ fn Binder.truth_named(self, name: Str) -> Option<Bool> {
 
 fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<Bound, Str> {
     if table is Some(_) && !self.with_rowid {
-        return Err("the \".\" operator prohibited in index expressions")
+        return Err(r#"the "." operator prohibited in index expressions"#)
     }
     if let Some(bound) = self.look(table, name)? {
         return Ok(bound)
