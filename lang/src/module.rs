@@ -1467,6 +1467,7 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
                 source: read.text,
                 program,
                 todos,
+                checker,
             });
         }
         Err(Found::All(diagnostics)) => diagnostics,
