@@ -243,24 +243,44 @@ struct TraitDefaults {
     impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
+/// The interpreter. A clone runs the same program: they share its
+/// [`State`]. A Stream's writer keeps one, as it runs between the calls
+/// that read the Stream.
+#[derive(Clone)]
 pub struct Interp {
+    state: Rc<State>,
+    pub max_steps: u64,
+    /// Where a module's imports go (see [`crate::module`]).
+    pub host: Option<Rc<dyn Host>>,
+    /// Where printed lines go, if not to [`output`](State::output): a
+    /// module's console. Then there is no limit on output.
+    pub print_to: Option<Rc<PrintFn>>,
+}
+
+impl std::ops::Deref for Interp {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+/// What changes as a program runs.
+#[derive(Default)]
+pub struct State {
+    /// The types the program defines: a Stream's writer that runs across
+    /// inputs sees those defined since it started.
+    pub types: RefCell<Rc<Types>>,
     pub globals: RefCell<HashMap<Rc<str>, Value>>,
-    pub types: Types,
     /// What the program printed, a line each.
     pub output: RefCell<Vec<String>>,
     output_bytes: Cell<usize>,
     steps: Cell<u64>,
-    pub max_steps: u64,
     /// The running task's: see [`Saved`].
     depth: Cell<u32>,
     /// Whether a method that changes a Map runs ([`WHOLE`]).
     whole: Cell<bool>,
     line: Cell<u32>,
-    /// Where a module's imports go (see [`crate::module`]).
-    pub host: Option<Rc<dyn Host>>,
-    /// Where printed lines go, if not to [`output`](Self::output): a
-    /// module's console. Then there is no limit on output.
-    pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes; and fields a call of a module's export
     /// replaced while others waited. Each with how many calls had begun
@@ -336,6 +356,119 @@ impl<'a> Running<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// What writes a Stream: the call of a function that yields its items,
+/// which runs, in the task of who reads the Stream, as it is read.
+#[derive(Default)]
+pub struct Writer {
+    /// The function, its arguments, and which of its type parameters stand
+    /// for resources (as bits), until it starts.
+    call: RefCell<Option<(Value, Vec<Value>, u64)>>,
+    running: RefCell<Option<Running<'static>>>,
+    /// Whether a task reads it: from when it asks for an item until it has
+    /// it. Nobody else can meanwhile, not even the writer's own code.
+    reading: Cell<bool>,
+    /// What it has of the interpreter while it does not run: its depth
+    /// counts from its reader's.
+    saved: RefCell<Saved>,
+    /// What it gave last: an item, or as it ended, its Result.
+    given: RefCell<Option<Value>>,
+}
+
+impl Writer {
+    /// Run it until it yields an item, which is then in `given`, or ends,
+    /// with its Result there: whether it yielded one.
+    async fn read(&self, interp: &Interp) -> Result<bool, Flow> {
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
+        let call = self.call.take();
+        if let Some((f, args, resources)) = call {
+            let own = interp.clone();
+            *self.running.borrow_mut() = Some(Running {
+                run: Box::pin(async move { own.write(f, args, resources).await }),
+                slot: Rc::default(),
+                done: false,
+            });
+        }
+        if self.running.borrow().is_none() {
+            return interp.fail("this Stream's writer failed".into());
+        }
+        let reading = Reading::new(self);
+        let reader = interp.tasks.borrow().current;
+        let next = std::future::poll_fn(|cx| {
+            let mut running = self.running.borrow_mut();
+            let Some(running) = running.as_mut() else {
+                unreachable!("only its reader ends it");
+            };
+            // Another task may run here: one its code started.
+            if interp.tasks.borrow().current != reader {
+                return pin!(Step { running, interp }).poll(cx);
+            }
+            let depth = interp.depth.get();
+            interp.swap_kept(&mut self.saved.borrow_mut(), depth);
+            let next = pin!(Step { running, interp }).poll(cx);
+            interp.swap_kept(&mut self.saved.borrow_mut(), depth);
+            next
+        })
+        .await;
+        reading.done();
+        let (value, yielded) = match next {
+            Next::Item(item) => (item, true),
+            Next::Done(result) => {
+                self.running.take();
+                (result?, false)
+            }
+        };
+        *self.given.borrow_mut() = Some(value);
+        Ok(yielded)
+    }
+
+    /// Its reader left: end its code, as if it returned where it yielded.
+    /// That only drops things, so it cannot suspend.
+    fn stop(&self, interp: &Interp) -> Result<(), Flow> {
+        if let Some((_, args, _)) = self.call.take() {
+            // It keeps everything it was passed.
+            return interp.drop_all(args.into_iter().filter(Value::holds_resource).collect());
+        }
+        if self.reading.get() {
+            return interp.fail("this Stream is being read".into());
+        }
+        match &*self.running.borrow() {
+            Some(running) => running.slot.stop.set(true),
+            None => return Ok(()),
+        }
+        let mut ended = pin!(self.read(interp));
+        match ended.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.map(drop),
+            Poll::Pending => interp.fail("a Stream's writer suspended as it ended".into()),
+        }
+    }
+}
+
+/// A read of a Stream that is under way. If its task ends first, as another
+/// one failed, the writer fails too: what it waits for never comes.
+struct Reading<'w>(&'w Writer);
+
+impl<'w> Reading<'w> {
+    fn new(writer: &'w Writer) -> Self {
+        writer.reading.set(true);
+        Reading(writer)
+    }
+
+    /// It has what it asked for.
+    fn done(self) {
+        self.0.reading.set(false);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.reading.set(false);
+        self.0.running.take();
     }
 }
 
@@ -422,24 +555,13 @@ pub type PrintFn = dyn Fn(&str);
 
 impl Default for Interp {
     fn default() -> Interp {
+        let state = State::default();
+        state.line.set(1);
         Interp {
-            globals: RefCell::default(),
-            types: Types::default(),
-            output: RefCell::default(),
-            output_bytes: Cell::new(0),
-            steps: Cell::new(0),
+            state: Rc::new(state),
             max_steps: MAX_STEPS,
-            depth: Cell::new(0),
-            whole: Cell::new(false),
-            line: Cell::new(1),
             host: None,
             print_to: None,
-            retired: RefCell::default(),
-            opened: Cell::default(),
-            waiting: RefCell::default(),
-            deferred: RefCell::default(),
-            tasks: RefCell::default(),
-            yielding: RefCell::default(),
         }
     }
 }
@@ -561,18 +683,32 @@ impl Interp {
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                    self.types.records.insert(def.name.clone(), names);
-                    self.types.classes.remove(&def.name);
-                    self.types.resources.remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .records
+                        .insert(def.name.clone(), names);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .remove(&def.name);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .resources
+                        .remove(&def.name);
                 }
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     let names = fields.iter().map(|(f, ..)| f.clone()).collect();
-                    self.types.records.insert(def.name.clone(), names);
-                    self.types.classes.insert(def.name.clone());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .records
+                        .insert(def.name.clone(), names);
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .classes
+                        .insert(def.name.clone());
                     if matches!(def.body, TypeBody::Resource(_)) {
-                        self.types.resources.insert(def.name.clone());
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .insert(def.name.clone());
                     } else {
-                        self.types.resources.remove(&def.name);
+                        Rc::make_mut(&mut self.types.borrow_mut())
+                            .resources
+                            .remove(&def.name);
                     }
                 }
                 TypeBody::Enum(cases) => {
@@ -580,7 +716,9 @@ impl Interp {
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
                             let full = format!("{}.{case}", def.name);
-                            self.types.case_fields.insert(full.into(), names);
+                            Rc::make_mut(&mut self.types.borrow_mut())
+                                .case_fields
+                                .insert(full.into(), names);
                         }
                     }
                 }
@@ -590,7 +728,11 @@ impl Interp {
         // again gives its new defaults to the types that use them.
         for stmt in &program.stmts {
             if let StmtKind::Trait(def) = &stmt.kind {
-                let entry = self.types.traits.entry(def.name.clone()).or_default();
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.name.clone())
+                    .or_default();
                 entry.methods = def
                     .methods
                     .iter()
@@ -600,8 +742,9 @@ impl Interp {
                 for (key, methods) in &entry.users {
                     for method in methods {
                         if let Some(def) = entry.methods.get(method) {
-                            self.globals
-                                .get_mut()
+                            self.state
+                                .globals
+                                .borrow_mut()
                                 .insert(format!("{key}.{method}").into(), closure(def, None));
                         }
                     }
@@ -612,10 +755,15 @@ impl Interp {
         // its trait may have dropped some.
         for stmt in &program.stmts {
             if let StmtKind::Impl(def) = &stmt.kind {
-                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let mut types = self.types.borrow_mut();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.trait_name.clone())
+                    .or_default();
                 for method in entry.impls.remove(&def.target).unwrap_or_default() {
-                    self.globals
-                        .get_mut()
+                    self.state
+                        .globals
+                        .borrow_mut()
                         .remove(&*format!("{}.{method}", def.target));
                 }
                 entry.impls.insert(
@@ -624,9 +772,15 @@ impl Interp {
                 );
                 for method in &def.methods {
                     let name = method.name.clone().expect("named");
-                    self.globals.borrow_mut().insert(name, closure(method, None));
+                    self.state
+                        .globals
+                        .borrow_mut()
+                        .insert(name, closure(method, None));
                 }
-                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let entry = Rc::make_mut(&mut types)
+                    .traits
+                    .entry(def.trait_name.clone())
+                    .or_default();
                 let inherited: Vec<Rc<str>> = entry
                     .methods
                     .keys()
@@ -635,7 +789,8 @@ impl Interp {
                     .collect();
                 for method in &inherited {
                     let name: Rc<str> = format!("{}.{method}", def.target).into();
-                    self.globals
+                    self.state
+                        .globals
                         .borrow_mut()
                         .insert(name, closure(&entry.methods[method], None));
                 }
@@ -651,7 +806,7 @@ impl Interp {
             if let StmtKind::Fn(def) = &stmt.kind {
                 let name = def.name.clone().expect("named");
                 // A function in place of a resource drops it.
-                if let Some(old) = self.globals.borrow_mut().insert(name, closure(def, None))
+                if let Some(old) = self.state.globals.borrow_mut().insert(name, closure(def, None))
                     && old.holds_resource()
                 {
                     self.retire(old);
@@ -674,6 +829,7 @@ impl Interp {
             Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
+            Value::Writer(_) => return None,
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -1230,6 +1386,24 @@ impl Interp {
         Ok(Value::Nil)
     }
 
+    /// Run the function `f`, which writes a Stream, for the Result it ends
+    /// with: Ok, unless a `?` in it returned an Err.
+    async fn write(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
+        Ok(match self.apply_now(&f, args, resources).await? {
+            Value::Nil => Value::Case("Result.Ok".into(), Some(Held::new(Value::Nil))),
+            result => result,
+        })
+    }
+
+    /// Exchange what a Stream's writer keeps of the interpreter with what
+    /// its reader does, whose depth is `depth`.
+    fn swap_kept(&self, saved: &mut Saved, depth: u32) {
+        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut saved.deferred);
+        let theirs = self.depth.replace(depth + saved.depth);
+        saved.depth = theirs - depth;
+        saved.line = self.line.replace(saved.line);
+    }
+
     // Expressions.
 
     /// Evaluate `expr`, counting the step and the nesting. Calls and
@@ -1482,7 +1656,18 @@ impl Interp {
                 }
                 Value::Nil
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                let scope = Scope::new(env.clone());
+                let value = self.take(crate::ast::loop_head(iter), env).await?;
+                scope.define(&crate::ast::LOOP_STREAM.into(), value);
+                let result = self.expr(stream, &Some(scope.clone())).await;
+                // The Stream ends with the loop, unless the program failed.
+                if !matches!(result, Err(Flow::Error(_))) {
+                    self.drop_scope(&scope)?;
+                }
+                result?
+            }
+            Expr::For(name, iter, body, _) => {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
@@ -1558,9 +1743,10 @@ impl Interp {
                 Value::str(&text)
             }
             Expr::Record(name, fields, base, filled) => {
+                let types = self.types.borrow().clone();
                 let order = match name {
-                    Maker::Record(name) => self.types.records.get(name),
-                    Maker::Case(case) => self.types.case_fields.get(&case.full()),
+                    Maker::Record(name) => types.records.get(name),
+                    Maker::Case(case) => types.case_fields.get(&case.full()),
                 };
                 let order = order.cloned().unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
@@ -1598,16 +1784,14 @@ impl Interp {
                 }
                 match name {
                     Maker::Case(case) => Value::Case(case.full(), Some(Held::with_fields(case, out.into()))),
-                    Maker::Record(name) if self.types.classes.contains(name) => {
-                        Value::Object(Rc::new(Object {
-                            name: name.clone(),
-                            fields: RefCell::new(out.into()),
-                            resource: self.types.resources.contains(name),
-                            resources: filled
-                                .get()
-                                .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
-                        }))
-                    }
+                    Maker::Record(name) if types.classes.contains(name) => Value::Object(Rc::new(Object {
+                        name: name.clone(),
+                        fields: RefCell::new(out.into()),
+                        resource: types.resources.contains(name),
+                        resources: filled
+                            .get()
+                            .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
+                    })),
                     Maker::Record(name) => Value::record(name.clone(), out.into()),
                 }
             }
@@ -2082,6 +2266,19 @@ impl Interp {
                 };
                 return self.at_once(fs).await;
             }
+            "__written" | "__item" | "__outcome" | "__stop" => {
+                let Some(Value::Writer(writer)) = args.first().cloned() else {
+                    return self.fail(format!("{name}: expected a Stream's writer"));
+                };
+                return match name {
+                    "__written" => writer.read(self).await.map(Value::Bool),
+                    "__stop" => writer.stop(self).map(|()| Value::Nil),
+                    _ => match writer.given.take() {
+                        Some(value) => Ok(value),
+                        None => self.fail("a Stream's writer gave nothing".into()),
+                    },
+                };
+            }
             _ => {}
         }
         let Some(builtin) = builtins::find(name) else {
@@ -2107,11 +2304,30 @@ impl Interp {
     }
 
     /// Call the function `f`. One whose result is an Iter makes it, and
-    /// runs as it is used.
+    /// runs as it is used; so does one that writes a Stream.
     ///
     /// In this call, its type parameters `resources` (as bits) stand for
     /// resources.
     async fn apply(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
+        if let Value::Fn(closure) = f
+            && crate::ast::writes_stream(&closure.def).is_some()
+        {
+            let writer = Writer {
+                call: RefCell::new(Some((f.clone(), args, resources))),
+                ..Writer::default()
+            };
+            let fields = vec![
+                ("writer".into(), Value::Writer(Rc::new(writer))),
+                ("ended".into(), Value::Bool(false)),
+            ];
+            return Ok(Value::Object(Rc::new(Object {
+                name: crate::check::STREAM.into(),
+                fields: RefCell::new(fields.into()),
+                resource: true,
+                // Its drop has no items at hand.
+                resources: 0,
+            })));
+        }
         if let Value::Fn(closure) = f
             && makes_iter(&closure.def)
         {

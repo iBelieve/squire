@@ -361,7 +361,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Expr(Expr::Block(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
         Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
-        Node::Expr(Expr::For(_, _, body)) => out.push(body),
+        Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
     for def in defs {
@@ -710,7 +710,7 @@ impl Items<'_> {
                 self.pattern(pattern);
                 self.block(body);
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, _) => {
                 self.label("for");
                 self.bind(name);
                 self.expr(iter);
