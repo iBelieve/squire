@@ -352,7 +352,7 @@ fn blocks(program: &Block) -> Vec<&Block> {
 
 fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a FnDef>) {
     let mut defs: Vec<&'a FnDef> = Vec::new();
-    walk(block, false, &mut |node| match node {
+    walk(block, false, &mut |node, _| match node {
         Node::Stmt(StmtKind::Fn(def)) | Node::Expr(Expr::Fn(def)) => defs.push(def),
         Node::Stmt(StmtKind::Impl(imp)) => defs.extend(imp.methods.iter().map(|m| &**m)),
         Node::Stmt(StmtKind::Trait(t)) => {
@@ -420,7 +420,7 @@ impl Names {
             for param in &def.params {
                 locals.insert(param.name.clone());
             }
-            walk(&def.body, false, &mut |node| match node {
+            walk(&def.body, false, &mut |node, _| match node {
                 Node::Stmt(StmtKind::Let(name, ..)) => {
                     locals.insert(name.clone());
                 }

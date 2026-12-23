@@ -32,8 +32,10 @@
 //!
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
-//! with what differs between the copies. It exits with 1 if a file has
-//! errors or is over a limit.
+//! with what differs between the copies; and its highest CRAP score
+//! ([`lang::risk`]), and each function with one of 15 or more, for which it
+//! runs the file's tests. (With `--json`, every function's.) It exits with
+//! 1 if a file has errors, is over a limit or has a test that fails.
 //!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
@@ -43,6 +45,7 @@ use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
 use lang::package::{MANIFEST, Manifest, Source};
+use lang::risk::{self, Risk};
 mod test;
 
 use std::path::{Path, PathBuf};
@@ -205,6 +208,9 @@ fn check(options: &Options) -> ExitCode {
 /// Repeats this long or longer are listed by `health`.
 const SHOWN: u32 = 3;
 
+/// Functions with this score or a higher one are listed by `health`.
+const SHOWN_RISK: f64 = risk::LIMIT / 2.0;
+
 fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
@@ -236,16 +242,32 @@ fn health(options: &Options) -> ExitCode {
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);
         let longest = repeats.first().map_or(0, |r| r.lines);
         let over = repeats.iter().filter(|r| r.lines > most).count();
-        if over > 0 {
+        let risks = match test::risks(&source, &options.wit) {
+            Ok(risks) => risks,
+            Err(e) => {
+                eprintln!("{file}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let is_risky = |risks: &Vec<Risk>| risks.iter().any(Risk::is_over);
+        if over > 0 || risks.as_ref().map_or(true, is_risky) {
             status = ExitCode::from(1);
         }
         let shown = repeats.iter().filter(|r| r.lines >= SHOWN);
         if options.json {
             let list: Vec<String> = shown.map(|r| repeat_json(r, &source)).collect();
+            let functions = match &risks {
+                Ok(risks) => {
+                    let all: Vec<String> = risks.iter().map(|r| risk_json(r, &source)).collect();
+                    format!("\"functions\":[{}]", all.join(","))
+                }
+                Err(test) => format!("\"failed_test\":{}", diag::json_str(test)),
+            };
             println!(
-                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}]}}",
+                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
                 diag::json_str(file),
-                list.join(",")
+                list.join(","),
+                risk::LIMIT,
             );
             continue;
         }
@@ -275,8 +297,53 @@ fn health(options: &Options) -> ExitCode {
                 .collect();
             println!("  {} code lines at lines {}", repeat.lines, copies.join(", "));
         }
+        let risks = match risks {
+            Ok(risks) => risks,
+            Err(test) => {
+                println!("{file}: CRAP scores unknown, as the test \"{test}\" fails: squire test says why");
+                continue;
+            }
+        };
+        let verdict = match risks.iter().filter(|r| r.is_over()).count() {
+            0 => "ok".to_string(),
+            n => format!("{n} function(s) over the limit"),
+        };
+        match risks.first() {
+            None => println!("{file}: {verdict}, no functions"),
+            Some(first) => println!(
+                "{file}: {verdict}, highest CRAP score {:.1} (it must be below {})",
+                first.score(),
+                risk::LIMIT
+            ),
+        }
+        for risk in risks.iter().filter(|r| r.score() >= SHOWN_RISK) {
+            let (path, line) = source.place_line(risk.pos.line);
+            println!(
+                "  {:.1} {} ({path}:{line}): complexity {}, tests take {} of {} ways",
+                risk.score(),
+                risk.name,
+                risk.complexity_text(),
+                risk.taken,
+                risk.ways
+            );
+        }
     }
     status
+}
+
+/// `risk`, of a function in `source`.
+fn risk_json(risk: &Risk, source: &Source) -> String {
+    let (path, line) = source.place_line(risk.pos.line);
+    format!(
+        "{{\"name\":{},\"file\":{},\"line\":{line},\"crap\":{:.1},\"complexity\":{},\"branches\":{},\"ways\":{},\"taken\":{}}}",
+        diag::json_str(&risk.name),
+        diag::json_str(path),
+        risk.score(),
+        risk.complexity,
+        risk.branches,
+        risk.ways,
+        risk.taken
+    )
 }
 
 /// `repeat`, in `source`: each copy with the file it is in.
