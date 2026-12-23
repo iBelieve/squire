@@ -58,7 +58,7 @@ use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
 mod test;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -233,6 +233,9 @@ const ROUNDS: usize = 100;
 
 fn fix(options: &Options) -> ExitCode {
     for file in &options.files {
+        // What the files held before each round, but for blank lines: two
+        // fixes that undo each other end up where they were.
+        let mut before = BTreeSet::new();
         for _ in 0..ROUNDS {
             let (source, checked) = match read(file, &options.wit) {
                 Ok(read) => read,
@@ -242,6 +245,9 @@ fn fix(options: &Options) -> ExitCode {
                 Ok(checked) => checked.diagnostics(),
                 Err(errors) => errors,
             };
+            if !before.insert(code_lines(&source)) {
+                break;
+            }
             let changed = match fix_files(&source, &found) {
                 Ok(changed) => changed,
                 Err(e) => {
@@ -268,6 +274,15 @@ fn fix(options: &Options) -> ExitCode {
         }
     }
     check(options)
+}
+
+/// The text of `source`'s files, less its blank lines.
+fn code_lines(source: &Source) -> String {
+    let texts = source.texts().flat_map(str::lines);
+    texts
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Fix those of the errors `found` in `source` that can be, in the files.
@@ -675,6 +690,16 @@ mod tests {
         std::fs::write(&path, &wrong).unwrap();
         assert_eq!(fix(&options), ExitCode::from(1));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+        // The WIT made from it has the parameter's name; and the test needs
+        // the use line that the rest does not.
+        for wrong in [
+            todo.replace("fn all()", "fn all(limit: Int)"),
+            with("", "\nuse squire:clock/Clock\n") + "\ntest \"time\" { print(Clock.now()) }\n",
+        ] {
+            std::fs::write(&path, &wrong).unwrap();
+            assert_eq!(fix(&options), ExitCode::from(1));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 

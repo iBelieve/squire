@@ -852,6 +852,11 @@ impl Source {
         (path, placed)
     }
 
+    /// The text of each of its files.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|file| file.text.as_str())
+    }
+
     /// The fix for an error, if it has one, in the lines of its file: only in
     /// the program's own package, as a library is fixed as itself.
     pub fn fix(&self, d: &Diagnostic) -> Option<Fix> {

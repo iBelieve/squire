@@ -3,14 +3,16 @@
 //!
 //! Only some errors have one: those where what to write follows from the
 //! error, and leaves what the program does as it was. An error with a
-//! choice in it (copy the list, or take it with `own`) has none, nor does a
-//! dropped `Result`: writing `let _ =` before it would hide its error.
+//! choice in it (copy the list, or take it with `own`) has none, nor does
+//! one that is likely to have found a mistake, which its fix would hide: a
+//! dropped `Result` or `s.trim()`, or arguments that look swapped.
 //!
 //! [`of`] works from an error as `squire check` prints it (its place and its
 //! message) and the text of its file, split into tokens. So the checker
 //! knows nothing of fixes, and one that finds other code than it expects
 //! gives none.
 
+use crate::builtins::{self, Does};
 use crate::diag::{Diagnostic, Kind};
 use crate::front;
 use crate::lexer::{Piece, Pos, Tok, lex};
@@ -275,6 +277,34 @@ impl Code {
         }
     }
 
+    /// Where the braces around token `i` open, the innermost first.
+    fn braces(&self, i: usize) -> impl Iterator<Item = usize> {
+        let mut depth = 0;
+        (0..i).rev().filter(move |&i| {
+            let tok = &self.tokens[i].0;
+            depth += closes(tok) as i32 - opens(tok) as i32;
+            let around = depth < 0;
+            depth = depth.max(0);
+            around && self.is(i, &Tok::LBrace)
+        })
+    }
+
+    /// Whether the tokens in `range` name `name`, in a string's code too (not
+    /// as a field or a method).
+    fn names(&self, range: Range<usize>, name: &str) -> bool {
+        range.into_iter().any(|i| match &self.tokens[i].0 {
+            Tok::Ident(n) => **n == *name && !(i > 0 && self.is(i - 1, &Tok::Dot)),
+            Tok::Interp(pieces) => pieces.iter().any(|piece| match piece {
+                Piece::Code(code, _) => Code::tokens(code, 0).is_some_and(|tokens| {
+                    let code = Code { tokens, here: 0 };
+                    code.names(0..code.tokens.len(), name)
+                }),
+                Piece::Text(_) => false,
+            }),
+            _ => false,
+        })
+    }
+
     /// Whether a value can end with token `i`, so that a `.` or a `(` after
     /// it is about that value.
     fn ends_value(&self, i: usize) -> bool {
@@ -312,6 +342,8 @@ fn unused_name(code: &Code, name: &str) -> Option<Edits> {
     // function (for a parameter), or the pattern of an arm or an `if let`.
     let mut from = code.here + code.is(code.here, &Tok::Pub) as usize;
     let mut names = Vec::new();
+    // The tokens where the name means this one.
+    let scope;
     if code.is(from, &Tok::Fn) {
         let open = (from..code.tokens.len()).find(|&i| code.is(i, &Tok::LParen))?;
         let close = code.end(open + 1, |_| false)?;
@@ -319,6 +351,17 @@ fn unused_name(code: &Code, name: &str) -> Option<Edits> {
         let starts = |i: usize| matches!(code.tokens[i - 1].0, Tok::LParen | Tok::Comma | Tok::Own);
         names.extend((open + 1..close).filter(|&i| code.is_name(i, name) && starts(i)));
         names.truncate(1);
+        // The WIT of what a file provides has its parameters' names, and
+        // none there starts with a _.
+        let provides = |open: usize| {
+            let line = (0..open).rev().take_while(|&i| !code.is(i, &Tok::Newline));
+            line.into_iter().any(|i| code.is(i, &Tok::Provide))
+        };
+        if matches!(code.tok(from + 1), Some(Tok::Ident(_))) && code.braces(from).any(provides) {
+            return None;
+        }
+        let body = (close..code.tokens.len()).find(|&i| code.is(i, &Tok::LBrace))?;
+        scope = open..code.end(body + 1, |_| false)?;
     } else {
         let var = code.is(from, &Tok::Var);
         from += matches!(code.tok(from)?, Tok::Let | Tok::Var | Tok::For) as usize;
@@ -326,11 +369,25 @@ fn unused_name(code: &Code, name: &str) -> Option<Edits> {
         // The patterns around a `|` each name it.
         let field = |i: usize| i > from && code.is(i + 1, &Tok::Colon);
         names.extend((from..to).filter(|&i| code.is_name(i, name) && !field(i)));
+        let is_let = matches!(code.tok(code.here)?, Tok::Let | Tok::Var | Tok::Pub);
+        scope = if is_let {
+            // Its block.
+            let open = code.braces(from).next();
+            open.map_or(0, |i| i + 1)..code.end(to + 1, |tok| *tok == Tok::Eof)?
+        } else {
+            // An arm, or a loop or an if with its blocks.
+            from..code.end(to + 1, |tok| {
+                matches!(tok, Tok::Comma | Tok::Newline | Tok::Semi | Tok::Eof)
+            })?
+        };
         // A var that is only assigned has its name in other places too.
-        let end = code.end(to + 1, |tok| *tok == Tok::Eof)?;
-        if var && (to..end).any(|i| code.is_name(i, name) && !code.is(i - 1, &Tok::Dot)) {
+        if var && code.names(to..scope.end, name) {
             return None;
         }
+    }
+    // Another _x there would be defined twice, or hidden.
+    if code.names(scope, &format!("_{name}")) {
+        return None;
     }
     let edits: Vec<_> = names
         .into_iter()
@@ -370,10 +427,18 @@ fn unused_value(code: &Code, message: &str) -> Option<Edits> {
         true => here,
         false => code.start(here).filter(|&start| is_first(start))?,
     };
-    // Only what does something: `x == 1` is more likely a mistake.
+    // Only what is called for what it does. `x == 1` and `s.trim()` are more
+    // likely mistakes, and what a function of the program does is not known
+    // here.
     let end = code.end(start, |tok| matches!(tok, Tok::Newline | Tok::Semi | Tok::Eof))?;
     let passes_on = code.is(end - 1, &Tok::Question) && code.start(end - 1) == Some(start);
-    if call == "this" && !passes_on {
+    let changes = call
+        .trim_start_matches('.')
+        .strip_suffix("(...)")
+        .is_some_and(|name| {
+            name == "remove" || builtins::find(name).is_some_and(|b| b.effect != Does::Nothing)
+        });
+    if !(passes_on || changes || code.is(start, &Tok::Await)) {
         return None;
     }
     Some((
@@ -407,6 +472,24 @@ fn argument_name(code: &Code, message: &str) -> Option<Edits> {
             Tok::Semi | Tok::Assign | Tok::FatArrow | Tok::Colon => return None,
             _ => start = before,
         }
+    }
+    // `copy(to, from)`: one that has the name of the other parameter, or
+    // another argument that has this one's, may be swapped.
+    let is_end = |tok: &Tok| matches!(tok, Tok::Comma);
+    let named = |start: usize, name: &str| {
+        let end = code.end(start, is_end)?;
+        code.previous(end).filter(|&last| code.is_name(last, name))
+    };
+    let twin = between(message, &format!("({name} and "), " are of one type");
+    if twin.is_some_and(|twin| named(start, twin).is_some()) {
+        return None;
+    }
+    let mut end = code.end(start, is_end)?;
+    while code.is(end, &Tok::Comma) {
+        if named(end + 1, name).is_some() {
+            return None;
+        }
+        end = code.end(end + 1, is_end)?;
     }
     Some((
         format!("name it {name}:"),
@@ -456,7 +539,9 @@ fn case_dot(code: &Code, message: &str) -> Option<Edits> {
         .split_once("nothing here says which enum ")
         .and_then(|(_, rest)| rest.split_once(" is a case of: write "))
         .and_then(|(_, new)| new.split_once('.'))?;
-    let is_case = code.is(here, &Tok::Dot) && code.is_name(here + 1, name);
+    // Not if several have it, nor one the file does not know.
+    let known = !name.contains(' ') && code.names(0..code.tokens.len(), owner);
+    let is_case = known && code.is(here, &Tok::Dot) && code.is_name(here + 1, name);
     is_case.then(|| {
         (
             format!("write {owner}.{name}"),
@@ -511,13 +596,31 @@ fn remove_use(text: &str, line: u32, message: &str) -> Option<Edits> {
         .filter(|_| message.contains("never uses it"))
         .or_else(|| between(message, "but never calls it (", ".name("))?;
     let start = offset(text, Pos::line(line))?;
+    let after = text[start..].find('\n').map_or(text.len(), |n| start + n);
     let tokens = Code::tokens(text, 0)?;
-    let here = tokens.iter().position(|(_, range)| range.start >= start)?;
-    let code = Code { tokens, here };
-    code.is(here, &Tok::Use).then_some(())?;
-    let end = code.end(here, |tok| matches!(tok, Tok::Newline | Tok::Eof))?;
+    let code = Code { tokens, here: 0 };
+    // The error names only the line, which could have several.
+    let mut uses = (0..code.tokens.len())
+        .filter(|&i| code.is(i, &Tok::Use) && (start..after).contains(&code.range(i).start));
+    let (Some(here), None) = (uses.next(), uses.next()) else {
+        return None;
+    };
+    if here > 0 && code.is(here - 1, &Tok::Pub) {
+        return None;
+    }
+    let end = code.end(here, |tok| matches!(tok, Tok::Newline | Tok::Semi | Tok::Eof))?;
+    // A test may call an interface that the rest of the file does not.
+    if message.contains("never calls it") && code.names(end..code.tokens.len(), name) {
+        return None;
+    }
     let list = (here..end).find(|&i| code.is(i, &Tok::LBrace));
     let whole_line = || {
+        let start = code.range(here).start;
+        // More on its line stays.
+        if code.is(end, &Tok::Semi) && !matches!(code.tok(end + 1), Some(Tok::Newline | Tok::Eof)) {
+            let next = code.range(end + 1).start;
+            return vec![(start..next, String::new())];
+        }
         let after = code.range(end).start;
         let after = text[after..].find('\n').map_or(text.len(), |n| after + n + 1);
         vec![(start..after, String::new())]
@@ -627,6 +730,10 @@ mod tests {
                 "fn f(h: Hue) -> Int { if let .Both { a: _a, b } = h { b } else { 2 } }",
             ),
             (
+                "fn f(h: Hue) -> Int { match h { .Red => 1, .Blue(_n) => 2, .Both { a: n, .. } => 3 } }",
+                "fn f(h: Hue) -> Int { match h { .Red => 1, .Blue(_n) => 2, .Both { a: _n, .. } => 3 } }",
+            ),
+            (
                 "fn f(xs: List<Int>) -> List<Int> { xs.iter().map(fn(x) { 1 }).to_list() }",
                 "fn f(xs: List<Int>) -> List<Int> { xs.iter().map(fn(_x) { 1 }).to_list() }",
             ),
@@ -636,6 +743,13 @@ mod tests {
         left(&[
             ("fn f() { var x = 1; x = 2 }", "unused-name"),
             ("fn f() { fn g() {} }", "unused-name"),
+            // There is a _x that it would replace or hide.
+            ("fn f() -> Int { let _x = 5; let x = 1; _x }", "unused-name"),
+            ("fn f(_x: Int, x: Int) -> Int { 1 }", "unused-name"),
+            (
+                "fn f(_x: Int) { for x in [1] { print(\"{_x}\") } }",
+                "unused-name",
+            ),
         ]);
     }
 
@@ -648,8 +762,8 @@ mod tests {
     fn dropped_values_say_so_unless_they_hold_an_error() {
         all_fixed(&[
             (
-                "fn f(xs: List<Int>) {\n    // Why.\n    xs.iter()\n        .sum()\n    print(1)\n}",
-                "fn f(xs: List<Int>) {\n    // Why.\n    let _ = xs.iter()\n        .sum()\n    print(1)\n}",
+                "fn f(m: Map<Int, Int>) {\n    // Why.\n    m.copy()\n        .remove(1)\n    print(1)\n}",
+                "fn f(m: Map<Int, Int>) {\n    // Why.\n    let _ = m.copy()\n        .remove(1)\n    print(1)\n}",
             ),
             (
                 "fn f() { await wait(\"a\"); print(1) }",
@@ -675,6 +789,8 @@ mod tests {
             ),
             // More likely a mistake than a value to drop.
             ("fn f(x: Int) { x == 1; print(1) }", "unused-value"),
+            ("fn f(s: Str) { s.trim(); print(s) }", "unused-value"),
+            ("fn f() { g(); print(1) }\nfn g() -> Int { 1 }", "unused-value"),
         ]);
     }
 
@@ -694,7 +810,18 @@ mod tests {
                 "fn f(g: fn(Int) -> Int) -> Int { await g(1) }",
             ),
         ]);
-        left(&[("fn f() -> Int { copy(to: \"a\", \"b\") }", "argument-names")]);
+        left(&[
+            ("fn f() -> Int { copy(to: \"a\", \"b\") }", "argument-names"),
+            // Swapped, by their names.
+            (
+                "fn f(from: Str, to: Str) -> Int { copy(to, from) }",
+                "argument-names",
+            ),
+            (
+                "fn f(x: Str, from: Str) -> Int { copy(x, from) }",
+                "argument-names",
+            ),
+        ]);
     }
 
     #[test]
@@ -733,6 +860,14 @@ mod tests {
                 "fn f() -> Hue { let h = Hue.Red; h }",
             ),
         ]);
+        left(&[
+            // Which of the two is not known.
+            (
+                "enum Lamp { Red, Off }\nfn f(l: Lamp) -> Bool { let x = .Red; x == l }",
+                "undefined",
+            ),
+            ("fn f() { let x = .Nope; print(1); let _ = x }", "undefined"),
+        ]);
     }
 
     #[test]
@@ -768,6 +903,7 @@ mod tests {
                 "use @/a/{\n    f,\n    g,\n}\nprint(f() + g())",
             ),
             ("use @/a/{f, g}\nprint(1)", "print(1)"),
+            ("use @/a/f; print(1)\nprint(2)", "print(1)\nprint(2)"),
             ("// P.\nprint(f())", "// P.\nuse @/a/f\n\nprint(f())"),
             (
                 "use @/a/f // One.\n\nprint(f() + g())",
