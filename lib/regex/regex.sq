@@ -118,7 +118,7 @@ fn Regex.groups_at(self, text: Str, found: Match) -> Groups {
         return Groups { text, slots: [start, found.end], names: self.names }
     }
     let program = self.walker.program
-    let none = (0..program.slots).iter().map(fn(_) { -1 }).to_list()
+    let none = [-1].repeat(program.slots)
     // The one that fits, once there is one.
     var best = Thread { step: program.start, slots: none }
     var threads = [best]

@@ -42,7 +42,7 @@ pub fn Dfa.new(program: Program) -> Dfa { dfa_with(program, MAX_TABLE) }
 
 fn dfa_with(program: Program, limit: Int) -> Dfa {
     // The bytes that something changes at.
-    var starts = (0..257).iter().map(fn(_) { false }).to_list()
+    var starts = [false].repeat(257)
     starts[0] = true
     for step in program.steps {
         if let .Byte(ways) = step {

@@ -64,7 +64,7 @@ test "an escaped text finds itself" {
 }
 
 test "patterns that are slow elsewhere" {
-    let text = (0..2000).iter().map(fn(_) { "a" }).to_list().join("")
+    let text = ["a"].repeat(2000).join("")
     for pattern in ["(a*)*b", "(a|aa)+$b", r"(?:a?){50}a{50}b"] {
         assert_eq(all(pattern, text)?, [])
     }

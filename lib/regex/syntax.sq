@@ -456,7 +456,7 @@ test "patterns that are wrong say why" {
             Err(error) => assert(error.starts_with("character {at} of the pattern: ") && error.contains(why), "{pattern}: {error}"),
         }
     }
-    let deep = (0..51).iter().map(fn(_) { "(" }).to_list().join("")
+    let deep = ["("].repeat(51).join("")
     assert(parse(deep) is Err(_), "51 groups in each other")
 }
 

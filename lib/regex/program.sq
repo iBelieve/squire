@@ -263,7 +263,7 @@ pub class Walker {
 }
 
 pub fn Walker.new(program: Program) -> Walker {
-    Walker { program, seen: program.steps.iter().map(fn(_) { 0 }).to_list(), round: 0 }
+    Walker { program, seen: [0].repeat(program.steps.len()), round: 0 }
 }
 
 /// From now on, no step has been seen.

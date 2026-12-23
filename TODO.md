@@ -89,7 +89,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
 - Let a `var` take a list without a copy if the code only gives it other lists, and never changes the one it has.
-- Make a list of `n` equal items, as `bytes(n)` does for Bytes. Now it is `(0..n).iter().map(fn(_) { 0 }).to_list()`.
 - Give the number of an enum's case, so that a list can have an item for each.
 - Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
 
