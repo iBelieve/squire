@@ -1,0 +1,117 @@
+// What the tests of the checker share: they check code against a small prelude.
+use @/changes/Input
+use @/checker/Checker
+use @/package/code_only
+use @/program/Shown
+
+/// Some of lang/src/prelude.sq: what the code in the tests uses, most of it with less
+/// in it.
+let PRELUDE = [
+    "enum Option<T> {{ Some(T), None }}",
+    "enum Result<T, E> {{ Ok(T), Err(E) }}",
+    "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
+    "fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {{ assert(got == want, \"got {{[got]}}\") }}",
+    "fn List<T: Eq>.contains(self, _item: T) -> Bool {{ todo() }}",
+    "fn List<T>.first(self) -> Option<T> {{ todo() }}",
+    "fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {{ for x in self {{ let _ = await key(x) }}; self }}",
+    "fn List<T>.iter(self) -> Iter<T> {{ for x in self {{ yield x }} }}",
+    "fn Range.iter(self) -> Iter<Int> {{ for i in self {{ yield i }} }}",
+    "fn Str.chars(self) -> Iter<Char> {{ for c in self {{ yield c }} }}",
+    "fn Bytes.iter(self) -> Iter<U8> {{ for b in self {{ yield b }} }}",
+    "fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {{ for await x in self {{ yield await f(x) }} }}",
+    "fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {{ for await x in self {{ if await keep(x) {{ yield x }} }} }}",
+    "fn Iter<T>.enumerate(self) -> Iter<(Int, T)> {{ for await x in self {{ yield (0, x) }} }}",
+    "fn Iter<Int>.sum(self) -> Int {{ var total = 0; for await x in self {{ total += x }}; total }}",
+    "fn Iter<T>.count(self) -> Int {{ var n = 0; for await _ in self {{ n += 1 }}; n }}",
+    "fn Iter<T>.to_list(self) -> List<T> {{ var out = []; for await x in self {{ out.push(x) }}; out }}",
+    "class Map<K: Hash, V> {{ var keys: List<K>, var values: List<V> }}",
+    "fn Map<K, V>.new() -> Map<K, V> {{ Map {{ keys: [], values: [] }} }}",
+    "fn Map<K, V>.from(pairs: Iter<(K, V)>) -> Map<K, V> {{ var out = Map(); for await (key, value) in pairs {{ out.insert(key, value) }}; out }}",
+    "fn Map<K, V>.len(self) -> Int {{ self.keys.len() }}",
+    "fn Map<K, V>.contains_key(self, _key: K) -> Bool {{ todo() }}",
+    "fn Map<K, V>.get(self, _key: K) -> Option<V> {{ todo() }}",
+    "fn Map<K, V>.at(self, _key: K) -> V {{ todo() }}",
+    "fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {{ self.keys.push(key); self.values.push(value) }}",
+    "fn Map<K, V>.remove(self, _key: K) -> Option<V> {{ todo() }}",
+    "fn Map<K, V>.copy(self) -> Map<K, V> {{ todo() }}",
+    "fn Map<K, V>.iter(self) -> Iter<(K, V)> {{ for key in self.keys {{ yield (key, self.values[0]) }} }}",
+    "fn Map<K, V>.keys(self) -> Iter<K> {{ for key in self.keys {{ yield key }} }}",
+    "class Set<T: Hash> {{ var map: Map<T, Nil> }}",
+    "fn Set<T>.new() -> Set<T> {{ Set {{ map: Map() }} }}",
+    "fn Set<T>.from(items: Iter<T>) -> Set<T> {{ var out = Set(); for await item in items {{ out.insert(item) }}; out }}",
+    "fn Set<T>.contains(self, item: T) -> Bool {{ self.map.contains_key(item) }}",
+    "fn Set<T>.insert(self, own item: T) -> Nil {{ self.map.insert(item, nil) }}",
+    "fn Set<T>.iter(self) -> Iter<T> {{ for item in self.map.keys {{ yield item }} }}",
+    "resource Stream<T, E> {{ writer: Writer }}",
+    "fn Stream<T, E>.next(self) -> Option<Result<T, E>> {{ await yield_now(); None }}",
+    "fn Stream<T, E>.drop(self) -> Nil {{ todo() }}",
+    "fn Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U> {{ match self {{ .Some(x) => Some(await f(x)), .None => None }} }}",
+    "fn Str.contains(self, _part: Str) -> Bool {{ todo() }}",
+]
+
+/// A checker that knows the prelude.
+pub fn with_prelude() -> Checker {
+    let checker = Checker.new()
+    if let Err(problems) = checker.shown_by(PRELUDE.join("\n")) {
+        assert(false, "the prelude: {problems}")
+    }
+    checker
+}
+
+/// Checks that each of these programs, by itself, gives what goes with it: what its
+/// statements show, or what is wrong, each with its line and column.
+pub fn all_answer(cases: List<(Str, Str)>) {
+    let checker = with_prelude()
+    for (source, answer) in cases {
+        assert_eq((source, checker.answers([source])), (source, [answer]))
+    }
+}
+
+/// Checks that each of these inputs gives what goes with it, each with what those before
+/// it in its list define.
+pub fn all_follow(sessions: List<List<(Str, Str)>>) {
+    let checker = with_prelude()
+    for session in sessions {
+        let said = checker.answers(session.iter().map(fn(one) { one.0 }).to_list())
+        assert_eq(session.iter().map(fn(one) { one.0 }).zip(said).to_list(), session)
+    }
+}
+
+/// What checking each of `inputs` gives, each with what those before it define. The
+/// checker forgets them all then.
+fn Checker.answers(self, inputs: List<Str>) -> List<Str> {
+    var first: Option<Input> = None
+    var said: List<Str> = []
+    for source in inputs {
+        match self.shown_by(source) {
+            Ok((input, shown)) => {
+                said.push(shown)
+                if first is None {
+                    first = Some(input)
+                }
+            }
+            Err(problems) => said.push(problems),
+        }
+    }
+    if let Some(input) = first {
+        input.undo(self)
+    }
+    list(said)
+}
+
+fn Checker.shown_by(self, source: Str) -> Result<(Input, Str), Str> {
+    let stmts = code_only(source, line: 1).map_err(fn(e) { "{e.at.line}:{e.at.col}: {e.message}" })?
+    let checked = self.check(stmts, wants_all: true).map_err(fn(all) {
+        all.iter().map(fn(e) { "{e.at.line}:{e.at.col}: {e.message}" }).to_list().join("; ")
+    })?
+    Ok((checked.input, checked.shown.iter().map(shown_text).filter(fn(text) { text != "" }).to_list().join("; ")))
+}
+
+fn shown_text(shown: Shown) -> Str {
+    match shown {
+        .Nothing => "",
+        .Value(text) | .Note(text) => text,
+        .Test(name) => "test {name}",
+        .Defined(names) => names.iter().map(fn(one) { "{one.0}: {one.1}" }).to_list().join(", "),
+    }
+}

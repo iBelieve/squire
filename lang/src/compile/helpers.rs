@@ -6,8 +6,7 @@
 use super::func::FnGen;
 use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
 use crate::ast::Holds;
-use crate::auto_traits::EQ;
-use crate::check::{Collection, collection, map_types};
+use crate::check::{Collection, EQ, collection, map_types};
 use crate::types::Ty;
 use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};

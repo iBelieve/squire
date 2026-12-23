@@ -1,7 +1,7 @@
 //! That part as the language component's import, which the
 //! build joins to it (`squire-mkimage lang`).
 
-use super::{Encoded, Problem, Sources};
+use super::{Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::SyntaxError;
 use crate::squire::parser::syntax as wire;
 
@@ -24,4 +24,51 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     wire::program(&to_wire(sources), &world, tests)
         .map(encoded)
         .map_err(|all| all.into_iter().map(problem).collect())
+}
+
+pub struct Checker(wire::Checker);
+
+impl Checker {
+    pub fn new() -> Checker {
+        Checker(wire::Checker::new())
+    }
+
+    pub fn code(&self, source: &str, line: u32, waits: Option<&[bool]>) -> Result<Encoded, Refusal> {
+        self.0.code(source, line, waits).map(encoded).map_err(refusal)
+    }
+
+    pub fn read(
+        &self,
+        sources: &Sources,
+        world: &[&str],
+        tests: bool,
+        reader: &str,
+    ) -> Result<Encoded, Vec<Problem>> {
+        let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
+        (self.0.read(&to_wire(sources), &world, tests, reader))
+            .map(encoded)
+            .map_err(|all| all.into_iter().map(problem).collect())
+    }
+
+    pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
+        let world = world.map(world_to_wire);
+        self.0.files(world.as_ref(), all).map(encoded).map_err(refusal)
+    }
+
+    pub fn fork(&self) -> Checker {
+        Checker(self.0.fork())
+    }
+
+    /// Whether it still runs: a component that failed ends all of this one.
+    pub fn works(&self) -> bool {
+        true
+    }
+
+    pub fn undo(&self) {
+        self.0.undo();
+    }
+
+    pub fn type_of(&self, source: &str) -> Result<String, Problem> {
+        self.0.type_of(source).map_err(problem)
+    }
 }

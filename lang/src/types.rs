@@ -221,6 +221,20 @@ impl Ty {
         }
     }
 
+    /// The built-in type `name`, if it is one that takes no types: `Bool`, `U8`.
+    pub fn built_in(name: &str) -> Option<Ty> {
+        Some(match name {
+            "Nil" => Ty::Nil,
+            "Bool" => Ty::Bool,
+            "Float" => Ty::Float,
+            "Char" => Ty::Char,
+            "Str" => Ty::Str,
+            "Bytes" => Ty::Bytes,
+            "Range" => Ty::Range,
+            _ => Width::named(name)?.ty(),
+        })
+    }
+
     pub fn list(item: Ty) -> Ty {
         Ty::List(Rc::new(item))
     }

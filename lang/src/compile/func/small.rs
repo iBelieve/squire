@@ -38,9 +38,8 @@ pub(in crate::compile) struct Small {
     size: u32,
     /// Whether it leaves before its end (`return` or `?`).
     leaves: bool,
-    /// Its expressions, to look at their types: a generic function's
-    /// depend on the copy.
-    exprs: Vec<*const Expr>,
+    /// The types of its expressions: a generic function's depend on the copy.
+    types: Vec<Ty>,
     /// Whether its last parameter can be made late: it is used in one place,
     /// and the code only looks at values until then.
     late: bool,
@@ -103,12 +102,7 @@ impl FnGen {
         let plain = |ty: &Ty| !matches!(ty, Ty::Iter(..)) && !c.checker.affine(ty);
         let plain = eff != crate::types::Eff::Suspends
             && params.iter().all(plain)
-            && small.exprs.iter().all(|e| {
-                c.rec
-                    .exprs
-                    .get(e)
-                    .is_none_or(|ty| plain(&concrete_in(ty, &subst, effs)))
-            });
+            && (small.types.iter()).all(|ty| plain(&concrete_in(ty, &subst, effs)));
         plain.then_some(small)
     }
 
@@ -139,7 +133,7 @@ impl FnGen {
             let binding = match self.take_number() {
                 Some(i) => Binding::Constant(i),
                 None => {
-                    let val = c.val(&self.ty(c, arg));
+                    let val = c.val(&self.ty(arg));
                     let local = self.free_local(val);
                     self.emit(I::LocalSet(local));
                     locals.push(local);
@@ -200,7 +194,7 @@ impl FnGen {
             Expr::Interp(pieces) => pieces.iter().all(|piece| match piece {
                 Piece::Text(_) => true,
                 Piece::Code(e) => {
-                    let ty = self.ty(c, e);
+                    let ty = self.ty(e);
                     let shows =
                         ty.width().is_some() || matches!(ty, Ty::Str | Ty::Bool | Ty::Char | Ty::Float);
                     shows && self.only_reads(c, e)
@@ -219,7 +213,7 @@ impl FnGen {
             Expr::Field(of, _) => self.only_reads(c, of),
             Expr::Method(of, name, args, chosen) => {
                 matches!(&**name, "len" | "byte_len" | "char_len")
-                    && matches!(*chosen.borrow(), Callee::Builtin)
+                    && matches!(chosen, Callee::Builtin)
                     && args.all().is_empty()
                     && self.only_reads(c, of)
             }
@@ -246,7 +240,7 @@ impl FnGen {
 struct Size {
     size: u32,
     leaves: bool,
-    exprs: Vec<*const Expr>,
+    types: Vec<Ty>,
 }
 
 impl Size {
@@ -266,7 +260,7 @@ impl Size {
             late,
             size: s.size,
             leaves: s.leaves,
-            exprs: s.exprs,
+            types: s.types,
         })
     }
 
@@ -322,9 +316,9 @@ impl Size {
         exprs.into_iter().try_for_each(|e| self.expr(e))
     }
 
-    fn expr(&mut self, e: &Expr) -> Option<()> {
-        self.exprs.push(e);
-        match e {
+    fn expr(&mut self, e: &At<Expr>) -> Option<()> {
+        self.types.extend(e.known_ty().cloned());
+        match &e.node {
             Expr::Nil
             | Expr::Bool(_)
             | Expr::Int(..)

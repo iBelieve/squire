@@ -1233,12 +1233,7 @@ mod tests {
         assert!(inside.len() >= 650 - MAX_PROBES as usize && node(root).2 <= 10);
         for pair in inside.windows(2) {
             let keys = map.keys.borrow();
-            let order = compare(
-                &keys[pair[0] - 1],
-                &keys[pair[1] - 1],
-                Floats::Placed,
-                &mut 0,
-            );
+            let order = compare(&keys[pair[0] - 1], &keys[pair[1] - 1], Floats::Placed, &mut 0);
             // A key put back goes after its removed entry.
             assert!(order == Some(Ordering::Less) || map.hash(pair[0] - 1) < 0);
         }

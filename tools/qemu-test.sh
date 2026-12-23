@@ -401,7 +401,7 @@ shell_typist() {
     printf 'cp numbers.txt copy.txt\r'
     wait_for_line "saved copy.txt version 1" || return 0
     printf 'versions copy.txt\r'
-    wait_for_match "^v1 +$large_size bytes  $large_hash\$" || return 0
+    wait_for_match "^v1 +20[0-9: -]{14} +$large_size bytes  $large_hash\$" || return 0
     # Folders: a file moved into one, which moves into another, where a second
     # file replaces the first; and all of it removed.
     printf 'mkdir box\r'
@@ -728,9 +728,9 @@ expected_shell=(
     "saved note.txt version 2"
     "note.txt version 3 is version 1 again"
     "labels: private"
-    "v1            5 bytes  a7937b64b8caa58f"
-    "v2            6 bytes  16367aacb67a4a01"
-    "v3            5 bytes  a7937b64b8caa58f"
+    "5 bytes  a7937b64b8caa58f"
+    "6 bytes  16367aacb67a4a01"
+    "5 bytes  a7937b64b8caa58f"
     "saved copy.txt version 1"
     # hello.wasm from the disk
     "wasm: compiled hello ("
@@ -1088,7 +1088,7 @@ shell_machine() {
         copy="$log.mount.img"
         cp --sparse=always "$disk" "$copy"
         sudo mount -o "loop,offset=$partition_at" "$copy" "$mnt"
-        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
+        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f2)
         blob="$mnt/squire/blobs/${newest:0:2}/$newest"
         [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
         [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
