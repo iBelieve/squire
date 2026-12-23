@@ -442,7 +442,9 @@ fn hours(ns: U64) -> Str {
     "{seconds / 3600}:{two_digits(seconds / 60 % 60)}:{two_digits(seconds % 60)}"
 }
 
-fn two_digits(n: Int) -> Str {
+fn two_digits(n: Int) -> Str
+    requires n >= 0 && n < 100
+{
     if n < 10 { "0{n}" } else { "{n}" }
 }
 

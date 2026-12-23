@@ -117,7 +117,9 @@ fn start() -> Result<List<Queue>, Str> {
 }
 
 // The card's MAC address: the first 6 bytes of its configuration.
-fn read_mac() -> Bytes {
+fn read_mac() -> Bytes
+    ensures result.len() == 6
+{
     var address = bytes(0)
     for i in 0..6 {
         address.push(u8(Device.read_config(u32(i), u8(1))))
@@ -131,7 +133,9 @@ fn mac_text() -> Str {
 
 // A buffer to send a frame in: one the card is done with, or a new one, or
 // none if the card has all there may be.
-fn free_buffer() -> Result<Option<Buffer>, Str> {
+fn free_buffer() -> Result<Option<Buffer>, Str>
+    ensures allocated <= QUEUE_SIZE
+{
     if let Some(used) = transmitting.poll() {
         return Ok(Some(buffer_of(used)))
     }
@@ -144,7 +148,9 @@ fn free_buffer() -> Result<Option<Buffer>, Str> {
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
-fn buffer_of(own used: Used) -> Buffer {
+fn buffer_of(own used: Used) -> Buffer
+    requires used.buffers.len() == 1
+{
     var buffers = used.buffers
     buffers.pop()
 }

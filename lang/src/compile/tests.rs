@@ -2031,9 +2031,9 @@ use optional test:abi/Spare
 use optional test:abi/Absent as Other
 
 fn asked(n: Int) -> U32
-    requires Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
+    requires available Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
 
-fn both() -> U32 requires Spare, Other {
+fn both() -> U32 requires available Spare && available Other {
     Other.clear()
     Spare.ask()
 }
@@ -2111,7 +2111,7 @@ fn uses_of_an_optional_interface_are_checked() {
         let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages)?;
         crate::module::Module::check(&desc).map(drop)
     };
-    let needs = "fn needs() -> U32 requires Spare { Spare.ask() }\n";
+    let needs = "fn needs() -> U32 requires available Spare { Spare.ask() }\n";
     let fine = [
         // After a branch that leaves, whichever it is.
         "fn f() -> U32 { if !available Spare { return u32(0) }; Spare.ask() }",
@@ -2125,7 +2125,7 @@ fn uses_of_an_optional_interface_are_checked() {
         "fn f() -> Bool { !available Spare || needs() == u32(1) }",
         "fn f() { var n = 0; while available Spare && n < 3 { n += int(needs()) } }",
         "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
-        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
+        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires available Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
         "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
         "fn f(n: Int) -> U32 { match n { 0 if available Spare => needs(), _ => u32(0) } }",
         // Why it is missing, where it is.
@@ -2141,7 +2141,7 @@ fn uses_of_an_optional_interface_are_checked() {
             misses.push(format!("{code}\n  {e}"));
         }
     }
-    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function that requires Spare";
+    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function with requires available Spare";
     let through =
         "needs needs Spare, which it requires and which may be missing: put this in if available Spare";
     let why = "Spare.why_missing says why Spare is missing, so it is for where that is known: put this in if !available Spare";
@@ -2215,14 +2215,14 @@ fn uses_of_an_optional_interface_are_checked() {
             "fn f() -> U32 { let here = available Spare; if here { Spare.ask() } else { u32(0) } }",
             direct,
         ),
-        ("fn f() -> U32 requires Absent { needs() }", through),
+        ("fn f() -> U32 requires available Absent { needs() }", through),
         (
-            "fn f() -> Int requires Spare { 1 }",
-            "f requires Spare, but nothing in it needs that: leave requires Spare out",
+            "fn f() -> Int requires available Spare { 1 }",
+            "f requires available Spare, but nothing in it needs that: leave requires available Spare out",
         ),
         (
-            "fn f() requires Host { Host.nothing() }",
-            "requires is for an interface that a use optional line names, and Host is not one",
+            "fn f() requires available Host { Host.nothing() }",
+            "requires available is for an interface that a use optional line names, and Host is not one",
         ),
         (
             "fn f() -> Bool { available Host }",
@@ -2230,27 +2230,35 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         ("fn f() -> Bool { available Nope }", "and Nope is not one"),
         (
-            "fn f() -> U32 requires Spare, Spare { needs() }",
+            "fn f() -> U32 requires available Spare && available Spare { needs() }",
             "requires names Spare twice",
         ),
         (
-            "fn f(n: Int) -> Int requires n > 0 { n }",
-            "requires names interfaces that a `use optional` line names",
+            "fn f(n: Int) -> U32 requires n > 0 && available Spare { needs() }",
+            "give this a requires of its own: requires available Spare",
         ),
         (
-            "fn f() -> U32 { fn g() -> U32 requires Spare { needs() }; g() }",
+            "fn f() -> U32 requires Spare { needs() }",
+            "requires takes a condition: write requires available Spare",
+        ),
+        (
+            "fn run(args: List<Str>) -> Result<Nil, Str> requires args.len() > 0 { Ok(nil) }",
+            "the world exports run, which any component can call, so it cannot have requires: check inside it",
+        ),
+        (
+            "fn f() -> U32 { fn g() -> U32 requires available Spare { needs() }; g() }",
             "only top-level functions have requires",
         ),
         (
-            "trait T { fn t(self) -> U32 requires Spare }",
+            "trait T { fn t(self) -> U32 requires available Spare }",
             "T.t is a trait's method, which any code can call",
         ),
         (
-            "resource R { n: Int }\nfn R.drop(self) requires Spare { let _ = needs() }",
+            "resource R { n: Int }\nfn R.drop(self) requires available Spare { let _ = needs() }",
             "R.drop runs by itself",
         ),
         (
-            "fn run(_args: List<Str>) -> Result<Nil, Str> requires Spare { let _ = needs(); Ok(nil) }",
+            "fn run(_args: List<Str>) -> Result<Nil, Str> requires available Spare { let _ = needs(); Ok(nil) }",
             "the world exports run, which any component can call, so it cannot have requires",
         ),
     ];
@@ -2716,6 +2724,14 @@ fn a_package_file_is_checked() {
         (
             "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
             "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int ensures result > n\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int\n        requires n > 0\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
         ),
         (
             "interface P {\n    resource R\n    fn R.drop(self)\n}\n",

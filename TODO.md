@@ -65,6 +65,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
+- Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
+- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Use contracts in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.

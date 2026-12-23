@@ -959,6 +959,27 @@
       (i32.add (local.get $ptr) (local.get $len))
       (call $sq_debug_str (local.get $ptr) (local.get $len) (i32.add (local.get $ptr) (local.get $len)))))
 
+  ;; `text` as a contract's failure shows it: cut after 200 bytes (on a
+  ;; character's edge) and ending in "..." if it is longer (MAX_SHOWN in
+  ;; lang/src/ast.rs).
+  (func $clip (param $text (ref null $bytes)) (result (ref null $bytes))
+    (local $end i32) (local $part (ref null $bytes))
+    (if (i32.le_u (array.len (local.get $text)) (i32.const 200))
+      (then (return (local.get $text))))
+    (local.set $end (i32.const 200))
+    (loop $back
+      (if (i32.eq
+            (i32.and (array.get_u $bytes (local.get $text) (local.get $end)) (i32.const 0xc0))
+            (i32.const 0x80))
+        (then
+          (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+          (br $back))))
+    (local.set $part (array.new_default $bytes (local.get $end)))
+    (array.copy $bytes $bytes
+      (local.get $part) (i32.const 0) (local.get $text) (i32.const 0) (local.get $end))
+    (call $concat (local.get $part)
+      (array.new_fixed $bytes 3 (i32.const 46) (i32.const 46) (i32.const 46))))
+
   ;; A Char as source text: quoted, with escapes.
   (func $debug_char (param $c i32) (result (ref null $bytes))
     (local $ptr i32)

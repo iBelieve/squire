@@ -133,7 +133,11 @@ fn Disk.check(self, sector: U64, count: Int) -> Result<Nil, Str> {
 // Send one request, of type `kind` with `size` bytes of data, and wait for
 // the device to be done with it. A WRITE writes `new`, and the result is
 // what a READ read (no bytes for the others).
-fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<Bytes, Str> {
+fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<Bytes, Str>
+    requires self.buffers.len() == 3
+    requires size >= 0 && size <= MAX_SECTORS * SECTOR && (kind != WRITE || new.len() == size)
+    ensures self.buffers.len() == 3
+{
     var buffers = take(self.buffers)
     let data = buffers.pop()
     let status = buffers.pop()

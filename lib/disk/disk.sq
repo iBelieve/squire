@@ -26,7 +26,11 @@ pub let SECTOR = 512
 pub let MAX_SECTORS = 128
 
 /// The `count` bytes from byte `start` of `disk`, both whole sectors.
-pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str> {
+pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str>
+    requires start >= 0 && start % SECTOR == 0
+    requires count >= 0 && count % SECTOR == 0
+    ensures Ok(data) => data.len() == count
+{
     var data = bytes(0)
     while data.len() < count {
         let more = min(count - data.len(), MAX_SECTORS * SECTOR)

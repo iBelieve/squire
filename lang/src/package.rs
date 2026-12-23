@@ -1765,6 +1765,10 @@ impl Names<'_, '_> {
             StmtKind::Return(Some(value)) | StmtKind::Yield(value) | StmtKind::Expr(value) => {
                 self.expr(value)
             }
+            StmtKind::Contract(contract) => {
+                self.expr(&mut contract.condition);
+                contract.shown.iter_mut().for_each(|(_, e)| self.expr(e));
+            }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             // Errors inside a block, which the checker reports.
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..) => {}
@@ -1799,7 +1803,7 @@ impl Names<'_, '_> {
                 self.expr(base);
                 self.exprs(&mut args.given);
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.expr(cond);
                 self.block(then);

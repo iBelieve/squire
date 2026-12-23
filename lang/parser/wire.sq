@@ -312,6 +312,13 @@ fn Writer.stmt(self, kind: StmtKind) {
             self.pos(at)
             self.stmts(body)
         }
+        .Contract(contract) => {
+            self.put(14)
+            self.flag(contract.ensures)
+            self.text(contract.title)
+            self.expr(contract.condition)
+            self.values(contract.shown)
+        }
     }
 }
 
@@ -671,6 +678,7 @@ fn Writer.expr(self, expr: Expr) {
                 .IfLet => 1,
                 .IfLetElse => 2,
                 .Is => 3,
+                .Ensures => 4,
             })
             self.expr(subject)
             self.count(arms.len())
@@ -696,6 +704,10 @@ fn Writer.expr(self, expr: Expr) {
         .Available(asked) => {
             self.put(29)
             self.named(asked)
+        }
+        .Body(stmts) => {
+            self.put(30)
+            self.stmts(stmts)
         }
     }
 }

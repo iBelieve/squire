@@ -93,3 +93,5 @@ Some(Shown { sets: [Set { 8, 0 }] }) [Set {}]
 ---
 [[1, 2]] Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) })
 [1, 3] Some(Wrap { items: [1], val: Some(Rec { kids: None, n: 1 }) })
+---
+[1, 2] [1, 2, 6] [1, 2, 1, 9] [1, 2, 6] [[1, 2, 6]]

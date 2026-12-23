@@ -560,3 +560,29 @@ print(out, k.wrap)
 var more = tried(k).unwrap_or([])
 more.push(3)
 print(more, k.wrap)
+---
+// What a list was when the function was called, and the result as a list.
+class Shelf { var items: List<Int>, var rows: List<List<Int>> }
+fn Shelf.add(self, x: Int) -> List<Int>
+    ensures self.items.len() == old(self.items).len() + 1
+    ensures old(self.items) == self.items.slice(start: 0, end: self.items.len() - 1)
+    ensures old(self.rows)[0].len() + 1 == self.rows[0].len()
+    ensures result.len() == self.items.len()
+{
+    self.items.push(x)
+    self.rows[0].push(x)
+    if x > 5 { return self.items }
+    self.items
+}
+fn grown(own xs: List<Int>) -> List<Int>
+    ensures result.len() == old(xs.len()) + 1
+{
+    xs.push(1)
+    xs
+}
+let shelf = Shelf { items: [1], rows: [[1]] }
+let first = shelf.add(2)
+let second = shelf.add(6)
+var third = grown(list(first))
+third.push(9)
+print(first, second, third, shelf.items, shelf.rows)
