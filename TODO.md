@@ -142,3 +142,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
+
+## CI
+
+- Require the four unit test jobs in master's ruleset, and drop the job that stands for them. When all 20 runners are busy, it waits minutes for one.
+- Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.
