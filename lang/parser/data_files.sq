@@ -1,0 +1,317 @@
+// `Settings.from_sqd(text)`: a data file (lang/src/data.rs) as a record, in a
+// program.
+//
+// Every record that is data has the function: one whose fields are numbers,
+// strings, characters, Bools, Options, lists, enums and other such records. It
+// gives a `Result<Settings, Str>`, whose error says what is wrong with the file,
+// and on which line.
+//
+// Nothing is there for it at run time but Squire code. For each record a program
+// calls `from_sqd` on, `with_readers` adds that function to the program, and one
+// that reads each type it holds, all in terms of lang/src/sqd.sq, which it adds
+// too. A program that has no such call gets none of it.
+use @/rules/kept_by
+use @/lexer/Pos
+use @/notes/FunctionNote
+use @/package/{Package, Placed, Problem, Source, Sources, parsed}
+use @/scope/own_name
+use @/tree/{Arg, CaseDef, CaseName, Expr, ExprKind, FieldDef, FieldValue, Function, Maker, Name, Param, Stmt, StmtKind}
+use @/tree/{Type, TypeDef}
+use @/types/width_named
+use @/walk/any_node
+
+/// The function's name.
+let FROM_SQD = "from_sqd"
+
+/// Where the names of what the functions made here call are. No module of a program
+/// has a space in its name.
+let MODULE = "sqd reader"
+
+/// The first line of the code added, past all those of the program.
+let LINE = u32(1) << 29
+
+let AT = Pos { line: LINE, col: 1 }
+
+/// The names `from_sqd` is called on in the code, its tests too, and where.
+fn read_types(code: List<Placed>) -> List<(Str, Pos)> {
+    var found: List<(Str, Pos)> = []
+    let look = fn(body: List<Stmt>) {
+        let _ = any_node(body, into_functions: true, fn(node) {
+            if let .Expr(Expr { kind: .Method { base: Expr { kind: .Var(of), at, .. }, name, .. }, .. }) = node {
+                if name == FROM_SQD {
+                    found.push((of.means, at))
+                }
+            }
+            false
+        })
+    }
+    look(code.iter().map(fn(one) { one.stmt }).to_list())
+    for one in code {
+        match one.stmt.kind {
+            .Test { body, .. } => look(body),
+            .Impl(def) => for method in def.methods { look(method.body) },
+            .Trait(def) => for method in def.methods { look(method.def.body) },
+            _ => {}
+        }
+    }
+    list(found)
+}
+
+fn expr(kind: ExprKind) -> Expr { Expr.of(AT, kind) }
+
+fn stmt(kind: StmtKind) -> Stmt { Stmt { at: AT, end: LINE, public: false, kind } }
+
+fn value(of: Expr) -> List<Stmt> { [stmt(.Expr(of))] }
+
+fn variable(name: Str) -> Expr { expr(.Var(Name.of(name))) }
+
+fn text(of: Str) -> Expr { expr(.Str(of)) }
+
+fn args(values: List<Expr>) -> List<Arg> { values.iter().map(fn(one) { Arg { name: None, value: one } }).to_list() }
+
+fn call(name: Str, given: List<Expr>) -> Expr { expr(.Call { callee: variable(name), args: args(given) }) }
+
+fn method(base: Expr, name: Str, given: List<Expr>) -> Expr { expr(.Method { base, name, args: args(given) }) }
+
+fn tried(of: Expr) -> Expr { expr(.Try(of)) }
+
+fn made(case: CaseName, held: Expr) -> Expr { expr(.Call { callee: expr(.Case(case)), args: args([held]) }) }
+
+fn ok(of: Expr) -> Expr { made(CaseName { name: "Ok", owner: Name.of("Result"), bare: true }, of) }
+
+/// The name of what sqd.sq calls `name`.
+fn in_reader(name: Str) -> Str { "{MODULE}/{name}" }
+
+/// `let name = held`, or `let _name = held` if nothing uses it.
+fn let_name(name: Str, held: Expr, is_used: Bool) -> Stmt {
+    stmt(.Let { name: Name.of(if is_used { name } else { "_{name}" }), ty: None, value: held, mutable: false })
+}
+
+/// `if cond { then } else { otherwise }`.
+fn either(cond: Expr, then: Expr, otherwise: Expr) -> Expr {
+    expr(.If { cond, then: value(then), otherwise: Some(expr(.Block(value(otherwise)))) })
+}
+
+fn named(name: Str, given: List<Type> = []) -> Type { .Named { name: Name.of(name), args: given } }
+
+/// A type as code writes it. (No other kind is data, so nobody asks.)
+fn Type.text(self) -> Str {
+    match self {
+        .Named { name, args: given } => "{name.means}<{given.iter().map(fn(one) { one.text() }).to_list().join(", ")}>",
+        _ => "",
+    }
+}
+
+/// A built-in type's name in lower case.
+fn lower(name: Str) -> Str {
+    let small = StrBuilder()
+    for c in name {
+        small.push_char(c.to_ascii_lowercase())
+    }
+    small.to_str()
+}
+
+/// What reads the types that data files hold.
+class Readers {
+    /// The program's types.
+    var types: Map<Str, TypeDef>,
+    /// Those of them that say what is true of their values.
+    var ruled: Set<Str>,
+    /// The function that reads each type, by how it is written.
+    var made: Map<Str, Str>,
+    var functions: List<Stmt>,
+}
+
+/// Add `fn name(param: takes) -> Result<gives, Str> { body }`.
+fn Readers.function(self, name: Str, receiver: Option<Type>, param: (Str, Str), gives: Type, body: Expr) {
+    let def = Function {
+        name: Some(Name.of(name)),
+        receiver,
+        generics: [],
+        params: [Param { name: param.0, ty: Some(named(param.1)), owned: false, default: None }],
+        ret: Some(named("Result", given: [gives, named("Str")])),
+        symmetric: [],
+        requires: [],
+        body: value(body),
+        of_layout: false,
+        builtin: None,
+        note: FunctionNote.new(),
+        at: AT,
+        start: 0,
+        end: 0,
+    }
+    self.functions.push(stmt(.Fn(def)))
+}
+
+/// The function that reads a `ty`, or why no data file can hold one.
+fn Readers.reader(self, ty: Type) -> Result<Str, Str> {
+    let (name, given) = match ty {
+        .Named { name, args: given } => (name.means, given),
+        .Fn { .. } => return Err("a function is not data"),
+        .Tuple(_) => return Err("a tuple is not data"),
+    }
+    if ["Bool", "Float", "Char", "Str"].contains(name) || width_named(name) is Some(_) {
+        return Ok(in_reader("sqd_{lower(name)}"))
+    }
+    let written = ty.text()
+    if let Some(known) = self.made.get(written) {
+        return Ok(known)
+    }
+    // No name in a program has a space.
+    let reader = "sqd {written}"
+    // First, as a type can hold itself.
+    self.made.insert(written, reader)
+    let body = if (name == "Option" || name == "List") && given.len() == 1 {
+        call(in_reader("sqd_{lower(name)}"), [variable("value"), variable(self.reader(given[0])?)])
+    } else {
+        self.of_type(name)?
+    }
+    self.function(reader, None, ("value", in_reader("SqdValue")), ty, body)
+    Ok(reader)
+}
+
+/// What reads the program's type `name` from `value`.
+fn Readers.of_type(self, name: Str) -> Result<Expr, Str> {
+    let short = own_name(name)
+    let Some(def) = self.types.get(name) else { return Err("a {short} is not data") }
+    if def.generics.len() > 0 {
+        return Err("{short} has type parameters")
+    }
+    // What a file says can break it, which is no fault of the program's.
+    if self.ruled.contains(name) || def.body is .Refined(_) {
+        return Err("{short} has a where, which what is in the file may break: read a plain value, and check it")
+    }
+    match def.body {
+        .Record(fields) => self.fields(.Record(Name.of(name)), short, variable("value"), fields, def.defaults),
+        .Enum(cases) => self.cases(name, cases),
+        .Class(_) | .Resource(_) | .Refined(_) => Err("a {short} is not data"),
+    }
+}
+
+/// `maker { ... }`, a record or a case, whose `fields` the value `from` sets. Errors
+/// call it `of`.
+fn Readers.fields(self, maker: Maker, of: Str, from: Expr, fields: List<FieldDef>, defaults: List<FieldValue>) -> Result<Expr, Str> {
+    let names = expr(.List(fields.iter().map(fn(f) { text(f.name) }).to_list()))
+    let read = tried(method(from, "fields", [text(of), names]))
+    var values: List<FieldValue> = []
+    for FieldDef { name, ty, .. } in fields {
+        // A list has a line for each of its items.
+        let (how, item) = match ty {
+            .Named { name: held, args: given } if held.means == "List" && given.len() == 1 => ("items", given[0]),
+            _ => ("one", ty),
+        }
+        let one = tried(method(variable("fields"), how, [text(name), variable(self.reader(item)?)]))
+        let default = defaults.iter().find(fn(f) { f.name == name && f.value.is_constant() })
+        let set = match default {
+            Some(known) => either(cond: method(variable("fields"), "has", [text(name)]), then: one, otherwise: known.value.again()),
+            None => one,
+        }
+        values.push(FieldValue { name, value: set })
+    }
+    let whole = expr(.Record { maker, fields: list(values), base: None })
+    Ok(expr(.Block([let_name("fields", read, is_used: fields.len() > 0), stmt(.Expr(ok(whole)))])))
+}
+
+/// The case of the enum `name` that the value is, one of `cases`.
+fn Readers.cases(self, name: Str, cases: List<CaseDef>) -> Result<Expr, Str> {
+    let of = own_name(name)
+    let held = fn() { tried(method(variable("value"), "held", [])) }
+    var shapes: List<Str> = []
+    var values: List<Expr> = []
+    for CaseDef { name: case, holds } in cases {
+        let maker = CaseName { name: case, owner: Name { text: of, means: name }, bare: false }
+        let (shape, value) = match holds {
+            .Nothing => (".{case}", ok(expr(.Case(maker)))),
+            .One(ty) => (".{case}(...)", ok(made(maker, tried(call(self.reader(ty)?, [held()]))))),
+            .Fields(fields) => (".{case} {{ ... }}", self.fields(.Case(maker), case, held(), fields, [])?),
+        }
+        shapes.push(shape)
+        values.push(value)
+    }
+    if values.len() == 0 {
+        return Err("{of} has no cases")
+    }
+    // `one_of` fails unless it is one of them, so the last needs no test.
+    var chosen = values.pop()
+    for i in (0..values.len()).rev() {
+        let is_it = expr(.Binary { op: .Equal, left: variable("case"), right: text(shapes[i]) })
+        chosen = either(cond: is_it, then: values[i], otherwise: chosen)
+    }
+    let all = expr(.List(shapes.iter().map(text).to_list()))
+    let case = tried(method(variable("value"), "one_of", [all]))
+    Ok(expr(.Block([let_name("case", case, is_used: cases.len() > 1), stmt(.Expr(chosen))])))
+}
+
+/// The code of sqd.sq, `source`: what it defines has names as if it were in the module
+/// `MODULE` of the program, and it is of the file number `file`.
+fn reader_code(source: Str, file: Int) -> Result<List<Placed>, List<Problem>> {
+    let sources = Sources {
+        files: [Source { path: MODULE, package: 0, module: MODULE, line: LINE, text: source }],
+        packages: [Package { name: "", libraries: [] }],
+        library: false,
+    }
+    let program = parsed(sources).map_err(fn(e) { [e] })?.program(Set(), tests: false)?
+    Ok(program.stmts.iter().map(fn(one) { Placed { file, ..one } }).to_list())
+}
+
+/// `code`, a program (whose names are its own), with what its calls of `from_sqd` need:
+/// `source`, sqd.sq, whose spans are of the file number `file`. `package` is what a data
+/// file calls the program's own package, if it is one. The errors are those of types that
+/// no data file can hold.
+pub fn with_readers(code: List<Placed>, package: Option<Str>, source: Str, file: Int) -> Result<List<Placed>, List<Problem>> {
+    let calls = read_types(code)
+    if calls.len() == 0 {
+        return Ok(code)
+    }
+    let readers = Readers { types: Map(), ruled: Set(), made: Map(), functions: [] }
+    var defined: Set<Str> = Set()
+    for one in code {
+        match one.stmt.kind {
+            .Type(def) => { readers.types.insert(def.name.means, def) }
+            .Fn(def) => {
+                defined.insert(def.title())
+                if let Some(of) = kept_by(def) {
+                    readers.ruled.insert(of)
+                }
+            }
+            _ => {}
+        }
+    }
+    var problems: List<Problem> = []
+    for (name, at) in calls {
+        let full = "{name}.{FROM_SQD}"
+        // The checker says what is wrong with a name that is no type's.
+        let Some(def) = readers.types.get(name) else { continue }
+        if defined.contains(full) {
+            continue
+        }
+        defined.insert(full)
+        if let Err(message) = readers.function_of(def, full, package) {
+            problems.push(Problem { at, message, is_syntax: false })
+        }
+    }
+    if problems.len() > 0 {
+        return Err(problems)
+    }
+    let added = readers.functions.iter().map(fn(one) { Placed { file, stmt: one, in_library: false, in_fake: false } }).to_list()
+    Ok(code + reader_code(source, file)? + added)
+}
+
+/// Add the function `full`, `Settings.from_sqd`, of the type that `def` defines.
+fn Readers.function_of(self, def: TypeDef, full: Str, package: Option<Str>) -> Result<Nil, Str> {
+    let name = def.name.means
+    if !(def.body is .Record(_)) {
+        return Err("a data file holds a record, which {own_name(name)} is not")
+    }
+    let ty = named(name)
+    let reader = self.reader(ty).map_err(fn(why) { "no data file can hold a {own_name(name)}: {why}" })?
+    // A library's names say which package they are from.
+    let schema = match package {
+        _ if name.contains(":") => name,
+        Some(of) => "{of}/{name}",
+        None => "",
+    }
+    let given = [variable("text"), variable(reader), text(schema)]
+    self.function(full, Some(ty), ("text", "Str"), ty, call(in_reader("read_sqd"), given))
+    Ok(nil)
+}

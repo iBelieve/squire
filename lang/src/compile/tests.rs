@@ -4,7 +4,6 @@
 use crate::check::Checker;
 use crate::interp::Interp;
 use crate::package::Source;
-use crate::parser::{parse, prelude};
 use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 
@@ -12,14 +11,11 @@ use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 type Run = (Vec<String>, Option<String>);
 
 fn interpret(source: &str) -> Run {
-    let prelude = prelude();
-    let program = parse(source).expect("the program parses");
-    let mut checker = Checker::default();
-    checker.check_program(&prelude).expect("the prelude checks");
-    checker.check_program(&program).expect("the program checks");
+    let (mut checker, prelude) = Checker::new();
+    let program = checker.code(source, 1, None).expect("the program checks");
     let mut interp = Interp::default();
-    interp.hoist_globals(&prelude);
-    let error = interp.run_program(&program).err();
+    interp.hoist_globals(&prelude.block);
+    let error = interp.run_program(&program.block).err();
     (interp.output.take(), error)
 }
 
@@ -1005,10 +1001,9 @@ fn programs_cover_the_language() {
     }
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
-    let mut checker = Checker::default();
-    checker.check_program(&prelude()).unwrap();
+    let (mut checker, _) = Checker::new();
     let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
-    checker.check_program(&parse(defs).unwrap()).unwrap();
+    checker.code(defs, 1, None).unwrap();
     let mut samples = vec![
         Ty::Nil,
         Ty::Bool,
@@ -1044,9 +1039,10 @@ fn programs_cover_the_language() {
     samples.push(Ty::func(vec![Ty::Int], Ty::Int));
     samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
     let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
-    let probe = |checker: &mut Checker, source: String| match parse(&source) {
-        Ok(program) => checker.check_program(&program).is_ok(),
-        Err(e) => panic!("{source}: {e}"),
+    let probe = |checker: &mut Checker, source: String| match checker.code(&source, 1, None) {
+        Ok(_) => true,
+        Err(e) if e.problems[0].is_syntax => panic!("{source}: {}", e.message()),
+        Err(_) => false,
     };
     use crate::ast::BinOp::*;
     for l in &samples {
@@ -1088,34 +1084,75 @@ fn programs_cover_the_language() {
             }
         }
     }
-    // ...and each built-in, by the kinds each argument can be (a built-in
-    // taking any number of anything, like print, for one argument).
+    // ...and each built-in, by the kinds each argument can be when a todo() is the
+    // others (a built-in taking any number of anything, like print, for one argument).
     for builtin in crate::builtins::BUILTINS {
-        let takes = |checker: &mut Checker, args: &[Ty]| (builtin.check)(checker, args).is_ok();
-        let variadic = takes(&mut checker, &[]) && takes(&mut checker, &[Ty::Int, Ty::Int, Ty::Int]);
+        let name = builtin.name;
+        // Those of its arguments that a call has to name, as its doc does.
+        let form = builtin.doc.split(')').next().unwrap_or_default();
+        let named = form.split_once('(').map_or("", |(_, args)| args);
+        let labels: Vec<Option<&str>> = (named.split(", ").map(|arg| arg.split_once(": ")))
+            .map(|named| named.map(|(label, _)| label).filter(|_| builtin.method))
+            .collect();
+        // `args` as the built-in's: a type's value, or a todo().
+        let takes = |checker: &mut Checker, args: &[Option<&Ty>]| {
+            let mut params = Vec::new();
+            let mut values = Vec::new();
+            for (i, arg) in args.iter().enumerate() {
+                let value = match arg {
+                    Some(ty) => {
+                        params.push(format!("own a{i}: {ty}"));
+                        format!("a{i}")
+                    }
+                    None => "todo()".to_string(),
+                };
+                let on = usize::from(builtin.method);
+                match i.checked_sub(on).and_then(|i| *labels.get(i)?) {
+                    Some(label) => values.push(format!("{label}: {value}")),
+                    None => values.push(value),
+                }
+            }
+            let call = match values.split_first() {
+                Some((_, rest)) if builtin.method => format!("on.{name}({})", rest.join(", ")),
+                _ => format!("{name}({})", values.join(", ")),
+            };
+            let mut fits = |body: String| {
+                let probe_of = |body: &str| format!("fn probe({}) {{ {body} }}", params.join(", "));
+                probe(checker, probe_of(&body))
+                    || probe(checker, probe_of(&body.replace("_x = ", "_x = await ")))
+            };
+            // The built-in may change what it is called on.
+            match builtin.method {
+                true => {
+                    fits(format!("let on = a0; let _x = {call}"))
+                        || fits(format!("var on = a0; let _x = {call}; let _on = on"))
+                }
+                false => fits(format!("let _x = {call}")),
+            }
+        };
+        let any = [Some(&Ty::Int); 3];
+        let variadic = !builtin.method && takes(&mut checker, &[]) && takes(&mut checker, &any);
         let most = if variadic { 1 } else { 3 };
-        for n in 0..=most {
-            let mut args = vec![0; n];
-            loop {
-                let tys: Vec<Ty> = args.iter().map(|&i| samples[i].clone()).collect();
-                if takes(&mut checker, &tys) {
-                    wanted.insert(format!("call {}/{n}", builtin.name));
-                    for (i, ty) in tys.iter().enumerate() {
-                        wanted.insert(format!("call {}/{n} {i} {}", builtin.name, kind(&checker, ty)));
-                    }
+        if !builtin.method && takes(&mut checker, &[]) {
+            wanted.insert(format!("call {name}/0"));
+        }
+        for n in 1..=most {
+            for on in &samples {
+                let mut args = vec![None; n];
+                args[0] = Some(on);
+                if !takes(&mut checker, &args) {
+                    continue;
                 }
-                // The next combination.
-                let mut i = 0;
-                while i < n {
-                    args[i] += 1;
-                    if args[i] < samples.len() {
-                        break;
+                wanted.insert(format!("call {name}/{n}"));
+                wanted.insert(format!("call {name}/{n} 0 {}", kind(&checker, on)));
+                for i in 1..n {
+                    for ty in &samples {
+                        args[i] = Some(ty);
+                        if takes(&mut checker, &args) {
+                            wanted.insert(format!("call {name}/{n} {i} {}", kind(&checker, ty)));
+                        }
                     }
-                    args[i] = 0;
-                    i += 1;
-                }
-                if i == n {
-                    break;
+                    args[i] = None;
                 }
             }
         }
@@ -3147,12 +3184,13 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         let err = crate::module::Module::check(&desc).err().expect("an error");
         assert!(err.contains(error), "{err}");
     }
-    let mut checker = crate::check::Checker::default();
-    checker.check_program(&prelude()).unwrap();
+    let (mut checker, _) = Checker::new();
     let err = checker
-        .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
-        .unwrap_err();
-    assert!(err.to_string().contains("works only inside a function"), "{err}");
+        .code("let _x = Ok(1)?", 1, None)
+        .err()
+        .expect("an error")
+        .message();
+    assert!(err.contains("works only inside a function"), "{err}");
     // A WIT folder without the lifecycle (lang/worlds has none) gets
     // Squire's own.
     let (_, _, _, names) = crate::wit::world(&source, &world_dir()).unwrap();
@@ -4257,6 +4295,24 @@ interface store {
             "closing b",
         ]
     );
+}
+
+/// A method that the world exports can be a trait's own, which the class
+/// does not define.
+#[test]
+fn a_trait_s_default_method_is_exported() {
+    use RArg::*;
+    let source = res_source();
+    let added = source.replace(
+        "fn Counter.add(self, n: U64) -> U64 {\n    self.total += n\n    self.total\n}",
+        "trait Add { fn add(self, n: U64) -> U64 { n + n } }\nimpl Add for Counter {}",
+    );
+    assert_ne!(source, added);
+    let steps: Vec<RStep> = vec![
+        ("[constructor]counter", vec![U64(5)]),
+        ("[method]counter.add", vec![Res(0), U64(2)]),
+    ];
+    assert_eq!(res_agree(&added, &steps), ["[method]counter.add gave 4"]);
 }
 
 #[test]

@@ -1,0 +1,147 @@
+// What is inside the statements and expressions of a function, in the order that
+// it runs.
+use @/package/code_only
+use @/tree/{Arg, Arm, Expr, ExprKind, Function, Part, Stmt, StmtKind, Type}
+
+pub enum Node {
+    Stmt(Stmt),
+    Expr(Expr),
+}
+
+fn exprs(all: List<Expr>) -> List<Node> { all.iter().map(fn(e) { Node.Expr(e) }).to_list() }
+
+fn stmts(all: List<Stmt>) -> List<Node> { all.iter().map(fn(s) { Node.Stmt(s) }).to_list() }
+
+fn optional(expr: Option<Expr>) -> List<Node> { match expr { Some(e) => [.Expr(e)], None => [] } }
+
+/// What is directly in it: for a function, its code if `into_functions`.
+pub fn Node.parts(self, into_functions: Bool) -> List<Node> {
+    match self {
+        .Stmt(stmt) => stmt_parts(stmt.kind, into_functions),
+        .Expr(expr) => expr_parts(expr.kind, into_functions),
+    }
+}
+
+fn stmt_parts(kind: StmtKind, into_functions: Bool) -> List<Node> {
+    match kind {
+        .Yield(value) | .Let { value, .. } | .Unpack { value, .. } | .Expr(value) | .Return(Some(value)) => exprs([value]),
+        .LetElse { value, otherwise, .. } => exprs([value]) + stmts(otherwise),
+        .Assign { target, value, .. } => {
+            let place = Node.Expr(target).parts(into_functions)
+            place + exprs([value])
+        }
+        .Contract(claim) => exprs([claim.condition]),
+        .Fn(def) if into_functions => stmts(def.body),
+        _ => [],
+    }
+}
+
+fn expr_parts(kind: ExprKind, into_functions: Bool) -> List<Node> {
+    match kind {
+        .Fn(def) if into_functions => stmts(def.body),
+        .List(items) | .Tuple(items) => exprs(items),
+        .Not(e) | .Negative(e) | .Await(e) | .Field { base: e, .. } | .Try(e) => exprs([e]),
+        .Binary { left, right, .. } => exprs([left, right]),
+        .Index { base, index } => exprs([base, index]),
+        .Call { callee: first, args } | .Method { base: first, args, .. } => exprs([first]) + exprs(values(args)),
+        .Block(body) | .Body(body) => stmts(body),
+        .If { cond, then, otherwise } => exprs([cond]) + stmts(then) + optional(otherwise),
+        .While { cond: head, body } | .WhileLet { value: head, body, .. } | .For { items: head, body, .. } =>
+            exprs([head]) + stmts(body),
+        .Interp(pieces) => code_in(pieces),
+        .Record { fields, base, .. } => exprs(fields.iter().map(fn(f) { f.value }).to_list()) + optional(base),
+        .Match { subject, arms, .. } => exprs([subject]) + in_arms(arms),
+        _ => [],
+    }
+}
+
+fn values(args: List<Arg>) -> List<Expr> { args.iter().map(fn(a) { a.value }).to_list() }
+
+fn code_in(pieces: List<Part>) -> List<Node> {
+    var code: List<Node> = []
+    for piece in pieces {
+        if let .Code(e) = piece {
+            code.push(.Expr(e))
+        }
+    }
+    code
+}
+
+fn in_arms(arms: List<Arm>) -> List<Node> {
+    var all: List<Node> = []
+    for arm in arms {
+        if let Some(guard) = arm.guard {
+            all.push(.Expr(guard))
+        }
+        all.push(.Expr(arm.body))
+    }
+    all
+}
+
+/// Whether `fits` is true for a statement or an expression in `body`, or in what
+/// those hold.
+pub fn any_node(body: List<Stmt>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bool {
+    var pending = stmts(body).reverse()
+    while pending.len() > 0 {
+        let node = pending.pop()
+        if await fits(node) {
+            return true
+        }
+        for part in node.parts(into_functions).rev() {
+            pending.push(part)
+        }
+    }
+    false
+}
+
+/// Whether the code yields: has a `yield` of its own, not one in a function in it.
+pub fn yields(body: List<Stmt>) -> Bool {
+    any_node(body, into_functions: false, fn(node) { node is .Stmt(Stmt { kind: .Yield(_), .. }) })
+}
+
+/// The functions that the code calls by name, once it is checked: a method by its
+/// whole name.
+pub fn calls(body: List<Stmt>) -> List<Str> {
+    var called: List<Str> = []
+    let look = fn(node: Node) {
+        if let .Expr(expr) = node {
+            match (expr.note.callee, expr.kind) {
+                (Some(.Method(f) | .Static(f)), _) => called.push(f),
+                (_, .Call { callee, .. }) => if let .Var(name) = callee.kind { called.push(name.means) },
+                _ => {}
+            }
+        }
+        false
+    }
+    let _ = any_node(body, into_functions: true, look)
+    list(called)
+}
+
+/// The types of the items and of the error of the Stream that the function makes,
+/// if it yields them.
+pub fn Function.writes_stream(self) -> Option<(Type, Type)> {
+    match self.ret {
+        Some(.Named { name, args }) if name.means == "Stream" && args.len() == 2 && yields(self.body) => Some((args[0], args[1])),
+        _ => None,
+    }
+}
+
+/// The kinds of names, numbers and calls in the code `source`, in order.
+fn walked(source: Str, into_functions: Bool) -> Result<List<Str>, Str> {
+    var seen: List<Str> = []
+    let look = fn(node: Node) {
+        if let .Expr(Expr { kind: .Var(name) | .Argument(name), .. }) = node {
+            seen.push(name.text)
+        }
+        false
+    }
+    let _ = any_node(code_only(source, line: 1).map_err(fn(e) { e.message })?, into_functions, look)
+    Ok(list(seen))
+}
+
+test "code is walked as it runs" {
+    assert_eq(walked("let (x, y) = (a, [b, c])\nif d {{ e.f(g) }} else {{ h }}\nwhile i {{ j }}\nfor z in k {{ l }}\nmatch m {{ 1 if n => o, _ => p }}", into_functions: false)?.join(""), "abcdeghijklmnop")
+    assert_eq(walked("a[b] = c + !d\ne.f = -g\nfn f() {{ let Some(x) = h else {{ i }} }}\nwhile let Some(x) = j {{ k }}\n\"{{l}}{{m}}\"\nP {{ x: n, ..o }}\nq?", into_functions: true)?.join(""), "abcdeghijklmnoq")
+    let inner = "fn f() {{ return a }}\nlet g = fn() {{ b }}\nfn h() requires c {{ d }}\nawait i()"
+    assert_eq((walked(inner, into_functions: true)?.join(""), walked(inner, into_functions: false)?.join("")), ("abcdi", "i"))
+}

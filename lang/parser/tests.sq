@@ -2,7 +2,7 @@
 // program. The rest of the compiler, in lang/src, tests what programs do.
 use @/lexer/SyntaxError
 use @/parser/parse
-use @/tree/{Expr, Header, Op, Used}
+use @/tree/{Expr, Header, Used}
 use @/wire/Writer
 
 /// The names and strings in the tree of `source`, in the order
@@ -105,7 +105,7 @@ fn expr_in(source: Str) -> Result<Expr, Str> {
 /// `expr` with parentheses around all that has an operator.
 fn grouped(expr: Expr) -> Str {
     match expr.kind {
-        .Binary { op, left, right } => "({grouped(left)} {sign(op)} {grouped(right)})",
+        .Binary { op, left, right } => "({grouped(left)} {op.shown()} {grouped(right)})",
         .Negative(of) => "(-{grouped(of)})",
         .Not(of) => "(!{grouped(of)})",
         .Await(of) => "(await {grouped(of)})",
@@ -114,34 +114,6 @@ fn grouped(expr: Expr) -> Str {
         .Var(name) => name.text,
         .Int(n) => if n.negative { "-{n.size}" } else { "{n.size}" },
         _ => "..",
-    }
-}
-
-/// `op` as it is written.
-fn sign(op: Op) -> Str {
-    match op {
-        .Add => "+",
-        .Sub => "-",
-        .Mul => "*",
-        .Div => "/",
-        .Rem => "%",
-        .Equal => "==",
-        .NotEqual => "!=",
-        .Same => "===",
-        .NotSame => "!==",
-        .Less => "<",
-        .LessOrEqual => "<=",
-        .Greater => ">",
-        .GreaterOrEqual => ">=",
-        .BitAnd => "&",
-        .BitOr => "|",
-        .BitXor => "^",
-        .ShiftLeft => "<<",
-        .ShiftRight => ">>",
-        .And => "&&",
-        .Or => "||",
-        .To => "..",
-        .Through => "..=",
     }
 }
 
@@ -154,7 +126,7 @@ test "how tightly operators bind" {
         ("a & b == c | d ^ e", "((a & b) == (c | (d ^ e)))"),
         ("a << b + c >> d", "((a << (b + c)) >> d)"),
         ("a + b..c * d", "((a + b) .. (c * d))"),
-        ("a..=b != c", "((a ..= b) != c)"),
+        ("a..=b != c", "((a .. (b + 1)) != c)"),
         ("a <= b && c >= d || e < f && g > h", "(((a <= b) && (c >= d)) || ((e < f) && (g > h)))"),
         ("-a * -5 - -0", "(((-a) * -5) - 0)"),
         ("!a && !!b", "((!a) && (!(!b)))"),
@@ -245,7 +217,7 @@ test "code" {
         ),
         ("fn f() {{ return }}\nfn g() {{ return 5 }}\nfn h() {{ yield 6 }}", "f g h"),
         ("f(a, name: b, c)\nxs.map(f).len()\nxs\n  .filter(g)\n  .first", "f a name b c xs map len filter g first"),
-        ("xs[1..2]; pair.0; a?.b?; f()(x)", "xs pair 0 a b f x"),
+        ("xs[1..2]; pair.0; a?.b?; f()(x)", "xs slice start end pair 0 a b f x"),
         ("[a, 1, 2.5, 'x', \"s\", nil, true]; (a, b); (a, b,); {{ a; b }}", "a s b"),
         (
             "Point {{ x, y: 5, ..base }}; .Box {{ w: 1 }}; Color.Box {{ h: 2 }}; Some(1); None; .Red; Color.Green",
@@ -294,6 +266,7 @@ test "what is wrong with a let" {
             "1:7: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts",
         ),
         ("5 = x", "1:1: can only assign to a variable, an element or a field, like x, xs[i] or c.count"),
+        ("xs[0..2] = ys", "1:3: a part of a list cannot be assigned at once: assign its items one by one, in a loop"),
         ("x is 5 = 6", "1:3: can only assign to a variable, an element or a field, like x, xs[i] or c.count"),
         ("pub var x = 5", "1:5: a var is its module's to change: give others a pub function that reads or changes it"),
         ("pub let (a, b) = c", "1:5: pub goes with one name: pub let x = ..."),

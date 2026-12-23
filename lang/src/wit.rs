@@ -42,7 +42,7 @@ pub fn own_package(source: &Source) -> Result<Option<String>, String> {
 /// The packages whose interfaces a package file uses or serves
 /// (`squire:clock`): those whose WIT its own is made with.
 pub fn needs(source: &Source) -> Result<HashSet<String>, String> {
-    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let (read, _) = source.read(&HashSet::new()).map_err(Wrong::message)?;
     let blocks = read.exports.iter().flat_map(|e| &e.interfaces);
     let served = blocks.filter_map(|block| match &block.kind {
         crate::export::Kind::Serves(one) => Some(one),
@@ -687,11 +687,10 @@ fn package_file_in(
     resolve: Resolve,
     check: bool,
 ) -> Result<PackageFile, String> {
-    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let (read, program) = source.read(&HashSet::new()).map_err(Wrong::message)?;
     let (Header::Package(package, uses), Some(exports)) = (&read.header, read.exports) else {
         return Err("this is no package file: nothing in it is a provide or interface block".into());
     };
-    let program = read.block;
     let console = source.prints()?;
     use crate::export::Kind;
     // What `provide squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
@@ -834,7 +833,12 @@ fn package_file_in(
     };
     let file = match suspending.iter().any(|s| *s) {
         false => first,
-        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
+        true => {
+            let mut file = make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?;
+            // Which exports are async says nothing about its code.
+            file.desc.known = first.desc.known;
+            file
+        }
     };
     unused(source, &file.resolve, &file.desc)?;
     Ok(file)

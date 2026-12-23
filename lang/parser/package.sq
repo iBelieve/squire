@@ -81,6 +81,10 @@ pub fn parsed(sources: Sources) -> Result<Parsed, Problem> {
     Ok(program)
 }
 
+/// Have the next that asks for those files parse them again: a checker writes on the tree
+/// that it checks.
+pub fn forget_parsed() { last = None }
+
 let NO_FAKES = "a fake stands in for an interface the file uses, and this code uses none"
 let NO_BLOCKS = "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"
 
