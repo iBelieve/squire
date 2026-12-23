@@ -672,6 +672,12 @@ fn a_stream_that_fails_leaves_nothing() {
             .write_stream(Zone::User, "note", &bytes(size, 1), end)
             .unwrap_err();
         assert_eq!(e, "the sender left");
+        let end = Err("the sender left".to_string());
+        let e = store
+            .write_stream(Zone::User, "new", &bytes(size, 1), end)
+            .unwrap_err();
+        assert_eq!(e, "the sender left");
+        assert_eq!(store.entries(Zone::User, "").unwrap().len(), 1);
     }
     // Nor does one to a file that is removed meanwhile, which stays so.
     for size in [10, 1 << 20] {
@@ -699,7 +705,7 @@ fn a_stream_that_fails_leaves_nothing() {
     assert!(e.contains("the disk failed"), "{e}");
     drop(store);
     let mut store = open(&data, &Arc::default());
-    assert_eq!(store.versions(Zone::User, "cut").unwrap().len(), 0);
+    assert!(store.entries(Zone::User, "").unwrap().is_empty());
     store.write(Zone::User, "cut", &bytes(30 << 20, 1)).unwrap();
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after a crash in a stream");
