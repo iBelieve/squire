@@ -1177,7 +1177,7 @@ fn cases_have_a_dot() {
     for (input, error) in [
         (
             "let c = .Red",
-            "nothing here says which enum .Red is a case of: write Color.Red",
+            "nothing here says which enum .Red is a case of: write Color.Red or Light.Red",
         ),
         (
             "id(.Green)",

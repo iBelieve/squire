@@ -2342,6 +2342,14 @@ fn all() -> List<Item> { swap(); list(items) }",
         )
         .unwrap();
         assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        // A byte layout's functions are the file's, wherever the record is.
+        let read = exports(
+            "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",
+        )
+        .unwrap();
+        let mut checker = Checker::default();
+        checker.check_program(&crate::parser::prelude()).unwrap();
+        checker.check_program(&read.block).unwrap();
         // A use line is no code that uses a contract's resource.
         exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
             .unwrap();
