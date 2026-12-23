@@ -195,13 +195,13 @@ let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), (
 /// Whether `name` is one a type or a case can have.
 fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
 
-/// Whether two types that code writes are the same.
+/// Whether two types that code writes are the same, but for `sync`: a function that
+/// does not suspend is of both.
 pub fn same_type(a: Option<Type>, b: Option<Type>) -> Bool symmetric(a, b) {
     match (a, b) {
         (None, None) => true,
         (Some(.Named { name, args }), Some(.Named { name: other, args: others })) => name.means == other.means && same_types(args, others),
-        (Some(.Fn { params, ret, is_sync }), Some(.Fn { params: others, ret: other, is_sync: also })) =>
-            is_sync == also && same_types(params, others) && same_type(ret, other),
+        (Some(.Fn { params, ret, .. }), Some(.Fn { params: others, ret: other, .. })) => same_types(params, others) && same_type(ret, other),
         (Some(.Tuple(items)), Some(.Tuple(others))) => same_types(items, others),
         _ => false,
     }

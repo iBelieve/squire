@@ -565,7 +565,7 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         } else {
             wrong.push((site.at, if site.what == LOOP_ITER {
                 "this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
-            } else if self.passed_decides(site.eff) {
+            } else if (match site.eff { .Node(n) => self.unknowns.effects.is_up_to_functions(n), _ => false }) {
                 "{site.what} can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)"
             } else {
                 "{site.what} can suspend, so its call needs `await` before it: other tasks may run while it waits"
@@ -585,11 +585,6 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     let Some((at, message)) = earliest(wrong) else { return Ok(nil) }
     self.at = at
     Err(message)
-}
-
-/// Whether only what the function is passed makes code of the effect suspend.
-fn Checker.passed_decides(self, eff: Eff) -> Bool {
-    match eff { .Node(n) => self.unknowns.effects.settled(n, labels: true) is .Params(_), _ => false }
 }
 
 /// The first of them by place.

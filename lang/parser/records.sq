@@ -217,7 +217,7 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
             Some(.Var) => {
                 self.note_read(name)
                 self.note_change(name)
-                self.variable(name)?
+                self.variable_place(name)?
             }
             Some(_) => return Err("{f} changes {name}, so define it with var {name} = ..."),
             None if builtin(name) is None => return Err("{name} is not defined"),

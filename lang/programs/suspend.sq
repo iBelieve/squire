@@ -290,3 +290,8 @@ let both = await at_once([
 print("{both}")
 let add = 5
 print(twice(fn(n) { n + add }, 1), mixed("c", quick: fn(n) { n - add }, wait: fn(n) { n }))
+fn first_of(quick: sync fn(Int) -> Int, wait: fn(Int) -> Int, is_quick: Bool) -> Int {
+    let f = if is_quick { quick } else { wait }
+    await f(1) + await [quick, wait][1](2)
+}
+print(await first_of(quick: fn(n) { n + add }, wait: slow, true), await first_of(quick: fn(n) { n + add }, wait: slow, false))

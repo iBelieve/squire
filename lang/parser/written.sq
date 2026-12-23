@@ -25,13 +25,13 @@ pub enum Sort {
 }
 
 /// The effect of a function type or an Iter written here, without `sync`.
-fn Checker.written_effect(self) -> Eff {
+fn Checker.written_effect(self, of_iter: Bool = false) -> Eff {
     match self.written {
         .Unknown => .Node(self.unknowns.effects.fresh()),
         .Suspends => .Suspends,
         .Never => NEVER,
         .Of(function) => {
-            let node = self.unknowns.effects.labelled(function, self.effect_params.len())
+            let node = self.unknowns.effects.labelled(function, self.effect_params.len(), of_iter)
             self.effect_params.push(node)
             .Node(node)
         }
@@ -116,7 +116,7 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
     }
     if name == "Iter" {
         takes_arguments(name, args: args.len(), wanted: 1)?
-        let eff = self.written_effect()
+        let eff = self.written_effect(of_iter: true)
         return Ok(.Iter { item: self.written_type(args[0])?, eff })
     }
     let Some(info) = self.known.types.get(name) else {

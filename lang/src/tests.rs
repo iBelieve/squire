@@ -4545,6 +4545,37 @@ fn a_sync_function_cannot_suspend() {
         ]),
         "type error: apply would change type from fn(fn() -> Int) -> Int to fn(sync fn() -> Int) -> Int, but f uses it: redefine it too, in the same input"
     );
+    // It also goes where one that may suspend does.
+    assert_eq!(
+        last(&[
+            slow,
+            "fn pick(k: sync fn() -> Int, j: fn() -> Int, c: Bool) -> Int { let f = if c { k } else { j }; await f() + await [k, slow][0]() }"
+        ]),
+        "pick : fn(sync fn() -> Int, fn() -> Int, Bool) -> Int, suspends"
+    );
+    // A variable keeps its type, whichever code changes it.
+    let cb = "var cb: sync fn() -> Int = fn() { 1 }";
+    for change in ["cb = slow", "let _ = replace(cb, slow)", "fn set() { cb = slow }"] {
+        for inputs in [&[slow, cb, change][..], &[&[slow, cb, change].join("\n")]] {
+            let said = last(inputs);
+            assert!(
+                said.contains("cannot suspend goes") || said.contains("one that cannot goes"),
+                "{change}: {said}"
+            );
+        }
+    }
+    assert_eq!(last(&[slow, cb, "cb = fn() { 2 }", "cb()"]), "2 : Int");
+    // An Iter cannot be `sync`, so only `await` helps.
+    assert_eq!(
+        one("fn total(xs: Iter<Int>) -> Int { xs.sum() }"),
+        "type error: Iter.sum can suspend, so its call needs `await` before it: other tasks may run while it waits"
+    );
+    // Two functions side by side can be swapped, `sync` or not.
+    let said = last(&[
+        "fn run(a: sync fn(Int) -> Int, b: fn(Int) -> Int) -> Int { a(1) + await b(2) }",
+        "run(fn(n) { n }, fn(n) { n * 2 })",
+    ]);
+    assert!(said.contains("name"), "{said}");
     // `sync` is a word only there.
     assert_eq!(last(&["let sync = 1", "sync + 1"]), "2 : Int");
     assert_eq!(
