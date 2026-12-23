@@ -105,6 +105,7 @@ const HELP: &[&str] = &[
     "                                  a function making an Iter yields its items; a loop owns",
     "                                  each one, so a resource drops as its round ends",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  let c = it.cursor()  c.next()    ask an Iter for one item at a time (Some(x), then None)",
     "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
     "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
     "                                  Map.from(pairs); for (key, value) in m.iter() { ... })",

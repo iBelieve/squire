@@ -53,6 +53,10 @@ pub enum Value {
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
     Iter(Rc<IterCall>),
+    /// A cursor: an Iter whose items are asked for one at a time. The
+    /// block it was made in runs the Iter's code (see
+    /// [`crate::interp::Pull`]).
+    Cursor(Rc<crate::interp::Pull>),
     /// What writes a Stream: in the prelude's `Stream`, its only owner.
     Writer(Rc<Writer>),
 }
@@ -528,6 +532,7 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
+            Value::Cursor(_) => out.push_str("Cursor"),
             Value::Writer(_) => out.push_str("Writer"),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
@@ -746,6 +751,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
+        | Value::Cursor(_)
         | Value::List(_)
         | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());

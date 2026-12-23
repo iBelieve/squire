@@ -23,13 +23,13 @@ const MAX_INLINE: u32 = 64;
 /// An Iter, as the compiler knows it: the call of the function that makes
 /// its items, with its arguments evaluated.
 pub(in crate::compile) struct IterCall {
-    name: Rc<str>,
-    def: Rc<FnDef>,
-    subst: Rc<[Ty]>,
+    pub(super) name: Rc<str>,
+    pub(super) def: Rc<FnDef>,
+    pub(super) subst: Rc<[Ty]>,
     /// Whether each of its effect parameters suspends there.
-    effs: Rc<[bool]>,
+    pub(super) effs: Rc<[bool]>,
     /// How each parameter is reached (an Iter parameter is an Iter).
-    args: Vec<Binding>,
+    pub(super) args: Vec<Binding>,
 }
 
 /// A function literal passed to code compiled into its caller: a call of
@@ -37,12 +37,12 @@ pub(in crate::compile) struct IterCall {
 /// they meant where it was written). It is a value as well, for any other
 /// use.
 pub(in crate::compile) struct ClosureArg {
-    def: Rc<FnDef>,
-    ty: Ty,
+    pub(super) def: Rc<FnDef>,
+    pub(super) ty: Ty,
     pub(super) value: u32,
-    captured: Vec<(Rc<str>, Binding)>,
-    subst: Rc<[Ty]>,
-    effs: Rc<[bool]>,
+    pub(super) captured: Vec<(Rc<str>, Binding)>,
+    pub(super) subst: Rc<[Ty]>,
+    pub(super) effs: Rc<[bool]>,
 }
 
 /// The function a call calls, as [`FnGen::callee`] finds it.
@@ -59,19 +59,28 @@ struct CalleeDef {
 /// A loop using an Iter: its body runs where the Iter's code yields.
 #[derive(Clone)]
 pub(super) struct Consumer {
-    name: Rc<str>,
-    site: usize,
-    item: Ty,
-    body: Rc<Block>,
+    pub(super) name: Rc<str>,
+    pub(super) site: usize,
+    pub(super) item: Ty,
+    pub(super) body: Body,
     /// The label after the loop (`break`), and how many frames were open
     /// inside the loop's own.
-    done: u32,
-    frames: usize,
+    pub(super) done: u32,
+    pub(super) frames: usize,
     /// How many Iters were being compiled where the loop is.
-    level: usize,
+    pub(super) level: usize,
     /// What the Iter's Bytes become a list of first (see
     /// [`FnGen::chunks_at_once`]).
-    list_of: Option<Width>,
+    pub(super) list_of: Option<Width>,
+}
+
+/// What runs where an Iter's code yields.
+#[derive(Clone)]
+pub(super) enum Body {
+    /// A loop's body.
+    Loop(Rc<Block>),
+    /// A cursor's pull function returns the item (see `cursor`).
+    Pull(super::cursor::Pulled),
 }
 
 /// What names mean in the code being compiled, and where `break`,
@@ -336,7 +345,7 @@ impl FnGen {
             name: name.clone(),
             site: key(e),
             item: (*item).clone(),
-            body: body.clone(),
+            body: Body::Loop(body.clone()),
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
@@ -350,7 +359,7 @@ impl FnGen {
     }
 
     /// Compile the code of the Iter `call` for `consumer`.
-    fn expand(&mut self, c: &mut Compiler, call: &IterCall, mut consumer: Consumer) -> Gen {
+    pub(super) fn expand(&mut self, c: &mut Compiler, call: &IterCall, mut consumer: Consumer) -> Gen {
         let at_once = self.chunks_at_once(c, call);
         let call = match &at_once {
             Some((chunks, width)) => {
@@ -361,7 +370,11 @@ impl FnGen {
         };
         self.inlining(&call.name)?;
         let def = call.def.clone();
-        self.begin_expansion(c, &consumer.body);
+        let body = match &consumer.body {
+            Body::Loop(body) => Some(&**body),
+            Body::Pull(_) => None,
+        };
+        self.begin_expansion(c, body);
         let end = self.open(I::Block(BlockType::Empty));
         let inline = Inline {
             label: end,
@@ -430,6 +443,16 @@ impl FnGen {
             return Err("yield outside an Iter's code".into());
         };
         let consumer = expansion.consumer.clone();
+        match &consumer.body {
+            Body::Loop(_) => {}
+            Body::Pull(pulled) => {
+                let generated = self.pull_item(c, value, &consumer, pulled);
+                self.expansions.push(expansion);
+                generated?;
+                self.emit(I::I32Const(0));
+                return Ok(());
+            }
+        }
         let value_ty = self.ty(c, value);
         self.take(c, value)?;
         let mut item = self.local(c.val(&value_ty));
@@ -484,8 +507,11 @@ impl FnGen {
             f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
             Ok(())
         })?;
-        self.block(c, &consumer.body)?;
-        let ty = self.block_ty(c, &consumer.body);
+        let Body::Loop(body) = &consumer.body else {
+            return Err("internal error: a cursor's yield as a loop's".into());
+        };
+        self.block(c, body)?;
+        let ty = self.block_ty(c, body);
         self.discard(c, &ty)?;
         self.close_frame(c)
     }

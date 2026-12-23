@@ -760,6 +760,15 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "cursor-rules",
+        title: "a cursor used where it cannot be",
+        explain: "A cursor asks an Iter for one item at a time: let c = it.cursor(), then c.next() gives\n\
+                  Some(x) until the Iter ends, then None. It stays in the let that makes it: it is used\n\
+                  only as c.next(), and is not a var, a global, or captured by a function. Its Iter\n\
+                  cannot suspend yet.",
+        patterns: &["cursor", "cursor's"],
+    },
+    Code {
         name: "iter-rules",
         title: "an Iter used where it cannot be",
         explain: "An Iter is used once, where it is made: xs.iter().map(f).sum(). It cannot be kept in a\n\
@@ -1040,6 +1049,14 @@ mod tests {
             (
                 "it is an Iter, used once, so it cannot be a var: let it = ...",
                 "iter-rules",
+            ),
+            (
+                "c is a cursor, used only as c.next(): it stays where it is made",
+                "cursor-rules",
+            ),
+            (
+                "an Iter that can suspend cannot go where one that cannot goes (a cursor's, not yet)",
+                "cursor-rules",
             ),
             (
                 "f was moved on line 1, so it cannot be used after that",

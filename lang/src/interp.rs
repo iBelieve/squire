@@ -82,6 +82,15 @@ impl Scope {
         })
     }
 
+    /// The value of `name`, if this scope (not one around it) has it.
+    fn get_own(&self, name: &str) -> Option<Value> {
+        let vars = self.vars.borrow();
+        vars.iter()
+            .rev()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, value)| value.clone())
+    }
+
     fn define(&self, name: &Rc<str>, value: Value) {
         let mut vars = self.vars.borrow_mut();
         // Each `let _ = ...` keeps its value to the end of the scope, as
@@ -317,6 +326,8 @@ struct Slot {
 struct Running<'a> {
     run: Fut<'a, Eval>,
     slot: Rc<Slot>,
+    /// Whether its code ran yet: one never asked for an item never runs.
+    started: bool,
     done: bool,
 }
 
@@ -332,6 +343,7 @@ impl<'a> Running<'a> {
         if self.done {
             return None;
         }
+        self.started = true;
         match (Step {
             running: self,
             interp,
@@ -352,6 +364,10 @@ impl<'a> Running<'a> {
     /// The loop using it ended early: end its code, as if it returned
     /// where it yielded.
     async fn stop(&mut self, interp: &Interp) -> Result<(), Flow> {
+        if !self.started {
+            self.done = true;
+            return Ok(());
+        }
         self.slot.stop.set(true);
         while !self.done {
             if let Some(Err(flow)) = self.next(interp).await {
@@ -359,6 +375,92 @@ impl<'a> Running<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// A cursor (`it.cursor()`): its Iter, and what passes between
+/// `c.next()` and the block the cursor was made in, which runs the Iter's
+/// code ([`Serve`]): code inside the block asks, the block answers.
+pub struct Pull {
+    it: Rc<IterCall>,
+    /// Whether `c.next()` is waiting for an answer.
+    want: Cell<bool>,
+    /// The answer: an item, `None` once the Iter is done, or how its code
+    /// failed.
+    got: RefCell<Option<Option<Result<Value, Flow>>>>,
+}
+
+impl Pull {
+    pub fn new(it: Rc<IterCall>) -> Pull {
+        Pull {
+            it,
+            want: Cell::new(false),
+            got: RefCell::new(None),
+        }
+    }
+}
+
+/// `c.next()`: ask the block that made the cursor, and wait.
+struct Asking {
+    pull: Rc<Pull>,
+}
+
+impl Future for Asking {
+    type Output = Result<Option<Value>, Flow>;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(got) = self.pull.got.borrow_mut().take() {
+            self.pull.want.set(false);
+            return Poll::Ready(got.transpose());
+        }
+        self.pull.want.set(true);
+        Poll::Pending
+    }
+}
+
+/// The cursors a block made, each with its Iter's code running.
+type Cursors<'a> = Vec<(Rc<Pull>, Running<'a>)>;
+
+/// A statement of a block that made cursors: when code in it asks one
+/// for an item, run the Iter's code until it yields one, then go on.
+struct Serve<'s, 'a, F> {
+    run: Pin<&'s mut F>,
+    cursors: &'s mut Cursors<'a>,
+    interp: &'a Interp,
+}
+
+impl<F: Future<Output = Eval>> Future for Serve<'_, '_, F> {
+    type Output = Eval;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Eval> {
+        let this = self.get_mut();
+        loop {
+            if let Some((pull, running)) = this.cursors.iter_mut().find(|(pull, _)| pull.want.get()) {
+                let got = if running.done {
+                    None
+                } else {
+                    running.started = true;
+                    let mut step = Step {
+                        running,
+                        interp: this.interp,
+                    };
+                    match Pin::new(&mut step).poll(cx) {
+                        // Its code suspended: so does the block.
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Next::Item(item)) => Some(Ok(item)),
+                        Poll::Ready(Next::Done(result)) => {
+                            running.done = true;
+                            result.err().map(Err)
+                        }
+                    }
+                };
+                pull.want.set(false);
+                *pull.got.borrow_mut() = Some(got);
+            }
+            match this.run.as_mut().poll(cx) {
+                Poll::Ready(value) => return Poll::Ready(value),
+                Poll::Pending if this.cursors.iter().any(|(pull, _)| pull.want.get()) => {}
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -393,6 +495,7 @@ impl Writer {
             *self.running.borrow_mut() = Some(Running {
                 run: Box::pin(async move { own.write(f, args, resources).await }),
                 slot: Rc::default(),
+                started: false,
                 done: false,
             });
         }
@@ -833,7 +936,7 @@ impl Interp {
             Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
-            Value::Writer(_) => return None,
+            Value::Cursor(_) | Value::Writer(_) => return None,
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -965,24 +1068,61 @@ impl Interp {
             }
         }
         let mut result = Ok(Value::Nil);
+        // The cursors made here, which this block runs (see [`Serve`]).
+        let mut cursors: Cursors = Vec::new();
         for (i, stmt) in block.stmts.iter().enumerate() {
-            result = match &stmt.kind {
-                // The block's value moves out of it.
-                StmtKind::Expr(expr) if i + 1 == block.stmts.len() => {
-                    self.line.set(stmt.pos.line);
-                    self.take(expr, env).await
+            let run = async {
+                match &stmt.kind {
+                    // The block's value moves out of it.
+                    StmtKind::Expr(expr) if i + 1 == block.stmts.len() => {
+                        self.line.set(stmt.pos.line);
+                        self.take(expr, env).await
+                    }
+                    // A resource made and not kept ends here.
+                    StmtKind::Expr(expr) if !is_place(expr) => self
+                        .stmt(stmt, env.clone())
+                        .await
+                        .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
+                    _ => self.stmt(stmt, env.clone()).await,
                 }
-                // A resource made and not kept ends here.
-                StmtKind::Expr(expr) if !is_place(expr) => self
-                    .stmt(stmt, env.clone())
-                    .await
-                    .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
-                _ => self.stmt(stmt, env.clone()).await,
+            };
+            result = if cursors.is_empty() {
+                run.await
+            } else {
+                Serve {
+                    run: pin!(run),
+                    cursors: &mut cursors,
+                    interp: self,
+                }
+                .await
             };
             if result.is_err() {
                 break;
             }
+            if let (StmtKind::Let(name, ..), Some(scope)) = (&stmt.kind, env)
+                && let Some(Value::Cursor(pull)) = scope.get_own(name)
+            {
+                match self.start_iter(&pull.it) {
+                    Ok(running) => cursors.push((pull, running)),
+                    Err(flow) => {
+                        result = Err(flow);
+                        break;
+                    }
+                }
+            }
         }
+        // Its cursors' Iters end first, the last made first, as if they
+        // returned where they yielded; unless the program failed.
+        if !matches!(result, Err(Flow::Error(_))) {
+            while let Some((_, mut running)) = cursors.pop() {
+                if let Err(flow) = running.stop(self).await
+                    && !matches!(result, Err(Flow::Error(_)))
+                {
+                    result = Err(flow);
+                }
+            }
+        }
+        drop(cursors);
         if let Some(scope) = env {
             // Its resources end with it, unless the program failed.
             if !matches!(result, Err(Flow::Error(_))) {
@@ -1392,6 +1532,7 @@ impl Interp {
         Ok(Running {
             run: Box::pin(async move { self.generate(f, args, resources).await }),
             slot: Rc::default(),
+            started: false,
             done: false,
         })
     }
@@ -2318,6 +2459,16 @@ impl Interp {
         }
         match name {
             "yield_now" => return self.yield_now().await,
+            "next" => {
+                let Some(Value::Cursor(pull)) = args.first() else {
+                    return self.fail("next: expected a cursor".into());
+                };
+                let item = Asking { pull: pull.clone() }.await?;
+                return Ok(match item {
+                    Some(item) => Value::Case("Option.Some".into(), Some(Held::new(item))),
+                    None => Value::Case("Option.None".into(), None),
+                });
+            }
             "at_once" => {
                 let fs = match &args[0] {
                     Value::List(fs) => fs.borrow().clone(),

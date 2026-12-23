@@ -66,7 +66,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
 - Give Bytes `insert`. Only lists have it.
-- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
@@ -77,6 +76,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Let a cursor's Iter suspend, as in `rows(db).cursor()`, so `zip` can pair two streams of rows. Today `c.next()` cannot wait.
+- Make a cursor as fast as a hand loop: compile its Iter into the function that owns it, as code that resumes where it left off, with its state in that function's locals. Now `c.next()` calls a function that saves and restores them, so `xs.iter().zip(ys.iter())` takes about 3 times as long as a loop over indexes.
+- Let a cursor be passed to a function or kept in a record. It stays in the `let` that makes it now.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.

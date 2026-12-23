@@ -305,7 +305,7 @@ impl Types<'_> {
                     holds.fixed = false;
                     next.push((**item).clone());
                 }
-                Ty::Iter(..) | Ty::Fn(..) | Ty::Writer | Ty::Var(_) => {
+                Ty::Iter(..) | Ty::Fn(..) | Ty::Writer | Ty::Cursor(_) | Ty::Var(_) => {
                     (holds.fixed, holds.functions) = (false, true)
                 }
                 Ty::Tuple(parts) => next.extend(parts.iter().cloned()),

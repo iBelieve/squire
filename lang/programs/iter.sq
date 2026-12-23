@@ -257,13 +257,14 @@ let xs = [1, 2, 0, 4]
 print(xs.iter().map(fn(x) { 12 / x }).take(2).to_list())
 print(xs.iter().map(fn(x) { 12 / x }).sum())
 ---
-// rev walks a list or range backwards; zip pairs items with a list's.
+// rev walks a list or range backwards; zip pairs items with another
+// Iter's.
 let xs = [1, 2, 3]
 print(xs.rev().to_list(), (0..4).rev().to_list(), (3..1).rev().to_list(), [].rev().count())
-print(xs.iter().zip(["a", "b"]).to_list(), (0..2).iter().zip(xs).to_list())
-print(xs.rev().zip(xs).map(fn(p) { p.0 * p.1 }).sum())
+print(xs.iter().zip(["a", "b"].iter()).to_list(), (0..2).iter().zip(xs.iter()).to_list())
+print(xs.rev().zip(xs.iter()).map(fn(p) { p.0 * p.1 }).sum())
 print(xs.iter().count(), (2..9).iter().count(), (9..2).iter().count(), "héllo".chars().count())
-for (i, s) in (1..10).rev().zip(["x", "y"]) {
+for (i, s) in (1..10).rev().zip(["x", "y"].iter()) {
     print(i, s)
 }
 ---
@@ -332,6 +333,165 @@ fn work(tag: Str) -> Int {
     named + [1, 2].iter().map(fn(x) { x * 2 }).sum()
 }
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// A cursor asks an Iter for its items one at a time.
+fn show() {
+    let c = [1, 2, 3].iter().map(fn(x) { x * 10 }).cursor()
+    print(c.next(), c.next())
+    var n = 0
+    while true {
+        match c.next() {
+            Some(x) => {
+                n += x
+            }
+            None => {
+                break
+            }
+        }
+    }
+    print(n, c.next(), c.next())
+    let empty = [].iter().filter(fn(x: Int) { x > 0 }).cursor()
+    print(empty.next())
+}
+show()
+---
+// zip's other side is any Iter: a chain, a string's characters, one with
+// no end.
+fn naturals() -> Iter<Int> {
+    var i = 0
+    while true {
+        yield i
+        i += 1
+    }
+}
+print("abc".chars().zip(naturals()).to_list())
+print(naturals().zip(naturals().map(fn(x) { x * x })).take(4).to_list())
+print((0..10).iter().filter(fn(x) { x % 2 == 0 }).zip((5..8).rev()).to_list())
+print((1..4).iter().zip((1..4).iter().zip("xyz".chars())).to_list())
+for (a, b) in naturals().zip(naturals()) {
+    if a > 2 {
+        break
+    }
+    print(a + b)
+}
+---
+// A cursor's Iter ends with the block that made it, as if it returned
+// where it yielded, before the block's own resources drop.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn lines(name: Str) -> Iter<Str> {
+    let f = File { name: name }
+    yield "{f.name}: 1"
+    yield "{f.name}: 2"
+    print("{f.name} read to the end")
+}
+fn read() {
+    let mine = File { name: "mine" }
+    let a = lines("a").cursor()
+    let b = lines("b").cursor()
+    let _unused = lines("c").cursor()
+    print(a.next(), b.next())
+    print(b.next(), b.next(), b.next())
+    print("end of block")
+}
+read()
+for (x, y) in lines("left").zip(lines("right")) {
+    print(x, y)
+}
+print(lines("short").zip(naturals()).count())
+fn naturals() -> Iter<Int> {
+    var i = 0
+    while true {
+        yield i
+        i += 1
+    }
+}
+---
+// What a cursor's Iter reaches: the variables its functions see, as they
+// change.
+fn go() {
+    var k = 1
+    let add = 1000
+    let c = (0..5).iter().map(fn(x) { x + k + add }).cursor()
+    print(c.next())
+    k = 100
+    print(c.next())
+}
+go()
+---
+// A list a cursor walks is locked until the cursor's block ends.
+fn walk() {
+    var xs = [1, 2]
+    {
+        let c = xs.iter().cursor()
+        print(c.next())
+    }
+    xs.push(9)
+    print(xs)
+    let d = xs.iter().cursor()
+    print(d.next())
+    xs.push(10)
+}
+walk()
+---
+// Cursors in loops, in blocks of the program, over Iters that hand on
+// another or use a cursor themselves, and failing.
+fn evens() -> Iter<Int> {
+    (0..10).iter().filter(fn(x) { x % 2 == 0 })
+}
+fn naturals() -> Iter<Int> {
+    var i = 0
+    while true {
+        yield i
+        i += 1
+    }
+}
+for round in 0..3 {
+    let c = evens().cursor()
+    var got = []
+    for _ in 0..round {
+        got.push(c.next())
+    }
+    print(round, got)
+}
+{
+    let pairs = evens().zip(naturals().zip("xyz".chars())).cursor()
+    print(pairs.next(), pairs.next())
+    print(pairs.next(), pairs.next())
+}
+fn first_big(limit: Int) -> Int {
+    let c = naturals().map(fn(x) { x * x }).cursor()
+    while true {
+        match c.next() {
+            Some(x) => {
+                if x > limit {
+                    return x
+                }
+            }
+            None => {
+                return -1
+            }
+        }
+    }
+}
+print(first_big(50))
+fn divide() {
+    let c = [4, 2, 0, 1].iter().map(fn(x) { 8 / x }).cursor()
+    print(c.next(), c.next())
+    print(c.next())
+}
+divide()
+---
+// A function holding a cursor may suspend meanwhile.
+fn go(tag: Str) {
+    let c = (0..3).iter().map(fn(x) { x * 10 }).cursor()
+    print(tag, c.next())
+    await yield_now()
+    print(tag, c.next())
+    await yield_now()
+    print(tag, c.next(), c.next())
+}
+await at_once([fn() { await go("a") }, fn() { await go("b") }])
 ---
 // Bytes, one at a time.
 let b = bytes("héllo")
@@ -534,7 +694,7 @@ fn go() {
     print(files().any(fn(f) { f.name == "f1" }))
     print(files().all(fn(f) { f.name == "f1" }))
     waiting = 2
-    for (f, tag) in files().zip(["a", "b"]) {
+    for (f, tag) in files().zip(["a", "b"].iter()) {
         print(f.name, tag)
     }
     waiting = 2

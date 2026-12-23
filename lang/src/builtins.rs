@@ -11,6 +11,7 @@ use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
 use crate::value::{Held, Value, float_plain, hash, quote};
+use std::rc::Rc;
 
 /// A built-in function.
 ///
@@ -489,6 +490,46 @@ pub const BUILTINS: &[Builtin] = &[
             },
             _ => Err("bad argument".into()),
         },
+    },
+    Builtin {
+        name: "cursor",
+        walks: false,
+        method: true,
+        // The Iter's code counts where the Iter is made.
+        effect: Does::Nothing,
+        compile: compiled::cursor,
+        doc: "it.cursor() -> Cursor<T>  the Iter it, to ask for its items one at a time: let c = it.cursor(), then c.next()",
+        check: |c, args| {
+            arity(args, 1)?;
+            match c.resolve(&args[0]) {
+                Ty::Iter(item, eff) => {
+                    c.iter_never_suspends(&eff)?;
+                    Ok(Ty::Cursor(item))
+                }
+                ty => Err(format!("takes an Iter, not {}", c.display(&ty))),
+            }
+        },
+        run: |_, args| match &args[0] {
+            Value::Iter(it) => Ok(Value::Cursor(Rc::new(crate::interp::Pull::new(it.clone())))),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "next",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::next,
+        doc: "c.next() -> Option<T>  the next item of the cursor c (from it.cursor()), or None once its Iter is done",
+        check: |c, args| {
+            arity(args, 1)?;
+            match c.resolve(&args[0]) {
+                Ty::Cursor(item) => Ok(Ty::option((*item).clone())),
+                ty => Err(format!("takes a cursor (it.cursor()), not {}", c.display(&ty))),
+            }
+        },
+        // A cursor runs its Iter's code: the interpreter does that itself.
+        run: |_, _| Err("bad argument".into()),
     },
     Builtin {
         name: "list",

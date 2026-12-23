@@ -25,6 +25,10 @@ pub enum Ty {
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter(Rc<Ty>, Eff),
+    /// `Cursor<T>`: an Iter whose items are asked for one at a time
+    /// (`c.next()`), from `it.cursor()`. It stays where it was made: a
+    /// `let` of a function, used only as `c.next()`.
+    Cursor(Rc<Ty>),
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
@@ -256,6 +260,7 @@ impl Ty {
         match self {
             Ty::List(item) => Ty::list(item.erased()),
             Ty::Iter(item, _) => Ty::iter(item.erased()),
+            Ty::Cursor(item) => Ty::Cursor(Rc::new(item.erased())),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
             Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
@@ -288,7 +293,7 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
-            Ty::Iter(item, _) => item.has_vars(),
+            Ty::Iter(item, _) | Ty::Cursor(item) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
             Ty::Named(_, args) => args.iter().any(Ty::has_vars),
@@ -311,7 +316,7 @@ impl Ty {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Ty::List(item) => item.mentions(name),
-            Ty::Iter(item, _) => item.mentions(name),
+            Ty::Iter(item, _) | Ty::Cursor(item) => item.mentions(name),
             Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
             Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
             Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
@@ -350,6 +355,7 @@ impl fmt::Display for Show<'_> {
             Ty::Writer => f.write_str("Writer"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
+            Ty::Cursor(item) => write!(f, "Cursor<{}>", show(item)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;
                 for (i, part) in parts.iter().enumerate() {

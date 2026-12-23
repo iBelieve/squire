@@ -122,6 +122,7 @@ impl Search<'_> {
             Ty::Param(_) => no(""),
             Ty::Fn(..) => no("functions cannot be compared"),
             Ty::Writer => no("Streams cannot be compared"),
+            Ty::Cursor(_) => no("a cursor cannot be compared"),
             Ty::Iter(..) => {
                 no("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()")
             }

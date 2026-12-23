@@ -55,6 +55,9 @@ pub(super) struct Susp {
     /// it is [`resumable`](FnGen::resumable): what runs before the site
     /// must not run again as it resumes.
     path: bool,
+    /// The local holding the mode, in a cursor's pull function (see
+    /// [`FnGen::begin_pulling`]); otherwise the mode is the global.
+    mode: Option<u32>,
 }
 
 /// What [`FnGen`] keeps of suspending: whether it can, and which
@@ -220,8 +223,9 @@ impl FnGen {
 
     /// Start compiling, in place, the code of an Iter's function for a
     /// loop whose body is `body`.
-    pub(super) fn begin_expansion(&mut self, c: &mut Compiler, body: &Block) {
-        let sites = self.can_suspend() && self.block_has_sites(c, body);
+    /// A cursor's pull function (`body` none) stops at each `yield`.
+    pub(super) fn begin_expansion(&mut self, c: &mut Compiler, body: Option<&Block>) {
+        let sites = self.can_suspend() && body.is_none_or(|body| self.block_has_sites(c, body));
         let memo = std::mem::take(&mut self.suspending.memo);
         self.suspending.expansions.push((sites, memo));
     }
@@ -316,6 +320,7 @@ impl FnGen {
             unwind,
             sites: 0,
             path: true,
+            mode: None,
         });
     }
 
@@ -384,7 +389,7 @@ impl FnGen {
         let susp = self.suspending.susp.as_ref().expect("suspending");
         let (lo, resume) = (susp.sites, susp.resume);
         // Runs unless rewinding, or if the site is in it: lo <= resume < hi.
-        self.emit(I::GlobalGet(rt::global::mode));
+        self.emit_mode();
         self.emit(I::I32Const(REWINDING));
         self.emit(I::I32Ne);
         let patch = self.code_len() + 3;
@@ -472,6 +477,9 @@ impl FnGen {
         let Some(susp) = self.suspending.susp.as_mut() else {
             return Err("internal error: a call that can suspend, in a function that cannot".into());
         };
+        if susp.mode.is_some() {
+            return Err("internal error: a cursor's Iter suspends".into());
+        }
         let (k, resume, unwind) = (susp.sites, susp.resume, susp.unwind);
         susp.sites += 1;
         self.emit(I::GlobalGet(rt::global::mode));
@@ -504,6 +512,141 @@ impl FnGen {
             ));
         }
         Ok(())
+    }
+
+    /// Push the mode: running, unwinding or rewinding.
+    fn emit_mode(&mut self) {
+        match self.suspending.susp.as_ref().and_then(|s| s.mode) {
+            Some(mode) => self.emit(I::LocalGet(mode)),
+            None => self.emit(I::GlobalGet(rt::global::mode)),
+        }
+    }
+
+    // A cursor's pull function: the code of its Iter, which stops at each
+    // `yield` and returns the item, and picks up there at the next call.
+    // It is a function that can suspend whose only sites are its yields;
+    // its mode is a local, and its frame is its cursor (a struct with a
+    // field for each local), so nothing else runs as it stops or goes on.
+
+    /// Start compiling a pull function: its code goes in a block that
+    /// leaving saves its locals in the cursor (see [`Self::end_pulling`]).
+    pub(super) fn begin_pulling(&mut self) {
+        let resume = self.local(ValType::I32);
+        let mode = self.local(ValType::I32);
+        let unwind = self.open(I::Block(BlockType::Empty));
+        self.suspending.susp = Some(Susp {
+            resume,
+            unwind,
+            sites: 0,
+            path: true,
+            mode: Some(mode),
+        });
+    }
+
+    /// A `yield` in a pull function, with the item in the local `item` as
+    /// `out` (the `Some` to return): stop here, returning it; or, going on
+    /// from here, carry on (or, if the cursor is `stopped`, end the Iter's
+    /// code: `stop` does that).
+    pub(super) fn pull_site(
+        &mut self,
+        out: u32,
+        some: impl FnOnce(&mut FnGen),
+        stopped: impl FnOnce(&mut FnGen),
+        stop: impl FnOnce(&mut FnGen) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let susp = self.susp_mut();
+        let (k, resume, unwind, mode) = (susp.sites, susp.resume, susp.unwind, susp.mode);
+        let Some(mode) = mode else {
+            return Err("internal error: a cursor's yield outside its pull function".into());
+        };
+        self.susp_mut().sites += 1;
+        self.emit(I::LocalGet(mode));
+        self.emit(I::I32Const(REWINDING));
+        self.emit(I::I32Eq);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::I32Const(0));
+        self.emit(I::LocalSet(mode));
+        stopped(self);
+        self.open(I::If(BlockType::Empty));
+        stop(self)?;
+        self.close();
+        self.emit(I::Else);
+        some(self);
+        self.emit(I::LocalSet(out));
+        self.emit(I::I32Const(k as i32));
+        self.emit(I::LocalSet(resume));
+        self.br(unwind);
+        self.close();
+        Ok(())
+    }
+
+    /// End what [`begin_pulling`](Self::begin_pulling) started, once the
+    /// code has returned at its end (the Iter is done): unwinding, save
+    /// the locals from `first` on in the cursor `st` (of struct type
+    /// `state`, each local in field `fields + i`), mark it stopped at a
+    /// yield (`set_stopped`) and return `out`. And as the function starts,
+    /// `prologue` (which takes the cursor and returns if it is done), then
+    /// take the locals back and, if it stopped at a yield (`was_stopped`),
+    /// rewind to it; then `running` (which marks it done until it stops
+    /// again, so that if its code fails, it is).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn end_pulling(
+        &mut self,
+        st: u32,
+        state: u32,
+        fields: u32,
+        out: u32,
+        prologue: Vec<I<'static>>,
+        set_stopped: Vec<I<'static>>,
+        was_stopped: Vec<I<'static>>,
+        running: Vec<I<'static>>,
+    ) -> Result<Vec<ValType>, String> {
+        let mode = self.susp_mut().mode.expect("pulling");
+        self.close();
+        let first = st + 1;
+        let total = self.all_locals();
+        if (total - first) as usize > MAX_FRAME {
+            return Err(format!(
+                "a cursor's Iter keeps {} WebAssembly locals, more than the {MAX_FRAME} its cursor can hold: split its code into smaller functions",
+                total - first
+            ));
+        }
+        // Only what the code reads needs taking back, and only what it
+        // also changes needs saving (the rest is in the cursor already);
+        // the mode and the item returned need neither.
+        let (read, written) = self.locals_used();
+        let restored: Vec<u32> = (first..total)
+            .filter(|&l| l != mode && l != out && read.contains(&l))
+            .collect();
+        for &l in restored.iter().filter(|l| written.contains(l)) {
+            self.emit(I::LocalGet(st));
+            self.emit(I::LocalGet(l));
+            self.emit(I::StructSet {
+                struct_type_index: state,
+                field_index: fields + l - first,
+            });
+        }
+        for i in set_stopped {
+            self.emit(i);
+        }
+        self.emit(I::LocalGet(out));
+        let mut code = prologue;
+        for &l in &restored {
+            code.push(I::LocalGet(st));
+            code.push(I::StructGet {
+                struct_type_index: state,
+                field_index: fields + l - first,
+            });
+            code.push(I::LocalSet(l));
+        }
+        code.extend(was_stopped);
+        code.push(I::If(BlockType::Empty));
+        code.push(I::I32Const(REWINDING));
+        code.push(I::LocalSet(mode));
+        code.push(I::End);
+        code.extend(running);
+        self.prepend(code);
+        Ok((first..total).map(|l| self.local_type(l)).collect())
     }
 
     fn susp_mut(&mut self) -> &mut Susp {
