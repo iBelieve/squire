@@ -461,7 +461,7 @@ test "a body is taken while it comes" {
 }
 
 test "a body in very many parts is all there" {
-    let many = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
+    let many = ["1\r\nx\r\n"].repeat(2000).join("")
     let (_, body) = read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{many}0\r\n\r\n"])?
     assert_eq(body.len(), 2000)
 }
@@ -534,7 +534,7 @@ test "a word that the response is coming is not the response" {
         Err("the server switched to another protocol"),
     )
     // Not for ever.
-    let more = (0..3000).iter().map(fn(_) { "HTTP/1.1 100 Continue\r\n\r\n" }).to_list().join("")
+    let more = ["HTTP/1.1 100 Continue\r\n\r\n"].repeat(3000).join("")
     assert_eq(read([more, more]), Err("the response's headers are too long"))
 }
 
@@ -613,7 +613,7 @@ test "a response in chunks is done after the lines that follow it" {
 test "lines that follow the chunks for ever are an error" {
     let reader = ResponseReader("GET")
     reader.add(Some(bytes("{IN_CHUNKS}\r\n0\r\n")))?
-    let lines = (0..9000).iter().map(fn(_) { "X-Sum: 1\r\n" }).to_list().join("")
+    let lines = ["X-Sum: 1\r\n"].repeat(9000).join("")
     assert_eq(reader.add(Some(bytes(lines))), Err("the response's headers are too long"))
 }
 

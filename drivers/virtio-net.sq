@@ -260,7 +260,7 @@ fake Dma {
 
 /// What the card writes for a frame of `size` bytes, each of them `byte`.
 fn with_header(byte: Int, size: Int) -> Bytes {
-    bytes(HEADER) + bytes(list(bytes(size)).iter().map(fn(_) { u8(byte) }).to_list())
+    bytes(HEADER) + bytes([u8(byte)].repeat(size))
 }
 
 fn give_buffers(count: Int) -> Result<Nil, Str> {

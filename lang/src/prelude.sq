@@ -46,6 +46,18 @@ fn List<T>.reverse(self) -> List<T> {
     out
 }
 
+// The items n times over: [0].repeat(3) is [0, 0, 0].
+fn List<T>.repeat(self, n: Int) -> List<T> {
+    assert(n >= 0, "cannot repeat a list {n} times")
+    if n == 0 {
+        return []
+    }
+    // Twice the half: + copies many items at a time, which push does not.
+    let half = self.repeat(n / 2)
+    let twice = half + half
+    if n % 2 == 1 { twice + self } else { twice }
+}
+
 fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }

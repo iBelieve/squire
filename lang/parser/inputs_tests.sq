@@ -117,6 +117,16 @@ test "what later inputs change, one input after another" {
             ("let f = File {{ name: \"h\" }}", "f: File"),
         ],
         [
+            ("enum Side {{ A, B }}", "enum Side"),
+            ("fn n() -> Int {{ Side.cases().len() }}", "n: fn() -> Int"),
+            ("enum Side {{ A(Int), B }}", "1:1: Side would change, but n uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("enum Side {{ A, B }}\nfn g() -> Side {{ .B }}", "enum Side; g: fn() -> Side"),
+            ("fn k() -> Int {{ g().index() }}", "k: fn() -> Int"),
+            ("enum Side {{ A(Int), B }}\nfn g() -> Side {{ .B }}", "1:1: Side would change, but k uses it: redefine it too, in the same input"),
+        ],
+        [
             ("enum E {{ A, B }}", "enum E"),
             ("enum F {{ G(E) }}", "enum F"),
             ("record R {{ f: Option<F> }}", "record R"),
