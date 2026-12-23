@@ -1,0 +1,522 @@
+// The stack, apart from what is outside: frames that arrived go into `take`,
+// and `work` puts those to send in `to_send`. Nothing here waits or looks at
+// the clock.
+use @/dhcp/{CLIENT, Dhcp, SERVER, Settings}
+use @/neighbors/Neighbors
+use @/tcp/{Connection, Ends}
+use @/time/NEVER
+use @/wire/{
+    ACK, ANSWERS, ASKS, Arp, Datagram, EVERYONE, Ethernet, ICMP, IS_ARP, IS_IP, Packet, RST,
+    SYN, Segment, TCP, UDP, dotted, framed, no_port, pong,
+}
+use sha256/sha256
+
+/// The most frames that may wait for room on the link: connections send no
+/// more then, and replies are dropped.
+const MAX_WAITING = 32
+
+/// The most connections and UDP sockets at once, for all callers together.
+pub const MAX_SOCKETS = 32
+
+/// The most connections from outside at once: the rest of the sockets are for
+/// the connections that callers make.
+pub const MAX_ACCEPTED = 16
+
+/// How many connections a listener takes in before its caller accepts them.
+pub const BACKLOG = 4
+
+/// The most connections that close after their caller left them.
+const MAX_LEFT = 16
+
+/// How many datagrams a socket keeps until its caller reads them.
+const MAX_DATAGRAMS = 16
+
+/// The most data in a datagram that is sent whole.
+const MAX_DATAGRAM = 1472
+
+/// Local ports for connections and sockets: from the first of them on (RFC
+/// 6335's dynamic ports).
+pub const FIRST_DYNAMIC = u16(49152)
+const DYNAMIC = 65536 - 49152
+
+/// A datagram that arrived.
+pub record Received { address: U32, port: U16, data: Bytes }
+
+pub class Socket {
+    port: U16,
+    var received: List<Received>,
+    invariant received.len() <= MAX_DATAGRAMS
+}
+
+/// A port that takes connections, with those nobody accepted yet.
+pub class Listener {
+    port: U16,
+    var called: List<Connection>,
+    invariant called.len() <= BACKLOG
+}
+
+pub class Stack {
+    mac: Bytes,
+    /// What nobody outside can guess, and how many numbers were made of it.
+    secret: Bytes,
+    var drawn: Int,
+    neighbors: Neighbors,
+    dhcp: Dhcp,
+    var settings: Option<Settings>,
+    /// What to log.
+    var news: List<Str>,
+    /// All connections, those of the listeners too, but for those over.
+    var connections: List<Connection>,
+    var listeners: List<Listener>,
+    var sockets: List<Socket>,
+    /// The frames to send, the first first.
+    var to_send: List<Bytes>,
+    var packet_id: U16,
+    invariant to_send.len() <= MAX_WAITING && sockets.len() <= MAX_SOCKETS
+}
+
+/// A stack for the card with the address `mac`, which gets its IP address
+/// from DHCP. `secret` is random.
+pub fn Stack.new(mac: Bytes, secret: Bytes, now: Int) -> Stack
+    requires mac.len() == 6
+{
+    let id = sha256(secret).u32_be(0)
+    Stack {
+        mac: bytes(mac),
+        secret: bytes(secret),
+        drawn: 0,
+        neighbors: Neighbors(),
+        dhcp: Dhcp(mac, id, now),
+        settings: None,
+        news: [],
+        connections: [],
+        listeners: [],
+        sockets: [],
+        to_send: [],
+        packet_id: 0,
+    }
+}
+
+/// A number that nobody can guess, though they may know others.
+fn Stack.draw(self) -> U32 {
+    self.drawn += 1
+    var text = bytes(self.secret)
+    text.push_bytes(bytes(" number {self.drawn}"))
+    sha256(text).u32_be(0)
+}
+
+/// The first sequence number of a connection. It grows with time for the same
+/// two ends (RFC 6528), so that what is left of an older connection is not
+/// taken for part of this one.
+fn Stack.start(self, ends: Ends, now: Int) -> U32 {
+    var text = bytes(self.secret)
+    text.push_bytes(bytes(" start {ends}"))
+    sha256(text).u32_be(0).wrapping_add(u32(now / 4000 & 0xffff_ffff))
+}
+
+// What arrives.
+
+/// Take in a frame. What is not for this machine, damaged or unknown is
+/// dropped.
+pub fn Stack.take(self, frame: Bytes, now: Int) -> Result<Nil, Str> {
+    let ethernet = Ethernet.from_bytes(frame, 0)?
+    let is_mine = ethernet.target == self.mac
+    if !is_mine && ethernet.target != EVERYONE {
+        return Err("a frame for another card")
+    }
+    match ethernet.kind {
+        IS_ARP => {
+            let arp = Arp.from_bytes(frame, Ethernet.size())?
+            // A machine says where it is itself. Anything else would send
+            // what is for that address nowhere, or to someone else.
+            if arp.source_mac != ethernet.source {
+                return Err("an address from another machine")
+            }
+            self.take_arp(arp, now)
+        }
+        IS_IP => self.take_packet(Packet.from_bytes(frame, Ethernet.size())?, is_mine, now)?
+        _ => {}
+    }
+    Ok(nil)
+}
+
+/// Whether `address` can be one machine's.
+fn is_machine(address: U32) -> Bool {
+    let first = address >> 24
+    first != 0 && first != 127 && first < 224
+}
+
+/// Whether `address` is one machine's, on this network or another.
+fn Stack.is_one(self, address: U32) -> Bool {
+    let is_for_all = match self.settings {
+        Some(settings) => settings.is_for_all(address),
+        None => false,
+    }
+    is_machine(address) && !is_for_all
+}
+
+fn Stack.take_arp(self, arp: Arp, now: Int) {
+    if arp.hardware != 1 || arp.protocol != IS_IP || arp.sizes != 0x604 {
+        return
+    }
+    let mine = self.settings.map(fn(settings) { settings.address })
+    let is_for_me = mine == Some(arp.target)
+    if is_machine(arp.source) && mine != Some(arp.source) {
+        for packet in self.neighbors.learn(arp.source, arp.source_mac, now, is_wanted: is_for_me) {
+            self.send_frame(IS_IP, target: arp.source_mac, data: packet)
+        }
+    }
+    if is_for_me && arp.operation == ASKS {
+        self.send_arp(ANSWERS, source: arp.target, target: arp.source, mac: arp.source_mac)
+    }
+}
+
+fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Nil, Str> {
+    if packet.protocol == UDP {
+        let datagram = Datagram.from_packet(packet)?
+        // This one can come before there is an address.
+        if datagram.target == CLIENT && datagram.source == SERVER {
+            self.dhcp.take(datagram.data, now)?
+            self.follow_dhcp()
+            return Ok(nil)
+        }
+        let settings = self.settings.ok_or("no address yet")?
+        if packet.target == settings.address || settings.is_for_all(packet.target) {
+            self.take_datagram(datagram, packet, is_mine: is_mine && packet.target == settings.address, now)
+        }
+        return Ok(nil)
+    }
+    let settings = self.settings.ok_or("no address yet")?
+    // Nobody is everyone: an answer would go to all of them.
+    if !is_mine || packet.target != settings.address || !self.is_one(packet.source) {
+        return Err("a packet for another machine")
+    }
+    match packet.protocol {
+        ICMP => self.send(pong(packet)?, now)
+        TCP => self.take_segment(Segment.from_packet(packet)?, packet.source, now)
+        _ => {}
+    }
+    Ok(nil)
+}
+
+fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, now: Int) {
+    match self.sockets.iter().find(fn(socket) { socket.port == datagram.target }) {
+        Some(socket) => socket.keep(Received { address: packet.source, port: datagram.source, data: datagram.data })
+        // Nobody is everyone here too.
+        None => if is_mine && self.is_one(packet.source) {
+            self.send(no_port(packet), now)
+        }
+    }
+}
+
+/// Keep a datagram that arrived, if there is room.
+fn Socket.keep(self, one: Received) {
+    if self.received.len() < MAX_DATAGRAMS {
+        self.received.push(one)
+    }
+}
+
+fn Stack.take_segment(self, segment: Segment, source: U32, now: Int) {
+    let found = self.connections.iter().find(fn(connection) { connection.is_for(segment, source) })
+    if let Some(connection) = found {
+        if !(connection.phase == .Resting && segment.flags == SYN) {
+            connection.arrive(segment, now)
+            return
+        }
+        // The peer has forgotten the old one, and wants another.
+        self.forget(connection)
+    }
+    if segment.has(RST) {
+        return
+    }
+    if segment.flags & (SYN | ACK) == SYN {
+        if let Some(listener) = self.listeners.iter().find(fn(listener) { listener.port == segment.target }) {
+            self.call_in(listener, segment, source, now)
+            return
+        }
+    }
+    self.refuse(segment, source, now)
+}
+
+/// A new connection for `listener`, unless it has as many as it takes: the
+/// peer asks again then.
+fn Stack.call_in(self, listener: Listener, syn: Segment, source: U32, now: Int) {
+    let settings = match self.settings { Some(settings) => settings, None => return }
+    if !listener.has_room() {
+        return
+    }
+    let ends = Ends { local: settings.address, local_port: syn.target, remote: source, remote_port: syn.source }
+    let connection = Connection.answer(ends, syn, start: self.start(ends, now), now)
+    listener.add(connection)
+    self.connections.push(connection)
+}
+
+/// Whether it takes one more, once those that are over are gone.
+fn Listener.has_room(self) -> Bool {
+    self.called = self.called.iter().filter(fn(connection) { connection.phase != .Over }).to_list()
+    self.called.len() < BACKLOG
+}
+
+fn Listener.add(self, connection: Connection)
+    requires self.called.len() < BACKLOG
+{
+    self.called.push(connection)
+}
+
+/// Take out the first connection that is set up.
+fn Listener.next(self) -> Option<Connection> {
+    let next = self.called.iter().find(fn(connection) { connection.phase is .Open | .Resting })?
+    self.called = self.called.iter().filter(fn(other) { !(other === next) }).to_list()
+    Some(next)
+}
+
+/// Tell the peer that there is no such connection.
+fn Stack.refuse(self, segment: Segment, source: U32, now: Int) {
+    let settings = match self.settings { Some(settings) => settings, None => return }
+    let end = segment.seq.wrapping_add(u32(segment.len()))
+    let reset = Segment {
+        source: segment.target,
+        target: segment.source,
+        seq: if segment.has(ACK) { segment.ack } else { u32(0) },
+        ack: if segment.has(ACK) { u32(0) } else { end },
+        flags: if segment.has(ACK) { RST } else { RST | ACK },
+        data: bytes(0),
+    }
+    self.send(reset.packet(source: settings.address, target: source), now)
+}
+
+fn Stack.forget(self, gone: Connection) {
+    self.connections = self.connections.iter().filter(fn(connection) { !(connection === gone) }).to_list()
+}
+
+// What to send.
+
+fn Stack.send_frame(self, kind: U16, target: Bytes, data: Bytes) {
+    // Dropped if too many wait: replies to what comes in must not fill the
+    // memory while the link takes none.
+    if self.to_send.len() < MAX_WAITING {
+        self.to_send.push(framed(kind, source: self.mac, target, data))
+    }
+}
+
+fn Stack.send_arp(self, operation: U16, source: U32, target: U32, mac: Bytes) {
+    let arp = Arp { operation, source_mac: self.mac, source, target_mac: mac, target }
+    let to = if operation == ASKS { EVERYONE } else { mac }
+    self.send_frame(IS_ARP, target: to, data: arp.to_bytes())
+}
+
+/// Send `packet`, once it is known where to.
+fn Stack.send(self, packet: Packet, now: Int) {
+    self.packet_id = self.packet_id.wrapping_add(1)
+    let raw = packet.to_bytes(self.packet_id)
+    let hop = match self.settings {
+        Some(settings) => if settings.is_for_all(packet.target) {
+            None
+        } else if settings.is_near(packet.target) {
+            Some(packet.target)
+        } else if let Some(gateway) = settings.gateway {
+            Some(gateway)
+        } else {
+            // There is no way there.
+            return
+        }
+        // DHCP's, which go to everyone.
+        None => None,
+    }
+    match hop {
+        None => self.send_frame(IS_IP, target: EVERYONE, data: raw),
+        Some(near) => match self.neighbors.find(near, now) {
+            Some(mac) => self.send_frame(IS_IP, target: mac, data: raw),
+            None => self.neighbors.hold(near, bytes(raw), now),
+        }
+    }
+}
+
+/// Do all that is due.
+pub fn Stack.work(self, now: Int) {
+    if let Some(message) = self.dhcp.due(now) {
+        self.follow_dhcp()
+        let datagram = Datagram { source: CLIENT, target: SERVER, data: message.data }
+        self.send(datagram.packet(source: message.source, target: message.target), now)
+    }
+    var is_any_over = false
+    for connection in self.connections {
+        let room = MAX_WAITING - self.to_send.len()
+        if room > 0 {
+            for segment in connection.segments(most: room, now) {
+                self.send(segment.packet(source: connection.local, target: connection.remote), now)
+            }
+        }
+        if connection.next_due() == NEVER && connection.phase == .Over {
+            is_any_over = true
+        }
+    }
+    if is_any_over {
+        self.connections = self.connections.iter().filter(fn(connection) {
+            connection.phase != .Over || connection.next_due() != NEVER
+        }).to_list()
+    }
+    if let Some(settings) = self.settings {
+        let nobody = bytes(6)
+        for address in self.neighbors.due(now) {
+            self.send_arp(ASKS, source: settings.address, target: address, mac: nobody)
+        }
+    }
+}
+
+/// The frames to send now, the first first.
+pub fn Stack.take_frames(self) -> List<Bytes> {
+    take(self.to_send)
+}
+
+/// The link had no room for `frames`, which come before all others.
+pub fn Stack.put_back(self, own frames: List<Bytes>) {
+    self.to_send = frames
+}
+
+/// What there is to log.
+pub fn Stack.take_news(self) -> List<Str> {
+    take(self.news)
+}
+
+/// When there is something to do next, unless a frame arrives before.
+pub fn Stack.next_due(self) -> Int {
+    let next = min(self.dhcp.next(), self.neighbors.next())
+    self.connections.iter().map(Connection.next_due).reduce(next, min)
+}
+
+/// Use what DHCP has given, or lost, by now.
+fn Stack.follow_dhcp(self) {
+    let settings = self.dhcp.settings()
+    if settings == self.settings {
+        return
+    }
+    let old = self.settings.map(fn(old) { old.address })
+    let new = settings.map(fn(new) { new.address })
+    self.settings = settings
+    match settings {
+        Some(given) => self.news.push(given.to_str()),
+        None => self.news.push("lost the address from DHCP"),
+    }
+    if old != new {
+        // Peers would answer to the old one.
+        self.neighbors.clear()
+        for connection in self.connections {
+            connection.abort("this machine's address changed")
+        }
+    }
+}
+
+// What callers do.
+
+/// A local port that nothing has.
+fn Stack.free_port(self) -> U16 {
+    while true {
+        let port = FIRST_DYNAMIC + u16(int(self.draw()) % DYNAMIC)
+        let is_taken = self.sockets.iter().any(fn(socket) { socket.port == port }) ||
+            self.connections.iter().any(fn(connection) { connection.local_port == port })
+        if !is_taken {
+            return port
+        }
+    }
+}
+
+/// Fails if there are too many sockets for one more.
+fn Stack.check_room(self) -> Result<Nil, Str> {
+    let held = self.connections.iter().filter(fn(connection) { connection.is_accepted && !connection.is_left }).count()
+    if held + self.sockets.len() >= MAX_SOCKETS {
+        return Err("{MAX_SOCKETS} sockets open already")
+    }
+    Ok(nil)
+}
+
+/// Start a connection to `port` of `address`.
+pub fn Stack.connect(self, address: U32, port: U16, now: Int) -> Result<Connection, Str> {
+    let settings = self.settings.ok_or("the network stack has no address yet")?
+    if port == 0 || !is_machine(address) || settings.is_for_all(address) {
+        return Err("cannot connect to {dotted(address)}:{port}")
+    }
+    self.check_room()?
+    let ends = Ends { local: settings.address, local_port: self.free_port(), remote: address, remote_port: port }
+    let connection = Connection.call(ends, start: self.start(ends, now), now)
+    self.connections.push(connection)
+    Ok(connection)
+}
+
+/// Its caller is done with `connection`.
+pub fn Stack.leave(self, connection: Connection, now: Int) {
+    connection.leave(now)
+    let left = self.connections.iter().filter(fn(other) { other.is_left && other.phase != .Over }).to_list()
+    if left.len() > MAX_LEFT {
+        // One that only rests is done, and the others go by how long they had.
+        let first = left.iter().find(fn(other) { other.phase == .Resting })
+        first.unwrap_or(left.sort_by(fn(other) { other.ends_at })[0]).abort("too many connections are closing")
+    }
+}
+
+/// Take connections on `port`.
+pub fn Stack.listen(self, port: U16) -> Result<Listener, Str> {
+    if port == 0 || port >= FIRST_DYNAMIC {
+        return Err("port {port} is not one to listen on")
+    }
+    if self.listeners.iter().any(fn(listener) { listener.port == port }) {
+        return Err("something listens on port {port} already")
+    }
+    let listener = Listener { port, called: [] }
+    self.listeners.push(listener)
+    Ok(listener)
+}
+
+/// A connection that came in on the port of `listener`, if one has and there
+/// may be one more. If not, it waits.
+pub fn Stack.accept(self, listener: Listener) -> Option<Connection> {
+    let accepted = self.connections.iter().filter(fn(connection) {
+        connection.is_accepted && !connection.is_left && connection.local_port < FIRST_DYNAMIC
+    }).count()
+    if accepted >= MAX_ACCEPTED || self.check_room() is Err(_) {
+        return None
+    }
+    let connection = listener.next()?
+    connection.accept()
+    Some(connection)
+}
+
+/// Take no more connections, and reset those that were not accepted.
+pub fn Stack.close_port(self, gone: Listener) {
+    self.listeners = self.listeners.iter().filter(fn(listener) { !(listener === gone) }).to_list()
+    for connection in gone.called {
+        connection.abort("nobody accepted the connection")
+    }
+}
+
+/// A UDP socket on a port of its own.
+pub fn Stack.bind(self) -> Result<Socket, Str> {
+    self.check_room()?
+    let socket = Socket { port: self.free_port(), received: [] }
+    self.sockets.push(socket)
+    Ok(socket)
+}
+
+/// Send `data` from `socket` to `port` of `address`.
+pub fn Stack.send_to(self, socket: Socket, address: U32, port: U16, data: Bytes, now: Int) -> Result<Nil, Str> {
+    let settings = self.settings.ok_or("the network stack has no address yet")?
+    if data.len() > MAX_DATAGRAM {
+        return Err("a datagram has at most {MAX_DATAGRAM} bytes, not {data.len()}")
+    }
+    if port == 0 || (!is_machine(address) && !settings.is_for_all(address)) {
+        return Err("cannot send to {dotted(address)}:{port}")
+    }
+    let datagram = Datagram { source: socket.port, target: port, data }
+    self.send(datagram.packet(source: settings.address, target: address), now)
+    Ok(nil)
+}
+
+/// The next datagram that `socket` received.
+pub fn Socket.next(self) -> Option<Received> {
+    if self.received.len() > 0 { Some(self.received.pop_first()) } else { None }
+}
+
+/// The caller is done with `socket`.
+pub fn Stack.unbind(self, gone: Socket) {
+    self.sockets = self.sockets.iter().filter(fn(socket) { !(socket === gone) }).to_list()
+}

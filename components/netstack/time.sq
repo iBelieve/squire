@@ -1,0 +1,7 @@
+// Time, in nanoseconds since the machine's clock started.
+
+pub const MILLISECOND = 1_000_000
+pub const SECOND = 1000 * MILLISECOND
+
+/// Later than any time there will be.
+pub const NEVER = 9223372036854775807
