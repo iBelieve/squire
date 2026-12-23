@@ -3344,15 +3344,9 @@ fn types_say_what_is_true_of_their_values() {
         let got = eval(&[port, code]);
         match want {
             "" => {
-                if got.iter().any(|line| line.contains("type error")) {
-                    println!("BAD {code}: {got:?}")
-                }
+                assert!(!got.iter().any(|line| line.contains("type error")), "{code}: {got:?}")
             }
-            want => {
-                if got != [want] {
-                    println!("BAD {code}\n  {got:?}\n  {want}")
-                }
-            }
+            want => assert_eq!(got, [want], "{code}"),
         }
     }
     // Code and values of a type hold for its rules as they were.

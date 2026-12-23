@@ -364,7 +364,8 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
-    for def in defs {
+    // Those that check a type's rules are not the program's own code.
+    for def in defs.into_iter().filter(|def| !def.is_check()) {
         fns.push(def);
         out.push(&def.body);
         walk_blocks(&def.body, out, fns);

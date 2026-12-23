@@ -1116,6 +1116,34 @@ impl Checker {
         (info.class && info.rules.is_some()).then_some(name)
     }
 
+    /// Whether what is done to the object `base` is checked when the method
+    /// it is in returns: it is the method's own, which still has it then.
+    fn checked_at_end(&self, base: &Expr) -> bool {
+        // A function in the method can run after it.
+        let inside = self.fns.last().map_or(0, |f| f.base);
+        is_self(base)
+            && self
+                .local_at("self")
+                .is_some_and(|(depth, local)| depth >= inside && !(local.own && self.affine(&local.ty)))
+    }
+
+    /// Why the field `field` of `base`, an object of the `class` that has an
+    /// invariant, cannot change here, where nothing would check it.
+    fn unchecked_change(&self, class: &str, base: &Expr, field: &str) -> String {
+        if !is_self(base) {
+            return format!(
+                "{class} has an invariant, so only its own methods change its {field} like this: assign to it, or add a method that does this"
+            );
+        }
+        let why = match self.local_at("self") {
+            Some((depth, _)) if depth >= self.fns.last().map_or(0, |f| f.base) => {
+                "this one takes its object for good: take self without own"
+            }
+            _ => "the function in this one can run after that: change it in the method itself, in a for loop, say",
+        };
+        format!("{class} has an invariant, which its methods check as they return, but {why}")
+    }
+
     /// Check a top-level `program`. On success its globals are defined;
     /// on failure nothing changes, and the error is the first found.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
@@ -3476,9 +3504,9 @@ impl Checker {
         Ok(())
     }
 
-    /// The type of `base.field`, a field that can change: a class's (or
-    /// resource's) `var` field.
-    fn changeable_field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<Ty> {
+    /// The types of `base` and `base.field`, a field that can change: a
+    /// class's (or resource's) `var` field.
+    fn changeable_field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<(Ty, Ty)> {
         let base_ty = self.expr(base)?;
         let field_ty = self.field_of(&base_ty, field)?;
         // A resource made just for this would never be dropped.
@@ -3505,7 +3533,7 @@ impl Checker {
                 "the field {field} of {name} does not change: declare it var {field} to make it change"
             ));
         }
-        Ok(field_ty)
+        Ok((base_ty, field_ty))
     }
 
     /// The type of the place `expr` that `take` or `replace` changes: a
@@ -3527,7 +3555,15 @@ impl Checker {
                 Some(_) => return Err(format!("{f} changes {name}, so define it with var {name} = ...")),
                 None => return Err(format!("{name} is not defined")),
             },
-            Expr::Field(base, field) => self.changeable_field(base, field)?,
+            Expr::Field(base, field) => {
+                let (base_ty, field_ty) = self.changeable_field(base, field)?;
+                if let Some(class) = self.ruled(&base_ty)
+                    && !self.checked_at_end(base)
+                {
+                    return Err(self.unchecked_change(&class, base, field));
+                }
+                field_ty
+            }
             _ => return Err(format!("{f} changes a variable or a field, like {f}(x.file)")),
         };
         self.not_lent_place(place_path(expr), "changed")?;
@@ -6020,12 +6056,14 @@ impl Checker {
                         self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
-                        let field_ty = self.changeable_field(base, field)?;
+                        let (base_ty, field_ty) = self.changeable_field(base, field)?;
                         // A method's own object is checked when it returns.
-                        let base_ty = self.expr(base)?;
                         if let Some(class) = self.ruled(&base_ty)
-                            && !is_self(base)
+                            && !self.checked_at_end(base)
                         {
+                            if is_self(base) {
+                                return Err(self.unchecked_change(&class, base, field));
+                            }
                             self.keeps_rules(&class, &base_ty);
                         }
                         // A function cannot tell whether code that called it
@@ -6426,6 +6464,11 @@ impl Checker {
                 _ => {}
             }
         }
+        for stmt in &program.stmts {
+            if let StmtKind::Type(def) = &stmt.kind {
+                self.rules_stay_true(&def.name)?;
+            }
+        }
         let mut pass = Pass::new(self);
         for def in methods {
             let Some(name) = &def.name else { continue };
@@ -6433,8 +6476,14 @@ impl Checker {
                 .split_once('.')
                 .and_then(|(ty, _)| self.types.get(ty))
                 .is_some_and(|info| info.class && info.rules.is_some());
-            // One that takes its object for good leaves none to check.
-            if !of_ruled || def.is_static() || def.params[0].own || !pass.changes_self(name) {
+            if !of_ruled || def.is_static() || !pass.changes_self(name) {
+                continue;
+            }
+            // One that takes a resource for good leaves none to check.
+            if let Ty::Fn(params, ..) = &self.globals[name].scheme.ty
+                && def.params[0].own
+                && self.affine(&params[0])
+            {
                 continue;
             }
             let later = match &self.globals[name].scheme.ty {
@@ -6456,6 +6505,51 @@ impl Checker {
                 ));
             }
             def.keeps.set(true);
+        }
+        Ok(())
+    }
+
+    /// Fail if a rule of the type `name` reads an object in it: that can
+    /// change without its rules being checked.
+    fn rules_stay_true(&self, name: &Rc<str>) -> Result<(), (Pos, String)> {
+        let info = &self.types[name];
+        let (Some(def), Body::Record(fields)) = (&info.rules, &info.body) else {
+            return Ok(());
+        };
+        let can_change = |ty: &Ty| {
+            self.object_in(ty, &mut Vec::new(), &|info| {
+                info.class && !info.vars.is_empty()
+            })
+        };
+        let changing: Vec<(&Rc<str>, Rc<str>)> = fields
+            .iter()
+            .filter_map(|(field, ty)| Some((field, can_change(ty)?)))
+            .collect();
+        for rule in rules::rules(def) {
+            let mut read = None;
+            // The whole of self is all of its fields, but for where it is
+            // only what one field is of.
+            let mut whole = 0;
+            crate::ast::walk_expr(&rule.condition, true, &mut |node| match node {
+                Node::Expr(Expr::Field(base, field)) if is_self(base) => {
+                    whole -= 1;
+                    read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                }
+                Node::Expr(expr) if is_self(expr) => whole += 1,
+                _ => {}
+            });
+            if whole > 0 {
+                read = read.or(changing.first());
+            }
+            if let Some((field, class)) = read {
+                return Err((
+                    rule.condition.pos,
+                    format!(
+                        "{} cannot depend on {field}, a {class}: that can change with nothing to check this then",
+                        rule.title
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -8706,7 +8800,7 @@ impl Checker {
     fn ruled_around(&mut self, list: &Expr) -> Checked<Option<Rc<str>>> {
         match list {
             Expr::Index(base, _) => self.ruled_around(base),
-            Expr::Field(base, _) if !is_self(base) => {
+            Expr::Field(base, _) if !self.checked_at_end(base) => {
                 let ty = self.expr(base)?;
                 Ok(self.ruled(&ty))
             }
