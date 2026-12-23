@@ -117,6 +117,10 @@ const FILES: &[(&str, &str)] = &[
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
     ("written.sq", include_str!("../../parser/written.sq")),
 ];
+/// How large the heap of the parser and the checker starts, in bytes. One that starts small is
+/// collected many times as it grows, which took a fifth of the time to check a package. Memory
+/// that is never used costs nothing: half of it is in use at a time, and most programs need less.
+const HEAP: u64 = 256 << 20;
 /// The world every package's own is made from.
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
@@ -143,6 +147,7 @@ fn engine() -> &'static Engine {
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
         config.wasm_multibyte_array_access(true);
+        config.gc_heap_initial_size(HEAP);
         Engine::new(&config).expect("Wasmtime runs what Squire compiles to")
     })
 }

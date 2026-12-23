@@ -119,7 +119,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
-- Make `squire check` faster. It takes 0.06 to 0.15 s longer for a package the size of `system/shell` or `lib/ext4` than it did with the checker in Rust. The time is spread over the whole checker; the largest single part (17%) is checking each generic function again to see if it can take a resource, which could wait until one is given to it.
+- Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
+- Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.

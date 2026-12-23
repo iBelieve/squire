@@ -195,6 +195,21 @@ struct File {
     /// Its path in the module tree, `commands/ls`; empty for the root.
     module: String,
     text: String,
+    /// How many lines `text` has.
+    lines: usize,
+}
+
+impl File {
+    fn new(path: String, package: usize, module: String, text: String) -> File {
+        let lines = text.lines().count();
+        File {
+            path,
+            package,
+            module,
+            text,
+            lines,
+        }
+    }
 }
 
 /// A package of a [`Source`]: the program's own, or a library.
@@ -241,12 +256,7 @@ impl From<&str> for Source {
     /// A file on its own.
     fn from(text: &str) -> Source {
         Source {
-            files: vec![File {
-                path: String::new(),
-                package: 0,
-                module: String::new(),
-                text: text.into(),
-            }],
+            files: vec![File::new(String::new(), 0, String::new(), text.into())],
             packages: Vec::new(),
             library: false,
             testing: false,
@@ -395,7 +405,7 @@ impl Source {
             .map(|file| {
                 let this = base;
                 // One more, so that a file's end is a line of its own.
-                base += file.text.lines().count() + 1;
+                base += file.lines + 1;
                 this
             })
             .collect()
@@ -875,12 +885,9 @@ mod load {
                 ));
             }
             for (module, path) in std::iter::once((String::new(), main.1)).chain(found) {
-                self.files.push(File {
-                    text: read(&path)?,
-                    path: path.display().to_string(),
-                    package: index,
-                    module,
-                });
+                let text = read(&path)?;
+                self.files
+                    .push(File::new(path.display().to_string(), index, module, text));
             }
             self.folders.push(full(dir)?);
             self.packages.push(Member {
@@ -986,19 +993,10 @@ mod load {
                     manifest = Some(read.map_err(|errors| errors[0].show(&path))?);
                     continue;
                 };
-                let file = File {
-                    path,
-                    package: 0,
-                    module: if module == MAIN {
-                        String::new()
-                    } else {
-                        module.into()
-                    },
-                    text: text.to_string(),
-                };
+                let file = |module: &str| File::new(path, 0, module.into(), text.to_string());
                 match module == MAIN {
-                    true => of_package.insert(0, file),
-                    false => of_package.push(file),
+                    true => of_package.insert(0, file("")),
+                    false => of_package.push(file(module)),
                 }
             }
             Ok(Source {
