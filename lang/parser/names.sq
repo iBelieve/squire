@@ -233,10 +233,8 @@ fn Modules.library(self, package: Int, one: ItemUse, is_module: Bool) -> Result<
         return Err("{name} is a library, and only what its lib.sq offers can be used, like `use {name}/{item}`")
     }
     let roots = self.sources.files.iter().enumerate()
-    match roots.find(fn(f) { f.1.package == library.package && f.1.module == "" }) {
-        Some((i, _)) => Ok(i),
-        None => Err("the library {name} has no lib.sq"),
-    }
+    let root = roots.find(fn(f) { f.1.package == library.package && f.1.module == "" })
+    root.map(fn(f) { f.0 }).ok_or("the library {name} has no lib.sq")
 }
 
 /// The item `name` that `file`, a module or a library's root, offers to
@@ -406,7 +404,7 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
 /// Which package the global name `name` is from; None if it is built in (or
 /// the world's).
 fn Modules.owner(self, name: Str) -> Option<Int> {
-    match self.file_of(name) { Some(file) => Some(self.sources.files[file].package), None => None }
+    self.file_of(name).map(fn(file) { self.sources.files[file].package })
 }
 
 /// Which file defines the global name `name`.
@@ -415,7 +413,7 @@ fn Modules.file_of(self, name: Str) -> Option<Int> {
     let found = self.items.iter().enumerate().find(fn(file) {
         match file.1.get(short) { Some(item) => item.global == name, None => false }
     })
-    match found { Some((file, _)) => Some(file), None => None }
+    found.map(fn(file) { file.0 })
 }
 
 /// Where a function is defined, for whose its name is.
