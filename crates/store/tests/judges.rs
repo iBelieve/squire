@@ -134,15 +134,15 @@ fn walk(store: &mut Store, zone: Zone, folder: &str, out: &mut Vec<String>) {
             continue;
         };
         let mut line = format!(
-            "{zone:?} {path}: changed {:?}, {} bytes, {} versions, labels {:?}",
+            "{zone:?} {path}: changed {:?}, {} bytes, version {}, labels {:?}",
             entry.modified,
             file.size,
-            file.versions,
+            file.version,
             store.labels(zone, &path).unwrap()
         );
-        for v in 1..=file.versions {
-            let data = store.read(zone, &path, Some(v)).unwrap();
-            line += &format!(", v{v} sum {}", sum(&data));
+        for v in store.versions(zone, &path).unwrap() {
+            let data = store.read(zone, &path, Some(v.number)).unwrap();
+            line += &format!(", v{} at {} sum {}", v.number, v.time, sum(&data));
         }
         assert_eq!(store.read(zone, &path, None).unwrap().len() as u64, file.size);
         out.push(line);
@@ -151,6 +151,19 @@ fn walk(store: &mut Store, zone: Zone, folder: &str, out: &mut Vec<String>) {
 
 const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A day, in seconds.
+const DAY: u64 = 24 * 60 * 60;
+
+/// Save as many versions of a file as there can be of one day, before
+/// [`workload`] saves another.
+fn save_drafts(store: &mut Store) {
+    NOW.set(1_799_990_000);
+    for i in 0..20 {
+        let text = format!("draft {i}");
+        store.write(Zone::User, "drafts.txt", text.as_bytes()).unwrap();
+    }
+}
 
 /// What the tests do with a store: every kind of change, with small and
 /// big files, a minute apart.
@@ -215,6 +228,11 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
     step!(cache_put(KEY_B, b"small"));
     save!(Zone::System, "grants", b"none yet");
+    // The oldest version goes, and in a month what was deleted, which each
+    // take some blobs with them.
+    step!(write(User, "drafts.txt", b"one draft too many"));
+    NOW.set(NOW.get() + 31 * DAY);
+    save!(User, "later.txt", b"a month later");
 }
 
 #[test]
@@ -226,11 +244,13 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
     let log = Arc::default();
     let mut store = open(&data, &log);
     assert_eq!(store.printed(), [format!("opened the disk ({DISK_MIB} MiB)")]);
+    save_drafts(&mut store);
     let mut snapshots = Vec::new();
     workload(&mut store, |s| snapshots.push(snapshot(s)));
     let last = snapshots.last().unwrap().clone();
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after the workload");
+    judges.check_blobs(&data.lock().unwrap(), "after the workload");
     // Everything is there after opening it again.
     let mut store = open(&data, &log);
     assert_eq!(snapshot(&mut store), last);
@@ -239,6 +259,7 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
     let versions = store.versions(Zone::User, note).unwrap();
     assert_eq!(versions.len(), 4);
     assert_eq!(versions[2].hash, versions[0].hash);
+    assert_eq!(numbers(&mut store, "drafts.txt"), Vec::from_iter(2..=21));
     assert_eq!(store.labels(Zone::User, note).unwrap(), ["private"]);
     assert_eq!(
         store.labels(Zone::App("notes"), "settings").unwrap(),
@@ -305,9 +326,9 @@ fn places_never_lead_out_of_their_zone() {
 fn every_crash_recovers_to_a_whole_change() {
     let Some(judges) = judges("crash") else { return };
     let base = judges.mkfs();
-    // Open once, so the store's folders exist before the log starts.
+    // What is there before the log starts: the store's folders, and drafts.
     let data = Arc::new(Mutex::new(base));
-    drop(open(&data, &Arc::default()));
+    save_drafts(&mut open(&data, &Arc::default()));
     let base = data.lock().unwrap().clone();
     let log: Arc<Mutex<Vec<Op>>> = Arc::default();
     let mut store = open(&data, &log);
@@ -400,11 +421,9 @@ fn every_crash_recovers_to_a_whole_change() {
                         "{what}: the store recovered to a state no change left:\n{state:#?}"
                     );
                     drop(store);
-                    judges.check(
-                        &data.lock().unwrap(),
-                        false,
-                        &format!("{what}, after the store recovered it"),
-                    );
+                    let what = format!("{what}, after the store recovered it");
+                    judges.check(&data.lock().unwrap(), false, &what);
+                    judges.check_blobs(&data.lock().unwrap(), &what);
                     checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });
@@ -535,26 +554,41 @@ fn large_files_and_long_lists_read_back() {
     let hash = store.versions(Zone::User, "often").unwrap()[0].hash.clone();
     drop(store);
 
-    // As if it had been saved 20,000 times.
+    // As if it had been saved 20,000 times in one day.
     let list = judges.dir.join("list");
-    let lines = format!("{hash} 5\n").repeat(20_000);
+    let lines: String = (1..=20_000).map(|n| format!("{n} {hash} 5 0\n")).collect();
     assert!(lines.len() > 1 << 20);
-    std::fs::write(&list, format!("squire-file 1\n{lines}")).unwrap();
+    std::fs::write(&list, format!("squire-file 2\n{lines}")).unwrap();
     let disk = judges.dir.join("disk.img");
     std::fs::write(&disk, &*data.lock().unwrap()).unwrap();
     judges.debugfs(
         &disk,
         &format!("write {} /squire/zones/user/listed", list.display()),
     );
+    let blob = format!("/squire/blobs/{}/{hash}", &hash[..2]);
+    judges.debugfs(&disk, &format!("ea_set {blob} user.squire.uses 20001"));
     *data.lock().unwrap() = std::fs::read(&disk).unwrap();
     let mut store = open(&data, &Arc::default());
     assert_eq!(store.write(Zone::User, "listed", b"more").unwrap(), 20_001);
     assert_eq!(store.read(Zone::User, "listed", None).unwrap(), b"more");
     assert_eq!(store.read(Zone::User, "listed", Some(20_000)).unwrap(), b"saved");
+    // One change drops only so many.
+    assert_eq!(store.versions(Zone::User, "listed").unwrap().len(), 19_501);
     let listed = store.entries(Zone::User, "").unwrap();
     assert_eq!(listed.len(), 3);
+    // Nor does erasing the file do it in one.
+    NOW.set(1_800_000_000);
+    store.remove(Zone::User, "listed").unwrap();
+    NOW.set(NOW.get() + 31 * DAY);
+    let started = std::time::Instant::now();
+    store.write(Zone::User, "large", b"small").unwrap();
+    eprintln!("erased a file with 19,501 versions in {:?}", started.elapsed());
+    let trash = judges.dir.join("trash.img");
+    std::fs::write(&trash, &*data.lock().unwrap()).unwrap();
+    assert_eq!(judges.names_in(&trash, "/squire/trash"), [""; 0]);
     drop(store);
     judges.check(&data.lock().unwrap(), false, "large files");
+    judges.check_blobs(&data.lock().unwrap(), "large files");
 }
 
 /// Folders move with all that is in them, and what moves replaces what was
@@ -593,6 +627,8 @@ fn folders_move_and_files_are_replaced() {
     assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
     // Onto itself, nothing changes.
     store.rename(User, "empty", "empty", false).unwrap();
+    store.rename(User, "empty/c/deep", "empty/c/deep", true).unwrap();
+    assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
     store.write(User, "file", b"x").unwrap();
     for (from, to) in [("d", "empty"), ("file", "d"), ("d", "file")] {
         assert!(store.rename(User, from, to, true).is_err(), "{from} to {to}");
@@ -600,6 +636,8 @@ fn folders_move_and_files_are_replaced() {
     let before = snapshot(&mut store);
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after moving folders");
+    // The files that were replaced are in the trash.
+    judges.check_blobs(&data.lock().unwrap(), "after moving folders");
     assert_eq!(snapshot(&mut open(&data, &Arc::default())), before);
 }
 
@@ -708,6 +746,7 @@ fn a_stream_that_fails_leaves_nothing() {
     assert_eq!(store.read(Zone::User, "note", None).unwrap(), b"text");
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after streams that failed");
+    judges.check_blobs(&data.lock().unwrap(), "after streams that failed");
 
     // Nor does one that a crash cuts short, once the disk is opened again.
     let data = Arc::new(Mutex::new(judges.mkfs()));
@@ -722,6 +761,7 @@ fn a_stream_that_fails_leaves_nothing() {
     store.write(Zone::User, "cut", &bytes(30 << 20, 1)).unwrap();
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after a crash in a stream");
+    judges.check_blobs(&data.lock().unwrap(), "after a crash in a stream");
 }
 
 /// A stream of contents that do not match their hash ends with an error,
@@ -748,6 +788,165 @@ fn damaged_contents_are_noticed() {
     ] {
         let e = result.unwrap_err();
         assert!(e.contains("does not match its hash"), "{e}");
+    }
+}
+
+fn numbers(store: &mut Store, path: &str) -> Vec<u32> {
+    let versions = store.versions(Zone::User, path).unwrap();
+    versions.iter().map(|v| v.number).collect()
+}
+
+/// The newest 20 versions stay, and the last one of each day before.
+#[test]
+fn old_versions_go() {
+    use Zone::User;
+    let Some(judges) = judges("versions") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    // Midnight UTC.
+    let day = 20_000 * DAY;
+    let save = |store: &mut Store, i: u32| {
+        assert_eq!(
+            store.write(User, "note", format!("text {i}").as_bytes()).unwrap(),
+            i
+        );
+    };
+    for i in 1..=25 {
+        NOW.set(day + u64::from(i));
+        save(&mut store, i);
+    }
+    assert_eq!(numbers(&mut store, "note"), Vec::from_iter(6..=25));
+    let e = store.read(User, "note", Some(5)).unwrap_err();
+    assert!(e.contains("version 5 of the file was not kept"), "{e}");
+    let e = store.revert(User, "note", 5).unwrap_err();
+    assert!(e.contains("was not kept"), "{e}");
+    judges.check_blobs(&data.lock().unwrap(), "after 25 versions");
+
+    // The oldest is made the newest: its contents stay, though it goes.
+    assert_eq!(store.revert(User, "note", 6).unwrap(), 26);
+    assert_eq!(numbers(&mut store, "note"), Vec::from_iter(7..=26));
+    assert_eq!(store.read(User, "note", None).unwrap(), b"text 6");
+    assert_eq!(store.versions(User, "note").unwrap()[19].time, NOW.get());
+
+    // The last version of that day outlives those of the next ones.
+    for i in 27..=50 {
+        NOW.set(day + DAY + u64::from(i));
+        save(&mut store, i);
+    }
+    for i in 51..=75 {
+        NOW.set(day + 2 * DAY + u64::from(i));
+        save(&mut store, i);
+    }
+    let mut expected = vec![26, 50];
+    expected.extend(56..=75);
+    assert_eq!(numbers(&mut store, "note"), expected);
+    assert_eq!(store.read(User, "note", Some(26)).unwrap(), b"text 6");
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after 75 versions");
+    judges.check_blobs(&data.lock().unwrap(), "after 75 versions");
+}
+
+/// What only a deleted file has stays on the disk for 30 days.
+#[test]
+fn deleted_files_go_after_a_month() {
+    use Zone::User;
+    let Some(judges) = judges("deleted") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let free = || {
+        // The superblock's count of free blocks.
+        let at = 1024 + 0xc;
+        u32::from_le_bytes(data.lock().unwrap()[at..at + 4].try_into().unwrap())
+    };
+    let start = 1_800_000_000;
+    NOW.set(start);
+    let large = bytes(1 << 20, 9);
+    store.write(User, "shared", b"in two files").unwrap();
+    store.write(User, "large", b"in two files").unwrap();
+    store.write(User, "large", &large).unwrap();
+    // One deleted while the clock did not know the time.
+    NOW.set(0);
+    store.write(User, "timeless", b"deleted at no time").unwrap();
+    store.remove(User, "timeless").unwrap();
+    NOW.set(start);
+    store.remove(User, "large").unwrap();
+    store.create_unversioned(User, "app.db").unwrap();
+    store.resize(User, "app.db", 1 << 20).unwrap();
+    store.write_at(User, "app.db", 0, &large).unwrap();
+    store.remove(User, "app.db").unwrap();
+    // The name is free again.
+    assert_eq!(store.write(User, "large", b"new").unwrap(), 1);
+    judges.check_blobs(&data.lock().unwrap(), "after deleting");
+    let before = free();
+
+    NOW.set(start + 30 * DAY);
+    store.write(User, "other", b"x").unwrap();
+    assert!(before - free() < 10, "nothing went yet");
+    judges.check_blobs(&data.lock().unwrap(), "after 30 days");
+
+    // The next clean-up is an hour after the last one.
+    NOW.set(start + 30 * DAY + 60 * 60);
+    store.write(User, "other", b"y").unwrap();
+    assert!(free() >= before + 512 - 10, "2 MiB are free again");
+    assert_eq!(store.read(User, "shared", None).unwrap(), b"in two files");
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after a month");
+    judges.check_blobs(&data.lock().unwrap(), "after a month");
+}
+
+/// Files that share their contents, as copies or because the same was saved
+/// twice, each keep them when the others let go.
+#[test]
+fn shared_contents_stay_for_the_last_file() {
+    use Zone::User;
+    let Some(judges) = judges("shared") else { return };
+    // Saved in one change, and in parts.
+    for size in [100, 3 << 20] {
+        let data = Arc::new(Mutex::new(judges.mkfs()));
+        let mut store = open(&data, &Arc::default());
+        let check = |what: &str| judges.check_blobs(&data.lock().unwrap(), &format!("{size} bytes, {what}"));
+        let whole = bytes(size, 5);
+        NOW.set(1_800_000_000);
+        store.write(User, "first", &whole).unwrap();
+        let hash = store.versions(User, "first").unwrap()[0].hash.clone();
+        store.write(User, "again", &whole).unwrap();
+        store.copy(User, "first", "copy").unwrap();
+        // A second version of a file, and one of itself.
+        store.write(User, "other", b"small").unwrap();
+        store.copy(User, "first", "other").unwrap();
+        store.copy(User, "first", "first").unwrap();
+        check("copied");
+
+        // The original's versions with them go as newer ones come.
+        for i in 0..20 {
+            store
+                .write(User, "first", format!("text {i}").as_bytes())
+                .unwrap();
+        }
+        assert_eq!(numbers(&mut store, "first"), Vec::from_iter(3..=22));
+        check("dropped by the original");
+        assert_eq!(store.read(User, "copy", None).unwrap(), whole);
+
+        // Then two of the files go for good.
+        store.remove(User, "again").unwrap();
+        store.remove(User, "copy").unwrap();
+        NOW.set(NOW.get() + 31 * DAY);
+        store.write(User, "later", b"x").unwrap();
+        check("deleted twice");
+        assert_eq!(store.read(User, "other", None).unwrap(), whole);
+
+        // With the last one the contents go too.
+        store.remove(User, "other").unwrap();
+        NOW.set(NOW.get() + 31 * DAY);
+        store.write(User, "later", b"y").unwrap();
+        check("deleted");
+        drop(store);
+        let data = data.lock().unwrap();
+        judges.check(&data, false, "after sharing contents");
+        let disk = judges.dir.join("shared.img");
+        write_sparse(&disk, &data);
+        let blobs = judges.names_in(&disk, &format!("/squire/blobs/{}", &hash[..2]));
+        assert!(!blobs.contains(&hash), "the contents are still there");
     }
 }
 
@@ -827,7 +1026,7 @@ fn unversioned_files_change_in_place() {
         .iter()
         .map(|e| (e.name.as_str(), e.file.as_ref().unwrap()));
     let info: Vec<_> = info
-        .map(|(name, i)| (name, i.size, i.versions, i.unversioned))
+        .map(|(name, i)| (name, i.size, i.version, i.unversioned))
         .collect();
     assert_eq!(info, [("c.db", 9000, 0, true), ("note", 2, 1, false)]);
     store.remove(user, "c.db").unwrap();
