@@ -1,0 +1,206 @@
+// What JSON can say, and how a program gets at it.
+
+/// A Float that JSON can hold: any but the infinities and NaN.
+pub type Finite = Float where self - self == 0.0
+
+pub enum Json {
+    Null,
+    Bool(Bool),
+    /// A number written without a point or an exponent that fits in an Int.
+    Int(Int),
+    /// Any other number. If it is a whole one too big for an Int, this is the
+    /// Float nearest to it.
+    Float(Finite),
+    Str(Str),
+    List(List<Json>),
+    /// Its fields, in the order they were written. Two are equal if they have
+    /// the same ones in any order.
+    Object(Map<Str, Json>),
+}
+
+/// The object with these fields. Of two with one name, the later counts.
+pub fn Json.object(fields: List<(Str, Json)>) -> Json {
+    .Object(Map.from(fields.iter()))
+}
+
+/// The value that a JSON pointer (RFC 6901) leads to: `/users/0/name` is the
+/// field `name` of the first item of the field `users`, and `""` all of it.
+/// In a name, `~1` stands for a `/` and `~0` for a `~`.
+pub fn Json.at(self, pointer: Str) -> Result<Json, Str> {
+    let steps = pointer.split("/")
+    if steps[0] != "" {
+        return Err("{pointer}: a JSON pointer starts with /")
+    }
+    var value = self
+    var path = ""
+    for step in steps.iter().skip(1) {
+        value = value.child(step).map_err(fn(why) { "{pointer}: {if path == "" { "the value" } else { path }} {why}" })?
+        path = "{path}/{step}"
+    }
+    Ok(value)
+}
+
+/// The field or item that one step of a pointer names, or why there is none.
+fn Json.child(self, step: Str) -> Result<Json, Str> {
+    match self {
+        .Object(fields) => {
+            let name = step.replace(from: "~1", to: "/").replace(from: "~0", to: "~")
+            fields.get(name).ok_or("has no field {Json.Str(name).shown()}")
+        }
+        .List(items) => {
+            let i = index(step).ok_or("is a list, with no field {Json.Str(step).shown()}")?
+            items.get(i).ok_or("has only {items.len()} item(s)")
+        }
+        _ => Err("is {self.shown()}, and holds nothing"),
+    }
+}
+
+/// The place in a list that `step` is: digits, with no zeros before them.
+fn index(step: Str) -> Option<Int> {
+    if step == "" || !step.chars().all(fn(c) { c.is_ascii_digit() }) || step != "0" && step.starts_with("0") {
+        return None
+    }
+    step.parse_int().ok()
+}
+
+pub fn Json.as_bool(self) -> Result<Bool, Str> {
+    match self {
+        .Bool(b) => Ok(b),
+        _ => Err(self.is_not("true or false")),
+    }
+}
+
+/// The largest whole number up to which a Float has every one: 2^53.
+let EXACT = 9007199254740992.0
+
+/// The whole number this is. JSON does not tell `1` from `1.0`, so one with a
+/// point or an exponent will do, unless it is so big that the Float may not
+/// be what was written.
+pub fn Json.as_int(self) -> Result<Int, Str> {
+    match self {
+        .Int(n) => Ok(n),
+        .Float(x) if x.abs() < EXACT && float(int(x)) == x => Ok(int(x)),
+        _ => Err(self.is_not("a whole number that fits in an Int")),
+    }
+}
+
+/// The number this is. An Int with more digits than a Float has gives the
+/// nearest one.
+pub fn Json.as_float(self) -> Result<Float, Str> {
+    match self {
+        .Int(n) => Ok(float(n)),
+        .Float(x) => Ok(float(x)),
+        _ => Err(self.is_not("a number")),
+    }
+}
+
+pub fn Json.as_str(self) -> Result<Str, Str> {
+    match self {
+        .Str(text) => Ok(text),
+        _ => Err(self.is_not("a string")),
+    }
+}
+
+pub fn Json.as_list(self) -> Result<List<Json>, Str> {
+    match self {
+        .List(items) => Ok(items),
+        _ => Err(self.is_not("a list")),
+    }
+}
+
+pub fn Json.as_object(self) -> Result<Map<Str, Json>, Str> {
+    match self {
+        .Object(fields) => Ok(fields),
+        _ => Err(self.is_not("an object")),
+    }
+}
+
+fn Json.is_not(self, wanted: Str) -> Str {
+    "expected {wanted}, found {self.shown()}"
+}
+
+/// The most characters of a string that an error shows.
+let SHOWN = 40
+
+/// What this is, for an error: short, however big it is.
+pub fn Json.shown(self) -> Str {
+    match self {
+        .List(_) => "a list",
+        .Object(_) => "an object",
+        .Str(text) if text.byte_len() > SHOWN => "{Json.Str(text.substring(start: 0, end: min(SHOWN, text.char_len()))).to_str()}...",
+        _ => self.to_str(),
+    }
+}
+
+test "a pointer leads to a value" {
+    // The examples of RFC 6901.
+    let all = Json.parse("{{\"foo\": [\"bar\", \"baz\"], \"\": 0, \"a/b\": 1, \"m~n\": 8, \" \": 7, \"~1\": 9}}")?
+    for (pointer, value) in [
+        ("", all),
+        ("/foo", Json.List([.Str("bar"), .Str("baz")])),
+        ("/foo/0", .Str("bar")),
+        ("/", .Int(0)),
+        ("/a~1b", .Int(1)),
+        ("/m~0n", .Int(8)),
+        ("/ ", .Int(7)),
+        ("/~01", .Int(9)),
+    ] {
+        assert_eq(all.at(pointer), Ok(value))
+    }
+}
+
+test "a pointer to nothing says how far it got" {
+    let all = Json.parse("{{\"a\": {{\"b\": [1, 2]}}}}")?
+    for (pointer, why) in [
+        ("a", "a JSON pointer starts with /"),
+        ("/x", "the value has no field \"x\""),
+        ("/a/x", "/a has no field \"x\""),
+        ("/a/b/2", "/a/b has only 2 item(s)"),
+        ("/a/b/99999999999999999999", "/a/b is a list, with no field \"99999999999999999999\""),
+        ("/a/b/01", "/a/b is a list, with no field \"01\""),
+        ("/a/b/-", "/a/b is a list, with no field \"-\""),
+        ("/a/b/", "/a/b is a list, with no field \"\""),
+        ("/a/b/0/c", "/a/b/0 is 1, and holds nothing"),
+    ] {
+        assert_eq(all.at(pointer), Err("{pointer}: {why}"))
+    }
+}
+
+test "a value as what it is" {
+    assert_eq(Json.Bool(true).as_bool(), Ok(true))
+    assert_eq(Json.Int(-3).as_int(), Ok(-3))
+    assert_eq(Json.Int(3).as_float(), Ok(3.0))
+    assert_eq(Json.Float(2.5).as_float(), Ok(2.5))
+    assert_eq(Json.Str("a").as_str(), Ok("a"))
+    assert_eq(Json.List([.Null]).as_list(), Ok([Json.Null]))
+    let fields = Json.object([("a", .Int(1)), ("a", .Int(2))]).as_object()?
+    assert_eq(fields.iter().to_list(), [("a", Json.Int(2))])
+}
+
+test "a value as what it is not" {
+    let long = Json.Str("0123456789012345678901234567890123456789\"")
+    for (error, message) in [
+        (Json.Null.as_bool().map(fn(_) { nil }), "true or false, found null"),
+        (Json.Str("a\"").as_int().map(fn(_) { nil }), "a whole number that fits in an Int, found \"a\\\"\""),
+        (Json.Bool(false).as_float().map(fn(_) { nil }), "a number, found false"),
+        (Json.List([]).as_str().map(fn(_) { nil }), "a string, found a list"),
+        (Json.object([]).as_list().map(fn(_) { nil }), "a list, found an object"),
+        (long.as_object().map(fn(_) { nil }), "an object, found \"0123456789012345678901234567890123456789\"..."),
+    ] {
+        assert_eq(error, Err("expected {message}"))
+    }
+}
+
+test "a whole number may have a point or an exponent" {
+    for (text, n) in [("1.0", 1), ("-2.5e1", -25), ("1e3", 1000), ("-0", 0), ("9007199254740991.0", 9007199254740991)] {
+        assert_eq(Json.parse(text)?.as_int(), Ok(n))
+    }
+    for text in ["1.5", "9007199254740992.0", "9223372036854775808", "1e300", "-1e300"] {
+        assert(Json.parse(text)?.as_int() is Err(_), text)
+    }
+}
+
+test "objects are equal in any order" {
+    assert_eq(Json.object([("a", .Int(1)), ("b", .Null)]), Json.object([("b", .Null), ("a", .Int(1))]))
+    assert(Json.Int(1) != Json.Float(1.0), "1 is no Float")
+}

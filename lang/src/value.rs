@@ -23,10 +23,14 @@ pub fn clip(mut text: String, most: usize) -> String {
     text
 }
 
-/// How deep records and cases print and compare: a record can hold
-/// another of its type (a linked list), so they nest deeper than lists,
-/// which past 16 levels are likely to hold themselves.
+/// How deep records and cases print: a record can hold another of its type
+/// (a linked list), so they nest deeper than lists, which past 16 levels
+/// are likely to hold themselves.
 const MAX_RECORD_DEPTH: u32 = 100;
+
+/// How deep values compare, whatever they nest in: `lib/json` reads 64
+/// lists in each other, each one an enum's case and what it holds.
+const MAX_COMPARE_DEPTH: u32 = 200;
 
 /// How many values one comparison may look at: records can share parts,
 /// so a small one can stand for a very big tree.
@@ -732,25 +736,18 @@ impl Entries {
 
     /// Whether both have the same keys with the same values, in any
     /// order (the prelude's `Map.same`).
-    fn same<E>(
-        &self,
-        other: &Entries,
-        depth: u32,
-        lists: u32,
-        comparing: &mut Comparing<E>,
-    ) -> Result<bool, Stopped<E>> {
+    fn same<E>(&self, other: &Entries, depth: u32, comparing: &mut Comparing<E>) -> Result<bool, Stopped<E>> {
         if self.numbers().count() != other.numbers().count() {
             return Ok(false);
         }
         for i in self.numbers() {
-            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, comparing)? else {
+            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, comparing)? else {
                 return Ok(false);
             };
             if !equal_at(
                 &self.values.borrow()[i],
                 &other.values.borrow()[j],
                 depth,
-                lists,
                 comparing,
             )? {
                 return Ok(false);
@@ -766,14 +763,13 @@ impl Entries {
         key: &Value,
         hash: i64,
         depth: u32,
-        lists: u32,
         comparing: &mut Comparing<E>,
     ) -> Result<Option<usize>, Stopped<E>> {
         let table = self.table.borrow();
         let mut at = hash as usize & (table.len() - 1);
         while let Value::Int(number @ 1..) = table[at] {
             let i = number as usize - 1;
-            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
+            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, comparing)? {
                 return Ok(Some(i));
             }
             at = (at + 1) & (table.len() - 1);
@@ -925,16 +921,10 @@ pub fn equal<'a, E>(
     work: &'a mut usize,
     by_eq: &'a mut ByEq<'a, E>,
 ) -> Result<bool, Stopped<E>> {
-    equal_at(a, b, 0, 0, &mut Comparing { work, by_eq })
+    equal_at(a, b, 0, &mut Comparing { work, by_eq })
 }
 
-fn equal_at<E>(
-    a: &Value,
-    b: &Value,
-    depth: u32,
-    lists: u32,
-    comparing: &mut Comparing<E>,
-) -> Result<bool, Stopped<E>> {
+fn equal_at<E>(a: &Value, b: &Value, depth: u32, comparing: &mut Comparing<E>) -> Result<bool, Stopped<E>> {
     *comparing.work += 1;
     if *comparing.work > MAX_COMPARE {
         return Err(Stopped::TooMuch("these values are too big to compare"));
@@ -961,7 +951,7 @@ fn equal_at<E>(
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
-            if lists > 16 {
+            if depth > MAX_COMPARE_DEPTH {
                 return Err(Stopped::TooMuch("lists nested too deeply to compare"));
             }
             let (a, b) = (a.borrow(), b.borrow());
@@ -969,7 +959,7 @@ fn equal_at<E>(
                 return Ok(false);
             }
             for (a, b) in a.iter().zip(b.iter()) {
-                if !equal_at(a, b, depth + 1, lists + 1, comparing)? {
+                if !equal_at(a, b, depth + 1, comparing)? {
                     return Ok(false);
                 }
             }
@@ -983,20 +973,20 @@ fn equal_at<E>(
             let (Some(a), Some(b)) = (Entries::of(a), Entries::of(b)) else {
                 return (comparing.by_eq)(a, b, depth).map_err(Stopped::Eq);
             };
-            if lists > 16 || depth > MAX_RECORD_DEPTH {
+            if depth > MAX_COMPARE_DEPTH {
                 return Err(Stopped::TooMuch("maps nested too deeply to compare"));
             }
-            a.same(&b, depth + 1, lists + 1, comparing)?
+            a.same(&b, depth + 1, comparing)?
         }
         (Value::Record(a), Value::Record(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
-            if depth > MAX_RECORD_DEPTH {
+            if depth > MAX_COMPARE_DEPTH {
                 return Err(Stopped::TooMuch("records nested too deeply to compare"));
             }
             for ((_, a), (_, b)) in a.fields.iter().zip(b.fields.iter()) {
-                if !equal_at(a, b, depth + 1, lists, comparing)? {
+                if !equal_at(a, b, depth + 1, comparing)? {
                     return Ok(false);
                 }
             }
@@ -1006,11 +996,11 @@ fn equal_at<E>(
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
-            if depth > MAX_RECORD_DEPTH {
+            if depth > MAX_COMPARE_DEPTH {
                 return Err(Stopped::TooMuch("tuples nested too deeply to compare"));
             }
             for (a, b) in a.parts.iter().zip(b.parts.iter()) {
-                if !equal_at(a, b, depth + 1, lists, comparing)? {
+                if !equal_at(a, b, depth + 1, comparing)? {
                     return Ok(false);
                 }
             }
@@ -1022,12 +1012,12 @@ fn equal_at<E>(
             }
             match (x, y) {
                 (Some(x), Some(y)) => {
-                    if depth > MAX_RECORD_DEPTH {
+                    if depth > MAX_COMPARE_DEPTH {
                         return Err(Stopped::TooMuch("values nested too deeply to compare"));
                     }
                     // Named fields are the case's own, no deeper than it.
                     let inner = if x.named { depth } else { depth + 1 };
-                    equal_at(x.value(), y.value(), inner, lists, comparing)?
+                    equal_at(x.value(), y.value(), inner, comparing)?
                 }
                 _ => true,
             }
