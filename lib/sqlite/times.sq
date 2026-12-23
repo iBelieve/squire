@@ -1,0 +1,47 @@
+// The date and time as SQL has them, in UTC.
+use @/parser/Moment
+
+/// `n` in at least `width` digits.
+fn digits(n: Int, width: Int) -> Str {
+    var text = "{n}"
+    while text.byte_len() < width {
+        text = "0{text}"
+    }
+    text
+}
+
+/// The moment `now`, in seconds since 1970.
+pub fn Moment.text(self, now: Int) -> Str {
+    let days = (now - (now % 86400 + 86400) % 86400) / 86400
+    let second = now - days * 86400
+    let time = "{digits(n: second / 3600, width: 2)}:{digits(n: second / 60 % 60, width: 2)}:{digits(n: second % 60, width: 2)}"
+    if self == .Time {
+        return time
+    }
+    // Days since the first of March of the year 0. A year that starts in
+    // March has its leap day at the end.
+    let since = days + 719468
+    let era = since / 146097
+    let rest = since % 146097
+    let year = (rest - rest / 1460 + rest / 36524 - rest / 146096) / 365
+    let day = rest - (365 * year + year / 4 - year / 100)
+    let month = (5 * day + 2) / 153
+    let in_month = day - (153 * month + 2) / 5 + 1
+    let date = "{digits(n: year + era * 400 + if month >= 10 { 1 } else { 0 }, width: 4)}-" +
+        "{digits(n: if month >= 10 { month - 9 } else { month + 3 }, width: 2)}-{digits(n: in_month, width: 2)}"
+    if self == .Date { date } else { "{date} {time}" }
+}
+
+test "dates and times" {
+    for (now, text) in [
+        (0, "1970-01-01 00:00:00"),
+        (951827696, "2000-02-29 12:34:56"),
+        (1735689599, "2024-12-31 23:59:59"),
+        (4107542400, "2100-03-01 00:00:00"),
+        (-1, "1969-12-31 23:59:59"),
+    ] {
+        assert_eq(Moment.Both.text(now), text)
+    }
+    assert_eq(Moment.Date.text(951827696), "2000-02-29")
+    assert_eq(Moment.Time.text(951827696), "12:34:56")
+}
