@@ -138,6 +138,15 @@ fn is_machine(address: U32) -> Bool {
     first != 0 && first != 127 && first < 224
 }
 
+/// Whether `address` is one machine's, on this network or another.
+fn Stack.is_one(self, address: U32) -> Bool {
+    let is_for_all = match self.settings {
+        Some(settings) => settings.is_for_all(address),
+        None => false,
+    }
+    is_machine(address) && !is_for_all
+}
+
 fn Stack.take_arp(self, arp: Arp, now: Int) {
     if arp.hardware != 1 || arp.protocol != IS_IP || arp.sizes != 0x604 {
         return
@@ -171,7 +180,7 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
     }
     let settings = self.settings.ok_or("no address yet")?
     // Nobody is everyone: an answer would go to all of them.
-    if !is_mine || packet.target != settings.address || !is_machine(packet.source) || settings.is_for_all(packet.source) {
+    if !is_mine || packet.target != settings.address || !self.is_one(packet.source) {
         return Err("a packet for another machine")
     }
     match packet.protocol {
@@ -185,7 +194,8 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
 fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, now: Int) {
     match self.sockets.iter().find(fn(socket) { socket.port == datagram.target }) {
         Some(socket) => socket.keep(Received { address: packet.source, port: datagram.source, data: datagram.data })
-        None => if is_mine && is_machine(packet.source) {
+        // Nobody is everyone here too.
+        None => if is_mine && self.is_one(packet.source) {
             self.send(no_port(packet), now)
         }
     }
@@ -430,7 +440,9 @@ pub fn Stack.leave(self, connection: Connection, now: Int) {
     connection.leave(now)
     let left = self.connections.iter().filter(fn(other) { other.is_left && other.phase != .Over }).to_list()
     if left.len() > MAX_LEFT {
-        left[0].abort("too many connections are closing")
+        // One that only rests is done, and the others go by how long they had.
+        let first = left.iter().find(fn(other) { other.phase == .Resting })
+        first.unwrap_or(left.sort_by(fn(other) { other.ends_at })[0]).abort("too many connections are closing")
     }
 }
 

@@ -115,11 +115,15 @@ pub class Connection {
     /// Where the last of those started.
     var last_gap: Int,
 
-    // Whether the peer is there: when it was last heard, and since when a
-    // question is open and how often it was asked.
+    /// When `segments` was last asked for some.
+    var ran_at: Int,
+
+    // Whether the peer is there: when it was last heard, since when a
+    // question is open, how often it was asked, and when last.
     var heard_at: Int,
     var asked_at: Int,
     var asks: Int,
+    var last_asked_at: Int,
     var is_accepted: Bool,
 
     /// When to end it, once its caller left it or while it rests.
@@ -169,9 +173,11 @@ fn connection(ends: Ends, phase: Phase, start: U32, now: Int) -> Connection {
         owes_ack: false,
         repeats: 0,
         last_gap: 0,
+        ran_at: now,
         heard_at: now,
         asked_at: NEVER,
         asks: 0,
+        last_asked_at: now,
         is_accepted: phase == .Calling,
         ends_at: NEVER,
         is_left: false,
@@ -342,6 +348,7 @@ fn Connection.arrive_ack(self, segment: Segment, at: Int, now: Int) -> Bool {
         if self.window == 0 && segment.window > 0 {
             // What went out to ask for room was not taken.
             self.next = self.acked
+            self.small_end = self.acked
             self.resend_at = NEVER
         }
         self.window = segment.window
@@ -360,7 +367,11 @@ fn Connection.advance(self, acked: Int, now: Int) {
     self.outgoing.free(min(acked, self.outgoing.end))
     if let Some((end, sent_at)) = self.timed {
         if acked >= end {
-            self.patience.learn(now - sent_at)
+            // If nobody ran the stack for a while, the answer may have
+            // waited here for most of the time.
+            if now - self.ran_at <= SECOND {
+                self.patience.learn(now - sent_at)
+            }
             self.timed = None
         }
     }
@@ -406,14 +417,26 @@ fn Connection.is_closed(self) -> Bool {
 /// before that, because the other may ask again whether it knows.
 fn Connection.settle(self, now: Int) {
     if self.phase == .Open && self.has_ended && self.is_closed() {
-        self.phase = if self.closed_first { .Resting } else { .Over }
-        self.ends_at = now + REST
+        if self.closed_first {
+            self.phase = .Resting
+            self.ends_at = now + REST
+        } else {
+            self.end()
+        }
     }
 }
 
 fn Connection.fail(self, why: Str) {
     self.failure = Some(why)
+    self.end()
+}
+
+/// It is over. Its caller may keep it for long, so only what is left to read
+/// stays in memory.
+fn Connection.end(self) {
     self.phase = .Over
+    self.outgoing.empty()
+    self.incoming.shrink()
 }
 
 // What to send.
@@ -431,12 +454,12 @@ pub fn Connection.next_due(self) -> Int {
 }
 
 /// When the peer has not answered for too long. After a time when nobody
-/// asked, one question is not enough.
+/// asked, one question is not enough, and the last one needs time too.
 fn Connection.silent_at(self) -> Int {
     if self.asks < 2 {
         return NEVER
     }
-    self.asked_at + (if self.is_accepted { SILENCE } else { CALL_SILENCE })
+    max(self.asked_at + (if self.is_accepted { SILENCE } else { CALL_SILENCE }), self.last_asked_at + SECOND)
 }
 
 /// When to ask whether the peer is there. Not while data is under way:
@@ -445,12 +468,14 @@ fn Connection.next_ask(self) -> Int {
     if self.phase != .Open || self.top > self.acked {
         return NEVER
     }
-    self.heard_at + (self.asks + 1) * (if self.is_accepted { QUIET } else { CALL_QUIET })
+    let since = if self.asks == 0 { self.heard_at } else { self.last_asked_at }
+    since + (if self.is_accepted { QUIET } else { CALL_QUIET })
 }
 
 /// The segments to send now, at most about `most`.
 pub fn Connection.segments(self, most: Int, now: Int) -> List<Segment> {
     self.look_at_clock(now)
+    self.ran_at = now
     var out: List<Segment> = []
     if let Some(segment) = self.urgent {
         self.urgent = None
@@ -493,7 +518,7 @@ fn Connection.look_at_clock(self, now: Int) {
     }
     if now >= self.ends_at {
         if self.phase == .Resting {
-            self.phase = .Over
+            self.end()
         } else {
             self.abort("the peer did not close the connection")
         }
@@ -517,6 +542,7 @@ fn Connection.look_at_clock(self, now: Int) {
 fn Connection.ask(self, now: Int) {
     self.asked_at = min(self.asked_at, now)
     self.asks += 1
+    self.last_asked_at = now
 }
 
 /// No answer came in time.
@@ -593,12 +619,15 @@ fn Connection.note_sent(self, end: Int, now: Int) {
 
 /// The first segment that is not acknowledged, again.
 fn Connection.first_again(self, now: Int) -> Segment {
-    let left = self.outgoing.end - self.acked
+    // What was not sent yet waits for its turn, but for FIN.
+    let left = min(self.outgoing.end, self.top) - self.acked
     let size = min(max(left, 0), self.flight.mss)
     // How long the answer takes says nothing now: to which of the two is it?
     self.timed = None
     self.resend_at = now + self.patience.wait()
-    self.data_segment(at: self.acked, size)
+    let segment = self.data_segment(at: self.acked, size)
+    self.note_sent(end: self.acked + segment.len(), now)
+    segment
 }
 
 /// The segment with `size` bytes from `at`, and FIN if nothing comes after
@@ -624,7 +653,7 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
     }
     let size = self.size_to_send(left)
     if size < 0 {
-        if self.top == self.acked && self.resend_at == NEVER {
+        if self.resend_at == NEVER {
             // The peer may have told of its room, and that got lost.
             self.resend_at = now + self.patience.wait()
         }
@@ -710,17 +739,21 @@ pub fn Connection.receive(self, max_len: Int) -> Result<Option<Bytes>, Str> {
         return Ok(if self.phase == .Over { None } else { Some(bytes(0)) })
     }
     let data = self.incoming.take(max_len)
+    if self.phase == .Over && self.incoming.ready() == 0 {
+        self.incoming.shrink()
+    }
     if self.incoming.limit() - self.edge >= MORE_ROOM {
         self.owes_ack = true
     }
     Ok(Some(data))
 }
 
-/// Send nothing after what was queued.
+/// Send nothing after what was queued. If that is nothing, there is no need
+/// for a connection that is not set up yet.
 pub fn Connection.close(self) {
     self.is_closing = true
-    if self.phase == .Calling {
-        self.phase = .Over
+    if self.phase == .Calling && self.outgoing.end == 1 {
+        self.end()
     }
 }
 

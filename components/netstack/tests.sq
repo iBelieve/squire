@@ -5,7 +5,7 @@ use @/dhcp/Settings
 use @/stack/{BACKLOG, MAX_ACCEPTED, MAX_SOCKETS, Received, Stack}
 use @/tcp/{BUFFER, Connection}
 use @/time/{MILLISECOND, NEVER, SECOND}
-use @/wire/{ACK, FIN, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
+use @/wire/{ACK, Datagram as Asked, FIN, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
 
 /// The addresses of the two.
 const A = u32(0x0a00_0001)
@@ -509,4 +509,155 @@ test "what is not for it is dropped" {
     ] {
         assert_eq(stack.take(framed(0x800, source: bytes(6), target: stack.mac, data: packet.to_bytes(1)), 0), Err(why))
     }
+}
+
+/// What the other side of `connection` says next, which has `flags` and takes
+/// `window` more bytes, once it has all before `acked`.
+fn reply(connection: Connection, acked: Int, window: Int) -> Segment {
+    Segment {
+        source: connection.remote_port,
+        target: connection.local_port,
+        seq: connection.their_start.wrapping_add(1),
+        ack: connection.start.wrapping_add(u32(acked)),
+        flags: ACK,
+        window,
+        data: bytes(0),
+    }
+}
+
+test "a window that opens again lets a few bytes go" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let at = ours.acked
+    ours.arrive(reply(ours, acked: at, window: 0), net.now)
+    let _ = ours.send(text(500))?
+    assert_eq(ours.segments(most: 10, now: net.now), [])
+    // It asks with one byte, which the peer does not take.
+    let asks = ours.next_due()
+    assert_eq(ours.segments(most: 10, now: asks).iter().map(fn(one) { one.data.len() }).to_list(), [1])
+    ours.arrive(reply(ours, acked: at, window: 0), asks)
+    ours.arrive(reply(ours, acked: at, window: 60_000), asks)
+    assert_eq(ours.segments(most: 10, now: asks).iter().map(fn(one) { one.data.len() }).to_list(), [500])
+}
+
+test "a window that opens a little is no reason to wait forever" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let at = ours.acked
+    ours.arrive(reply(ours, acked: at, window: 0), net.now)
+    let _ = ours.send(text(5000))?
+    let _ = ours.segments(most: 10, now: net.now)
+    let asks = ours.next_due()
+    let _ = ours.segments(most: 10, now: asks)
+    ours.arrive(reply(ours, acked: at, window: 100), asks)
+    assert_eq(ours.segments(most: 10, now: asks), [])
+    assert(ours.next_due() < asks + 5 * SECOND, "it does not ask again")
+}
+
+test "what goes again has nothing new in it" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let at = ours.acked
+    let _ = ours.send(text(100))?
+    assert_eq(ours.segments(most: 10, now: net.now).len(), 1)
+    // These wait, since the others did not fill a segment.
+    let _ = ours.send(text(1000))?
+    for _ in 0..3 { ours.arrive(reply(ours, acked: at, window: ours.window), net.now) }
+    let again = ours.segments(most: 1, now: net.now)
+    assert_eq((again.len(), again[0].data.len(), ours.top), (1, 100, at + 100))
+}
+
+test "bytes sent before the peer answers go out, though it closes" {
+    let net = net()
+    let listener = net.b.listen(7)?
+    let ours = net.a.connect(B, 7, net.now)?
+    assert_eq(ours.send(bytes("early"))?, 5)
+    net.a.leave(ours, net.now)
+    var theirs: Option<Connection> = None
+    net.until(fn() { theirs = net.b.accept(listener); theirs is Some(_) })?
+    net.pass(SECOND)
+    let end = theirs.ok_or("nobody called")?
+    assert_eq((end.receive(9), end.receive(9)), (Ok(Some(bytes("early"))), Ok(None)))
+}
+
+test "a pause between calls does not count as a slow network" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let before = ours.patience.wait()
+    let _ = ours.send(bytes("x"))?
+    let _ = ours.segments(most: 10, now: net.now)
+    ours.arrive(reply(ours, acked: ours.top, window: ours.window), net.now + 60 * SECOND)
+    assert_eq((ours.acked, ours.patience.wait()), (ours.top, before))
+}
+
+test "the last question gets time for an answer" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let at = ours.acked
+    ours.arrive(reply(ours, acked: at, window: 0), net.now)
+    let _ = ours.send(text(500))?
+    var now = net.now
+    // The peer takes nothing for so long that the questions are far apart.
+    for _ in 0..12 {
+        now = max(now, ours.next_due())
+        let _ = ours.segments(most: 10, now)
+        ours.arrive(reply(ours, acked: at, window: 0), now)
+    }
+    // One gets lost, and then the next is answered.
+    for _ in 0..2 {
+        now = max(now + 1, ours.next_due())
+        let _ = ours.segments(most: 10, now)
+    }
+    let _ = ours.segments(most: 10, now: now + 100 * MILLISECOND)
+    assert_eq(ours.established(), Ok(true))
+}
+
+test "after a long pause, it asks once whether the peer is there" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let now = net.now + 3600 * SECOND
+    var count = 0
+    for _ in 0..50 { count += ours.segments(most: 10, now).len() }
+    assert_eq(count, 1)
+}
+
+test "a connection that is over keeps no memory but for what is left to read" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let _ = ours.send(text(3000))?
+    net.pass(SECOND)
+    theirs.abort("a test")
+    assert_eq((theirs.outgoing.ring.bytes.len(), theirs.incoming.ring.bytes.len()), (0, 3000))
+    assert_eq(theirs.receive(1000), Ok(Some(text(3000)[0..1000])))
+    assert_eq(theirs.receive(9000), Ok(Some(text(3000)[1000..3000])))
+    assert_eq(theirs.incoming.ring.bytes.len(), 0)
+    assert_eq((theirs.receive(1), theirs.send(bytes("x"))), (Err("a test"), Err("a test")))
+}
+
+test "many short connections do not end one that still sends" {
+    let net = net()
+    let (long, end) = net.connect()?
+    let listener = net.b.listen(7)?
+    for _ in 0..16 {
+        let one = net.a.connect(B, 7, net.now)?
+        var theirs: Option<Connection> = None
+        net.until(fn() { theirs = net.b.accept(listener); theirs is Some(_) })?
+        net.a.leave(one, net.now)
+        net.pass(100 * MILLISECOND)
+        net.b.leave(theirs.ok_or("nobody called")?, net.now)
+        net.pass(100 * MILLISECOND)
+        assert_eq(one.phase, .Resting)
+    }
+    let data = text(30_000)
+    let _ = long.send(data)?
+    net.a.leave(long, net.now)
+    net.pass(SECOND)
+    assert(end.receive(BUFFER)? == Some(data), "the last bytes did not come")
+}
+
+test "a datagram as if from everyone gets no answer" {
+    let net = net()
+    let all = Asked { source: 5, target: 9, data: bytes("x") }.packet(source: 0x0a00_00ff, target: B)
+    let _ = net.b.take(framed(0x800, source: net.a.mac, target: net.b.mac, data: all.to_bytes(1)), net.now)
+    assert_eq(net.b.take_frames(), [])
 }

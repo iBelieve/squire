@@ -6,6 +6,10 @@ use @/time/{NEVER, SECOND}
 const KNOWN_FOR = 60 * SECOND
 const MAX_KNOWN = 64
 
+/// How long before that ends to ask again, if the address is still in use:
+/// so its packets need not wait for the answer.
+const EARLY = 15 * SECOND
+
 /// How often to ask for an address before its packets are dropped, and how
 /// long to wait for each answer.
 const TRIES = 3
@@ -13,7 +17,7 @@ const WAIT = SECOND
 
 /// The most addresses to ask for at once, and packets to keep for each.
 const MAX_ASKED = 16
-const MAX_HELD = 8
+const MAX_HELD = 16
 
 record Known { mac: Bytes, until: Int }
 
@@ -46,7 +50,19 @@ pub fn Neighbors.new() -> Neighbors {
 /// The hardware address of `address`, if it is known.
 pub fn Neighbors.find(self, address: U32, now: Int) -> Option<Bytes> {
     let known = self.known.get(address)?
-    if now < known.until { Some(known.mac) } else { None }
+    if now >= known.until {
+        return None
+    }
+    if now >= known.until - EARLY && !self.questions.iter().any(fn(question) { question.address == address }) {
+        self.ask(Question { address, held: [], tries: 0, next: now })
+    }
+    Some(known.mac)
+}
+
+fn Neighbors.ask(self, question: Question) {
+    if self.questions.len() < MAX_ASKED {
+        self.questions.push(question)
+    }
 }
 
 /// Keep `packet` until it is known where `address` is.
@@ -57,9 +73,7 @@ pub fn Neighbors.hold(self, address: U32, own packet: Bytes, now: Int) {
             return
         }
     }
-    if self.questions.len() < MAX_ASKED {
-        self.questions.push(Question { address, held: [packet], tries: 0, next: now })
-    }
+    self.ask(Question { address, held: [packet], tries: 0, next: now })
 }
 
 /// The addresses to ask for now.
@@ -161,4 +175,15 @@ test "a flood fills only so much" {
     assert_eq(neighbors.learn(7, bytes(6), now: 0, is_wanted: false).len(), MAX_HELD)
     neighbors.clear()
     assert_eq((neighbors.known.len(), neighbors.questions.len()), (0, 0))
+}
+
+test "an address in use is asked for again before it is forgotten" {
+    let neighbors = Neighbors()
+    let mac = bytes("abcdef")
+    let _ = neighbors.learn(5, mac, now: 0, is_wanted: true)
+    assert_eq((neighbors.find(5, now: 40 * SECOND), neighbors.due(40 * SECOND)), (Some(mac), []))
+    for _ in 0..3 { assert_eq(neighbors.find(5, now: 50 * SECOND), Some(mac)) }
+    assert_eq(neighbors.due(50 * SECOND), [u32(5)])
+    assert_eq(neighbors.learn(5, mac, now: 51 * SECOND, is_wanted: false), [])
+    assert_eq(neighbors.find(5, now: 100 * SECOND), Some(mac))
 }

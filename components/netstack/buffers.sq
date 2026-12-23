@@ -10,6 +10,9 @@ class Ring { var bytes: Bytes }
 fn Ring.write(self, place: Int, data: Bytes)
     requires place >= 0 && data.len() <= self.bytes.len()
 {
+    if data.len() == 0 {
+        return
+    }
     let at = place % self.bytes.len()
     let first = min(data.len(), self.bytes.len() - at)
     if first == data.len() {
@@ -75,6 +78,14 @@ pub fn Outgoing.free(self, place: Int)
     self.first = max(self.first, place)
 }
 
+/// Nothing more is sent: give the memory back.
+pub fn Outgoing.empty(self)
+    ensures self.room() == 0
+{
+    self.first = self.end
+    self.ring.bytes = bytes(0)
+}
+
 /// Some of the bytes: from one place up to another.
 pub record Span { from: Int, to: Int } where from < to
 
@@ -96,6 +107,16 @@ pub fn Incoming.new(size: Int) -> Incoming
     requires size > 0
 {
     Incoming { ring: Ring { bytes: bytes(size) }, first: 1, end: 1, spans: [] }
+}
+
+/// Nothing more comes: keep only the memory for what is there to read.
+pub fn Incoming.shrink(self)
+    ensures self.limit() == self.end
+{
+    let left = self.ring.read(place: self.first, len: self.end - self.first)
+    self.ring.bytes = bytes(left.len())
+    self.ring.write(self.first, left)
+    self.spans = []
 }
 
 /// The end of the room there is.
