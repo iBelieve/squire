@@ -561,7 +561,7 @@ fn sorted(own entries: List<Entry>, terms: List<Term>) -> List<Entry> {
             var a = start
             var b = middle
             while a < middle || b < end {
-                if b == end || a < middle && order_of(all[a], all[b], terms) <= 0 {
+                if b == end || a < middle && order_of(a: all[a], b: all[b], terms) <= 0 {
                     merged.push(all[a])
                     a += 1
                 } else {
@@ -578,7 +578,7 @@ fn sorted(own entries: List<Entry>, terms: List<Term>) -> List<Entry> {
 }
 
 /// Less than 0 if `a` comes before `b`, 0 if either can, or else more.
-fn order_of(a: Entry, b: Entry, terms: List<Term>) -> Int symmetric(a, b) {
+fn order_of(a: Entry, b: Entry, terms: List<Term>) -> Int {
     for (i, term) in terms.iter().enumerate() {
         let (x, y) = (a.keys[i], b.keys[i])
         if x.is_null() != y.is_null() {

@@ -115,7 +115,7 @@ impl Defs {
 
     /// The code of the global function `name`: its own, or the default that
     /// its type's impl of `owner` left it.
-    fn get(&self, name: &str, owner: Option<&Rc<str>>) -> Option<&Rc<FnDef>> {
+    pub fn get(&self, name: &str, owner: Option<&Rc<str>>) -> Option<&Rc<FnDef>> {
         let default = || {
             let (_, method) = name.split_once('.')?;
             self.defaults.get(&*format!("{}.{method}", owner?))
@@ -363,7 +363,7 @@ impl Types<'_> {
 }
 
 /// `ty` with `args` for its type parameters.
-fn filled(ty: &Ty, args: &[Ty]) -> Ty {
+pub(crate) fn filled(ty: &Ty, args: &[Ty]) -> Ty {
     let all = |tys: &[Ty]| -> Vec<Ty> { tys.iter().map(|ty| filled(ty, args)).collect() };
     match ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Param(*i)),
@@ -409,6 +409,24 @@ impl<'a> Pass<'a> {
         self.ask(name, None);
         self.settle();
         self.summaries[name].purity()
+    }
+
+    /// Whether the global function `name` does nothing outside its arguments,
+    /// which it can change, and calls no function they hold.
+    pub fn stays_inside(&mut self, name: &Rc<str>) -> bool {
+        self.ask(name, None);
+        self.settle();
+        let does = &self.summaries[name];
+        let inside = |seen: &Seen| matches!(seen, Seen::Param(_) | Seen::Within(_));
+        does.does.is_none() && does.calls.is_empty() && does.changes.keys().all(inside)
+    }
+
+    /// Whether the method `name` can change its object, or something in it.
+    pub fn changes_self(&mut self, name: &Rc<str>) -> bool {
+        self.ask(name, None);
+        self.settle();
+        let changes = &self.summaries[name].changes;
+        changes.contains_key(&Seen::Param(0)) || changes.contains_key(&Seen::Within(0))
     }
 
     /// Fail unless `expr` is pure, with where and why. `names` are the names

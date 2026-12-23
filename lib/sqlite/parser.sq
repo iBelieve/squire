@@ -280,7 +280,7 @@ pub fn Parser.qualified(self) -> Result<(Str, Str), Str> {
 }
 
 /// `name`, if `database` is main, the only one there is.
-pub fn in_main(database: Str, name: Str) -> Result<Str, Str> symmetric(database, name) {
+pub fn in_main(database: Str, name: Str) -> Result<Str, Str> {
     if same_name(database, "main") { Ok(name) } else { Err("no such database: {database}") }
 }
 
