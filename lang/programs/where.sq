@@ -16,12 +16,12 @@ fn number(x: U16) -> Result<Port, Str> {
 }
 fn same<T: Eq + Hash>(a: T, b: T) -> Bool { a == b && a.hash() == b.hash() }
 
-let web: Port = 80
+const web: Port = 80
 print(listen(web), listen(443), after(web), either(true, web), either(false, web))
 print(one_of(0, port: web, plain: 1), one_of(1, port: web, plain: 1), one_of(2, port: web, plain: 1))
 print(web + 1, web == 80, 80 == web, web != 0, web < 81, -Percent(3), !web, web << 2)
 print(web.is_low(), web, "{web}", str(web), u32(web), min(web, 3))
-let zero: U16 = 0
+const zero: U16 = 0
 print(Port.from(zero), Port.from(5), number(8080), number(zero))
 let all: List<Port> = [1, 2, Port(3)]
 print(all, all.iter().map(fn(p) { int(p) }).sum(), all.contains(2))
@@ -30,11 +30,11 @@ names[web] = "web"
 names.insert(443, "tls")
 print(names[80], names.get(443), same(a: web, b: 80), Some(web) == Some(80))
 print(match web { 80 => "web", 443 => "tls", _ => "?" })
-let slug: Slug = "a-b"
+const slug: Slug = "a-b"
 print(slug, slug + "!", slug.byte_len(), slug.starts_with("a"))
 for c in slug { print(c) }
-let half: Ratio = 0.5
-let vowel: Vowel = 'e'
+const half: Ratio = 0.5
+const vowel: Vowel = 'e'
 print(half * 3.0, vowel, u32(vowel))
 var level: Percent = 5
 level = Percent(level * 2)
@@ -44,7 +44,7 @@ print(level, Percent.from(level + 51))
 // A record's, checked however it is made.
 record Span { lo: Int, hi: Int = 10 }
     where lo <= hi && self.hi < 1000
-let span = Span { lo: 1 }
+const span = Span { lo: 1 }
 print(span, Span { lo: 3, ..span }, Span { lo: 3, hi: 3 })
 record Pair<T> { a: T, b: T, n: Int } where n > 0
 print(Pair { a: "x", b: "y", n: 1 }, Pair { a: web, b: 3, n: 1 }.a + 1)
@@ -146,7 +146,7 @@ fn use_it() {
 use_it()
 ---
 type Port = U16 where self != 0
-let zero: U16 = 0
+const zero: U16 = 0
 print(Port(zero))
 ---
 type Slug = Str where self.char_len() > 0

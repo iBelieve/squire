@@ -51,9 +51,10 @@
 //! that comes along with it (`Buffer`, with a device whose queues take
 //! them). Each function must be as the interface has it, with the names
 //! calls give; the interface's defaults are its own. It can leave
-//! some out, and calling one of those fails the test. Its `let`s and
-//! `var`s are the file's, for tests to set and look at, and start anew for
-//! each test, before the file's own `let`s, which can call the fake. A
+//! some out, and calling one of those fails the test. Its `const`s, `let`s
+//! and `var`s are the file's, for tests to set and look at, and start anew
+//! for each test, before the file's own `let`s, which can call the fake. So
+//! what they start as can use the file's `const`s, but none of its `let`s. A
 //! function the interface does not have (`fn answer`) is a helper for the
 //! tests, `Clock.answer(...)`. An async function's fake lets other tasks run
 //! before it starts, as a call to another component does.
@@ -139,9 +140,12 @@ pub struct Failure {
 }
 
 /// The statements of `file` that set its globals.
+/// The consts come first: they have their values before any code runs.
 pub(crate) fn lets(file: &Block) -> Vec<&Stmt> {
     let is_let = |s: &&Stmt| matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..));
-    file.stmts.iter().filter(is_let).collect()
+    let mut lets: Vec<&Stmt> = file.stmts.iter().filter(is_let).collect();
+    lets.sort_by_key(|s| !s.comptime);
+    lets
 }
 
 /// If `message` is the error of reading a global in `unset`, why that is
@@ -162,6 +166,12 @@ impl Suite {
         let checked = source
             .check(&mut checker, None, false)
             .map_err(|refusal| source.locate(refusal.message()))?;
+        crate::comptime::build(
+            &mut checker,
+            &[&prelude.block, &checked.block],
+            Some(source.embed()),
+        )
+        .map_err(|e| source.locate(format!("type error: {e}")))?;
         Ok(Suite::new(source, checker, vec![prelude.block, checked.block]))
     }
 
@@ -212,6 +222,11 @@ impl Suite {
             })
             .collect();
         tests.sort_by_key(|&i| file.stmts[i].pos.line);
+        // What the constants run counts as tested: it runs at each build.
+        let taken: Rc<Taken> = Rc::default();
+        let all: Vec<&Block> = blocks.iter().collect();
+        // It worked as the file was checked.
+        let _ = crate::comptime::run(&all, Some(source.embed()), Some(taken.clone()));
         Suite {
             source: source.clone(),
             checker,
@@ -220,7 +235,7 @@ impl Suite {
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
-            taken: Rc::default(),
+            taken,
         }
     }
 
@@ -287,6 +302,7 @@ impl Suite {
     /// called one.
     fn with_host(&self) -> (Interp, Rc<Cell<bool>>) {
         let mut interp = Interp::default();
+        interp.set_constants(self.checker.built.clone());
         let missing = Rc::new(Cell::new(false));
         let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
         let host: Rc<dyn Host> = {

@@ -35,7 +35,7 @@ all.set_le(52, int(-5))
 print(all)
 print(all.u16_be(2), all.u16_le(4), all.u32_be(6), all.u32_le(10), all.u64_be(14), all.u64_le(22), all.u64_be(44), all.u64_le(52))
 print(b.len(), b.hex(), str(b), [bytes(b)], "{b}")
-let header = bytes([u8(0x12), 0x34, 0x00, 0x35, 0x00, 0x1c, 0xab, 0xcd])
+const header = bytes([u8(0x12), 0x34, 0x00, 0x35, 0x00, 0x1c, 0xab, 0xcd])
 print("ports", header.u16_be(0), header.u16_be(2), "length", header.u16_be(4), "checksum", header.u16_be(6).hex())
 ---
 // Adding Bytes to the end of others, which grow.
@@ -70,6 +70,14 @@ print(small)
 var few = bytes(3)
 few.set_le(4, u8(1))
 print(few)
+---
+// The first byte off; the string they came from stays.
+let text = "héllo"
+var rest = bytes(text)
+print(rest.pop_first(), rest, rest.len(), text)
+rest.push(33)
+print(rest.pop_first(), rest.pop_first(), rest.utf8())
+print(bytes(0).pop_first())
 ---
 print(bytes(0).pop())
 ---

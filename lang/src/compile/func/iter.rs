@@ -204,23 +204,31 @@ impl FnGen {
                 out.push(Binding::Iter(self.iter_of(c, arg)?));
                 continue;
             }
+            let mut function = None;
             match &arg.node {
                 Expr::Fn(def) => {
                     out.push(self.closure_arg(c, arg, def)?);
                     continue;
                 }
-                Expr::Var(name) => {
-                    if let Some(binding @ Binding::Closure(_)) = self.lookup(name) {
+                Expr::Var(name) => match self.lookup(name) {
+                    Some(binding @ (Binding::Closure(_) | Binding::Function(..))) => {
                         out.push(binding);
                         continue;
                     }
-                }
+                    None if c.fns.contains_key(name) && !c.globals.contains_key(name) => {
+                        function = Some(name.clone());
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
             self.take(c, arg)?;
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
-            out.push(Binding::Local(local));
+            out.push(match function {
+                Some(name) => Binding::Function(name, local),
+                None => Binding::Local(local),
+            });
         }
         Ok(out)
     }
@@ -701,7 +709,7 @@ struct Source {
 
 /// Whether `name` is the prelude's own function: a program may define its
 /// own.
-fn in_prelude(c: &Compiler, name: &str) -> bool {
+pub(super) fn in_prelude(c: &Compiler, name: &str) -> bool {
     c.fns
         .get(name)
         .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))

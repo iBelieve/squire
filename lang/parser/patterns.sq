@@ -123,6 +123,7 @@ pub fn Checker.pattern(self, pattern: Pattern, ty: Ty) -> Result<Nil, Str> {
         .Char(c) => self.literal_pattern(ty, is_a: self.literal(.Char(c)), quoted_char(c)),
         .Str(s) => self.literal_pattern(ty, is_a: .Str, quoted(s)),
         .Bool(b) => self.literal_pattern(ty, is_a: .Bool, "{b}"),
+        .Const(name) => self.check_const(name, ty),
         .Range { chars, start, end, .. } => {
             for last in [start, end] {
                 if let Some(n) = last {

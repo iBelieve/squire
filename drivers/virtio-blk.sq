@@ -21,17 +21,17 @@ use squire:virtio/Device for "virtio:blk"
 use squire:virtio/Dma
 
 // Feature bits (virtio 1.2, 5.2.3).
-let HAS_READ_ONLY = u64(1) << 5
-let HAS_FLUSH = u64(1) << 9
+const HAS_READ_ONLY = u64(1) << 5
+const HAS_FLUSH = u64(1) << 9
 
 // The size of its one queue: a request takes three descriptors.
-let QUEUE_SIZE = u16(8)
+const QUEUE_SIZE = u16(8)
 
-let SECTOR = 512
+const SECTOR = 512
 
 // The most sectors one call reads or writes: 64 KiB, the most a DMA buffer
 // holds.
-let MAX_SECTORS = 128
+const MAX_SECTORS = 128
 
 // What a request starts with: its type, 4 reserved bytes, and the sector.
 record Header le {
@@ -40,9 +40,9 @@ record Header le {
 }
 
 // Request types.
-let READ = 0
-let WRITE = 1
-let FLUSH = 4
+const READ = 0
+const WRITE = 1
+const FLUSH = 4
 
 resource Disk {
     queue: Queue,
@@ -232,15 +232,14 @@ fake Device {
         let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(Header.size()))
         let at = int(head.u64_le(8)) * SECTOR
         let kind = int(head.u32_le(0))
-        if kind == READ {
-            buffers[1].write(u32(0), stored[at..at + size])
-        } else if kind == WRITE {
-            let data = buffers[1].bytes[0..size]
-            stored = stored[0..at] + data + stored[at + size..stored.len()]
-        } else if kind == FLUSH {
-            flushes += 1
-        } else {
-            return 2
+        match kind {
+            READ => buffers[1].write(u32(0), stored[at..at + size]),
+            WRITE => {
+                let data = buffers[1].bytes[0..size]
+                stored = stored[0..at] + data + stored[at + size..stored.len()]
+            }
+            FLUSH => { flushes += 1 }
+            _ => return 2,
         }
         0
     }

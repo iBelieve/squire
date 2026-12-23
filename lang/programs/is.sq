@@ -16,11 +16,11 @@ fn show(t: Token) -> Str {
 }
 print(show(.Name("fake")), show(.Name("x")), show(.Dots), show(.End))
 print(show(.Op { sign: '+', tight: true }), show(.Op { sign: '*', tight: true }), show(.Num(1)))
-let p = Point { x: 1, y: 2 }
+const p = Point { x: 1, y: 2 }
 print(p is Point { x: 1, .. }, p is Point { x: _, y: 3.. }, !(p is Point { x: 1, .. }))
 print((p.x, p.y) is (1, 2), (p.x, "a") is (_, "b"), 'q' is 'a'..='f', [1, 2].get(5) is None)
 // It binds as a comparison does.
-let n = 4
+const n = 4
 print(n + 1 is 5, n is 0..4 || n is 4, n > 3 && n is ..5, n & 1 is 0, n is 4 | 8 && false)
 print("{n is 4} {Some(n) is Some(5..)}")
 var left = 3
@@ -29,7 +29,7 @@ print(left)
 print([1, 5, 9].iter().filter(fn(n) { n is 1 | 9 }).to_list())
 print(match n { n if n is 5.. => "high", _ => "low" })
 // It is a name anywhere else.
-let is = 3
+const is = 3
 print(is, is is 3, is is
     4)
 record Named { name: Str }

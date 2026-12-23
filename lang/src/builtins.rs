@@ -63,7 +63,15 @@ pub fn owns(name: &str, i: usize) -> bool {
 pub fn changes(name: &str) -> bool {
     matches!(
         name,
-        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+        "push"
+            | "insert"
+            | "pop"
+            | "pop_first"
+            | "push_str"
+            | "push_bytes"
+            | "set_be"
+            | "set_le"
+            | "set_bytes"
     )
 }
 
@@ -89,6 +97,13 @@ impl Builtin {
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
+}
+
+/// Whether nothing else can be called `name`: it is a built-in's, and not a
+/// method that only a `U8x16` or a `Mask16` has (`only_on` in
+/// `lang/parser/builtins.sq`).
+pub fn is_taken(name: &str) -> bool {
+    find(name).is_some() && !["equals", "less_than", "any_set", "before_first"].contains(&name)
 }
 
 /// Whether the built-in `name` is one only the prelude calls.
@@ -389,6 +404,34 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "pop_first",
+        // As insert, it charges for the items it moves.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        compile: compiled::pop_first,
+        doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
+        run: |interp, args| match &args[0] {
+            Value::List(items) => {
+                items.changeable()?;
+                if items.borrow().is_empty() {
+                    return Err("the list is empty".into());
+                }
+                interp.charge_builtin(items.borrow().len())?;
+                Ok(items.change().remove(0))
+            }
+            Value::Bytes(bytes) => {
+                if bytes.borrow().is_empty() {
+                    return Err("the Bytes are empty".into());
+                }
+                interp.charge_builtin(bytes.borrow().len())?;
+                let byte = Rc::make_mut(&mut bytes.borrow_mut()).remove(0);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
         name: "list",
         walks: true,
         method: false,
@@ -607,6 +650,39 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match args.first() {
             Some(note) => Err(note.display()),
             None => Err("not written yet".into()),
+        },
+    },
+    Builtin {
+        name: "embed_bytes",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",
+        run: |interp, args| {
+            let bytes = interp.embedded(&args[0].display())?;
+            Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
+                std::rc::Rc::new(bytes),
+            ))))
+        },
+    },
+    Builtin {
+        name: "embed_text",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::embedded,
+        doc: "embed_text(path: Str) -> Str   in a const: the text of a file beside this one (UTF-8), read as the program is built",
+        run: |interp, args| {
+            let path = args[0].display();
+            let bytes = interp.embedded(&path)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Value::Str(text.into())),
+                Err(e) => Err(format!(
+                    "{path} is not UTF-8 text (at byte {}): embed_bytes reads any file",
+                    e.utf8_error().valid_up_to()
+                )),
+            }
         },
     },
     Builtin {
@@ -981,6 +1057,67 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::Nil)
         },
     },
+    Builtin {
+        name: "u8x16_at",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::u8x16_at,
+        doc: "s.u8x16_at(i) -> U8x16   the 16 bytes from byte i on of s, a string or Bytes",
+        run: |_, args| {
+            let sixteen = |bytes: &[u8]| {
+                let at = place(bytes, &args[1], 16)?;
+                Ok(Value::U8x16(Rc::new(bytes[at].try_into().expect("16 bytes"))))
+            };
+            match &args[0] {
+                Value::Str(s) => sixteen(s.as_bytes()),
+                Value::Bytes(bytes) => sixteen(&bytes.borrow()),
+                _ => Err("bad argument".into()),
+            }
+        },
+    },
+    Builtin {
+        name: "equals",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::equals,
+        doc: "v.equals(b) -> Mask16   which of the 16 bytes v are the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte == than),
+    },
+    Builtin {
+        name: "less_than",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::less_than,
+        doc: "v.less_than(b) -> Mask16   which of the 16 bytes v are less than the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte < than),
+    },
+    Builtin {
+        name: "any_set",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::any_set,
+        doc: "m.any_set() -> Bool   whether the Mask16 m holds for any byte",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Bool(*bits != 0)),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "before_first",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::before_first,
+        doc: "m.before_first() -> Int   how many bytes come before the first that the Mask16 m holds for: 16 if there is none",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Int(bits.trailing_zeros().into())),
+            _ => Err("bad argument".into()),
+        },
+    },
 ];
 /// The first Float above every Int.
 const TWO_TO_63: f64 = 9223372036854775808.0;
@@ -1051,6 +1188,15 @@ fn place(bytes: &[u8], at: &Value, size: usize) -> Result<std::ops::Range<usize>
             bytes.len()
         )),
     }
+}
+
+/// For which of 16 bytes `holds` says so, given each and the byte to compare it with.
+fn mask(args: &[Value], holds: fn(u8, u8) -> bool) -> Result<Value, String> {
+    let (Value::U8x16(bytes), Value::Sized(Width::U8, than)) = (&args[0], &args[1]) else {
+        return Err("bad arguments".into());
+    };
+    let set = |(i, byte): (usize, &u8)| u16::from(holds(*byte, *than as u8)) << i;
+    Ok(Value::Mask16(bytes.iter().enumerate().map(set).sum()))
 }
 
 /// Read a `width` out of Bytes: big-endian or little-endian.

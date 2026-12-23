@@ -38,7 +38,7 @@ mod bindings {
     });
 }
 
-pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
+pub use bindings::exports::squire::storage::files::{Deleted, Entry, FileInfo, Version};
 use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
@@ -290,6 +290,23 @@ impl Store {
                 .store
                 .run_concurrent(async |store| folders.call_copy(store, root, from.into(), to.into()).await);
             flat(block_on(call).flatten())
+        })
+    }
+
+    /// The files deleted from `zone`, the last one first.
+    pub fn deleted(&mut self, zone: Zone) -> Result<Vec<Deleted>, String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            flat(folders.call_deleted(&mut s.store, root))
+        })
+    }
+
+    /// Bring back the file that was deleted from `path` last.
+    pub fn restore(&mut self, zone: Zone, path: &str) -> Result<(), String> {
+        self.in_zone(zone, |s, root| {
+            let folders = s.instance.squire_storage_files().folder();
+            let file = flat(folders.call_restore(&mut s.store, root, path))?;
+            s.drop(file)
         })
     }
 

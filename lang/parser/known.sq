@@ -1,6 +1,7 @@
 // What a program defines, as the checker knows it: its globals, its types, its
 // traits, and which types have them. It lasts from one input of a REPL session
 // to the next.
+use @/fixed/Fixed
 use @/tree/{Claim, Expr, FieldValue}
 use @/types/{Scheme, Ty}
 
@@ -65,6 +66,8 @@ pub class Global {
     /// For a generic function, what each of its type parameters needs to stand for
     /// a resource, or why it cannot (generic.sq).
     var moves: List<Result<List<Ask>, Str>>,
+    /// For a const, its value, if that is fixed (const_patterns.sq).
+    var value: Option<Fixed>,
 }
 
 /// One that is no function, unless something says more of it.
@@ -81,6 +84,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         requires: [],
         checks_caller: false,
         moves: [],
+        value: None,
     }
 }
 
@@ -208,6 +212,21 @@ pub fn Known.define_type(self, name: Str, info: TypeInfo) {
     self.types.insert(name, info)
     self.hold_resources.clear()
     self.hold_lists.clear()
+}
+
+pub fn Known.is_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    self.types.get(name) is Some(TypeInfo { body: .Enum(_), .. })
+}
+
+/// Whether the type is an enum whose cases all hold nothing, so that they are its only
+/// values.
+pub fn Known.is_plain_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    match self.types.get(name) {
+        Some(TypeInfo { body: .Enum(cases), .. }) => cases.iter().all(fn(c) { c.1 is .Nothing }),
+        _ => false,
+    }
 }
 
 test "what a type holds" {

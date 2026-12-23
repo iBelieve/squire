@@ -17,8 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern,
-    Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Node,
+    Pattern, Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late, walk_stmt,
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
@@ -30,8 +30,11 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod constant;
+mod filled;
 mod iter;
 mod small;
+mod text;
 
 pub(super) use small::Small;
 
@@ -57,10 +60,16 @@ pub(super) enum Binding {
     /// A function literal passed to code compiled into its caller: its
     /// value is in a local, and a call of it is its code (see [`iter`]).
     Closure(Rc<iter::ClosureArg>),
+    /// The function of this name passed to code compiled into its caller:
+    /// its value is in the local, and a call of it is one of the function.
+    Function(Rc<str>, u32),
     /// Always this number.
     Constant(I<'static>),
     /// Code that makes the value, once it is needed (see [`small`]).
     Late(Rc<[I<'static>]>),
+    /// The parts of a string that is made once it is needed, or never (see
+    /// [`text`]).
+    Text(Rc<[text::Part]>),
 }
 
 /// The most locals a function may have: what engines accept
@@ -68,7 +77,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 16] = [
+const NEVER_RETURN: [u32; 18] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -80,11 +89,13 @@ const NEVER_RETURN: [u32; 16] = [
     rt::func::fail_walked,
     rt::func::fail_walked_in,
     rt::func::fail_pop,
+    rt::func::fail_empty_in,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
     rt::func::fail_slice,
     rt::func::fail_slice_in,
     rt::func::fail_byte_at,
+    rt::func::fail_added,
 ];
 
 /// A step on the way to an item that changes where it is: the locals of
@@ -130,6 +141,17 @@ struct Loop {
     round: usize,
 }
 
+/// A list in the local `list`, of type `ty`, that only the `let` name in the
+/// local `name` reads: see [`helpers::lend`].
+#[derive(Clone)]
+struct Reading {
+    list: u32,
+    name: u32,
+    ty: Ty,
+    /// The statement of its block that is the last to use the name.
+    until: usize,
+}
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -155,6 +177,10 @@ pub struct FnGen {
     /// loop, and the list's [`Walk`]. Leaving the frame ends the walk, so
     /// the list can change again.
     walking: Vec<(usize, Walk)>,
+    /// The `let` names that only read a list, which are not done with yet:
+    /// the frame of each, and what it reads. Leaving the frame gives the
+    /// list back, so it can change without a copy again.
+    reading: Vec<(usize, Reading)>,
     /// Locals short code sequences share, by type (see [`Self::scratch`]).
     scratch: Vec<(ValType, Vec<u32>)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
@@ -212,6 +238,7 @@ impl FnGen {
             loops: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
+            reading: Vec::new(),
             scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
@@ -467,8 +494,10 @@ impl FnGen {
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+            Binding::Function(_, value) => self.emit(I::LocalGet(value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
+            Binding::Text(_) => unreachable!("only a name's value makes the string"),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -518,7 +547,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
-            Binding::Iter(_) | Binding::Closure(_) => {}
+            Binding::Iter(_) | Binding::Closure(_) | Binding::Function(..) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -549,7 +578,9 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
-            Binding::Constant(_) | Binding::Late(_) => unreachable!("a constant never changes"),
+            Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+                unreachable!("a constant never changes")
+            }
         }
     }
 
@@ -564,6 +595,21 @@ impl FnGen {
                 let mut made = None;
                 match &stmt.kind {
                     StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    // The build checked it.
+                    StmtKind::Expr(_) if stmt.comptime => note(|| "stmt comptime assert".into()),
+                    // The build worked it out: its value goes in as it is.
+                    StmtKind::Let(name, ..) if stmt.comptime => {
+                        note(|| "stmt const".into());
+                        let value = c
+                            .checker
+                            .built
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("{name} has no value from the build"))?;
+                        let ty = c.globals[name].1.clone();
+                        f.constant_value(c, &value, &ty)?;
+                        f.set_global(c, name);
+                    }
                     // A resource it holds drops once the program is done:
                     // the next `_`, maybe of another type, retires it.
                     StmtKind::Let(name, _, value, _) if &**name == "_" => {
@@ -844,8 +890,9 @@ impl FnGen {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
+                Binding::Function(_, value) => self.local_type(*value),
                 Binding::Iter(_) => ValType::I32,
-                Binding::Constant(_) | Binding::Late(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
@@ -875,14 +922,16 @@ impl FnGen {
             bindings.push((
                 name.clone(),
                 match binding {
-                    Binding::Local(_) | Binding::Iter(_) | Binding::Closure(_) | Binding::Captured { .. } => {
-                        Binding::Captured {
-                            local: env_local,
-                            env,
-                            field,
-                        }
-                    }
-                    Binding::Constant(_) | Binding::Late(_) => {
+                    Binding::Local(_)
+                    | Binding::Iter(_)
+                    | Binding::Closure(_)
+                    | Binding::Function(..)
+                    | Binding::Captured { .. } => Binding::Captured {
+                        local: env_local,
+                        env,
+                        field,
+                    },
+                    Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                         unreachable!("code compiled in place makes no function")
                     }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
@@ -907,10 +956,11 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
-                Binding::Constant(_) | Binding::Late(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+                Binding::Function(_, value) => self.emit(I::LocalGet(value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
                 | Binding::CapturedBox {
@@ -970,6 +1020,10 @@ impl FnGen {
         {
             self.walking.pop();
             self.end_walk(walk);
+        }
+        while self.reading.last().is_some_and(|(frame, _)| *frame == at) {
+            let (_, reading) = self.reading.pop().expect("just seen");
+            self.give_back(c, &reading)?;
         }
         self.drop_all(c, &owned, true)
     }
@@ -1115,6 +1169,11 @@ impl FnGen {
                 .collect();
             for walk in walked {
                 self.end_walk(walk);
+            }
+            let read = self.reading.iter().filter(|(frame, _)| *frame == at);
+            let read: Vec<Reading> = read.map(|(_, reading)| reading.clone()).collect();
+            for reading in &read {
+                self.give_back(c, reading)?;
             }
             self.drop_all(c, &owned, true)?;
         }
@@ -1332,6 +1391,109 @@ impl FnGen {
         }
     }
 
+    /// `let name = value`, where the name only reads the list at the place
+    /// `value`.
+    fn let_reading(
+        &mut self,
+        c: &mut Compiler,
+        name: &Rc<str>,
+        value: &At<Expr>,
+        site: usize,
+        until: usize,
+    ) -> Gen {
+        let ty = self.ty(value);
+        let val = c.val(&ty);
+        let lend = helpers::lend(c, &ty)?;
+        self.expr_plain(c, value)?;
+        let list = self.local(val);
+        self.emit(I::LocalTee(list));
+        self.emit(I::Call(lend));
+        self.bind_value(c, name, site, &ty);
+        let Some(Binding::Local(name)) = self.lookup(name) else {
+            return Err(format!("{name}, which only reads a list, is not a local"));
+        };
+        self.reading.push((
+            self.frames.len() - 1,
+            Reading {
+                list,
+                name,
+                ty,
+                until,
+            },
+        ));
+        self.emit(I::I32Const(0));
+        Ok(())
+    }
+
+    /// Statement `at` of the block that the innermost frame is for has run: the
+    /// names that it was the last to use are done with.
+    fn done_reading(&mut self, c: &mut Compiler, at: usize) -> Gen {
+        let frame = self.frames.len() - 1;
+        let is_done = |(of, reading): &(usize, Reading)| *of == frame && reading.until == at;
+        let done: Vec<_> = self.reading.extract_if(.., |one| is_done(one)).collect();
+        if done.is_empty() {
+            return Ok(());
+        }
+        self.resumable(c, false, None, |f, c| {
+            done.iter().try_for_each(|(_, reading)| f.give_back(c, reading))
+        })
+    }
+
+    /// The name of `reading` is done with.
+    fn give_back(&mut self, c: &mut Compiler, reading: &Reading) -> Gen {
+        let give_back = helpers::give_back(c, &reading.ty)?;
+        self.emit(I::LocalGet(reading.list));
+        self.emit(I::LocalGet(reading.name));
+        self.emit(I::Call(give_back));
+        Ok(())
+    }
+
+    /// The statement of `block` after which the name that its statement `at`
+    /// defines is done with, if that is a `let` name that only reads a list
+    /// that can change where it is, and nothing can have the list through
+    /// the name after that. (What the name is lent to can: the list knows,
+    /// as it runs.)
+    fn read_until(&mut self, c: &mut Compiler, block: &Block, at: usize) -> Option<usize> {
+        let kind = &block.stmts[at].kind;
+        let StmtKind::Let(name, _, value, _) = kind else {
+            return None;
+        };
+        // `old(x)` is read where the function ends, wherever that is.
+        let reads = value.note.as_ref().is_some_and(|note| note.only_read);
+        if !reads || value.share() != Share::Yes || name.contains('(') || c.boxed.contains(&key(kind)) {
+            return None;
+        }
+        if self.can_suspend() && self.has_sites(c, value) {
+            return None;
+        }
+        // An Iter walks the list later.
+        if matches!(self.block_ty(block), Ty::Iter(..)) {
+            return None;
+        }
+        let mut until = at;
+        for (i, stmt) in block.stmts.iter().enumerate().skip(at + 1) {
+            let uses = |into_fns| {
+                let mut n = 0;
+                walk_stmt(stmt, into_fns, &mut |node, _| {
+                    n += u32::from(matches!(node, Node::Expr(Expr::Var(used)) if used == name));
+                });
+                n
+            };
+            let all = uses(true);
+            if all == 0 {
+                continue;
+            }
+            let is_iter =
+                matches!(&stmt.kind, StmtKind::Let(_, _, value, _) if matches!(self.ty(value), Ty::Iter(..)));
+            // A function in it can run later too.
+            if is_iter || uses(false) != all {
+                return None;
+            }
+            until = i;
+        }
+        Some(until)
+    }
+
     /// A block's statements, leaving its value.
     fn block_in_scope(&mut self, c: &mut Compiler, block: &Block) -> Gen {
         // As a function that suspended resumes, its boxes and functions
@@ -1343,6 +1505,7 @@ impl FnGen {
         }
         for (i, stmt) in block.stmts.iter().enumerate() {
             let last = i + 1 == n;
+            let until = self.read_until(c, block, i);
             match &stmt.kind {
                 // The block's value moves out of it.
                 StmtKind::Expr(e) if last => {
@@ -1364,7 +1527,13 @@ impl FnGen {
                             f.discard(c, &ty)
                         }
                         kind => {
-                            f.stmt(c, kind, stmt)?;
+                            match kind {
+                                StmtKind::Let(name, _, value, _) if let Some(until) = until => {
+                                    note(|| coverage::stmt(kind).into());
+                                    f.let_reading(c, name, value, key(kind), until)?;
+                                }
+                                kind => f.stmt(c, kind, stmt)?,
+                            }
                             if !last && !leaves {
                                 f.emit(I::Drop);
                             }
@@ -1375,6 +1544,11 @@ impl FnGen {
                         self.emit(I::Unreachable);
                     }
                 }
+            }
+            // The block's value may be on the stack: after the last statement,
+            // closing the frame does it.
+            if !last {
+                self.done_reading(c, i)?;
             }
         }
         Ok(())
@@ -1784,7 +1958,14 @@ impl FnGen {
                     return Err("a list of a type that is not a list".into());
                 };
                 self.emit(I::I32Const(items.len() as i32));
-                if items.is_empty() {
+                let numbers = match &ty {
+                    Ty::List(item_ty) if items.len() > 1 => constant::literal_numbers(items, item_ty),
+                    _ => None,
+                };
+                if let Some(bytes) = numbers {
+                    note(|| "expr list of number literals".into());
+                    self.data(c, &bytes, array, items.len());
+                } else if items.is_empty() {
                     self.emit(I::I32Const(4));
                     self.emit(I::ArrayNewDefault(array));
                 } else {
@@ -1845,6 +2026,7 @@ impl FnGen {
                     },
                     UnOp::Not => match ty {
                         Ty::Bool => self.emit(I::I32Eqz),
+                        Ty::Mask16 => self.emit(I::V128Not),
                         ty => match ty.width() {
                             Some(width) => ints::not(self, width),
                             None => return Err(format!("! takes a Bool or an integer, not a {ty}")),
@@ -1867,16 +2049,7 @@ impl FnGen {
                 }
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
-                let known = match &right.node {
-                    // As the i64 it is held as (a U64's bits).
-                    Expr::Int(n, _) => Some(*n as i64),
-                    Expr::Var(name) => match self.lookup(name) {
-                        Some(Binding::Constant(I::I64Const(n))) => Some(n),
-                        Some(_) => None,
-                        None => c.consts.get(name).copied(),
-                    },
-                    _ => None,
-                };
+                let known = self.known_int(c, right);
                 self.binary_known(c, *op, &lty, &rty, known)?;
             }
             Expr::And(left, right) => {
@@ -1911,7 +2084,12 @@ impl FnGen {
             Expr::Method(receiver, name, args, chosen) => {
                 coverage::args(args);
                 note(|| coverage::callee(chosen).into());
+                if let Some(n) = super::case_number(c.checker, &e.node) {
+                    self.emit(I::I64Const(n));
+                    return Ok(());
+                }
                 match chosen {
+                    Callee::Method(method) if self.filled(c, method, receiver, &args.all())? => {}
                     Callee::Method(method) => self.call_global(c, e, method, Some(receiver), &args.all())?,
                     Callee::Static(f) => self.call_global(c, e, f, None, &args.all())?,
                     // With the program's types known, a trait's method is
@@ -1921,6 +2099,23 @@ impl FnGen {
                         let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
                         let method: Rc<str> = format!("{key}.{name}").into();
                         self.call_global(c, e, &method, Some(receiver), &args.all())?;
+                    }
+                    Callee::Cases(_) => {
+                        let ty = self.ty(e);
+                        self.cases(c, &ty)?;
+                    }
+                    Callee::CaseIndex => {
+                        let ty = self.ty(receiver);
+                        let Lowered::Enum { base, .. } = c.lower(&ty) else {
+                            return Err(format!("{ty} is not an enum"));
+                        };
+                        self.expr(c, receiver)?;
+                        // A case's tag is its index.
+                        self.emit(I::StructGet {
+                            struct_type_index: base,
+                            field_index: 0,
+                        });
+                        self.emit(I::I64ExtendI32U);
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&At<Expr>> = vec![receiver];
@@ -2047,31 +2242,7 @@ impl FnGen {
                 let ty = self.ty(e);
                 self.closure(c, def, &ty)?;
             }
-            Expr::Interp(pieces) => {
-                self.text(c, "");
-                for piece in pieces {
-                    note(|| coverage::piece(piece).into());
-                    match piece {
-                        Piece::Text(s) => self.text(c, s),
-                        Piece::Code(e) => {
-                            let ty = self.ty(e);
-                            self.expr(c, e)?;
-                            // A resource made just to show ends once shown.
-                            if !is_place(e) && c.checker.affine(&ty) {
-                                let v = self.local(c.val(&ty));
-                                self.emit(I::LocalTee(v));
-                                self.display(c, &ty)?;
-                                self.emit(I::LocalGet(v));
-                                let drop = helpers::drop(c, &ty)?;
-                                self.emit(I::Call(drop));
-                            } else {
-                                self.display(c, &ty)?;
-                            }
-                        }
-                    }
-                    self.emit(I::Call(rt::func::concat));
-                }
-            }
+            Expr::Interp(pieces) => self.interpolated(c, pieces)?,
             Expr::Case(case) => {
                 let ty = self.ty(e);
                 self.case(c, &case.name, &ty, None)?;
@@ -2393,6 +2564,9 @@ impl FnGen {
     /// The value of the name `name`, of type `ty`.
     fn var(&mut self, c: &mut Compiler, name: &Rc<str>, ty: &Ty) -> Gen {
         if let Some(binding) = self.lookup(name) {
+            if let Binding::Text(parts) = &binding {
+                return self.make_text(c, parts);
+            }
             self.get(&binding);
             return Ok(());
         }
@@ -2477,6 +2651,44 @@ impl FnGen {
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
         Ok(())
+    }
+
+    /// A new list, of the type `ty`, of all the cases of the enum it holds,
+    /// none of which holds a value.
+    fn cases(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        let (Ty::List(item), Lowered::List { list, array }) = (ty, c.lower(ty)) else {
+            return Err(format!("{ty} is not a list"));
+        };
+        let Lowered::Enum { cases, .. } = c.lower(item) else {
+            return Err(format!("{item} is not an enum"));
+        };
+        self.emit(I::I32Const(cases.len() as i32));
+        for (name, _) in cases.iter() {
+            self.case(c, name, item, None)?;
+            self.stored(item);
+        }
+        self.emit(I::ArrayNewFixed {
+            array_type_index: array,
+            array_size: cases.len() as u32,
+        });
+        // No loop is walking it yet.
+        self.emit(I::I32Const(0));
+        self.emit(I::StructNew(list));
+        Ok(())
+    }
+
+    /// The integer that `e` always is, if the compiler knows it: as the i64
+    /// it is held as (a U64's bits).
+    fn known_int(&self, c: &Compiler, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::Int(n, _) => Some(*n as i64),
+            Expr::Var(name) => match self.lookup(name) {
+                Some(Binding::Constant(I::I64Const(n))) => Some(n),
+                Some(_) => None,
+                None => c.consts.get(name).copied(),
+            },
+            _ => super::case_number(c.checker, e),
+        }
     }
 
     /// A call `e` of the top-level function `name` (perhaps a method or a
@@ -2599,6 +2811,11 @@ impl FnGen {
         {
             note(|| "call fn literal in place".into());
             return self.inline_closure(c, e, &f, args);
+        }
+        if let Expr::Var(name) = &callee.node
+            && let Some(Binding::Function(f, _)) = self.lookup(name)
+        {
+            return self.call_global(c, e, &f, None, args);
         }
         if let Expr::Var(name) = &callee.node {
             let is_local = self.lookup(name).is_some();
@@ -2906,6 +3123,7 @@ impl FnGen {
                 self.emit(I::I32Ne);
                 self.br_if(fail);
             }
+            Pattern::Const(name) => unreachable!("checked code has the value of {name}"),
             Pattern::Str(text) => {
                 // Most texts differ in length, or in their first byte: no
                 // call for those.
@@ -3205,7 +3423,7 @@ impl FnGen {
     }
 
     /// The `item` on the stack as a list's array takes it.
-    fn stored(&mut self, item: &Ty) {
+    pub(super) fn stored(&mut self, item: &Ty) {
         if let Ty::Sized(width) = item
             && width.bits() < 64
         {
@@ -3509,6 +3727,11 @@ impl FnGen {
                     self.emit(test);
                 }
             },
+            BitAnd | BitOr | BitXor if *ty == Ty::Mask16 => self.emit(match op {
+                BitAnd => I::V128And,
+                BitOr => I::V128Or,
+                _ => I::V128Xor,
+            }),
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
         Ok(())
@@ -3584,6 +3807,10 @@ impl FnGen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
+            Ty::U8x16 | Ty::Mask16 => {
+                self.emit(I::I8x16Eq);
+                self.emit(I::I8x16AllTrue);
+            }
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
@@ -3611,16 +3838,34 @@ impl FnGen {
         Ok(())
     }
 
+    /// Note a call of the built-in `name`, for the tests.
+    fn note_builtin(&self, c: &Compiler, name: &str, args: &[&At<Expr>]) {
+        note(|| format!("call {name}/{}", args.len()));
+        for (i, arg) in args.iter().enumerate() {
+            note(|| {
+                format!(
+                    "call {name}/{} {i} {}",
+                    args.len(),
+                    kind(c.checker, &self.ty(arg))
+                )
+            });
+        }
+    }
+
     /// A call of the built-in `name` (the method-call form passes the
     /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &At<Expr>, name: &str, args: &[&At<Expr>]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
         let result = self.ty(e);
-        note(|| format!("call {name}/{}", tys.len()));
-        for (i, ty) in tys.iter().enumerate() {
-            note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
+        if let ("push_str", [bytes, text]) = (name, args)
+            && self.push_text(c, bytes, text)?
+        {
+            self.note_builtin(c, name, args);
+            self.emit(I::I32Const(0));
+            return self.site(c, e);
         }
+        self.note_builtin(c, name, args);
         // A message is made only for a check that fails.
         if let ("assert", [ok, why]) = (name, args)
             && self.can_wait(c, why)
@@ -3766,6 +4011,7 @@ pub fn emit_zero(f: &mut FnGen, val: ValType) {
         ValType::I32 => I::I32Const(0),
         ValType::I64 => I::I64Const(0),
         ValType::F64 => I::F64Const(0.0.into()),
+        ValType::V128 => I::V128Const(0),
         ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     });
@@ -3833,7 +4079,8 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
         | Pattern::Char(_)
         | Pattern::Range(_)
         | Pattern::Str(_)
-        | Pattern::Bool(_) => return Ok(Vec::new()),
+        | Pattern::Bool(_)
+        | Pattern::Const(_) => return Ok(Vec::new()),
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,

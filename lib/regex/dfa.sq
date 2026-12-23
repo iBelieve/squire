@@ -1,0 +1,329 @@
+// The fast way through a program: a state is all the steps that a text can be
+// at, and a table says to which one each byte leads. States are made when a
+// text first gets to them, because a pattern can have far too many.
+use @/program/{Program, Side, Thread, Walker, byte_or_end, compile, side_of}
+use @/syntax/parse
+
+/// The row of the table for the state that finds nothing more.
+const DEAD = 1
+
+/// How many numbers a table and its states can hold together, but for the last
+/// state. When it is full it starts again.
+const MAX_KEPT = 300_000
+
+/// How many bytes are looked for at once: with more, one is soon there.
+const MAX_NEEDLES = 6
+
+/// The steps to go on from, in the order in which they count, and what the
+/// byte before was. Which places are here depends on the next byte too.
+record State { steps: List<Int>, before: Side } where steps.iter().all(fn(step) { step >= 0 && step < 0xd800 })
+
+pub class Dfa {
+    walker: Walker,
+    /// The class of each byte. The program does the same for all of a class.
+    classes: List<U8>,
+    /// A byte of each class.
+    examples: List<U8>,
+    /// How many columns the table has: one for each class, and one for the end
+    /// of the text.
+    width: Int,
+    /// The row of the next state, at the row of the one before plus the
+    /// column: 0 if it is not known yet, and less than 0 if the text before
+    /// this byte is all the pattern needs. Row `r` is of state `r / width`.
+    var table: List<Int>,
+    var states: List<State>,
+    /// The row of each state there is.
+    var rows: Map<Str, Int>,
+    /// The rows to start at, one for each side before the text, or 0 if it is
+    /// not known yet.
+    var firsts: List<Int>,
+    /// How many steps are in all the states.
+    var kept: Int,
+    /// How many numbers there can be, as MAX_KEPT.
+    limit: Int,
+    /// A row that most bytes lead back to: only `needles`, and those that are
+    /// not ASCII, do not. It is the one after DEAD, or DEAD if there is none.
+    var home: Int,
+    var needles: List<U8>,
+}
+
+pub fn Dfa.new(program: Program) -> Dfa { dfa_with(program, MAX_KEPT) }
+
+fn dfa_with(program: Program, limit: Int) -> Dfa {
+    // The bytes that something changes at.
+    var starts = [false].repeat(257)
+    starts[0] = true
+    for step in program.steps {
+        if let .Byte(ways) = step {
+            for way in ways {
+                starts[int(way.bytes.low)] = true
+                starts[int(way.bytes.high) + 1] = true
+            }
+        }
+    }
+    if program.has_places {
+        for b in 1..256 {
+            if side_of(b) != side_of(b - 1) {
+                starts[b] = true
+            }
+        }
+    }
+    var classes = []
+    var examples = []
+    for b in 0..256 {
+        if starts[b] {
+            examples.push(u8(b))
+        }
+        classes.push(u8(examples.len() - 1))
+    }
+    let dfa = Dfa { walker: Walker(program), classes, examples, width: examples.len() + 1, table: [], states: [], rows: Map(), firsts: [], kept: 0, limit, home: DEAD, needles: [] }
+    dfa.clear()
+    if !program.backwards {
+        dfa.find_home()
+    }
+    dfa
+}
+
+/// Find out what can start a text that fits, if that is only a few bytes.
+fn Dfa.find_home(self) {
+    // The table can start again on the way, and then the row is another one.
+    let leads_away = (0..self.examples.len()).iter().map(fn(column) {
+        self.entry(row: self.first(.Other), column) != self.first(.Other)
+    }).to_list()
+    let needles = (0..128).iter().map(fn(b) { u8(b) }).filter(fn(b) { leads_away[int(self.classes[int(b)])] }).to_list()
+    if needles.len() <= MAX_NEEDLES {
+        self.needles = list(needles)
+        self.home = DEAD + self.width
+        self.clear()
+    }
+}
+
+/// The last byte of `text`, from byte `last` on, before the next one that leads
+/// away from `home`. Near the end, it can be an earlier one.
+fn Dfa.skip(self, text: Str, last: Int) -> Int
+    requires last >= 0 && last < text.byte_len()
+{
+    var at = last + 1
+    while at + 16 <= text.byte_len() {
+        let part = text.u8x16_at(at)
+        var leading_away = !part.less_than(0x80)
+        for needle in self.needles {
+            leading_away = leading_away | part.equals(needle)
+        }
+        let skipped = leading_away.before_first()
+        at += skipped
+        if skipped < 16 {
+            break
+        }
+    }
+    at - 1
+}
+
+/// Forget all states but the dead one and, if there is one, that of `home`.
+fn Dfa.clear(self) {
+    // Rows start at 1, so that each is more than 0.
+    self.table = [0]
+    self.states = []
+    self.kept = 0
+    self.rows = Map()
+    self.firsts = [0].repeat(Side.cases().len())
+    let _ = self.row_of(State { steps: [], before: .Other })
+    if self.home != DEAD {
+        let _ = self.first(.Other)
+    }
+}
+
+/// The row of `state`, which is new if there was none.
+fn Dfa.row_of(self, state: State) -> Int {
+    // A list cannot be a key, but a Str of characters with its numbers can.
+    let key = StrBuilder()
+    key.push_char(match state.before {
+        .Edge => 'e',
+        .Newline => 'n',
+        .Word => 'w',
+        .Other => 'o',
+    })
+    for step in state.steps {
+        key.push_char(char(step))
+    }
+    let name = key.to_str()
+    if let Some(row) = self.rows.get(name) {
+        return row
+    }
+    let row = self.table.len()
+    for _ in 0..self.width {
+        self.table.push(0)
+    }
+    self.kept += state.steps.len()
+    self.states.push(state)
+    self.rows[name] = row
+    row
+}
+
+/// The row to start at, after `before`. Backwards, the text has to fit from
+/// there.
+fn Dfa.first(self, before: Side) -> Int {
+    let i = before.index()
+    if self.firsts[i] == 0 {
+        let program = self.walker.program
+        let step = if program.backwards { program.start } else { program.search }
+        self.firsts[i] = self.row_of(State { steps: [step], before: if program.has_places { before } else { .Other } })
+    }
+    self.firsts[i]
+}
+
+fn Dfa.is_row(self, row: Int) -> Bool { row > 0 && row < self.table.len() && row % self.width == 1 }
+
+/// The entry of the table at `column` of `row`.
+fn Dfa.entry(self, row: Int, column: Int) -> Int
+    requires self.is_row(row) && column >= 0 && column < self.width
+{
+    let known = self.table[row + column]
+    if known == 0 { self.fill(row, column) } else { known }
+}
+
+/// Work out the entry of the table at `column` of `row`.
+fn Dfa.fill(self, row: Int, column: Int) -> Int
+    requires self.is_row(row) && column >= 0 && column < self.width
+{
+    let program = self.walker.program
+    let state = self.states[row / self.width]
+    let byte = if column < self.examples.len() { int(self.examples[column]) } else { -1 }
+    let after = side_of(byte)
+    let threads = state.steps.iter().map(fn(step) { Thread { step, slots: [] } }).to_list()
+    let reached = self.walker.walk(threads, before: state.before, after, at: 0)
+    var steps = []
+    var found = false
+    self.walker.start_round()
+    for thread in reached {
+        match program.steps[thread.step] {
+            .Byte(ways) => {
+                for way in ways {
+                    if way.bytes.has(byte) && self.walker.is_new(way.next) {
+                        steps.push(way.next)
+                    }
+                }
+            }
+            .Found => {
+                found = true
+                // What comes later counts less. But backwards, the longest
+                // text counts.
+                if !program.backwards {
+                    break
+                }
+            }
+            .Both { .. } | .At { .. } | .Note { .. } => {}
+        }
+    }
+    let full = self.table.len() + self.kept > self.limit
+    if full {
+        self.clear()
+    }
+    let next = if steps.len() == 0 { DEAD } else { self.row_of(State { steps, before: if program.has_places { after } else { .Other } }) }
+    let entry = if found { -next } else { next }
+    if !full {
+        self.table[row + column] = entry
+    }
+    entry
+}
+
+/// The column for what is at byte `at` of `text`.
+fn Dfa.column_at(self, text: Str, at: Int) -> Int {
+    let byte = byte_or_end(text, at)
+    if byte < 0 { self.width - 1 } else { int(self.classes[byte]) }
+}
+
+/// Where the first text that fits ends, in `text` from byte `from` on. With
+/// `any`, where the first that is known to fit does, which is sooner.
+pub fn Dfa.end_of(self, text: Str, from: Int, any: Bool) -> Option<Int>
+    requires from >= 0 && from <= text.byte_len()
+{
+    var row = self.first(side_of(byte_or_end(text, from - 1)))
+    var found = None
+    let classes = self.classes
+    let home = self.home
+    var at = from
+    while at < text.byte_len() {
+        let column = int(classes[int(text.byte_at(at))])
+        var next = self.table[row + column]
+        // Mostly it is not: this loop is where the time goes.
+        if next <= home {
+            if next == 0 {
+                next = self.fill(row, column)
+            }
+            if next < 0 {
+                found = Some(at)
+            }
+            if next.abs() == DEAD || any && next < 0 {
+                return found
+            }
+            // Before a character that is not ASCII there is nothing to skip.
+            if next == home && at + 1 < text.byte_len() && text.byte_at(at + 1) < 0x80 {
+                at = self.skip(text, at)
+            }
+        }
+        row = next.abs()
+        at += 1
+    }
+    if self.entry(row, column: self.width - 1) < 0 { Some(text.byte_len()) } else { found }
+}
+
+/// Where the longest text that fits starts, of those that end at byte `end` of
+/// `text` and start at byte `from` or later. The program goes backwards.
+pub fn Dfa.start_of(self, text: Str, from: Int, end: Int) -> Option<Int>
+    requires from >= 0 && from <= end && end <= text.byte_len()
+{
+    var row = self.first(side_of(byte_or_end(text, end)))
+    var found = None
+    var at = end
+    // One more than there is to read says whether it fits from `from` on.
+    while at >= from {
+        let next = self.entry(row, column: self.column_at(text, at - 1))
+        if next < 0 {
+            found = Some(at)
+        }
+        row = next.abs()
+        if row == DEAD {
+            return found
+        }
+        at -= 1
+    }
+    found
+}
+
+fn dfa_of(pattern: Str, backwards: Bool) -> Result<Dfa, Str> { Ok(Dfa(compile(parse(pattern)?.node, backwards)?)) }
+
+test "where texts start and end" {
+    for (pattern, text, found) in [
+        ("b+", "abbbc", Some((1, 4))),
+        ("b+?", "abbbc", Some((1, 2))),
+        ("a|ab", "xab", Some((1, 2))),
+        ("ab|a", "xab", Some((1, 3))),
+        (r"\bé", "aé é", Some((1, 3))),
+        ("^", "", Some((0, 0))),
+        ("x", "abc", None),
+    ] {
+        assert_eq(dfa_of(pattern, backwards: false)?.end_of(text, from: 0, any: false), found.map(fn(at) { at.1 }))
+        if let Some((start, end)) = found {
+            assert_eq(dfa_of(pattern, backwards: true)?.start_of(text, from: 0, end), Some(start))
+        }
+    }
+}
+
+test "any text that fits is enough" {
+    assert_eq(dfa_of("a+", backwards: false)?.end_of("aaaa", from: 0, any: true), Some(1))
+}
+
+test "a table that is full starts again" {
+    // Which of the last 8 characters were an a makes 256 states.
+    let dfa = dfa_with(compile(parse(r"a[ab]{7}c")?.node, backwards: false)?, limit: 400)
+    let text = StrBuilder()
+    var number = 1
+    for _ in 0..2000 {
+        number = number * 48271 % 0x7fff_ffff
+        text.push_char(if number & 64 == 0 { 'a' } else { 'b' })
+    }
+    text.push("abbbbbbbc")
+    assert_eq(dfa.end_of(text.to_str(), from: 0, any: false), Some(2009))
+    assert(dfa.table.len() + dfa.kept <= 400 + dfa.width + 9, "it is not larger than it can be")
+}

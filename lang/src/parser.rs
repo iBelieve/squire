@@ -284,16 +284,20 @@ impl<'a> Reader<'a> {
     }
 
     fn whole_stmt(&mut self) -> Stmt {
+        let (pos, end, public) = (self.pos(), self.number(), self.flag());
+        let (kind, comptime) = self.stmt();
         Stmt {
-            pos: self.pos(),
-            end: self.number(),
-            public: self.flag(),
-            kind: self.stmt(),
+            pos,
+            end,
+            public,
+            comptime,
+            kind,
         }
     }
 
-    fn stmt(&mut self) -> StmtKind {
-        match self.number() {
+    /// A statement, and whether it runs as the program is built.
+    fn stmt(&mut self) -> (StmtKind, bool) {
+        let kind = match self.number() {
             0 => StmtKind::Expr(self.expr()),
             1 => {
                 let (name, ty) = (self.text(), self.optional(Self::ty));
@@ -357,8 +361,14 @@ impl<'a> Reader<'a> {
                 condition: self.expr(),
                 shown: self.values(),
             })),
+            15 => {
+                let (name, ty) = (self.text(), self.optional(Self::ty));
+                return (StmtKind::Let(name, ty, self.expr(), Mutable(false)), true);
+            }
+            16 => return (StmtKind::Expr(self.expr()), true),
             kind => unknown("statement", kind),
-        }
+        };
+        (kind, false)
     }
 
     /// A pattern, the value it is for, and the block that goes with them.
@@ -667,6 +677,7 @@ impl<'a> Reader<'a> {
             }),
             9 => Pattern::Tuple(self.list(Self::pattern)),
             10 => Pattern::Or(self.list(Self::pattern)),
+            11 => Pattern::Const(self.text()),
             kind => unknown("pattern", kind),
         }
     }

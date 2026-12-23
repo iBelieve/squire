@@ -322,6 +322,7 @@ impl Types<'_> {
             }
             match &ty {
                 Ty::Nil | Ty::Bool | Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Range => {}
+                Ty::U8x16 | Ty::Mask16 => {}
                 Ty::Bytes => holds.fixed = false,
                 Ty::Param(_) => (holds.fixed, holds.functions, holds.any) = (false, true, true),
                 Ty::List(item) => {
@@ -1573,6 +1574,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                         let methods = walk.pass.checker.trait_methods_named(method);
                         methods.iter().flat_map(|f| walk.call(node, f, &args)).collect()
                     }
+                    // A new list, of plain values.
+                    Callee::Cases(_) => walk.made(node, 0, &Things::new()),
+                    Callee::CaseIndex => {
+                        walk.expr(receiver);
+                        Things::new()
+                    }
                     Callee::Builtin => {
                         let args = walk.args(Some(receiver), args);
                         walk.pos = at.pos;
@@ -1716,7 +1723,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let items = self.held(on);
                 self.made(node, 0, &items)
             }
-            "pop" => self.held(on),
+            "pop" | "pop_first" => self.held(on),
             // Whatever its type lets it be.
             _ => self.all_in(&args.iter().flatten().copied().collect()),
         }

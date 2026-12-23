@@ -38,6 +38,9 @@ pub struct Note {
     pub share: Share,
     /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
     pub changes: bool,
+    /// Whether it is the list of a `let` name that never goes on to
+    /// anything that keeps it (other than a call the name is lent to).
+    pub only_read: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -467,6 +470,11 @@ pub enum Callee {
     /// (`x: T` where `T: Show`): the method of the type `x` turns out to
     /// have when the code runs.
     Trait(Rc<str>),
+    /// `Side.cases()`: a list of the cases of the enum with this name, which
+    /// all hold nothing. `x` is the enum, as for a static function.
+    Cases(Rc<str>),
+    /// `side.index()`: where the case `x` is in that list.
+    CaseIndex,
 }
 
 /// A piece of an interpolated string.
@@ -501,6 +509,9 @@ pub enum Pattern {
     Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
+    /// `OFFER`: the value of a const. Only in code that is not checked: the
+    /// checker puts the value in its place.
+    Const(Rc<str>),
     /// `.Case` or `.Case(pattern)`.
     Case(Box<CaseName>, Option<Box<Pattern>>),
     /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with
@@ -813,6 +824,10 @@ pub struct Stmt {
     /// Whether it is marked `pub`: other files can use what it defines
     /// ([`crate::package`]).
     pub public: bool,
+    /// Whether it runs as the program is built: a `const`, which is a
+    /// [`StmtKind::Let`], or a `comptime assert`, a [`StmtKind::Expr`]
+    /// ([`crate::comptime`]).
+    pub comptime: bool,
     pub kind: StmtKind,
 }
 
@@ -1285,7 +1300,8 @@ pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a
     }
 }
 
-fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+/// Visit `stmt` and all in it, as [`walk`] does a block.
+pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
     visit(Node::Stmt(&stmt.kind), stmt.pos);
     match &stmt.kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {

@@ -25,22 +25,22 @@ record Start be {
     size: U16 at 8
 }
 
-let HEADER = 12
-let START = 10
+const HEADER = 12
+const START = 10
 
-let IS_REPLY = u16(0x8000)
-let IS_CUT = u16(0x0200)
+const IS_REPLY = u16(0x8000)
+const IS_CUT = u16(0x0200)
 /// The client wants the server to ask others.
-let ASK_OTHERS = u16(0x0100)
-let ERROR = u16(0x000f)
-let NO_SUCH_NAME = u16(3)
+const ASK_OTHERS = u16(0x0100)
+const ERROR = u16(0x000f)
+const NO_SUCH_NAME = u16(3)
 
-let ADDRESS = u16(1)
-let ALIAS = u16(5)
-let INTERNET = u16(1)
+const ADDRESS = u16(1)
+const ALIAS = u16(5)
+const INTERNET = u16(1)
 
 /// A length with both of these bits is a pointer to the rest of the name.
-let POINTER = u8(0xc0)
+const POINTER = u8(0xc0)
 
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
@@ -152,10 +152,10 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         let start = Start.from_bytes(self.take(START)?, 0).ok()?
         let end = self.at + int(start.size)
         if start.class_ == INTERNET && names.contains(owner) {
-            if start.kind == ADDRESS && start.size == 4 {
-                found.push(self.take(4)?)
-            } else if start.kind == ALIAS {
-                names.push(self.name()?)
+            match start.kind {
+                ADDRESS if start.size == 4 => found.push(self.take(4)?),
+                ALIAS => names.push(self.name()?),
+                _ => {}
             }
         }
         if end > self.message.len() {

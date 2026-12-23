@@ -23,26 +23,26 @@ use squire:virtio/Device for "virtio:net"
 use squire:virtio/Dma
 
 // Feature bit: the card has a MAC address in its configuration.
-let F_MAC = u64(1) << 5
+const F_MAC = u64(1) << 5
 
 // Each queue's size, and how many buffers the driver gives each.
-let QUEUE_SIZE = 16
+const QUEUE_SIZE = 16
 
 // The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
 // bytes, since virtio 1.0 always has `num_buffers`.
-let HEADER = 12
+const HEADER = 12
 
 // The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
-let MAX_FRAME = 1514
+const MAX_FRAME = 1514
 
 // The smallest: an Ethernet header.
-let MIN_FRAME = 14
+const MIN_FRAME = 14
 
 // A buffer holds a header and the largest frame.
-let BUFFER = u32(HEADER + MAX_FRAME)
+const BUFFER = u32(HEADER + MAX_FRAME)
 
 // The longest `arrival` waits, whatever it is asked.
-let MAX_WAIT_NS = u64(100_000_000)
+const MAX_WAIT_NS = u64(100_000_000)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
 var queues = start()?
@@ -217,12 +217,11 @@ fake Device {
         if (writes && incoming.len() == 0) || (!writes && !works) {
             return None
         }
-        var chain = self.chains.pop()
+        var chain = self.chains.pop_first()
         let part = chain.pop()
         var written = 0
         if writes {
-            let frame = bytes(incoming[0])
-            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            let frame = incoming.pop_first()
             part.buffer.bytes.set_bytes(0, frame)
             written = frame.len()
         } else {
@@ -249,7 +248,7 @@ fake Dma {
 
 /// What the card writes for a frame of `size` bytes, each of them `byte`.
 fn with_header(byte: Int, size: Int) -> Bytes {
-    bytes(HEADER) + bytes(list(bytes(size)).iter().map(fn(_) { u8(byte) }).to_list())
+    bytes(HEADER) + bytes([u8(byte)].repeat(size))
 }
 
 fn give_buffers(count: Int) -> Result<Nil, Str> {

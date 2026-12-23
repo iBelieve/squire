@@ -77,7 +77,7 @@ fn fitting(rows: List<Row>, count: Int, parts: fn(Pattern) -> Option<List<Patter
 /// A value of type `ty` that none of `patterns` matches, as a pattern (`_` for any), if there
 /// is one.
 pub fn Checker.missing(self, patterns: List<Pattern>, ty: Ty) -> Option<Str> {
-    let rows = patterns.iter().map(fn(p) { Row { heads: [p] } }).to_list()
+    let rows = patterns.iter().map(fn(p) { Row { heads: [self.with_values(p)] } }).to_list()
     self.missing_in(rows, [ty])?.first()
 }
 
@@ -251,7 +251,8 @@ record Gap { at: Pos, place: Str, range: Numbers, end: Integer }
 
 /// Fail if a range written with `..` in a pattern of `arms` leaves out just the one value before
 /// where another starts, `0..9` and then `10..=20`, and no arm has it: `..=` was meant.
-pub fn Checker.no_gaps(self, arms: List<Arm>) -> Result<Nil, Str> {
+pub fn Checker.no_gaps(self, given: List<Arm>) -> Result<Nil, Str> {
+    let arms = given.iter().map(fn(arm) { Arm { pattern: self.with_values(arm.pattern), ..arm } }).to_list()
     // Where one ends just before the next, if both can be asked of one value: `(0..9, true)` and
     // `(10.., false)` cannot.
     var gaps: List<Gap> = []
