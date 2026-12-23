@@ -4,7 +4,10 @@ use @/builtins/builtin
 use @/checker/Checker
 use @/known/{Global, Kind, Slot}
 use @/lexer/Pos
+use @/notes/Note
 use @/own/collection
+use @/places/Place
+use @/vars_given/Stays
 use @/types/{Scheme, Ty, mono}
 
 /// Who lent a local its list. It cannot change here, but it may change later
@@ -46,6 +49,8 @@ pub class Local {
     /// Whether it is a parameter whose Bytes the function changes for its caller.
     var changes: Bool,
     var lender: Option<Lender>,
+    /// If it is an item of a list that a loop walks: the place of those items.
+    var item_of: Option<Place>,
     /// The line of a function in it that uses it: a list in a `var` that a
     /// function uses cannot move, as the function could still change it.
     var captured: Option<U32>,
@@ -54,9 +59,17 @@ pub class Local {
     var uses_lent: Option<Str>,
     /// What it has of the lists in it.
     var has: Has,
+    /// If it is a `let` name for a list at a place, which nothing yet keeps through it: the
+    /// note of that place there.
+    var reads: Option<Note>,
     /// How often code names it, and how often only to change the list in it.
     var named: Int,
     var only_changed: Int,
+    /// For a `var`, whether code changes the list in it, where the lists it was given stay
+    /// if they have another name too, and the `var`s that its list moved to.
+    var list_changes: Bool,
+    var stays: Option<Stays>,
+    var moved_to: List<Local>,
     /// The parameters of a function defined by `fn`.
     var slots: Option<List<Slot>>,
 }
@@ -72,11 +85,16 @@ pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
         is_owned: false,
         changes: false,
         lender: None,
+        item_of: None,
         captured: None,
         uses_lent: None,
         has: .All,
+        reads: None,
         named: 0,
         only_changed: 0,
+        list_changes: false,
+        stays: None,
+        moved_to: [],
         slots: None,
     }
 }

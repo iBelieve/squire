@@ -88,11 +88,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## Language
 
 - Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
-- Let a `var` take a list without a copy if the code only gives it other lists, and never changes the one it has.
-- Give the number of an enum's case, so that a list can have an item for each.
 - Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
-
-- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
+- Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
+- Let a class's `var` field, a global `var`, and a `var` that a function in the code assigns take a list without a copy if the code never changes it, as other `var`s do.
+- Say so when a loop changes a list that a name from before the loop is for, and the next round reads that name. It has the old one. Code after the change, in the loop or after it, is told.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.

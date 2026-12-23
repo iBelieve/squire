@@ -59,6 +59,10 @@ pub class LoopMoves {
     /// handed on.
     names: Snapshots,
     handed_on: Int,
+    /// The names for lists there are where it is left early, or goes round early.
+    var names_after: Snapshots,
+    /// The places of the lists that it changes.
+    var places_changed: List<Place>,
 }
 
 // Moves.
@@ -292,24 +296,31 @@ pub fn lent_list_error(shown: Str, root: Str, lender: Lender, kind: Collection, 
     }
 }
 
-/// Fail if `name`, being given `value` of type `ty`, could change (`changes`: a var,
-/// or a class's var field) a list that never changes where it is: the program writes a
+/// Fail if `name`, being given `value` of type `ty`, could change (as a class's var
+/// field does) a list that never changes where it is: the program writes a
 /// copy, which shows that a change of one is no change of the other.
-pub fn Checker.not_shared(self, name: Str, value: Expr, ty: Ty, changes: Bool) -> Result<Nil, Str> {
+pub fn Checker.not_shared(self, name: Str, value: Expr, ty: Ty) -> Result<Nil, Str> {
     // A list of resources moves: the old name cannot be used again.
-    if !changes || self.is_affine(ty) {
+    if self.is_affine(ty) {
         return Ok(nil)
     }
     let Some(kind) = collection(self.resolve(ty)) else { return Ok(nil) }
     for tail in value.tails() {
         if self.list_frozen(tail)? == None {
+            if let (Some(_), Some((_, local))) = (tail.variable(), self.whole_var(tail)) {
+                self.var_changes(local)?
+            }
             continue
         }
         if let Some(place) = tail.place() {
-            return Err("{name} could change the {kind.noun()} it is given, but {place.shown()} never changes: give it a copy: {kind.copy(place.copied())}")
+            return Err(never_changes(name, place, kind))
         }
     }
     Ok(nil)
+}
+
+pub fn never_changes(name: Str, place: Place, kind: Collection) -> Str {
+    "{name} could change the {kind.noun()} it is given, but {place.shown()} never changes: give it a copy: {kind.copy(place.copied())}"
 }
 
 /// Who lends the items of the list `expr` that are lists too, if they may change
@@ -332,6 +343,9 @@ pub fn Checker.item_lender(self, expr: Expr) -> Result<Option<Lender>, Str> {
 pub fn Checker.list_may_change(self, expr: Expr) -> Result<Nil, Str> {
     if let Some(problem) = self.list_frozen(expr)? {
         return Err(problem)
+    }
+    if let Some((_, local)) = self.whole_var(expr) {
+        self.var_changes(local)?
     }
     self.names_differ(expr)?
     // Where an item changes in place, the list has to have it alone.
@@ -511,6 +525,7 @@ pub fn Checker.loop_can_end(self) {
                 this.at_breaks.add(depth: key.0, key.1, moved)
             }
         }
+        this.names_after = this.names_after.with(self.snapshots)
     }
 }
 

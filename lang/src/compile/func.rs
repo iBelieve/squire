@@ -17,8 +17,8 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Pattern,
-    Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late,
+    At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Node,
+    Pattern, Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late, walk_stmt,
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
@@ -131,6 +131,17 @@ struct Loop {
     round: usize,
 }
 
+/// A list in the local `list`, of type `ty`, that only the `let` name in the
+/// local `name` reads: see [`helpers::lend`].
+#[derive(Clone)]
+struct Reading {
+    list: u32,
+    name: u32,
+    ty: Ty,
+    /// The statement of its block that is the last to use the name.
+    until: usize,
+}
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -156,6 +167,10 @@ pub struct FnGen {
     /// loop, and the list's [`Walk`]. Leaving the frame ends the walk, so
     /// the list can change again.
     walking: Vec<(usize, Walk)>,
+    /// The `let` names that only read a list, which are not done with yet:
+    /// the frame of each, and what it reads. Leaving the frame gives the
+    /// list back, so it can change without a copy again.
+    reading: Vec<(usize, Reading)>,
     /// Locals short code sequences share, by type (see [`Self::scratch`]).
     scratch: Vec<(ValType, Vec<u32>)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
@@ -213,6 +228,7 @@ impl FnGen {
             loops: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
+            reading: Vec::new(),
             scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
@@ -972,6 +988,10 @@ impl FnGen {
             self.walking.pop();
             self.end_walk(walk);
         }
+        while self.reading.last().is_some_and(|(frame, _)| *frame == at) {
+            let (_, reading) = self.reading.pop().expect("just seen");
+            self.give_back(c, &reading)?;
+        }
         self.drop_all(c, &owned, true)
     }
 
@@ -1116,6 +1136,11 @@ impl FnGen {
                 .collect();
             for walk in walked {
                 self.end_walk(walk);
+            }
+            let read = self.reading.iter().filter(|(frame, _)| *frame == at);
+            let read: Vec<Reading> = read.map(|(_, reading)| reading.clone()).collect();
+            for reading in &read {
+                self.give_back(c, reading)?;
             }
             self.drop_all(c, &owned, true)?;
         }
@@ -1333,6 +1358,109 @@ impl FnGen {
         }
     }
 
+    /// `let name = value`, where the name only reads the list at the place
+    /// `value`.
+    fn let_reading(
+        &mut self,
+        c: &mut Compiler,
+        name: &Rc<str>,
+        value: &At<Expr>,
+        site: usize,
+        until: usize,
+    ) -> Gen {
+        let ty = self.ty(value);
+        let val = c.val(&ty);
+        let lend = helpers::lend(c, &ty)?;
+        self.expr_plain(c, value)?;
+        let list = self.local(val);
+        self.emit(I::LocalTee(list));
+        self.emit(I::Call(lend));
+        self.bind_value(c, name, site, &ty);
+        let Some(Binding::Local(name)) = self.lookup(name) else {
+            return Err(format!("{name}, which only reads a list, is not a local"));
+        };
+        self.reading.push((
+            self.frames.len() - 1,
+            Reading {
+                list,
+                name,
+                ty,
+                until,
+            },
+        ));
+        self.emit(I::I32Const(0));
+        Ok(())
+    }
+
+    /// Statement `at` of the block that the innermost frame is for has run: the
+    /// names that it was the last to use are done with.
+    fn done_reading(&mut self, c: &mut Compiler, at: usize) -> Gen {
+        let frame = self.frames.len() - 1;
+        let is_done = |(of, reading): &(usize, Reading)| *of == frame && reading.until == at;
+        let done: Vec<_> = self.reading.extract_if(.., |one| is_done(one)).collect();
+        if done.is_empty() {
+            return Ok(());
+        }
+        self.resumable(c, false, None, |f, c| {
+            done.iter().try_for_each(|(_, reading)| f.give_back(c, reading))
+        })
+    }
+
+    /// The name of `reading` is done with.
+    fn give_back(&mut self, c: &mut Compiler, reading: &Reading) -> Gen {
+        let give_back = helpers::give_back(c, &reading.ty)?;
+        self.emit(I::LocalGet(reading.list));
+        self.emit(I::LocalGet(reading.name));
+        self.emit(I::Call(give_back));
+        Ok(())
+    }
+
+    /// The statement of `block` after which the name that its statement `at`
+    /// defines is done with, if that is a `let` name that only reads a list
+    /// that can change where it is, and nothing can have the list through
+    /// the name after that. (What the name is lent to can: the list knows,
+    /// as it runs.)
+    fn read_until(&mut self, c: &mut Compiler, block: &Block, at: usize) -> Option<usize> {
+        let kind = &block.stmts[at].kind;
+        let StmtKind::Let(name, _, value, _) = kind else {
+            return None;
+        };
+        // `old(x)` is read where the function ends, wherever that is.
+        let reads = value.note.as_ref().is_some_and(|note| note.only_read);
+        if !reads || value.share() != Share::Yes || name.contains('(') || c.boxed.contains(&key(kind)) {
+            return None;
+        }
+        if self.can_suspend() && self.has_sites(c, value) {
+            return None;
+        }
+        // An Iter walks the list later.
+        if matches!(self.block_ty(block), Ty::Iter(..)) {
+            return None;
+        }
+        let mut until = at;
+        for (i, stmt) in block.stmts.iter().enumerate().skip(at + 1) {
+            let uses = |into_fns| {
+                let mut n = 0;
+                walk_stmt(stmt, into_fns, &mut |node, _| {
+                    n += u32::from(matches!(node, Node::Expr(Expr::Var(used)) if used == name));
+                });
+                n
+            };
+            let all = uses(true);
+            if all == 0 {
+                continue;
+            }
+            let is_iter =
+                matches!(&stmt.kind, StmtKind::Let(_, _, value, _) if matches!(self.ty(value), Ty::Iter(..)));
+            // A function in it can run later too.
+            if is_iter || uses(false) != all {
+                return None;
+            }
+            until = i;
+        }
+        Some(until)
+    }
+
     /// A block's statements, leaving its value.
     fn block_in_scope(&mut self, c: &mut Compiler, block: &Block) -> Gen {
         // As a function that suspended resumes, its boxes and functions
@@ -1344,6 +1472,7 @@ impl FnGen {
         }
         for (i, stmt) in block.stmts.iter().enumerate() {
             let last = i + 1 == n;
+            let until = self.read_until(c, block, i);
             match &stmt.kind {
                 // The block's value moves out of it.
                 StmtKind::Expr(e) if last => {
@@ -1365,7 +1494,13 @@ impl FnGen {
                             f.discard(c, &ty)
                         }
                         kind => {
-                            f.stmt(c, kind, stmt)?;
+                            match kind {
+                                StmtKind::Let(name, _, value, _) if let Some(until) = until => {
+                                    note(|| coverage::stmt(kind).into());
+                                    f.let_reading(c, name, value, key(kind), until)?;
+                                }
+                                kind => f.stmt(c, kind, stmt)?,
+                            }
                             if !last && !leaves {
                                 f.emit(I::Drop);
                             }
@@ -1376,6 +1511,11 @@ impl FnGen {
                         self.emit(I::Unreachable);
                     }
                 }
+            }
+            // The block's value may be on the stack: after the last statement,
+            // closing the frame does it.
+            if !last {
+                self.done_reading(c, i)?;
             }
         }
         Ok(())
