@@ -5,7 +5,7 @@
 use @/lexer/{Pos, SyntaxError}
 use @/names/{Modules, Private}
 use @/parser/parse
-use @/tree/{File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
+use @/tree/{Doc, File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
 
 /// A file, or the files of a package and of the libraries it uses.
 pub record Sources {
@@ -89,11 +89,11 @@ let NO_BLOCKS = "a provide or interface block goes at the top level of a file th
 pub fn code_only(source: Str, line: U32) -> Result<List<Stmt>, SyntaxError> {
     let file = parse(source, line, shared: false)?
     let refused = fn(at: Pos, message: Str) { Err(SyntaxError { at, message, incomplete: false }) }
-    if let Some(at) = file.header.start() {
-        return refused(at, "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)")
-    }
     if file.contracts.len() > 0 {
         return refused(file.contracts[0].at, NO_BLOCKS)
+    }
+    if let Some(at) = file.header.start() {
+        return refused(at, "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)")
     }
     if file.fakes.len() > 0 {
         return refused(file.fakes[0].at, NO_FAKES)
@@ -202,6 +202,16 @@ fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
     Ok(uses)
 }
 
+/// The comments on what its blocks have.
+pub fn Parsed.docs(self) -> List<Doc> {
+    let root = self.files[0]
+    if self.sources.packages.len() == 0 || !root.header.items.iter().any(fn(one) { one.in_contract }) {
+        return root.docs
+    }
+    let modules = Modules.new(self.sources, self.files, self.codes(has_fakes: false, tests: false), Set(), [], left_out: true)
+    root.docs + modules.taken_docs()
+}
+
 /// `squire:todo/Todos`: the interface `used` of the line, as code names it.
 pub fn InterfaceUse.path(self, used: Used) -> Str { "{self.package}/{used.name}" }
 
@@ -269,9 +279,7 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
     let (kind, _) = self.kind().map_err(fn(e) { [e] })?
     let fakes = self.fakes(kind, world).map_err(fn(e) { [e] })?
     let has_fakes = fakes.len() > 0
-    let codes = self.files.iter().enumerate().map(fn(file) {
-        file_code(file.0, file.1, in_library: self.sources.files[file.0].package > 0, has_fakes, tests)
-    }).to_list()
+    let codes = self.codes(has_fakes, tests)
     let placed: List<Faked> = if tests { fakes } else { [] }
     if self.sources.packages.len() == 0 {
         return Ok(Program { stmts: fakes_first(codes[0]), private: [], fakes: placed, has_fakes })
@@ -303,6 +311,13 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
         lets.push(one)
     }
     Ok(Program { stmts: fakes_first(lets), private: modules.private_methods(), fakes: placed, has_fakes })
+}
+
+/// Each file's statements, as `file_code` gives them.
+fn Parsed.codes(self, has_fakes: Bool, tests: Bool) -> List<List<Placed>> {
+    self.files.iter().enumerate().map(fn(file) {
+        file_code(file.0, file.1, in_library: self.sources.files[file.0].package > 0, has_fakes, tests)
+    }).to_list()
 }
 
 /// The statements of the file number `file`, and of its fakes if they are for
