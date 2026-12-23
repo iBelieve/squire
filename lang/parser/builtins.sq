@@ -89,6 +89,11 @@ let BUILTINS = [
     Builtin { name: "set_be", is_method: true, usage: "b.set_be(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_le", is_method: true, usage: "b.set_le(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_bytes", is_method: true, usage: "b.set_bytes(at, from)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("where to write", INT), ("the Bytes to write", .Bytes)], gives: .Nil } },
+    Builtin { name: "u8x16_at", is_method: true, usage: "s.u8x16_at(i)", rule: .By(sixteen_at) },
+    Builtin { name: "equals", is_method: true, usage: "v.equals(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
+    Builtin { name: "less_than", is_method: true, usage: "v.less_than(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
+    Builtin { name: "any_set", is_method: true, usage: "m.any_set()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: .Bool } },
+    Builtin { name: "before_first", is_method: true, usage: "m.before_first()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: INT } },
 ]
 
 pub fn builtin(name: Str) -> Option<Builtin> { BUILTINS.iter().find(fn(b) { b.name == name }) }
@@ -138,6 +143,15 @@ pub fn Builtin.does(self) -> Does {
         "at_once" => .Runs,
         "print" | "yield_now" | "__written" | "__stop" => .More,
         _ => .Nothing,
+    }
+}
+
+/// The type that it is a method of, where that is only sixteen bytes or a mask of them: anything else can have
+/// a method of its name, and be called that.
+pub fn Builtin.only_on(self) -> Option<Str> {
+    match self.rule {
+        .Fixed { takes, .. } if self.is_method && takes[0].1 is .U8x16 | .Mask16 => takes[0].1.key(),
+        _ => None,
     }
 }
 
@@ -428,6 +442,15 @@ fn writes_number(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     Ok(.Nil)
 }
 
+fn sixteen_at(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 2)?
+    checker.want(found: args[1], expected: INT, "where to read")?
+    match checker.resolve(args[0]) {
+        .Str | .Bytes => Ok(.U8x16),
+        ty => Err("takes a Str or Bytes, not {checker.shown(ty)}"),
+    }
+}
+
 /// What the built-in function `name` gives for `args`, or why it cannot.
 fn taken(checker: Checker, name: Str, args: List<Ty>) -> Str {
     let Some(found) = builtin(name) else { return "there is no {name}" }
@@ -480,6 +503,14 @@ test "built-in functions of numbers" {
 test "built-in functions that make Bytes" {
     let made = [Ty.Str, .Bytes, .List(.Integer(.U8)), INT, .Float].iter().map(fn(ty) { given("bytes", [ty]) }).to_list()
     assert_eq(made, ["Bytes", "Bytes", "Bytes", "Bytes", "takes an Int, a List<U8>, a Str or Bytes, not Float"])
+}
+
+test "built-in functions of sixteen bytes" {
+    assert_eq((given("u8x16_at", [.Str, INT]), given("u8x16_at", [.Bytes, INT])), ("U8x16", "U8x16"))
+    assert_eq(given("u8x16_at", [.List(.Integer(.U8)), INT]), "takes a Str or Bytes, not List<U8>")
+    assert_eq((given("equals", [.U8x16, .Integer(.U8)]), given("less_than", [.U8x16, .Integer(.U8)])), ("Mask16", "Mask16"))
+    assert_eq(given("equals", [.U8x16, INT]), "the byte to compare with should be U8, not Int")
+    assert_eq((given("any_set", [.Mask16]), given("before_first", [.Mask16])), ("Bool", "Int"))
 }
 
 test "built-in functions that wait" {

@@ -525,6 +525,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Int => "Int",
         Ty::Sized(width) => width.name(),
         Ty::Bytes => "Bytes",
+        Ty::U8x16 => "U8x16",
+        Ty::Mask16 => "Mask16",
         Ty::Float => "Float",
         Ty::Char => "Char",
         Ty::Str => "Str",
