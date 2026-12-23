@@ -42,9 +42,9 @@ pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
 use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
-/// writes, 4 KiB blocks, a journal of 16 MiB, and a fixed UUID so that images
-/// are reproducible. Arguments before the image's path (and `-d DIR`, to
-/// fill it).
+/// writes, checksums of its metadata (whole ones take `64bit`), 4 KiB blocks,
+/// a journal of 16 MiB, and a fixed UUID so that images are reproducible.
+/// Arguments before the image's path (and `-d DIR`, to fill it).
 pub const MKE2FS_ARGS: [&str; 14] = [
     "-q",
     "-F",
@@ -55,7 +55,7 @@ pub const MKE2FS_ARGS: [&str; 14] = [
     "-I",
     "256",
     "-O",
-    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize",
+    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,64bit,metadata_csum",
     "-J",
     "size=16",
     "-U",

@@ -5,10 +5,11 @@
 // After an error in a change the blocks can be anything, so nothing more
 // can change, or be committed, until `Volume.abort` takes all changes since
 // the last commit back.
-use @/attributes/{Attribute, check_attribute, files_of, laid_out, with_one_less}
+use @/attributes/{Attribute, SUM_AT, block_sum, check_attribute, files_of, laid_out, with_one_less}
 use @/directory/{add, check_name, first_block, next_block, remove, with_parent}
+use @/directory/{TAIL, has_tail, with_new_sum, with_tail, without_tail}
 use @/extents/{Piece, ROOT_SIZE, Tree, empty_root}
-use @/inode/{Base, INDEXED, Inode, Kind, new_inode, stamp}
+use @/inode/{Base, INDEXED, Inode, Kind, new_inode, sealed, stamp}
 use @/journal/{Journal, MAX_JOURNAL}
 use @/superblock/Superblock
 use @/volume/{ROOT, Volume, volume}
@@ -36,7 +37,7 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
         return Err("the file system's journal has no extents, as those of ext3 do not")
     }
     var places = []
-    for piece in Tree.read(found.blocks, file.map)?.pieces {
+    for piece in Tree.read(found.blocks, file.map, file.seed)?.pieces {
         if piece.block != places.len() {
             return Err("the file system's journal is damaged")
         }
@@ -47,7 +48,7 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
             places.push(place)
         }
     }
-    let journal = Journal.open(found.blocks, places)?
+    let journal = Journal.open(found.blocks, places, sound: layout.sound)?
     // The superblock, and all else, may be new now.
     Ok(volume(disk, Superblock.read(disk, true)?, Some(journal)))
 }
@@ -185,19 +186,27 @@ fn Volume<D>.base(self, number: Int) -> Result<Base, Str> {
     if number < 1 || number > self.superblock.inodes {
         return Err("the file system has no inode {number}")
     }
+    Base.from_bytes(self.raw_inode(number)?, 0)
+}
+
+/// Make `raw` the bytes of inode `number`, with their checksum.
+fn Volume<D>.put_inode(self, number: Int, own raw: Bytes) -> Result<Nil, Str> {
     let (block, at) = self.place_of(number)?
-    Base.from_bytes(self.blocks.block(block)?, at)
+    var inodes = self.blocks.block(block, .Several)?
+    inodes.set_bytes(at, match self.superblock.seed {
+        Some(seed) => sealed(raw, number, seed),
+        None => raw,
+    })
+    self.blocks.put(block, inodes)
+    Ok(nil)
 }
 
 /// Change inode `number`'s fields from `base` to `new`, now. `contents` says
 /// whether the file's contents changed.
 fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Nil, Str> {
-    let (block, at) = self.place_of(number)?
-    var raw = self.blocks.block(block)?
-    new.write_to(raw, at)
-    raw.set_bytes(at, stamp(raw[at..at + self.superblock.inode_size], self.now, contents)?)
-    self.blocks.put(block, raw)
-    Ok(nil)
+    var raw = self.raw_inode(number)?
+    new.write_to(raw, 0)
+    self.put_inode(number, stamp(raw, self.now, contents)?)
 }
 
 /// Write `tree` as the extents of inode `number`, which has `size` bytes
@@ -262,7 +271,7 @@ fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<
     if start > MAX_BLOCKS * size - data.len() {
         return Err("a file cannot have bytes at {start}")
     }
-    let tree = Tree.read(self.blocks, file.map)?
+    let tree = Tree.read(self.blocks, file.map, file.seed)?
     let end = start + data.len()
     let end_block = (end + size - 1) / size
     var block = start / size
@@ -301,7 +310,7 @@ fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
     if length < 0 || length > MAX_BLOCKS * size {
         return Err("a file cannot have {length} bytes")
     }
-    let tree = Tree.read(self.blocks, file.map)?
+    let tree = Tree.read(self.blocks, file.map, file.seed)?
     if length < file.size {
         for piece in tree.cut((length + size - 1) / size) {
             self.give_blocks(start: piece.start, count: piece.count)?
@@ -322,14 +331,11 @@ fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, S
     let parent = self.now_of_kind(folder, .Folder)?
     let (group, _) = self.group_of(parent.number)
     let number = self.take_inode(group, is_folder)?
-    let (block, at) = self.place_of(number)?
-    var raw = self.blocks.block(block)?
     let mode = if is_folder { FOLDER_MODE } else { FILE_MODE }
-    raw.set_bytes(at, new_inode(is_folder, mode, now: self.now, size: self.superblock.inode_size, empty_root())?)
-    self.blocks.put(block, raw)
+    self.put_inode(number, new_inode(is_folder, mode, now: self.now, size: self.superblock.inode_size, empty_root())?)?
     if is_folder {
-        let first = first_block(inode: number, parent: parent.number, size: self.superblock.block_size)
-        self.put_contents(self.inode(number)?, 0, first)?
+        let first = first_block(inode: number, parent: parent.number, size: self.entries_size())
+        self.put_entries(self.inode(number)?, 0, first)?
         // Its `..` leads to the parent.
         self.add_links(parent, 1)?
     }
@@ -372,17 +378,47 @@ fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> R
         next = i + 1
     }
     let size = self.superblock.block_size
-    self.put_entries(folder, (folder.size + size - 1) / size, next_block(wanted, number, kind, size))
+    self.put_entries(folder, (folder.size + size - 1) / size, next_block(wanted, number, kind, self.entries_size()))
 }
 
-/// Make `data` block `i` of `folder`.
+/// How many bytes of a folder's block its entries take: all but those of the
+/// checksum.
+fn Volume<D>.entries_size(self) -> Int {
+    let size = self.superblock.block_size
+    if self.superblock.seed == None { size } else { size - TAIL }
+}
+
+/// Make `data`, entries without a checksum, block `i` of `folder`.
 fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str> {
-    self.put_contents(self.inode(folder.number)?, i * self.superblock.block_size, data)?
+    let whole = if self.superblock.seed == None { bytes(data) } else { with_tail(data, folder.seed) }
+    self.put_contents(self.inode(folder.number)?, i * self.superblock.block_size, whole)?
     // An index of the names would have to change too. Without one, programs
     // go through all of them, and the index's blocks have none.
     let base = self.base(folder.number)?
     if base.flags & INDEXED != 0 {
         self.put_base(folder.number, Base { flags: base.flags & !INDEXED, ..base }, true)?
+        if self.superblock.seed != None {
+            self.end_index(self.inode(folder.number)?)?
+        }
+    }
+    Ok(nil)
+}
+
+/// Give the blocks that had the index of `folder` a checksum where those of
+/// entries have it.
+fn Volume<D>.end_index(self, folder: Inode) -> Result<Nil, Str> {
+    var i = 0
+    while i < self.blocks_of(folder) {
+        let run = self.run(folder, i)?
+        if let Some(at) = run.start {
+            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
+            if !has_tail(block) {
+                self.blocks.put(at, with_tail(without_tail(block)?, folder.seed))
+            }
+            i += 1
+        } else {
+            i += run.count
+        }
     }
     Ok(nil)
 }
@@ -437,7 +473,7 @@ fn Volume<D>.unlink(self, folder: Inode, name: Str) -> Result<Nil, Str> {
 /// Free all that `inode`, which has no name any more, has.
 fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
     if inode.has_extents {
-        let tree = Tree.read(self.blocks, inode.map)?
+        let tree = Tree.read(self.blocks, inode.map, inode.seed)?
         for piece in tree.pieces {
             self.give_blocks(start: piece.start, count: piece.count)?
         }
@@ -448,10 +484,7 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
         return Err("inode {inode.number} has no extents, as files of ext2 and ext3 do not: it cannot be removed")
     }
     self.free_attribute_block(inode)?
-    let (block, at) = self.place_of(inode.number)?
-    var raw = self.blocks.block(block)?
-    raw.set_bytes(at, bytes(self.superblock.inode_size))
-    self.blocks.put(block, raw)
+    self.put_inode(inode.number, bytes(self.superblock.inode_size))?
     self.give_inode(inode.number, inode.kind == .Folder)
 }
 
@@ -514,7 +547,10 @@ fn Volume<D>.put_parent(self, folder: Inode, parent: Inode) -> Result<Nil, Str> 
     let Some(first) = self.run(folder, 0)?.start else {
         return Err("the file system is damaged: a folder has no first block")
     }
-    self.blocks.put(first, with_parent(block: bytes(self.blocks.block(first)?), parent.number)?)
+    // An index can be in this block too, so all else in it stays.
+    let block = self.blocks.block(first, .Entries { seed: folder.seed })?
+    let new = with_parent(block: bytes(block), parent.number)?
+    self.blocks.put(first, if self.superblock.seed == None { new } else { with_new_sum(bytes(new), folder.seed) })
     // What is in the folder did not change, but where it is did.
     self.put_base(folder.number, self.base(folder.number)?, false)
 }
@@ -535,7 +571,7 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
         Some(data) => {
             let (at, _) = self.take_blocks(goal: self.home_of(file.number), most: 1)?
             block = at
-            self.blocks.put(block, bytes(data))
+            self.put_attributes(block, bytes(data))
         }
         None => {}
     }
@@ -553,11 +589,17 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
         attribute_block_high: u16(block >> 32),
         ..base
     }, false)?
-    let (home, at) = self.place_of(file.number)?
-    var raw = self.blocks.block(home)?
-    raw.set_bytes(at + layout.inode_size - near.len(), near)
-    self.blocks.put(home, raw)
-    Ok(nil)
+    var raw = self.raw_inode(file.number)?
+    raw.set_bytes(layout.inode_size - near.len(), near)
+    self.put_inode(file.number, raw)
+}
+
+/// Make `data` the block `number` of attributes, with its checksum.
+fn Volume<D>.put_attributes(self, number: Int, own data: Bytes) -> Nil {
+    if let Some(seed) = self.superblock.seed {
+        data.set_le(SUM_AT, block_sum(seed, number, data))
+    }
+    self.blocks.put(number, data)
 }
 
 /// Free the block with `inode`'s attributes, if it has one that no other
@@ -567,9 +609,9 @@ fn Volume<D>.free_attribute_block(self, inode: Inode) -> Result<Nil, Str> {
     if number == 0 {
         return Ok(nil)
     }
-    let block = self.blocks.block(number)?
+    let block = self.blocks.block(number, .Attributes)?
     if files_of(block)? > 1 {
-        self.blocks.put(number, with_one_less(bytes(block))?)
+        self.put_attributes(number, with_one_less(bytes(block))?)
         return Ok(nil)
     }
     self.give_blocks(start: number, count: 1)

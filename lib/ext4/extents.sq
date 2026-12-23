@@ -5,6 +5,7 @@
 // they start at. The root is in the inode, the other nodes have a block
 // each.
 use @/blocks/Blocks
+use @/checksum/crc32c
 use disk/Disk
 
 /// A run of a file's blocks: where it starts on the disk, or None if it is
@@ -56,8 +57,9 @@ fn damaged<T>() -> Result<T, Str> {
 }
 
 /// The run of a file's blocks from its block `block` on, of the file whose
-/// extents' root is `root`, and which has `end` blocks.
-pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, block: Int, end: Int) -> Result<Run, Str> {
+/// extents' root is `root`, and which has `end` blocks. The checksums of the
+/// nodes go on from `seed`.
+pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, end: Int) -> Result<Run, Str> {
     var node = bytes(root)
     var depth = check_node(node)?
     // The first block after those the node is about.
@@ -69,7 +71,7 @@ pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, block: Int, end: Int) -
             return Ok(Run { start: None, count: node_end - block })
         }
         let branch = Branch.from_bytes(node, at)?
-        node = blocks.block(int(branch.node_low) | int(branch.node_high) << 32)?
+        node = blocks.block(int(branch.node_low) | int(branch.node_high) << 32, .Extents { seed: seed })?
         if check_node(node)? != depth - 1 {
             return damaged()
         }
@@ -108,6 +110,18 @@ fn check_node(node: Bytes) -> Result<Int, Str> {
         return damaged()
     }
     Ok(int(header.depth))
+}
+
+/// Where in `node`, which has a block, its checksum is: after all that it has
+/// room for. The size of a block leaves 4 bytes there, or more.
+fn sum_at(node: Bytes) -> Int {
+    (int(node.u16_le(4)) + 1) * ENTRY
+}
+
+/// Whether `node` has the checksum it should, which goes on from `seed`.
+pub fn is_sound_node(node: Bytes, seed: U32) -> Bool {
+    let at = sum_at(node)
+    at + 4 <= node.len() && node.u32_le(at) == crc32c(seed, node[0..at])
 }
 
 /// Where in `node` the last entry is that starts at the file's block `block`
@@ -165,15 +179,17 @@ let MAX_PIECES = 80_000
 
 /// All of a file's extents, to change them.
 pub class Tree {
+    seed: U32,
     /// In the order of the file's blocks.
     var pieces: List<Piece>,
     /// The blocks of the nodes below the root.
     var nodes: List<Int>,
 }
 
-/// The tree with the root `root`.
-pub fn Tree.read<D: Disk>(blocks: Blocks<D>, root: Bytes) -> Result<Tree, Str> {
-    let tree = Tree { pieces: [], nodes: [] }
+/// The tree with the root `root`, the checksums of whose nodes go on from
+/// `seed`.
+pub fn Tree.read<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32) -> Result<Tree, Str> {
+    let tree = Tree { seed: seed, pieces: [], nodes: [] }
     tree.gather(blocks, root, check_node(root)?)?
     Ok(tree)
 }
@@ -184,7 +200,7 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
         if depth > 0 {
             let branch = Branch.from_bytes(node, at)?
             let number = int(branch.node_low) | int(branch.node_high) << 32
-            let below = blocks.block(number)?
+            let below = blocks.block(number, .Extents { seed: self.seed })?
             if check_node(below)? != depth - 1 || self.nodes.len() > MAX_PIECES {
                 return damaged()
             }
@@ -356,7 +372,12 @@ pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
             let part = entries[at..min(at + full, entries.len())]
             let number = self.nodes[used]
             used += 1
-            blocks.put(number, node(part, depth, size: blocks.size))
+            var made = node(part, depth, size: blocks.size)
+            if blocks.seed != None {
+                let sum = sum_at(made)
+                made.set_le(sum, crc32c(self.seed, made[0..sum]))
+            }
+            blocks.put(number, made)
             above.push_bytes(Branch {
                 block: part.u32_le(0),
                 node_low: u32(number & 0xffff_ffff),
@@ -424,11 +445,11 @@ test "blocks are found in extents, and between them are holes" {
         (11, None, 1),
         (12, None, 8),
     ] {
-        assert_eq(find_run(blocks, root, block, end: 20)?, Run { start: start, count: count })
+        assert_eq(find_run(blocks, root, seed: 0, block, end: 20)?, Run { start: start, count: count })
     }
     // The file may end in the middle of an extent.
-    assert_eq(find_run(blocks, root, block: 2, end: 4)?.count, 2)
-    assert_eq(find_run(blocks, leaf([]), block: 0, end: 7)?, Run { start: None, count: 7 })
+    assert_eq(find_run(blocks, root, seed: 0, block: 2, end: 4)?.count, 2)
+    assert_eq(find_run(blocks, leaf([]), seed: 0, block: 0, end: 7)?, Run { start: None, count: 7 })
 }
 
 test "an extent past the end of the disk, or a node that is none, is damage" {
@@ -438,6 +459,6 @@ test "an extent past the end of the disk, or a node that is none, is damage" {
     var deep = leaf([])
     deep.set_le(6, u16(MAX_DEPTH + 1))
     for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
-        assert_eq(find_run(blocks, root, block: 0, end: 10), damaged())
+        assert_eq(find_run(blocks, root, seed: 0, block: 0, end: 10), damaged())
     }
 }
