@@ -264,7 +264,7 @@ fn Keeper<F>.same_as(self, row: Row) -> Result<Option<Wanted>, Str> {
     let Some(entry) = self.entry(row)? else { return Ok(None) }
     let key = entry[0..self.parts.len()]
     // NULL is not the same as another NULL.
-    if key.iter().any(Value.is_null) {
+    if key.iter().any(fn(value) { value.is_null() }) {
         return Ok(None)
     }
     let found = self.tree.find(.Key(list(key)))?

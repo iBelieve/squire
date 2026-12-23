@@ -44,7 +44,7 @@ pub fn cut(text: Str, width: Int) -> Str
 
 // How many bytes the first `n` characters of `text` take.
 fn bytes_of(text: Str, n: Int) -> Int {
-    text.chars().take(n).map(Char.len_utf8).sum()
+    text.chars().take(n).map(fn(c) { c.len_utf8() }).sum()
 }
 
 /// The words of `line`: what is between its spaces.

@@ -658,7 +658,7 @@ fn slow(n: Int) -> Int {
     n + 1
 }
 fn same<T>(x: T) -> T { x }
-fn Int.steps(self) -> List<Int> { (0..self).iter().to_list() }
+fn steps(n: Int) -> List<Int> { (0..n).iter().to_list() }
 fn counted(it: Iter<Int>, f: fn(Int) -> Int) -> Int {
     let twice = fn(n: Int) { await f(await f(n)) }
     var total = 0
@@ -666,7 +666,7 @@ fn counted(it: Iter<Int>, f: fn(Int) -> Int) -> Int {
     total
 }
 fn nested(it: Iter<Int>, f: fn(Int) -> Int) -> Int { await counted(it.map(f), f) }
-print([1, 2, 3].iter().filter(short).map(same).to_list(), [2, 1].iter().map(Int.steps).to_list())
+print([1, 2, 3].iter().filter(short).map(same).to_list(), [2, 1].iter().map(steps).to_list())
 print(await [1, 2].iter().map(slow).map(slow).to_list(), await counted([1, 2].iter(), slow), await nested([1, 2].iter(), slow))
 {
     let short = fn(n: Int) { n > 2 }

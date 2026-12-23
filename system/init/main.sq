@@ -258,7 +258,7 @@ fn started_line(setup: Setup) -> Str {
     if setup.link.len() == 0 {
         return "started {setup.name}{restarts}, with no links"
     }
-    "started {setup.name}{restarts}: {setup.link.iter().map(Wire.text).to_list().join(", ")}"
+    "started {setup.name}{restarts}: {setup.link.iter().map(fn(link) { link.text() }).to_list().join(", ")}"
 }
 
 // A kernel whose boot image holds the files in `files`. It keeps what init

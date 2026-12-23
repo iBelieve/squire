@@ -690,7 +690,7 @@ fn Reader.default(self, name: Str, kind: Str) -> Result<(Value, Option<Expr>), S
             digits = digits.replace(from: other, to: "")
         }
         let number = if digits.starts_with("-") { digits.byte_slice(start: 1, end: digits.byte_len()) } else { digits }
-        if bytes(number).iter().all(U8.is_ascii_digit) {
+        if bytes(number).iter().all(fn(b) { b.is_ascii_digit() }) {
             return Ok((.Text(digits), Some(expr)))
         }
     }

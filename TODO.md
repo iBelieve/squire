@@ -104,8 +104,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Give Str a `repeat`, as lists have. It is `[" "].repeat(n).join("")` now.
-- Let the built-in methods be values by their names, as the ones written in Squire are: `lines.iter().map(Str.byte_len)`. It has to be `fn(s) { s.byte_len() }` now, as for a trait's methods.
-- Use functions of types as values, such as `args.iter().map(Expr.again)`, in `lang/parser`, once the seed is made from a parser that knows them.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
 - Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.

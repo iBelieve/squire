@@ -1052,7 +1052,6 @@ static CODES: &[Code] = &[
             "has no field",
             "has no case",
             "has no static function",
-            "has no function",
             "holds no value",
             "unknown",
         ],
@@ -1061,8 +1060,7 @@ static CODES: &[Code] = &[
         name: "wrong-use",
         title: "a function, method, type or case used the wrong way",
         explain: "Built-ins are either functions or methods, never both; types are made with Name { ... };\n\
-                  cases that hold a value are called with it. The message names the right form. A function\n\
-                  defined on a type is a value by its whole name: ps.iter().map(Point.norm).",
+                  cases that hold a value are called with it. The message names the right form.",
         patterns: &[
             "is a static function",
             "runs by itself",
@@ -1083,7 +1081,6 @@ static CODES: &[Code] = &[
             "is an enum, not a record",
             "is an enum: match on it",
             "takes own parameters, so it is only called",
-            "changes what it is given, so it is only called",
             "Self is the type",
             "first parameter is self",
         ],
