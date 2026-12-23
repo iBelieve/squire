@@ -112,9 +112,7 @@ fake Device {
             return if arrived.len() == 0 { FR_RXFE } else { 0 }
         }
         assert_eq(offset, DR)
-        let data = arrived[0]
-        arrived = arrived[1..arrived.len()]
-        data
+        arrived.pop_first()
     }
 
     fn Registers.write32(self, _offset: U32, _value: U32) {}

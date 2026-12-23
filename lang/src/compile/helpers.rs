@@ -523,13 +523,7 @@ pub fn list_insert(c: &mut Compiler, ty: &Ty) -> u32 {
         let n = f.local(ValType::I32);
         let at = f.local(ValType::I32);
         // (The push below gives it items of its own.)
-        walkers(f, list, 0);
-        f.emit(I::I32Const(!SHARED));
-        f.emit(I::I32And);
-        f.open(I::If(BlockType::Empty));
-        f.text(c, "insert");
-        f.emit(I::Call(rt::func::fail_walked_in));
-        f.close();
+        fail_if_walked(c, f, list, "insert");
         len(f, list, 0);
         f.emit(I::LocalSet(n));
         // As unsigned, a negative index is past every length.
@@ -606,6 +600,74 @@ pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
         Ok(())
     })
     .expect("list helpers do not fail")
+}
+
+/// `xs.pop_first()`: in place, moving the other items down by one.
+pub fn list_pop_first(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, item) = list_parts(c, ty);
+    let own = list_own(c, ty);
+    let params = vec![reference(list)];
+    helper(c, "pop_first", ty, params, Some(item), |c, f| {
+        let n = f.local(ValType::I32);
+        let gone = f.local(item);
+        fail_if_walked(c, f, list, "pop_first");
+        len(f, list, 0);
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "pop_first");
+        f.emit(I::Call(rt::func::fail_empty_in));
+        f.close();
+        f.emit(I::LocalGet(0));
+        f.emit(I::Call(own));
+        items(f, list, 0);
+        f.emit(I::I32Const(0));
+        f.array_get(array, item_of(ty));
+        f.emit(I::LocalSet(gone));
+        f.emit(I::LocalGet(0));
+        len(f, list, 0);
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Sub);
+        f.emit(I::LocalTee(n));
+        f.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: 0,
+        });
+        items(f, list, 0);
+        f.emit(I::I32Const(0));
+        items(f, list, 0);
+        f.emit(I::I32Const(1));
+        f.emit(I::LocalGet(n));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        forget_item(f, list, array, item, n);
+        f.emit(I::LocalGet(gone));
+        Ok(())
+    })
+    .expect("list helpers do not fail")
+}
+
+/// The list in local 0 has no item `n` any more: if its items are objects,
+/// take that one out of the array too, which would keep it in memory.
+fn forget_item(f: &mut FnGen, list: u32, array: u32, item: ValType, n: u32) {
+    if let ValType::Ref(object) = item {
+        items(f, list, 0);
+        f.emit(I::LocalGet(n));
+        f.emit(I::RefNull(object.heap_type));
+        f.emit(I::ArraySet(array));
+    }
+}
+
+/// Fail, naming the method `who`, if a loop is walking the list in local 0.
+fn fail_if_walked(c: &mut Compiler, f: &mut FnGen, list: u32, who: &str) {
+    walkers(f, list, 0);
+    f.emit(I::I32Const(!SHARED));
+    f.emit(I::I32And);
+    f.open(I::If(BlockType::Empty));
+    f.text(c, who);
+    f.emit(I::Call(rt::func::fail_walked_in));
+    f.close();
 }
 
 /// `a + b`: a new list.

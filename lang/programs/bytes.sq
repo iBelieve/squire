@@ -71,6 +71,14 @@ var few = bytes(3)
 few.set_le(4, u8(1))
 print(few)
 ---
+// The first byte off; the string they came from stays.
+let text = "héllo"
+var rest = bytes(text)
+print(rest.pop_first(), rest, rest.len(), text)
+rest.push(33)
+print(rest.pop_first(), rest.pop_first(), rest.utf8())
+print(bytes(0).pop_first())
+---
 print(bytes(0).pop())
 ---
 print(bytes(-1))

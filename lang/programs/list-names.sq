@@ -386,6 +386,7 @@ print(seen.last, grid.rows)
 grid.by_name["a"].push(seen.see(grid))
 print(seen.last, grid.by_name)
 print(grid.rows[seen.see(grid)].pop(), seen.last, grid.rows)
+print(grid.rows[seen.see(grid)].pop_first(), seen.last, grid.rows)
 var deep = [[[1]]]
 var old: List<List<List<Int>>> = []
 fn index_of(i: Int) -> Int { i }

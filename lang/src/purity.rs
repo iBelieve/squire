@@ -1716,7 +1716,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let items = self.held(on);
                 self.made(node, 0, &items)
             }
-            "pop" => self.held(on),
+            "pop" | "pop_first" => self.held(on),
             // Whatever its type lets it be.
             _ => self.all_in(&args.iter().flatten().copied().collect()),
         }

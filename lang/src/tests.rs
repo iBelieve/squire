@@ -4957,6 +4957,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop_first() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.insert(0, x) } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
