@@ -121,7 +121,8 @@ pub fn partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> {
             return Err("the disk has no partition table")
         }
         if int(entry.kind) == PROTECTIVE {
-            return gpt(disk, sectors)
+            // It takes the whole disk that the table was made for.
+            return gpt(disk, sectors, made_for: min(sectors, int(entry.start) + int(entry.sectors)))
         }
         if entry.kind != 0 && entry.sectors != 0 {
             found.push(Partition {
@@ -152,6 +153,7 @@ fn mbr_entry(sector: Bytes, i: Int) -> Result<MbrEntry, Str> {
 /// table can be anywhere in the extended partition, but only once.
 fn logical<D: Disk>(disk: D, partitions: List<Partition>) -> Result<List<Partition>, Str> {
     var found = []
+    var number = 4
     var tables = 0
     for outer in partitions {
         if !is_extended(outer.kind) {
@@ -175,18 +177,21 @@ fn logical<D: Disk>(disk: D, partitions: List<Partition>) -> Result<List<Partiti
             if let Some(one) = table.partition {
                 let start = here + int(one.start)
                 let after = start + int(one.sectors)
-                let number = 5 + found.len()
+                number += 1
                 if after > end {
                     return Err("the disk's partition table is damaged: partition {number} is not in the extended one")
                 }
                 used.push((start, after))
-                found.push(Partition {
-                    number: number,
-                    start: start,
-                    sectors: int(one.sectors),
-                    kind: .Mbr(int(one.kind)),
-                    name: "",
-                })
+                // One of no kind is not listed, but has its number.
+                if one.kind != 0 {
+                    found.push(Partition {
+                        number: number,
+                        start: start,
+                        sectors: int(one.sectors),
+                        kind: .Mbr(int(one.kind)),
+                        name: "",
+                    })
+                }
             }
             next = table.link.map(fn(link) { outer.start + int(link.start) })
         }
@@ -219,7 +224,7 @@ fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str> {
     var link = None
     for i in 0..4 {
         let entry = mbr_entry(sector, i)?
-        if entry.kind == 0 || entry.sectors == 0 {
+        if entry.sectors == 0 {
             continue
         }
         let links = EXTENDED.contains(int(entry.kind))
@@ -266,20 +271,21 @@ fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str> {
 }
 
 /// The partitions that the GPT of `disk`, which has `sectors`, lists: its
-/// first copy, or if that is damaged, its second.
-fn gpt<D: Disk>(disk: D, sectors: Int) -> Result<List<Partition>, Str> {
+/// first copy, or if that is damaged, its second. The table was made for a
+/// disk with `made_for` sectors, which are fewer if it was copied from a
+/// smaller one. What is in the last sector then may be left from an older
+/// table.
+fn gpt<D: Disk>(disk: D, sectors: Int, made_for: Int) -> Result<List<Partition>, Str> {
     if sectors < 3 {
         return damaged()
     }
     let first = gpt_header(disk, here: 1)?
-    var second = sectors - 1
+    var second = made_for - 1
     if let Some(header) = first {
         if let Some(found) = gpt_partitions(disk, sectors, header)? {
             return Ok(found)
         }
-        // Only its entries are damaged. It knows better where the second
-        // copy is: that is not the last sector if the table was copied from
-        // a smaller disk, and what is there may be left from an older table.
+        // Only its entries are damaged, and it says where the second copy is.
         second = number(header.other)
     }
     if second < 2 || second >= sectors {
@@ -479,6 +485,9 @@ test "logical partitions come after the first four" {
         (7, 62, 28, .Mbr(0x07)),
     ])
     assert_eq(listed(extended([(10, [])]))?.len(), 2)
+    // One of kind 0 has a number too.
+    let unlisted = listed(extended([(10, [(0, 1, 4), (0x05, 5, 1)]), (15, [(0x83, 1, 1)])]))?
+    assert_eq(unlisted.iter().map(fn(one) { one.number }).to_list(), [1, 2, 6])
 }
 
 test "every extended partition is read" {
@@ -643,14 +652,22 @@ test "the second copy of a GPT stands in for a damaged first one" {
     assert_eq(listed(good[0..2 * SECTOR]), damaged())
 }
 
-test "a good first header says where the second copy is" {
+test "the second copy is where the disk ended that the table was made for" {
     let found = listed(with_gpt(first: same, second: same))
-    // Copied to a larger disk.
+    // Copied to a larger disk, which has an older table's second copy.
     var disk = with_gpt(first: same, second: same) + bytes(10 * SECTOR)
+    let older = Header {
+        here: u64(SIZE + 9), other: u64(1), entries: u64(SIZE + 8), count: u32(0), entries_checksum: u32(0),
+        ..Header.from_bytes(disk, SECTOR)?
+    }
+    disk.set_bytes((SIZE + 9) * SECTOR, header_sector(Header { checksum: u32(0), ..older }))
     disk[2 * SECTOR] = u8(9)
     assert_eq(listed(disk), found)
     disk[SECTOR] = u8(9)
-    assert_eq(listed(disk), damaged())
+    assert_eq(listed(disk), found)
+    // A size that says nothing, as large disks have: the last sector is it.
+    disk.set_le(MBR_ENTRIES + 12, u32(0xffff_ffff))
+    assert_eq(listed(disk), Ok([]))
     // It cannot be the first copy, or off the disk.
     for other in [0, 1, SIZE, 1 << 62] {
         let lost = with_gpt(first: fn(h) { Header { entries_checksum: u32(1), other: u64(other), ..h } }, second: same)

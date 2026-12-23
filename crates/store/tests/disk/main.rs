@@ -137,6 +137,12 @@ fn it_finds_logical_partitions() {
     check(&["10240", "14336"]);
     change(&sfdisk, &path, &["--append"], "6144,500,83\n");
     check(&["10240", "14336", "6144"]);
+
+    // One of kind 0 has a number, but is not listed.
+    change(&sfdisk, &path, &["--part-type", "5", "0"], "");
+    let mut wanted = judged(&sfdisk, &path);
+    assert_eq!(wanted.remove(2), "5 10240 1000 0 ");
+    assert_eq!(list(fs::read(&path).unwrap()).unwrap(), wanted);
 }
 
 /// The second copy of a GPT, at the end of the disk, stands in for a
@@ -166,8 +172,10 @@ fn it_uses_the_second_gpt() {
     // Copied to a larger disk, the second is not at its end.
     let mut larger = gpt;
     larger.resize(DISK_SIZE * 2, 0);
-    larger[1024 + 60] ^= 1;
-    assert_eq!(list(larger), found);
+    for at in [1024 + 60, 512] {
+        larger[at] ^= 1;
+        assert_eq!(list(larger.clone()), found);
+    }
 }
 
 /// What has a partition cannot reach outside of it.
