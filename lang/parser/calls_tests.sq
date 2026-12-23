@@ -55,6 +55,26 @@ test "calls, more" {
     ])
 }
 
+test "the numbers of an enum's cases" {
+    let enums = "enum Side {{ Left, Right }}\nenum Shape {{ Dot, Circle(Int) }}\ntype Port = U16 where self > 0\n"
+    let types = "enum Side; enum Shape; type Port; "
+    let answers = [
+        ("fn f(s: Side) -> Int {{ s.index() }}", "{types}f: fn(Side) -> Int"),
+        ("fn f() {{ Side.cases() }}", "{types}f: fn() -> List<Side>"),
+        ("fn Side.cases() -> Int {{ 1 }}\nfn f() -> Int {{ Side.cases() }}", "{types}Side.cases: fn() -> Int; f: fn() -> Int"),
+        ("fn f(s: Shape) -> Int {{ s.index() }}", "4:27: index() is for an enum whose cases all hold nothing, and some of Shape's hold values"),
+        ("fn f(x: Option<Int>) -> Int {{ x.index() }}", "4:33: index() is for an enum whose cases all hold nothing, and some of Option<Int>'s hold values"),
+        ("Shape.cases()", "4:7: Shape.cases() lists the cases of an enum that all hold nothing, and some of Shape's hold values"),
+        ("fn f(s: Side) -> Int {{ int(s) }}", "4:24: int: takes an integer, Float, Char or Str, not Side"),
+        ("Side.Left.index(1)", "4:11: Side.index takes 0 arguments, not 1"),
+        ("fn Side.index(self) -> Str {{ \"mine\" }}\nfn f(s: Side) -> Str {{ s.index() }}", "{types}Side.index: fn(Side) -> Str; f: fn(Side) -> Str"),
+        ("Side.cases(1)", "4:6: Side.cases takes 0 arguments, not 1"),
+        ("Side.Left.cases()", "4:11: Side has no method cases: fn Side.cases(self) defines one"),
+        ("Port.cases()", "4:6: Port has no static function cases: fn Port.cases(...) defines one"),
+    ]
+    all_answer(answers.iter().map(fn(a) { ("{enums}{a.0}", a.1) }).to_list())
+}
+
 test "calls, one input after another" {
     all_follow([
         [

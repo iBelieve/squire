@@ -1573,6 +1573,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                         let methods = walk.pass.checker.trait_methods_named(method);
                         methods.iter().flat_map(|f| walk.call(node, f, &args)).collect()
                     }
+                    // A new list, of plain values.
+                    Callee::Cases(_) => walk.made(node, 0, &Things::new()),
+                    Callee::CaseIndex => {
+                        walk.expr(receiver);
+                        Things::new()
+                    }
                     Callee::Builtin => {
                         let args = walk.args(Some(receiver), args);
                         walk.pos = at.pos;
