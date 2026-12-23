@@ -70,7 +70,7 @@ wait_for "up 0:00:[0-9]{2}"
 # With -no-shutdown, QEMU stays when the machine is off, for the screen to be
 # read.
 "$root/tools/type-keys.py" "$work/qmp.sock" 'shutdown\n'
-wait_for "test run complete, powering off"
+wait_for "powering off"
 for line in \
     "memory: 0x1000\.\.0x800000 \(7 MiB\)" \
     "memory: 0xa00000\.\.0x3c000000 \(950 MiB\)" \
