@@ -145,7 +145,7 @@ fn Lexer.run(self) -> Result<Nil, SyntaxError> {
         self.next()?
     }
     self.count()
-    self.push(self.end, Eof)
+    self.push(self.end, .Eof)
     Ok(nil)
 }
 
@@ -169,7 +169,7 @@ fn Lexer.next(self) -> Result<Nil, SyntaxError> {
         '\'' => {
             self.i += 1
             let ch = self.character()?
-            self.push(start, CharLit(ch))
+            self.push(start, .CharLit(ch))
         }
         _ if c.is_ascii_digit() => {
             let tok = self.number()?
@@ -185,8 +185,8 @@ fn Lexer.newline(self) {
     let n = self.tokens.len()
     let depth = self.open.len()
     let significant = depth == 0 || self.open[depth - 1] == '{'
-    if significant && n > 0 && self.tokens[n - 1].tok != Newline {
-        self.push(self.i, Newline)
+    if significant && n > 0 && self.tokens[n - 1].tok != .Newline {
+        self.push(self.i, .Newline)
     }
     self.i += 1
     self.line += 1
@@ -203,7 +203,7 @@ fn Lexer.word(self) {
         n += 1
     }
     let field = self.peek(n) == ':' || self.after_dot()
-    self.push(start, if !field && KEYWORDS.contains(word) { Word } else { Name })
+    self.push(start, if !field && KEYWORDS.contains(word) { .Word } else { .Name })
 }
 
 /// Take the next byte if it is `b`.
@@ -249,7 +249,7 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
         '<' | '>' => self.shift(c),
         _ => return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")),
     }
-    self.push(start, Word)
+    self.push(start, .Word)
     Ok(nil)
 }
 
@@ -313,16 +313,16 @@ fn Lexer.number(self) -> Result<Tok, SyntaxError> {
         self.i += 2
         self.i = self.word_end(self.i)
         let text = self.source.byte_slice(start, end: self.i)
-        return Ok(IntLit(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
+        return Ok(.IntLit(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
     }
     self.skip_digits()
     if self.peek(0) == '.' && self.peek(1).is_ascii_digit() && !self.after_dot() {
         self.i += 1
         self.skip_digits()
-        return Ok(FloatLit(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
+        return Ok(.FloatLit(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
     }
     let text = self.source.byte_slice(start, end: self.i)
-    Ok(IntLit(self.parse(text: text.replace(from: "_", to: ""), digits: text, 10)?))
+    Ok(.IntLit(self.parse(text: text.replace(from: "_", to: ""), digits: text, 10)?))
 }
 
 /// The character an escape stands for: `b` came after a backslash.
@@ -404,12 +404,12 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
         match c {
             '"' => {
                 if pieces.len() == 0 {
-                    return Ok(StrLit(text.to_str()))
+                    return Ok(.StrLit(text.to_str()))
                 }
                 if text.byte_len() > 0 {
-                    pieces.push(Text(text.to_str()))
+                    pieces.push(.Text(text.to_str()))
                 }
-                return Ok(Interp(pieces))
+                return Ok(.Interp(pieces))
             }
             '{' if self.peek(0) == '{' => {
                 self.i += 1
@@ -418,7 +418,7 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
             '{' => {
                 let code = self.code(start)?
                 if text.byte_len() > 0 {
-                    pieces.push(Text(text.to_str()))
+                    pieces.push(.Text(text.to_str()))
                     text = StrBuilder()
                 }
                 pieces.push(code)
@@ -448,7 +448,7 @@ fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     }
     let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
     self.i = end + 1
-    Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
+    Ok(.Code { text, line: u32(self.line), col: u32(self.col + skipped) })
 }
 
 /// Where the code that starts at `start` ends: its closing brace.
@@ -503,20 +503,20 @@ fn toks(source: Str) -> Result<List<Str>, Str> {
 
 fn shown(token: Token, source: Str) -> Str {
     match token.tok {
-        IntLit(n) => "int {n}",
-        FloatLit(x) => "float {x}",
-        CharLit(c) => "char {c}",
-        StrLit(s) => "str {s}",
-        Interp(pieces) => pieces.iter().map(fn(p) {
+        .IntLit(n) => "int {n}",
+        .FloatLit(x) => "float {x}",
+        .CharLit(c) => "char {c}",
+        .StrLit(s) => "str {s}",
+        .Interp(pieces) => pieces.iter().map(fn(p) {
             match p {
-                Text(s) => "[{s}]",
-                Code { text, line, col } => "{line}:{col}[{text}]",
+                .Text(s) => "[{s}]",
+                .Code { text, line, col } => "{line}:{col}[{text}]",
             }
         }).to_list().join(" "),
-        Name => "name {source}",
-        Word => source,
-        Newline => "newline",
-        Eof => "eof",
+        .Name => "name {source}",
+        .Word => source,
+        .Newline => "newline",
+        .Eof => "eof",
     }
 }
 

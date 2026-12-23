@@ -12,10 +12,10 @@ let LABELS = "user.squire.labels"
 
 /// What a place can be.
 pub enum Found {
-    IsFolder,
+    Folder,
     /// How many bytes its newest version has, and that version's number: both
     /// 0 if it has none.
-    IsFile { size: Int, version: Int },
+    File { size: Int, version: Int },
 }
 
 /// What a folder has.
@@ -36,11 +36,11 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
 
 fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
-        return Ok(IsFolder)
+        return Ok(.Folder)
     }
     Ok(match listed(store, inode)?.last() {
-        Some(version) => IsFile { size: version.saved.size, version: version.number },
-        None => IsFile { size: 0, version: 0 },
+        Some(version) => .File { size: version.saved.size, version: version.number },
+        None => .File { size: 0, version: 0 },
     })
 }
 

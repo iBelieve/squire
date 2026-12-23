@@ -48,11 +48,11 @@ enum Fate {
 
 fn fate(time: Int, now: Int) -> Fate {
     if time == 0 || time > now {
-        StartsNow
+        .StartsNow
     } else if now - time > STAYS {
-        Goes
+        .Goes
     } else {
-        Stays
+        .Stays
     }
 }
 
@@ -80,14 +80,14 @@ fn erase_old<D: Disk>(store: Store<D>, now: Int) -> Result<Bool, Str> {
     for entry in store.volume.list(store.inode(DELETED)?)? {
         let Some(time) = deleted_at(entry.name) else { continue }
         let what = fate(time: time, now: now)
-        if what == Stays {
+        if what == .Stays {
             continue
         }
         if left == 0 {
             return Ok(false)
         }
         left -= 1
-        if what == Goes {
+        if what == .Goes {
             erase(store, folder: DELETED, name: entry.name)?
         } else {
             store.change(fn() {
@@ -101,12 +101,12 @@ fn erase_old<D: Disk>(store: Store<D>, now: Int) -> Result<Bool, Str> {
 
 test "a deleted file stays for 30 days" {
     let deleted = 1_800_000_000
-    assert_eq(fate(time: deleted, now: deleted), Stays)
-    assert_eq(fate(time: deleted, now: deleted + STAYS), Stays)
-    assert_eq(fate(time: deleted, now: deleted + STAYS + 1), Goes)
+    assert_eq(fate(time: deleted, now: deleted), .Stays)
+    assert_eq(fate(time: deleted, now: deleted + STAYS), .Stays)
+    assert_eq(fate(time: deleted, now: deleted + STAYS + 1), .Goes)
     // The clock was not set, or was ahead, when it was deleted.
-    assert_eq(fate(time: 0, now: deleted), StartsNow)
-    assert_eq(fate(time: deleted + 1, now: deleted), StartsNow)
+    assert_eq(fate(time: 0, now: deleted), .StartsNow)
+    assert_eq(fate(time: deleted + 1, now: deleted), .StartsNow)
     assert_eq(deleted_at(name_for(time: deleted, inode: 12)), Some(deleted))
     assert_eq(deleted_at("other"), None)
 }

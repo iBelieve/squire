@@ -66,8 +66,7 @@ mod wit;
 
 use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::parser::{parse, prelude};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -121,7 +120,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
             ));
         }
     }
-    let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
+    let prelude = prelude();
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
     let mut checker = Checker::recording();
     checker
