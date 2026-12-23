@@ -104,7 +104,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Add text to a StrBuilder with no string made first in more cases: `out.push(if a { "x" } else { s.byte_slice(start: 0, end: n) })` and `out.push(x.hex())` still make one.
 - Write Floats that take 16 or 17 digits faster, such as `0.1 + 0.2`. Each takes about 1 µs; one of up to 15 digits takes a tenth of that.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
-- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
+- Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
+- Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
+- Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
+- Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that a release build of the store compiles in.
+- Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
 - Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.

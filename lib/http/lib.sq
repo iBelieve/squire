@@ -9,8 +9,8 @@
 //     let reader = ResponseReader(request.method)
 //     while !reader.is_done() {
 //         reader.add(connection.read()?)?
-//         // reader.head() once reader.has_head(), and reader.take() for the
-//         // body so far.
+//         // reader.head() once it is there, and reader.take() for the body
+//         // so far.
 //     }
 pub use @/headers/{ContentType, Header}
 pub use @/url/Url

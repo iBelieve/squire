@@ -182,6 +182,7 @@ fn block_area(all: List<Attribute>, size: Int) -> Bytes {
 /// values from the end down. They have to fit.
 fn area(all: List<Attribute>, first: Int, size: Int) -> Bytes
     requires first >= 0 && first + entries_size(all) + 4 <= size
+    ensures result.len() == size
 {
     var made = bytes(size)
     var at = first
@@ -253,7 +254,9 @@ pub fn files_of(block: Bytes) -> Result<Int, Str> {
 }
 
 /// `block`, used by one file less.
-pub fn with_one_less(own block: Bytes) -> Result<Bytes, Str> {
+pub fn with_one_less(own block: Bytes) -> Result<Bytes, Str>
+    ensures Ok(new) => new.len() == old(block.len())
+{
     let header = BlockHeader.from_bytes(block, 0)?
     BlockHeader { files: header.files - 1, ..header }.write_to(block, 0)
     Ok(block)
