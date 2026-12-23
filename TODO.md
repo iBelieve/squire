@@ -43,7 +43,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
-- List the files in the trash, and bring one back. Deleted files stay there for 30 days, but nothing shows them.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
 - Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
@@ -84,6 +83,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
+- Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
+- Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
 - Move `lang/src/purity.rs` to Squire (`lang/parser`), and with it the last checks in `lang/src/check.rs`: that contracts only look at values, and which methods can break an `invariant`. `lang/src/rules.rs`, which works out a `where` for data files, then does what `lang/parser/fixed.sq` does too.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
@@ -107,8 +109,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
+- Give Str a `repeat`, as lists have. It is `[" "].repeat(n).join("")` now.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `use` lists over several lines in `lang/parser`.
+- Use `repeat`, and `use` lists over several lines, in `lang/parser`.
 - Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
@@ -117,6 +120,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
+- Number the cases of an enum that has some holding values. `side.index()` and `Side.cases()` need all of them to hold nothing.
 - Order enums (Options too) and lists with `<`, and sort by them.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.

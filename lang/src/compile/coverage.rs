@@ -185,6 +185,8 @@ pub const FORMS: &[&str] = &[
     "callee method",
     "callee static",
     "callee trait",
+    "callee cases",
+    "callee index of a case",
     "piece text",
     "piece code",
 ];
@@ -291,6 +293,8 @@ pub fn callee(callee: &Callee) -> &'static str {
         Callee::Method(_) => "callee method",
         Callee::Static(_) => "callee static",
         Callee::Trait(_) => "callee trait",
+        Callee::Cases(_) => "callee cases",
+        Callee::CaseIndex => "callee index of a case",
     }
 }
 
