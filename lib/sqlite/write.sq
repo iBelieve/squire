@@ -823,10 +823,6 @@ pub fn Target<F>.takes_rowids_of(self, source: Target<F>) -> Result<Bool, Str> {
 
 /// Whether it has the same entries for the same rows, in the same order.
 fn Keeper<F>.is_like(self, other: Keeper<F>) -> Bool {
-    let same_order = match (self.tree.order, other.tree.order) {
-        (Some(a), Some(b)) => a.collations == b.collations && a.descending == b.descending,
-        _ => false,
-    }
-    same_order && self.unique == other.unique && self.conflict == other.conflict && self.parts == other.parts &&
-        self.filter == other.filter
+    self.tree.order == other.tree.order && self.unique == other.unique && self.conflict == other.conflict &&
+        self.parts == other.parts && self.filter == other.filter
 }
