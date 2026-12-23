@@ -74,6 +74,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
+- Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
+- Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
 - Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.

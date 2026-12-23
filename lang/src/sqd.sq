@@ -134,7 +134,7 @@ fn SqdScanner.nest(self) -> Result<Nil, Str> {
 // The name here, or "" if there is none.
 fn SqdScanner.name(self) -> Str {
     let start = self.at
-    if !self.peek().is_ascii_digit() {
+    if !self.starts_raw() && !self.peek().is_ascii_digit() {
         while self.peek().is_ascii_alphanumeric() || self.peek() == '_' { self.at += 1 }
     }
     self.text.byte_slice(start, end: self.at)
@@ -183,6 +183,7 @@ fn SqdScanner.value(self, field: Str) -> Result<SqdValue, Str> {
     let line = self.line
     let node: SqdNode = match self.peek() {
         '"' => .Str(self.string()?),
+        'r' if self.starts_raw() => .Str(self.raw_string()?),
         '\'' => .Char(self.character()?),
         '[' => .List(self.list(field)?),
         '.' => self.case(field)?,
@@ -299,6 +300,34 @@ fn SqdScanner.string(self) -> Result<Str, Str> {
         }
         text.push_char(c)
     }
+}
+
+// Where the opening quote of a raw string has to be, if one is next: `r"..."`,
+// or with any number of `#`, `r#"..."#`.
+fn SqdScanner.raw_quote(self) -> Int {
+    var quote = self.at + 1
+    while self.text.holds_at_byte(quote, "#") { quote += 1 }
+    quote
+}
+
+fn SqdScanner.starts_raw(self) -> Bool {
+    self.peek() == 'r' && self.text.holds_at_byte(self.raw_quote(), "\"")
+}
+
+// The raw string that is next: everything in it stands for itself.
+fn SqdScanner.raw_string(self) -> Result<Str, Str> {
+    let quote = self.raw_quote()
+    let closing = "\"{self.text.byte_slice(start: self.at + 1, end: quote)}"
+    self.at = quote + 1
+    while !self.text.holds_at_byte(self.at, closing) {
+        if self.at >= self.end || self.peek() == '\n' {
+            return Err(self.error("this string has no closing {closing} on its line"))
+        }
+        self.at += 1
+    }
+    let end = self.at
+    self.at += closing.byte_len()
+    Ok(self.text.byte_slice(start: quote + 1, end))
 }
 
 fn SqdScanner.character(self) -> Result<Char, Str> {

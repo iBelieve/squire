@@ -532,7 +532,7 @@ test "each method's function sends that method, the body and the headers" {
 
 test "headers can come from the library" {
     answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
-    let response = await Http.post("https://example.com/", bytes("{{}}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
+    let response = await Http.post("https://example.com/", bytes(r"{}"), headers: [Header.content_type(.Json), ("X-Two", "2")])?
     assert_eq(response.status, u16(204))
     assert(requests.contains("Content-Type: application/json\r\nX-Two: 2\r\n"), requests)
 }

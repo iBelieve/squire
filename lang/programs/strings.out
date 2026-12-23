@@ -16,6 +16,7 @@ true true true false false Some(5) true
 [a b] [x ] [ x] []
 ["a", "b", "", "c"] [] ["x"] [""] ["a"]
 a--b--c ba hello x
+\d{4}\ say "hi" {{1}} a"#b 2 "} 0 same
 Ok(42) Ok(-9223372036854775808) Ok(9223372036854775807) Ok(7) Ok(7)
 Err("\"9223372036854775808\" is not an Int") Err("\"-9223372036854775809\" is not an Int") Err("\"\" is not an Int") Err("\"-\" is not an Int") Err("\" 1\" is not an Int") Err("\"12a\" is not an Int") Err("\"1_000\" is not an Int")
 01234é 7 

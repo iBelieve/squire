@@ -31,7 +31,7 @@
 //!
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
-//! Squire.
+//! Squire. A raw string is Squire's too: `r"\d{4}"`.
 //!
 //! A Squire program reads one with `Service.from_sqd(text)`
 //! ([`crate::sqd`]), and this module reads those the tools need.
@@ -348,7 +348,9 @@ impl Parser<'_> {
         let rest = &self.code[start..];
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         let name = &rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())];
-        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        // A raw string (`r"..."`) starts with a letter too.
+        let raw = matches!(self.peek(), Tok::Str(_));
+        if raw || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
             return None;
         }
         self.at += 1;

@@ -53,7 +53,7 @@ pub fn check_name(name: Str) -> Result<Nil, Str> {
 }
 
 fn can_be_long(c: Char) -> Bool {
-    int(c) >= 32 && !"\"*/:<>?\\|".contains(str(c))
+    int(c) >= 32 && !r#""*/:<>?\|"#.contains(str(c))
 }
 
 fn can_be_short(c: Char) -> Bool {
