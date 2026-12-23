@@ -224,3 +224,26 @@ test "calls, one input after another" {
         ],
     ])
 }
+
+test "a type's functions as values" {
+    let file = "resource File {{ name: Str }}\nfn File.drop(self) {{ print(self.name) }}\nfn File.eat(own self) -> Str {{ self.name }}\nfn File.new(name: Str) -> File {{ File {{ name }} }}\nfn File.title(self) -> Str {{ self.name }}"
+    let defines = "resource File; File.drop: fn(File); File.eat: fn(File) -> Str; File.new: fn(Str) -> File; File.title: fn(File) -> Str"
+    all_follow([
+        [(file, defines), ("File.new", "fn(Str) -> File"), ("let f = File.title", "f: fn(File) -> Str"), ("[1].iter().map(File.new).to_list()", "1:21: argument 1 of Iter.map should be fn(Int) -> _, not fn(Str) -> File")],
+        [(file, defines), ("File.drop", "1:6: drop runs by itself when the owner is done with it, so it is never passed as a value")],
+        [(file, defines), ("File.eat", "1:6: File.eat takes own parameters, so it is only called, never passed as a value")],
+        [(file, defines), ("File.size", "1:6: File has no function size: fn File.size(self) defines one")],
+        [(file, defines), ("{{ let File = (1, 2); File.0 }}", "Int")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.cases", "1:6: Side.cases is built in: call it, or pass fn() {{ Side.cases() }} instead")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.index", "1:6: index is a built-in method: call it, or pass fn(x) {{ x.index() }} instead")],
+        [("trait Show {{ fn show(self) -> Str }}", "trait Show"), ("[1].iter().map(Show.show)", "1:21: Show.show is a trait's: call it on a value, or pass fn(x) {{ x.show() }} instead")],
+        [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.to_bytes", "fn(Size) -> Bytes")],
+        [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.write_to", "1:6: Size.write_to changes what it is given, so it is only called, never passed as a value")],
+    ])
+    all_answer([
+        ("[\"a\"].iter().map(Str.byte_len).to_list()", "1:22: byte_len is a built-in method: call it, or pass fn(x) {{ x.byte_len() }} instead"),
+        ("Set.insert", "1:5: Set.insert changes what it is given, so it is only called, never passed as a value"),
+        ("Map.at", "1:5: Map's method at is its own: write m[key]"),
+        ("Str.nope", "1:5: Str has no function nope: fn Str.nope(self) defines one"),
+    ])
+}

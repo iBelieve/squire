@@ -32,12 +32,13 @@ let LINE = u32(1) << 29
 
 let AT = Pos { line: LINE, col: 1 }
 
-/// The names `from_sqd` is called on in the code, its tests too, and where.
+/// The names `from_sqd` is called on in the code, or named as a value of, its tests too, and where.
 fn read_types(code: List<Placed>) -> List<(Str, Pos)> {
     var found: List<(Str, Pos)> = []
     let look = fn(body: List<Stmt>) {
         let _ = any_node(body, into_functions: true, fn(node) {
-            if let .Expr(Expr { kind: .Method { base: Expr { kind: .Var(of), at, .. }, name, .. }, .. }) = node {
+            // As a value too: `texts.iter().map(Settings.from_sqd)`.
+            if let .Expr(Expr { kind: .Method { base: Expr { kind: .Var(of), at, .. }, name, .. } | .Field { base: Expr { kind: .Var(of), at, .. }, name }, .. }) = node {
                 if name == FROM_SQD {
                     found.push((of.means, at))
                 }

@@ -195,7 +195,7 @@ pub class Clock {
     var time: Option<Result<Int, Str>>,
 }
 
-pub fn Clock.new(read: fn() -> Result<Int, Str>) -> Clock {
+pub fn Clock.new(read: sync fn() -> Result<Int, Str>) -> Clock {
     Clock { read: read, time: None }
 }
 

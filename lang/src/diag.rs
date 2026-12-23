@@ -905,7 +905,10 @@ static CODES: &[Code] = &[
         title: "a call that can suspend without await, or await on one that cannot",
         explain: "A call that can suspend (it waits, so other tasks run) is marked with await, so readers\n\
                   see where the world may change. await before a call that cannot suspend is an error too.\n\n\
-                  let body = await fetch(url)",
+                  let body = await fetch(url)\n\n\
+                  A function can be passed one that suspends, and calls it with await: it then suspends\n\
+                  if that one does. If it should not, say so in the type, and call it without await:\n\n\
+                  fn until(is_ready: sync fn() -> Bool) { while !is_ready() { await yield_now() } }",
         patterns: &[
             "the loop needs `await`",
             "so it needs `await`",
@@ -917,7 +920,8 @@ static CODES: &[Code] = &[
         name: "cannot-suspend",
         title: "code that can suspend where nothing may",
         explain: "Some places run without waiting: a trait's methods, a record's function fields, a\n\
-                  module's top-level code. A function that can suspend cannot go there (not yet).",
+                  module's top-level code. A function that can suspend cannot go there (not yet). Nor can it\n\
+                  go to a parameter whose type is sync fn(...): its function calls it without waiting.",
         patterns: &[
             "cannot suspend",
             "a function that can suspend cannot go",
@@ -1172,6 +1176,7 @@ static CODES: &[Code] = &[
             "has no field",
             "has no case",
             "has no static function",
+            "has no function",
             "holds no value",
             "unknown",
         ],
@@ -1180,7 +1185,8 @@ static CODES: &[Code] = &[
         name: "wrong-use",
         title: "a function, method, type or case used the wrong way",
         explain: "Built-ins are either functions or methods, never both; types are made with Name { ... };\n\
-                  cases that hold a value are called with it. The message names the right form.",
+                  cases that hold a value are called with it. The message names the right form. A function\n\
+                  defined on a type is a value by its whole name: ps.iter().map(Point.norm).",
         patterns: &[
             "is a static function",
             "runs by itself",
@@ -1201,6 +1207,7 @@ static CODES: &[Code] = &[
             "is an enum, not a record",
             "is an enum: match on it",
             "takes own parameters, so it is only called",
+            "changes what it is given, so it is only called",
             "Self is the type",
             "first parameter is self",
         ],

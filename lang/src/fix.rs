@@ -508,6 +508,10 @@ fn argument_name(code: &Code, message: &str) -> Option<Edits> {
 /// `await` goes before a call, or after a loop's `for`; or out.
 fn needs_await(code: &Code, message: &str) -> Option<Edits> {
     let here = code.here;
+    // Its author knows whether what it is passed may suspend.
+    if message.contains("unless its parameter's type is sync fn") {
+        return None;
+    }
     if message.contains("remove the `await`") {
         // A loop's error is at its start: `for await x in`, or `in await`.
         let at = match code.is(here, &Tok::For) && !code.is(here + 1, &Tok::Await) {
@@ -862,6 +866,8 @@ mod tests {
                 "fn f(xs: List<Str>) { for x in xs { print(x) } }",
             ),
         ]);
+        // It may be meant for a `sync fn`.
+        left(&[("fn f(g: fn()) { g() }", "needs-await")]);
     }
 
     #[test]

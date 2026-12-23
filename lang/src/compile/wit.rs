@@ -1088,10 +1088,7 @@ impl<'d> Glue<'d> {
                     mutable: true,
                     shared: false,
                 },
-                match val {
-                    ValType::Ref(r) => wasm_encoder::ConstExpr::ref_null(r.heap_type),
-                    _ => wasm_encoder::ConstExpr::i32_const(0),
-                },
+                &[super::zero(val)],
             )
         };
         let items = global(c, reference(array));
@@ -1342,14 +1339,14 @@ impl<'d> Glue<'d> {
 
     /// The function the preamble's `__host(import, ...)` calls: Squire
     /// values in, the import's result as a Squire value out.
-    pub fn import(&self, c: &mut Compiler, func: &Func, stub: u32, index: u32) -> Gen {
+    pub fn import(&self, c: &mut Compiler, func: &Func, import: u32, index: u32) -> Gen {
         let params: Vec<ValType> = func.params.iter().map(|t| c.val(&self.squire(t))).collect();
         let mut f = FnGen::new(Rc::new([]), params, Ty::Nil, false);
         let value = f.local(c.val(&self.ret(func)));
         let region = f.local(ValType::I32);
         match func.is_async {
-            true => self.call_async(c, &mut f, func, stub, value, region)?,
-            false => self.call_sync(c, &mut f, func, stub, value, region)?,
+            true => self.call_async(c, &mut f, func, import, value, region)?,
+            false => self.call_sync(c, &mut f, func, import, value, region)?,
         }
         f.emit(I::LocalGet(region));
         f.emit(I::Call(rt::func::region_free));
@@ -1366,7 +1363,7 @@ impl<'d> Glue<'d> {
         c: &mut Compiler,
         f: &mut FnGen,
         func: &Func,
-        stub: u32,
+        import: u32,
         value: u32,
         region: u32,
     ) -> Gen {
@@ -1381,7 +1378,7 @@ impl<'d> Glue<'d> {
                 _ => None,
             };
             push_args(f, &args, out);
-            f.emit(I::Call(stub));
+            f.emit(I::Call(import));
             match (&func.result, out) {
                 (None, _) => emit_zero(f, ValType::I32),
                 (Some(t), Some(out)) => self.load(c, f, t, out, 0)?,
@@ -1410,7 +1407,7 @@ impl<'d> Glue<'d> {
         c: &mut Compiler,
         f: &mut FnGen,
         func: &Func,
-        stub: u32,
+        import: u32,
         value: u32,
         region: u32,
     ) -> Gen {
@@ -1439,7 +1436,7 @@ impl<'d> Glue<'d> {
             f.emit(I::Call(rt::func::region_end));
             f.emit(I::LocalSet(region));
             push_args(f, &args, out);
-            f.emit(I::Call(stub));
+            f.emit(I::Call(import));
             f.emit(I::LocalSet(status));
             Ok(())
         })?;
@@ -1876,7 +1873,7 @@ fn try_start(c: &mut Compiler, main: u32) -> u32 {
             mutable: true,
             shared: false,
         },
-        wasm_encoder::ConstExpr::i32_const(0),
+        &[super::zero(ValType::I32)],
     );
     c.m.name_global(started, "started");
     let message = ValType::Ref(RefType {
@@ -2022,15 +2019,15 @@ fn settle_retired(c: &mut Compiler) -> Option<u32> {
     Some(index)
 }
 
-/// A stand-in for an import, of its lowered core signature: [`super::link`]
-/// makes it the import.
-pub(super) fn stub(c: &mut Compiler, params: &[Core], results: &[Core]) -> u32 {
+/// Import the function `name` of the core module `module`, of the core
+/// signature that the component model gives it.
+pub(super) fn import(c: &mut Compiler, module: &str, name: String, params: &[Core], results: &[Core]) -> u32 {
     let ty = c.m.plain_func_type(
         params.iter().map(|c| core_val(*c)).collect(),
         results.iter().map(|c| core_val(*c)).collect(),
     );
     let index = c.m.add_func(ty);
-    c.m.define_func(index, super::module::FuncBody::new([], &[I::Unreachable]));
+    c.m.import(index, module, name);
     index
 }
 

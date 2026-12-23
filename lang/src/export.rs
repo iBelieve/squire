@@ -266,7 +266,7 @@ impl<'a> Contract<'a> {
                 }
                 args.iter().for_each(|a| self.named(a, out));
             }
-            TypeExpr::Fn(params, ret) => {
+            TypeExpr::Fn(params, ret, _) => {
                 params.iter().for_each(|p| self.named(p, out));
                 if let Some(ret) = ret {
                     self.named(ret, out);
