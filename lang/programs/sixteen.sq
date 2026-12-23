@@ -54,6 +54,19 @@ fn waits(b: U8) -> Int {
 }
 print(await at_once([fn() { await waits('7') }, fn() { await waits('f') }, fn() { await waits('g') }]))
 ---
+// Only sixteen bytes and masks have these methods, so other types can too, and
+// variables and functions can have their names.
+trait Same { fn equals(self, other: Self) -> Bool }
+impl Same for Str { fn equals(self, other: Str) -> Bool { self == other } }
+record Box { n: Int }
+fn Box.less_than(self, n: Int) -> Bool { self.n < n }
+fn before_first(n: Int) -> Int { n - 1 }
+fn alike<T: Same>(x: T) -> Bool { x.equals(x) }
+let any_set = before_first(3)
+let less_than = fn(n: Int) { n * any_set }
+print("a".equals("b"), alike("a"), Box { n: 1 }.less_than(2), any_set, less_than(4))
+print("0123456789abcdef".u8x16_at(0).equals('2').before_first())
+---
 print("0123456789abcde".u8x16_at(0))
 ---
 print("0123456789abcdef".u8x16_at(-1))

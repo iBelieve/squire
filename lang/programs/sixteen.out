@@ -32,6 +32,9 @@ Some(mask16(0001000000000000))
 ---
 [7, 15, 16]
 ---
+false true true 2 8
+2
+---
 error: u8x16_at: 16 bytes at 0 are not within the 15 there are
 ---
 error: u8x16_at: 16 bytes at -1 are not within the 16 there are

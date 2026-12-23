@@ -252,8 +252,10 @@ pub fn Checker.not_shadowing(self, name: Str, is_fresh: Bool) -> Result<Nil, Str
 }
 
 pub fn Checker.define(self, name: Str, ty: Ty, kind: Kind) -> Result<Nil, Str> {
-    if builtin(own_name(name)) is Some(_) {
-        return Err("{name} is built in: pick another name")
+    if let Some(found) = builtin(own_name(name)) {
+        if found.only_on() is None {
+            return Err("{name} is built in: pick another name")
+        }
     }
     if let Some((key, method)) = method_parts(name) {
         hides_built_in(key, method)?
@@ -336,7 +338,7 @@ pub let BUILT_IN_TYPES = [
 /// always means the built-in, whatever is defined later.
 pub fn hides_built_in(key: Str, method: Str) -> Result<Nil, Str> {
     match builtin(method) {
-        Some(found) if found.is_method && BUILT_IN_TYPES.contains(key) =>
+        Some(found) if found.is_method && BUILT_IN_TYPES.contains(key) && found.only_on().unwrap_or(key) == key =>
             Err("{method} is a built-in method ({found.usage}): {key} cannot have one of its own, so pick another name"),
         _ => Ok(nil),
     }
