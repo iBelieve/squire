@@ -2,10 +2,10 @@
 
 /// A quarter of what an app has, 64 MiB: half of that has to be free, to
 /// move everything over when memory is tidied up, and the app needs some.
-pub let ROOM = 16777216
+pub const ROOM = 16777216
 
 /// What a value or a row takes besides its text, about.
-pub let EACH = 64
+pub const EACH = 64
 
 /// The memory that is left for the rows of a query to be sorted, those that
 /// DISTINCT saw, and text that is put together.

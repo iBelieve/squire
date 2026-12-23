@@ -6,7 +6,7 @@ fn note(n: Int) -> Int {
     log.text = log.text + str(n)
     n
 }
-let n = 100
+const n = 100
 fn with_global(a: Int) -> Int { a + n }
 fn minus(a: Int, b: Int) -> Int { a - b }
 fn unused(_a: Int, b: Int) -> Int { b }
@@ -45,7 +45,7 @@ fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { 
 fn after_first(xs: List<Int>) -> Option<Int> { Some(first(xs)? + 1) }
 fn both(xs: List<Int>, ys: List<Int>) -> Option<Int> { Some(after_first(xs)? * after_first(ys)?) }
 print(even(10), odd(10), even(7), down(20))
-let k = 3
+const k = 3
 print(apply(inc, 1), apply(fn(x) { x * k }, 5), [1, 2].iter().map(inc).to_list())
 print(both(xs: [1], ys: [2]), both(xs: [], ys: [2]), both(xs: [1], ys: []))
 ---
@@ -133,7 +133,7 @@ fn main() {
 main()
 ---
 // Adding a number known here checks for overflow with one comparison.
-let big = 0x7fff_ffff_ffff_ffff
+const big = 0x7fff_ffff_ffff_ffff
 var x = big - 1
 x += 1
 print(x == big, x + 0 == x, x - 0 == x, x + -1 < x)
@@ -152,7 +152,7 @@ var x = 0x7fff_ffff_ffff_fffe
 print(x - -1)
 print(x - -2)
 ---
-let lowest = -0x7fff_ffff_ffff_ffff - 1
+const lowest = -0x7fff_ffff_ffff_ffff - 1
 var x = lowest + 1
 x += -1
 print(x)

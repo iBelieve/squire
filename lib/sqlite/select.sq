@@ -74,7 +74,7 @@ pub enum Of {
 /// the new one (`right`).
 pub record Join { left: Bool, right: Bool, natural: Bool }
 
-let INNER = Join { left: false, right: false, natural: false }
+const INNER = Join { left: false, right: false, natural: false }
 
 /// All of `table`.
 pub fn Select.of_table(table: Of) -> Select {

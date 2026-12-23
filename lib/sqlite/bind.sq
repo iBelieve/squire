@@ -150,8 +150,8 @@ pub class Reads {
 
 /// The most of that, with `QUERY` for each query. Planning and running what
 /// is in something else takes some of the stack.
-let MAX_DEPTH = 1000
-pub let QUERY = 8
+const MAX_DEPTH = 1000
+pub const QUERY = 8
 
 /// Go into `levels` more of them, until `Reads.leave`.
 pub fn Reads.enter(self, levels: Int) -> Result<Nil, Str> {
@@ -168,7 +168,7 @@ pub fn Reads.leave(self, levels: Int) -> Nil {
 
 /// The most memory for `planned`. A SELECT in WITH can use the one before it more
 /// than once, and so on: that soon takes all there is.
-let MOST_PLANNED = 8388608
+const MOST_PLANNED = 8388608
 
 pub fn Reads.plan(self, size: Int) -> Result<Nil, Str> {
     self.planned += size

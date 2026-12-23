@@ -60,6 +60,9 @@ pub class Note {
     var share: Share,
     /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
     var item_changes: Bool,
+    /// Whether it is the list of a `let` name that never goes on to anything that keeps
+    /// it, and so is done with as the name's last use is.
+    var only_read: Bool,
     /// For `x?`, whether the lists in what it gives may be in a value that holds
     /// others of its type: they do not know that something else has them.
     var nests: Bool,
@@ -68,7 +71,7 @@ pub class Note {
     var object_field: Option<Bool>,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, nests: false, object_field: None } }
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, object_field: None } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {

@@ -10,7 +10,7 @@ pub enum Function {
 }
 
 /// The most arguments there can be, where any number will do.
-let ANY = 1000
+const ANY = 1000
 
 /// The function `name`, in lower case, and the fewest and the most arguments
 /// it takes.
@@ -164,7 +164,7 @@ fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
 }
 
 /// The most bytes of a pattern.
-let MAX_PATTERN = 50_000
+const MAX_PATTERN = 50_000
 
 /// The character that is all of `value`; None for NULL.
 fn escape_in(value: Value) -> Result<Option<Char>, Str> {

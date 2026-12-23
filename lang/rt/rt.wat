@@ -263,31 +263,35 @@
 
   ;; Copy the first `len` bytes of `s` to `ptr`.
   (func $start_to_mem (param $s (ref null $bytes)) (param $len i32) (param $ptr i32)
+    (call $part_to_mem (local.get $s) (i32.const 0) (local.get $len) (local.get $ptr)))
+
+  ;; Copy the `len` bytes at `from` of `s` to `ptr`.
+  (func $part_to_mem (param $s (ref null $bytes)) (param $from i32) (param $len i32) (param $ptr i32)
     (local $i i32) (local $last i32)
     (if (i32.ge_u (local.get $len) (i32.const 16))
       (then
         (local.set $last (i32.sub (local.get $len) (i32.const 16)))
         (loop $next
           (v128.store align=1 (i32.add (local.get $ptr) (local.get $i))
-            (v128.load (type $bytes) align=1 (local.get $s) (local.get $i)))
+            (v128.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $i))))
           (local.set $i (i32.add (local.get $i) (i32.const 16)))
           (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
         (v128.store align=1 (i32.add (local.get $ptr) (local.get $last))
-          (v128.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+          (v128.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $last))))
         (return)))
     (if (i32.ge_u (local.get $len) (i32.const 8))
       (then
         (local.set $last (i32.sub (local.get $len) (i32.const 8)))
         (i64.store align=1 (local.get $ptr)
-          (i64.load (type $bytes) align=1 (local.get $s) (i32.const 0)))
+          (i64.load (type $bytes) align=1 (local.get $s) (local.get $from)))
         (i64.store align=1 (i32.add (local.get $ptr) (local.get $last))
-          (i64.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+          (i64.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $last))))
         (return)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
         (i32.store8 (i32.add (local.get $ptr) (local.get $i))
-          (array.get_u $bytes (local.get $s) (local.get $i)))
+          (array.get_u $bytes (local.get $s) (i32.add (local.get $from) (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next))))
 
@@ -595,9 +599,9 @@
     (if (i32.gt_u (local.get $len) (i32.const 1048576))
       (then (call $fail_too_long (i32.const 2))))
     (local.set $out (array.new_default $bytes (local.get $len)))
-    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+    (call $copy (local.get $out) (i32.const 0)
       (local.get $a) (i32.const 0) (array.len (local.get $a)))
-    (array.copy $bytes $bytes (local.get $out) (array.len (local.get $a))
+    (call $copy (local.get $out) (array.len (local.get $a))
       (local.get $b) (i32.const 0) (array.len (local.get $b)))
     (local.get $out))
 
@@ -705,11 +709,54 @@
             (call $int_to_str (local.get $len))
             (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))))
 
+  ;; Copy the `n` bytes at `from` of `s` to `at` of `to`, another array. Few
+  ;; bytes are copied here, as a call of the engine costs more than they do.
+  (func $copy (param $to (ref null $bytes)) (param $at i32) (param $s (ref null $bytes)) (param $from i32) (param $n i32)
+    (local $i i32) (local $last i32)
+    (if (i32.gt_u (local.get $n) (i32.const 128))
+      (then
+        (array.copy $bytes $bytes (local.get $to) (local.get $at) (local.get $s) (local.get $from) (local.get $n))
+        (return)))
+    (if (i32.ge_u (local.get $n) (i32.const 16))
+      (then
+        (local.set $last (i32.sub (local.get $n) (i32.const 16)))
+        (loop $next
+          (v128.store (type $bytes) align=1 (local.get $to) (i32.add (local.get $at) (local.get $i))
+            (v128.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 16)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (v128.store (type $bytes) align=1 (local.get $to) (i32.add (local.get $at) (local.get $last))
+          (v128.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $last))))
+        (return)))
+    (if (i32.ge_u (local.get $n) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $n) (i32.const 8)))
+        (i64.store (type $bytes) align=1 (local.get $to) (local.get $at)
+          (i64.load (type $bytes) align=1 (local.get $s) (local.get $from)))
+        (i64.store (type $bytes) align=1 (local.get $to) (i32.add (local.get $at) (local.get $last))
+          (i64.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $last))))
+        (return)))
+    (if (i32.ge_u (local.get $n) (i32.const 4))
+      (then
+        (local.set $last (i32.sub (local.get $n) (i32.const 4)))
+        (i32.store (type $bytes) align=1 (local.get $to) (local.get $at)
+          (i32.load (type $bytes) align=1 (local.get $s) (local.get $from)))
+        (i32.store (type $bytes) align=1 (local.get $to) (i32.add (local.get $at) (local.get $last))
+          (i32.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $from) (local.get $last))))
+        (return)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (array.set $bytes (local.get $to) (i32.add (local.get $at) (local.get $i))
+          (array.get_u $bytes (local.get $s) (i32.add (local.get $from) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next))))
+
   ;; The bytes from `start` to `end` of `s`.
   (func $substr (param $s (ref null $bytes)) (param $start i32) (param $end i32) (result (ref null $bytes))
     (local $out (ref null $bytes))
     (local.set $out (array.new_default $bytes (i32.sub (local.get $end) (local.get $start))))
-    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+    (call $copy (local.get $out) (i32.const 0)
       (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
     (local.get $out))
 
@@ -773,8 +820,13 @@
             (call $int_to_str (i64.extend_i32_u (local.get $at)))))
         (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))
 
-  ;; `s.byte_slice(start, end)`, which must not cut a character.
+  ;; `s.byte_slice(start, end)`.
   (func $str_byte_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
+    (call $check_byte_slice (local.get $s) (local.get $start) (local.get $end))
+    (call $substr (local.get $s) (i32.wrap_i64 (local.get $start)) (i32.wrap_i64 (local.get $end))))
+
+  ;; `start..end` must be in `s`, and must not cut a character.
+  (func $check_byte_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64)
     (local $len i64)
     (local.set $len (i64.extend_i32_u (array.len (local.get $s))))
     (if (call $not_within (local.get $start) (local.get $end) (local.get $len))
@@ -785,8 +837,7 @@
         (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))))
     (if (call $inside_char (local.get $s) (i32.wrap_i64 (local.get $end)))
       (then (call $fail_inside (i32.wrap_i64 (local.get $end))
-        (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))))
-    (call $substr (local.get $s) (i32.wrap_i64 (local.get $start)) (i32.wrap_i64 (local.get $end))))
+        (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10))))))
 
   ;; `s.substring(start, end)`, in characters.
   (func $str_substring (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
@@ -1094,11 +1145,34 @@
 
   ;; Something else has `b` too, in a value with two names.
   (func $buf_hold (param $b (ref null $buf))
-    (struct.set $buf $shared (local.get $b) (i32.const 1)))
+    (struct.set $buf $shared (local.get $b)
+      (i32.or (struct.get $buf $shared (local.get $b)) (i32.const 1))))
+
+  ;; Another name for `b` that only reads it: the count of those, in the
+  ;; bits from 1 on, goes up. (With as many as fit, it is as any name.)
+  (func $buf_lend (param $b (ref null $buf)) (result (ref null $buf))
+    (if (i32.ge_u (struct.get $buf $shared (local.get $b)) (i32.const 0x7ffffffe))
+      (then (return (call $buf_share (local.get $b)))))
+    (struct.set $buf $shared (local.get $b)
+      (i32.add (struct.get $buf $shared (local.get $b)) (i32.const 2)))
+    (struct.new $buf (struct.get $buf $len (local.get $b)) (struct.get $buf $items (local.get $b)) (i32.const 2)))
+
+  ;; `name`, which `$buf_lend` made for `b`, is done with. If nothing has
+  ;; the bytes through it, and `b` has not got an array of its own since,
+  ;; `b` can change without a copy as before.
+  (func $buf_give_back (param $b (ref null $buf)) (param $name (ref null $buf))
+    (if (i32.and
+          (i32.eq (struct.get $buf $shared (local.get $name)) (i32.const 2))
+          (i32.and
+            (i32.ge_u (struct.get $buf $shared (local.get $b)) (i32.const 2))
+            (ref.eq (struct.get $buf $items (local.get $b)) (struct.get $buf $items (local.get $name)))))
+      (then
+        (struct.set $buf $shared (local.get $b)
+          (i32.sub (struct.get $buf $shared (local.get $b)) (i32.const 2))))))
 
   ;; `b`, out of a value that may have two names: shared if it has.
   (func $buf_out (param $b (ref null $buf)) (result (ref null $buf))
-    (if (result (ref null $buf)) (struct.get $buf $shared (local.get $b))
+    (if (result (ref null $buf)) (i32.and (struct.get $buf $shared (local.get $b)) (i32.const 1))
       (then (call $buf_share (local.get $b)))
       (else (local.get $b))))
 
@@ -1198,15 +1272,26 @@
           (struct.get $buf $items (local.get $more)) (struct.get $buf $len (local.get $more)))
       (then (call $fail_too_long_in (array.new_data $bytes $d_push_bytes (i32.const 0) (i32.const 10))))))
 
-  ;; Add the first `n` bytes of `s` to `b`, growing it to at least twice
-  ;; its length when it is full: 1 if it would be too long.
+  ;; Add the first `n` bytes of `s` to `b`: 1 if it would be too long.
   (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (if (i32.gt_u (i32.add (struct.get $buf $len (local.get $b)) (local.get $n)) (i32.const 1048576))
+      (then (return (i32.const 1))))
+    (call $add_part (local.get $b) (local.get $s) (i32.const 0) (local.get $n))
+    (i32.const 0))
+
+  ;; Building text. `b.push_str("{n}, {s}")` adds each part to `b` as it is,
+  ;; with no string made of it first (`compile/func/text.rs`). `b` may get
+  ;; longer than Bytes can be on the way: the compiled code checks at the end
+  ;; ($fail_added).
+
+  ;; Get `b` ready for `n` more bytes, in an array of its own of at least
+  ;; twice the length when it grows. Gives its length, where they go. What
+  ;; is in the array after that means nothing, so an add may write there.
+  (func $room (param $b (ref null $buf)) (param $n i32) (result i32)
     (local $len i32) (local $need i32) (local $grown (ref null $bytes))
     (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
     (local.set $need (i32.add (local.get $len) (local.get $n)))
-    (if (i32.gt_u (local.get $need) (i32.const 1048576))
-      (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $need) (array.len (struct.get $buf $items (local.get $b))))
       (then
         (local.set $grown (array.new_default $bytes
@@ -1217,10 +1302,99 @@
         (array.copy $bytes $bytes (local.get $grown) (i32.const 0)
           (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $len))
         (struct.set $buf $items (local.get $b) (local.get $grown))))
-    (array.copy $bytes $bytes (struct.get $buf $items (local.get $b)) (local.get $len)
-      (local.get $s) (i32.const 0) (local.get $n))
-    (struct.set $buf $len (local.get $b) (local.get $need))
-    (i32.const 0))
+    (local.get $len))
+
+  ;; Add the `n` bytes at `from` of `s`, which has them.
+  (func $add_part (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $from i32) (param $n i32)
+    (local $at i32)
+    (local.set $at (call $room (local.get $b) (local.get $n)))
+    (call $copy (struct.get $buf $items (local.get $b)) (local.get $at)
+      (local.get $s) (local.get $from) (local.get $n))
+    (struct.set $buf $len (local.get $b) (i32.add (local.get $at) (local.get $n))))
+
+  ;; Add a string.
+  (func $add_str (param $b (ref null $buf)) (param $s (ref null $bytes))
+    (call $add_part (local.get $b) (local.get $s) (i32.const 0) (array.len (local.get $s))))
+
+  ;; Add the first `n` (at most 8) bytes of `text`, the lowest first.
+  (func $add_short (param $b (ref null $buf)) (param $text i64) (param $n i32)
+    (local $at i32) (local $items (ref null $bytes))
+    (local.set $at (struct.get $buf $len (local.get $b)))
+    (local.set $items (struct.get $buf $items (local.get $b)))
+    ;; Most often there is room: a call less.
+    (if (i32.or (struct.get $buf $shared (local.get $b))
+          (i32.gt_u (i32.add (local.get $at) (i32.const 8)) (array.len (local.get $items))))
+      (then
+        (drop (call $room (local.get $b) (i32.const 8)))
+        (local.set $items (struct.get $buf $items (local.get $b)))))
+    (i64.store (type $bytes) align=1 (local.get $items) (local.get $at) (local.get $text))
+    (struct.set $buf $len (local.get $b) (i32.add (local.get $at) (local.get $n))))
+
+  ;; Add the first `n` (at most 32) bytes at `ptr`, where 32 can be read.
+  (func $add_mem (param $b (ref null $buf)) (param $ptr i32) (param $n i32)
+    (local $at i32)
+    (local.set $at (call $room (local.get $b) (i32.const 32)))
+    (v128.store (type $bytes) align=1 (struct.get $buf $items (local.get $b)) (local.get $at)
+      (v128.load align=1 (local.get $ptr)))
+    (v128.store (type $bytes) align=1 (struct.get $buf $items (local.get $b)) (i32.add (local.get $at) (i32.const 16))
+      (v128.load offset=16 align=1 (local.get $ptr)))
+    (struct.set $buf $len (local.get $b) (i32.add (local.get $at) (local.get $n))))
+
+  (func $add_int (param $b (ref null $buf)) (param $n i64)
+    (local $ptr i32)
+    ;; One digit is most common.
+    (if (i64.lt_u (local.get $n) (i64.const 10))
+      (then
+        (call $add_short (local.get $b) (i64.add (local.get $n) (i64.const 48)) (i32.const 1))
+        (return)))
+    (local.set $ptr (call $scratch (i32.const 32)))
+    (call $add_mem (local.get $b) (local.get $ptr) (call $sq_fmt_int (local.get $n) (local.get $ptr))))
+
+  (func $add_u64 (param $b (ref null $buf)) (param $n i64)
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 32)))
+    (call $add_mem (local.get $b) (local.get $ptr) (call $sq_fmt_u64 (local.get $n) (local.get $ptr))))
+
+  (func $add_float (param $b (ref null $buf)) (param $x f64)
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 32)))
+    (call $add_mem (local.get $b) (local.get $ptr) (call $sq_fmt_float (local.get $x) (local.get $ptr))))
+
+  (func $add_char (param $b (ref null $buf)) (param $c i32)
+    (if (i32.lt_u (local.get $c) (i32.const 0x80))
+      (then (call $add_short (local.get $b) (i64.extend_i32_u (local.get $c)) (i32.const 1)))
+      (else (call $add_str (local.get $b) (call $char_str (local.get $c))))))
+
+  ;; `b.push_str(...)` has added its parts to `b`, which was `was` bytes
+  ;; long and now is longer than Bytes can be. Fails as if it had made the
+  ;; string first.
+  (func $fail_added (param $b (ref null $buf)) (param $was i32)
+    (local $added i32)
+    (local.set $added (i32.sub (struct.get $buf $len (local.get $b)) (local.get $was)))
+    (struct.set $buf $len (local.get $b) (local.get $was))
+    (if (i32.gt_u (local.get $added) (i32.const 1048576))
+      (then (call $fail_too_long (i32.const 2))))
+    (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))
+
+  ;; Where a string of several parts is made: empty again. Nothing else runs
+  ;; from here to $text_made.
+  (global $text (mut (ref null $buf)) (ref.null $buf))
+  (func $text_start (result (ref null $buf))
+    (if (ref.is_null (global.get $text))
+      (then (global.set $text (call $buf_new (i32.const 256)))))
+    (struct.set $buf $len (global.get $text) (i32.const 0))
+    (global.get $text))
+
+  ;; The string that $text_start's Bytes hold.
+  (func $text_made (result (ref null $bytes))
+    (local $b (ref null $buf))
+    (local.set $b (global.get $text))
+    (if (i32.gt_u (struct.get $buf $len (local.get $b)) (i32.const 1048576))
+      (then (call $fail_too_long (i32.const 2))))
+    ;; A long one is not worth its memory until the next.
+    (if (i32.gt_u (array.len (struct.get $buf $items (local.get $b))) (i32.const 4096))
+      (then (global.set $text (ref.null $buf))))
+    (call $substr (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b))))
 
   ;; `b.pop()`.
   (func $bytes_pop (param $b (ref null $buf)) (result i64)
@@ -1341,13 +1515,30 @@
 
   ;; `b.utf8()`: the text, or null if it is not UTF-8.
   (func $bytes_utf8 (param $b (ref null $buf)) (result (ref null $bytes))
-    (local $s (ref null $bytes))
-    (local.set $s (array.new_default $bytes (struct.get $buf $len (local.get $b))))
-    (array.copy $bytes $bytes (local.get $s) (i32.const 0)
-      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
-    (if (i32.eqz (call $sq_utf8 (call $scratch_str (local.get $s)) (array.len (local.get $s))))
+    (local $s (ref null $bytes)) (local $len i32) (local $ascii i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $s (array.new_default $bytes (local.get $len)))
+    (call $copy (local.get $s) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $len))
+    ;; Most text is ASCII, all or most of it: 16 bytes at a time while it is.
+    (block $other
+      (loop $next
+        (br_if $other (i32.gt_u (i32.add (local.get $ascii) (i32.const 16)) (local.get $len)))
+        (br_if $other (i8x16.bitmask (v128.load (type $bytes) align=1 (local.get $s) (local.get $ascii))))
+        (local.set $ascii (i32.add (local.get $ascii) (i32.const 16)))
+        (br $next)))
+    (if (i32.eqz (call $rest_is_utf8 (local.get $s) (local.get $ascii)))
       (then (return (ref.null $bytes))))
     (local.get $s))
+
+  ;; Whether `s` is UTF-8 from byte `at`, where a character starts.
+  (func $rest_is_utf8 (param $s (ref null $bytes)) (param $at i32) (result i32)
+    (local $ptr i32) (local $len i32)
+    (local.set $len (i32.sub (array.len (local.get $s)) (local.get $at)))
+    (if (i32.eqz (local.get $len)) (then (return (i32.const 1))))
+    (local.set $ptr (call $scratch (local.get $len)))
+    (call $part_to_mem (local.get $s) (local.get $at) (local.get $len) (local.get $ptr))
+    (call $sq_utf8 (local.get $ptr) (local.get $len)))
 
   ;; Fail as `who`, which was to read or write the `size` bytes at `at` of the
   ;; `len` there are: "u16_be: 2 bytes at 7 are not within the 8 there are".

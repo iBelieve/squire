@@ -14,7 +14,7 @@ pub record Request {
 /// The headers that say where a request goes and where it ends. They are
 /// written here, so a program cannot make a server read one request as
 /// another, or as one for another host.
-let OWN_HEADERS = [
+const OWN_HEADERS = [
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
 ]
 
@@ -84,8 +84,8 @@ fn written(method: Str, own headers: List<(Str, Str)>, body: Str) -> Result<Str,
     Ok(data.utf8().unwrap_or("(not UTF-8)"))
 }
 
-let HOST = "HTTP/1.1\r\nHost: squire.test:8443\r\n"
-let USUAL = "User-Agent: Squire\r\nAccept: */*\r\n"
+const HOST = "HTTP/1.1\r\nHost: squire.test:8443\r\n"
+const USUAL = "User-Agent: Squire\r\nAccept: */*\r\n"
 
 test "a request says where it goes and who sends it" {
     assert_eq(written("GET", [], "")?, "GET /hello {HOST}{USUAL}\r\n")

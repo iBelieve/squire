@@ -158,7 +158,7 @@ record Item {
 class Planned { single: Single, items: List<Item>, binder: Binder, var reaches: Bool }
 
 /// The most tables in one FROM, as in SQLite.
-let MAX_TABLES = 64
+const MAX_TABLES = 64
 
 /// The query `select`, in the query `around` and the WITHs of `scope`.
 pub fn Query.new(select: Select, given: Given, around: Option<Binder>, scope: Option<Scope>, needs: Needs) -> Result<Query, Str> {
@@ -290,10 +290,10 @@ fn affinity_of(parts: List<(Compound, Planned)>, i: Int) -> Result<Option<Affini
 }
 
 /// Kinds of values, to be added up.
-let NUMBERS = 1
-let TEXTS = 2
-let BLOBS = 4
-let ANY = 7
+const NUMBERS = 1
+const TEXTS = 2
+const BLOBS = 4
+const ANY = 7
 
 /// The kinds of values that `expr` can give, as far as SQLite looks: this is
 /// what `binder` binds it to.

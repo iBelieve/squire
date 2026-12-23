@@ -365,7 +365,7 @@ fn Walk<F>.without(self, results: List<Value>) -> Row {
 class Entry { row: List<Value>, keys: List<Value>, size: Int }
 
 /// A limit that is more than can be sorted.
-let NO_LIMIT = 1_000_000
+const NO_LIMIT = 1_000_000
 
 /// The first `needed` rows of `lines` by `terms`, or all if that is not less
 /// than twice `NO_LIMIT`.

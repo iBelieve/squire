@@ -69,7 +69,7 @@ fn words(text: Str) -> Set<Str> {
 
 /// How many levels an expression can have. Working it out takes some of the
 /// stack for each.
-pub let MAX_HEIGHT = 200
+pub const MAX_HEIGHT = 200
 
 pub class Parser {
     sql: Str,
@@ -322,8 +322,8 @@ fn binary(tok: Tok) -> Option<(Binary, Int)> {
 }
 
 /// How tightly NOT binds, and `=`, IN, LIKE and the like.
-let NOT = 3
-let TEST = 4
+const NOT = 3
+const TEST = 4
 
 pub fn Parser.expr(self) -> Result<Expr, Str> {
     let expr = self.above(0)?
@@ -602,7 +602,7 @@ fn Parser.moment(self, moment: Moment) -> Result<Expr, Str> {
 }
 
 /// The most parameters, as in SQLite.
-let MAX_PARAMETERS = 32766
+const MAX_PARAMETERS = 32766
 
 fn Parser.column(self) -> Result<Expr, Str> {
     var quotes = self.quotes()
