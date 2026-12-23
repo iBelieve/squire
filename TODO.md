@@ -6,7 +6,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
 - Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
-- Remove files that Linux left without a name after a crash (its orphans), and finish its fast commits. Such a disk needs `e2fsck` before Squire can write to it. With the feature `orphan_file`, which newer versions of `mke2fs` turn on, so does every disk that was in use in Linux when the power failed, even if no such file is left.
+- Finish the fast commits that Linux left in the journal. Such a disk needs `e2fsck` before Squire can write to it.
+- Change files that ext2 or ext3 made, which have no extents. If Linux was removing one when the power failed, the disk needs `e2fsck` before Squire can write to it.
 - Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them. Linux also miscounts the links of such a folder if it has more than 65,000 folders in it, until `e2fsck` puts that right.
