@@ -217,10 +217,7 @@ fn Lexer.skip_digits(self) {
 }
 
 fn Lexer.after_dot(self) -> Bool {
-    match self.tokens.last() {
-        Some(Token { tok: .Dot, .. }) => true,
-        _ => false,
-    }
+    self.tokens.last() is Some(Token { tok: .Dot, .. })
 }
 
 /// Count the characters from `counted` to the next byte into the column.
@@ -376,11 +373,8 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
 /// characters, spaces other than ' ', and characters that only change how
 /// others look (zero-width ones, the byte order mark).
 fn is_invisible(c: Char) -> Bool {
-    match int(c) {
-        ..0x20 | 0x7f..0xa1 | 0xad | 0x61c | 0x1680 | 0x180e | 0x2000..0x2010 | 0x2028..0x2030 | 0x205f..0x2070 |
-            0x3000 | 0xfe00..0xfe10 | 0xfeff | 0xe0000..0xe1000 => true,
-        _ => false,
-    }
+    int(c) is ..0x20 | 0x7f..0xa1 | 0xad | 0x61c | 0x1680 | 0x180e | 0x2000..0x2010 | 0x2028..0x2030 |
+        0x205f..0x2070 | 0x3000 | 0xfe00..0xfe10 | 0xfeff | 0xe0000..0xe1000
 }
 
 /// `c` for an error: as it is, or its number if it would not show.
@@ -645,7 +639,7 @@ fn described_token(tok: Tok, source: Str) -> Str {
 }
 
 fn is_refused(source: Str) -> Bool {
-    toks(source).is_err()
+    toks(source) is Err(_)
 }
 
 test "characters" {
