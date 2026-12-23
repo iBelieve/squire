@@ -3,6 +3,48 @@
 package squire:parser@0.1.0;
 
 interface syntax {
+  /// Why code is wrong.
+  record refusal {
+    problems: list<problem>,
+    /// Where it calls `todo()`, which marks code not written yet.
+    todos: list<pos>,
+    /// Whether the source just stopped too soon: more lines could finish it.
+    incomplete: bool,
+  }
+
+  /// What a file that is a component imports.
+  record %world {
+    /// The code made for its imports, if that is checked with the file's: they use each
+    /// other's types. And the number of its first line.
+    preamble: string,
+    line: u32,
+    /// Whether each import waits.
+    waits: list<bool>,
+    /// The functions of interfaces that may be missing, each with its interface, and
+    /// whether that has to be there to call it, or to be missing.
+    optional: list<tuple<string, string, bool>>,
+    imports: list<%import>,
+  }
+
+  /// A function that the world of a file imports, as calls of it go.
+  record %import {
+    /// `Clock.now`.
+    name: string,
+    params: list<import-param>,
+    /// Whether it can wait.
+    is-async: bool,
+  }
+
+  record import-param {
+    name: string,
+    /// Whether a call has to name it.
+    is-named: bool,
+    /// What it is if a call leaves it out, if one can: a constant, as code.
+    default: option<string>,
+    /// Whether a call can swap it with those beside it.
+    is-symmetric: bool,
+  }
+
   /// A place in the source: a line and a column (in characters), from 1.
   record pos {
     line: u32,
@@ -70,6 +112,27 @@ interface syntax {
     /// Names and strings, which the numbers count from 0.
     texts: list<string>,
     floats: list<f64>,
+  }
+
+  /// Checks one input after another, each with what those before it define: the
+  /// prelude first. A checked input is written as lang/parser/wire_checked.sq says.
+  resource checker {
+    constructor();
+    /// Parse and check code that is no file, whose first line is number `line`. If it is
+    /// the code made for a world's imports, `waits` says whether each of them waits.
+    code: func(source: string, line: u32, waits: option<list<bool>>) -> result<encoded, refusal>;
+    /// Read a program's files, to check them next. Gives what `program` does after its
+    /// code. `reader` is lang/src/sqd.sq.
+    read: func(sources: sources, %world: list<string>, tests: bool, reader: string) -> result<encoded, list<problem>>;
+    /// Check them, for all that is wrong with them or only the first thing found.
+    files: func(%world: option<%world>, wants-all: bool) -> result<encoded, refusal>;
+    /// Another that knows what this one does: what each is given from then on, only that
+    /// one knows.
+    fork: func() -> checker;
+    /// Forget what the last input defined.
+    undo: func();
+    /// The type of the expression `source`, without running it.
+    type-of: func(source: string) -> result<string, problem>;
   }
 
   /// The tokens of `source`, whose first line is number `line`.

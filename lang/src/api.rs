@@ -16,14 +16,13 @@
 //! checker that checked the code, each function also says what nobody writes
 //! down: whether it is pure ([`crate::purity`]), and whether it suspends.
 
-use crate::ast::{Stmt, StmtKind, TraitDef, TypeBody};
-use crate::auto_traits::Auto;
+use crate::ast::{Block, Stmt, StmtKind, TraitDef, TypeBody};
 use crate::check::Checker;
 use crate::diag::json_str;
 use crate::export::{Interface, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use crate::module::{Header, Use};
-use crate::package::{Read, Source, Wrong};
+use crate::package::{AllFaked, Source, Wrong};
 use crate::purity::{Pass, Purity};
 use crate::types::Ty;
 use std::collections::{HashMap, HashSet};
@@ -106,7 +105,7 @@ impl Facts {
 /// What `source` offers, or only its file `module`, by its path. With the
 /// `checker` that checked it, functions have their [`Facts`].
 pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> Result<Api, Wrong> {
-    let read = source.read(&HashSet::new())?;
+    let (read, code) = source.read(&HashSet::new())?;
     let mut writer = Writer {
         source,
         lines: read.text.lines().collect(),
@@ -116,17 +115,17 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
     // The root's own path, unless another file is asked about.
     let path = module.unwrap_or(source.path());
     let (kind, items) = match module {
-        Some(path) => ("module", writer.module(&read, path)),
-        None if source.is_library() => ("library", writer.library(&read)),
+        Some(path) => ("module", writer.module(&code, path)),
+        None if source.is_library() => ("library", writer.library(&code, &read.faked)),
         None => {
             let blocks = read.exports.iter().flat_map(|exports| &exports.interfaces);
-            let mut items: Vec<Item> = blocks.map(|block| writer.block(&read, block)).collect();
+            let mut items: Vec<Item> = blocks.map(|block| writer.block(&code, block)).collect();
             let alone = source.manifest().is_none();
             if alone && items.is_empty() {
-                items = writer.all(&read);
+                items = writer.all(&code);
             }
             for path in source.own_files().skip(1) {
-                items.extend(writer.module(&read, path));
+                items.extend(writer.module(&code, path));
             }
             (if alone { "file" } else { "component" }, items)
         }
@@ -189,25 +188,20 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     /// What a library's root offers: each type with its methods and impls.
-    fn library(&mut self, read: &Read) -> Vec<Item> {
+    fn library(&mut self, code: &Block, read: &AllFaked) -> Vec<Item> {
         let root = self.source.path();
-        let own = read.block.stmts.iter().filter(|s| s.public);
+        let own = code.stmts.iter().filter(|s| s.public);
         let own = own.filter(|s| self.source.place_line(s.pos.line).0 == root);
         let own = own.filter_map(|s| Some((own_name(s)?.into(), defined(s)?.clone())));
         let mut offered = read.passed_on.clone();
         offered.extend(own.filter(|(_, global)| owner(global).is_none()));
 
         let shown: HashSet<&str> = offered.iter().map(|(_, global)| &**global).collect();
-        let theirs: HashSet<&str> = read
-            .block
-            .stmts
-            .iter()
-            .filter_map(|s| Some(&**defined(s)?))
-            .collect();
+        let theirs: HashSet<&str> = code.stmts.iter().filter_map(|s| Some(&**defined(s)?)).collect();
         let hidden = |name: &str| theirs.contains(name) && !shown.contains(name);
         let mut items = Vec::new();
         for (name, global) in &offered {
-            for stmt in &read.block.stmts {
+            for stmt in &code.stmts {
                 match &stmt.kind {
                     StmtKind::Impl(def) => {
                         // Next to its type, or to its trait if the type is
@@ -253,12 +247,12 @@ impl Writer<'_> {
     }
 
     /// What the file `path` marks `pub`, and the impls of or for that.
-    fn module(&mut self, read: &Read, path: &str) -> Vec<Item> {
-        let private: HashSet<&str> = (read.block.stmts.iter())
+    fn module(&mut self, code: &Block, path: &str) -> Vec<Item> {
+        let private: HashSet<&str> = (code.stmts.iter())
             .filter(|s| !s.public)
             .filter_map(|s| Some(&**defined(s)?))
             .collect();
-        let mut stmts: Vec<&Stmt> = (read.block.stmts.iter())
+        let mut stmts: Vec<&Stmt> = (code.stmts.iter())
             .filter(|s| self.source.place_line(s.pos.line).0 == path)
             .filter(|s| match &s.kind {
                 StmtKind::Impl(def) => !private.contains(&*def.target) && !private.contains(&*def.trait_name),
@@ -271,9 +265,9 @@ impl Writer<'_> {
     }
 
     /// All that a file on its own defines.
-    fn all(&mut self, read: &Read) -> Vec<Item> {
+    fn all(&mut self, code: &Block) -> Vec<Item> {
         let mut items = Vec::new();
-        for stmt in &read.block.stmts {
+        for stmt in &code.stmts {
             match &stmt.kind {
                 StmtKind::Unpack(pattern, _) => {
                     let names = pattern.names();
@@ -286,7 +280,7 @@ impl Writer<'_> {
     }
 
     /// A `provide` or `interface` block.
-    fn block(&mut self, read: &Read, block: &Interface) -> Item {
+    fn block(&mut self, code: &Block, block: &Interface) -> Item {
         let (kind, name) = match &block.kind {
             Kind::Contract => ("interface", block.name.clone()),
             Kind::Provide => ("provide", block.name.clone()),
@@ -295,7 +289,7 @@ impl Writer<'_> {
                 ("provide", interface(one, name, alias.as_deref()))
             }
         };
-        let stmts: HashMap<&str, &Stmt> = (read.block.stmts.iter())
+        let stmts: HashMap<&str, &Stmt> = (code.stmts.iter())
             .filter_map(|s| Some((&**defined(s)?, s)))
             .collect();
         let fns = block.fns.iter().map(|(f, _)| format!("{}.{f}", block.name));
@@ -406,11 +400,12 @@ impl Writer<'_> {
     }
 
     fn facts(&mut self, name: &Rc<str>) -> Option<Facts> {
-        let scheme = &self.checker?.globals().get(name)?.scheme;
+        let checker = self.checker?;
+        let scheme = &checker.globals().get(name)?.scheme;
         // The programs that use a library implement its traits too, so what
         // a trait's methods do is not known here.
         let mut bounds = scheme.bounds.iter().flat_map(|traits| traits.iter());
-        let open = self.source.is_library() && bounds.any(|name| Auto::named(name).is_none());
+        let open = self.source.is_library() && bounds.any(|name| checker.traits().contains_key(name));
         let purity = match self.pass.as_mut()?.function(name) {
             Purity::Pure if open => Purity::IfPassed,
             purity => purity,

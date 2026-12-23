@@ -22,9 +22,10 @@ pub class Table<D: Disk> {
     var changed: Set<Int>,
     /// Where to look for a free cluster first.
     var next: Int,
-    /// How many clusters are free, as far as the volume says: it can be
-    /// wrong, so it only is kept up to date.
+    /// How many clusters are free, kept up to date. Until they are counted
+    /// this is what the volume says, which can be wrong.
     var free: Option<Int>,
+    var counted: Bool,
 }
 
 /// The sector that says how many clusters are free.
@@ -39,7 +40,7 @@ const INFO_MAGIC = u32(0x4161_5252)
 const INFO_MORE_MAGIC = u32(0x6141_7272)
 
 pub fn Table<D>.open(disk: Sectors<D>, layout: Layout) -> Result<Table<D>, Str> {
-    let table = Table { disk: disk, layout: layout, pages: Map(), changed: Set(), next: 2, free: None }
+    let table = Table { disk: disk, layout: layout, pages: Map(), changed: Set(), next: 2, free: None, counted: false }
     let Some(info) = table.info()? else { return Ok(table) }
     if layout.has(int(info.next)) {
         table.next = int(info.next)
@@ -153,6 +154,24 @@ fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: a file's clusters make no sense")
 }
 
+/// How many clusters are free. Only the first time are they counted.
+pub fn Table<D>.count_free(self) -> Result<Int, Str> {
+    if self.counted {
+        if let Some(free) = self.free {
+            return Ok(free)
+        }
+    }
+    var free = 0
+    for number in 2..self.layout.last + 1 {
+        if self.get(number)? == 0 {
+            free += 1
+        }
+    }
+    self.free = Some(free)
+    self.counted = true
+    Ok(free)
+}
+
 /// Take a free cluster, as the last one of a file, after its cluster `after`
 /// if it has some. The one next to that is best.
 pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str> {
@@ -161,13 +180,13 @@ pub fn Table<D>.take(self, after: Option<Int>) -> Result<Int, Str> {
         None => self.next,
     })?
     self.set(number, value: self.end() + 7)?
+    if let Some(free) = self.free {
+        self.free = Some(max(free - 1, 0))
+    }
     if let Some(last) = after {
         self.set(number: last, value: number)?
     }
     self.next = number + 1
-    if let Some(free) = self.free {
-        self.free = Some(max(free - 1, 0))
-    }
     Ok(number)
 }
 

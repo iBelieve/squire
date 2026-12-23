@@ -499,8 +499,8 @@ fn Names.value(self, name: Name) {
 
 /// The enum's name in `case`, if it says one.
 fn Names.case(self, case: CaseName) {
-    if let Some(owner) = case.owner {
-        self.global(owner)
+    if !case.is_implied() {
+        self.global(case.owner)
     }
 }
 
@@ -617,7 +617,7 @@ fn Names.exposes_bounds(self, what: Str, generics: List<Generic>) {
 /// What a `pub` statement shows others: only their types.
 fn Names.exposed(self, kind: StmtKind) {
     match kind {
-        .Let { name, ty: Some(ty), .. } | .Const { name, ty: Some(ty), .. } => self.exposes(name.text, ty, []),
+        .Let { name, ty: Some(ty), .. } => self.exposes(name.text, ty, []),
         .Fn(def) => {
             let what = match def.name { Some(name) => name.text, None => "" }
             self.exposes_types(what, def)
@@ -685,14 +685,13 @@ fn Names.top(self, stmt: Stmt) {
         self.exposed(stmt.kind)
     }
     match stmt.kind {
-        .Let { name, ty, value, .. } | .Const { name, ty, value } => {
+        .Let { name, ty, value, .. } => {
             self.optional_type(ty)
             self.expr(value)
             if name.text != "_" {
                 self.global(name)
             }
         }
-        .Comptime(call) => self.expr(call),
         .Unpack { pattern, value } => {
             self.expr(value)
             self.unpacked(pattern)
@@ -705,6 +704,8 @@ fn Names.top(self, stmt: Stmt) {
             self.at = at
             self.block(body)
         }
+        // A `comptime assert` runs as the program is built, in any module.
+        .Expr(call) if stmt.comptime => self.expr(call),
         kind if self.file == 0 && !self.modules.sources.library => self.stmt(kind),
         _ => self.wrong("a module's top level only defines things: nothing in it runs by itself, so put this in a function that main.sq calls"),
     }
@@ -874,7 +875,7 @@ fn Names.stmt(self, kind: StmtKind) {
         }
         .Return(None) | .Break | .Continue => {}
         // Errors inside a block, which the checker reports.
-        .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } | .Const { .. } | .Comptime(_) => {}
+        .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
     }
 }
 

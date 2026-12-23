@@ -18,7 +18,8 @@
 //! a `let` does, and so does a `comptime assert`.
 
 use crate::ast::{Block, Pos, StmtKind};
-use crate::check::{Checker, TypeError};
+use crate::check::{Checker, wrong};
+use crate::front::Problem;
 use crate::interp::Interp;
 use crate::value::Value;
 use std::collections::HashMap;
@@ -36,8 +37,8 @@ pub const MAX_EMBED: usize = 16 << 20;
 
 /// Work out the constants of `blocks`, which `checker` checked, as [`run`]
 /// does, and keep them in the checker, for the engines.
-pub fn build(checker: &mut Checker, blocks: &[&Block], embed: Option<Rc<Embed>>) -> Result<(), TypeError> {
-    let built = run(blocks, embed, None).map_err(|(pos, message)| TypeError::new(pos, message))?;
+pub fn build(checker: &mut Checker, blocks: &[&Block], embed: Option<Rc<Embed>>) -> Result<(), Problem> {
+    let built = run(blocks, embed, None).map_err(|(pos, message)| wrong(pos, message))?;
     checker.built = Rc::new(built);
     Ok(())
 }
@@ -190,12 +191,9 @@ mod tests {
     fn a_const_is_worked_out_once() {
         let source = "fn sq(n: Int) -> Int { n * n }\nconst A = sq(12)\nconst B = A + 1\ncomptime assert(B == 145, \"b\")\nprint(B)\n";
         assert_eq!(errors(source), []);
-        let prelude = crate::parser::prelude();
-        let program = crate::parser::parse(source).unwrap();
-        let mut checker = Checker::default();
-        checker.check_program(&prelude).unwrap();
-        checker.check_program(&program).unwrap();
-        build(&mut checker, &[&prelude, &program], None).unwrap();
+        let (mut checker, prelude) = Checker::new();
+        let program = checker.code(source, 1, None).unwrap();
+        build(&mut checker, &[&prelude.block, &program.block], None).unwrap();
         assert_eq!(checker.built["B"].display(), "145");
         assert_eq!(checker.built.len(), 2);
     }

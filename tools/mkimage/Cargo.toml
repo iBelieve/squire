@@ -14,6 +14,8 @@ squire-compose.workspace = true
 squire-optional.workspace = true
 # `disk` writes the store with the store's own code.
 squire-store.workspace = true
+# The checksums in the partition table of the disks that `disk` makes.
+crc32fast = "1.5.6"
 # Keys the precompiled compiler kept between builds.
 sha2 = { version = "0.11.3", default-features = false }
 tar = { version = "0.4.47", default-features = false }

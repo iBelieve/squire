@@ -63,7 +63,6 @@
 pub mod abi;
 pub mod api;
 pub mod ast;
-pub mod auto_traits;
 pub mod builtins;
 pub mod check;
 pub mod compile;
@@ -71,7 +70,6 @@ pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod dupes;
-pub mod effects;
 pub mod export;
 pub mod fix;
 pub mod front;

@@ -1,7 +1,7 @@
 // Tests of the whole library, on small disks in memory. crates/store/tests/fat
 // has the tests on disks that dosfstools makes, and has fsck.fat check what
 // this library writes.
-use @/folder/SLOT
+use @/folder/{SLOT, new_slot, removed}
 use @/volume/Volume
 use disk/{Disk, SECTOR}
 
@@ -68,15 +68,19 @@ const INFO = 1
 const TABLE = 1
 const TABLE_32 = 2
 
+fn clusters_of(bits: Int) -> Int {
+    if bits == 16 { CLUSTERS_16 } else { CLUSTERS }
+}
+
 /// A disk with an empty file system, whose table has entries of `bits` bits.
-/// The root folder of all but FAT32 has room for 16 slots.
-fn formatted(bits: Int) -> Memory {
+/// The root folder of all but FAT32 has `root` sectors, of 16 slots each.
+fn formatted(bits: Int, root: Int = 1) -> Memory {
     let wide = bits == 32
-    let clusters = if bits == 16 { CLUSTERS_16 } else { CLUSTERS }
+    let clusters = clusters_of(bits)
     let table_sectors = ((clusters + 2) * bits / 8 + SECTOR - 1) / SECTOR
     let reserved = if wide { TABLE_32 } else { TABLE }
     let disk = Memory {
-        count: reserved + 2 * table_sectors + if wide { 0 } else { 1 } + clusters,
+        count: reserved + 2 * table_sectors + if wide { 0 } else { root } + clusters,
         written: Map(),
         left: -1,
     }
@@ -93,7 +97,7 @@ fn formatted(bits: Int) -> Memory {
         boot.set_le(48, u16(INFO))
         boot.set_bytes(71, bytes("MEMORY     "))
     } else {
-        boot.set_le(17, u16(16))
+        boot.set_le(17, u16(root * 16))
         boot.set_le(22, u16(table_sectors))
         boot.set_bytes(43, bytes("NO NAME    "))
     }
@@ -368,6 +372,105 @@ test "after a crash a file is as it was or as it should be" {
             writes += 1
         }
         assert(changed && writes > 4, "a change takes more writes")
+    }
+}
+
+/// A disk whose root folder has `root` sectors. Its first `end` slots have a
+/// file each, F10 and so on, other than those in `gap`, which are free.
+fn with_gap(bits: Int, root: Int, end: Int, gap: Range) -> Memory {
+    let disk = formatted(bits, root)
+    var raw = bytes(0)
+    for i in 0..root * 16 {
+        // What follows the end can be anything.
+        let slot = new_slot(bytes("F{i + 10}        "), .File, 0).to_bytes()
+        raw.push_bytes(if i == end { bytes(SLOT) } else if gap.iter().any(fn(free) { free == i }) { removed(bytes(slot)) } else { slot })
+    }
+    for i in 0..root {
+        disk.written.insert(disk.count - clusters_of(bits) - root + i, raw[i * SECTOR..(i + 1) * SECTOR])
+    }
+    disk
+}
+
+/// Save a file with a name of `slots` slots, its own included, in the root
+/// folder of `disk`, where it fits only into more than one sector. Whenever
+/// that is cut short, the folder has what it had, or the new file too.
+fn save_across(disk: Memory, slots: Int) -> Result<Nil, Str> {
+    let before = names(Volume.open(disk)?, "/")?
+    // The longest name does not fill its last slot.
+    let name = "x{bytes(127).hex()}".substring(start: 0, end: min((slots - 1) * 13, 255))
+    var writes = 0
+    var changed = false
+    while true {
+        let halfway = disk.copy(writes)
+        let saved = Volume.open_to_write(halfway)?.save("/{name}", bytes(0))
+        let after = names(Volume.open(halfway.copy(-1))?, "/")?
+        if after == before {
+            assert(!changed, "the file was there with fewer writes")
+        } else {
+            assert_eq(after.len(), before.len() + 1)
+            assert(after.contains(name), "the file has another name")
+            assert(before.iter().all(fn(one) { after.contains(one) }), "another file is gone")
+            changed = true
+        }
+        if saved is Ok(_) {
+            break
+        }
+        writes += 1
+        assert(writes < 20, "it cannot be saved: {saved}")
+    }
+    assert(changed && writes >= 4, "it was in one sector")
+    Ok(nil)
+}
+
+test "a full root folder takes names in gaps that cross sectors" {
+    save_across(with_gap(bits: 12, root: 2, end: 32, gap: 14..18), 4)?
+    save_across(with_gap(bits: 16, root: 3, end: 48, gap: 15..36), 21)?
+}
+
+test "a gap goes on after the end of a root folder" {
+    // The end is in the first sector of the new slots, with and without a
+    // new end after them; and in the last one, at its start and later.
+    save_across(with_gap(bits: 12, root: 3, end: 30, gap: 28..30), 20)?
+    save_across(with_gap(bits: 16, root: 3, end: 30, gap: 28..30), 19)?
+    save_across(with_gap(bits: 16, root: 2, end: 16, gap: 14..16), 17)?
+    save_across(with_gap(bits: 12, root: 2, end: 18, gap: 14..18), 18)?
+}
+
+test "a root folder without a gap for a name is full" {
+    let disk = with_gap(bits: 16, root: 2, end: 31, gap: 14..18)
+    let full = Err("the root folder is full: it cannot grow on a disk like this")
+    assert_eq(Volume.open_to_write(disk)?.save("/a name of five slots, which takes one more than there are", bytes(1)), full)
+}
+
+test "how much room is free" {
+    for bits in [12, 16, 32] {
+        let disk = formatted(bits)
+        // The root folder has one on FAT32.
+        let all = clusters_of(bits) - if bits == 32 { 1 } else { 0 }
+        if bits == 32 {
+            // It can be wrong.
+            var info = disk.sector(INFO)
+            info.set_le(488, u32(7))
+            disk.written.insert(INFO, info)
+        }
+        assert_eq(Volume.open(disk)?.free_bytes()?, all * SECTOR)
+        let volume = Volume.open_to_write(disk)?
+        volume.save("/before", bytes(1))?
+        assert_eq(volume.free_bytes()?, (all - 1) * SECTOR)
+        volume.save("/a", bytes(3 * SECTOR + 1))?
+        volume.create_folder("/b")?
+        assert_eq(volume.free_bytes()?, (all - 6) * SECTOR)
+        let new = volume.new_file()?
+        new.add(bytes(70000))?
+        assert_eq(volume.free_bytes()?, (all - 6 - 128) * SECTOR)
+        new.discard()?
+        volume.save("/a", bytes(1))?
+        volume.remove("/before")?
+        assert_eq(volume.free_bytes()?, (all - 2) * SECTOR)
+        assert_eq(Volume.open(disk)?.free_bytes()?, (all - 2) * SECTOR)
+        if bits == 32 {
+            assert_eq(disk.sector(INFO).u32_le(488), u32(all - 2))
+        }
     }
 }
 

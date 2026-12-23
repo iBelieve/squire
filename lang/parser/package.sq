@@ -81,6 +81,10 @@ pub fn parsed(sources: Sources) -> Result<Parsed, Problem> {
     Ok(program)
 }
 
+/// Have the next that asks for those files parse them again: a checker writes on the tree
+/// that it checks.
+pub fn forget_parsed() { last = None }
+
 let NO_FAKES = "a fake stands in for an interface the file uses, and this code uses none"
 let NO_BLOCKS = "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"
 
@@ -343,7 +347,7 @@ fn file_code(number: Int, file: File, in_library: Bool, has_fakes: Bool, tests: 
     code
 }
 
-fn Placed.is_let(self) -> Bool { self.stmt.kind is .Let { .. } | .Unpack { .. } | .Const { .. } }
+fn Placed.is_let(self) -> Bool { self.stmt.kind is .Let { .. } | .Unpack { .. } }
 
 /// `code` with what its fakes hold before the lets of the program's own files,
 /// which can call them, but after its libraries', which they can use.
@@ -408,7 +412,7 @@ fn is_bool(ty: Option<Type>) -> Bool { match ty { Some(.Named { name, .. }) => n
 /// variable, a trait or a type.
 pub fn StmtKind.defines(self) -> Option<Str> {
     match self {
-        .Let { name, .. } | .Const { name, .. } => Some(name.text),
+        .Let { name, .. } => Some(name.text),
         .Fn(Function { receiver: None, name: Some(name), .. }) => Some(name.text),
         .Trait(def) => Some(def.name.text),
         .Type(def) => Some(def.name.text),

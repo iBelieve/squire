@@ -16,14 +16,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## FAT in Squire (`lib/fat`)
 
-- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.
-- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Use the room of long names' parts that belong to no file, which a crash can leave. In a root folder of fixed size (FAT12 and FAT16) they take up slots until another system has checked the disk.
 - Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
 - Read exFAT, which SD cards and USB sticks larger than 32 GB have.
-- Say how much room is free.
 - Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
 
 ## Partitions (`lib/disk`)
@@ -32,6 +31,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
 - Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
 - Use disks with sectors other than 512 bytes.
+
+## Disks (`system/disks`)
+
+- Use more than one disk. The machine can have only one driver for them now.
+- Choose between two partitions for Squire's files. With two, neither is used.
+- Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
 
 ## The store (`system/store`)
 
@@ -45,8 +50,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## SQLite in Squire (`lib/sqlite`)
 
-- Let programs use it: files in the store that can change in place, and a service that gives each app its own databases.
+- Let programs use it: a service that gives each app its own databases, in unversioned files of the store (`Folder.open_unversioned`).
 - Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- Keep the journal's place on the disk between transactions, as `PRAGMA journal_mode = PERSIST` does. Its first write gives it one each time, which costs four flushes of the disk more.
+- Make an unversioned file from an ordinary one, such as a database that came over SFTP or a snapshot. `cp` keeps the kind of file, and SFTP only makes ordinary ones.
+- Copy an unversioned file as it was at one moment. `cp` and SFTP read it a part at a time, as on Linux, so what is written meanwhile can be in the copy or not. The store could first save what a write is about to change.
 - `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
 - Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
 - Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
@@ -73,7 +81,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
-- Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
+- Move `lang/src/purity.rs` to Squire (`lang/parser`), and with it the last checks in `lang/src/check.rs`: that contracts only look at values, and which methods can break an `invariant`. `lang/src/rules.rs`, which works out a `where` for data files, then does what `lang/parser/fixed.sq` does too.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
 - Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
@@ -96,7 +105,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Use `use` lists over several lines in `lang/parser`.
+- Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
@@ -122,7 +132,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
-- When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
+- Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
+- Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
+- Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
@@ -152,7 +164,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
-- Show when files changed over `sftp`, which the store knows.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

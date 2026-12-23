@@ -144,7 +144,7 @@ impl FnGen {
     /// `yield value`, in a Stream's writer.
     pub(super) fn yield_part(&mut self, c: &mut Compiler, value: &At<Expr>) -> Gen {
         let writer = self.writer.ok_or("yield outside a Stream's writer")?;
-        let ty = self.ty(c, value);
+        let ty = self.ty(value);
         self.take(c, value)?;
         let val = c.val(&ty);
         let item = self.local(val);

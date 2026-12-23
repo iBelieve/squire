@@ -706,7 +706,7 @@ impl<'a> Contract<'a> {
         let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Result<Vec<_>, _>>();
         Ok(match value {
             Expr::Case(case) => Expr::Case(wit_case(case)?),
-            Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
+            Expr::List(items, _) => Expr::List(all(items)?, Default::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Call(case, args, _) => Expr::Call(
                 Box::new(at(case)?),
