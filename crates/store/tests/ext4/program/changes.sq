@@ -1,0 +1,114 @@
+// Changes to a volume, as lines of a word and what it is about, with `|`
+// between them.
+use @/data/made_up
+use ext4/{Disk, Inode, Volume}
+
+/// Make the change `line`. One that starts with `!` has to fail, and what
+/// was changed before it cannot be committed then: its error is printed.
+pub fn change<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
+    if !line.starts_with("!") {
+        return make(volume, line)
+    }
+    let refused = line.byte_slice(start: 1, end: line.byte_len())
+    match make(volume, refused) {
+        Ok(_) => { return Err("this did not fail: {refused}") }
+        Err(why) => {
+            print(why)
+            if volume.commit() != Err(why) {
+                return Err("changes were committed after an error: {refused}")
+            }
+        }
+    }
+    Ok(nil)
+}
+
+fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
+    let parts = line.split("|")
+    let what = parts[0]
+    if what == "commit" {
+        volume.commit()?
+        print("committed")
+        return Ok(nil)
+    }
+    if what == "abort" {
+        volume.abort()
+        return Ok(nil)
+    }
+    if what == "time" {
+        volume.set_time(parts[1].parse_int()?)
+        return Ok(nil)
+    }
+
+    let path = parts[1]
+    let (folder, name) = parted(path)
+    match what {
+        "file" => { let _ = volume.create(at(volume, folder)?, name)? }
+        "folder" => { let _ = volume.create_folder(at(volume, folder)?, name)? }
+        "files" => {
+            for i in 0..parts[2].parse_int()? {
+                let _ = volume.create(at(volume, path)?, "a new file, number {i}")?
+            }
+        }
+        "write" => {
+            let data = made_up(count: parts[3].parse_int()?, seed: parts[4].parse_int()?)
+            let _ = volume.write(at(volume, path)?, parts[2].parse_int()?, data)?
+        }
+        // Single bytes, each so far from the others that it has a block of
+        // its own: COUNT|DISTANCE.
+        "scatter" => {
+            var file = at(volume, path)?
+            for i in 0..parts[2].parse_int()? {
+                file = volume.write(file, i * parts[3].parse_int()?, bytes("!"))?
+            }
+        }
+        // What the journal's own blocks start with.
+        "magic" => {
+            var magic = bytes(4)
+            magic.set_be(0, u32(0xc03b3998))
+            let _ = volume.write(at(volume, path)?, 0, magic)?
+        }
+        // A megabyte at a time, until it fails.
+        "fill" => {
+            var file = at(volume, path)?
+            while true {
+                match volume.write(file, file.size, bytes(1048576)) {
+                    Ok(longer) => { file = longer }
+                    Err(why) => {
+                        print(why)
+                        volume.abort()
+                        break
+                    }
+                }
+                volume.commit()?
+            }
+        }
+        "truncate" => { let _ = volume.truncate(at(volume, path)?, parts[2].parse_int()?)? }
+        "remove" => volume.remove(at(volume, folder)?, name)?,
+        "link" => {
+            let (to, new_name) = parted(parts[2])
+            volume.link(file: at(volume, path)?, folder: at(volume, to)?, new_name)?
+        }
+        "rename" => {
+            let (to, new_name) = parted(parts[2])
+            volume.rename(at(volume, folder)?, name, at(volume, to)?, new_name, replace: parts.get(3) == Some("replace"))?
+        }
+        "set" => volume.set_attribute(at(volume, path)?, parts[2], bytes(parts[3]))?,
+        "unset" => volume.remove_attribute(at(volume, path)?, parts[2])?,
+        _ => { return Err("no change is called {what}") }
+    }
+    Ok(nil)
+}
+
+fn at<D: Disk>(volume: Volume<D>, path: Str) -> Result<Inode, Str> {
+    match volume.find(path)? {
+        Some(inode) => Ok(inode),
+        None => Err("no {path}"),
+    }
+}
+
+/// The folder `path` is in, and its name there.
+fn parted(path: Str) -> (Str, Str) {
+    let parts = path.split("/")
+    let last = parts.len() - 1
+    (parts.iter().take(last).to_list().join("/"), parts[last])
+}

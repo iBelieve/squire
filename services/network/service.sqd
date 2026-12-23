@@ -1,0 +1,10 @@
+description: "The network: HTTP and TLS connections out, by the host's name, and connections in"
+
+// Each client was allowed its own hosts, so it gets an egress instance of
+// its own, and HTTP on top of that one. The network card's driver and the
+// TCP/IP stack are private: only egress makes connections with them.
+provide Http { per_app: true }
+provide Egress { per_app: true }
+
+// Taking connections from the network, on the ports it asks for.
+provide Listen { restricted: true }

@@ -5,8 +5,7 @@ package squire:virtio@0.1.0;
 /// A buffer is physically contiguous memory from the kernel, zeroed when it
 /// is made. Its holder reads and writes its bytes, but never learns where
 /// it is: only the kernel puts addresses in front of a device. That is what
-/// keeps a driver untrusted although its device writes to memory (the
-/// virtio foundation milestone).
+/// keeps a driver untrusted although its device writes to memory.
 interface dma {
   resource buffer {
     /// How many bytes it has.
@@ -72,12 +71,15 @@ interface virtqueue {
     poll: func() -> option<used>;
 
     /// Wait for the device to be done with a chain, and return it. Other
-    /// tasks run meanwhile.
+    /// programs run meanwhile. Traps if a `wait-up-to` waits for the same
+    /// device.
     wait: func() -> used;
 
     /// Like `wait`, but for `timeout-ns` nanoseconds at most: none if the
-    /// device was not done with a chain by then.
-    wait-up-to: func(timeout-ns: u64) -> option<used>;
+    /// device was not done with a chain by then. An async function, so the
+    /// driver's own other tasks run meanwhile too. Traps if another
+    /// wait for the same device is under way.
+    wait-up-to: async func(timeout-ns: u64) -> option<used>;
   }
 }
 
@@ -85,16 +87,23 @@ interface virtqueue {
 /// links this import to the kernel with a device's name (`device <- kernel
 /// virtio-rng`). A device has one driver at a time.
 ///
+/// The import says which device it is for, by the device's ID, and the
+/// kernel links it to no other: `@external-id("virtio:rng")` in WIT, `use
+/// squire:virtio/Device for "virtio:rng"` in Squire. The IDs are
+/// `virtio:net`, `virtio:blk`, `virtio:console`, `virtio:rng` and
+/// `virtio:input`. A driver for two devices imports this twice, under
+/// names of its own (`import tablet: device`; `as Tablet` in Squire).
+/// The next line has the Squire compiler refuse an import without an ID:
+///
+/// needs-id: virtio:rng
+///
 /// The kernel drives the virtio-mmio transport itself: resetting the
 /// device, agreeing on features, and setting up its queues. The driver
-/// sees the device's own part: its type, features, configuration and
-/// queues. When the driver is gone, the kernel resets the device before it
-/// frees any buffer the device still had.
+/// sees the device's own part: its features, configuration and queues. When
+/// the driver is gone, the kernel resets the device before it frees any
+/// buffer the device still had.
 interface device {
   use virtqueue.{queue};
-
-  /// The virtio device type, such as 4 for an entropy source.
-  device-type: func() -> u32;
 
   /// The device-specific feature bits it offers (bits 0 to 23).
   features: func() -> u64;
@@ -113,11 +122,4 @@ interface device {
   /// Read the configuration field at byte `offset`, 1, 2 or 4 bytes wide
   /// (aligned to its width). Traps outside the configuration space.
   read-config: func(offset: u32, width: u8) -> u32;
-}
-
-/// A virtio driver: a component that gets a virtio device and nothing else
-/// from the kernel, except the console to log on.
-world driver {
-  import squire:console/console@0.1.0;
-  import device;
 }

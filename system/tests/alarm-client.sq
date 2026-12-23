@@ -1,0 +1,47 @@
+// Calls a service (`alarm.sq`) while other calls of it wait: tools/qemu-test.sh
+// runs it from system/tests/squire.graph, and checks that each call returns
+// when it is due, not when those before it did; and that a trap ends them
+// all, and not this component.
+use squire:alarm/Alarm
+
+fn told(name: Str, result: Result<U32, Str>) {
+    match result {
+        Ok(n) => print("{name}: {n} waiting"),
+        Err(e) => print("{name} failed: {e}"),
+    }
+}
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    await at_once([
+        fn() { told("slow", await Alarm.ring_in("slow", 600)) },
+        fn() { told("quick", await Alarm.ring_in("quick", 200)) },
+        fn() { told("asleep", Alarm.asleep()) }
+    ])
+    // Neither would ring for a minute.
+    await at_once([
+        fn() { told("late", await Alarm.ring_in("late", 60000)) },
+        fn() { told("later", await Alarm.ring_in("later", 60001)) },
+        fn() { told("smash", Alarm.smash()) }
+    ])
+    told("asleep now", Alarm.asleep())
+    Ok(nil)
+}
+
+fake Alarm {
+    var calls: List<Str> = []
+
+    fn ring_in(name: Str, _ms: U32) -> Result<U32, Str> {
+        await yield_now()
+        calls.push(name)
+        if name.starts_with("late") { Err("gone") } else { Ok(0) }
+    }
+
+    fn asleep() -> Result<U32, Str> { Ok(2) }
+
+    fn smash() -> Result<U32, Str> { Err("smashed") }
+}
+
+test "it makes its calls, and goes on after an error" {
+    await run([])?
+    assert_eq(calls, ["slow", "quick", "late", "later"])
+}

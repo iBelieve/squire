@@ -16,9 +16,9 @@
 //! Wasmtime version, target or configuration when loading it, and the
 //! kernel then compiles the component on the device after all. It is
 //! optimized code ([`Tier::Optimized`]): the background compiler has
-//! nothing to do for it. With `code=pulley` it is not used.
+//! nothing to do for it.
 
-use crate::compiler::{Code, Compiled, Engines};
+use crate::compiler::{Compiled, Engines};
 use crate::shared::Modules;
 use crate::{File, Platform, log};
 use alloc::format;
@@ -52,15 +52,9 @@ pub(crate) struct Precompiled {
 }
 
 impl Precompiled {
-    /// None.
-    pub(crate) fn none() -> Self {
-        Precompiled { entries: Vec::new() }
-    }
-
-    /// Load the precompiled components among `files` into `engines`, if
-    /// components are native code for the device: the code was compiled
-    /// for `squire_engine::DEVICE_TARGET`. Code that will not load is
-    /// reported and left out (the device compiles the component then).
+    /// Load the precompiled components among `files` into `engines`. Code
+    /// that will not load is reported and left out (the device compiles
+    /// the component then).
     /// The code of shared modules (`crate::shared`), named by the hash of
     /// one of `modules`, goes to `modules`.
     ///
@@ -72,15 +66,11 @@ impl Precompiled {
     /// as the kernel.
     pub(crate) unsafe fn load(
         engines: &Engines,
-        code: Code,
         platform: &'static dyn Platform,
         files: &[File<'_>],
         modules: &Modules,
     ) -> Self {
-        let mut precompiled = Self::none();
-        if code == Code::Pulley || engines.target != squire_engine::DEVICE_TARGET {
-            return precompiled;
-        }
+        let mut precompiled = Precompiled { entries: Vec::new() };
         let start = platform.now_ns();
         let mut bytes = 0;
         let (mut modules_loaded, mut module_bytes) = (0, 0);

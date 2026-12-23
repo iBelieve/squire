@@ -1,0 +1,22 @@
+// The contents of the tests' files: the same as ../../common/mod.rs makes.
+
+/// FNV-1a's sum of nothing.
+pub let SUM: U64 = 0xcbf29ce484222325
+
+/// FNV-1a's sum of what `start` is the sum of, and `data`.
+pub fn sum(start: U64, data: Bytes) -> U64 {
+    var all = start
+    for b in data {
+        all = (all ^ u64(b)).wrapping_mul(0x100000001b3)
+    }
+    all
+}
+
+/// Bytes that are not all alike, `count` of them, different for each `seed`.
+pub fn made_up(count: Int, seed: Int) -> Bytes {
+    var data = bytes(count)
+    for i in 0..count {
+        data[i] = u8((i * 31 + i / 4096 ^ seed) & 0xff)
+    }
+    data
+}

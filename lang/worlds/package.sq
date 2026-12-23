@@ -1,0 +1,138 @@
+// A package file that defines what it offers. Its package line names the WIT
+// package, and its blocks are of three kinds: `interface` is a contract
+// only, `provide Name` a contract it defines and serves, and `provide
+// test:abi/Swapper` serves a contract of another package. The build
+// generates the WIT of the first two (crate::export::wit): each block's
+// types go in its interface, Points and Shapes use Forms' Form, and
+// `later` can suspend, so it is an async func.
+package test:pkg@0.1.0
+use test:abi/Host
+use test:abi/Waiter
+
+/// The forms of a shape: types only.
+interface Forms {
+    /// A shape to draw.
+    enum Form {
+        Blank,
+        /// Its side.
+        Tile(U32),
+        Text(Str),
+        /// A tile with a border.
+        Framed {
+            /// The tile's side.
+            side: U32,
+            title: Option<Str>,
+        },
+    }
+}
+
+var made = 0
+
+/// Points, and what the host gives back.
+provide Points {
+    enum Hue { Warm, Cool }
+
+    /// A point with a color.
+    record Point {
+        x: S32,
+        y: S32,
+        label: Option<Str>,
+        /// What it is for: a field can be named like a keyword.
+        use: Hue,
+    }
+
+    /// A new point.
+    fn make(x: S32, y: S32) -> Point {
+        made += 1
+        print("made {made}")
+        Point { x: x, y: y, label: None, use: .Warm }
+    }
+
+    /// Move `p` right.
+    fn shift(p: Point, by: S32 = 1, label: Option<Str> = Some("moved")) -> Point {
+        Point { x: p.x + by, label, ..p }
+    }
+
+    /// How far apart.
+    fn apart(p: Point, q: Point) -> S32
+    symmetric(p, q) {
+        let moved = Points.shift(q, label: None)
+        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, .Dot)}")
+        print("{Points.counted()} {Points.counted(xs: [])}")
+        (p.x - q.x).abs()
+    }
+
+    fn names(xs: List<Str>) -> List<Str> {
+        Host.echo_names(xs)
+    }
+
+    /// The sum of what `xs` have, and `hue`.
+    fn counted(xs: List<(Str, U32)> = [("a", 2)], hue: (Hue, Bool) = (.Cool, true)) -> (U32, (Hue, Bool)) {
+        var all = u32(0)
+        for (_, n) in xs {
+            all += n
+        }
+        (all, hue)
+    }
+
+    fn later(n: U32) -> U32 {
+        await Waiter.wait(n) + u32(1)
+    }
+
+    fn form_of(i: U8) -> Form {
+        match i {
+            0 => .Blank,
+            1 => .Tile(u32(3)),
+            2 => .Framed { side: u32(4), title: Some("door") },
+            _ => .Text("star"),
+        }
+    }
+
+    fn area(f: Form) -> U32 {
+        Shapes.area(f)
+    }
+}
+
+/// Shapes.
+provide Shapes {
+    fn area(f: Form) -> U32 {
+        match f {
+            .Tile(side) => side * side,
+            .Framed { side, title: Some(_) } => side * side + u32(1),
+            .Framed { side, title: None } => side * side,
+            _ => u32(0),
+        }
+    }
+}
+
+/// Somewhere to keep points, for another component to serve.
+interface Archive {
+    /// A shelf of points: whoever serves it says what it holds.
+    resource Shelf
+
+    fn Shelf.new(name: Str) -> Shelf
+
+    /// Put `p` on it.
+    fn Shelf.put(self, p: Point, at: U32 = 0, why: Str = "{{new}}") -> Result<Nil, Str>
+
+    /// Move what is on `other` here, and give both back as one.
+    fn Shelf.merge(self, other: Shelf, own last: Shelf) -> Shelf
+
+    fn Shelf.clear(self)
+
+    fn Shelf.all() -> List<Shelf>
+
+    /// Keep `p`; whether there was room.
+    fn keep(p: Point, why: Option<Str> = None) -> Bool
+
+    fn find(name: Str, or_name: Str) -> Result<Shelf, Str>
+        symmetric(name, or_name)
+
+    fn burn(own shelves: List<Shelf>)
+}
+
+provide test:abi/Swapper {
+    fn swap() {
+        print("swapped")
+    }
+}

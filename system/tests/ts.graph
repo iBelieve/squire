@@ -1,11 +1,10 @@
-# TypeScript on Squire (the TypeScript milestone, step 1): apps/ts-hello,
-# written in TypeScript and componentized with StarlingMonkey (SpiderMonkey)
-# by tools/js/build.mjs. StarlingMonkey imports some of WASI 0.3 (clocks,
-# random, the environment, exit), so the app is composed with the WASI
-# adapter (system/wasi.wasm), which serves them from what the app's links
-# give it: the clock, the timer, the wall clock, and entropy from a
-# driver of its own, on a fourth entropy device. The app itself imports
-# only the console, the timer and pong.
+# TypeScript on Squire: apps/ts-hello, written in TypeScript and
+# componentized with StarlingMonkey (SpiderMonkey) by tools/js/build.mjs.
+# StarlingMonkey imports some of WASI 0.3 (clocks, random, the environment,
+# exit), so the app is composed with the WASI adapter (system/wasi.wasm),
+# which serves them from what the app's links give it: the clock, the timer,
+# the wall clock, and entropy from a driver of its own, on a fourth entropy
+# device. The app itself imports only the console, the timer and pong.
 #
 # The app is only ever composed, so the kernel never compiles it by
 # itself: it compiles the composition. SpiderMonkey is not in it: the app
@@ -14,11 +13,11 @@
 # part (its bindings and the WASI adapter) and what it loads is its
 # snapshot (about 8 MiB). tools/qemu-test.sh follows this graph right after
 # system/boot.graph, before the demos' spinners share the CPU.
-component virtio-rng = drivers/virtio-rng.wasm
+component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-4 = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng-4
-component pong = services/pong.wasm
+component pong = apps/pong.wasm
 instance ts-pong = pong
 component ts-hello-app = apps/ts-hello.wasm
 component wasi = system/wasi.wasm

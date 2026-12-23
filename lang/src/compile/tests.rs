@@ -3,16 +3,16 @@
 
 use crate::check::Checker;
 use crate::interp::Interp;
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::package::Source;
+use crate::parser::{parse, prelude};
 use std::sync::{Arc, Mutex};
-use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Linker, Module, Store, Val};
 
 /// What a program printed, a line each, and the error it stopped with.
 type Run = (Vec<String>, Option<String>);
 
 fn interpret(source: &str) -> Run {
-    let prelude = parse(PRELUDE).expect("the prelude parses");
+    let prelude = prelude();
     let program = parse(source).expect("the program parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
@@ -23,16 +23,24 @@ fn interpret(source: &str) -> Run {
     (interp.output.take(), error)
 }
 
-fn engine() -> Engine {
+pub(super) fn engine() -> Engine {
+    Engine::new(&config()).expect("an engine")
+}
+
+fn config() -> Config {
     let mut config = Config::new();
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
-    Engine::new(&config).expect("an engine")
+    config.wasm_multibyte_array_access(true);
+    // `use` lines with `for`, or with an interface used twice.
+    config.wasm_component_model_implements(true);
+    config
 }
 
 fn compiled(source: &str) -> Run {
-    let wasm = match super::module(source) {
+    // A todo() runs (and fails) both ways: only a build in CI refuses it.
+    let wasm = match super::build(source, false) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -42,10 +50,14 @@ fn compiled(source: &str) -> Run {
         std::fs::write("/tmp/squire-invalid.wasm", &wasm).ok();
         panic!("the compiled module does not validate: {e} (saved as /tmp/squire-invalid.wasm)\n{source}");
     }
-    let engine = engine();
-    let module = Module::new(&engine, &wasm).expect("the module compiles");
+    run(&engine(), &wasm)
+}
+
+/// Run a compiled program.
+fn run(engine: &Engine, wasm: &[u8]) -> Run {
+    let module = Module::new(engine, wasm).expect("the module compiles");
     let lines = Arc::new(Mutex::new(Vec::new()));
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     let out = lines.clone();
     linker
         .func_wrap(
@@ -59,7 +71,7 @@ fn compiled(source: &str) -> Run {
             },
         )
         .unwrap();
-    let mut store = Store::new(&engine, ());
+    let mut store = Store::new(engine, ());
     let instance = linker.instantiate(&mut store, &module).expect("it instantiates");
     let run = instance
         .get_typed_func::<(i32, i32), i32>(&mut store, "run")
@@ -165,7 +177,7 @@ fn strings() {
     agree(
         r#"
 let s = "héllo, wörld"
-print(s, s.byte_len(), s.char_at(1), s.byte_slice(1, 4), s + "!", "{s} has {s.char_len()} characters")
+print(s, s.byte_len(), s.char_at(1), s.byte_slice(start: 1, end: 4), s + "!", "{s} has {s.char_len()} characters")
 print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
@@ -181,9 +193,9 @@ fn string_errors() {
         "print(\"abc\".byte_at(3))",
         "print(\"abc\".char_at(-1))",
         "print(\"é\".char_at(1))",
-        "print(\"é\".byte_slice(0, 1))",
+        "print(\"é\".byte_slice(start: 0, end: 1))",
         "print(\"é\".char_at_byte(1))",
-        "print(\"abc\".substring(2, 1))",
+        "print(\"abc\".substring(start: 2, end: 1))",
         "print(\"abc\".split(\"\"))",
     ] {
         let (_, error) = agree(program);
@@ -200,7 +212,7 @@ xs.push(5)
 print(xs, xs.len(), xs[0], xs.pop(), xs)
 xs[1] = 10
 xs[2] += 5
-print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
+print(xs, xs + [7], xs.sort(), xs.slice(start: 1, end: 3), list(0..4), list(xs) == xs)
 var ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
@@ -222,7 +234,7 @@ fn list_errors() {
         "print([1, 2][2])",
         "var xs = [1]\nxs[-1] = 3",
         "var xs: List<Int> = []\nprint(xs.pop())",
-        "print([1, 2].slice(0, 3))",
+        "print([1, 2].slice(start: 0, end: 3))",
         "print((0..3)[3])",
         "assert(1 > 2, \"one is not more than two\")",
     ] {
@@ -334,13 +346,13 @@ print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
 enum Shape { Circle(Float), Square(Float), Empty }
 fn area(s: Shape) -> Float {
     match s {
-        Circle(r) => 3.0 * r * r
-        Square(side) => side * side
-        Empty => 0.0
+        .Circle(r) => 3.0 * r * r
+        .Square(side) => side * side
+        .Empty => 0.0
     }
 }
-let shapes = [Circle(1.0), Square(2.0), Empty]
-print(shapes, shapes.iter().map(area).to_list(), Circle(1.0) == Circle(1.0), Empty == Square(1.0))
+let shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
+print(shapes, shapes.iter().map(area).to_list(), Shape.Circle(1.0) == .Circle(1.0), Shape.Empty == .Square(1.0))
 record Node { value: Int, next: Option<Node> }
 let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
@@ -375,7 +387,7 @@ fn opt(b: Bool) -> Str {
 }
 print(opt(true), opt(false))
 enum Color { Red, Green }
-print([Red, Green], Red == Red, Red != Green)
+print([Color.Red, Color.Green], Color.Red == .Red, Color.Red != .Green)
 "#,
     );
 }
@@ -393,10 +405,10 @@ fn both(a: Str, b: Str) -> Result<Int, Str> {
     let y = parse(b)?
     Ok(x + y)
 }
-print(both("ab", "c"), both("", "c"), both("a", ""))
+print(both(a: "ab", b: "c"), both(a: "", b: "c"), both(a: "a", b: ""))
 fn head(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 fn heads(a: List<Int>, b: List<Int>) -> Option<Int> { Some(head(a)? + head(b)?) }
-print(heads([1], [2]), heads([], [2]))
+print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
 "#,
     );
 }
@@ -455,8 +467,8 @@ for op in ops {
     print(op.name, run(21))
 }
 fn fact(n: Int) -> Int {
-    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k - 1, acc * k) } }
-    go(n, 1)
+    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k: k - 1, acc: acc * k) } }
+    go(k: n, acc: 1)
 }
 print(fact(20))
 fn shadow() -> Int {
@@ -482,18 +494,17 @@ fn bit_operators_on_int() {
 #[test]
 fn loops_walk_lists_in_place() {
     // Changing the list through another name fails as it runs.
-    let (lines, error) = agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { print(x)\nys[2] = 99 }",
-    );
+    let (lines, error) =
+        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
     let (_, error) = agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { let _ = ys.pop() } }",
+        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
     );
     assert!(error.is_some());
     // Once the loop ends, it can change again.
     agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)",
+        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
     );
 }
 
@@ -510,20 +521,15 @@ fn globals_before_their_definition_fail() {
 #[test]
 fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
-    agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
     agree(
-        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+        "let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 10, end: s.byte_len()))",
+    );
+    agree(
+        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(start: s.char_len() - 5, end: s.char_len()))",
     );
     // Deep records and cases are cut at depth 100.
     agree(
-        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 40, s.byte_len()))",
-    );
-}
-
-#[test]
-fn a_function_is_equal_to_itself() {
-    agree(
-        "fn square(x: Int) -> Int { x * x }\nprint([square] == [square])\nlet f = square\nprint([f] == [square], [fn(x: Int) { x }] == [square])",
+        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 40, end: s.byte_len()))",
     );
 }
 
@@ -598,13 +604,13 @@ fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list(
 let c = Counter { n: 1 }
 c.n += 1
 print(all([c, Counter { n: 5 }]), all([1, 2]), all([[Point { x: 0, y: 0 }]]))
-trait Eq {
+trait Same {
   fn eq(self, other: Self) -> Bool
   fn ne(self, other: Self) -> Bool { !self.eq(other) }
 }
 enum Color { Red, Green }
-impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
-print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
+impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
+print([Color.Red.eq(.Red), Color.Red.ne(.Red), Color.Red.ne(.Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
@@ -616,9 +622,9 @@ impl Each for Range {
 fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }
 print((0..3).each(fn(i) { i * 2 }), strs(1..3))
 enum Shape { Dot, Line(Int) }
-impl Show for Shape { fn show(self) -> Str { match self { Dot => ".", Line(n) => str(n) } } }
+impl Show for Shape { fn show(self) -> Str { match self { .Dot => ".", .Line(n) => str(n) } } }
 impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => "none" } } }
-print(all([Some(Line(3)), Some(Dot), None]))
+print(all([Some(Shape.Line(3)), Some(.Dot), None]))
 "##,
     );
 }
@@ -645,7 +651,7 @@ fn primes(n: Int) -> List<Int> {
     out
 }
 let ps = primes(2000)
-print(ps.len(), ps[ps.len() - 1], ps.slice(0, 10))
+print(ps.len(), ps[ps.len() - 1], ps.slice(start: 0, end: 10))
 
 // Words.
 let text = "the quick brown fox jumps over the lazy dog the end"
@@ -658,26 +664,26 @@ print(counts, counts.len())
 // A binary tree.
 enum Tree { Leaf, Node(Branch) }
 record Branch { left: Tree, value: Int, right: Tree }
-fn insert(t: Tree, v: Int) -> Tree {
+fn with(t: Tree, v: Int) -> Tree {
     match t {
-        Leaf => Node(Branch { left: Leaf, value: v, right: Leaf })
-        Node(b) => if v < b.value {
-            Node(Branch { left: insert(b.left, v), ..b })
+        .Leaf => .Node(Branch { left: .Leaf, value: v, right: .Leaf })
+        .Node(b) => if v < b.value {
+            .Node(Branch { left: with(b.left, v), ..b })
         } else {
-            Node(Branch { right: insert(b.right, v), ..b })
+            .Node(Branch { right: with(b.right, v), ..b })
         }
     }
 }
 fn walk(t: Tree) -> List<Int> {
     match t {
-        Leaf => []
-        Node(b) => walk(b.left) + [b.value] + walk(b.right)
+        .Leaf => []
+        .Node(b) => walk(b.left) + [b.value] + walk(b.right)
     }
 }
-var tree = Leaf
-for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = insert(tree, v) }
+var tree = Tree.Leaf
+for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = with(tree, v) }
 print(walk(tree))
-print(insert(Leaf, 1))
+print(with(.Leaf, 1))
 
 // Floats.
 var x = 1.0
@@ -699,17 +705,57 @@ let sorted = xs.sort()
 print(xs.len(), sorted[0], sorted[99999], xs.iter().sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
-print(s.byte_len(), s.byte_slice(290, 300))
+print(s.byte_len(), s.byte_slice(start: 290, end: 300))
 "#,
     );
 }
 
+/// Every text in a program is made by one function, from one data segment
+/// that holds each distinct text once.
+#[test]
+fn texts_share_one_function_and_one_segment() {
+    use wasmparser::{Operator, Parser, Payload};
+    let program = "print(\"first text\", \"second text\")\nprint(\"first text\", \"\", \"ü\")";
+    agree(program);
+    let wasm = super::module(program).expect("it compiles");
+    let mut segments = Vec::new();
+    let mut made_from = Vec::new();
+    for payload in Parser::new(0).parse_all(&wasm) {
+        match payload.expect("the module parses") {
+            Payload::DataSection(datas) => segments.extend(
+                datas
+                    .into_iter()
+                    .map(|d| d.expect("a data segment").data.to_vec()),
+            ),
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader().expect("a body") {
+                    if let Operator::ArrayNewData { array_data_index, .. } = op.expect("an instruction") {
+                        made_from.push(array_data_index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // `print` puts a space between its arguments: a text of its own.
+    let mine = super::rt::count::datas;
+    assert_eq!(segments.len() as u32, mine + 1);
+    assert_eq!(
+        String::from_utf8_lossy(&segments[mine as usize]),
+        "first textsecond text ü"
+    );
+    assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 1);
+}
+
 /// A program carries only the runtime it uses (`link::prune`): printing
-/// a string needs no float printer or parser.
+/// a string needs no float printer or parser. (What every program has is
+/// mostly the allocator the host hands its arguments over with, names, and
+/// about 16 bytes for each runtime function it does not use: a body that
+/// traps, and a type.)
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4096, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -727,6 +773,7 @@ fn programs_are_components_in_the_app_world() {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
     config.wasm_component_model_async(true);
     let engine = Engine::new(&config).unwrap();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
@@ -746,16 +793,12 @@ fn programs_are_components_in_the_app_world() {
     let run = instance
         .get_typed_func::<(Vec<String>,), (Result<(), String>,)>(&mut store, "run")
         .unwrap();
-    // Its WIT says async: called like the kernel calls it. Nothing in it
-    // waits, so one poll finishes it.
-    let (result,) = {
-        let mut call = std::pin::pin!(run.call_async(&mut store, (vec!["prog".into()],)));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(done) = call.as_mut().poll(&mut cx) else {
-            panic!("run waited");
-        };
-        done.expect("run returns")
-    };
+    // Its WIT says async: called like the kernel calls it.
+    let (result,) = ready_with(
+        &Wakers::default(),
+        run.call_async(&mut store, (vec!["prog".into()],)),
+    )
+    .expect("run returns");
     assert_eq!(result, Err("assert: stop".to_string()));
     assert_eq!(store.data(), &["hi 42"]);
 }
@@ -814,6 +857,28 @@ fn out_text(run: &Run) -> String {
         text.push_str(&format!("error: {error}\n"));
     }
     text
+}
+
+/// Programs made for browsers do the same, but that an error is a trap.
+#[test]
+fn plain_programs_run_the_same() {
+    let mut config = config();
+    config.wasm_multibyte_array_access(false);
+    config.wasm_exceptions(false);
+    let engine = Engine::new(&config).expect("an engine");
+    let wide = ["bytes.sq", "integers.sq", "strings.sq"];
+    for (path, cases) in programs()
+        .iter()
+        .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))
+    {
+        for case in cases {
+            let wasm = super::build(case, false).expect("it compiles");
+            let plain = super::plain::plain(&wasm).expect("it has a plain version");
+            let ((lines, error), (expected, stops)) = (run(&engine, &plain), compiled(case));
+            assert_eq!(lines, expected, "{path:?}\n{case}");
+            assert_eq!(error.is_some(), stops.is_some(), "{path:?}\n{case}");
+        }
+    }
 }
 
 /// Each test program's cases, run both ways, against its `.out` file
@@ -915,7 +980,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::module(case) {
+            if let Err(e) = super::build(case, false) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }
@@ -935,7 +1000,7 @@ fn programs_cover_the_language() {
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
     let mut checker = Checker::default();
-    checker.check_program(&parse(PRELUDE).unwrap()).unwrap();
+    checker.check_program(&prelude()).unwrap();
     let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
     checker.check_program(&parse(defs).unwrap()).unwrap();
     let mut samples = vec![
@@ -1067,11 +1132,11 @@ fn programs_cover_the_language() {
 
 #[test]
 fn a_file_that_names_a_world_is_not_a_program() {
-    let err = super::module("// The to-do list.\nworld squire:todo/service\n\nfn all() -> Int { 1 }")
+    let err = super::module("// A spinner.\nworld squire:console/app\n\nfn run() -> Int { 1 }")
         .err()
         .unwrap();
     assert!(
-        err.starts_with("this file is a component of the world squire:todo/service:"),
+        err.starts_with("this file is a component of the world squire:console/app:"),
         "{err}"
     );
     let err = super::module("use squire:todo/Todos\n\nTodos.all()")
@@ -1086,7 +1151,7 @@ fn a_file_that_names_a_world_is_not_a_program() {
 // every WIT type both ways.
 
 /// An argument for an export: the same value for both.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Arg {
     Bool(bool),
     S8(i8),
@@ -1105,8 +1170,32 @@ enum Arg {
     Enum(&'static str),
     /// A WIT `variant`'s case.
     Case(&'static str, Option<Box<Arg>>),
+    Tuple(Vec<Arg>),
     /// What an earlier call returned.
     Prev(usize),
+    /// One of the calls of a [`TOGETHER`] step.
+    Call(&'static str, Vec<Arg>),
+}
+
+/// The step that makes calls that overlap: each starts, in order, before
+/// any that waits goes on.
+const TOGETHER: &str = "together";
+
+/// The calls a step makes.
+fn calls<'a>(name: &'static str, args: &'a [Arg]) -> Vec<(&'static str, &'a [Arg])> {
+    match name {
+        TOGETHER => {
+            let mut calls = Vec::new();
+            for arg in args {
+                let Arg::Call(name, args) = arg else {
+                    panic!("{arg:?} is no call");
+                };
+                calls.push((*name, &args[..]));
+            }
+            calls
+        }
+        name => vec![(name, args)],
+    }
 }
 
 impl Arg {
@@ -1124,14 +1213,17 @@ impl Arg {
             Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
             Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
-            Arg::Opt(None) => Value::Case("None".into(), None),
-            Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
-            Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
+            Arg::Tuple(parts) => Value::tuple(parts.iter().map(|a| a.value(results)).collect()),
+            Arg::Opt(None) => Value::Case("Option.None".into(), None),
+            Arg::Opt(Some(a)) => Value::Case("Option.Some".into(), Some(Held::new(a.value(results)))),
+            // (The world gives the calls one of each.)
+            Arg::Enum(name) => Value::Case(format!("Color.{}", crate::module::type_name(name)).into(), None),
             Arg::Case(name, held) => Value::Case(
-                crate::module::type_name(name).into(),
+                format!("Shape.{}", crate::module::type_name(name)).into(),
                 held.as_ref().map(|a| Held::new(a.value(results))),
             ),
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 
@@ -1148,12 +1240,14 @@ impl Arg {
             Arg::Char(c) => Val::Char(*c),
             Arg::Str(s) => Val::String(s.to_string()),
             Arg::Strs(xs) => Val::List(xs.iter().map(|s| Val::String(s.to_string())).collect()),
+            Arg::Tuple(parts) => Val::Tuple(parts.iter().map(|a| a.val(results)).collect()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
             Arg::Case(name, held) => {
                 Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
             }
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 }
@@ -1198,9 +1292,13 @@ fn through(
     abi.load(&mut mem, ty, ptr, false)
 }
 
+/// The optional import that is there.
+const HERE: &str = "test:abi/spare@0.1.0";
+
 /// What a host import does with its arguments: the same for both.
 fn host_result(name: &str, args: &[i128], first_is_true: bool) -> Option<i128> {
     match name {
+        "ask" => Some(7),
         "many" => Some(args[0] + if first_is_true { 1000 } else { 0 }),
         _ => None,
     }
@@ -1215,20 +1313,139 @@ fn without_place(line: &str) -> String {
     }
 }
 
-fn world_dir() -> std::path::PathBuf {
+pub(super) fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
-/// The WIT the worlds' files use: the test worlds, and the console's,
-/// which a file with `use` lines builds on.
-fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
-    let console = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit/console.wit");
-    crate::wit::load_wits(&[&world_dir(), &console]).expect("the WIT")
+/// The WIT the worlds' files use: the test worlds, the console's, which
+/// a file with `use` lines builds on, and the lifecycle every file's
+/// component exports.
+pub(super) fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
+    crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
+}
+
+/// The clock of the tests' `waiter`, and the calls waiting for it: when
+/// each is due, in the order they were made, and the task to wake then (a
+/// component's: the interpreter's host has their results instead).
+pub(super) struct Waits<T> {
+    now: u32,
+    calls: Vec<(u32, u32, T)>,
+    made: u32,
+}
+
+impl<T> Default for Waits<T> {
+    fn default() -> Self {
+        Self {
+            now: 0,
+            calls: Vec::new(),
+            made: 0,
+        }
+    }
+}
+
+impl<T> Waits<T> {
+    /// The place in `calls` of the first one due.
+    fn first(&self) -> Option<usize> {
+        (0..self.calls.len()).min_by_key(|&i| (self.calls[i].0, self.calls[i].1))
+    }
+
+    fn add(&mut self, due: u32, what: T) -> u32 {
+        self.made += 1;
+        self.calls.push((due, self.made, what));
+        self.made
+    }
+}
+
+/// The interpreter's side of the `waiter`; `call` does what the other
+/// imports do.
+struct WaitingHost<F> {
+    call: F,
+    desc: std::rc::Rc<crate::module::Descriptor>,
+    waits: std::cell::RefCell<Waits<crate::value::Value>>,
+}
+
+/// How often the host looks before `soon` is done.
+const SOON: u32 = 3;
+
+impl<F> crate::interp::Host for WaitingHost<F>
+where
+    F: Fn(u32, Vec<crate::value::Value>) -> Result<crate::value::Value, String>,
+{
+    fn call(&self, import: u32, args: Vec<crate::value::Value>) -> Result<crate::interp::Called, String> {
+        use crate::interp::Called;
+        let func = &self.desc.imports[import as usize];
+        // What it gives back, and the parameter saying when.
+        let (back, after) = match func.name.as_str() {
+            _ if !func.is_async => return (self.call)(import, args).map(Called::Done),
+            "wait" => (Some(0), Some(0)),
+            "fetch" => (Some(0), Some(1)),
+            "reshape" => (Some(1), Some(0)),
+            "rest" => (None, Some(0)),
+            "soon" => (None, None),
+            other => panic!("no async import {other}"),
+        };
+        let args: Vec<_> = func
+            .params
+            .iter()
+            .zip(&args)
+            .map(|(ty, arg)| through(&self.desc, ty, arg))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{}: {e}", func.name))?;
+        let value = back.map_or(crate::value::Value::Nil, |i: usize| args[i].clone());
+        let mut waits = self.waits.borrow_mut();
+        let due = match after {
+            Some(i) => match args[i].int().expect("ticks").1 as u32 {
+                0 => return Ok(Called::Done(value)),
+                ticks => waits.now + ticks,
+            },
+            None => u32::MAX - SOON,
+        };
+        Ok(Called::UnderWay(waits.add(due, value)))
+    }
+
+    fn done(&self, wait: bool) -> Option<(u32, Result<crate::value::Value, String>)> {
+        let mut waits = self.waits.borrow_mut();
+        for call in waits.calls.iter_mut().filter(|c| c.0 >= u32::MAX - SOON) {
+            call.0 += 1;
+        }
+        if let Some(i) = waits.calls.iter().position(|c| c.0 == u32::MAX) {
+            let (_, call, value) = waits.calls.remove(i);
+            return Some((call, Ok(value)));
+        }
+        let i = waits.first()?;
+        if waits.calls[i].0 > waits.now {
+            if !wait {
+                return None;
+            }
+            waits.now = waits.calls[i].0;
+        }
+        let (_, call, value) = waits.calls.remove(i);
+        Some((call, Ok(value)))
+    }
+}
+
+/// The component's side of the `waiter`.
+pub(super) type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
+
+/// Wait until `ticks` from now on the clock of `wakers`.
+async fn tick(wakers: Wakers, ticks: u32) {
+    let due = wakers.lock().unwrap().now + ticks;
+    std::future::poll_fn(|cx| {
+        let mut waits = wakers.lock().unwrap();
+        if waits.now >= due {
+            return std::task::Poll::Ready(());
+        }
+        waits.add(due, cx.waker().clone());
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 /// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
-fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
+fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1246,10 +1463,10 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
         }
     };
     let mut module = crate::module::Module::check(&desc).expect("it checks");
-    let host: Rc<crate::interp::HostFn> = {
+    let call = {
         let desc = desc.clone();
         let say = say.clone();
-        Rc::new(move |import, args: Vec<Value>| {
+        move |import: u32, args: Vec<Value>| {
             let func = &desc.imports[import as usize];
             let args: Vec<Value> = func
                 .params
@@ -1264,12 +1481,26 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
             }
             let ints: Vec<i128> = args.iter().filter_map(|a| a.int().map(|(_, n)| n)).collect();
             let yes = matches!(args.last(), Some(Value::Bool(true)));
+            if func.kind == crate::module::FuncKind::Link {
+                return Ok(match func.result {
+                    Some(crate::abi::AbiType::Bool) => Value::Bool(args[0].display() == HERE),
+                    _ => Value::Case(
+                        "Missing.Failed".into(),
+                        Some(crate::value::Held::new(Value::Str("no go".into()))),
+                    ),
+                });
+            }
             Ok(match host_result(&func.name, &ints, yes) {
                 Some(n) => Value::of_int(crate::types::Width::U32, n).expect("a u32"),
                 None => args.into_iter().next().unwrap_or(Value::Nil),
             })
-        })
+        }
     };
+    let host = Rc::new(WaitingHost {
+        call,
+        desc: desc.clone(),
+        waits: RefCell::default(),
+    });
     let print: Rc<dyn Fn(&str)> = {
         let say = say.clone();
         Rc::new(move |line: &str| say(line))
@@ -1279,29 +1510,57 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     let mut started = None;
     for (name, args) in steps {
         let started = started.get_or_insert_with(|| module.start(host.clone(), print.clone()));
+        // The step "start" is the kernel's call of the lifecycle's start,
+        // which gives the error back.
+        if *name == "start" {
+            match started {
+                Ok(()) => continue,
+                Err(e) => {
+                    let e = without_place(e);
+                    lines
+                        .borrow_mut()
+                        .push(format!("start failed: {}", e.trim_start_matches("error: ")));
+                    break;
+                }
+            }
+        }
         if let Err(e) = started {
             say(e);
             lines.borrow_mut().push("trap".into());
             break;
         }
-        let index = desc
-            .exports
-            .iter()
-            .position(|f| f.name == name.replace('-', "_"))
-            .expect("an export");
-        let func = &desc.exports[index];
-        let args = func
-            .params
-            .iter()
-            .zip(args)
-            .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
-            .collect();
-        let outcome = module.call(index, args).and_then(|value| match &func.result {
-            Some(ty) => through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name)),
-            None => Ok(value),
+        let calls = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = desc
+                    .exports
+                    .iter()
+                    .position(|f| f.name == name.replace('-', "_"))
+                    .expect("an export");
+                let args = desc.exports[index]
+                    .params
+                    .iter()
+                    .zip(args)
+                    .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
+                    .collect();
+                (index, args)
+            })
+            .collect::<Vec<_>>();
+        let funcs: Vec<_> = calls.iter().map(|(index, _)| &desc.exports[*index]).collect();
+        let outcome = module.call_all(calls).and_then(|values| {
+            let lowered = values
+                .into_iter()
+                .zip(funcs)
+                .map(|(value, func)| match &func.result {
+                    Some(ty) => {
+                        through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name))
+                    }
+                    None => Ok(value),
+                });
+            lowered.collect::<Result<Vec<_>, _>>()
         });
         match outcome {
-            Ok(value) => results.push(value),
+            Ok(values) => results.extend(values),
             Err(e) => {
                 say(&e);
                 lines.borrow_mut().push("trap".into());
@@ -1312,15 +1571,29 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     lines.borrow().clone()
 }
 
+/// What a compiled file printed; and its memory's limit, which one that
+/// frees what its calls take stays under.
+#[derive(Default)]
+struct Printed(Vec<String>);
+
+impl wasmtime::ResourceLimiter for Printed {
+    fn memory_growing(&mut self, _: usize, desired: usize, _: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(desired <= 16 << 20)
+    }
+    fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
 /// Run a world's file compiled, as a component in Wasmtime.
-fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
+fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
     use wasmtime::component::{Component, Linker as ComponentLinker, Val};
     let (resolve, packages) = world_wit();
     let wasm =
         crate::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("it compiles: {e}"));
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
-    let mut linker = ComponentLinker::<Vec<String>>::new(&engine);
+    let mut linker = ComponentLinker::<Printed>::new(&engine);
     for console in ["test:abi/console@0.1.0", "squire:console/console@0.1.0"] {
         linker
             .instance(console)
@@ -1329,107 +1602,274 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
                 let Val::String(line) = &params[0] else {
                     panic!("a string")
                 };
-                store.data_mut().push(line.clone());
+                store.data_mut().0.push(line.clone());
                 Ok(())
             })
             .unwrap();
     }
-    let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
-    for name in [
-        "echo-all",
-        "echo-shape",
-        "many",
-        "echo-color",
-        "echo-char",
-        "echo-f32",
-        "echo-s8",
-        "echo-names",
-        "maybe",
-        "nothing",
+    // The names twice.sq imports it by too.
+    for import in ["test:abi/host@0.1.0", "left-side", "right"] {
+        let mut host = linker.instance(import).unwrap();
+        for name in [
+            "echo-all",
+            "echo-shape",
+            "many",
+            "echo-color",
+            "echo-char",
+            "echo-f32",
+            "echo-s8",
+            "echo-names",
+            "echo-numbers",
+            "echo-pair",
+            "echo-pairs",
+            "maybe",
+            "nothing",
+        ] {
+            host.func_new(name, move |_, _, params, results| {
+                let ints: Vec<i128> = params
+                    .iter()
+                    .filter_map(|p| match p {
+                        Val::U8(n) => Some((*n).into()),
+                        _ => None,
+                    })
+                    .collect();
+                let yes = matches!(params.last(), Some(Val::Bool(true)));
+                if let Some(out) = results.first_mut() {
+                    *out = match host_result(name, &ints, yes) {
+                        Some(n) => Val::U32(n as u32),
+                        None => params[0].clone(),
+                    };
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    // Optional ones, the second as if nothing provides it.
+    for (import, names) in [
+        (HERE, &["ask"][..]),
+        ("test:abi/absent@0.1.0", &["paint", "clear"]),
     ] {
-        host.func_new(name, move |_, _, params, results| {
-            let ints: Vec<i128> = params
-                .iter()
-                .filter_map(|p| match p {
-                    Val::U8(n) => Some((*n).into()),
-                    _ => None,
-                })
-                .collect();
-            let yes = matches!(params.last(), Some(Val::Bool(true)));
-            if let Some(out) = results.first_mut() {
-                *out = match host_result(name, &ints, yes) {
-                    Some(n) => Val::U32(n as u32),
-                    None => params[0].clone(),
-                };
-            }
+        let mut optional = linker.instance(import).unwrap();
+        for name in names {
+            let call = move |_: wasmtime::StoreContextMut<'_, Printed>, _, _: &[Val], results: &mut [Val]| {
+                let n = host_result(name, &[], false).ok_or(wasmtime::Error::msg("not there"))?;
+                results[0] = Val::U32(n as u32);
+                Ok(())
+            };
+            optional.func_new(name, call).unwrap();
+        }
+    }
+    linker
+        .instance("squire:link/optional@0.1.0")
+        .unwrap()
+        .func_wrap("is-available", |_, (name,): (String,)| Ok((name == HERE,)))
+        .unwrap();
+    linker
+        .instance("squire:link/optional@0.1.0")
+        .unwrap()
+        .func_new("why-missing", |_, _, _, results| {
+            let why = Val::String("no go".into());
+            results[0] = Val::Variant("failed".into(), Some(Box::new(why)));
             Ok(())
         })
         .unwrap();
+    let wakers = Wakers::default();
+    let mut waiter = linker.instance("test:abi/waiter@0.1.0").unwrap();
+    // What each gives back, and the parameter saying when.
+    for (name, back, after) in [
+        ("wait", Some(0), 0),
+        ("fetch", Some(0), 1),
+        ("reshape", Some(1), 0),
+        ("rest", None, 0),
+    ] {
+        let wakers = wakers.clone();
+        waiter
+            .func_new_concurrent(name, move |_, _, params, results| {
+                let wakers = wakers.clone();
+                Box::pin(async move {
+                    let Val::U32(ticks) = params[after] else {
+                        panic!("ticks")
+                    };
+                    tick(wakers, ticks).await;
+                    if let Some(i) = back {
+                        let i: usize = i;
+                        results[0] = params[i].clone();
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
     }
-    linker
-        .instance("test:abi/waiter@0.1.0")
-        .unwrap()
-        .func_new_concurrent("wait", |_, _, params, results| {
+    waiter
+        .func_new_concurrent("soon", |_, _, _, _| {
             Box::pin(async move {
-                results[0] = params[0].clone();
+                let mut polls = 0;
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    cx.waker().wake_by_ref();
+                    match polls > SOON {
+                        true => std::task::Poll::Ready(()),
+                        false => std::task::Poll::Pending,
+                    }
+                })
+                .await;
                 Ok(())
             })
         })
         .unwrap();
-    let mut store = wasmtime::Store::new(&engine, Vec::new());
+    let mut store = wasmtime::Store::new(&engine, Printed::default());
+    store.limiter(|printed| printed);
     // With an async import, the store runs async, as the kernel's do.
-    let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
+    let instance =
+        ready_with(&wakers, linker.instantiate_async(&mut store, &component)).expect("it instantiates");
     // A file with `use` lines is an app: its `run` is the world's own.
-    // A service's harness calls its first interface.
-    let api = match crate::module::header(source).unwrap().0 {
+    // A package file's harness calls its first interface.
+    let api = match source.header().unwrap() {
         crate::module::Header::World(world) => Some(match world.as_str() {
             "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
             "test:abi/drops" => "test:abi/swapper@0.1.0",
             "test:abi/tasks" => "test:abi/tasker@0.1.0",
             other => panic!("no harness for {other}"),
         }),
-        crate::module::Header::Service(..) => Some("test:svc/points@0.1.0"),
+        crate::module::Header::Package(..) => Some("test:pkg/points@0.1.0"),
         _ => None,
     };
     let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
-        let index = instance
-            .get_export_index(&mut store, api.as_ref(), name)
-            .expect("an export");
-        let func = instance.get_func(&mut store, index).expect("a function");
-        let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
-        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match ready(func.call_async(&mut store, &args, &mut out)) {
-            Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
+        if *name == "start" {
+            let lifecycle = format!("{}@0.1.0", crate::module::LIFECYCLE);
+            let iface = instance
+                .get_export_index(&mut store, None, &lifecycle)
+                .expect("the lifecycle");
+            let index = instance
+                .get_export_index(&mut store, Some(&iface), "start")
+                .expect("its start");
+            let func = instance.get_func(&mut store, index).expect("a function");
+            let mut out = [Val::Bool(false)];
+            match ready_with(&wakers, func.call_async(&mut store, &[], &mut out)) {
+                Ok(()) => match &out[0] {
+                    Val::Result(Ok(None)) => continue,
+                    Val::Result(Err(Some(e))) => match &**e {
+                        Val::String(e) => store.data_mut().0.push(format!("start failed: {e}")),
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                },
+                Err(_) => store.data_mut().0.push("trap".into()),
+            }
+            break;
+        }
+        let calls: Vec<_> = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = instance
+                    .get_export_index(&mut store, api.as_ref(), name)
+                    .expect("an export");
+                let func = instance.get_func(&mut store, index).expect("a function");
+                let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
+                let out = vec![Val::Bool(false); func.ty(&store).results().len()];
+                (func, args, out)
+            })
+            .collect();
+        let outcome = ready_with(&wakers, async {
+            let run = store
+                .run_concurrent(async |accessor| together(accessor, calls).await)
+                .await;
+            run.flatten()
+        });
+        match outcome {
+            Ok(outs) => results.extend(
+                outs.into_iter()
+                    .map(|mut out| out.pop().unwrap_or(Val::Bool(false))),
+            ),
             Err(_) => {
-                store.data_mut().push("trap".into());
+                store.data_mut().0.push("trap".into());
                 break;
             }
         }
     }
-    store.data().clone()
+    store.data().0.clone()
 }
 
-/// What `future` gives: nothing a world's harness calls waits on
-/// anything outside, so polling it again finishes it.
-fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+/// Make `calls`, each a function, its arguments and room for its results,
+/// so that they overlap: the results.
+async fn together<T: Send>(
+    accessor: &wasmtime::component::Accessor<T>,
+    calls: Vec<(
+        wasmtime::component::Func,
+        Vec<wasmtime::component::Val>,
+        Vec<wasmtime::component::Val>,
+    )>,
+) -> wasmtime::Result<Vec<Vec<wasmtime::component::Val>>> {
+    let mut open: Vec<_> = calls
+        .into_iter()
+        .map(|(func, args, mut out)| {
+            let call = async move { func.call_concurrent(accessor, &args, &mut out).await.map(|_| out) };
+            (Some(Box::pin(call)), Vec::new())
+        })
+        .collect();
+    std::future::poll_fn(|cx| {
+        for (call, out) in &mut open {
+            if let Some(running) = call
+                && let std::task::Poll::Ready(result) = running.as_mut().poll(cx)
+            {
+                *call = None;
+                match result {
+                    Ok(result) => *out = result,
+                    Err(e) => return std::task::Poll::Ready(Err(e)),
+                }
+            }
+        }
+        match open.iter().all(|(call, _)| call.is_none()) {
+            true => std::task::Poll::Ready(Ok(())),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await?;
+    Ok(open.into_iter().map(|(_, out)| out).collect())
+}
+
+/// What `future` gives, which waits for nothing outside but the clock of
+/// `wakers`: that moves to when the next call is due, each time nothing
+/// else can happen.
+pub(super) fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = std::sync::Arc::new(Woken::default());
+    let waker = std::task::Waker::from(woken.clone());
     let mut future = std::pin::pin!(future);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    for polls in 1.. {
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
             return value;
         }
-        assert!(polls < 1000, "it waits");
+        if woken.0.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        let mut waits = wakers.lock().unwrap();
+        waits.now = waits.calls[waits.first().expect("it waits forever")].0;
+        while let Some(i) = waits.first()
+            && waits.calls[i].0 <= waits.now
+        {
+            waits.calls.remove(i).2.wake();
+        }
     }
-    unreachable!()
 }
 
 /// Run a world's file both ways, on a thread with room for the
 /// interpreter: what it printed.
-fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
+fn worlds_agree(source: impl Into<Source>, steps: &[Step]) -> Vec<String> {
+    let source = &source.into();
     let interpreted = {
-        let source = source.to_string();
+        let source = source.clone();
         let steps = steps.to_vec();
         std::thread::Builder::new()
             .stack_size(256 << 20)
@@ -1448,6 +1888,26 @@ fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
 
 fn abi_source() -> String {
     std::fs::read_to_string(world_dir().join("abi.sq")).unwrap()
+}
+
+/// Strings and `Bytes` are copied to and from linear memory in steps of 16
+/// and 8 bytes, with a last step that may overlap (`rt.wat`, `$from_mem`
+/// and `$start_to_mem`).
+#[test]
+fn strings_of_every_length_cross_a_world() {
+    const TEXT: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let named = |text| Arg::Case("named", Some(Box::new(Arg::Str(text))));
+    let steps: Vec<Step> = (0..=TEXT.len())
+        .map(|len| ("take-shape", vec![named(&TEXT[..len])]))
+        .collect();
+    let printed = worlds_agree(abi_source(), &steps);
+    for len in 0..=TEXT.len() {
+        let quoted = format!("\"{}\"", &TEXT[..len]);
+        assert!(
+            printed.iter().any(|line| line.contains(&quoted)),
+            "{quoted} in {printed:?}"
+        );
+    }
 }
 
 #[test]
@@ -1501,8 +1961,17 @@ fn a_world_passes_every_wit_type_both_ways() {
             "take-many",
             vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
         ),
+        ("make-shape", vec![U8(4)]),
+        ("make-shape", vec![U8(5)]),
+        ("make-shape", vec![U8(6)]),
+        ("take-shape", vec![Prev(24)]),
+        (
+            "take-many",
+            vec![U8(1), F32(0.0), Opt(None), Prev(25), Char('x'), Bool(true)],
+        ),
+        ("take-pair", vec![Tuple(vec![U8(9), Str("nine")])]),
     ];
-    let printed = worlds_agree(&abi_source(), &steps);
+    let printed = worlds_agree(abi_source(), &steps);
     assert_eq!(printed[0], "started");
     assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
 }
@@ -1545,21 +2014,340 @@ fn a_file_s_use_lines_make_its_world() {
     );
 }
 
-/// A service defines its exports in Squire: the WIT is generated from
+/// A file can do without what it uses with `use optional`: it asks whether
+/// it is there, and its component says so of the import, and of one that
+/// only the import's types come from.
+#[test]
+fn a_file_can_do_without_an_optional_interface() {
+    use Arg::*;
+    let source = "\
+use optional test:abi/Spare
+use optional test:abi/Absent as Other
+
+fn asked(n: Int) -> U32
+    requires Spare { if n == 0 { Spare.ask() } else { asked(n - 1) } }
+
+fn both() -> U32 requires Spare, Other {
+    Other.clear()
+    Spare.ask()
+}
+
+fn early() -> Str {
+    if !available Other {
+        return match Other.why_missing() {
+            .Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
+            .NoProvider | .Unsupported(_) => \"?\",
+        }
+    }
+    Other.clear()
+    \"cleared\"
+}
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(\"{available Spare} {available Other}\")
+    if available Spare { print(\"{asked(2)}\") } else { print(\"no spare\") }
+    if available Spare && available Other { print(\"{both()}\") }
+    if !(available Other && available Spare) || both() == u32(0) { print(early()) }
+    Ok(nil)
+}
+";
+    let printed = worlds_agree(source, &[("run", vec![Strs(vec!["optional"])])]);
+    assert_eq!(printed, ["true false", "7", "no other: no go, no go"]);
+
+    let (resolve, packages) = world_wit();
+    let optional = |source: &str| {
+        let wasm = crate::wit::component_in(source, resolve.clone(), &packages).unwrap();
+        let mut names = squire_optional::read(&wasm).unwrap();
+        names.sort();
+        names
+    };
+    let (absent, spare, types) = (
+        "test:abi/absent@0.1.0",
+        "test:abi/spare@0.1.0",
+        "test:abi/types@0.1.0",
+    );
+    assert_eq!(optional(source), [absent, spare, types]);
+    // The file needs what another interface has its types from.
+    let source = source.replace(
+        "use optional test:abi/Spare\n",
+        "use optional test:abi/Spare\nuse test:abi/Host\n",
+    );
+    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(.Red)\n    Ok(nil)");
+    assert_eq!(optional(&source), [absent, spare]);
+    // One import can be optional, and for something, beside another that is
+    // not optional.
+    let source = "use optional test:abi/Spare as Cloud for \"test:cloud\"\nuse test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    if available Cloud { print(\"{Cloud.ask()}\") }\n    print(\"{Spare.ask()}\")\n    Ok(nil)\n}\n";
+    assert_eq!(optional(source), ["cloud"]);
+    let wasm = crate::wit::component_in(source, resolve.clone(), &packages).unwrap();
+    let engine = engine();
+    let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+    let ty = component.component_type();
+    let cloud = ty.get_import(&engine, "cloud").unwrap();
+    assert_eq!(cloud.external_id, Some("test:cloud"));
+    // A world says it in WIT.
+    let source = "world test:abi/can-do-without\nfn ask() -> Result<U32, Str> { if available Spare { Ok(Spare.ask()) } else { Err(\"none\") } }\n";
+    assert_eq!(optional(source), [spare]);
+}
+
+/// The checker sees that a file asks whether an optional interface is there
+/// before it calls it.
+#[test]
+fn uses_of_an_optional_interface_are_checked() {
+    let (resolve, packages) = world_wit();
+    let check = |code: &str| {
+        let run = match code.contains("fn run") {
+            true => "",
+            false => "fn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n",
+        };
+        let source = format!(
+            "use optional test:abi/Spare\nuse optional test:abi/Absent\nuse test:abi/Host\nfn all() {{ Host.nothing(); if available Spare && available Absent {{ let _ = Spare.ask(); Absent.clear() }} }}\n{code}{run}"
+        );
+        let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages)?;
+        crate::module::Module::check(&desc).map(drop)
+    };
+    let needs = "fn needs() -> U32 requires Spare { Spare.ask() }\n";
+    let fine = [
+        // After a branch that leaves, whichever it is.
+        "fn f() -> U32 { if !available Spare { return u32(0) }; Spare.ask() }",
+        "fn f() -> U32 { if available Spare { all() } else { return u32(0) }; needs() }",
+        "fn f() { for _ in 0..3 { if !available Spare { continue }; let _ = needs() } }",
+        "fn f() -> U32 { if !available Spare || !available Absent { return u32(0) }; Absent.clear(); needs() }",
+        // It stays there: also for code that runs later.
+        "fn f() -> U32 { if !available Spare { return u32(0) }; let g = fn() { needs() }; g() }",
+        "fn f() -> U32 { if available Spare { let g = needs; g() } else { u32(0) } }",
+        "fn f() -> Bool { available Spare && needs() == u32(1) }",
+        "fn f() -> Bool { !available Spare || needs() == u32(1) }",
+        "fn f() { var n = 0; while available Spare && n < 3 { n += int(needs()) } }",
+        "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
+        "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
+        "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
+        "fn f(n: Int) -> U32 { match n { 0 if available Spare => needs(), _ => u32(0) } }",
+        // Why it is missing, where it is.
+        "fn f() -> Str { if available Spare { all(); \"\" } else { Spare.why_missing().message() } }",
+        "fn f() -> Str { if available Spare && available Absent { return \"\" }; if !available Spare { return Spare.why_missing().message() }; \"\" }",
+        "fn f() -> Bool { available Spare || Spare.why_missing() == .NoProvider }",
+        // They are names of their own elsewhere.
+        "fn f(available: Bool, requires: Int) -> Int { if available { requires } else { 0 } }",
+    ];
+    let mut misses = Vec::new();
+    for code in fine {
+        if let Err(e) = check(&format!("{needs}{code}\n")) {
+            misses.push(format!("{code}\n  {e}"));
+        }
+    }
+    let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function that requires Spare";
+    let through =
+        "needs needs Spare, which it requires and which may be missing: put this in if available Spare";
+    let why = "Spare.why_missing says why Spare is missing, so it is for where that is known: put this in if !available Spare";
+    let wrong = [
+        ("fn f() -> U32 { Spare.ask() }", direct),
+        ("fn f() -> U32 { needs() }", through),
+        // A function of the file's own on the interface's name is as any other.
+        ("fn Spare.twice() -> U32 { Spare.ask() + Spare.ask() }", direct),
+        ("fn f() -> U32 { let g = needs; g() }", through),
+        ("let first = needs()\nfn f() -> U32 { first }", through),
+        (
+            "fn f() -> U32 { if available Spare { u32(0) } else { Spare.ask() } }",
+            direct,
+        ),
+        (
+            "fn f() -> U32 { if available Absent { Spare.ask() } else { u32(0) } }",
+            direct,
+        ),
+        (
+            "fn f() -> U32 { if available Spare { all() }; Spare.ask() }",
+            direct,
+        ),
+        (
+            "fn f() -> U32 { if available Spare || available Absent { Spare.ask() } else { u32(0) } }",
+            direct,
+        ),
+        (
+            "fn f() -> U32 { if !available Spare && !available Absent { return u32(0) }; Spare.ask() }",
+            direct,
+        ),
+        (
+            "fn f() -> Bool { available Spare || Spare.ask() == u32(1) }",
+            direct,
+        ),
+        ("fn f() -> Missing { Spare.why_missing() }", why),
+        (
+            "fn f() -> Bool { available Spare && Spare.why_missing() == .NoProvider }",
+            why,
+        ),
+        (
+            "fn f() -> Bool { !available Absent && Spare.why_missing() == .NoProvider }",
+            why,
+        ),
+        (
+            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == .NoProvider } else { true } }",
+            why,
+        ),
+        (
+            "fn f() -> U32 { if !available Spare { Spare.ask() } else { u32(0) } }",
+            direct,
+        ),
+        (
+            "fn f(n: Int) -> U32 { match n { 0 if available Spare => u32(0), _ => needs() } }",
+            through,
+        ),
+        // The right of && may not have run.
+        (
+            "fn f(b: Bool) -> U32 { if b && { if !available Spare { return u32(0) }; true } { all() }; Spare.ask() }",
+            direct,
+        ),
+        (
+            "fn f(n: Int) -> U32 { match n { 0 => { if !available Spare { return u32(0) } }, _ => all() }; Spare.ask() }",
+            direct,
+        ),
+        // A block's functions can run before the line they are on.
+        (
+            "fn f() -> U32 { let n = g(); if !available Spare { return n }; fn g() -> U32 { Spare.ask() }; g() }",
+            direct,
+        ),
+        (
+            "fn f() -> U32 { let here = available Spare; if here { Spare.ask() } else { u32(0) } }",
+            direct,
+        ),
+        ("fn f() -> U32 requires Absent { needs() }", through),
+        (
+            "fn f() -> Int requires Spare { 1 }",
+            "f requires Spare, but nothing in it needs that: leave requires Spare out",
+        ),
+        (
+            "fn f() requires Host { Host.nothing() }",
+            "requires is for an interface that a use optional line names, and Host is not one",
+        ),
+        (
+            "fn f() -> Bool { available Host }",
+            "available asks about an interface that a use optional line names, and Host is not one",
+        ),
+        ("fn f() -> Bool { available Nope }", "and Nope is not one"),
+        (
+            "fn f() -> U32 requires Spare, Spare { needs() }",
+            "requires names Spare twice",
+        ),
+        (
+            "fn f(n: Int) -> Int requires n > 0 { n }",
+            "requires names interfaces that a `use optional` line names",
+        ),
+        (
+            "fn f() -> U32 { fn g() -> U32 requires Spare { needs() }; g() }",
+            "only top-level functions have requires",
+        ),
+        (
+            "trait T { fn t(self) -> U32 requires Spare }",
+            "T.t is a trait's method, which any code can call",
+        ),
+        (
+            "resource R { n: Int }\nfn R.drop(self) requires Spare { let _ = needs() }",
+            "R.drop runs by itself",
+        ),
+        (
+            "fn run(_args: List<Str>) -> Result<Nil, Str> requires Spare { let _ = needs(); Ok(nil) }",
+            "the world exports run, which any component can call, so it cannot have requires",
+        ),
+    ];
+    for (code, want) in wrong {
+        match check(&format!("{needs}{code}\n")) {
+            Err(e) if e.contains(want) => {}
+            other => misses.push(format!("{code}\n  {other:?}")),
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// An interface used under two names is two imports, each with what its
+/// line says it is for, and the file's calls reach the one they name.
+#[test]
+fn an_interface_can_be_imported_twice() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("twice.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("run", vec![Strs(vec!["twice", "ada"])])]);
+    assert_eq!(printed, ["left: ada", "right: ada", "char: q", "left again: ada"]);
+
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, names) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    for (func, (module, _)) in desc.imports.iter().zip(&names.imports) {
+        let want = match func.interface.as_deref() {
+            Some("left_side") => "left-side",
+            Some("right") => "right",
+            Some("host") => "test:abi/host@0.1.0",
+            _ => continue,
+        };
+        assert_eq!(module, want);
+    }
+    let wasm = crate::wit::component_in(&source, resolve, &packages).unwrap();
+    let engine = engine();
+    let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+    let ty = component.component_type();
+    let import = |name: &str| {
+        let import = ty
+            .get_import(&engine, name)
+            .unwrap_or_else(|| panic!("no {name}"));
+        (
+            import.implements.map(str::to_string),
+            import.external_id.map(str::to_string),
+        )
+    };
+    let s = |x: &str| Some(x.to_string());
+    let host = "test:abi/host@0.1.0";
+    assert_eq!(import("left-side"), (s(host), s("test:left")));
+    // No `for`, but the interface is imported more than once.
+    assert_eq!(import("right"), (s(host), None));
+    assert_eq!(import(host), (None, s("test:plain one")));
+}
+
+/// The device interfaces say that an import needs an ID, and with one it is
+/// fine.
+#[test]
+fn a_device_import_needs_an_id() {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let (resolve, packages) = crate::wit::load_wits(&[&wit]).unwrap();
+    for (path, call) in [
+        ("squire:virtio/Device", "Device.features()"),
+        ("squire:hw/Device", "Device.mmio()"),
+    ] {
+        let world = |id: &str| {
+            let source = format!(
+                "use {path}{id}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    let _ = {call}\n    Ok(nil)\n}}\n"
+            );
+            crate::wit::world_in(&source, resolve.clone(), &packages).map(drop)
+        };
+        let err = world("").unwrap_err();
+        assert!(
+            err.starts_with(&format!("line 1: {path} has to say what it is for")),
+            "{err}"
+        );
+        world(" for \"test:any\"").unwrap();
+    }
+    // `Device` takes types from `Dma`, so its line brings that in as well;
+    // it is still for what its own line says.
+    let source = "use squire:virtio/Device for \"virtio:rng\"\nuse squire:virtio/Dma for \"mem\"\nlet _ = Device.features()\nlet _ = Dma.allocate(1)\n";
+    let (resolve, world, ..) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    let ids: Vec<String> = resolve.worlds[world]
+        .imports
+        .iter()
+        .filter_map(|(key, item)| resolve.external_id_value(key, item))
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&"mem".into()), "{ids:?}");
+    let (resolve, packages) = world_wit();
+    crate::wit::world_in("world test:abi/with-id\n", resolve, &packages).unwrap();
+}
+
+/// A package file defines its exports in Squire: the WIT is generated from
 /// them, and both engines run the file alike.
 #[test]
-fn a_service_s_exports_make_its_wit() {
+fn a_package_file_makes_its_wit() {
     use Arg::*;
-    let source = std::fs::read_to_string(world_dir().join("service.sq")).unwrap();
+    let source = std::fs::read_to_string(world_dir().join("package.sq")).unwrap();
     let (resolve, _) = world_wit();
-    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a service")
-    };
-    let service = crate::wit::service(&source, "service.sq", resolve, &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "package.sq", resolve).unwrap();
     let want = "\
-// Generated from service.sq by squire-mkimage (squire-mkimage wit). Do not edit:
-// change service.sq and run it again.
-package test:svc@0.1.0;
+// Generated from package.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change package.sq and run it again.
+package test:pkg@0.1.0;
 
 /// The forms of a shape: types only.
 interface forms {
@@ -1569,6 +2357,15 @@ interface forms {
     /// Its side.
     tile(u32),
     text(string),
+    /// A tile with a border.
+    framed(form-framed),
+  }
+
+  /// The fields of `form`'s `framed`.
+  record form-framed {
+    /// The tile's side.
+    side: u32,
+    title: option<string>,
   }
 }
 
@@ -1586,15 +2383,31 @@ interface points {
     x: s32,
     y: s32,
     label: option<string>,
-    hue: hue,
+    /// What it is for: a field can be named like a keyword.
+    %use: hue,
   }
 
   /// A new point.
   make: func(x: s32, y: s32) -> point;
 
-  shift: func(p: point, by: s32) -> point;
+  /// Move `p` right.
+  ///
+  /// @default by = 1
+  /// @default label = Some(\"moved\")
+  shift: func(p: point, by: s32, label: option<string>) -> point;
+
+  /// How far apart.
+  ///
+  /// @symmetric p, q
+  apart: func(p: point, q: point) -> s32;
 
   names: func(xs: list<string>) -> list<string>;
+
+  /// The sum of what `xs` have, and `hue`.
+  ///
+  /// @default xs = [(\"a\", 2)]
+  /// @default hue = (.Cool, true)
+  counted: func(xs: list<tuple<string, u32>>, hue: tuple<hue, bool>) -> tuple<u32, tuple<hue, bool>>;
 
   later: async func(n: u32) -> u32;
 
@@ -1614,14 +2427,35 @@ interface shapes {
 interface archive {
   use points.{point};
 
+  /// A shelf of points: whoever serves it says what it holds.
+  resource shelf {
+    constructor(name: string);
+    /// Put `p` on it.
+    ///
+    /// @default at = 0
+    /// @default why = \"{{new}}\"
+    put: func(p: point, at: u32, why: string) -> result<_, string>;
+    /// Move what is on `other` here, and give both back as one.
+    merge: func(other: borrow<shelf>, last: shelf) -> shelf;
+    clear: func();
+    all: static func() -> list<shelf>;
+  }
+
   /// Keep `p`; whether there was room.
+  ///
+  /// @default why = None
   keep: func(p: point, why: option<string>) -> bool;
+
+  /// @symmetric name, or-name
+  find: func(name: string, or-name: string) -> result<shelf, string>;
+
+  burn: func(shelves: list<shelf>);
 }
 ";
-    let wit = service.wit.unwrap();
+    let wit = file.wit.unwrap();
     assert_eq!(wit, want, "{wit}");
-    // It exports its services, its own and test:abi's, not its contracts.
-    let mut exported: Vec<&str> = service
+    // It exports what it provides, its own and test:abi's, not its contracts.
+    let mut exported: Vec<&str> = file
         .desc
         .exports
         .iter()
@@ -1633,61 +2467,308 @@ interface archive {
         &source,
         &[
             ("make", vec![S32(1), S32(2)]),
-            ("shift", vec![Prev(0), S32(5)]),
+            ("shift", vec![Prev(0), S32(5), Opt(None)]),
             ("names", vec![Strs(vec!["a", "b"])]),
             ("later", vec![U32(41)]),
             ("form-of", vec![U8(1)]),
             ("area", vec![Prev(4)]),
             ("make", vec![S32(0), S32(0)]),
+            ("form-of", vec![U8(2)]),
+            ("area", vec![Prev(7)]),
+            ("apart", vec![Prev(1), Prev(6)]),
         ],
     );
-    assert_eq!(printed, ["made 1", "made 2"]);
+    assert_eq!(
+        printed,
+        [
+            "made 1",
+            "made 2",
+            "Point { x: 1, y: 0, label: Some(\"moved\"), use: Warm } Point { x: 1, y: 0, label: None, use: Warm } 1",
+            "(2, (Cool, true)) (0, (Cool, true))",
+        ]
+    );
 }
 
-/// What a service's exports can get wrong.
+/// A contract's importers know its defaults by the names WIT gives back,
+/// with every field of its records, and what its WIT says is right.
 #[test]
-fn a_service_s_exports_are_checked() {
-    let (resolve, packages) = world_wit();
-    let head = "package test:svc@0.1.0\n";
-    let cases = [
+fn defaults_cross_into_other_files() {
+    let (resolve, _) = world_wit();
+    let source = "package test:opts@0.1.0
+provide Opts {
+    record Deep { maxDepth: Int = 3, in: Str }
+    enum Mode { Fast, VerySlow(Deep) }
+    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = .VerySlow(Deep { in: \"b\" })) -> Str {
+        \"{n} {maxSize} {deep} {mode}\"
+    }
+    fn sub(x: U32, y: U32) -> U32 { x - y }
+}
+";
+    let file = crate::wit::package_file(source, "p.sq", resolve.clone()).unwrap();
+    crate::module::Module::check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "  /// @default max-size = 3\n",
+        "  /// @default deep = Deep { in: \"a{{\\u{200d}\\u{202e}\", max_depth: 3 }\n",
+        "  /// @default mode = .VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    let mut resolve = resolve;
+    let package = resolve.push_str("opts.wit", &wit).unwrap();
+    let user = "use test:opts/Opts
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(Opts.f(1), Opts.f(2, max_size: 4), Opts.sub(x: 2, y: 1))
+    Ok(nil)
+}
+";
+    let (_, _, desc, _) = crate::wit::world_in(user, resolve.clone(), &[package]).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+/// What the documentation of a function in WIT says of its parameters, for
+/// those who call it and those who serve it.
+#[test]
+fn notes_in_wit_are_read() {
+    let check = |docs: &str, params: &str, serve: &str| {
+        let (mut resolve, _) = world_wit();
+        let wit =
+            format!("package test:far@0.1.0;\ninterface far {{\n{docs}\n  f: func({params}) -> u32;\n}}\n");
+        let package = resolve.push_str("far.wit", &wit).unwrap();
+        let source = format!("package test:pkg@0.1.0\nprovide test:far/Far {{\n    {serve}\n}}\n");
+        crate::wit::world_in(&source, resolve, &[package])
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_default()
+    };
+    let xs = "xs: list<s64>";
+    // Lines of another form are documentation, and a constant can be
+    // written in any way.
+    for (docs, params, serve) in [
         (
-            "service Points {\n    let x = 1\n}\n",
-            "line 3: service Points holds only its types and functions",
+            "/// @default is described elsewhere",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
         ),
         (
-            "record P { x: Int }\nservice Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
+            "/// @default the size = big",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @symmetric key",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @default xs=[1,2]",
+            xs,
+            "fn f(xs: List<Int> = [1,  2]) -> U32 { u32(xs.len()) }",
+        ),
+        ("", "x: u32, y: u32", "fn f(x: U32, _y: U32) -> U32 { x }"),
+        ("", "x: u32, y: string", "fn f(a: U32, _b: Str) -> U32 { a }"),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: u32",
+            "fn f(a: U32, b: U32) -> U32 { a + b }",
+        ),
+    ] {
+        assert_eq!(check(docs, params, serve), "", "{docs} {serve}");
+    }
+    let two = "fn f(x: U32, y: U32) -> U32 { x + y }";
+    for (docs, params, serve, error) in [
+        (
+            "",
+            "x: u32, y: u32",
+            "fn f(y: U32, x: U32) -> U32 { x - y }",
+            "the world exports Far.f with x where the file has y: calls go by the world's names",
+        ),
+        (
+            "/// @default x = 1",
+            "x: u32, y: u32",
+            two,
+            "f: y is required, so it goes before x, which has a default",
+        ),
+        (
+            "/// @default y = g()",
+            "x: u32, y: u32",
+            two,
+            "f: the default its documentation gives y is no constant",
+        ),
+        (
+            "/// @default z = 1",
+            "x: u32, y: u32",
+            two,
+            "f: its documentation names a parameter z, which it does not have",
+        ),
+        (
+            "/// One part.",
+            "x: tuple<u32>",
+            two,
+            "a Squire tuple has two parts or more",
+        ),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: string",
+            two,
+            "f: @symmetric is for parameters of one type side by side, in order: x, y are not",
+        ),
+    ] {
+        let found = check(docs, params, serve);
+        assert!(found.contains(error), "{docs} {serve}: {found}");
+    }
+}
+
+/// Contracts written in ways that are unusual, but right.
+#[test]
+fn contracts_can_be_written_these_ways() {
+    let (resolve, _) = world_wit();
+    let source = "package test:pkg@0.1.0
+interface P {
+    resource Conn // a connection
+    record Pair { conn: Conn, n: U32 }
+    fn Conn.send(self: Conn, n: U32) -> U32 // how many went
+    fn Conn.close(self) // for good
+    fn open() -> Conn // a new one
+    fn give(own p: Pair)
+    async fn Conn.wait(self) -> Bool
+    async fn later(n: U32)
+}
+provide Q {
+    enum Event { Conn, Other(U32) }
+    fn next() -> Event { .Conn }
+}
+";
+    let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "    send: func(n: u32) -> u32;\n    close: func();\n",
+        "  open: func() -> conn;\n",
+        "  give: func(p: pair);\n",
+        "    wait: async func() -> bool;\n",
+        "  later: async func(n: u32);\n",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    crate::module::Module::check(&file.desc).unwrap();
+}
+
+/// What a package file's exports can get wrong.
+#[test]
+fn a_package_file_is_checked() {
+    let (resolve, packages) = world_wit();
+    let head = "package test:pkg@0.1.0\n";
+    let cases = [
+        (
+            "provide Points {\n    let x = 1\n}\n",
+            "line 3: provide Points holds only its types and functions",
+        ),
+        (
+            "record P { x: Int }\nprovide Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
             "P is the file's own type, outside every block",
         ),
         (
-            "service Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { .Tile(FormTile { side: u32(1) }) }\n}\n",
+            "Form's case Tile holds a FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
+        ),
+        (
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { .Tile { side: t.side } }\n}\n",
+            "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
+        ),
+        (
+            "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
             "an exported function cannot be generic",
         ),
         (
-            "service Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
+            "provide Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
             "Box<T>: a generic type cannot cross a component boundary",
         ),
         (
-            "service Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
+            "provide Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
         ),
         (
-            "service Points {\n    fn f() -> Int { \"no\" }\n}\n",
+            "provide Points {\n    fn f() -> Int { \"no\" }\n}\n",
             "type error",
         ),
         (
-            "service points {\n    fn f() -> Int { 1 }\n}\n",
-            "a service is a type, so Capitalized",
+            "provide points {\n    fn f() -> Int { 1 }\n}\n",
+            "provide and interface blocks are named as types, so Capitalized",
         ),
         (
-            "fn f() {\n    service P {}\n}\n",
-            "a service block goes at the top level",
+            "fn f() {\n    provide P {}\n}\n",
+            "provide and interface blocks go at the top level",
         ),
         (
-            "service P {\n    class C { x: Int }\n}\n",
-            "a class or resource in a contract",
+            "interface P {\n    class C { var x: Int }\n}\n",
+            "line 3: an interface hands out a C as a handle, so write resource C",
         ),
         (
-            "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
+            "interface P {\n    resource R { x: Int }\n}\n",
+            "line 3: an interface is a contract, so its resource is only a name, resource R,",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
+            "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
+            "line 4: R.drop is not the contract's",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(own self)\n}\n",
+            "line 4: R.f: self is own, but a WIT method only borrows it",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.new() -> Result<R, Str>\n}\n",
+            "R(...) makes a R, so R.new returns one",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int\n}\n",
+            "line 4: R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
+        ),
+        (
+            "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: R) {}\n}\n",
+            "line 6: R is a resource of a contract only (interface P): nothing here serves it",
+        ),
+        (
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n    fn g(p: Pair)\n}\n",
+            "line 5: P.g: p holds resources, which a call cannot lend inside another value: mark it own",
+        ),
+        (
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n}\nprovide Q {\n    fn f(own p: Pair) -> U32 { p.n }\n}\n",
+            "line 6: Q: Pair holds R, and R is a resource of a contract only (interface P)",
+        ),
+        (
+            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { .S }\n}\n",
+            "line 5: Q: R is a resource of a contract only (interface P)",
+        ),
+        (
+            "provide test:abi/Swapper {\n    resource R { x: Int }\n    fn swap() {}\n}\n",
+            "line 3: Swapper has no resource R",
+        ),
+        (
+            "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
+            "line 4: R.f: a function of a type in provide P is one of its own classes or resources",
+        ),
+        (
+            "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
+            "C(...) makes a C, so C.new returns one",
+        ),
+        (
+            "provide P {\n    fn f(own n: Int) {}\n}\n",
+            "n is own, so it holds resources of this package's contracts",
+        ),
+        (
+            "provide P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
+            "line 4: P.take: c is a class, which is shared, not given: leave out own",
+        ),
+        (
+            "provide P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
+            "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
+        ),
+        (
+            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { .Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),
         ("let x = 1\n", "defines and serves nothing"),
@@ -1696,46 +2777,58 @@ fn a_service_s_exports_are_checked() {
             "an interface is a contract, so read has no body here",
         ),
         (
-            "service Rng {\n    fn read(n: U32) -> Bytes\n}\n",
+            "provide Rng {\n    fn read(n: U32) -> Bytes\n}\n",
             "Rng.read has no body",
         ),
-        ("service Rng {\n}\n", "service Rng has no functions to serve"),
+        ("provide Rng {\n}\n", "provide Rng has no functions to serve"),
         ("interface Rng {\n}\n", "interface Rng is empty"),
         (
             "interface test:abi/Swapper {\n    fn swap()\n}\n",
             "an interface block defines a contract, so it has a name",
         ),
         (
-            "service test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
+            "provide test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
             "line 4: Swapper has no function twice",
         ),
         (
-            "service test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
+            "provide test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
             "Swapper's types come with its contract",
         ),
         (
-            "service test:abi/Swapper {\n    fn swap(_n: Int) {}\n}\n",
+            "provide test:abi/Swapper {\n    fn swap(_n: Int) {}\n}\n",
             "the world exports Swapper.swap, so the file needs a static function fn Swapper.swap(...)",
         ),
         (
-            "service test:abi/Swapping {\n    fn swap() {}\n}\n",
+            "provide test:abi/Swapping {\n    fn swap() {}\n}\n",
             "line 2: test:abi@0.1.0 has no interface Swapping",
         ),
         (
-            "service test:abi/swapper {\n    fn swap() {}\n}\n",
+            "provide test:abi/swapper {\n    fn swap() {}\n}\n",
             "`swapper` is how WIT writes it",
         ),
         (
-            "service test:svc/Points {\n    fn swap() {}\n}\n",
-            "test:svc/Points is this package's own: serve it with service Points",
+            "provide test:pkg/Points {\n    fn swap() {}\n}\n",
+            "test:pkg/Points is this package's own: serve it with provide Points",
         ),
         (
-            "service Points {\n    fn f() -> Int { 1 }\n}\nservice Points {\n    fn g() -> Int { 1 }\n}\n",
+            "provide Points {\n    fn f() -> Int { 1 }\n}\nprovide Points {\n    fn g() -> Int { 1 }\n}\n",
             "the file has two blocks named Points",
         ),
         (
-            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nservice P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
+            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+        (
+            "provide P {\n    async fn f() -> Int { 1 }\n}\n",
+            "line 3: whether a function here can wait follows from its code: write fn, without async",
+        ),
+        (
+            "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
+            "the world exports Waiter.wait, and its callers go by the world: n has no default 1 there, so leave it out",
+        ),
+        (
+            "provide P {\n    fn f(from: Str, to: Str) -> Str { from + to }\n    fn g() -> Str { P.f(\"a\", \"b\") }\n}\n",
+            "line 4: name this argument of P.f, as from: ...",
         ),
     ];
     for (body, want) in cases {
@@ -1746,18 +2839,15 @@ fn a_service_s_exports_are_checked() {
             .unwrap_or_else(|| panic!("{body:?} is refused"));
         assert!(err.contains(want), "{body:?}: {err}");
     }
-    // A service may name a used interface its own way, call it only in a
+    // A package file may name a used interface its own way, call it only in a
     // string, and have a contract function with no result; a comment
     // above a one-line type documents the type alone.
     let source = format!(
-        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nservice P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
+        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nprovide P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
     );
-    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a service")
-    };
-    let service = crate::wit::service(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
-    crate::module::Module::check(&service.desc).unwrap();
-    let wit = service.wit.unwrap();
+    let file = crate::wit::package_file(&source, "p.sq", resolve.clone()).unwrap();
+    crate::module::Module::check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
     assert!(
         wit.contains("/// One.\ninterface archive {\n  clear: func();"),
         "{wit}"
@@ -1766,7 +2856,7 @@ fn a_service_s_exports_are_checked() {
         wit.contains("  /// A point.\n  record pt {\n    x: u32,\n    y: u32,\n  }"),
         "{wit}"
     );
-    let err = super::module("package test:svc@0.1.0\nservice P {\n    fn f() -> Int { 1 }\n}\n")
+    let err = super::module("package test:pkg@0.1.0\nprovide P {\n    fn f() -> Int { 1 }\n}\n")
         .err()
         .unwrap();
     assert!(err.contains("squire-mkimage"), "{err}");
@@ -1797,11 +2887,51 @@ fn use_lines_are_checked() {
         ),
         (
             "use test:abi/Host\nuse test:abi/Host\n",
-            "line 2: test:abi/Host is used on line 1 already",
+            "line 2: test:abi/Host is used on line 1 already: to import it twice, give each a name with `as`",
+        ),
+        (
+            "use test:abi/Host as A\nuse test:abi/Host as A\n",
+            "line 2: line 1 names an interface A already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Waiter for \"a\"\nuse test:abi/Waiter\n",
+            "line 2: line 1 names an interface Waiter already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Console\n",
+            "line 1: the file has an interface Console already, squire:console/console@0.1.0: give this one another name with `as`",
+        ),
+        (
+            "use test:res/Host as A\nuse test:res/Host as B\n",
+            "line 1: test:res/Host is imported twice, and it defines resources",
+        ),
+        (
+            "use test:abi/{Host, Waiter} for \"x\"\n",
+            "`for` says what one interface is for, not a list",
+        ),
+        (
+            "use test:abi/Host\nuse test:abi/Gadget\n",
+            "line 2: test:abi/Gadget has to say what it is for: add `for` and an ID to a use line of its own, such as `use test:abi/Gadget for \"test:gadget\"`",
+        ),
+        (
+            "use test:abi/{Host, Gadget}\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "use test:abi/Gadget as Toy\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "world test:abi/no-id\n",
+            "world test:abi/no-id: its import test:abi/gadget@0.1.0 has to say what it is for, such as `@external-id(\"test:gadget\")`",
         ),
         (
             "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
             "line 4: Host is an interface the file does not use: add `use test:abi/Host` or `use test:res/Host` at the top of the file",
+        ),
+        (
+            "use optional http/get\n",
+            "only an interface of another component can be optional",
         ),
         (
             "use test:abi/Host as host\n",
@@ -1874,6 +3004,85 @@ fn a_world_s_errors_print_and_trap() {
 }
 
 #[test]
+fn a_world_s_top_level_code_runs_as_it_starts() {
+    let source = abi_source();
+    // The kernel's call of the lifecycle's start runs the top-level code,
+    // once: the calls after it find it run.
+    let started = worlds_agree(
+        &source,
+        &[("start", vec![]), ("calls", vec![]), ("calls", vec![])],
+    );
+    let lazily = worlds_agree(&source, &[("calls", vec![]), ("calls", vec![])]);
+    assert_eq!(started, lazily);
+    // Its error is the start's, not a trap: the kernel fails the instance.
+    let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
+    let printed = worlds_agree(&load_fails, &[("start", vec![]), ("calls", vec![])]);
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some("start failed: index 3 is out of range (the length is 1)"),
+        "{printed:#?}"
+    );
+    // `?` in the top-level code: an Ok gives its value, an Err fails the
+    // start with its message.
+    let tries = source.replace(
+        "Host.nothing()",
+        "Host.nothing()\nlet _got = sure()?\nlet _never = unsure()?\n\nfn sure() -> Result<Int, Str> {\n    Ok(1)\n}\n\nfn unsure() -> Result<Int, Str> {\n    Err(\"no device\")\n}\n",
+    );
+    let printed = worlds_agree(&tries, &[("start", vec![]), ("calls", vec![])]);
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some("start failed: no device"),
+        "{printed:#?}"
+    );
+    // Only on a Result whose Err is a Str, and only in a module.
+    for (from, to, error) in [
+        (
+            "Result<Int, Str> {\n    Err(\"no device\")",
+            "Result<Int, Int> {\n    Err(1)",
+            "whose Err is a Str",
+        ),
+        (
+            "let _never = unsure()?",
+            "let _never = Some(1)?",
+            "on a Result whose Err is a Str",
+        ),
+    ] {
+        let source = tries.replace(from, to);
+        let (resolve, packages) = world_wit();
+        let (_, _, desc, _) = crate::wit::world_in(&source, resolve, &packages).unwrap();
+        let err = crate::module::Module::check(&desc).err().expect("an error");
+        assert!(err.contains(error), "{err}");
+    }
+    let mut checker = crate::check::Checker::default();
+    checker.check_program(&prelude()).unwrap();
+    let err = checker
+        .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("works only inside a function"), "{err}");
+    // A WIT folder without the lifecycle (lang/worlds has none) gets
+    // Squire's own.
+    let (_, _, _, names) = crate::wit::world(&source, &world_dir()).unwrap();
+    assert_eq!(
+        names.lifecycle.as_deref(),
+        Some("squire:lifecycle/lifecycle@0.1.0#start")
+    );
+    crate::wit::component(&source, &world_dir()).unwrap();
+    // Every file's component exports it: a named world's, an app's and
+    // a package file's.
+    for file in ["uses.sq", "twice.sq", "package.sq", "respkg.sq"] {
+        let other = std::fs::read_to_string(world_dir().join(file)).unwrap();
+        for source in [&source, &other] {
+            let (resolve, packages) = world_wit();
+            let (_, _, _, names) = crate::wit::world_in(source, resolve, &packages).unwrap();
+            assert_eq!(
+                names.lifecycle.as_deref(),
+                Some("squire:lifecycle/lifecycle@0.1.0#start")
+            );
+        }
+    }
+}
+
+#[test]
 fn without_a_console_print_prints_nowhere() {
     let source = "world test:abi/quiet
 
@@ -1881,7 +3090,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, 'x', true))
+    u32(Host.many(u8(1), 0.0, None, .Dot, f: true))
 }
 ";
     // The world exports more: the file needs them all.
@@ -1914,6 +3123,181 @@ fn a_world_s_resources_drop_as_in_the_repl() {
             "closing third",
         ]
     );
+}
+
+/// Every name in the module's name section, as "kind index name", with
+/// locals and fields as "kind owner.index name".
+fn names(wasm: &[u8]) -> Vec<String> {
+    use wasmparser::{KnownCustom, Name, Parser, Payload};
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::CustomSection(c) = payload.expect("the module parses") else {
+            continue;
+        };
+        let KnownCustom::Name(reader) = c.as_known() else {
+            continue;
+        };
+        for name in reader {
+            let direct = |kind: &str, map: wasmparser::NameMap<'_>, out: &mut Vec<String>| {
+                for naming in map {
+                    let naming = naming.expect("a name");
+                    out.push(format!("{kind} {} {}", naming.index, naming.name));
+                }
+            };
+            let indirect = |kind: &str, map: wasmparser::IndirectNameMap<'_>, out: &mut Vec<String>| {
+                for owner in map {
+                    let owner = owner.expect("names");
+                    for naming in owner.names {
+                        let naming = naming.expect("a name");
+                        out.push(format!("{kind} {}.{} {}", owner.index, naming.index, naming.name));
+                    }
+                }
+            };
+            match name.expect("a name subsection") {
+                Name::Function(map) => direct("func", map, &mut out),
+                Name::Type(map) => direct("type", map, &mut out),
+                Name::Global(map) => direct("global", map, &mut out),
+                Name::Data(map) => direct("data", map, &mut out),
+                Name::Tag(map) => direct("tag", map, &mut out),
+                Name::Local(map) => indirect("local", map, &mut out),
+                Name::Field(map) => indirect("field", map, &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn small_functions_are_compiled_in_place() {
+    let source = "class Reader { text: Str, var at: Int }\n\
+        fn Reader.peek(self, n: Int) -> U8 {\n\
+            let at = self.at + n\n\
+            if at < self.text.byte_len() { self.text.byte_at(at) } else { 0 }\n\
+        }\n\
+        fn Reader.word(self) -> Int {\n\
+            while self.peek(0).is_ascii_alphanumeric() { self.at += 1 }\n\
+            self.at\n\
+        }\n\
+        fn down(n: Int) -> Int { if n <= 0 { n } else { down(n - 1) } }\n\
+        fn value(n: Int) -> Int { n + 1 }\n\
+        print(Reader { text: \"ab1 c\", at: 0 }.word(), down(3), value(1), [1].iter().map(value).to_list())\n";
+    let wasm = super::module(source).unwrap();
+    let names = names(&wasm);
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    // Only what has a loop, calls itself or is a value is a function.
+    assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
+    for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
+        assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_function_with_big_defaults_is_not_small() {
+    let numbers = vec!["1"; 100].join(", ");
+    let source = format!(
+        "record Big {{ a: Int, xs: List<Int> = [{numbers}] }}\n\
+         record Little {{ a: Int, b: Int = 2 }}\n\
+         fn big(a: Int) -> Big {{ Big {{ a }} }}\n\
+         fn little(a: Int) -> Little {{ Little {{ a }} }}\n\
+         print(big(1).a, little(1).b)\n"
+    );
+    let names = names(&super::module(&source).unwrap());
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    assert!(has("big") && !has("little"), "{names:?}");
+}
+
+#[test]
+fn the_module_names_what_it_defines() {
+    let source = "record Point { x: Int, y: Int }
+fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
+    var sum = p.x + p.y
+    while sum < 0 { sum += 1 }
+    await f(sum)
+}
+let origin = Point { x: 0, y: 0 }
+print(norm(origin, fn(n) { \"{n}\" }))";
+    let wasm = super::module(source).expect("it compiles");
+    let names = names(&wasm);
+    let func = |name: &str| {
+        names
+            .iter()
+            .find_map(|n| n.strip_prefix("func ")?.strip_suffix(&format!(" {name}")))
+            .unwrap_or_else(|| panic!("no function named {name} in {names:#?}"))
+            .to_string()
+    };
+    let has = |line: String| assert!(names.contains(&line), "no {line} in {names:#?}");
+    // The program's own: a generic function's copy, its parameters and
+    // locals, the closure, main, run, globals, types and their fields.
+    let norm = func("norm<Str>");
+    has(format!("local {norm}.0 p"));
+    has(format!("local {norm}.1 f"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with(&format!("local {norm}.")) && n.ends_with(" sum")),
+        "no local sum in norm: {names:#?}"
+    );
+    func("main.1.fn#1");
+    func("main");
+    func("run");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin.set"))
+    );
+    let point = names
+        .iter()
+        .find_map(|n| n.strip_prefix("type ")?.strip_suffix(" Point"))
+        .expect("the type Point is named");
+    has(format!("field {point}.0 x"));
+    has(format!("field {point}.1 y"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("type ") && n.ends_with(" fn(Int) -> Str"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("data ") && n.ends_with(" texts"))
+    );
+    // The runtime's, from rt.wat, start with `rt.`.
+    func("rt.concat");
+    has("tag 0 rt.fail".into());
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("field ") && n.ends_with(" len"))
+    );
+    // Every function the program adds has a name of its own, not the
+    // `func.N` stand-in.
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.contains(" func.")),
+        "a function went unnamed: {names:#?}"
+    );
+    // No index is named twice.
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        let (kind_index, _) = name.rsplit_once(' ').expect("kind index name");
+        let key = name.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" ");
+        assert!(seen.insert(key), "{kind_index} is named twice in {names:#?}");
+    }
 }
 
 // Resources across the boundary (`lang/worlds/res.sq`): the host's
@@ -1995,14 +3379,15 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
         }
     }
 
-    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).expect("the world");
     let desc = Rc::new(desc);
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let tallies = Rc::new(RefCell::new(Tallies::default()));
     let mut module = crate::module::Module::check(&desc).unwrap_or_else(|e| panic!("it checks: {e}"));
-    let host: Rc<crate::interp::HostFn> = {
+    let host: Rc<dyn crate::interp::Host> = {
         let (desc, lines, tallies) = (desc.clone(), lines.clone(), tallies.clone());
-        Rc::new(move |import, args: Vec<Value>| {
+        Rc::new(move |import: u32, args: Vec<Value>| {
             let func = &desc.imports[import as usize];
             let mut lines = lines.borrow_mut();
             let mut tallies = tallies.borrow_mut();
@@ -2047,13 +3432,13 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                 }
                 (_, "maybe") => match args[0] {
                     Value::Bool(true) => Value::Case(
-                        "Some".into(),
+                        "Option.Some".into(),
                         Some(crate::value::Held::new(imported_resource(
                             "Tally",
                             tallies.make(3, &mut lines),
                         ))),
                     ),
-                    _ => Value::Case("None".into(), None),
+                    _ => Value::Case("Option.None".into(), None),
                 },
                 (_, "sum") => {
                     let Value::List(ts) = &args[0] else {
@@ -2066,6 +3451,12 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                         tallies.drop(h, &mut lines);
                     }
                     u32_value(sum)
+                }
+                (_, "flip") => {
+                    let Value::Tuple(t) = &args[0] else {
+                        panic!("a tuple")
+                    };
+                    Value::tuple(vec![t.parts[1].clone(), t.parts[0].clone()])
                 }
                 (_, name) => panic!("no import {name}"),
             };
@@ -2250,21 +3641,27 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
         total
     }
 
-    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let (resolve, packages) = world_wit();
+    let wasm =
+        crate::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("it compiles: {e}"));
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
     let mut linker = ComponentLinker::<Host>::new(&engine);
-    linker
-        .instance("test:res/console@0.1.0")
-        .unwrap()
-        .func_new("print", |mut store, _, params, _| {
-            let Val::String(line) = &params[0] else {
-                panic!("a string")
-            };
-            store.data_mut().lines.push(line.clone());
-            Ok(())
-        })
-        .unwrap();
+    // A world file prints through its world's console, a package file
+    // through the system's.
+    for console in ["test:res/console@0.1.0", "squire:console/console@0.1.0"] {
+        linker
+            .instance(console)
+            .unwrap()
+            .func_new("print", |mut store, _, params, _| {
+                let Val::String(line) = &params[0] else {
+                    panic!("a string")
+                };
+                store.data_mut().lines.push(line.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut host = linker.instance("test:res/host@0.1.0").unwrap();
     host.resource("tally", ResourceType::host::<Tally>(), |mut store, rep| {
         let data = store.data_mut();
@@ -2348,12 +3745,22 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
         Ok(())
     })
     .unwrap();
+    host.func_new("flip", |_, _, params, results| {
+        let Val::Tuple(t) = &params[0] else {
+            panic!("a tuple")
+        };
+        results[0] = Val::Tuple(vec![t[1].clone(), t[0].clone()]);
+        Ok(())
+    })
+    .unwrap();
     let mut store = wasmtime::Store::new(&engine, Host::default());
     let instance = linker
         .instantiate(&mut store, &component)
         .expect("it instantiates");
-    let api = instance
-        .get_export_index(&mut store, None, "test:res/api@0.1.0")
+    // The world file's interface, or the package file's.
+    let api = ["test:res/api@0.1.0", "test:respkg/store@0.1.0"]
+        .into_iter()
+        .find_map(|name| instance.get_export_index(&mut store, None, name))
         .expect("the api");
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
@@ -2398,7 +3805,7 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
             })
             .collect();
         let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match func.call(&mut store, &args, &mut out) {
+        match ready_with(&Wakers::default(), func.call_async(&mut store, &args, &mut out)) {
             Ok(()) => {
                 let result = out.pop().unwrap_or(Val::Bool(false));
                 if !out.is_empty() || !matches!(result, Val::Resource(_) | Val::Bool(false)) {
@@ -2441,10 +3848,10 @@ fn res_agree(source: &str, steps: &[RStep]) -> Vec<String> {
     compiled
 }
 
-#[test]
-fn a_world_passes_resources_both_ways() {
+/// What the tests of `res.sq` call.
+fn res_steps() -> Vec<RStep> {
     use RArg::*;
-    let steps: Vec<RStep> = vec![
+    vec![
         ("run", vec![]),
         ("new-tally", vec![U32(40)]),
         ("peek", vec![Res(1)]),
@@ -2465,9 +3872,122 @@ fn a_world_passes_resources_both_ways() {
         ("drop", vec![Res(14)]),
         ("close", vec![Res(15)]),
         ("make-tally", vec![U32(1)]),
+        ("peek-later", vec![Res(19)]),
         ("drop", vec![Res(19)]),
+    ]
+}
+
+/// `res.sq` as a package file that serves the same interface, another
+/// package's: what it exports goes in a `provide` block.
+fn res_served() -> String {
+    let source = res_source();
+    let (_, code) = source.split_once("world test:res/tester\n").unwrap();
+    let kept = "var kept: Option<Tally> = None\n";
+    assert!(code.contains(kept));
+    let code = code.replace(kept, "");
+    format!("package test:served@0.1.0\nuse test:res/Host\n\n{kept}\nprovide test:res/Api {{\n{code}}}\n")
+}
+
+/// A provide block serves another package's resources, as the file of a
+/// world does.
+#[test]
+fn a_provide_block_serves_another_package_s_resources() {
+    let source = res_served();
+    let (resolve, _) = world_wit();
+    let file = crate::wit::package_file(&source, "served.sq", resolve).unwrap();
+    assert_eq!(file.wit, None);
+    let steps = res_steps();
+    assert_eq!(res_agree(&source, &steps), res_agree(&res_source(), &steps));
+}
+
+/// So does one of an interface whose resource has the interface's name, or
+/// no functions, as WASI's terminals.
+#[test]
+fn a_provide_block_serves_a_resource_named_as_its_interface() {
+    let (mut resolve, _) = world_wit();
+    let wit = "package test:named@0.1.0;
+interface error {
+  resource error { text: func() -> string; }
+  make: func() -> error;
+}
+interface terminal { resource terminal; }
+";
+    resolve.push_str("named.wit", wit).unwrap();
+    let source = "package test:served@0.1.0
+provide test:named/Error {
+    class Error { text: Str }
+    fn Error.text(self) -> Str { self.text }
+    fn make() -> Error { Error { text: \"no\" } }
+}
+provide test:named/Terminal {
+    class Terminal { number: Int }
+}
+";
+    let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    crate::wit::componentize(core, &file.resolve, file.world).unwrap();
+}
+
+/// What such a block can get wrong.
+#[test]
+fn a_provide_block_defines_the_contract_s_resources() {
+    let (resolve, _) = world_wit();
+    let source = res_served();
+    let cases = [
+        // Its resource is outside the block, or nowhere.
+        (
+            source.replace("resource File { name: Str }", ""),
+            "line 6: Api hands out a File, so its provide block has to say what one is: class File",
+        ),
+        (
+            source.replace("resource File { name: Str }", "").replace(
+                "provide test:res",
+                "resource File { name: Str }\nprovide test:res",
+            ),
+            "line 7: Api hands out a File, so its provide block has to say what one is",
+        ),
+        (
+            source.replace("resource File {", "class Folder { name: Str }\nresource File {"),
+            "Api has no resource Folder: a provide block for it defines what its contract has",
+        ),
+        (
+            source.replace(
+                "fn File.drop(",
+                "fn File.size(self) -> U32 { u32(1) }\nfn File.drop(",
+            ),
+            "Api has no function File.size: a provide block for it defines what its contract has",
+        ),
+        (
+            source.replace("fn Counter.zero() -> Counter {", "fn Counter.none() -> Counter {"),
+            "Api has no function Counter.none",
+        ),
+        (
+            source.replace(
+                "fn Counter.zero() -> Counter {",
+                "fn Counter.drop(self) {}\nfn Counter.zero() -> Counter {",
+            ),
+            "Api has no function Counter.drop",
+        ),
+        (
+            source.replace(
+                "fn File.name(self) -> Str {",
+                "fn File.name(self) -> U32 { u32(1) }\nfn x() -> Str {",
+            ),
+            "Api has no function x",
+        ),
     ];
-    let printed = res_agree(&res_source(), &steps);
+    for (source, want) in cases {
+        let err = crate::wit::package_file(&source, "served.sq", resolve.clone())
+            .and_then(|file| crate::module::Module::check(&file.desc).map(|_| ()))
+            .expect_err(want);
+        println!("{err}");
+        assert!(err.contains(want), "{err}\nis not: {want}");
+    }
+}
+
+#[test]
+fn a_world_passes_resources_both_ways() {
+    let printed = res_agree(&res_source(), &res_steps());
     let expected = [
         // run: tally 2 goes to tally 1; the list of three to sum; the
         // Some's tally at its arm's end; t and n at run's end, the last
@@ -2498,21 +4018,26 @@ fn a_world_passes_resources_both_ways() {
         "maybe: 3",
         "host: tally 7 dropped",
         "none",
+        // In a tuple, there and back.
+        "host: tally 8 at 20",
+        "host: tally 8 + 1 = 21",
+        "t: 21",
         "run ends",
+        "host: tally 8 dropped",
         "host: tally 6 dropped",
         "host: tally 1 dropped",
         // A tally lent stays the host's; one given is kept, until kept
         // again or forgotten.
-        "host: tally 8 at 40",
-        "host: tally 8 + 0 = 40",
+        "host: tally 9 at 40",
+        "host: tally 9 + 0 = 40",
         "peek gave 40",
-        "host: tally 8 + 100 = 140",
+        "host: tally 9 + 100 = 140",
         "keep gave 140",
-        "host: tally 9 at 9",
-        "host: tally 9 + 100 = 109",
-        "host: tally 8 dropped",
-        "keep gave 109",
+        "host: tally 10 at 9",
+        "host: tally 10 + 100 = 109",
         "host: tally 9 dropped",
+        "keep gave 109",
+        "host: tally 10 dropped",
         // The file's counters: a class, shared with the host.
         "[method]counter.add gave 8",
         "total gave 8",
@@ -2528,10 +4053,83 @@ fn a_world_passes_resources_both_ways() {
         "closing b.txt",
         "close gave \"b.txt\"",
         // A tally the file made, given to the host.
-        "host: tally 10 at 1",
-        "host: tally 10 dropped",
+        "host: tally 11 at 1",
+        // Lent for as long as the call takes.
+        "host: tally 11 + 0 = 1",
+        "peek-later gave 1",
+        "host: tally 11 dropped",
     ];
     assert_eq!(printed, expected);
+}
+
+/// A package file's classes and resources are WIT resources: the WIT made
+/// from its block, and both engines handing them out alike.
+#[test]
+fn a_package_file_serves_resources() {
+    use RArg::*;
+    let source = std::fs::read_to_string(world_dir().join("respkg.sq")).unwrap();
+    let (resolve, _) = world_wit();
+    let file = crate::wit::package_file(&source, "respkg.sq", resolve).unwrap();
+    let want = "\
+// Generated from respkg.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change respkg.sq and run it again.
+package test:respkg@0.1.0;
+
+/// Counters and files, handed out as WIT resources.
+interface store {
+  /// A running total: a class, so the handle and the service share it.
+  resource counter {
+    constructor(start: u64);
+    /// Add `n`: the new total.
+    add: func(n: u64) -> u64;
+    zero: static func() -> counter;
+  }
+
+  /// A file: a resource, closed when its handle goes.
+  resource file {
+    constructor(name: string);
+    name: func() -> string;
+  }
+
+  /// A counter's total: the counter is lent for the call.
+  peek: func(c: borrow<counter>) -> u64;
+
+  /// Close a file, given for good.
+  close: func(f: file) -> string;
+
+  /// Close files, given for good: how many.
+  close-all: func(fs: list<file>) -> u32;
+}
+";
+    let wit = file.wit.unwrap();
+    assert_eq!(wit, want, "{wit}");
+    let steps: Vec<RStep> = vec![
+        ("[constructor]counter", vec![U64(5)]),
+        ("[method]counter.add", vec![Res(0), U64(2)]),
+        ("[static]counter.zero", vec![]),
+        ("peek", vec![Res(0)]),
+        ("[constructor]file", vec![Str("a")]),
+        ("[method]file.name", vec![Res(4)]),
+        ("close", vec![Res(4)]),
+        ("drop", vec![Res(0)]),
+        ("drop", vec![Res(2)]),
+        ("[constructor]file", vec![Str("b")]),
+        ("drop", vec![Res(9)]),
+    ];
+    let printed = res_agree(&source, &steps);
+    assert_eq!(
+        printed,
+        [
+            "[method]counter.add gave 7",
+            "peek gave 7",
+            "opening a",
+            "[method]file.name gave \"a\"",
+            "closing a",
+            "close gave \"closed a\"",
+            "opening b",
+            "closing b",
+        ]
+    );
 }
 
 #[test]
@@ -2565,6 +4163,9 @@ fn an_async_export_runs_its_tasks_to_the_end() {
         &[
             ("both", vec![Arg::U32(5)]),
             ("both", vec![Arg::U32(7)]),
+            ("overlaps", vec![]),
+            ("spins", vec![]),
+            ("churns", vec![Arg::U32(200)]),
             ("fails", vec![]),
         ],
     );
@@ -2574,19 +4175,162 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "a starts",
             "b starts",
             "a got 5",
-            "b got 6",
+            // Its wait is a tick longer than a's.
             "a ends",
+            "b got 6",
             "b ends",
             "call 1: 5 and 6",
             "a starts",
             "b starts",
             "a got 7",
-            "b got 8",
             "a ends",
+            "b got 8",
             "b ends",
             "call 2: 7 and 8",
+            // As they come due, not in the order they were made.
+            "at once: 0",
+            "first of two: 5",
+            "shape: Named(\"a rather long name for a shape\")",
+            "inner: [12, 8]",
+            "names: ada++grace",
+            "rest: done",
+            "second of two: 20",
+            "slow: 30",
+            "soon came while the other ran",
+            "churned [13107400, 13107400]",
             "ok starts",
-            "ok got 1",
+            "fails: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+/// Calls of a component's exports run together: another goes on whenever
+/// one waits, or lets others run.
+#[test]
+fn calls_of_async_exports_overlap() {
+    use Arg::{Call, Prev, Strs, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let many: Vec<Arg> = [5, 2, 4, 1, 3]
+        .into_iter()
+        .map(|n| {
+            Call(
+                "later",
+                vec![Strs(["a", "b", "c", "d", "e"][..n as usize].to_vec()), U32(n)],
+            )
+        })
+        .collect();
+    let printed = worlds_agree(
+        &source,
+        &[
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(5)]),
+                    Call("both", vec![U32(10)]),
+                    // It waits for nothing, and is not held up.
+                    Call("both", vec![U32(0)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(10)]),
+                    Call("swap", vec![Arg::Str("blue")]),
+                    Call("glow", vec![U32(5)]),
+                ],
+            ),
+            ("swap", vec![Arg::Str("green")]),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(5)]),
+                    Call("swap", vec![Arg::Str("white")]),
+                    Call("glow", vec![U32(10)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow-held", vec![U32(10)]),
+                    Call("swap-held", vec![Arg::Str("new")]),
+                    Call("swap-held", vec![Arg::Str("newer")]),
+                ],
+            ),
+            ("swap-held", vec![Arg::Str("newest")]),
+            (TOGETHER, many),
+            // Each call got its own result.
+            ("later", vec![Prev(16), U32(1)]),
+            ("later", vec![Prev(17), U32(1)]),
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(20)]),
+                    Call("fails", vec![]),
+                    Call("both", vec![U32(30)]),
+                ],
+            ),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a got 0",
+            "a ends",
+            "b got 1",
+            "b ends",
+            "call 3: 0 and 1",
+            "a got 5",
+            "a ends",
+            "b got 6",
+            "b ends",
+            "call 3: 5 and 6",
+            "a got 10",
+            "a ends",
+            "b got 11",
+            "b ends",
+            "call 3: 10 and 11",
+            "raising",
+            "it is raised",
+            "red glows",
+            "blue glows",
+            "blue glowed",
+            "red glowed",
+            // Not before: until then a call lent it to a task.
+            "red is out",
+            "blue is out",
+            "green glows",
+            "white glows",
+            "green glowed",
+            // No call can lend it now, though another still waits.
+            "green is out",
+            "white glowed",
+            "old glows",
+            "old glowed",
+            "old is out",
+            "new is out",
+            "newer is out",
+            "later: [\"a\"]",
+            "later: [\"a\", \"b\"]",
+            "later: [\"a\", \"b\", \"c\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\"]",
+            "a starts",
+            "b starts",
+            "ok starts",
+            // It ends the calls that are not done too.
             "fails: error: index 0 is out of range (the length is 0)",
             "trap",
         ]
@@ -2639,10 +4383,12 @@ fn a_world_s_resources_are_checked() {
                 .replace("Counter.add2", "Counter.add"),
             false => source,
         };
-        let (_, _, desc, _) = crate::wit::world(&source, &world_dir()).expect("the world");
+        let (resolve, packages) = world_wit();
+        let (_, _, desc, _) = crate::wit::world_in(&source, resolve, &packages).expect("the world");
         let err = crate::module::Module::check(&desc).err().expect("an error");
         assert!(err.contains(error), "{err}");
-        let err = crate::wit::component(&source, &world_dir()).expect_err("an error");
+        let (resolve, packages) = world_wit();
+        let err = crate::wit::component_in(&source, resolve, &packages).expect_err("an error");
         assert!(err.contains(error), "{err}");
     }
 }
@@ -2692,4 +4438,191 @@ fn a_function_that_suspends_saves_at_most_so_many_locals() {
         e.contains("its saved frame can hold: split it into smaller functions"),
         "{e}"
     );
+}
+
+/// The allocator of a compiled file's linear memory (`rt/fmt.rs`), given
+/// buffers and regions in any order: none overlap, and once all are free,
+/// so is the whole heap.
+#[test]
+fn linear_memory_is_handed_out_once_and_taken_back() {
+    let engine = engine();
+    let module =
+        wasmtime::Module::new(&engine, include_bytes!(concat!(env!("OUT_DIR"), "/fmt.wasm"))).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let func = |store: &mut Store<()>, name: &str, args: &[u32]| -> u32 {
+        let args: Vec<Val> = args.iter().map(|n| Val::I32(*n as i32)).collect();
+        let func = instance.get_func(&mut *store, name).unwrap();
+        let mut out = vec![Val::I32(0); func.ty(&*store).results().len()];
+        func.call(&mut *store, &args, &mut out).unwrap();
+        out.first().map_or(0, |v| v.unwrap_i32() as u32)
+    };
+    // A small generator of numbers, the same each time.
+    let mut state = 1u32;
+    let mut random = |below: u32| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) % below
+    };
+    let empty = func(&mut store, "sq_scratch", &[0]);
+    // What is handed out: each buffer's address and length, filled with a
+    // byte of its own; for a region, its name and its buffers.
+    let mut buffers: Vec<(u32, u32, u8)> = Vec::new();
+    let mut regions = Vec::new();
+    let check = |store: &Store<()>, (ptr, len, byte): (u32, u32, u8)| {
+        assert_eq!(ptr % 8, 0);
+        let bytes = &memory.data(store)[ptr as usize..][..len as usize];
+        assert!(bytes.iter().all(|b| *b == byte), "{len} bytes at {ptr} changed");
+    };
+    let mut byte = 0u8;
+    let mut fill = |store: &mut Store<()>, ptr: u32, len: u32| {
+        byte = byte.wrapping_add(1);
+        memory.data_mut(store)[ptr as usize..][..len as usize].fill(byte);
+        (ptr, len, byte)
+    };
+    for round in 0..4000 {
+        // Fewer are taken than freed towards the end.
+        let taking = if round < 2000 { 6 } else { 4 };
+        match random(10) {
+            n if n < taking && n % 2 == 0 => {
+                let len = 1 + random(200);
+                let ptr = func(&mut store, "cabi_realloc", &[0, 0, 8, len]);
+                buffers.push(fill(&mut store, ptr, len));
+            }
+            n if n < taking => {
+                let before = func(&mut store, "sq_region", &[]);
+                let mut held = Vec::new();
+                for _ in 0..random(4) {
+                    let len = random(100);
+                    let ptr = func(&mut store, "sq_alloc", &[len]);
+                    held.push(fill(&mut store, ptr, len));
+                }
+                let region = func(&mut store, "sq_region_end", &[before]);
+                assert_eq!(region, held.last().map_or(0, |b| b.0));
+                regions.push((region, held));
+            }
+            n if n % 2 == 0 && !buffers.is_empty() => {
+                let buffer = buffers.swap_remove(random(buffers.len() as u32) as usize);
+                check(&store, buffer);
+                func(&mut store, "sq_free", &[buffer.0, buffer.1]);
+            }
+            _ if !regions.is_empty() => {
+                let (region, held) = regions.swap_remove(random(regions.len() as u32) as usize);
+                held.into_iter().for_each(|b| check(&store, b));
+                func(&mut store, "sq_region_free", &[region]);
+            }
+            _ => {}
+        }
+    }
+    assert!(!buffers.is_empty() && !regions.is_empty());
+    for buffer in buffers {
+        check(&store, buffer);
+        func(&mut store, "sq_free", &[buffer.0, buffer.1]);
+    }
+    for (region, held) in regions {
+        held.into_iter().for_each(|b| check(&store, b));
+        func(&mut store, "sq_region_free", &[region]);
+    }
+    assert_eq!(func(&mut store, "sq_scratch", &[0]), empty);
+}
+
+// Packages (`crate::package`): folders of files in `lang/packages`, run
+// both ways as a file is.
+
+fn package(name: &str) -> Source {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
+    Source::load(&dir.join(name)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_package_s_modules_and_libraries_are_one_component() {
+    use Arg::*;
+    let printed = worlds_agree(
+        package("app"),
+        &[
+            ("run", vec![Strs(vec!["app"])]),
+            ("run", vec![Strs(vec!["app", "no"])]),
+        ],
+    );
+    let same = |count: &'static str| {
+        [
+            "root's: Point { x: 0, y: 0 } Unit { n: 2 }",
+            "square! 9: Square(3) circle 2! 16: Round(Circle { r: 2 }) 16",
+            count,
+            "Tally { all: [2, 3] } 5 (10, 5)",
+            "Point { x: 1, y: 2 } 3 Point { x: 11, y: 4 } false Point { x: 4, y: 5 }",
+            "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
+            "hi! x  | q",
+            "circle 5 square+circle 1",
+            "fn shapes_of(all) square",
+            "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",
+            "0 3",
+            "1 3",
+            "Square(2)",
+            "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
+            r#"bytes([0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04]) Stored { x: 3, y: 4 } Err("Stored takes 8 bytes, which do not fit at byte 1 of 8") 8"#,
+        ]
+    };
+    // A module's var lasts from one call to the next, as the root's do.
+    assert_eq!(printed, [same("11 12 13"), same("14 15 16")].concat());
+}
+
+#[test]
+fn a_package_can_be_a_service() {
+    use Arg::*;
+    let printed = worlds_agree(
+        package("service"),
+        &[
+            ("make", vec![S32(1), S32(2)]),
+            ("make", vec![S32(3), S32(4)]),
+            ("later", vec![U32(5)]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "made [Point { x: 1, y: 2 }]",
+            "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
+            "later 7"
+        ]
+    );
+    // Its contract's name is the manifest's.
+    let (resolve, _) = world_wit();
+    let wit = crate::wit::package_file(package("service"), "service", resolve)
+        .unwrap()
+        .wit
+        .unwrap();
+    assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
+    assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
+    assert!(!wit.contains("geometry"), "{wit}");
+}
+
+#[test]
+fn tests_are_left_out_of_builds() {
+    let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
+    let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
+    let built = |source: &str| super::build(source, false).unwrap();
+    assert_eq!(built(program), built(&format!("{program}{tests}")));
+    let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
+    // Printing in one asks for no console, either.
+    let tests = "test \"a\" { print(1); assert_eq(run([]), Ok(nil)) }\n";
+    let built = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::component_in(Source::from(source), resolve, &packages).unwrap()
+    };
+    assert_eq!(built(world), built(&format!("{world}{tests}")));
+    // A fake says whether its interface is there.
+    let optional = "use optional test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> { if available Spare { print(\"{Spare.ask()}\") }; Ok(nil) }\n";
+    let fakes = "fake Spare {\n    var here = true\n    fn ask() -> U32 { u32(1) }\n    fn available() -> Bool { here }\n}\ntest \"c\" { assert(available Spare, \"there\"); assert_eq(Spare.ask(), 1); here = false; assert(!available Spare, \"gone\") }\n";
+    assert_eq!(built(optional), built(&format!("{optional}{fakes}")));
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(format!("{optional}{fakes}"), resolve, &packages).unwrap();
+    let suite = crate::testing::Suite::of_world(desc).unwrap();
+    suite.compile().unwrap();
+    let ran = suite.interpret(0);
+    assert!(ran.failure.is_none(), "{:?}", ran.failure.map(|f| f.message));
+    // Nor is a fake in a build.
+    let uses = "use squire:console/Console\nfn run(_args: List<Str>) -> Result<Nil, Str> { Console.print(\"a\"); Ok(nil) }\n";
+    let fakes = "fake Console {\n    var lines: List<Str> = []\n    fn print(line: Str) { lines.push(line) }\n}\ntest \"b\" { run([])?; assert_eq(lines, [\"a\"]) }\n";
+    assert_eq!(built(uses), built(&format!("{uses}{fakes}")));
 }

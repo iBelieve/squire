@@ -1,0 +1,383 @@
+// What the names in an expression are, and how its comparisons compare: from
+// the parser's trees to code.
+use @/code/{Arm, Code, Rule}
+use @/functions/Function
+use @/number/LEAST
+use @/parser/{Expr, Quotes}
+use @/schema/Table
+use @/value/{Affinity, Collation, Value, lower, same_name}
+
+pub enum Kind { Average, Count, Concat, Max, Min, Sum, Total }
+
+/// An aggregate function in a query.
+pub record Aggregate {
+    kind: Kind,
+    /// None for count(*).
+    arguments: List<Code>,
+    distinct: Bool,
+    collation: Collation,
+}
+
+/// Code, and what comparing it goes by.
+pub record Bound {
+    code: Code,
+    /// None if it has no affinity, which is not the same as a BLOB column's.
+    affinity: Option<Affinity>,
+    /// The collation that a COLLATE anywhere in it says.
+    explicit: Option<Collation>,
+    /// The collation of the column it is.
+    column: Option<Collation>,
+}
+
+pub fn Bound.collation(self) -> Collation {
+    self.explicit.unwrap_or(self.column.unwrap_or(.Binary))
+}
+
+/// How `left` and `right` compare.
+fn rule(left: Bound, right: Bound) -> Rule {
+    let is_number = fn(b: Bound) { b.affinity.unwrap_or(.Blob).is_numeric() }
+    // A number and what is none compare as numbers. Text and what has no
+    // affinity compare as text.
+    let turned = fn(side: Bound, other: Bound) -> Affinity {
+        if is_number(other) && !is_number(side) {
+            .Numeric
+        } else if other.affinity == Some(.Text) && side.affinity == None {
+            .Text
+        } else {
+            .Blob
+        }
+    }
+    let collation = first_of([left.explicit, right.explicit, left.column, right.column]).unwrap_or(.Binary)
+    Rule { left: turned(left, right), right: turned(right, left), collation }
+}
+
+/// The first of `all` that is one.
+fn first_of<T>(all: List<Option<T>>) -> Option<T> {
+    for one in all {
+        if let Some(_) = one {
+            return one
+        }
+    }
+    None
+}
+
+/// Code for expressions about `table`, which the query calls `name`.
+pub class Binder {
+    table: Table,
+    name: Str,
+    parameters: List<Value>,
+    /// What the query gives, by the names it has for them.
+    aliases: List<(Str, Expr)>,
+    /// Whether those names can be used here.
+    var with_aliases: Bool,
+    /// Whether there can be aggregates here, and those there were.
+    var with_aggregates: Bool,
+    var aggregates: List<Aggregate>,
+    /// How many of a row's values are needed.
+    var most: Int,
+}
+
+fn plain(code: Code, explicit: Option<Collation>) -> Bound {
+    Bound { code, affinity: None, explicit, column: None }
+}
+
+pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
+    match expr {
+        .Constant(value) => Ok(plain(.Constant(value), None)),
+        .Parameter(n) => Ok(plain(.Constant(self.parameters[n - 1]), None)),
+        .Name { table, name, quotes } => self.column(table, name, quotes),
+        .Unary { op, of } => {
+            let bound = self.bind(of)?
+            Ok(match op {
+                .Not => plain(.Not(bound.code), bound.explicit),
+                .Invert => plain(.Invert(bound.code), bound.explicit),
+                .Negate => plain(negated(bound.code), bound.explicit),
+                // It only takes the affinity away.
+                .Plus => Bound { affinity: None, ..bound },
+            })
+        }
+        .Binary { op: .Is, left, right } if self.truth_in(right) != None => self.truth(of: left, right, false),
+        .Binary { op: .IsNot, left, right } if self.truth_in(right) != None => self.truth(of: left, right, true),
+        .Binary { op, left, right } => {
+            let a = self.bind(left)?
+            let b = self.bind(right)?
+            let code: Code = match op {
+                .And | .Or if self.decided(expr) != None =>
+                    .Constant(.Integer(if self.decided(expr) == Some(true) { 1 } else { 0 })),
+                .And => .And { left: a.code, right: b.code },
+                .Or => .Or { left: a.code, right: b.code },
+                .Equal | .Unequal | .Is | .IsNot | .Less | .LessEqual | .Greater | .GreaterEqual =>
+                    .Compare { op, left: a.code, right: b.code, rule: rule(left: a, right: b) },
+                _ => .Math { op, left: a.code, right: b.code },
+            }
+            Ok(plain(code, first_of([a.explicit, b.explicit])))
+        }
+        .Between { of, low, high } => {
+            let value = self.bind(of)?
+            let from = self.bind(low)?
+            let to = self.bind(high)?
+            let code = Code.Between {
+                of: value.code,
+                low: from.code,
+                high: to.code,
+                low_rule: rule(left: value, right: from),
+                high_rule: rule(left: value, right: to),
+            }
+            Ok(plain(code, first_of([value.explicit, from.explicit, to.explicit])))
+        }
+        .In { of, items } => {
+            let value = self.bind(of)?
+            let codes = self.all(items)?.iter().map(fn(b) { b.code }).to_list()
+            // What is in the list has no affinity or collation of its own.
+            let rule = rule(left: value, right: plain(.Constant(.Null), None))
+            Ok(plain(.In { of: value.code, items: codes, rule }, value.explicit))
+        }
+        .Case { base, arms, other } => self.case(base, arms, other),
+        .Cast { of, name } => {
+            let bound = self.bind(of)?
+            let affinity = Affinity.of_cast(name)
+            Ok(Bound { code: .Cast { of: bound.code, affinity }, affinity: Some(affinity), ..bound })
+        }
+        .Collate { of, name } => Ok(Bound { explicit: Some(Collation.named(name)?), ..self.bind(of)? }),
+        .Call { name, arguments, distinct, all } => self.call(name, arguments, distinct, all),
+    }
+}
+
+/// Whether `expr` is true, if a number in it says so and the rest of it does
+/// not matter.
+fn Binder.decided(self, expr: Expr) -> Option<Bool> {
+    match expr {
+        // SQLite only looks at integers of 32 bits here.
+        .Constant(.Integer(n)) if n >= 0 && n < 1 << 31 => Some(n != 0),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            let deciding = op == .Or
+            let sides = (self.decided(left), self.decided(right))
+            match sides {
+                (Some(a), _) if a == deciding => Some(deciding),
+                (_, Some(b)) if b == deciding => Some(deciding),
+                (Some(_), Some(_)) => Some(!deciding),
+                _ => None,
+            }
+        }
+        _ => self.truth_in(expr),
+    }
+}
+
+/// What `expr` is if it is just `true` or `false`.
+fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
+    match expr {
+        .Name { table: None, name, quotes: .None } => self.truth_named(name),
+        _ => None,
+    }
+}
+
+/// `of` IS TRUE or IS FALSE, or IS NOT.
+fn Binder.truth(self, of: Expr, right: Expr, negated: Bool) -> Result<Bound, Str> {
+    let bound = self.bind(of)?
+    let wanted = self.truth_in(right) == Some(true)
+    Ok(plain(.Truth { of: bound.code, wanted, negated }, bound.explicit))
+}
+
+fn negated(code: Code) -> Code {
+    match code {
+        .Constant(.Integer(n)) if n != LEAST => .Constant(.Integer(-n)),
+        // Only a 0.0 that was written becomes -0.0.
+        .Constant(.Real(x)) if 1.0 / x > 0.0 => .Constant(.Real(-x)),
+        _ => .Negate(code),
+    }
+}
+
+/// What `name` is if it is `true` or `false`, and no column has that name.
+fn Binder.truth_named(self, name: Str) -> Option<Bool> {
+    if self.table.column(name) != None {
+        return None
+    }
+    match lower(name) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<Bound, Str> {
+    let missing = match table {
+        Some(t) => "no such column: {t}.{name}",
+        None => "no such column: {name}",
+    }
+    if let Some(t) = table {
+        if !same_name(t, self.name) {
+            return Err(missing)
+        }
+    }
+    if let Some(i) = self.table.column(name) {
+        let column = self.table.columns[i]
+        if self.table.rowid_column != Some(i) {
+            self.most = max(self.most, column.place + 1)
+        }
+        return Ok(Bound {
+            code: .Column(i),
+            affinity: Some(column.affinity),
+            explicit: None,
+            column: Some(column.collation),
+        })
+    }
+    if self.table.is_rowid(name) {
+        return Ok(Bound { code: .Rowid, affinity: Some(.Integer), explicit: None, column: Some(.Binary) })
+    }
+    if table != None {
+        return Err(missing)
+    }
+    if self.with_aliases {
+        if let Some(expr) = self.meant_by(name) {
+            return self.of_alias(expr)
+        }
+    }
+    match quotes {
+        .Double => Ok(plain(.Constant(.Text(name)), None)),
+        .Other => Err(missing),
+        .None => match self.truth_named(name) {
+            Some(b) => Ok(plain(.Constant(.Integer(if b { 1 } else { 0 })), None)),
+            None => Err(missing),
+        },
+    }
+}
+
+/// The expression that the query calls `name`.
+fn Binder.meant_by(self, name: Str) -> Option<Expr> {
+    for (alias, expr) in self.aliases {
+        if same_name(alias, name) {
+            return Some(expr)
+        }
+    }
+    None
+}
+
+/// An expression of the query's, which is used by its name. In it, such
+/// names mean nothing.
+fn Binder.of_alias(self, expr: Expr) -> Result<Bound, Str> {
+    self.with_aliases = false
+    let bound = self.bind(expr)?
+    self.with_aliases = true
+    Ok(bound)
+}
+
+/// What an ORDER BY sorts by. Here the query's names are before columns.
+pub fn Binder.order_term(self, expr: Expr) -> Result<Bound, Str> {
+    if let .Name { table: None, name, .. } = expr {
+        if let Some(meant) = self.meant_by(name) {
+            return self.of_alias(meant)
+        }
+    }
+    self.bind(expr)
+}
+
+fn Binder.all(self, exprs: List<Expr>) -> Result<List<Bound>, Str> {
+    var all = []
+    for expr in exprs {
+        all.push(self.bind(expr)?)
+    }
+    Ok(all)
+}
+
+fn Binder.case(self, base: Option<Expr>, arms: List<(Expr, Expr)>, other: Option<Expr>) -> Result<Bound, Str> {
+    let value = match base {
+        Some(expr) => Some(self.bind(expr)?),
+        None => None,
+    }
+    let nothing = plain(.Constant(.Null), None)
+    var explicit = value.unwrap_or(nothing).explicit
+    var all = []
+    for (test, then) in arms {
+        let when = self.bind(test)?
+        let result = self.bind(then)?
+        explicit = first_of([explicit, when.explicit, result.explicit])
+        all.push(Arm { test: when.code, rule: rule(left: value.unwrap_or(nothing), right: when), then: result.code })
+    }
+    let otherwise = match other {
+        Some(expr) => self.bind(expr)?,
+        None => nothing,
+    }
+    let code = Code.Case {
+        base: match value { Some(v) => Some(v.code), None => None },
+        arms: all,
+        other: otherwise.code,
+    }
+    Ok(plain(code, first_of([explicit, otherwise.explicit])))
+}
+
+fn aggregate_named(name: Str, count: Int) -> Option<Kind> {
+    match name {
+        "avg" => Some(.Average),
+        "count" => Some(.Count),
+        "group_concat" | "string_agg" => Some(.Concat),
+        // With more than one argument, these are of a row.
+        "max" if count <= 1 => Some(.Max),
+        "min" if count <= 1 => Some(.Min),
+        "sum" => Some(.Sum),
+        "total" => Some(.Total),
+        _ => None,
+    }
+}
+
+fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool) -> Result<Bound, Str> {
+    let count = arguments.len()
+    let wrong = Err("wrong number of arguments to function {name}()")
+    if let Some(kind) = aggregate_named(name, count) {
+        let fitting = match kind {
+            .Count => count <= 1,
+            .Concat => !all && count == (if name == "string_agg" { 2 } else { max(1, min(count, 2)) }),
+            _ => !all && count == 1,
+        }
+        if !fitting {
+            return wrong
+        }
+        return self.aggregate(name, kind, arguments, distinct)
+    }
+    if all || distinct {
+        return Err("{name}() takes no * or DISTINCT")
+    }
+    // Only what is needed of these is worked out.
+    let lazy = match name {
+        "coalesce" => count >= 2,
+        "ifnull" => count == 2,
+        "iif" | "if" => count == 2 || count == 3,
+        _ => false,
+    }
+    if lazy && (name == "iif" || name == "if") {
+        return self.case(base: None, [(arguments[0], arguments[1])], other: arguments.get(2))
+    }
+    let bounds = self.all(arguments)?
+    var explicit = None
+    var collation = None
+    for bound in bounds {
+        explicit = first_of([explicit, bound.explicit])
+        collation = first_of([collation, bound.explicit, bound.column])
+    }
+    let codes = bounds.iter().map(fn(b) { b.code }).to_list()
+    if lazy {
+        return Ok(plain(.Coalesce(codes), explicit))
+    }
+    let function = Function.named(name, count)?
+    Ok(plain(.Call { function, arguments: codes, collation: collation.unwrap_or(.Binary) }, explicit))
+}
+
+fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct: Bool) -> Result<Bound, Str> {
+    if !self.with_aggregates {
+        return Err("misuse of aggregate: {name}()")
+    }
+    if distinct && arguments.len() != 1 {
+        return Err("DISTINCT aggregates must have exactly one argument")
+    }
+    // There can be none in another.
+    self.with_aggregates = false
+    let bounds = self.all(arguments)?
+    self.with_aggregates = true
+    let collation = if bounds.len() > 0 { bounds[0].collation() } else { Collation.Binary }
+    self.aggregates.push(Aggregate {
+        kind,
+        arguments: bounds.iter().map(fn(b) { b.code }).to_list(),
+        distinct,
+        collation,
+    })
+    Ok(plain(.Aggregate(self.aggregates.len() - 1), if bounds.len() > 0 { bounds[0].explicit } else { None }))
+}

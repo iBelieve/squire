@@ -27,12 +27,15 @@ fn make_all() -> All {
         names: ["a", "", "ccc"],
         maybe: Some(s32(-7)),
         outcome: Err(u8(3)),
-        color: Green,
-        shapes: [Circle(0.5), Square(u64(1) << u64(40)), Named("tri"), Dot],
+        color: .Green,
+        shapes: [.Circle(0.5), .Square(u64(1) << u64(40)), .Named("tri"), .Dot, .Slab { wide: u32(9), tall: u8(2), note: None, area: 18.0 }, .Small { side: u16(3) }],
         nested: [[s16(1), s16(-2)], [], [s16(3)]],
         smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
         deep: Some(None),
         unit: Ok(nil),
+        pair: (u8(250), -0.25),
+        pairs: [("a", Some(-1)), ("", None)],
+        either: Ok(('ß', Small { byte: u8(4), short: s16(-4) })),
     }
 }
 
@@ -42,17 +45,28 @@ fn take_all(x: All) -> All {
     let back = Host.echo_all(x)
     print("the host gave back {back}")
     print("the same: {back == x}")
-    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
+    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), either: Err((true, false)), ..back }
     print("another {Host.echo_all(other)}")
+    // The compiled glue copies eight bytes at a time, then the rest.
+    let letters = "abcdefghijklmnopqrs"
+    var longer = bytes(0)
+    for n in 0..20 {
+        let raw = Host.echo_all(All { raw: longer, ..x }).raw
+        print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(start: 0, end: n)])}")
+        longer = longer + bytes([u8(200 + n)])
+    }
     back
 }
 
 fn make_shape(i: U8) -> Shape {
     match int(i) {
-        0 => Circle(-1.5),
-        1 => Square(u64(0xffff_ffff_ffff_ffff)),
-        2 => Named("a name"),
-        _ => Dot,
+        0 => .Circle(-1.5),
+        1 => .Square(u64(0xffff_ffff_ffff_ffff)),
+        2 => .Named("a name"),
+        4 => .Slab { wide: u32(0xffff_ffff), tall: u8(255), note: Some("tall"), area: -0.5 },
+        5 => .Small { side: u16(65535) },
+        6 => .List { sides: bytes([1, 2]) },
+        _ => .Dot,
     }
 }
 
@@ -91,9 +105,32 @@ fn take_f32(x: Float) -> Float {
 fn take_s8(x: S8) -> S8 {
     let back = Host.echo_s8(x)
     print("take_s8 {x} -> {back}")
+    // Many items at a time, then the rest, of each size.
+    for n in 0..20 {
+        let sent = Numbers {
+            s8s: (0..n).iter().map(fn(i) { s8(i * 13 - 128) }).to_list(),
+            u16s: (0..n).iter().map(fn(i) { u16(65535 - i * 257) }).to_list(),
+            s16s: (0..n).iter().map(fn(i) { s16(i * 3000 - 32768) }).to_list(),
+            u32s: (0..n).iter().map(fn(i) { u32(0xffff_ffff - i * 0x0102_0304) }).to_list(),
+            s32s: (0..n).iter().map(fn(i) { s32(i * 0x0c0b_0a09 - 0x8000_0000) }).to_list(),
+            u64s: (0..n).iter().map(fn(i) { u64(0xffff_ffff_ffff_ffff) - u64(i * 0x0102_0304_0506) }).to_list(),
+            s64s: (0..n).iter().map(fn(i) { i * 0x0102_0304_0506_0708 - 0x7fff_ffff_ffff_ffff }).to_list(),
+            f64s: (0..n).iter().map(fn(i) { float(i) / 3.0 }).to_list(),
+            chars: (0..n).iter().map(fn(i) { char(i * 6000) }).to_list(),
+        }
+        let got = Host.echo_numbers(sent)
+        print("{n} numbers: {got == sent} {got}")
+    }
     print("names {Host.echo_names([])} {Host.echo_names(["x", "yz"])}")
     print("maybe {Host.maybe(None)} {Host.maybe(Some(u16(65535)))}")
     back
+}
+
+fn take_pair(x: (U8, Str)) -> (Str, U8) {
+    let (n, text) = x
+    print("take_pair {x} -> {Host.echo_pair((s8(-1), (text, u16(n))))}")
+    print("pairs {Host.echo_pairs([])} {Host.echo_pairs([("one", text), ("", "two")])}")
+    (text, n)
 }
 
 fn calls() -> U32 {

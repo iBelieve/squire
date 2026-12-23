@@ -1,6 +1,7 @@
 //! Which functions can suspend: the checker's effect inference.
 //!
-//! Squire has no `async fn`. A function suspends (waits while other tasks
+//! Squire has no `async fn`, but in an `interface` block, whose functions
+//! have no code to tell from (`crate::export`). A function suspends (waits while other tasks
 //! run) if it calls something that suspends: a built-in like `yield_now`,
 //! an async import of its world, or another function that suspends,
 //! including one it was passed. The checker works this out as it checks,
@@ -25,6 +26,7 @@
 //! the input, when [`Effects::solve`] works the graph out to a fixed
 //! point.
 
+use crate::lexer::Pos;
 use crate::types::{Eff, Ty};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -32,7 +34,7 @@ use std::rc::Rc;
 /// Why a node suspends: the call that makes it, for messages.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Why {
-    pub line: u32,
+    pub pos: Pos,
     /// What it calls: `yield_now`, `fetch`.
     pub what: Rc<str>,
 }
@@ -52,13 +54,14 @@ struct Node {
 /// A call of a function of this input, whose effect is not known until
 /// its body is checked: its effect parameters' nodes at the call, and the
 /// node of its effect there.
+#[derive(Clone)]
 struct Pending {
     callee: Rc<str>,
     params: Vec<u32>,
     /// The callee's nodes that the call has copies of, and the copies:
     /// its own effect, and those of functions it gives back.
     outs: Vec<(u32, u32)>,
-    line: u32,
+    pos: Pos,
 }
 
 /// A function of the input being checked: its effect parameters' nodes
@@ -82,7 +85,7 @@ pub struct Solved {
 /// reaching it.
 type Reached = Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Effects {
     nodes: Vec<Node>,
     edges: Vec<(u32, u32, Why)>,
@@ -196,20 +199,20 @@ impl Effects {
     /// parameters are the nodes `params`, and nodes of its type are copied
     /// as `outs` (each of the callee's, and the call's copy): its own
     /// effect's, and those of the functions it gives back.
-    pub fn pend(&mut self, callee: Rc<str>, params: Vec<u32>, outs: Vec<(u32, u32)>, line: u32) {
+    pub fn pend(&mut self, callee: Rc<str>, params: Vec<u32>, outs: Vec<(u32, u32)>, pos: Pos) {
         self.pending.push(Pending {
             callee,
             params,
             outs,
-            line,
+            pos,
         });
     }
 
     /// Work out which classes suspend, to a fixed point: a call of a
     /// function of this input suspends if that function does (with the
     /// arguments it gets). Errors if a node that must never suspend does,
-    /// with the line of the call that makes it.
-    pub fn solve(&mut self) -> Result<(), (String, u32)> {
+    /// with where the call that makes it is.
+    pub fn solve(&mut self) -> Result<(), (String, Pos)> {
         loop {
             let reach = self.reach();
             let mut changed = false;
@@ -219,7 +222,7 @@ impl Effects {
                     continue;
                 };
                 let why = Why {
-                    line: p.line,
+                    pos: p.pos,
                     what: p.callee.clone(),
                 };
                 // The call's parameters: one that the function makes
@@ -248,7 +251,7 @@ impl Effects {
                             && let Some(&copy2) = p.params.get(j)
                             && self.find(copy) != self.find(copy2)
                         {
-                            self.union(copy, copy2).map_err(|e| (e, p.line))?;
+                            self.union(copy, copy2).map_err(|e| (e, p.pos))?;
                             changed = true;
                         }
                     }
@@ -287,9 +290,9 @@ impl Effects {
                 return Err((
                     format!(
                         "{never}, but it calls {} (line {}), which can suspend",
-                        why.what, why.line
+                        why.what, why.pos.line
                     ),
-                    why.line,
+                    why.pos,
                 ));
             }
         }

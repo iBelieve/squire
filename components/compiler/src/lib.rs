@@ -3,18 +3,16 @@
 //!
 //! It exports three functions (`wit/compiler.wit`): `compile-component`
 //! turns a WebAssembly component into Wasmtime's precompiled format, as
-//! native code from Winch (quick to compile) or Cranelift (quick to run), or
-//! as Pulley bytecode, with the engine configuration the kernel runs that
-//! tier with (`squire_engine::Tier`); `compile-module` does the same for a
-//! core module that components share (a JavaScript engine); `compose` links
+//! native code from Winch (quick to compile) or Cranelift (quick to run),
+//! with the engine configuration the kernel runs that tier with
+//! (`squire_engine::Tier`); `compile-module` does the same for a core
+//! module that components share (a JavaScript engine); `compose` links
 //! components into one, so that their calls to each other need no kernel
-//! code (milestone 4).
+//! code.
 //!
 //! The boot image carries this component already compiled to native
-//! aarch64 code, and to Pulley to compare with (by `tools/mkimage`, the one
-//! host compilation step), and the kernel uses it to compile everything else
-//! on the device (milestone 7: native, it compiles about 17 times faster
-//! than interpreted). It is built for
+//! aarch64 code (by `tools/mkimage`), and the kernel uses it to compile everything else
+//! on the device. It is built for
 //! `wasm32-unknown-unknown`, so it imports nothing: no WASI, no clock, no
 //! filesystem. A pure function from bytes to bytes.
 
@@ -48,7 +46,7 @@ impl Guest for Compiler {
     }
 
     fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
-        compose(socket, plugs)
+        squire_compose::compose(socket, plugs)
     }
 }
 
@@ -72,7 +70,6 @@ fn compile_module(wasm: &[u8], tier: Tier, target: &str) -> Result<Vec<u8>, Stri
 fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
     timing::set_thread_profiler(Box::new(NoTiming));
     let tier = match tier {
-        Tier::Pulley => squire_engine::Tier::Pulley,
         Tier::Baseline => squire_engine::Tier::Baseline,
         Tier::Optimized => squire_engine::Tier::Optimized,
     };
@@ -80,45 +77,9 @@ fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
     wasmtime::Engine::new(&config).map_err(|e| format!("{e:?}"))
 }
 
-/// Plug the exports of `plugs` into the imports of `socket`, with
-/// `wac-graph` (as `wac plug` does).
-fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
-    use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
-
-    let mut graph = CompositionGraph::new();
-    let mut register = |name: &str, bytes: Vec<u8>| {
-        let package = Package::from_bytes(name, None, bytes, graph.types_mut())
-            .map_err(|e| format!("{name}: {e:#}"))?;
-        graph
-            .register_package(package)
-            .map_err(|e| format!("{name}: {}", chain(&e)))
-    };
-    let socket = register("socket", socket)?;
-    let plugs = plugs
-        .into_iter()
-        .enumerate()
-        .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
-        .collect::<Result<Vec<_>, _>>()?;
-    wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
-    graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))
-}
-
-/// An error and its causes, as one message.
-fn chain(e: &dyn std::error::Error) -> String {
-    let mut message = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        message += ": ";
-        message += &cause.to_string();
-        source = cause.source();
-    }
-    message
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Tier, compile, compile_module, compose};
-    use wac_graph::types::{Package, Types};
+    use super::{Tier, compile, compile_module};
 
     /// Exports `test:x/api` with `f: func() -> u32`.
     const PLUG: &str = r#"(component
@@ -144,48 +105,8 @@ mod tests {
     }
 
     #[test]
-    fn plugs_fill_the_imports_they_export() {
-        let composed = compose(wasm(SOCKET), vec![wasm(PLUG)]).unwrap();
-        let mut types = Types::default();
-        let package = Package::from_bytes("composed", None, composed, &mut types).unwrap();
-        let world = &types[package.ty()];
-        // `api` is linked inside; `log` is still needed from outside.
-        assert_eq!(world.imports.keys().collect::<Vec<_>>(), ["test:x/log"]);
-        assert_eq!(world.exports.keys().collect::<Vec<_>>(), ["g"]);
-    }
-
-    /// Like `SOCKET`, but its code comes from a core module it imports, as
-    /// a TypeScript app imports its shared engine (`squire_runtime::shared`).
-    const SHARING_SOCKET: &str = r#"(component
-        (core type $engine (module (import "" "f" (func (result i32))) (export "g" (func (result i32)))))
-        (import "shared-module-sha256-x00ff" (core module $engine (type $engine)))
-        (import "test:x/api" (instance $api (export "f" (func (result u32)))))
-        (alias export $api "f" (func $f))
-        (core func $f (canon lower (func $f)))
-        (core instance $i (instantiate $engine (with "" (instance (export "f" (func $f))))))
-        (func (export "g") (result u32) (canon lift (core func $i "g"))))"#;
-
-    #[test]
-    fn composing_keeps_imports_of_shared_modules() {
-        let composed = compose(wasm(SHARING_SOCKET), vec![wasm(PLUG)]).unwrap();
-        let mut types = Types::default();
-        let package = Package::from_bytes("composed", None, composed, &mut types).unwrap();
-        let world = &types[package.ty()];
-        assert_eq!(
-            world.imports.keys().collect::<Vec<_>>(),
-            ["shared-module-sha256-x00ff"]
-        );
-    }
-
-    #[test]
-    fn plugs_that_fit_nothing_are_an_error() {
-        let err = compose(wasm(PLUG), vec![wasm(PLUG)]).unwrap_err();
-        assert!(err.contains("no matching imports"), "{err}");
-    }
-
-    #[test]
     fn every_tier_compiles_for_the_device() {
-        for tier in [Tier::Pulley, Tier::Baseline, Tier::Optimized] {
+        for tier in [Tier::Baseline, Tier::Optimized] {
             let code = compile(&wasm(PLUG), tier, squire_engine::DEVICE_TARGET).unwrap();
             assert!(!code.is_empty());
         }
@@ -201,31 +122,42 @@ mod tests {
         (func (export "f") (result u32) (canon lift (core func $i "f"))))"#;
 
     #[test]
-    fn gc_code_compiles_with_cranelift_and_pulley_but_not_winch() {
-        for tier in [Tier::Pulley, Tier::Optimized] {
-            let code = compile(&wasm(GC), tier, squire_engine::DEVICE_TARGET).unwrap();
-            assert!(!code.is_empty());
-        }
+    fn gc_code_compiles_with_cranelift_but_not_winch() {
+        let code = compile(&wasm(GC), Tier::Optimized, squire_engine::DEVICE_TARGET).unwrap();
+        assert!(!code.is_empty());
         // The runtime then compiles it with Cranelift instead.
         let err = compile(&wasm(GC), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(err.contains("without the gc feature"), "{err}");
     }
 
+    /// `PLUG`, reading its number with a load from a GC array
+    /// (multibyte-array-access), as compiled Squire code copies bytes.
+    const ARRAY_PLUG: &str = r#"(component
+        (core module $m
+            (type $bytes (array (mut i8)))
+            (func (export "f") (result i32)
+                (i32.load (type $bytes) (array.new_default $bytes (i32.const 4)) (i32.const 0))))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "f")))
+        (instance $api (export "f" (func $f)))
+        (export "test:x/api" (instance $api)))"#;
+
+    #[test]
+    fn components_that_load_from_arrays_compose_and_compile() {
+        let composed = squire_compose::compose(wasm(SOCKET), vec![wasm(ARRAY_PLUG)]).unwrap();
+        let code = compile(&composed, Tier::Optimized, squire_engine::DEVICE_TARGET).unwrap();
+        assert!(!code.is_empty());
+    }
+
     #[test]
     fn modules_compile_for_the_device_and_components_import_them() {
         let module = wasm(r#"(module (func (export "f") (result i32) (i32.const 42)))"#);
-        for tier in [Tier::Pulley, Tier::Baseline, Tier::Optimized] {
+        for tier in [Tier::Baseline, Tier::Optimized] {
             let code = compile_module(&module, tier, squire_engine::DEVICE_TARGET).unwrap();
             assert!(!code.is_empty());
         }
         // A component is not a module.
         let err = compile_module(&wasm(PLUG), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(!err.is_empty());
-    }
-
-    #[test]
-    fn invalid_components_are_an_error() {
-        let err = compose(b"not wasm".to_vec(), vec![]).unwrap_err();
-        assert!(err.starts_with("socket: "), "{err}");
     }
 }

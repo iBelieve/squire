@@ -1,6 +1,6 @@
-# The demos from milestones 3 to 6, as a composition graph. Init follows
-# system/boot.graph unless its arguments name other graphs; tools/qemu-test.sh
-# has it follow this one first. See system/boot.graph for the syntax.
+# Demos, as a composition graph. Init follows system/boot.graph unless its
+# arguments name other graphs; tools/qemu-test.sh has it follow this one
+# first. See system/boot.graph for the syntax.
 
 # hello greets its arguments on the console.
 component hello = apps/hello.wasm
@@ -10,7 +10,7 @@ run hello Squire
 
 # ping calls pong, once over kernel links (pong is an instance of its own,
 # which other instances could share) ...
-component pong = services/pong.wasm
+component pong = apps/pong.wasm
 component ping = apps/ping.wasm
 instance pong = pong
 instance ping = ping

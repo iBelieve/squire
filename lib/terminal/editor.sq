@@ -1,0 +1,171 @@
+// Line editing: what each typed byte does to the line.
+//
+// The terminal sends bytes as they are typed and shows only what the
+// program echoes. Printable ASCII goes into the line and is echoed;
+// backspace (DEL or BS) takes the last character back, Ctrl-U the whole
+// line, Ctrl-C cancels it, and Enter (CR, LF or CR LF) ends it. Ctrl-D on
+// an empty line says that nothing more will be typed. Escape sequences
+// (arrow keys and the like) and other bytes are ignored, so nothing the
+// program echoes can move the cursor around or change the terminal.
+
+// The longest line, in bytes.
+let MAX_LINE = 256
+
+// Erase one character before the cursor: back, over it with a space, back.
+let RUB_OUT = "{char(8)} {char(8)}"
+
+let CTRL_C = 0x03
+let CTRL_D = 0x04
+let BACKSPACE = 0x08
+let LF = 0x0a
+let CR = 0x0d
+let CTRL_U = 0x15
+let ESC = 0x1b
+let DEL = 0x7f
+
+/// What a byte did.
+pub enum Edit {
+    Nothing,
+    /// Show this.
+    Echo(Str),
+    /// The line was cancelled (Ctrl-C).
+    Cancel,
+    /// Nothing more will be typed (Ctrl-D on an empty line).
+    End,
+    /// Enter was pressed: this is the line.
+    Enter(Str),
+}
+
+// Where in an escape sequence the editor is.
+enum Escape {
+    Outside,
+    // After ESC.
+    Started,
+    // After ESC [ or ESC O, until a final byte (@ to ~).
+    Sequence,
+}
+
+/// The line being typed.
+pub class Editor {
+    // Only ASCII gets in, so each character is a byte.
+    var line: Str,
+    // Whether the last byte was CR, so an LF right after it is part of the
+    // same Enter.
+    var after_cr: Bool,
+    var escape: Escape,
+}
+
+pub fn Editor.new() -> Editor {
+    Editor { line: "", after_cr: false, escape: .Outside }
+}
+
+/// Take one typed `byte`.
+pub fn Editor.feed(self, byte: U8) -> Edit {
+    let code = int(byte)
+    let after_cr = replace(self.after_cr, code == CR)
+    match self.escape {
+        .Outside => self.edit(code, after_cr),
+        .Started => {
+            self.escape = if byte == '[' || byte == 'O' { .Sequence } else { .Outside }
+            .Nothing
+        }
+        .Sequence => {
+            if code >= 0x40 && code <= 0x7e {
+                self.escape = .Outside
+            }
+            .Nothing
+        }
+    }
+}
+
+// Take the byte `code`, which is in no escape sequence.
+fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
+    let size = self.line.byte_len()
+    if code == CR || (code == LF && !after_cr) {
+        return .Enter(replace(self.line, ""))
+    }
+    if code == CTRL_C {
+        self.line = ""
+        return .Cancel
+    }
+    if code == CTRL_D && size == 0 {
+        return .End
+    }
+    if code == CTRL_U {
+        return self.rub_out(size)
+    }
+    if code == BACKSPACE || code == DEL {
+        return self.rub_out(min(size, 1))
+    }
+    if code == ESC {
+        self.escape = .Started
+    }
+    if code >= 0x20 && code <= 0x7e && size < MAX_LINE {
+        let typed = str(char(code))
+        self.line = self.line + typed
+        return .Echo(typed)
+    }
+    .Nothing
+}
+
+// Take the last `n` characters back.
+fn Editor.rub_out(self, n: Int) -> Edit {
+    self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
+    if n == 0 { .Nothing } else { .Echo((0..n).iter().map(fn(_) { RUB_OUT }).to_list().join("")) }
+}
+
+// What `typed` does, but for the bytes that do nothing.
+fn feed_all(editor: Editor, typed: Bytes) -> List<Edit> {
+    var edits = []
+    for byte in typed {
+        let edit = editor.feed(byte)
+        if edit != .Nothing {
+            edits.push(edit)
+        }
+    }
+    edits
+}
+
+test "typing echoes, and Enter ends the line" {
+    let editor = Editor()
+    assert_eq(feed_all(editor, bytes("hi\r")), [.Echo("h"), .Echo("i"), .Enter("hi")])
+    // CR LF is one Enter; a lone LF is one too.
+    assert_eq(feed_all(editor, bytes("\nx\n")), [.Echo("x"), .Enter("x")])
+    assert_eq(feed_all(editor, bytes("\r\r")), [.Enter(""), .Enter("")])
+}
+
+test "backspace and Ctrl-U erase, and stop at the start of the line" {
+    let editor = Editor()
+    let typed = bytes("ab") + bytes([u8(DEL), u8(BACKSPACE), u8(BACKSPACE)]) + bytes("c\r")
+    let echoed = [Edit.Echo("a"), .Echo("b"), .Echo(RUB_OUT), .Echo(RUB_OUT), .Echo("c"), .Enter("c")]
+    assert_eq(feed_all(editor, typed), echoed)
+    let erased = bytes("ab") + bytes([u8(CTRL_U), u8(CTRL_U)]) + bytes("\r")
+    assert_eq(feed_all(editor, erased), [.Echo("a"), .Echo("b"), .Echo("{RUB_OUT}{RUB_OUT}"), .Enter("")])
+}
+
+test "Ctrl-C cancels the line" {
+    let typed = bytes("a") + bytes([u8(CTRL_C)]) + bytes("c\r")
+    assert_eq(feed_all(Editor(), typed), [.Echo("a"), .Cancel, .Echo("c"), .Enter("c")])
+}
+
+test "Ctrl-D ends the input, but only on an empty line" {
+    let ctrl_d = bytes([u8(CTRL_D)])
+    let typed = ctrl_d + bytes("a") + ctrl_d + bytes("\r") + ctrl_d
+    assert_eq(feed_all(Editor(), typed), [.End, .Echo("a"), .Enter("a"), .End])
+}
+
+test "escape sequences and control bytes do nothing" {
+    let editor = Editor()
+    let esc = char(ESC)
+    // Up arrow, F1, Alt-x, a bell, a tab and a character that is not ASCII.
+    assert_eq(feed_all(editor, bytes("{esc}[A{esc}OP{esc}xa{char(7)}\té\r")), [.Echo("a"), .Enter("a")])
+    // A long sequence with parameters.
+    assert_eq(feed_all(editor, bytes("{esc}[1;5Cb\r")), [.Echo("b"), .Enter("b")])
+}
+
+test "a line has a limit" {
+    let editor = Editor()
+    let long = (0..MAX_LINE + 10).iter().map(fn(_) { "x" }).to_list().join("")
+    assert_eq(feed_all(editor, bytes(long)).len(), MAX_LINE)
+    assert_eq(feed_all(editor, bytes("\r")), [.Enter(long.byte_slice(start: 0, end: MAX_LINE))])
+}

@@ -931,3 +931,306 @@ print(s8(-128) / one)
 ---
 let zero: U64 = 0
 print(u64(5) % zero)
+---
+// Lists of integers, held at their own size: every operation that reads or
+// changes an item, at the ends of what its type holds.
+fn ends<T: Ord + Eq>(low: T, high: T, some: T) -> Nil {
+    var xs = [low, high]
+    xs.push(some)
+    xs.push(high)
+    xs[0] = high
+    xs[3] = low
+    print(xs, xs[0], xs[3], xs == [high, high, some, low], xs == [high, high, some, high])
+    print(xs.sort(), xs + [some], xs.slice(start: 1, end: 3), xs.pop(), xs.len(), list(xs))
+    for x in xs {
+        print(x, x == low, x == high)
+    }
+    print(xs.iter().to_list(), at_once([fn() { low }, fn() { high }]))
+}
+let low_u8: U8 = 0
+let high_u8: U8 = 255
+let some_u8: U8 = 100
+ends(low: low_u8, high: high_u8, some: some_u8)
+let low_u16: U16 = 0
+let high_u16: U16 = 65535
+let some_u16: U16 = 100
+ends(low: low_u16, high: high_u16, some: some_u16)
+let low_u32: U32 = 0
+let high_u32: U32 = 4294967295
+let some_u32: U32 = 100
+ends(low: low_u32, high: high_u32, some: some_u32)
+let low_u64: U64 = 0
+let high_u64: U64 = 18446744073709551615
+let some_u64: U64 = 100
+ends(low: low_u64, high: high_u64, some: some_u64)
+let low_s8: S8 = -128
+let high_s8: S8 = 127
+let some_s8: S8 = -7
+ends(low: low_s8, high: high_s8, some: some_s8)
+let low_s16: S16 = -32768
+let high_s16: S16 = 32767
+let some_s16: S16 = 100
+ends(low: low_s16, high: high_s16, some: some_s16)
+let low_s32: S32 = -2147483648
+let high_s32: S32 = 2147483647
+let some_s32: S32 = 100
+ends(low: low_s32, high: high_s32, some: some_s32)
+let low_int: Int = -9223372036854775808
+let high_int: Int = 9223372036854775807
+let some_int: Int = 100
+ends(low: low_int, high: high_int, some: some_int)
+---
+// Making every integer of a list or Bytes bigger is one step, whatever its
+// length and sizes; it gives what a loop does.
+fn looped<T, U: Eq>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    var out = []
+    for x in xs {
+        out.push(await f(x))
+    }
+    out
+}
+for n in 0..40 {
+    var b = bytes(n)
+    for i in 0..n {
+        b[i] = u8((i * 37 + 200) % 256)
+    }
+    var u8s: List<U8> = []
+    for i in 0..n {
+        u8s.push(if i % 2 == 0 { 0 + u8(i) } else { 255 - u8(i) })
+    }
+    assert(u8s.iter().map(u8).to_list() == looped(u8s, fn(x) { u8(x) }), "U8 to U8, {n}")
+    assert(u8s.iter().map(u16).to_list() == looped(u8s, fn(x) { u16(x) }), "U8 to U16, {n}")
+    assert(u8s.iter().map(u32).to_list() == looped(u8s, fn(x) { u32(x) }), "U8 to U32, {n}")
+    assert(u8s.iter().map(u64).to_list() == looped(u8s, fn(x) { u64(x) }), "U8 to U64, {n}")
+    assert(u8s.iter().map(s16).to_list() == looped(u8s, fn(x) { s16(x) }), "U8 to S16, {n}")
+    assert(u8s.iter().map(s32).to_list() == looped(u8s, fn(x) { s32(x) }), "U8 to S32, {n}")
+    assert(u8s.iter().map(int).to_list() == looped(u8s, fn(x) { int(x) }), "U8 to Int, {n}")
+    var u16s: List<U16> = []
+    for i in 0..n {
+        u16s.push(if i % 2 == 0 { 0 + u16(i) } else { 65535 - u16(i) })
+    }
+    assert(u16s.iter().map(u16).to_list() == looped(u16s, fn(x) { u16(x) }), "U16 to U16, {n}")
+    assert(u16s.iter().map(u32).to_list() == looped(u16s, fn(x) { u32(x) }), "U16 to U32, {n}")
+    assert(u16s.iter().map(u64).to_list() == looped(u16s, fn(x) { u64(x) }), "U16 to U64, {n}")
+    assert(u16s.iter().map(s32).to_list() == looped(u16s, fn(x) { s32(x) }), "U16 to S32, {n}")
+    assert(u16s.iter().map(int).to_list() == looped(u16s, fn(x) { int(x) }), "U16 to Int, {n}")
+    var u32s: List<U32> = []
+    for i in 0..n {
+        u32s.push(if i % 2 == 0 { 0 + u32(i) } else { 4294967295 - u32(i) })
+    }
+    assert(u32s.iter().map(u32).to_list() == looped(u32s, fn(x) { u32(x) }), "U32 to U32, {n}")
+    assert(u32s.iter().map(u64).to_list() == looped(u32s, fn(x) { u64(x) }), "U32 to U64, {n}")
+    assert(u32s.iter().map(int).to_list() == looped(u32s, fn(x) { int(x) }), "U32 to Int, {n}")
+    var s8s: List<S8> = []
+    for i in 0..n {
+        s8s.push(if i % 2 == 0 { -128 + s8(i) } else { 127 - s8(i) })
+    }
+    assert(s8s.iter().map(s8).to_list() == looped(s8s, fn(x) { s8(x) }), "S8 to S8, {n}")
+    assert(s8s.iter().map(s16).to_list() == looped(s8s, fn(x) { s16(x) }), "S8 to S16, {n}")
+    assert(s8s.iter().map(s32).to_list() == looped(s8s, fn(x) { s32(x) }), "S8 to S32, {n}")
+    assert(s8s.iter().map(int).to_list() == looped(s8s, fn(x) { int(x) }), "S8 to Int, {n}")
+    var s16s: List<S16> = []
+    for i in 0..n {
+        s16s.push(if i % 2 == 0 { -32768 + s16(i) } else { 32767 - s16(i) })
+    }
+    assert(s16s.iter().map(s16).to_list() == looped(s16s, fn(x) { s16(x) }), "S16 to S16, {n}")
+    assert(s16s.iter().map(s32).to_list() == looped(s16s, fn(x) { s32(x) }), "S16 to S32, {n}")
+    assert(s16s.iter().map(int).to_list() == looped(s16s, fn(x) { int(x) }), "S16 to Int, {n}")
+    var s32s: List<S32> = []
+    for i in 0..n {
+        s32s.push(if i % 2 == 0 { -2147483648 + s32(i) } else { 2147483647 - s32(i) })
+    }
+    assert(s32s.iter().map(s32).to_list() == looped(s32s, fn(x) { s32(x) }), "S32 to S32, {n}")
+    assert(s32s.iter().map(int).to_list() == looped(s32s, fn(x) { int(x) }), "S32 to Int, {n}")
+    assert(b.iter().map(u8).to_list() == looped(list(b), fn(x) { u8(x) }), "Bytes to u8, {n}")
+    assert(b.iter().map(u16).to_list() == looped(list(b), fn(x) { u16(x) }), "Bytes to u16, {n}")
+    assert(b.iter().map(u32).to_list() == looped(list(b), fn(x) { u32(x) }), "Bytes to u32, {n}")
+    assert(b.iter().map(u64).to_list() == looped(list(b), fn(x) { u64(x) }), "Bytes to u64, {n}")
+    assert(b.iter().map(s16).to_list() == looped(list(b), fn(x) { s16(x) }), "Bytes to s16, {n}")
+    assert(b.iter().map(s32).to_list() == looped(list(b), fn(x) { s32(x) }), "Bytes to s32, {n}")
+    assert(b.iter().map(int).to_list() == looped(list(b), fn(x) { int(x) }), "Bytes to int, {n}")
+    assert(b.iter().to_list() == list(b) && bytes(b.iter().to_list()) == b, "{n}")
+    assert(b.iter().map(u16).map(fn(x) { int(x) }).to_list() == looped(list(b), fn(x) { int(x) }), "{n}")
+    var back = []
+    for chunk in b.iter().map(u32).chunks(7) {
+        assert(chunk.len() <= 7, "{chunk}")
+        back = back + chunk
+    }
+    assert(back == b.iter().map(u32).to_list(), "chunks, {n}")
+}
+var b = bytes("abcdefg")
+// The bytes as they were when the loop began.
+for chunk in b.iter().map(u16).chunks(3) {
+    b[6] = 0
+    b.push(1)
+    print(chunk)
+}
+for chunk in b.iter().chunks(4) {
+    print(chunk)
+}
+print(b.iter().map(s8).chunks(20).map(fn(xs) { xs.len() }).to_list())
+// One that only looks like a conversion.
+fn shadowed(u32: fn(U8) -> Int) -> List<Int> {
+    await bytes("ab").iter().map(fn(x) { await u32(x) }).to_list()
+}
+print(shadowed(fn(x) { int(x) * 2 }))
+---
+for chunk in bytes("ab").iter().map(u32).chunks(0) {
+    print(chunk)
+}
+---
+// A conversion that can fail does at its item, in its own chunk.
+for chunk in [1, 2, 3, 300, 4].iter().map(u8).chunks(2) {
+    print(chunk)
+}
+---
+for chunk in bytes([1, 2, 200]).iter().map(s8).chunks(2) {
+    print(chunk)
+}
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s16(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(int(x))
+---
+// Not a constant: checked where it is.
+var x = u64(18446744073709551615)
+x = x + 0
+print(u8(x))
+---
+// Not a constant: checked where it is.
+var x = u64(128)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = -1
+x = x + 0
+print(u64(x))
+---
+// Not a constant: checked where it is.
+var x = s8(-1)
+x = x + 0
+print(u64(x))
+---
+// Not a constant: checked where it is.
+var x = s32(-1)
+x = x + 0
+print(u32(x))
+---
+// Not a constant: checked where it is.
+var x = s16(256)
+x = x + 0
+print(u8(x))
+---
+// Not a constant: checked where it is.
+var x = u8(128)
+x = x + 0
+print(s8(x))
+---
+// Not a constant: checked where it is.
+var x = u16(32768)
+x = x + 0
+print(s16(x))
+---
+// Not a constant: checked where it is.
+var x = u32(2147483648)
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = 2147483648
+x = x + 0
+print(s32(x))
+---
+// Not a constant: checked where it is.
+var x = 65536
+x = x + 0
+print(u16(x))
+---
+// A constant.
+print(u8(u16(300)))
+---
+// A constant.
+print(u32(s8(-1)))
+---
+// A constant.
+print(s8(u8(200)))
+---
+// A constant.
+print(s8(127))
+---
+// A constant.
+print(u64(18446744073709551615))
+---
+// Shifts and sums of numbers known as the program is compiled, also by way
+// of a small function.
+fn turned(x: U32, by: Int) -> U32 { (x >> by) | (x << (32 - by)) }
+fn low(x: S8, by: U8) -> S8 { (x << by) >> by }
+let x = u32(0x8000_0001)
+print(turned(x, 1), turned(x, 31), turned(x, 16).hex(), low(s8(-1), 7), low(s8(127), 0))
+print(u8(255) << 7, s16(-32768) >> 15, u64(1) << 63, 1 << 63, -1 >> 63)
+print(turned(x, 0))
+---
+fn left(by: Int) -> Int { 1 << (by - 1) }
+print(left(1), left(64))
+print(left(0))
+---
+fn more(by: Int) -> Int { 9223372036854775807 + by }
+print(more(-1))
+print(more(1))
+---
+// Calculations on 32 bits, which stay in 32 bits from one operator to the
+// next when compiled: rotations, shifts by every kind of known number,
+// and values between them with the top bit set.
+fn turned(x: U32, by: Int) -> U32 {
+    (x >> by) | (x << (32 - by))
+}
+fn mixed(x: U32, y: U32) -> U32 {
+    ((x & y) ^ (!x & 0xdead_beef)).wrapping_mul(0x9e37_79b1) ^ turned(y, 13).wrapping_sub(x | 1)
+}
+fn squeezed(x: S32) -> S32 {
+    ((x >> 3) ^ !(x << 5)).wrapping_add(x & -8).wrapping_mul(-7) | (x >> 31)
+}
+fn slowly(xs: List<U32>) -> U32 {
+    var sum: U32 = 0xffff_fff0
+    for x in xs {
+        sum = (sum ^ turned(x, 7)).wrapping_add(await later(x) & 0xffff_ff00)
+    }
+    sum
+}
+fn later(x: U32) -> U32 {
+    await yield_now()
+    !x
+}
+let words: List<U32> = [0, 1, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
+for w in words {
+    print(w, turned(w, 1), turned(w, 31), w << 0, w >> 0, w << 31, w >> 31, mixed(x: w, y: 0x8765_4321))
+    print(w == !(!w), (w ^ 0xffff_ffff) > 5, int(w | 0x8000_0000), u64(w & 0xf000_0000) + 1, float(w ^ 1))
+}
+let numbers: List<S32> = [0, 1, -1, -2147483648, 2147483647, 305419896]
+for n in numbers {
+    print(n, squeezed(n), n << 31, n >> 31, n ^ -1, int(n & -2) - 1)
+}
+print(await slowly(words))
+---
+let x: U32 = 1
+print(x << 32)
+---
+let x: S32 = 1
+print(x >> 32)

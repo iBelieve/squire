@@ -1,0 +1,17 @@
+[package]
+name = "web-printer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+wasmparser = { workspace = true }
+wasmprinter = { workspace = true }
+
+[dev-dependencies]
+wat = { workspace = true }

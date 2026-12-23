@@ -29,6 +29,9 @@ pub enum Ty {
     /// (`c.next()`), from `it.cursor()`. It stays where it was made: a
     /// `let` of a function, used only as `c.next()`.
     Cursor(Rc<Ty>),
+    /// What writes a Stream, in the prelude's `Stream`: the call of the
+    /// function that yields its items, under way.
+    Writer,
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
@@ -349,6 +352,7 @@ impl fmt::Display for Show<'_> {
             Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
+            Ty::Writer => f.write_str("Writer"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Cursor(item) => write!(f, "Cursor<{}>", show(item)),

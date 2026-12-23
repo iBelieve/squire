@@ -1,8 +1,8 @@
 //! Devices that drivers get: a device's registers and its interrupt line,
-//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component
-//! the composition graph links to the device (milestone 8), or a virtio
-//! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
-//! the kernel in charge of its queues and memory (see [`crate::virtio`]).
+//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component the
+//! composition graph links to the device, or a virtio device, as
+//! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
+//! in charge of its queues and memory (see [`crate::virtio`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
@@ -14,9 +14,11 @@
 //!
 //! [`Platform::devices`]: crate::Platform::devices
 
-use crate::capabilities::squire::hw::{device, irq, mmio};
+use crate::capabilities::named_imports::squire::hw::device;
+use crate::capabilities::squire::hw::{irq, mmio};
 use crate::{Guest, Platform};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
@@ -70,8 +72,6 @@ pub enum Kind {
     /// A virtio-mmio device, through `squire:virtio/device`: the kernel
     /// drives the transport, and the driver gets queues and buffers.
     Virtio {
-        /// Its virtio device type (4 for entropy).
-        device_type: u32,
         /// Its register window, which only the kernel touches.
         io: &'static dyn Mmio,
         /// Where its queues and its driver's buffers come from.
@@ -84,8 +84,10 @@ pub struct Device {
     /// Its name, which the graph links a driver to (`uart`,
     /// `virtio-rng`).
     pub name: &'static str,
-    /// What it is, as the device tree says (`arm,pl011`, `virtio,mmio`).
-    pub compatible: &'static str,
+    /// Its IDs, the most specific first: `virtio:rng`, or `dt:arm,pl011`
+    /// for what the device tree says. A driver gets the device only through
+    /// an import that says it is for one of them ([`Device::is_for`]).
+    pub ids: &'static [&'static str],
     pub kind: Kind,
     pub interrupt: &'static dyn Interrupt,
     /// Raised when its interrupt fires.
@@ -97,14 +99,14 @@ pub struct Device {
 impl Device {
     pub const fn new(
         name: &'static str,
-        compatible: &'static str,
+        ids: &'static [&'static str],
         kind: Kind,
         interrupt: &'static dyn Interrupt,
         irq: &'static Signal,
     ) -> Self {
         Device {
             name,
-            compatible,
+            ids,
             kind,
             interrupt,
             irq,
@@ -120,12 +122,20 @@ impl Device {
         }
     }
 
-    /// The interfaces of the resources it hands out, which its driver
-    /// imports too: linking the driver to the device covers them.
-    pub fn resource_interfaces(&self) -> &'static [&'static str] {
-        match self.kind {
-            Kind::Registers { .. } => &crate::DEVICE_TYPES,
-            Kind::Virtio { .. } => &crate::VIRTIO_TYPES,
+    /// Fail unless a driver's import `name`, which says it is for the
+    /// device `id` (its `@external-id`), can have this device.
+    pub fn is_for(&self, name: &str, id: Option<&str>) -> Result<(), String> {
+        match id {
+            Some(id) if self.ids.contains(&id) => Ok(()),
+            Some(id) => Err(alloc::format!(
+                "its import {name} is for {id}, and {} is {}",
+                self.name,
+                self.ids.join(" or ")
+            )),
+            None => Err(alloc::format!(
+                "its import {name} does not say which device it is for, so it cannot have {} (say it with `for` on a Squire use line, or `@external-id` in WIT)",
+                self.name
+            )),
         }
     }
 
@@ -152,14 +162,29 @@ impl Device {
     }
 }
 
+/// The interfaces of the resources that `interface`, a device's (see
+/// [`Device::interface`]), hands out. A driver imports them too, and its
+/// link to the device covers them. Other interfaces have none.
+pub(crate) fn resource_interfaces(interface: &str) -> &'static [&'static str] {
+    match interface {
+        crate::DEVICE => &crate::DEVICE_TYPES,
+        crate::VIRTIO_DEVICE => &crate::VIRTIO_TYPES,
+        _ => &[],
+    }
+}
+
 /// A device that an instance holds, from when it is linked to it until its
-/// store is dropped. One instance at a time can hold a device.
+/// store is dropped. One instance at a time can hold a device, and an
+/// instance holds one for each of its device imports: its number among them
+/// is its [`Slot`].
 pub struct Claim {
     pub(crate) device: &'static Device,
     platform: &'static dyn Platform,
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
+    /// Whether a `wait-up-to` for it is under way.
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Claim {
@@ -179,6 +204,7 @@ impl Claim {
             device,
             platform,
             session: None,
+            waiting: Arc::default(),
         })
     }
 }
@@ -222,9 +248,17 @@ fn check_write(device: &Device, register: &Register, value: u32) -> Result<()> {
     Ok(())
 }
 
-/// A driver's handles to its device's registers and line all have this
-/// representation: a driver has one device.
-const REP: u32 = 0;
+/// Which of its driver's devices one is: its index in `Guest::devices`.
+/// Each device import is linked with its device's, and a handle to a
+/// device's registers or line has it as its representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot(pub(crate) u32);
+
+impl Slot {
+    /// That of a device the machine does not have, which its driver can do
+    /// without: every use of it traps.
+    pub(crate) const NONE: Slot = Slot(u32::MAX);
+}
 
 /// What `mmio.registers` handles stand for (in the guest's store data).
 pub struct Registers;
@@ -233,35 +267,31 @@ pub struct Registers;
 pub struct Line;
 
 impl Guest {
-    pub(crate) fn device(&self) -> Result<&'static Device> {
-        match &self.device {
+    pub(crate) fn device(&self, slot: Slot) -> Result<&'static Device> {
+        match self.devices.get(slot.0 as usize) {
             Some(claim) => Ok(claim.device),
-            None => bail!("{} has no device", self.name),
+            None => bail!("{} has no such device", self.name),
         }
     }
 }
 
 impl device::Host for Guest {
-    fn compatible(&mut self) -> Result<String> {
-        Ok(self.device()?.compatible.into())
+    fn mmio(&mut self, slot: Slot) -> Result<Resource<Registers>> {
+        self.device(slot)?.io()?;
+        Ok(Resource::new_own(slot.0))
     }
 
-    fn mmio(&mut self) -> Result<Resource<Registers>> {
-        self.device()?.io()?;
-        Ok(Resource::new_own(REP))
-    }
-
-    fn interrupt(&mut self) -> Result<Resource<Line>> {
-        self.device()?;
-        Ok(Resource::new_own(REP))
+    fn interrupt(&mut self, slot: Slot) -> Result<Resource<Line>> {
+        self.device(slot)?;
+        Ok(Resource::new_own(slot.0))
     }
 }
 
 impl mmio::Host for Guest {}
 
 impl mmio::HostRegisters for Guest {
-    fn read32(&mut self, _: Resource<Registers>, offset: u32) -> Result<u32> {
-        let device = self.device()?;
+    fn read32(&mut self, registers: Resource<Registers>, offset: u32) -> Result<u32> {
+        let device = self.device(Slot(registers.rep()))?;
         if !device.register(offset)?.read {
             bail!(
                 "{}'s driver may not read its register at {offset:#x}",
@@ -271,16 +301,16 @@ impl mmio::HostRegisters for Guest {
         Ok(device.io()?.read32(offset))
     }
 
-    fn write32(&mut self, _: Resource<Registers>, offset: u32, value: u32) -> Result<()> {
-        let device = self.device()?;
+    fn write32(&mut self, registers: Resource<Registers>, offset: u32, value: u32) -> Result<()> {
+        let device = self.device(Slot(registers.rep()))?;
         let register = device.register(offset)?;
         check_write(device, register, value)?;
         device.io()?.write32(offset, value);
         Ok(())
     }
 
-    fn write32_each(&mut self, _: Resource<Registers>, offset: u32, values: Vec<u32>) -> Result<()> {
-        let device = self.device()?;
+    fn write32_each(&mut self, registers: Resource<Registers>, offset: u32, values: Vec<u32>) -> Result<()> {
+        let device = self.device(Slot(registers.rep()))?;
         let register = device.register(offset)?;
         if values.len() > MAX_EACH {
             bail!(
@@ -310,8 +340,8 @@ impl irq::HostLine for Guest {
     /// Unmask the line and wait for the platform's interrupt handler to
     /// raise its signal. If the driver is gone meanwhile, the claim masks
     /// the line again.
-    async fn wait(&mut self, _: Resource<Line>) -> Result<()> {
-        let device = self.device()?;
+    async fn wait(&mut self, line: Resource<Line>) -> Result<()> {
+        let device = self.device(Slot(line.rep()))?;
         let wait = self.scheduler.wait(device.irq);
         device.interrupt.unmask();
         wait.await;
@@ -378,7 +408,7 @@ mod tests {
     }];
     static DEVICE: Device = Device::new(
         "fake",
-        "test,fake",
+        &["dt:test,fake-2", "dt:test,fake"],
         Kind::Registers {
             registers: &REGISTERS,
             io: &IO,
@@ -402,6 +432,21 @@ mod tests {
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
         assert!(!IRQ.is_raised());
         drop(Claim::new(&DEVICE, &NoPlatform).unwrap());
+    }
+
+    #[test]
+    fn a_device_goes_only_to_an_import_for_it() {
+        assert_eq!(DEVICE.is_for("port", Some("dt:test,fake")), Ok(()));
+        assert_eq!(DEVICE.is_for("port", Some("dt:test,fake-2")), Ok(()));
+        assert_eq!(
+            DEVICE.is_for("port", Some("virtio:rng")).unwrap_err(),
+            "its import port is for virtio:rng, and fake is dt:test,fake-2 or dt:test,fake"
+        );
+        let err = DEVICE.is_for("port", None).unwrap_err();
+        assert!(
+            err.starts_with("its import port does not say which device it is for"),
+            "{err}"
+        );
     }
 
     #[test]

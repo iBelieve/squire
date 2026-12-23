@@ -13,9 +13,10 @@ pub fn power_off_on_panic(enabled: bool) {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     crate::arch::disable_irqs();
-    crate::uart::emergency_print(format_args!("\nkernel panic: {info}\n"));
+    // SAFETY: this never returns, and IRQs are off.
+    unsafe { crate::output::emergency_print(format_args!("\nkernel panic: {info}\n")) };
     if POWER_OFF.load(Ordering::Relaxed) {
-        crate::psci::system_off();
+        crate::power::apply(squire_runtime::PowerChange::Off);
     }
     crate::arch::halt()
 }

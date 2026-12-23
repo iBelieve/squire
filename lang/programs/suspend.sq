@@ -8,7 +8,7 @@ fn add3(a: Int, b: Int, c: Int) -> Int { a + b * 10 + c * 100 }
 record Point { x: Int, y: Int }
 fn work(tag: Str) -> Str {
     let sum = 1 + await slow(2) * 3 + await slow(4)
-    let args = add3(await slow(1), 2, await slow(3))
+    let args = add3(a: await slow(1), b: 2, c: await slow(3))
     let xs = [await slow(5), 6, await slow(7)]
     let p = Point { x: await slow(8), y: 9 }
     let text = "{tag}: {await slow(10)} and {await slow(11)}"
@@ -152,7 +152,7 @@ fn maybe(n: Int) -> Option<Int> {
 fn add(a: Int, b: Int) -> Option<Int> {
     Some(await maybe(a)? + await maybe(b)?)
 }
-print("{await at_once([fn() { await add(1, 2) }, fn() { await add(1, 0) }])}")
+print("{await at_once([fn() { await add(a: 1, b: 2) }, fn() { await add(a: 1, b: 0) }])}")
 ---
 // Resources moved into a call that suspends, and fields replaced while
 // another task runs.
@@ -191,3 +191,63 @@ fn feed(a: fn(fn()), b: fn()) { await a(b) }
 fn slow() { await yield_now(); print("slow done") }
 await at_once([fn() { await twice(user) }, fn() { print("other") }])
 await at_once([fn() { await feed(user, slow) }, fn() { print("other 2") }])
+---
+// A loop over chunks made whole, resumed within one: each is the same list.
+fn send(b: Bytes, name: Str) {
+    for chunk in b.iter().map(u32).chunks(3) {
+        for x in chunk {
+            await yield_now()
+            print(name, x, chunk)
+        }
+    }
+}
+let both = await at_once([fn() { await send(bytes("abcd"), "one") }, fn() { await send(bytes("xy"), "two") }])
+print(both.len())
+---
+// What a match's arm owns and gave away before it suspends stays given
+// away, and what its pattern does not name ends once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(n: Str) -> Option<(File, File, File)> {
+    Some((File { name: "x{n}" }, File { name: "y{n}" }, File { name: "z{n}" }))
+}
+fn work(n: Str) {
+    match open(n) {
+        Some((x, y, _)) => {
+            drop(x)
+            await yield_now()
+            print("back", y.name)
+            await yield_now()
+        }
+        None => {}
+    }
+}
+await at_once([fn() { await work("1") }, fn() { await work("2") }])
+---
+
+// Bodies and loops that end by leaving, whatever type their value has.
+fn last_return(x: Int) -> U32 {
+    await yield_now()
+    return u32(x)
+}
+fn branches_return(x: Int) -> Str {
+    await yield_now()
+    if x > 1 { return "big" } else { return "small" }
+}
+fn loop_leaves(xs: List<Int>) -> Float {
+    for x in xs.iter() {
+        await yield_now()
+        if x > 2 { return 1.5 } else { continue }
+    }
+    return 0.5
+}
+fn return_waits(x: Int) -> Str {
+    while true {
+        await yield_now()
+        if x > 1 { break }
+        return await branches_return(x)
+    }
+    return "done"
+}
+print(await last_return(7), await branches_return(2), await loop_leaves([1, 3]), await loop_leaves([1]))
+print(await return_waits(2), await return_waits(1))

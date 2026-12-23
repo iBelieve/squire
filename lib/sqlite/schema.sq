@@ -1,0 +1,405 @@
+// The tables of a database, from the CREATE TABLE statements it keeps.
+use @/btree/Cursor
+use @/file/{File, Pages, damaged}
+use @/number/LEAST
+use @/parser/{Expr, Parser}
+use @/record/Record
+use @/value/{Affinity, Collation, Value, lower, same_name}
+
+pub record Column {
+    name: Str,
+    affinity: Affinity,
+    collation: Collation,
+    /// Which value of a row it is.
+    place: Int,
+    /// What it is in rows from before the table had it.
+    default: Value,
+}
+
+pub class Table {
+    name: Str,
+    /// The root of its tree.
+    root: Int,
+    columns: List<Column>,
+    /// Whether its rows have rowids. If not, they are in an index's tree.
+    has_rowid: Bool,
+    /// The column that is the rowid by another name.
+    rowid_column: Option<Int>,
+}
+
+/// What a query without FROM is on.
+pub fn no_table() -> Table {
+    Table { name: "", root: 0, columns: [], has_rowid: false, rowid_column: None }
+}
+
+/// The table with every table in it. The database does not have a row for it.
+let SCHEMA = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage integer, sql text)"
+
+/// The table called `name`.
+pub fn find_table<F: File>(pages: Pages<F>, name: Str) -> Result<Table, Str> {
+    if same_name(name, "sqlite_schema") || same_name(name, "sqlite_master") {
+        return parse_table(SCHEMA, name: name, root: 1)
+    }
+    let missing = Err("no such table: {name}")
+    // An empty file does not even have the first page.
+    if pages.count == 0 {
+        return missing
+    }
+    let rows = Cursor.open(pages, 1, true)?
+    while let Some(cell) = rows.next()? {
+        let row = Record.parse(cell, most: 5)?
+        if row.len() < 5 {
+            return damaged("its list of tables makes no sense")
+        }
+        let (Value.Text(kind), Value.Text(found)) = (row.value(0)?, row.value(1)?) else {
+            return damaged("its list of tables makes no sense")
+        }
+        if !same_name(found, name) || kind != "table" && kind != "view" {
+            continue
+        }
+        if kind == "view" {
+            return Err("{found} is a view: queries of views are not supported yet")
+        }
+        let (Value.Integer(root), Value.Text(sql)) = (row.value(3)?, row.value(4)?) else {
+            return damaged("the table {found} makes no sense")
+        }
+        return parse_table(sql, name: found, root)
+    }
+    missing
+}
+
+/// What the CREATE TABLE statement `sql` says of the table `name`, which is
+/// in the tree with the root `root`.
+fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> symmetric(sql, name) {
+    let parser = Parser(sql)?
+    parser.expect_word("CREATE")?
+    if parser.word("VIRTUAL") {
+        return Err("{name} is a virtual table, which only SQLite can read")
+    }
+    parser.expect_word("TABLE")?
+    let _ = parser.name()?
+    parser.expect_sign("(")?
+    let reader = Reader { parser: parser, columns: [], key: [], rowid_column: None }
+    reader.column()?
+    while !parser.sign(")") {
+        let _ = parser.sign(",")
+        match parser.peek() {
+            .Word("CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN") => reader.constraint()?,
+            _ => reader.column()?,
+        }
+    }
+    var has_rowid = true
+    var strict = false
+    while parser.peek() != .End {
+        if parser.word("WITHOUT") {
+            // ROWID.
+            parser.advance()
+            has_rowid = false
+        } else if parser.word("STRICT") {
+            strict = true
+        } else {
+            parser.expect_sign(",")?
+        }
+    }
+    let places = if has_rowid { list(0..reader.columns.len()) } else { reader.places() }
+    let columns = reader.columns.iter().enumerate().map(fn(numbered) {
+        let (i, column) = numbered
+        let affinity = if strict && same_name(column.kind, "ANY") { Affinity.Blob } else { Affinity.of_type(column.kind) }
+        Column {
+            name: column.name,
+            affinity: affinity,
+            collation: column.collation,
+            place: places[i],
+            default: column.default.with_affinity(affinity),
+        }
+    }).to_list()
+    let rowid_column = if has_rowid { reader.rowid_column } else { None }
+    Ok(Table { name, root, columns, has_rowid, rowid_column })
+}
+
+/// A column as CREATE TABLE has it.
+record Declared {
+    name: Str,
+    kind: Str,
+    collation: Collation,
+    default: Value,
+}
+
+class Reader {
+    parser: Parser,
+    var columns: List<Declared>,
+    /// The columns of the primary key, by their number, and how each
+    /// compares there if it says so.
+    var key: List<(Int, Option<Collation>)>,
+    var rowid_column: Option<Int>,
+}
+
+/// Where a table without rowids has each column: those of the primary key
+/// come first.
+fn Reader.places(self) -> List<Int> {
+    var places = self.columns.iter().map(fn(_) { -1 }).to_list()
+    var all: List<(Int, Collation)> = []
+    for (i, collation) in self.key {
+        let part = (i, collation.unwrap_or(self.columns[i].collation))
+        // One that is in the key twice, and compares the same way, is there
+        // once.
+        if !all.contains(part) {
+            if places[i] < 0 {
+                places[i] = all.len()
+            }
+            all.push(part)
+        }
+    }
+    var next = all.len()
+    for i in 0..places.len() {
+        if places[i] < 0 {
+            places[i] = next
+            next += 1
+        }
+    }
+    places
+}
+
+/// Read a column, with its constraints.
+fn Reader.column(self) -> Result<Nil, Str> {
+    let parser = self.parser
+    let number = self.columns.len()
+    let name = parser.name()?
+    let kind = parser.type_name()?
+    var collation = Collation.Binary
+    var default = Value.Null
+    while true {
+        match parser.peek() {
+            .Sign("," | ")") => break
+            .Sign("(") => parser.skip_group()?,
+            .End => { return parser.wrong() }
+            // The name of the constraint, or what a foreign key does ON
+            // DELETE: SET NULL or SET DEFAULT.
+            .Word("CONSTRAINT" | "SET") => {
+                parser.advance()
+                parser.advance()
+            }
+            .Word("GENERATED" | "AS") => { return Err("a table with generated columns cannot be read yet") }
+            .Word("COLLATE") => {
+                parser.advance()
+                collation = Collation.named(parser.name()?)?
+            }
+            .Word("DEFAULT") => {
+                parser.advance()
+                default = self.default(kind)?
+            }
+            .Word("PRIMARY") => {
+                parser.advance()
+                parser.expect_word("KEY")?
+                self.key.push((number, None))
+                // The documents call it a quirk that DESC matters here.
+                if !parser.word("DESC") && same_name(kind, "INTEGER") {
+                    self.rowid_column = Some(number)
+                }
+            }
+            _ => parser.advance(),
+        }
+    }
+    self.columns.push(Declared { name, kind, collation, default })
+    Ok(nil)
+}
+
+/// The value after DEFAULT, for a column of the type `kind`. NULL stands for
+/// those that are worked out for each row: a table can only get a column with
+/// one while it is empty, so no row is without its value.
+fn Reader.default(self, kind: Str) -> Result<Value, Str> {
+    let parser = self.parser
+    if let .Word("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") = parser.peek() {
+        parser.advance()
+        return Ok(.Null)
+    }
+    let start = parser.at
+    let depth = parser.depth
+    match parser.prefixed() {
+        Ok(expr) => {
+            let value = constant(expr).unwrap_or(.Null)
+            if let (.Real(_), .Text) = (value, Affinity.of_type(kind)) {
+                // An integer that is too big stays as it is written.
+                var digits = parser.text_between(first: start, end: parser.at)
+                for other in ["_", "(", ")", "+", " "] {
+                    digits = digits.replace(from: other, to: "")
+                }
+                let number = if digits.starts_with("-") { digits.byte_slice(start: 1, end: digits.byte_len()) } else { digits }
+                if bytes(number).iter().all(fn(b) { b.is_ascii_digit() }) {
+                    return Ok(.Text(digits))
+                }
+            }
+            Ok(value)
+        }
+        // It may have what this cannot read, which does not matter here.
+        Err(_) if parser.tokens[start].tok == .Sign("(") => {
+            parser.at = start
+            parser.depth = depth
+            parser.skip_group()?
+            Ok(.Null)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+fn constant(expr: Expr) -> Option<Value> {
+    match expr {
+        .Constant(value) => Some(value),
+        // SQLite takes a name for text here.
+        .Name { name, quotes, .. } => Some(match lower(name) {
+            "true" if quotes == .None => .Integer(1),
+            "false" if quotes == .None => .Integer(0),
+            _ => .Text(name),
+        }),
+        .Unary { op: .Plus, of } => constant(of),
+        .Cast { of, name } => match constant(of)?.cast(Affinity.of_cast(name)) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        },
+        .Unary { op: .Negate, of } => match constant(of)?.cast(.Numeric) {
+            Ok(.Integer(n)) if n != LEAST => Some(.Integer(-n)),
+            Ok(.Integer(n)) => Some(.Real(-float(n))),
+            Ok(.Real(x)) => Some(.Real(-x)),
+            Ok(other) => Some(other),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read a constraint of the whole table.
+fn Reader.constraint(self) -> Result<Nil, Str> {
+    let parser = self.parser
+    if parser.word("CONSTRAINT") {
+        parser.advance()
+    }
+    if parser.word("PRIMARY") {
+        parser.expect_word("KEY")?
+        parser.expect_sign("(")?
+        while !parser.sign(")") {
+            let name = parser.name()?
+            let Some(number) = number_of(name, self.columns.iter().map(fn(c) { c.name }).to_list()) else {
+                return damaged("the primary key has {name}, which is no column")
+            }
+            let collation = if parser.word("COLLATE") { Some(Collation.named(parser.name()?)?) } else { None }
+            self.key.push((number, collation))
+            if !parser.word("DESC") {
+                let _ = parser.word("ASC")
+            }
+            // A key can end with this.
+            let _ = parser.word("AUTOINCREMENT")
+            let _ = parser.sign(",")
+        }
+        if self.key.len() == 1 && same_name(self.columns[self.key[0].0].kind, "INTEGER") {
+            self.rowid_column = Some(self.key[0].0)
+        }
+    } else {
+        parser.advance()
+    }
+    while true {
+        match parser.peek() {
+            .Sign("," | ")") => { return Ok(nil) }
+            // The comma before the next one can be left out.
+            .Word("CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN") => { return Ok(nil) }
+            .Sign("(") => parser.skip_group()?,
+            .End => { return parser.wrong() }
+            _ => parser.advance(),
+        }
+    }
+}
+
+/// Which of the columns called `names` is `name`.
+fn number_of(name: Str, names: List<Str>) -> Option<Int> {
+    for (i, other) in names.iter().enumerate() {
+        if same_name(name, other) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The number of the column `name`.
+pub fn Table.column(self, name: Str) -> Option<Int> {
+    number_of(name, self.columns.iter().map(fn(c) { c.name }).to_list())
+}
+
+/// Whether `name` is another name of the rowid.
+pub fn Table.is_rowid(self, name: Str) -> Bool {
+    match lower(name) {
+        "rowid" | "oid" | "_rowid_" => self.has_rowid,
+        _ => false,
+    }
+}
+
+fn places_of(sql: Str) -> Result<List<(Str, Int)>, Str> {
+    let table = parse_table(sql, name: "t", root: 2)?
+    Ok(table.columns.iter().map(fn(c) { (c.name, c.place) }).to_list())
+}
+
+test "columns, and what is between them" {
+    let table = parse_table(
+        sql: "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, \"a b\" varchar ( 10 , 2 ) NOT NULL ON CONFLICT REPLACE " +
+            "DEFAULT 'x' COLLATE nocase, c CONSTRAINT q CHECK (c > (1)) REFERENCES u(x) ON DELETE SET DEFAULT DEFAULT -5, " +
+            "d REAL DEFAULT 2, UNIQUE (c, d), CONSTRAINT z FOREIGN KEY (c) REFERENCES u ON UPDATE SET NULL)",
+        name: "t",
+        root: 2,
+    )?
+    assert_eq(table.rowid_column, Some(0))
+    assert_eq(table.columns, [
+        Column { name: "id", affinity: .Integer, collation: .Binary, place: 0, default: .Null },
+        Column { name: "a b", affinity: .Text, collation: .NoCase, place: 1, default: .Text("x") },
+        Column { name: "c", affinity: .Blob, collation: .Binary, place: 2, default: .Integer(-5) },
+        Column { name: "d", affinity: .Real, collation: .Binary, place: 3, default: .Real(2.0) },
+    ])
+}
+
+test "which column is the rowid" {
+    for (columns, number) in [
+        ("a INTEGER PRIMARY KEY, b", Some(0)),
+        ("a INTEGER PRIMARY KEY DESC, b", None),
+        ("a INT PRIMARY KEY, b", None),
+        ("a INTEGER(5) PRIMARY KEY, b", None),
+        ("b, a INTEGER, PRIMARY KEY(a DESC)", Some(1)),
+        ("a INTEGER, b, PRIMARY KEY(a, b)", None),
+    ] {
+        assert_eq(parse_table("CREATE TABLE t({columns})", name: "t", root: 2)?.rowid_column, number)
+    }
+}
+
+test "tables without rowids have the primary key first" {
+    // The documents' examples: all of these are the same table.
+    for key in ["a,c", "a,c,a,c", "a,A,a,C", "a,a,a,a,c"] {
+        assert_eq(places_of("CREATE TABLE t(a,b,c,d,PRIMARY KEY({key})) WITHOUT ROWID, STRICT")?, [
+            ("a", 0), ("b", 2), ("c", 1), ("d", 3),
+        ])
+    }
+    assert_eq(places_of("CREATE TABLE t(a,b, PRIMARY KEY(b, b COLLATE nocase)) WITHOUT ROWID")?, [("a", 2), ("b", 0)])
+}
+
+test "values for rows from before a column" {
+    for (column, value) in [
+        ("a DEFAULT 5", Value.Integer(5)),
+        ("a DEFAULT +5", .Integer(5)),
+        ("a DEFAULT -1.5", .Real(-1.5)),
+        ("a DEFAULT -'x'", .Integer(0)),
+        ("a DEFAULT -NULL", .Null),
+        ("a DEFAULT -9223372036854775808", .Integer(LEAST)),
+        ("a DEFAULT (-(-9223372036854775808))", .Real(9223372036854775808.0)),
+        ("a DEFAULT true", .Integer(1)),
+        ("a DEFAULT FALSE", .Integer(0)),
+        ("a DEFAULT \"true\"", .Text("true")),
+        ("a DEFAULT word", .Text("word")),
+        ("a DEFAULT (CAST('7x' AS INT))", .Integer(7)),
+        ("a DEFAULT (CAST(x'ff' AS TEXT))", .Null),
+        ("a DEFAULT (-CAST(x'ff' AS TEXT))", .Null),
+        ("a DEFAULT (1 + 1)", .Null),
+        ("a DEFAULT (SELECT 1)", .Null),
+        ("a DEFAULT CURRENT_TIME", .Null),
+        ("a TEXT DEFAULT 99999999999999999999", .Text("99999999999999999999")),
+        ("a TEXT DEFAULT (-99999999999999999999)", .Text("-99999999999999999999")),
+        ("a TEXT DEFAULT 1.50", .Text("1.5")),
+    ] {
+        assert_eq((column, parse_table("CREATE TABLE t({column})", name: "t", root: 2)?.columns[0].default), (column, value))
+    }
+    assert(parse_table("CREATE TABLE t(a DEFAULT )", name: "t", root: 2) is Err(_), "there is no value")
+}

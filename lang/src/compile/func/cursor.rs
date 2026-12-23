@@ -120,7 +120,8 @@ impl FnGen {
             set_state(DONE),
         )?;
         c.cursor_state(state, base, &locals);
-        c.m.define_func(func, p.finish()?);
+        let body = p.finish(c)?;
+        c.m.define_func(func, body);
 
         // The cursor: the values its code starts with in their fields.
         self.emit(I::RefFunc(func));
@@ -209,6 +210,7 @@ impl FnGen {
                 *boxed,
             ),
             Binding::Iter(call) => Binding::Iter(self.move_call(c, p, call, moved)),
+            Binding::Constant(i) => Binding::Constant(i.clone()),
             Binding::Closure(f) => {
                 let value = take(self.local_type(f.value), From::Local(f.value));
                 let captured = f
@@ -242,6 +244,7 @@ impl FnGen {
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
+            list_of: None,
         };
         self.expand(c, call, consumer)?;
         self.close();
@@ -348,7 +351,7 @@ fn option_cases(
     let (Some(none), Some(some)) = (tag("None"), tag("Some")) else {
         return Err(format!("{option} is not an Option"));
     };
-    let Some((held, _)) = &cases[some].1 else {
+    let Some(CaseBody { ty: held, .. }) = &cases[some].1 else {
         return Err("Some holds nothing".into());
     };
     Ok((

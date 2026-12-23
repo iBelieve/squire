@@ -18,8 +18,8 @@
 //!   runs) is skipped, and each value it made is taken from the local
 //!   that kept it ([`FnGen::resumable`]); at the site, the call is made
 //!   again, rewinding the callee, until the place that suspended
-//!   (`yield_now`, `at_once`) sees mode 2, goes back to running, and
-//!   carries on.
+//!   (`yield_now`, `at_once`, the call of an async import) sees mode 2,
+//!   goes back to running, and carries on.
 //!
 //! Only code that can suspend pays: a function with no site is compiled as
 //! before, and a site-free piece of a function that can suspend runs as
@@ -41,7 +41,7 @@ const MAX_FRAME: usize = 10_000;
 
 /// The modes, as in `rt.wat`.
 const UNWINDING: i32 = 1;
-const REWINDING: i32 = 2;
+pub(super) const REWINDING: i32 = 2;
 
 /// The state of a function that can suspend, as it is compiled.
 pub(super) struct Susp {
@@ -118,12 +118,13 @@ impl FnGen {
         }
         match e {
             Expr::Nil
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Var(_)
+            | Expr::Case(_)
             | Expr::Fn(_) => false,
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().any(|i| self.has_sites(c, i)),
             Expr::Unary(_, x) | Expr::Await(x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
@@ -134,14 +135,14 @@ impl FnGen {
             | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
             }
             Expr::Method(receiver, _, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, receiver);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
@@ -152,10 +153,15 @@ impl FnGen {
                     | self.block_has_sites(c, then)
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
-            Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
+            Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
+                self.has_sites(c, cond) | self.block_has_sites(c, body)
+            }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
-            Expr::For(_, iter, body) => {
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                self.has_sites(c, iter) | self.has_sites(c, stream)
+            }
+            Expr::For(_, iter, body, _) => {
                 matches!(self.ty(c, iter), Ty::Iter(_, Eff::Suspends))
                     | self.has_sites(c, iter)
                     | self.block_has_sites(c, body)
@@ -164,12 +170,16 @@ impl FnGen {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
             }),
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
-            Expr::Match(subject, arms) => {
-                self.has_sites(c, subject) | arms.iter().any(|arm| self.has_sites(c, &arm.body))
+            Expr::Match(subject, arms, _) => {
+                self.has_sites(c, subject)
+                    | arms.iter().any(|arm| {
+                        let guard = arm.guard.as_ref().is_some_and(|guard| self.has_sites(c, guard));
+                        guard | self.has_sites(c, &arm.body)
+                    })
             }
         }
     }
@@ -180,9 +190,10 @@ impl FnGen {
 
     pub(super) fn stmt_has_sites(&mut self, c: &mut Compiler, kind: &StmtKind) -> bool {
         match kind {
-            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) | StmtKind::Expr(value) => {
-                self.has_sites(c, value)
-            }
+            StmtKind::Let(_, _, value, _)
+            | StmtKind::Unpack(_, value)
+            | StmtKind::Expr(value)
+            | StmtKind::Test(_, value) => self.has_sites(c, value),
             StmtKind::Assign(target, _, value) => {
                 self.has_sites(c, value)
                     | match target {
@@ -190,6 +201,9 @@ impl FnGen {
                         Target::Index(list, index) => self.has_sites(c, list) | self.has_sites(c, index),
                         Target::Field(object, _) => self.has_sites(c, object),
                     }
+            }
+            StmtKind::LetElse(_, value, otherwise) => {
+                self.has_sites(c, value) | self.block_has_sites(c, otherwise)
             }
             StmtKind::Return(Some(value)) => self.has_sites(c, value),
             StmtKind::Yield(value) => self.yield_sites() | self.has_sites(c, value),
@@ -200,7 +214,11 @@ impl FnGen {
     /// Whether a `yield` in the code being compiled runs a loop body that
     /// holds a site.
     fn yield_sites(&self) -> bool {
-        self.suspending.expansions.last().is_some_and(|(sites, _)| *sites)
+        // A Stream's writer waits there.
+        match self.suspending.expansions.last() {
+            Some((sites, _)) => *sites,
+            None => self.writer.is_some(),
+        }
     }
 
     /// Start compiling, in place, the code of an Iter's function for a
@@ -265,8 +283,9 @@ impl FnGen {
             return suspends(&self.concrete(ty));
         }
         let (name, first) = match e {
-            Expr::Call(callee, args, _) => match &**callee {
-                Expr::Var(name) => (name.clone(), args.first()),
+            Expr::Call(callee, args, _) => match &callee.node {
+                Expr::Var(name) => (name.clone(), args.given.first()),
+                Expr::Case(_) => return false,
                 callee => return suspends(&self.ty(c, callee)),
             },
             Expr::Method(receiver, name, _, chosen) => match &*chosen.borrow() {
@@ -276,7 +295,11 @@ impl FnGen {
             _ => return false,
         };
         match &*name {
-            "yield_now" => true,
+            "yield_now" | "__written" => true,
+            crate::module::HOST => match first.map(|a| &a.node) {
+                Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
+                _ => false,
+            },
             "at_once" => match first.map(|fs| self.ty(c, fs)) {
                 Some(Ty::List(f)) => suspends(&f),
                 _ => false,
@@ -399,11 +422,58 @@ impl FnGen {
         Ok(())
     }
 
+    /// `matching`, which goes to `next` unless arm `i` of a match fits, and
+    /// otherwise names what the arm has. As the function resumes, in the
+    /// arm that ran before (kept in the local `taken`), its names have
+    /// their values already: matching again would bring back what the arm
+    /// gave away.
+    pub(super) fn chosen(
+        &mut self,
+        c: &mut Compiler,
+        taken: u32,
+        i: usize,
+        next: u32,
+        matching: impl FnOnce(&mut FnGen, &mut Compiler) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.guarding() {
+            return matching(self, c);
+        }
+        self.emit(I::GlobalGet(rt::global::mode));
+        self.emit(I::I32Const(REWINDING));
+        self.emit(I::I32Eq);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(taken));
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::I32Ne);
+        self.br_if(next);
+        self.emit(I::Else);
+        matching(self, c)?;
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::LocalSet(taken));
+        self.close();
+        Ok(())
+    }
+
+    /// Go to `label` if the function resumes in the code there.
+    pub(super) fn resuming_in(&mut self, label: u32) {
+        if self.guarding() {
+            self.emit(I::GlobalGet(rt::global::mode));
+            self.emit(I::I32Const(REWINDING));
+            self.emit(I::I32Eq);
+            self.br_if(label);
+        }
+    }
+
     /// After the call `e`: if it can suspend, and did, unwind.
     pub(super) fn site(&mut self, c: &mut Compiler, e: &Expr) -> Result<(), String> {
         if !self.call_site(c, e) {
             return Ok(());
         }
+        self.suspended()
+    }
+
+    /// After code that may have suspended: if it did, unwind.
+    pub(super) fn suspended(&mut self) -> Result<(), String> {
         let Some(susp) = self.suspending.susp.as_mut() else {
             return Err("internal error: a call that can suspend, in a function that cannot".into());
         };
@@ -654,10 +724,10 @@ fn call_item(f: &mut FnGen, p: &Parts, fs: u32, i: u32) {
 /// `at_once` for functions that never suspend: call each in turn.
 fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
+    let item = c.val(item_ty);
     helper(
         c,
         "at_once in turn",
@@ -690,7 +760,7 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.emit(I::LocalGet(i));
             g.emit(I::I32Const(1));
             g.emit(I::I32Add);
@@ -715,11 +785,11 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// fails ends the rest (`dead`), and the caller fails with its error.
 fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
-    let run = run_task(c, f, &p, item)?;
+    let item = c.val(item_ty);
+    let run = run_task(c, f, &p, item_ty)?;
     let task = reference(rt::ty::task);
     let bytes = reference(rt::ty::bytes);
     helper(
@@ -824,7 +894,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.close();
             g.emit(I::LocalGet(parent));
             g.emit(I::Call(rt::func::switch_to));
@@ -871,7 +941,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// How the run loop runs (or resumes) a task `at_once` started, for
 /// functions of type `f`: call it, and if it is done, put its result in
 /// place.
-fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, String> {
+fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item_ty: &Ty) -> Result<u32, String> {
+    let item = c.val(item_ty);
     let index = c.helpers.get(&("run task", f.clone())).copied();
     if let Some(index) = index {
         return Ok(index);
@@ -881,6 +952,7 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
     c.helpers.insert(("run task", f.clone()), index);
     let task = reference(rt::ty::task);
     let mut g = FnGen::new(std::rc::Rc::new([]), vec![task], Ty::Nil, false);
+    g.name = format!("run task<{f}>");
     let (clo, value, results) = (
         g.local(reference(p.closure.0)),
         g.local(item),
@@ -923,10 +995,10 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
         field_index: TASK_INDEX,
     });
     g.emit(I::LocalGet(value));
-    g.emit(I::ArraySet(p.out.1));
+    g.array_set(p.out.1, item_ty);
     g.emit(I::LocalGet(0));
     g.emit(I::Call(rt::func::child_done));
-    c.m.define_func(index, g.finish()?);
+    g.define(c, index)?;
     Ok(index)
 }
 
@@ -937,6 +1009,7 @@ const TASK_F: u32 = 5;
 const TASK_LEFT: u32 = 7;
 const TASK_RESULTS: u32 = 8;
 const TASK_FAILED: u32 = 9;
+pub(super) const TASK_MEMORY: u32 = 12;
 
 /// Set the field `field` of the task in local `task` to what `value` pushes.
 fn set_field(g: &mut FnGen, task: u32, field: u32, value: impl FnOnce(&mut FnGen)) {

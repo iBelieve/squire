@@ -1,0 +1,28 @@
+// What the commands' files share for reading their arguments.
+
+/// The one argument in `args`, or the error `usage`.
+pub fn one(args: List<Str>, usage: Str) -> Result<Str, Str> {
+    if args.len() == 1 { Ok(args[0]) } else { Err(usage) }
+}
+
+/// The number `text` is, if it is one from 0 to the largest U32.
+pub fn number(text: Str) -> Option<U32> {
+    match text.parse_int() {
+        Ok(n) if n >= 0 && n <= 0xffff_ffff => Some(u32(n)),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+test "one takes exactly one argument" {
+    assert_eq(one(["a"], "usage"), Ok("a"))
+    assert_eq(one([], "usage"), Err("usage"))
+    assert_eq(one(["a", "b"], "usage"), Err("usage"))
+}
+
+test "a number fits a U32, and nothing else is one" {
+    assert_eq(number("7"), Some(u32(7)))
+    assert_eq(number("4294967295"), Some(u32(0xffff_ffff)))
+    for text in ["4294967296", "-1", "x", ""] {
+        assert_eq(number(text), None)
+    }
+}

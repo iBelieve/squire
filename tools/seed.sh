@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# The seed: the lexer and the parser (lang/parser), compiled. They are written
+# in Squire, so building the compiler takes compiled ones, which are checked
+# in (lang/parser/seed.wasm). A change to them does not need a new seed: the
+# compiler compiles them with the seed's (lang/src/front/host.rs). Make a new
+# one before their source uses something in the language that the seed cannot
+# read, or together with a change to how they write what they give
+# (lang/parser/wire.sq). One that is up to date also saves the compiler the
+# time to compile them each time it starts.
+#
+#   tools/seed.sh [COMMIT]   Make the seed with the compiler of COMMIT, one on
+#                            master (by default, the last one this branch has),
+#                            and record both in lang/parser/seed.txt.
+#   tools/seed.sh --verify   Make the checked-in seed again from what
+#                            seed.txt records, and compare: that nothing but
+#                            the source in this repository is in it.
+#
+# Each seed is made by a compiler with the seed before it, back to the last
+# compiler that was all Rust, which made the first one (then only a lexer, in
+# lang/lexer).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+parser=lang/parser
+seed=$parser/seed.wasm
+record=$parser/seed.txt
+
+tree="$(mktemp -d)"
+trap 'git worktree remove --force "$tree/compiler" 2>/dev/null || true; rm -rf "$tree"' EXIT
+
+# The SHA-256 of the files of the package in the folder $1, one after another,
+# as lang/src/front/host.rs has it.
+source_of() {
+    (export LC_ALL=C && cat "$1"/*.sq*) | openssl dgst -sha256 -r | cut -d' ' -f1
+}
+
+# Compile the package in the folder $1 to $3 with the compiler of commit $2.
+make_seed() {
+    git worktree add --quiet --detach "$tree/compiler" "$2"
+    cp lang/examples/seed.rs "$tree/compiler/lang/examples/seed.rs"
+    CARGO_TARGET_DIR="$root/target/seed" cargo run --quiet --release --all-features \
+        --manifest-path "$tree/compiler/lang/Cargo.toml" --example seed -- \
+        "$1" "$tree/compiler/wit" "$3"
+}
+
+if [[ "${1:-}" == --verify ]]; then
+    commit="$(sed -n 's/^commit //p' "$record")"
+    # The source it was made from is the parser in the commit on master that
+    # added it, or for a new seed, the parser as it is.
+    if git diff --quiet origin/master -- "$seed" "$record"; then
+        from="$(git log -1 --format=%H origin/master -- "$seed" "$record")"
+        git archive "$from" "$parser" | tar -x -C "$tree"
+    else
+        from="this tree"
+        mkdir -p "$tree/$parser"
+        cp "$parser"/*.sq* "$tree/$parser"
+    fi
+    [[ "$(source_of "$tree/$parser")" == "$(sed -n 's/^source //p' "$record")" ]] || {
+        echo "$seed was not made from the parser in $from: run tools/seed.sh" >&2
+        exit 1
+    }
+    make_seed "$tree/$parser" "$commit" "$tree/seed.wasm"
+    cmp "$tree/seed.wasm" "$seed" || {
+        echo "$seed is not what the compiler of $commit makes of the parser in $from" >&2
+        exit 1
+    }
+    echo "$seed is what the compiler of $commit makes of the parser in $from"
+    exit
+fi
+
+commit="$(git rev-parse --verify "${1:-$(git merge-base HEAD origin/master)}^{commit}")"
+make_seed "$root/$parser" "$commit" "$tree/seed.wasm"
+cp "$tree/seed.wasm" "$seed"
+printf 'commit %s\nsource %s\n' "$commit" "$(source_of "$parser")" >"$record"
+echo "made $seed with the compiler of $commit"

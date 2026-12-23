@@ -1,0 +1,18 @@
+use @/store/{keep, kept}
+use geometry/Point as Place
+
+provide Points {
+    /// A point, as others see it.
+    record Point { x: S32, y: S32 }
+
+    fn make(x: S32, y: S32) -> Point {
+        keep(Place.at(x: int(x), y: int(y)))
+        print("made {kept()}")
+        Point { x: x, y: y }
+    }
+
+    fn later(n: U32) -> U32 {
+        print("later {n + u32(kept().len())}")
+        n + u32(kept().len())
+    }
+}

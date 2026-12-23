@@ -14,10 +14,16 @@ wasm-encoder = { workspace = true, features = ["wasmparser"] }
 # A world's file, compiled: its imports are made in a last pass
 # (`src/compile/link.rs`).
 wasmparser = { workspace = true }
-# `wit`, for the host tools.
-wit-component = { workspace = true, optional = true }
-wit-parser = { workspace = true, optional = true }
-semver = { workspace = true, optional = true }
+
+# On a computer: WIT worlds (`src/wit.rs`), and the lexer and
+# the parser, which are a component (`src/front/host.rs`).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wit-component = { workspace = true }
+wit-parser = { workspace = true }
+semver = { workspace = true }
+squire-optional = { workspace = true }
+sha2 = { version = "0.11.3", default-features = false }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model"] }
 
 [build-dependencies]
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
@@ -28,16 +34,11 @@ wit-parser = { workspace = true }
 semver = { workspace = true }
 
 [dev-dependencies]
-wit-component = { workspace = true }
-wit-parser = { workspace = true }
-semver = { workspace = true }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 wasmparser = { workspace = true }
 
 [features]
-# The REPL component (`system/lang.wasm`). Off for the host tools, which
+# The REPL component (`services/language/lang.wasm`). Off for the host tools, which
 # only use the language.
 default = ["repl"]
 repl = ["dep:wit-bindgen"]
-# WIT worlds (`src/wit.rs`), for the host tools.
-wit = ["dep:wit-component", "dep:wit-parser", "dep:semver"]

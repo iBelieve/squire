@@ -1,0 +1,4 @@
+// The shell: the commands behind a prompt (main.sq).
+package: "squire:shell@0.1.0"
+
+library terminal { path: "../../lib/terminal" }

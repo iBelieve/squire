@@ -44,6 +44,7 @@ pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
             "(ref null $bytes)",
             "(i32.lt_s (call $str_cmp (local.get $x) (local.get $y)) (i32.const 0))",
         ),
+        ("32", "i32", "(i32.lt_u (local.get $x) (local.get $y))"),
     ]
     .iter()
     .map(|(name, val, less)| {
@@ -56,7 +57,9 @@ pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
     if !wat.contains(marker) {
         return Err("rt.wat has no @sorts marker".into());
     }
-    let wat = wat.replace(marker, &format!("{sorts}\n{marker}"));
+    let numbers = std::fs::read_to_string(rt_dir.join("rt_numbers.wat")).map_err(|e| e.to_string())?;
+    let numbers = numbers_wat(&numbers)?;
+    let wat = wat.replace(marker, &format!("{sorts}\n{numbers}\n{marker}"));
     let rt = wat::parse_str(&wat).map_err(|e| format!("rt.wat: {e}"))?;
     let linked = link(&rt, &fmt)?;
     wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
@@ -64,6 +67,97 @@ pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
         .map_err(|e| format!("the linked runtime does not validate: {e}"))?;
     std::fs::write(out_dir.join("rt.wasm"), &linked.module).map_err(|e| e.to_string())?;
     write_pieces(&linked, out_dir)
+}
+
+/// The functions `rt_numbers.wat` has the templates of.
+fn numbers_wat(template: &str) -> Result<String> {
+    let (head, rest) = template
+        .split_once("  ;; @copy\n")
+        .ok_or("rt_numbers.wat has no @copy")?;
+    let (copy, widen) = rest
+        .split_once("  ;; @widen\n")
+        .ok_or("rt_numbers.wat has no @widen")?;
+    let mut out = head.to_string();
+    for (name, size, load, store, get) in [
+        (
+            "16",
+            "2",
+            "i32.load16_u align=1",
+            "i32.store16 align=1",
+            "array.get_u",
+        ),
+        ("32", "4", "i32.load align=1", "i32.store align=1", "array.get"),
+        ("int", "8", "i64.load align=1", "i64.store align=1", "array.get"),
+        ("float", "8", "f64.load align=1", "f64.store align=1", "array.get"),
+    ] {
+        out += &copy
+            .replace("{NAME}", name)
+            .replace("{SIZE}", size)
+            .replace("{LOAD}", load)
+            .replace("{STORE}", store)
+            .replace("{GET}", get);
+    }
+    let array = |bits: u32| match bits {
+        8 => "$bytes",
+        16 => "$arr_16",
+        32 => "$arr_32",
+        _ => "$arr_int",
+    };
+    for sign in ["u", "s"] {
+        for (from, to) in [(8, 16), (8, 32), (8, 64), (16, 32), (16, 64), (32, 64)] {
+            // Each half of the vector widened, then each half of those.
+            let mut parts = vec!["(local.get $v)".to_string()];
+            let mut bits = from;
+            while bits < to {
+                let (small, big) = ((bits, 128 / bits), (bits * 2, 64 / bits));
+                parts = parts
+                    .iter()
+                    .flat_map(|part| {
+                        ["low", "high"].map(|half| {
+                            format!(
+                                "(i{}x{}.extend_{half}_i{}x{}_{sign} {part})",
+                                big.0, big.1, small.0, small.1
+                            )
+                        })
+                    })
+                    .collect();
+                bits *= 2;
+            }
+            let stores: Vec<String> = parts
+                .iter()
+                .enumerate()
+                .map(|(n, part)| {
+                    format!(
+                        "          (v128.store (type {}) offset={} align=1 (local.get $out) (i32.mul (local.get $i) (i32.const {})) {part})",
+                        array(to),
+                        n * 16,
+                        to / 8,
+                    )
+                })
+                .collect();
+            let packed = if from < 32 {
+                format!("_{sign}")
+            } else {
+                String::new()
+            };
+            let mut item = format!(
+                "(array.get{packed} {} (local.get $s) (local.get $i))",
+                array(from)
+            );
+            if to == 64 {
+                item = format!("(i64.extend_i32_{sign} {item})");
+            }
+            out += &widen
+                .replace("{NAME}", &format!("{sign}{from}_{to}"))
+                .replace("{FROM}", array(from))
+                .replace("{TO}", array(to))
+                .replace("{FROM_SIZE}", &(from / 8).to_string())
+                .replace("{EACH}", &(128 / from).to_string())
+                .replace("{STORES}", &stores.join("\n"))
+                .replace("{ITEM}", &item);
+        }
+    }
+    Ok(out)
 }
 
 /// Compile `fmt.rs` to a `wasm32` module with `rustc` alone.
@@ -103,6 +197,8 @@ struct Linked {
     module: Vec<u8>,
     /// Names of `rt.wat`'s things, by kind, with their linked indices.
     names: BTreeMap<&'static str, BTreeMap<String, u32>>,
+    /// Names of `rt.wat`'s struct fields: type, field, name.
+    fields: Vec<(u32, u32, String)>,
 }
 
 /// What each module brings, counted while linking.
@@ -220,6 +316,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut code = CodeSection::new();
     let mut data = DataSection::new();
     let mut names: BTreeMap<&'static str, BTreeMap<String, u32>> = BTreeMap::new();
+    let mut fields = Vec::new();
 
     // rt.wat: its imports resolve to fmt.rs, except the console's print.
     let mut wat_imports = Vec::new();
@@ -266,6 +363,16 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
                 if let KnownCustom::Name(reader) = c.as_known() {
                     for name in reader {
                         let (kind, map) = match name.map_err(err)? {
+                            Name::Field(map) => {
+                                for naming in map {
+                                    let naming = naming.map_err(err)?;
+                                    for field in naming.names {
+                                        let field = field.map_err(err)?;
+                                        fields.push((naming.index, field.index, field.name.to_string()));
+                                    }
+                                }
+                                continue;
+                            }
                             Name::Function(map) => ("func", map),
                             Name::Type(map) => ("ty", map),
                             Name::Tag(map) => ("tag", map),
@@ -351,6 +458,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     Ok(Linked {
         module: module.finish(),
         names,
+        fields,
     })
 }
 
@@ -398,6 +506,37 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
         }
         rs.push_str("}\n");
     }
+    // The runtime's names, for the name section of every program: rt.wat's
+    // functions, types and tags (fmt.rs's go unnamed).
+    rs.push_str("\n/// The runtime's names, by index, for the name section.\npub mod names {\n");
+    for (kind, konst) in [
+        ("func", "FUNCS"),
+        ("ty", "TYPES"),
+        ("tag", "TAGS"),
+        ("data", "DATAS"),
+    ] {
+        let mut by_index: Vec<(u32, &str)> = linked
+            .names
+            .get(kind)
+            .into_iter()
+            .flatten()
+            .map(|(name, index)| (*index, name.trim_start_matches('$')))
+            .collect();
+        by_index.sort();
+        by_index.dedup_by_key(|(index, _)| *index);
+        let _ = writeln!(rs, "    pub const {konst}: &[(u32, &str)] = &[");
+        for (index, name) in by_index {
+            let _ = writeln!(rs, "        ({index}, {:?}),", format!("rt.{name}"));
+        }
+        rs.push_str("    ];\n");
+    }
+    let mut fields = linked.fields.clone();
+    fields.sort();
+    rs.push_str("    pub const FIELDS: &[(u32, u32, &str)] = &[\n");
+    for (ty, field, name) in fields {
+        let _ = writeln!(rs, "        ({ty}, {field}, {name:?}),");
+    }
+    rs.push_str("    ];\n}\n");
     std::fs::write(out_dir.join("rt.rs"), rs).map_err(err)
 }
 

@@ -1,0 +1,492 @@
+// Where a file's blocks are on the disk: a tree of extents, each a run of
+// the file's blocks that are next to each other on the disk too. A node
+// starts with a header; a leaf's entries are extents, and any other node's
+// lead to the nodes below it. All entries are sorted by the file's block
+// they start at. The root is in the inode, the other nodes have a block
+// each.
+use @/blocks/Blocks
+use @/checksum/crc32c
+use disk/Disk
+
+/// A run of a file's blocks: where it starts on the disk, or None if it is
+/// all zeros, with nothing on the disk to read; and how many there are.
+pub record Run {
+    start: Option<Int>,
+    count: Int,
+}
+
+let MAGIC = u16(0xf30a)
+
+/// What a node starts with.
+record Header le {
+    magic: U16 at 0
+    /// How many entries follow, and how many levels there are below.
+    entries: U16 at 2
+    /// How many there is room for.
+    most: U16 at 4
+    depth: U16 at 6
+}
+
+/// An entry of a leaf: `length` blocks from the file's block `block` on.
+record Extent le {
+    block: U32 at 0
+    length: U16 at 4
+    start_high: U16 at 6
+    start_low: U32 at 8
+}
+
+/// An entry of any other node: the node for the file's blocks from `block`.
+record Branch le {
+    block: U32 at 0
+    node_low: U32 at 4
+    node_high: U16 at 8
+}
+
+/// The size of the header, and of each entry.
+let ENTRY = 12
+
+/// The deepest a tree gets.
+let MAX_DEPTH = 5
+
+/// An extent longer than this is one that was set aside but not written: it
+/// is this much shorter, and reads as zeros.
+let UNWRITTEN = 32768
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: a file's extents make no sense")
+}
+
+/// The run of a file's blocks from its block `block` on, of the file whose
+/// extents' root is `root`, and which has `end` blocks. The checksums of the
+/// nodes go on from `seed`.
+pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32, block: Int, end: Int) -> Result<Run, Str> {
+    var node = bytes(root)
+    var depth = check_node(node)?
+    // The first block after those the node is about.
+    var node_end = end
+    while depth > 0 {
+        let at = last_entry(node, block)
+        node_end = min(node_end, next_start(node, at))
+        if at == 0 {
+            return Ok(Run { start: None, count: node_end - block })
+        }
+        let branch = Branch.from_bytes(node, at)?
+        node = blocks.block(int(branch.node_low) | int(branch.node_high) << 32, .Extents { seed: seed })?
+        if check_node(node)? != depth - 1 {
+            return damaged()
+        }
+        depth -= 1
+    }
+
+    let at = last_entry(node, block)
+    let hole_end = min(node_end, next_start(node, at))
+    if at == 0 {
+        return Ok(Run { start: None, count: hole_end - block })
+    }
+    let extent = Extent.from_bytes(node, at)?
+    let length = int(extent.length)
+    let written = length <= UNWRITTEN
+    let count = if written { length } else { length - UNWRITTEN }
+    let skipped = block - int(extent.block)
+    if skipped >= count {
+        return Ok(Run { start: None, count: hole_end - block })
+    }
+    let start = int(extent.start_low) | int(extent.start_high) << 32
+    if !blocks.has(start, count) {
+        return damaged()
+    }
+    Ok(Run {
+        start: if written { Some(start + skipped) } else { None },
+        count: min(count - skipped, end - block),
+    })
+}
+
+/// Fail unless `node` is one whose entries fit in it: how many levels there
+/// are below it.
+fn check_node(node: Bytes) -> Result<Int, Str> {
+    let header = Header.from_bytes(node, 0)?
+    let end = (int(header.entries) + 1) * ENTRY
+    if header.magic != MAGIC || end > node.len() || int(header.depth) > MAX_DEPTH {
+        return damaged()
+    }
+    Ok(int(header.depth))
+}
+
+/// Where in `node`, which has a block, its checksum is: after all that it has
+/// room for. The size of a block leaves 4 bytes there, or more.
+fn sum_at(node: Bytes) -> Int {
+    (int(node.u16_le(4)) + 1) * ENTRY
+}
+
+/// Whether `node` has the checksum it should, which goes on from `seed`.
+pub fn is_sound_node(node: Bytes, seed: U32) -> Bool {
+    let at = sum_at(node)
+    at + 4 <= node.len() && node.u32_le(at) == crc32c(seed, node[0..at])
+}
+
+/// Where in `node` the last entry is that starts at the file's block `block`
+/// or before; 0 if they all start after it.
+fn last_entry(node: Bytes, block: Int) -> Int {
+    // Entry `low` starts at `block` or before (0 is the header, which stands
+    // for none), and entry `high` after it (or is past the last).
+    var low = 0
+    var high = int(node.u16_le(2)) + 1
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if int(node.u32_le(middle * ENTRY)) <= block {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    low * ENTRY
+}
+
+/// The file's block that the entry after the one at `at` starts at.
+fn next_start(node: Bytes, at: Int) -> Int {
+    if at / ENTRY < int(node.u16_le(2)) { int(node.u32_le(at + ENTRY)) } else { NO_BLOCK }
+}
+
+/// More than the number of any block of a file.
+let NO_BLOCK = 1 << 32
+
+/// A run of a file's blocks from its block `block` on: `count` blocks from
+/// the disk's block `start` on. One that is not `written` reads as zeros.
+pub record Piece {
+    block: Int,
+    start: Int,
+    count: Int,
+    written: Bool,
+}
+
+fn Piece.end(self) -> Int { self.block + self.count }
+
+/// The part of the piece from the file's block `from` to its block `to`,
+/// both in it or at its end.
+fn Piece.part(self, from: Int, to: Int) -> Piece {
+    Piece { block: from, start: self.start + from - self.block, count: to - from, ..self }
+}
+
+/// The most blocks an extent has, if they are written, and if not.
+fn most(written: Bool) -> Int {
+    if written { UNWRITTEN } else { UNWRITTEN - 1 }
+}
+
+/// The most pieces a file can be in: to be read, so that it can be cut or
+/// removed, and to be written.
+let MAX_READ = 1_000_000
+let MAX_PIECES = 80_000
+
+/// All of a file's extents, to change them.
+pub class Tree {
+    seed: U32,
+    /// In the order of the file's blocks.
+    var pieces: List<Piece>,
+    /// The blocks of the nodes below the root.
+    var nodes: List<Int>,
+}
+
+/// The tree with the root `root`, the checksums of whose nodes go on from
+/// `seed`.
+pub fn Tree.read<D: Disk>(blocks: Blocks<D>, root: Bytes, seed: U32) -> Result<Tree, Str> {
+    let tree = Tree { seed: seed, pieces: [], nodes: [] }
+    tree.gather(blocks, root, check_node(root)?)?
+    Ok(tree)
+}
+
+fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Result<Nil, Str> {
+    for i in 0..int(Header.from_bytes(node, 0)?.entries) {
+        let at = (i + 1) * ENTRY
+        if depth > 0 {
+            let branch = Branch.from_bytes(node, at)?
+            let number = int(branch.node_low) | int(branch.node_high) << 32
+            let below = blocks.block(number, .Extents { seed: self.seed })?
+            if check_node(below)? != depth - 1 || self.nodes.len() > MAX_PIECES {
+                return damaged()
+            }
+            self.nodes.push(number)
+            self.gather(blocks, below, depth - 1)?
+            continue
+        }
+        let extent = Extent.from_bytes(node, at)?
+        let length = int(extent.length)
+        let written = length <= UNWRITTEN
+        let piece = Piece {
+            block: int(extent.block),
+            start: int(extent.start_low) | int(extent.start_high) << 32,
+            count: if written { length } else { length - UNWRITTEN },
+            written: written,
+        }
+        if piece.count == 0 || piece.block < self.end() || !blocks.has(start: piece.start, count: piece.count) {
+            return damaged()
+        }
+        if self.pieces.len() >= MAX_READ {
+            return Err("a file is in more than {MAX_READ} pieces, which is too many to change it")
+        }
+        self.pieces.push(piece)
+    }
+    Ok(nil)
+}
+
+/// The file's block after its last piece.
+fn Tree.end(self) -> Int {
+    if self.pieces.len() == 0 { 0 } else { self.pieces[self.pieces.len() - 1].end() }
+}
+
+/// How many of the pieces start at the file's block `block` or before.
+fn Tree.up_to(self, block: Int) -> Int {
+    var low = 0
+    var high = self.pieces.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if self.pieces[middle].block <= block {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// The part of a piece from the file's block `block` on, and before its
+/// block `end`. Where there is none, its `start` is 0, and its `count` goes
+/// to the next one.
+pub fn Tree.find(self, block: Int, end: Int) -> Piece {
+    let next = self.up_to(block)
+    if next > 0 && self.pieces[next - 1].end() > block {
+        let piece = self.pieces[next - 1]
+        return piece.part(from: block, to: min(end, piece.end()))
+    }
+    let until = if next < self.pieces.len() { min(end, self.pieces[next].block) } else { end }
+    Piece { block: block, start: 0, count: until - block, written: false }
+}
+
+/// Where on the disk the file's block `block` would best be: after the one
+/// before it. None if the file has none before it.
+pub fn Tree.goal(self, block: Int) -> Option<Int> {
+    let next = self.up_to(block)
+    if next == 0 {
+        return None
+    }
+    let piece = self.pieces[next - 1]
+    Some(piece.start + block - piece.block)
+}
+
+/// Put `piece` in the tree, in place of what it had for those blocks.
+pub fn Tree.put(self, piece: Piece) -> Nil {
+    if piece.block >= self.end() {
+        self.add(piece)
+        return nil
+    }
+    let before = replace(self.pieces, [])
+    var waits = true
+    for old in before {
+        if old.block < piece.block {
+            self.add(old.part(from: old.block, to: min(old.end(), piece.block)))
+        }
+        if waits && old.end() > piece.block {
+            self.add(piece)
+            waits = false
+        }
+        if old.end() > piece.end() {
+            self.add(old.part(from: max(old.block, piece.end()), to: old.end()))
+        }
+    }
+}
+
+/// Add `piece`, which is after all others, as part of the last one if they
+/// are next to each other.
+fn Tree.add(self, piece: Piece) -> Nil {
+    let n = self.pieces.len()
+    if n > 0 {
+        let last = self.pieces[n - 1]
+        let joins = last.end() == piece.block && last.start + last.count == piece.start &&
+            last.written == piece.written && last.count + piece.count <= most(piece.written)
+        if joins {
+            self.pieces[n - 1] = Piece { count: last.count + piece.count, ..last }
+            return nil
+        }
+    }
+    self.pieces.push(piece)
+}
+
+/// Take out all from the file's block `end` on: gives what was there.
+pub fn Tree.cut(self, end: Int) -> List<Piece> {
+    var gone = []
+    for old in replace(self.pieces, []) {
+        if old.block < end {
+            self.pieces.push(old.part(from: old.block, to: min(old.end(), end)))
+        }
+        if old.end() > end {
+            gone.push(old.part(from: max(old.block, end), to: old.end()))
+        }
+    }
+    gone
+}
+
+/// How many blocks of the disk the file has, with those of the nodes.
+pub fn Tree.size(self) -> Int {
+    self.pieces.iter().map(fn(piece) { piece.count }).sum() + self.nodes.len()
+}
+
+/// The size of the root, which is in the inode.
+pub let ROOT_SIZE = 60
+
+fn per_node(size: Int) -> Int { size / ENTRY - 1 }
+
+/// How many blocks of `size` bytes the nodes below the root take.
+pub fn Tree.nodes_needed(self, size: Int) -> Int {
+    var needed = 0
+    var entries = self.pieces.len()
+    while entries > per_node(ROOT_SIZE) {
+        entries = (entries + per_node(size) - 1) / per_node(size)
+        needed += entries
+    }
+    needed
+}
+
+/// Write the nodes to `self.nodes`, of which there are as many as needed.
+/// Gives the root.
+pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
+    if self.pieces.len() > MAX_PIECES {
+        return Err("a file would be in more than {MAX_PIECES} pieces")
+    }
+    // The entries of a level, from the leaves up, as they are in a node.
+    var entries = bytes(self.pieces.len() * ENTRY)
+    for i in 0..self.pieces.len() {
+        let piece = self.pieces[i]
+        Extent {
+            block: u32(piece.block),
+            length: u16(if piece.written { piece.count } else { piece.count + UNWRITTEN }),
+            start_high: u16(piece.start >> 32),
+            start_low: u32(piece.start & 0xffff_ffff),
+        }.write_to(entries, i * ENTRY)
+    }
+    var depth = 0
+    var used = 0
+    let full = per_node(blocks.size) * ENTRY
+    while entries.len() > per_node(ROOT_SIZE) * ENTRY {
+        var above = bytes(0)
+        var at = 0
+        while at < entries.len() {
+            let part = entries[at..min(at + full, entries.len())]
+            let number = self.nodes[used]
+            used += 1
+            var made = node(part, depth, size: blocks.size)
+            if blocks.seed != None {
+                let sum = sum_at(made)
+                made.set_le(sum, crc32c(self.seed, made[0..sum]))
+            }
+            blocks.put(number, made)
+            above.push_bytes(Branch {
+                block: part.u32_le(0),
+                node_low: u32(number & 0xffff_ffff),
+                node_high: u16(number >> 32),
+            }.to_bytes())
+            // An entry has two bytes more than a Branch.
+            above.push_bytes(bytes(ENTRY - Branch.size()))
+            at += full
+        }
+        entries = above
+        depth += 1
+    }
+    Ok(node(entries, depth, size: ROOT_SIZE))
+}
+
+/// The node with `entries`, `depth` levels above the leaves.
+fn node(entries: Bytes, depth: Int, size: Int) -> Bytes {
+    var made = bytes(size)
+    Header {
+        magic: MAGIC,
+        entries: u16(entries.len() / ENTRY),
+        most: u16(per_node(size)),
+        depth: u16(depth),
+    }.write_to(made, 0)
+    made.set_bytes(ENTRY, entries)
+    made
+}
+
+/// The root of a tree with no extents.
+pub fn empty_root() -> Bytes { node(bytes(0), depth: 0, size: ROOT_SIZE) }
+
+/// For the tests: a disk of zeros.
+record Zeros { sectors: Int }
+
+impl Disk for Zeros {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.sectors) }
+    fn read(self, _sector: Int, count: Int) -> Result<Bytes, Str> { Ok(bytes(count * 512)) }
+}
+
+/// For the tests: a leaf of extents, each the file's block it starts at,
+/// its length as the disk has it, and where it is.
+pub fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
+    var node = bytes(60)
+    node.set_le(0, u16(MAGIC))
+    node.set_le(2, u16(extents.len()))
+    for (i, (block, length, start)) in extents.iter().enumerate() {
+        let at = (i + 1) * ENTRY
+        node.set_le(at, u32(block))
+        node.set_le(at + 4, u16(length))
+        node.set_le(at + 8, u32(start))
+    }
+    node
+}
+
+test "blocks are found in extents, and between them are holes" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    // Blocks 2 to 4, and 10 and 11, which were never written.
+    let root = leaf([(2, 3, 100), (10, UNWRITTEN + 2, 200)])
+    for (block, start, count) in [
+        (0, None, 2),
+        (2, Some(100), 3),
+        (4, Some(102), 1),
+        (5, None, 5),
+        (10, None, 2),
+        (11, None, 1),
+        (12, None, 8),
+    ] {
+        assert_eq(find_run(blocks, root, seed: 0, block, end: 20)?, Run { start: start, count: count })
+    }
+    // The file may end in the middle of an extent.
+    assert_eq(find_run(blocks, root, seed: 0, block: 2, end: 4)?.count, 2)
+    assert_eq(find_run(blocks, leaf([]), seed: 0, block: 0, end: 7)?, Run { start: None, count: 7 })
+}
+
+test "an extent past the end of the disk, or a node that is none, is damage" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    var crowded = leaf([])
+    crowded.set_le(2, u16(5))
+    var deep = leaf([])
+    deep.set_le(6, u16(MAX_DEPTH + 1))
+    for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
+        assert_eq(find_run(blocks, root, seed: 0, block: 0, end: 10), damaged())
+        assert(Tree.read(blocks, root, 0) is Err(_), "a tree was read")
+    }
+    // Extents that overlap, and a node whose next one is none.
+    var branch = leaf([(0, 100, 0)])
+    branch.set_le(6, u16(1))
+    for root in [leaf([(0, 5, 100), (4, 1, 200)]), leaf([(0, 0, 100)]), branch] {
+        assert(Tree.read(blocks, root, 0) is Err(_), "a tree was read")
+    }
+}
+
+test "a piece takes the place of what a file had there" {
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
+    // Blocks 0 to 9, not written yet, and 20 and 21.
+    let tree = Tree.read(blocks, leaf([(0, UNWRITTEN + 10, 100), (20, 2, 300)]), 0)?
+    tree.put(Piece { block: 3, start: 103, count: 2, written: true })
+    // One over the end of a piece, and one in a hole.
+    tree.put(Piece { block: 9, start: 400, count: 3, written: true })
+    tree.put(Piece { block: 15, start: 500, count: 1, written: true })
+    assert_eq(tree.pieces, [
+        Piece { block: 0, start: 100, count: 3, written: false },
+        Piece { block: 3, start: 103, count: 2, written: true },
+        Piece { block: 5, start: 105, count: 4, written: false },
+        Piece { block: 9, start: 400, count: 3, written: true },
+        Piece { block: 15, start: 500, count: 1, written: true },
+        Piece { block: 20, start: 300, count: 2, written: true },
+    ])
+    // Pieces next to each other become one.
+    tree.put(Piece { block: 22, start: 302, count: 1, written: true })
+    assert_eq(tree.pieces[5].count, 3)
+}

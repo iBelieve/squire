@@ -10,6 +10,12 @@ bytes([0x01, 0x02, 0x03, 0x04, 0x04, 0x03, 0x05, 0x06, 0x07, 0x08, 0x08, 0x07, 0
 6 48c4526c6c6f bytes([0x48, 0xc4, 0x52, 0x6c, 0x6c, 0x6f]) [bytes([0x48, 0xc4, 0x52, 0x6c, 0x6c, 0x6f])] bytes([0x48, 0xc4, 0x52, 0x6c, 0x6c, 0x6f])
 ports 4660 53 length 28 checksum abcd
 ---
+bytes([0x00, 0xff, 0x01, 0xff, 0x02, 0xff, 0x03, 0xff, 0x04, 0xff]) 10
+bytes([0x04, 0xff, 0x00, 0xff, 0x01]) bytes([0x00, 0xff, 0x01])
+Some("abababab")
+---
+error: push_bytes: lists and strings can hold at most 1048576 items
+---
 error: u16_be: 2 bytes at 2 are not within the 3 there are
 ---
 error: u32_le: 4 bytes at -1 are not within the 3 there are
@@ -41,3 +47,31 @@ error: push: lists and strings can hold at most 1048576 items
 error: Bytes can hold at most 1 MiB
 ---
 error: hex: lists and strings can hold at most 1048576 items
+---
+Some("012abc6789")
+Some("c6789c6789")
+error: set_bytes: 3 bytes at 8 are not within the 10 there are
+---
+error: set_bytes: 1 bytes at -1 are not within the 2 there are
+---
+818283848586878800 8182838485868788 8887868584838281
+818182838485868788 8182838485868788 8887868584838281
+8181828384fcfdfeff fcfdfeff fffefdfc feff fffe
+---
+error: u64_be: 8 bytes at 2 are not within the 9 there are
+---
+error: u16_le: 2 bytes at 9223372036854775807 are not within the 9 there are
+---
+error: u64_le: 8 bytes at -9223372036854775807 are not within the 0 there are
+---
+error: set_be: 4 bytes at -1 are not within the 9 there are
+---
+error: index 2 is out of range (the length is 2)
+---
+error: index -1 is out of range (the length is 2)
+---
+error: index -9223372036854775807 is out of range (the length is 2)
+---
+error: index 2 is out of range (the length is 2)
+---
+error: index -1 is out of range (the length is 2)

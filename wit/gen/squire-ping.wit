@@ -1,0 +1,24 @@
+// Generated from components/pong.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change components/pong.sq and run it again.
+package squire:ping@0.1.0;
+
+/// The pong service's interface. The `ping` app imports it and the `pong`
+/// component exports it, so ping can measure what a call from one component
+/// to another costs.
+interface pong {
+  /// A counter living in the pong component, so calls on a resource can
+  /// be measured too ("everything is a resource"). A class, so ping's
+  /// handle and pong's table share it.
+  resource counter {
+    constructor(start: u64);
+    /// Add `n` (wrapping around) and return the new total.
+    add: func(n: u64) -> u64;
+  }
+
+  /// Do nothing: the cost of a call and nothing else.
+  nop: func();
+
+  /// Return `s` unchanged: the cost of copying a string into the callee
+  /// and back out.
+  echo: func(s: string) -> string;
+}

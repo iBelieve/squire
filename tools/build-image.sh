@@ -3,15 +3,30 @@
 # components the composition graph names to WebAssembly (with the Squire
 # files among them compiled by tools/mkimage), build the TypeScript apps
 # into components (tools/js/build.mjs), then have
-# tools/mkimage precompile the compiler (to native code and to Pulley) and
-# the components in `precompiled` (to native code), and pack everything
-# into a tar archive the kernel gets as its initrd.
+# tools/mkimage precompile the compiler, init and the services to native
+# code, and pack everything into a tar
+# archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [out.img [PATH=FILE...]]
+#   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
+#
+# The image's services are wired here: tools/mkimage works out each link of
+# system/boot.graph, which init follows at boot, from system/init.sqd,
+# services/*/service.sqd and what the components import and export. That file
+# is checked in, so that a change shows every link it changes; the build
+# fails if it is out of date, and with --wire writes it again.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
-# adds a test graph that way). The default image is target/squire/boot.img.
+# adds a test graph that way), and those that start with `disk:`, such as
+# disk:user/note.txt=FILE, on the fresh disk (below). The default image is
+# target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
+#
+# SQUIRE_SSH_KEYS names a file of the public keys that may log in over SSH:
+# an ed25519 key's .pub file, or lines of them, as in an authorized_keys
+# file. Without it, the image serves no SSH. The server's own key is made the
+# first time, and kept in SQUIRE_SSH_HOST_KEY (default:
+# ~/.config/squire/ssh-host-key), so that clients see the same machine after
+# every build. The image holds that key: keep it to yourself.
 #
 # Next to it, it makes a fresh disk (out-fresh-disk.img, ext4 with Squire's store
 # on it; needs e2fsprogs) holding the components in disk_files, for the
@@ -29,35 +44,31 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     echo "could not find cargo's target directory" >&2
     exit 1
 }
+wire=(wire --check)
+if [[ "${1:-}" == --wire ]]; then
+    wire=(wire)
+    shift
+fi
 out="${1:-$target_dir/squire/boot.img}"
 shift || true
 mkdir -p "$(dirname "$out")"
 
 # The components that go into the image: crate name and path in the image.
+# A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
+# the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    init=system/init.wasm
-    ping=apps/ping.wasm
-    pong=services/pong.wasm
-    beat=apps/beat.wasm
-    pl011=drivers/pl011.wasm
-    virtio-rng=drivers/virtio-rng.wasm
-    virtio-net=drivers/virtio-net.wasm
-    netstack=services/netstack.wasm
-    egress=services/egress.wasm
-    fetch=apps/fetch.wasm
-    lang=system/lang.wasm
-    shell=system/shell.wasm
+    netstack=services/network/netstack.wasm
+    egress=services/network/egress.wasm
+    ssh=services/ssh/ssh.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=drivers/virtio-blk.wasm
-    store=system/store.wasm
     wasi-adapter=system/wasi.wasm
 )
 
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
 # module, and the WIT files of the world and the packages it uses.
 js_apps=(
-    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
-    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
 )
 
 # The components that carry a JavaScript engine (the TypeScript apps):
@@ -67,25 +78,6 @@ js_apps=(
 shared=(
     apps/ts-hello.wasm
     apps/ts-greet.wasm
-)
-
-# The components precompiled on the host, by their path in the image:
-# init and the services system/boot.graph starts, so that booting compiles
-# nothing on the device. Apps and everything else the device compiles, and
-# keeps on disk for the next boot. Native code takes room: these come to
-# about 17 MiB of the image.
-precompiled=(
-    system/init.wasm
-    drivers/virtio-blk.wasm
-    system/store.wasm
-    drivers/pl011.wasm
-    drivers/virtio-rng.wasm
-    system/lang.wasm
-    services/todo.wasm
-    drivers/virtio-net.wasm
-    services/netstack.wasm
-    services/egress.wasm
-    system/shell.wasm
 )
 
 # What a fresh disk holds: crate (or file in the repository) and place. A
@@ -98,7 +90,7 @@ disk_files=(
     lang/examples/fib.sq=user/fib.sq
 )
 
-wasm_crates=(-p squire-compiler)
+wasm_crates=(-p squire-compiler -p lang)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
 done
@@ -114,17 +106,43 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# Components written in Squire: mkimage checks each file against its WIT
+# The language, whose lexer and parser are written in Squire.
+lang="$target_dir/squire/lang.wasm"
+"$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
+files+=("services/language/lang.wasm=$lang")
+# Components written in Squire: mkimage checks each file (or package, a
+# folder of files) against its WIT
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
-    services/todo.wasm=components/todo.sq
+    system/init.wasm=system/init
+    services/todo/todo.wasm=components/todo.sq
+    services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/beat.wasm=apps/beat.sq
+    apps/ping.wasm=apps/ping.sq
+    apps/fetch.wasm=apps/fetch
+    apps/pong.wasm=components/pong.sq
+    services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
+    services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/store.wasm=system/store
+    services/terminal/drivers/pl011.wasm=drivers/pl011.sq
+    services/shell/shell.wasm=system/shell
+    services/terminal/terminal.wasm=system/terminal.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
+    "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
+# StarlingMonkey's componentizer, built from source the first time (and
+# again when tools/js/install-starling.sh pins a newer commit), unless
+# STARLING_COMPONENTIZE names one.
+if [[ -z "${STARLING_COMPONENTIZE:-}" ]]; then
+    tools/js/install-starling.sh >&2
+fi
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
 fi
@@ -136,17 +154,53 @@ for app in "${js_apps[@]}"; do
     files+=("$path=$js_out")
 done
 
-precompile=()
-for path in "${precompiled[@]}"; do
-    precompile+=(--precompile "$path")
+# Who may log in over SSH, and the server's own key (components/ssh).
+if [[ -n "${SQUIRE_SSH_KEYS:-}" ]]; then
+    grep -q '^ssh-ed25519 ' "$SQUIRE_SSH_KEYS" || {
+        echo "SQUIRE_SSH_KEYS: $SQUIRE_SSH_KEYS has no line with an ed25519 public key (ssh-keygen -t ed25519 makes one)" >&2
+        exit 1
+    }
+    host_key="${SQUIRE_SSH_HOST_KEY:-${XDG_CONFIG_HOME:-$HOME/.config}/squire/ssh-host-key}"
+    ssh_conf="${out%.img}-ssh.conf"
+    (
+        umask 077
+        if [[ ! -s "$host_key" ]]; then
+            mkdir -p "$(dirname "$host_key")"
+            openssl rand -hex 32 >"$host_key"
+        fi
+        rm -f "$ssh_conf"
+        {
+            echo "host-key $(<"$host_key")"
+            cat "$SQUIRE_SSH_KEYS"
+        } >"$ssh_conf"
+    )
+    files+=("system/ssh.conf=$ssh_conf")
+    # The image has the key too.
+    umask 077
+fi
+
+# Init and the components system/boot.graph starts are precompiled on the
+# host, so that booting compiles nothing on the device. Apps and everything
+# else the device compiles, and keeps on disk for the next boot. Native
+# code takes room: these come to about 17 MiB of the image.
+precompile=(--precompile system/init.wasm)
+disk=()
+for file in "$@"; do
+    if [[ "$file" == disk:* ]]; then
+        disk+=("${file#disk:}")
+    else
+        files+=("$file")
+    fi
 done
+while read -r path; do
+    precompile+=(--precompile "$path")
+done < <(sed -n 's/^component .* = //p' system/boot.graph)
 for path in "${shared[@]}"; do
     precompile+=(--share "$path")
 done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
-    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+    "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
-disk=()
 for file in "${disk_files[@]}"; do
     source="${file%%=*}"
     if [[ "$source" == */* ]]; then
@@ -155,5 +209,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

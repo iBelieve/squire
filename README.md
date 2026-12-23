@@ -1,6 +1,6 @@
 # Squire OS
 
-A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly components that connect to each other through typed interfaces. No processes. Capabilities and information-flow labels instead of ambient authority.
+A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly components that connect to each other through typed interfaces. There are no processes. A component can use only what it is linked to, so nothing has ambient authority.
 
 **North star:** a personal system that serves its user, not the companies whose apps run on it.
 
@@ -8,236 +8,104 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 - **Malleable:** the running system can be inspected and changed live, like a Lisp machine or Emacs.
 - **Agent-native:** AI agents are first-class users with scoped, auditable access.
 
-## Status
+This is a hobby project, built for fun and curiosity. It runs in QEMU today. Nothing about it is stable.
 
-**TypeScript** runs on Squire, on SpiderMonkey. An app is a TypeScript module that implements a WIT world and imports Squire's interfaces as ES modules, typed from the WIT; [`apps/ts-hello`](apps/ts-hello/main.ts) holds a resource of the pong service with `using` and awaits the timer, an async function of the component model:
+## How it works
 
-```ts
-import { print } from "squire:console/console@0.1";
-import { Counter } from "squire:ping/pong@0.1";
-import { waitFor } from "squire:clock/timer@0.1";
+Everything above the kernel is a WebAssembly component: drivers, services, the shell and apps. Each has typed imports and exports, described in [WIT](https://component-model.bytecodealliance.org/design/wit.html).
 
-export async function run(args: string[]): Promise<void> {
-    using counter = new Counter(40n);
-    await waitFor(50_000_000n);
-    print(`pong's counter is ${counter.add(2n)}`);
-}
-```
+At boot the kernel starts one component, **init**, which follows a graph ([`system/boot.graph`](system/boot.graph)) that lists every component to start and what each import is linked to. That graph is the boot configuration and the security policy in one. The build generates it from what each service says it provides and what the components import, and it is checked in, so a review shows every link that changes.
 
-[`tools/js/build.mjs`](tools/js/build.mjs) builds it into a component for the boot image: TypeScript declarations generated from the app's world, a strict `tsc` check against them (only erasable TypeScript syntax, and the app's exports must match the world's), type stripping, then componentizing with **StarlingMonkey** ([starlingmonkey-ng](https://github.com/bytecodealliance/starlingmonkey-ng), its next version, which speaks WASI 0.3 and the component model's async ABI), which runs the module's top level and snapshots the engine. StarlingMonkey has no releases yet, so [`tools/js/install-starling.sh`](tools/js/install-starling.sh) builds it from a pinned commit. Its runtime imports a little of WASI 0.3 (clocks, random, the environment, exit); the **WASI adapter** ([`components/wasi-adapter`](components/wasi-adapter), [`wit/wasi-adapter.wit`](wit/wasi-adapter.wit)) serves those from Squire's own capabilities, and the graph composes each app with an adapter of its own (`component ts-hello = compose ts-hello-app wasi`, [`system/tests/ts.graph`](system/tests/ts.graph)). Apps print with `squire:console` for now: WASI's standard streams hand the callee a stream to drain after the call, which a component can only do in an async function.
+Components run as native code. What boot needs is compiled when the image is built. Everything else is compiled on the device by a compiler that is itself a component: quickly at first (with Winch), then again in the background for speed (with Cranelift).
 
-A JavaScript engine is a big thing to compile on the device, so the device does not: every app carries the same engine and only its own snapshot differs, and `tools/mkimage build --share` ([`tools/mkimage/src/share.rs`](tools/mkimage/src/share.rs)) takes the engine out of each app into one core module, precompiled on the host, which the boot image holds once. Each app keeps its snapshot as a small restore module and imports the engine (`shared-module-sha256-x…`); the runtime links it from the boot image ([`crates/runtime/src/shared.rs`](crates/runtime/src/shared.rs)). A second app, [`apps/ts-greet`](apps/ts-greet/main.ts), proves the sharing:
+## What works today
 
-| QEMU release kernel | one engine per app (before) | shared engine |
-| --- | --- | --- |
-| app size (composed with its adapter) | 22 MB | 8.5 MB |
-| engine | compiled per app on the device | 74.5 MB of Cranelift's code, precompiled once, loaded at boot in 0.24 s |
-| compile an app on the device | 224 s with Winch, 1.1 GiB of compiler memory | 8.3-9.0 s with Cranelift, under 256 MiB |
-| load an app from the disk cache (second boot) | too big to keep | 2.3 s |
-| instantiate (from the snapshot) | 0.4 s, 17.5 MiB of memory | 22-111 ms, 17.5 MiB of memory |
-
-The kernel compiles a component only when something starts it (one that is only composed into others never is), so an app is compiled once, with its adapter. With the engine precompiled, the TypeScript apps fit in the memory everything else does: the compiler's 256 MiB and QEMU's 1 GiB. (Compiling an engine per app on the device needed 1.1 GiB of compiler memory and a 4 GiB machine.)
-
-A tiny shell and storage: Squire has a disk. A **virtio-blk driver** ([`drivers/virtio-blk`](drivers/virtio-blk)), an untrusted component on the kernel's virtqueues like the entropy driver, serves sectors ([`wit/block.wit`](wit/block.wit)) to the **store** ([`system/store`](system/store), on [`crates/store`](crates/store)), the one component that reads and writes the disk. The disk is **ext4** with a journal, so Linux and e2fsprogs can check it; on it the store keeps Squire's own layout under `/squire`, served as capability handles ([`wit/storage.wit`](wit/storage.wit)):
-
-- **Zones**: `system`, `user` and one per app, each a folder handle you get from `zones`. A handle can open what is below it and never what is above (no `..`, no absolute paths).
-- **Versioned files**: a file is a pointer to its versions; each version is an immutable blob named by its SHA-256, shared when two files hold the same bytes. Writing makes a new version, `revert` brings an old one back as the newest. Every file carries **labels** (`private`, `system`, `app:NAME`) in an extended attribute.
-- **Atomic changes**: ext4 writing comes from [ext4plus](https://crates.io/crates/ext4plus); the journal is Squire's own (JBD2's format, full data journaling), so each change (a write with its new blob, a rename, a removal) is on the disk whole or not at all after a crash.
-
-The judges are other people's code: after every change in the store's tests, `e2fsck -fn` must find the disk clean; and a **crash-replay** test logs every block write and flush of a long workload, cuts the log at every flush (and at random subsets of the writes in flight), lets e2fsck replay the journal and checks that the store opens to exactly the state after some finished change, never a half-made one (about 1,200 crash images). In CI, after QEMU powers off, e2fsck checks the disk the system wrote and Linux mounts it and reads a file's blob back by its hash.
-
-The **shell** now browses and edits storage (`ls`, `cd`, `cat`, `write`, `mkdir`, `rm`, `mv`, `versions`, `revert`), and **starts components from it** while the system runs: `run hello.wasm` compiles a component it reads from the disk, starts it and waits for it, `spawn` runs one in the background, `ps` lists instances and `stop` stops one (at its next timer tick). It does so through a new kernel capability, the **launcher** ([`wit/launch.wit`](wit/launch.wit)): what its holder starts gets only links its holder has (the shell gives the console, the clock and entropy), never a device.
-
-**Compiled code persists**: init's new graph step `keep-compiled store` has the kernel keep what it compiles in the store's compile cache, sealed with an HMAC key that `mkimage` puts in each boot image (only the kernel can read it), and checked when it loads it back. A second boot loads the drivers and the shell from the disk instead of compiling them (pl011 in 0.4 s instead of 0.7 s, the shell in 0.7 s instead of 3.5 s, as Cranelift's code rather than Winch's). Init, the block driver and the store start before the store, so they are still compiled every boot.
-
-`cargo run` boots with `target/squire/disk.img`, made on first use from the fresh disk `tools/build-image.sh` makes with `squire-mkimage disk` (which writes it with the store's own code); it keeps what you write from one boot to the next. Making disks needs e2fsprogs (`mke2fs`; `brew install e2fsprogs` on macOS).
-
-The **Squire language** has begun, as a REPL: type `squire` at the shell. Squire is statically typed with familiar syntax (braces, `let`, `fn`, closures, methods on any type with `fn Point.norm(self)`), and is meant to compile to WebAssembly GC; the design principles are in the planning doc's language section. This first step interprets it inside a component of its own ([`lang`](lang), [`wit/lang.wit`](wit/lang.wit)) that imports nothing, so code typed there can only compute. Every input is **type-checked before any of it runs**: named functions give their parameter types, everything else is inferred, and top-level functions can be generic. The standard library (`xs.iter().map(f).filter(g).sum()`, `s.chars().count()`, `s.find(t)`, `s.lines()`, `s.parse_int()`, `StrBuilder`, ...) is written in Squire ([`lang/src/prelude.sq`](lang/src/prelude.sq)). An `Iter` makes its items one at a time as a loop asks for them: a function whose result is `Iter<T>` `yield`s them, and the compiler turns a chain like `xs.iter().map(f).filter(g).sum()` into one loop, with no lists or calls in between. An `Iter` is used once, where it is made. A function making an `Iter` may `await` as it makes its items (rows from a database, say); a loop over such an Iter is written `for await row in rows() { ... }`. To take an Iter's items one at a time instead, `let c = it.cursor()` and then `c.next()` (`Some(item)`, then `None`); `a.zip(b)` uses one to pair two Iters' items. Strings are UTF-8, and each string method says what it counts: `s.byte_len()`, `s.byte_at(i)`, `s.byte_slice(i, j)` and `s.byte_find(t)` count bytes and take constant time (a slice copies only its part); `s.char_len()`, `s.char_at(i)`, `s.substring(i, j)` and `s.find(t)` count characters (`Char`s) and walk the string; `for c in s` goes through the characters.
+- **Kernel:** boots on aarch64, on QEMU's `virt` machine and the Raspberry Pi 4 (so far tested in emulation, and showing only its log), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
+- **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
+- **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
+- **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
+- **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
+- **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.
+- **TypeScript:** apps can be written in TypeScript, and share one JavaScript engine.
 
 ```
 sq> fn fib(n: Int) -> Int {
 ..>   if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 ..> }
-fib : fn(Int) -> Int
+fib : fn(Int) -> Int, pure
 sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 [89, 144, 233] : List<Int>
-sq> fib("x")
-type error: argument 1 of fib should be Int, not Str
 ```
 
-Data is typed too: records, enums, classes (any of them generic, like `record Pair<A, B> { first: A, second: B }`, with methods like `fn Pair<A, B>.swap(self) -> Pair<B, A>`; `record Map<K: Key, V>` asks every `Map`'s keys to have the trait `Key`, and its methods can count on that without saying so), tuples (`(Int, Str)`, taken apart with `let (q, r) = ...`, `for (k, v) in ...` or `match`), `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
+## Where it is going
 
-```
-sq> record Contact { name: Str, email: Option<Str> }
-record Contact
-sq> let book = [Contact { name: "Ada", email: Some("ada@example.com") }, Contact { name: "Alan", email: None }]
-book : List<Contact>
-sq> book.iter().map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" } }).to_list()
-["ada@example.com", "Alan has none"] : List<Str>
-```
-
-Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR` and `:reset` are REPL commands; `:quit` goes back to the shell.
-
-A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as static functions of a type per interface (`Console.print(...)`); an imported interface is not a value. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
-
-```
-world squire:todo/service
-
-var items: List<Item> = []
-
-fn add(text: Str) -> Result<Item, Str> {
-    if text.len() == 0 {
-        return Err("say what to do: todo add TEXT")
-    }
-    let item = Item { id: u32(items.len() + 1), text: text, done: false }
-    items.push(item)
-    Console.print("added item {item.id}")
-    Ok(item)
-}
-```
-
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
-
-The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
-
-- **virtio-net** ([`drivers/virtio-net`](drivers/virtio-net)) drives the network card through kernel-owned virtqueues, like the entropy driver, and serves Ethernet frames (`squire:net/link`).
-- **netstack** ([`components/netstack`](components/netstack)) is TCP/IP ([smoltcp](https://github.com/smoltcp-rs/smoltcp)) on those frames, with an address from DHCP, and serves TCP connections and UDP sockets (`squire:net/sockets`). No call holds it for more than a 50 ms slice, so its callers take turns.
-- **egress** ([`components/egress`](components/egress)) is the one way out (`squire:net/egress`): a client asks for a TLS connection to a host by name, and egress checks the name against the client's **grants** before it even looks it up (a name that is not granted never leaves the machine, not even as a DNS query), looks it up, connects, and does TLS 1.3 with rustls and a pure-Rust crypto provider, checking the certificate against Mozilla's roots at the time the real-time clock says. Clients never see an address, a socket or a byte in the clear. Each client gets an egress instance of its own, configured by the graph: `run shell-egress allow example.com *.example.com`. The taint and grants milestone plugs into the same check.
-
-The shell's new `fetch https://example.com/` goes out that way. `tools/qemu-test.sh` tests it all without the internet: a second network card, a DNS and an HTTPS server on the host, and a root certificate made for the run (`system/tests/net.graph`).
-
-Tiered compiles: components run as **native code**, compiled on the device by **Winch** first and by **Cranelift** in the background. Winch, Wasmtime's single-pass compiler, compiles about 3 to 4 times faster than Cranelift, so components start soon; once an instance of a component starts and the compiler has been idle for half a second, a second compiler instance recompiles it with Cranelift and swaps the result into the compile cache, so everything that starts afterwards (a new instance, an instance restarting after a trap) runs the faster code. Running instances keep their code: Wasmtime cannot swap code under them. Winch's code raises traps by faulting (an undefined instruction where the trap is), so the kernel's exception handler hands faults in WebAssembly code to Wasmtime's trap handler. Loading Winch's code without a compiler built in takes a small Wasmtime patch, so Squire builds Wasmtime from its fork, [iBelieve/wasmtime](https://github.com/iBelieve/wasmtime) (branch `squire_patched`: a Wasmtime release plus Squire's patches, one commit each). `code=optimized` (Cranelift only) and `code=pulley` (the interpreter, as before) are there to compare:
-
-| QEMU, release kernel | `code=tiered` (Winch first) | `code=optimized` (Cranelift) | `code=pulley` |
-| --- | --- | --- | --- |
-| compile init (48 KB) | 1.5 s | 4.1 s | 2.8 s |
-| compile hello (21 KB) | 0.3 s | 1.3 s | 0.8 s |
-| call in one component | 91 ns | 59 ns | 765 ns |
-| fused call to pong.nop | 0.12 µs | 0.09 µs | 2.5 µs |
-
-Calls over fused links are nearly as fast in Winch's code as in Cranelift's because of a second patch in Squire's Wasmtime fork: Winch now handles the fused adapter's task bookkeeping inline, as Cranelift does, rather than calling the host on every call (5.7 µs before).
-
-The virtio foundation: safe DMA for driver components. Every device after the UART (disk, network, display, input, entropy) is a virtio device that reads and writes memory by physical address, and QEMU's `virt` machine has no IOMMU to fence it in. So the **kernel owns the rings**, and drivers stay untrusted ([`wit/virtio.wit`](wit/virtio.wit), [`crates/virtio`](crates/virtio)):
-
-- A **DMA buffer** is physically contiguous memory from the kernel. A driver reads and writes its bytes by handle, and never learns its address.
-- A **virtqueue**'s descriptor table and rings are the kernel's. A driver submits a chain of buffer handles; the kernel checks the chain, writes the real addresses into the descriptors and notifies the device. The handles move into the call, so the driver cannot touch, free or resubmit a buffer while the device has it; it gets the buffers back, with what the device wrote, when the device is done (`wait` is an async wait on the device's interrupt).
-- The kernel drives the **virtio-mmio transport** itself: reset, feature negotiation (the driver picks the device's own feature bits, the kernel the transport's, so no indirect descriptors), queue setup. When a driver traps or goes away, the kernel **resets the device before it frees** any buffer the device still had.
-- Devices come from the device tree's `virtio,mmio` nodes, named by type (`virtio-rng`, `virtio-rng-2`), and the graph hands one to a driver like the UART: `device <- kernel virtio-rng`. Only device types whose requests carry no addresses of their own are handed out (not a GPU or a balloon, yet). Each driver gets at most 1 MiB of buffers.
-
-The first virtio driver is **virtio-rng** ([`drivers/virtio-rng`](drivers/virtio-rng)), which serves `squire:random/entropy` ([`wit/random.wit`](wit/random.wit)); the shell's new `random` command reads from it:
-
-```
-component virtio-rng = drivers/virtio-rng.wasm
-instance rng = virtio-rng restart
-    console <- kernel
-    device <- kernel virtio-rng
-```
-
-The QEMU test also runs a driver that misbehaves on purpose ([`system/tests/rogue-driver`](system/tests/rogue-driver), on a second entropy device): it asks for the kernel's feature bits, allocates past its budget, has the device write 4096 bytes into a 16-byte buffer, reads a buffer through a handle it already gave the device, and traps with a buffer in flight. Each is refused or trapped, the device is reset under the buffer it had, and after three restarts the driver still reads entropy. The queue and transport code is unit tested against a simulated device that only touches memory the kernel allocated, under Miri too. An SMMUv3 can come later behind the same interface, for real hardware.
-
-Milestone 7: compile once, compile fast. The compiler component now runs as **native aarch64 code** instead of Pulley bytecode: the boot image carries it precompiled both ways, and the kernel makes the pages of its code read-only and executable (and plain data again when it is unloaded). Native code needs nothing else from the kernel: with signals-based traps off, it checks bounds and raises traps by calling into Wasmtime, as Pulley does. What it compiles is still Pulley bytecode. Every component it compiles goes into a **compile cache** for the rest of the boot ([`crates/runtime/src/cache.rs`](crates/runtime/src/cache.rs)), keyed by a SHA-256 of the component and of the Wasmtime version and engine configuration, so the same component is compiled once. The QEMU test composes `ping` with `pong` twice and checks the second comes from the cache.
-
-| init (48 KB) compiled with | Pulley compiler | native compiler |
-| --- | --- | --- |
-| host (`squire-mkimage run`, x86_64) | 2.2 s | 0.13 s |
-| QEMU (release kernel, TCG on x86_64) | 53.6 s | 3.2 s |
-
-`compiler=pulley` on the kernel command line (or `squire-mkimage run --compiler pulley`) brings back the Pulley compiler to compare. The compiler is still the one thing compiled on the host; since the storage milestone the cache persists across boots.
-
-Milestone 8, built before 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011`](drivers/pl011)) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell)) through the driver, over a kernel link to `squire:serial/port` ([`wit/serial.wit`](wit/serial.wit)). The composition graph ([`system/boot.graph`](system/boot.graph)) is now just that:
-
-```
-component pl011 = drivers/pl011.wasm
-instance serial = pl011 restart
-    console <- kernel
-    device <- kernel uart
-
-component shell = system/shell.wasm
-instance shell = shell
-    console <- kernel
-    port <- serial
-spawn shell
-```
-
-Typing Ctrl-\ makes the driver trap on purpose. The planning doc's crash decision is now built: the instance is gone, the call in progress fails, and its supervisor decides on a restart. The shell's `read` returns `result<list<u8>, string>`, so the shell gets an error rather than trapping too; `restart` in the graph has the kernel start a fresh driver in its place (at most 5 times a minute), and the shell carries on with it. The QEMU test types commands, crashes the driver and checks the shell still answers.
-
-Milestone 6: async and scheduling. Everything runs as a task on the kernel's scheduler ([`crates/sched`](crates/sched)): init, each instance it spawns, and the kernel's own bookkeeping. Every call into WebAssembly is async (Wasmtime's `call_async`), and a guest gives the CPU back in two ways: when it waits, and when the timer interrupt advances Wasmtime's epoch, 100 times a second. So a component that loops forever without calling anything still shares the CPU. The composition graph can `spawn` an instance's `run` in a task of its own:
-
-```
-component spinner = apps/spinner.wasm
-instance spinner-1 = spinner
-    console <- kernel
-    clock <- kernel
-instance spinner-2 = spinner
-    console <- kernel
-    clock <- kernel
-spawn spinner-1
-spawn spinner-2
-```
-
-Both spinners count in a loop that never ends and never waits, and both keep printing their progress, as does everything else (the QEMU test checks it). The kernel is also an async host for the component model, the ABI that WASI 0.3 is built on: apps export `run` as an `async func`, and the kernel's timer (`squire:clock/timer`, [`wit/clock.wit`](wit/clock.wit)) is one. `beat` ([`apps/beat`](apps/beat)) waits on it twice at once, a tick every 300 ms and a tock every 500 ms, so they interleave inside one component.
-
-Milestone 5 made init ([`system/init`](system/init)) the one component the kernel starts, with an interface no other component gets ([`wit/init.wit`](wit/init.wit)): compile a component, compose components, start an instance with each import linked to the kernel or to another instance, and run or spawn it. Init follows the **composition graph** (the demos are in [`system/demos.graph`](system/demos.graph)), which is the boot configuration and the security policy in one: a component can use exactly what its links give it, and a component with an import left unlinked does not start. Take out hello's console link and hello cannot log (`system/tests/no-console.graph`, which the QEMU test checks).
-
-The graph also wires `ping` to `pong` both ways from milestone 4: over **kernel links** to one shared `pong` instance (each component in its own Wasmtime store, the kernel forwarding every call, [`crates/link`](crates/link)), and composed with `pong` into one component on the device (**fused links**, no kernel code between them). Under QEMU (Pulley interpreter, release build) a call that does nothing costs about 2.6 µs over a fused link and 27 to 37 µs over a kernel link, against 0.8 to 1.2 µs for a call inside one component. Before milestone 6 it was 1.3 and 4.9 µs: Wasmtime's component-model concurrency, which the async host needs, keeps track of a task for every call between components, and the kernel link now waits its turn for the callee and calls it on a fiber of its own.
-
-Milestones 1 (boot on aarch64 in QEMU's `virt` machine), 2 (Wasmtime compiling on the device), 3 (apps as components in the `squire:console` world, [`wit/console.wit`](wit/console.wit)) and 4 (two components talking) are done too.
-
-This is a hobby project, built for fun and curiosity.
+- **Privacy that follows the data:** labels that stay with data as it moves between components, and grants from the user that let it leave for a particular place.
+- **A graphical system:** GPU and input drivers, a compositor, and apps with windows.
+- **Live change:** services you can open, edit and update while the system runs.
+- **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
+- **More of Squire in Squire:** the remaining Rust components, and in time the language's own compiler.
+- **Real hardware:** a Raspberry Pi 4 you can use, with a keyboard and a display.
 
 ## Getting started
 
-You need [rustup](https://rustup.rs), QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`) and e2fsprogs (`brew install e2fsprogs`; most Linux systems have it). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`). The TypeScript apps need [Node.js](https://nodejs.org) and StarlingMonkey's componentizer: run `tools/js/install-starling.sh` once (it builds it from source, about 6 minutes).
+You need:
+
+- [rustup](https://rustup.rs), which installs the right toolchain from `rust-toolchain.toml`
+- QEMU (`brew install qemu` or `apt install qemu-system-arm`)
+- e2fsprogs, for making disks (`brew install e2fsprogs`; most Linux systems have it)
+- [Node.js](https://nodejs.org), for the TypeScript apps
+
+The first build also builds the JavaScript engine from source, which takes several minutes.
 
 ```sh
 cd kernel
-cargo run --release       # build the kernel and boot image, boot in QEMU to the shell; quit with Ctrl-A X
-SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run --release   # the demos too
+cargo run --release       # build everything and boot to the shell; quit with shutdown, or Ctrl-A X
 ```
+
+Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
+
+To log in over SSH, name your ed25519 public key when you build:
 
 ```sh
-tools/check.sh            # everything CI runs: fmt, clippy, unit tests, Miri, cargo-deny, ShellCheck, QEMU boot test
-tools/qemu-test.sh        # just the QEMU end-to-end boot test
-tools/build-image.sh      # just the boot image (target/squire/boot.img) and a fresh disk
+cd kernel
+SQUIRE_SSH_KEYS=~/.ssh/id_ed25519.pub SQUIRE_SSH_PORT=2222 cargo run --release
+ssh -p 2222 localhost             # the shell, from another terminal
+ssh -p 2222 localhost ls          # or one command
+scp -P 2222 app.wasm localhost:apps/    # copy a file to it, or from it
 ```
 
-See [kernel/README.md](kernel/README.md) for more.
+Whoever has that key can do all that the shell can. There are no passwords, any user name will do, and an image built without a key serves no SSH. The image holds the server's own secret key, so do not share it. `tools/make-pi-card.sh` takes `SQUIRE_SSH_KEYS` too.
 
-## How a program gets to run
+To work on Squire code from the host:
 
-On the host, once per build:
+```sh
+cargo run -p squire-cli -- check app.sq            # type-check a file or package
+cargo run -p squire-cli -- test apps components    # run the `test` blocks in files, packages or folders
+```
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/ping`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds. The TypeScript apps (`apps/ts-hello`, `apps/ts-greet`) are checked and componentized with StarlingMonkey by `tools/js/build.mjs`, and `mkimage` takes their shared JavaScript engine out of them into one module, precompiled once.
-2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file (`components/todo.sq`, and the apps written in Squire, `apps/hello.sq` and `apps/spinner.sq`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
+To try the language in a browser, see [`web/`](web).
 
-On the device, every boot:
+To check a change:
 
-1. QEMU loads the kernel and hands it `boot.img` as an initrd.
-2. The kernel loads the precompiled compiler component into Wasmtime, in an engine of its own for native code, with its code pages made executable.
-3. The compiler compiles init to native code with Winch, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
-4. Init follows the graph: it has the kernel compile each component it starts (each once, when it first starts, so a component only composed into others is never compiled by itself: the kernel keeps what it compiled in a cache for the rest of the boot; what starts is compiled again with Cranelift in the background), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the block driver, linked to the virtio disk, and the store, linked to it, which from then on keeps what the kernel compiles (and finds what it compiled in an earlier boot); then the serial driver, linked to the UART, the entropy driver, linked to a virtio entropy device, the Squire language's REPL, linked to nothing, the to-do service written in Squire, linked to the console, the network, and the shell, linked to them and to the launcher, spawned to run forever.
-5. Typing raises the UART's interrupt. The kernel masks it and raises a signal that the scheduler sees on its next pass; it wakes the driver, which was waiting for it inside the shell's `read`. The driver reads the bytes and returns them to the shell, which echoes them through the driver's `write`.
-6. `random` in the shell calls the entropy driver, which hands a buffer to its device's queue and waits. The kernel writes the buffer's address into the ring and notifies the device; the device fills the buffer and raises its interrupt, and the kernel gives the buffer back to the driver, which copies the bytes out for the shell.
-
-With `system/demos.graph`, `hello` greets its arguments, `ping` calls `pong` over both kinds of link and times them, two `spinner`s run forever in tasks of their own, and `beat` waits on two timers at once.
-
-The kernel and `squire-mkimage run` (the same on a host, for debugging) share this code: [`crates/runtime`](crates/runtime).
-
-Only the compiler is compiled on the host, because the device needs a compiler to start with. Everything else is compiled by the device itself. All three Wasmtime users (mkimage, the compiler component and the kernel) share one engine configuration (`crates/engine`) and one pinned Wasmtime version.
+```sh
+tools/check.sh                # everything CI runs
+tools/qemu-test.sh            # just the end-to-end test in QEMU
+tools/build-image.sh --wire   # build the boot image, updating system/boot.graph after a change to a service
+```
 
 ## Repository layout
 
-Squire is a monorepo: the kernel, the system components, the shell, built-in apps and, later, the Squire language all live here. One Cargo workspace; each crate builds for its own target.
-
 ```
-kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, the shell, init, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
-components/  Base components: on-device compiler, pong, the network stack and egress, the to-do service in Squire, the WASI adapter (today); console (planned)
-drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
-crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
-system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
-apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
-lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
-tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts
-docs/        Design notes (planned)
+kernel/      The kernel, for aarch64
+crates/      Rust libraries shared by the kernel, components and tools
+wit/         Interfaces between components
+system/      Init, the shell, the store, the boot graph and the end-to-end tests' components
+services/    What each service provides
+components/  Services and other base components, including the on-device compiler
+drivers/     Drivers, in Squire
+apps/        Built-in apps, in Squire and TypeScript
+lib/         Squire libraries
+lang/        The Squire language: checker, interpreter, compiler and REPL
+web/         The REPL in a browser
+tools/       The boot image builder, the `squire` command line tool, and test scripts
 ```

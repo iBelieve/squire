@@ -1,0 +1,14 @@
+package squire:lifecycle@0.1.0;
+
+/// What a component does as it starts. The kernel calls `start` when an
+/// instance of a component that exports this starts, and again for each
+/// fresh instance that restarts in its place, before anything can call
+/// it: a driver sets up its device then, not on the first call. An error
+/// (or a trap) fails the instance: `instance.start` reports the error, or
+/// a restart gives up, so a component that cannot set itself up is not
+/// restarted again and again. Every Squire component squire-mkimage builds
+/// (a file with a `world`, `use` or `package` line) exports it: its
+/// top-level code runs in `start`.
+interface lifecycle {
+  start: func() -> result<_, string>;
+}

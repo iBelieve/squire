@@ -48,3 +48,23 @@ other
 back
 other 2
 slow done
+---
+one 97 [97, 98, 99]
+two 120 [120, 121]
+one 98 [97, 98, 99]
+two 121 [120, 121]
+one 99 [97, 98, 99]
+one 100 [100]
+2
+---
+closing z1
+closing x1
+closing z2
+closing x2
+back y1
+back y2
+closing y1
+closing y2
+---
+7 big 1.5 0.5
+done small

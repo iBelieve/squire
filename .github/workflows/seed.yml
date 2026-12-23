@@ -1,0 +1,28 @@
+name: Seed
+
+# Makes the compiled parser the compiler is built with (lang/parser/seed.wasm)
+# again from its source, with the compiler it records: every night, and in a
+# pull request that changes it.
+on:
+  schedule:
+    - cron: "17 8 * * *"
+  pull_request:
+    paths:
+      - lang/parser/seed.*
+      - lang/examples/seed.rs
+      - tools/seed.sh
+      - .github/workflows/seed.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: seed from source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: tools/seed.sh --verify

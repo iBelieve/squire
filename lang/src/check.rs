@@ -21,29 +21,56 @@
 //! name, and every trait method takes `self`. A trait changes only with
 //! its impls and the code that uses it, like a type.
 //!
+//! `Eq`, `Hash` and `Ord` are built in, and no impl gives them: a type has
+//! them by what it is made of ([`crate::auto_traits`]).
+//!
 //! Records and enums are shaped like WIT's types, so they can cross a
 //! component boundary as they are: a record is a WIT record, and an enum
 //! is a WIT `enum` if no case holds a value, or a WIT `variant` if some do
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
-    TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Expr, Fields, FieldsPattern, Filled, FnDef,
+    Form, Holds, ImplDef, LOOP_STREAM, MAX_RESOURCE_PARAMS, Maker, Owns, Pattern, Piece, Pos, RangePattern,
+    Stmt, StmtKind, Target, TraitDef, TypeArgs, TypeBody, TypeDef, TypeExpr, UnOp, asks_about, over_stream,
+    same_constants,
 };
+use crate::auto_traits::Auto;
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
+use crate::package::own_name;
+use crate::parser::case_shown;
+use crate::purity::Defs;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Why a program does not type-check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeError {
     pub line: u32,
+    /// The column, in characters, from 1.
+    pub col: u32,
     pub message: String,
+}
+
+impl TypeError {
+    pub fn new(pos: Pos, message: String) -> TypeError {
+        TypeError {
+            line: pos.line,
+            col: pos.col,
+            message,
+        }
+    }
+
+    /// Where it is.
+    pub fn at(&self) -> Pos {
+        Pos::new(self.line, self.col)
+    }
 }
 
 impl fmt::Display for TypeError {
@@ -78,6 +105,55 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a function, its parameters as a call sees them.
+    pub slots: Slots,
+    /// For a generic function, what its code does if each type parameter
+    /// stands for a resource.
+    pub moves: Rc<[Moves]>,
+    /// For a function, the parameter whose Bytes it changes, if any.
+    pub changes: Option<usize>,
+    /// Whether its type's byte layout gives it.
+    pub layout: bool,
+    /// For a function, the interfaces that have to be there to call it:
+    /// `requires Clock`.
+    pub requires: Rc<[Rc<str>]>,
+}
+
+/// What a call can say about a function's arguments: a slot for each of its
+/// parameters but `self`. None for a function value, whose parameters have
+/// no names.
+pub type Slots = Option<Rc<[Slot]>>;
+
+/// A parameter, as a call sees it.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub name: Rc<str>,
+    /// The one beside it that it could be swapped with ([`FnDef::twin`]):
+    /// then a call has to name it.
+    pub twin: Option<Rc<str>>,
+    /// What it is if a call leaves it out, if one can: a constant.
+    pub default: Option<Rc<At<Expr>>>,
+}
+
+impl Slot {
+    /// Whether a call has to name it.
+    pub fn named(&self) -> bool {
+        self.twin.is_some() || self.default.is_some()
+    }
+}
+
+/// Two slots are alike if the same calls are right for both and mean the
+/// same.
+impl PartialEq for Slot {
+    fn eq(&self, other: &Slot) -> bool {
+        self.named() == other.named()
+            && (!self.named() || self.name == other.name)
+            && match (&self.default, &other.default) {
+                (Some(a), Some(b)) => a.same_constant(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -89,10 +165,12 @@ pub enum Shown {
     Value(String),
     /// A global was defined with this type.
     Defined(Rc<str>, String),
-    /// Globals were defined with these types, by taking a tuple apart.
+    /// Globals were defined with these types, by taking a value apart.
     DefinedAll(Vec<(Rc<str>, String)>),
     /// Something else to say: `record Point`.
     Note(String),
+    /// A test, by its name: it runs at once.
+    Test(Rc<str>),
 }
 
 /// What a record, class or enum holds, in [`Ty`]s: [`Ty::Param`] for its
@@ -101,18 +179,31 @@ pub enum Shown {
 pub enum Body {
     /// A record's fields, or a class's.
     Record(Vec<(Rc<str>, Ty)>),
-    Enum(Vec<(Rc<str>, Option<Ty>)>),
+    Enum(Vec<(Rc<str>, Holds<Ty>)>),
 }
 
 impl Body {
+    /// What the case `name` holds, if this is an enum that has it.
+    pub fn case(&self, name: &str) -> Option<&Holds<Ty>> {
+        match self {
+            Body::Enum(cases) => Some(&cases.iter().find(|(c, _)| **c == *name)?.1),
+            Body::Record(_) => None,
+        }
+    }
+
     /// Whether a field or case holds the type `name`, anywhere in its type.
     fn mentions(&self, name: &str) -> bool {
-        match self {
-            Body::Record(fields) => fields.iter().any(|(_, ty)| ty.mentions(name)),
-            Body::Enum(cases) => cases
-                .iter()
-                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| ty.mentions(name))),
-        }
+        self.types().any(|ty| ty.mentions(name))
+    }
+
+    /// The types its fields or cases hold, in order.
+    pub fn types(&self) -> impl Iterator<Item = &Ty> {
+        let (fields, cases) = match self {
+            Body::Record(fields) => (&fields[..], &[][..]),
+            Body::Enum(cases) => (&[][..], &cases[..]),
+        };
+        let held = cases.iter().flat_map(|(_, holds)| holds.types());
+        fields.iter().map(|(_, ty)| ty).chain(held)
     }
 }
 
@@ -135,8 +226,10 @@ pub struct TypeInfo {
     pub resource: bool,
     /// A class's `var` fields, which can be assigned.
     pub vars: Rc<[Rc<str>]>,
-    /// Its definition, for `:show`; none for built-in types.
-    pub source: Option<Rc<str>>,
+    /// Its fields that can be left out, and what they are then.
+    pub defaults: Rc<Fields>,
+    /// Its definition, for `:show`.
+    pub source: Rc<str>,
 }
 
 /// A trait: the methods a type that has it has.
@@ -155,6 +248,8 @@ pub struct TraitInfo {
 pub struct TraitMethodInfo {
     pub name: Rc<str>,
     pub scheme: Scheme,
+    /// Its parameters, as a call of any type's method sees them.
+    pub slots: Slots,
     /// Whether it has a default body.
     pub default: bool,
 }
@@ -175,7 +270,7 @@ pub struct ImplInfo {
 struct Obligation {
     ty: Ty,
     trait_name: Rc<str>,
-    line: u32,
+    pos: Pos,
     /// The code it is for: which impls it relies on are noted there.
     user: User,
     /// The type parameters of the function it is in, and their bounds.
@@ -185,7 +280,7 @@ struct Obligation {
 
 /// Whose code is being checked: what it relies on is noted there, so
 /// that a change to it takes that code along.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum User {
     /// Code that runs now and is gone.
     #[default]
@@ -203,45 +298,103 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
     format!("impl {trait_name} for {key}").into()
 }
 
-/// Names of built-in types, which cannot be defined again.
-const BUILT_IN_TYPES: &[&str] = &[
-    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
-    "Range", "List", "Iter", "Cursor", "Option", "Result",
-];
-
-/// The built-in enums: `Option<T>` and `Result<T, E>`.
-fn built_in_type(name: &str) -> Option<TypeInfo> {
-    let case = |name: &str, holds: Option<u32>| (Rc::from(name), holds.map(Ty::Param));
-    let body = match name {
-        "Option" => Body::Enum(vec![case("Some", Some(0)), case("None", None)]),
-        "Result" => Body::Enum(vec![case("Ok", Some(0)), case("Err", Some(1))]),
-        _ => return None,
-    };
-    Some(TypeInfo {
-        params: if name == "Option" { 1 } else { 2 },
-        generics: if name == "Option" {
-            Rc::new(["T".into()])
-        } else {
-            Rc::new(["T".into(), "E".into()])
-        },
-        bounds: if name == "Option" {
-            Rc::new([Rc::new([])])
-        } else {
-            Rc::new([Rc::new([]), Rc::new([])])
-        },
-        body,
-        class: false,
-        resource: false,
-        vars: Rc::new([]),
-        source: None,
-    })
+/// The names of the records the constant `expr` makes.
+fn records_in(expr: &Expr, out: &mut Vec<Rc<str>>) {
+    match expr {
+        Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| records_in(e, out)),
+        Expr::Call(_, args, _) => args.given.iter().for_each(|e| records_in(e, out)),
+        Expr::Record(name, fields, ..) => {
+            if let Maker::Record(name) = name {
+                out.push(name.clone());
+            }
+            fields.iter().for_each(|(_, e)| records_in(e, out));
+        }
+        _ => {}
+    }
 }
 
-/// The built-in enum a built-in case belongs to.
-pub fn built_in_case(name: &str) -> Option<&'static str> {
-    match name {
-        "Some" | "None" => Some("Option"),
-        "Ok" | "Err" => Some("Result"),
+/// Names of built-in types, which cannot be defined again.
+pub(crate) const BUILT_IN_TYPES: &[&str] = &[
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
+    "Range", "List", "Iter", "Option", "Result",
+];
+
+/// The prelude's classes that are values, like a list: one that can
+/// change has one name at a time, and one held by `let` never changes
+/// (see [`collection`]).
+pub(crate) const COLLECTIONS: &[&str] = &["Map", "Set"];
+
+/// The prelude's resource that a function which yields can make, and a
+/// `for await` loop reads.
+pub(crate) const STREAM: &str = "Stream";
+
+/// Their methods that change them, so that need one that may change.
+const COLLECTION_CHANGES: &[&str] = &[
+    "Map.insert",
+    "Map.remove",
+    "Map.clear",
+    "Set.insert",
+    "Set.remove",
+    "Set.clear",
+];
+
+/// Their methods that only their other methods call: they could break
+/// what the class keeps true.
+const COLLECTION_OWN: &[&str] = &["Map.entry_of", "Map.place", "Map.rebuild"];
+
+/// Whether `name` is a method (or static function) of a Map or a Set.
+fn of_collection(name: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(key, _)| COLLECTIONS.contains(&key))
+}
+
+/// What kind of thing holding others `ty` is, if it is one that can
+/// change in place and moves to a new name: a list, Bytes, a Map or a
+/// Set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collection {
+    List,
+    Bytes,
+    Map,
+    Set,
+}
+
+impl Collection {
+    /// What messages call it.
+    fn noun(self) -> &'static str {
+        match self {
+            Collection::List => "list",
+            Collection::Bytes => "Bytes",
+            Collection::Map => "Map",
+            Collection::Set => "Set",
+        }
+    }
+
+    /// Code that copies the one `place` names.
+    fn copy(self, place: &str) -> String {
+        match self {
+            Collection::List => format!("list({place})"),
+            Collection::Bytes => format!("bytes({place})"),
+            Collection::Map | Collection::Set => format!("{place}.copy()"),
+        }
+    }
+}
+
+/// The kind of [`Collection`] the (resolved) type `ty` is.
+pub fn collection(ty: &Ty) -> Option<Collection> {
+    match ty {
+        Ty::List(_) => Some(Collection::List),
+        Ty::Bytes => Some(Collection::Bytes),
+        Ty::Named(name, _) if &**name == "Map" => Some(Collection::Map),
+        Ty::Named(name, _) if &**name == "Set" => Some(Collection::Set),
+        _ => None,
+    }
+}
+
+/// The key and value types of the (resolved) type `ty`, if it is a Map.
+pub fn map_types(ty: &Ty) -> Option<(Ty, Ty)> {
+    match (collection(ty), ty) {
+        (Some(Collection::Map), Ty::Named(_, args)) => Some((args[0].clone(), args[1].clone())),
         _ => None,
     }
 }
@@ -253,7 +406,7 @@ struct Local {
     /// and lent on, but not kept, returned or given away.
     lent: bool,
     /// The line it is defined on, for the errors about it.
-    line: u32,
+    pos: Pos,
     /// Whether code reads it: a local nothing reads is an error.
     used: bool,
     /// Whether code changes it (assigns it, or changes the list or Bytes
@@ -262,31 +415,136 @@ struct Local {
     /// An `own` parameter: the function owns what it holds, so a list in
     /// it may change.
     own: bool,
+    /// A parameter whose Bytes the function changes for its caller.
+    changes: bool,
+    /// The list (or Bytes) in it is lent: a plain parameter's, or an item
+    /// of a list that can change. It cannot change here, but it may
+    /// change later through another name, so it cannot be kept.
+    lends_list: Option<Lender>,
+    /// The line of a function in it that uses it (captures it): a list in
+    /// a `var` the function uses cannot move, as the function could
+    /// still change it.
+    captured: Option<u32>,
+    /// A function that uses a list lent to the function around it: the
+    /// name of that list. It cannot be kept.
+    uses_lent: Option<Rc<str>>,
+    /// The parameters of a function defined by `fn`.
+    slots: Slots,
 }
 
-impl Local {
-    fn new(ty: Ty, kind: Kind, lent: bool, line: u32) -> Local {
-        Local {
-            ty,
-            kind,
-            lent,
-            line,
-            used: false,
-            changed: false,
-            own: false,
+/// What was moved: each variable, by its scope's depth and name.
+type Moved = HashMap<(usize, Rc<str>), Move>;
+
+/// A move of a variable (or of a field of it).
+#[derive(Clone)]
+struct Move {
+    pos: Pos,
+    /// What moved, if its type was not all known yet (like `None`'s): it is
+    /// a move only if that turns out to be a resource.
+    unsure: Option<Ty>,
+}
+
+impl Move {
+    fn at(pos: Pos) -> Move {
+        Move { pos, unsure: None }
+    }
+}
+
+/// Add `more` to what was moved: a sure move stays one.
+fn add_moves(moved: &mut Moved, more: impl IntoIterator<Item = ((usize, Rc<str>), Move)>) {
+    for (key, new) in more {
+        if new.unsure.is_none() || !moved.contains_key(&key) {
+            moved.insert(key, new);
         }
     }
 }
 
-/// An integer literal (or pattern), whose type is known only once the
+/// What a loop being checked moves.
+struct LoopMoves {
+    /// The scope depth outside it.
+    outside: usize,
+    /// What was moved as it started.
+    before: Moved,
+    /// What was moved where it can end.
+    at_breaks: Moved,
+    /// Whether it can end.
+    ends: bool,
+}
+
+/// Who lent a local its list: see [`Local::lends_list`].
+#[derive(Clone, Copy)]
+enum Lender {
+    /// The function's caller, through a plain parameter.
+    Caller,
+    /// The list a loop walks: the local is one of its items.
+    Loop,
+}
+
+impl Local {
+    fn new(ty: Ty, kind: Kind, lent: bool, pos: Pos) -> Local {
+        Local {
+            ty,
+            kind,
+            lent,
+            pos,
+            used: false,
+            changed: false,
+            own: false,
+            changes: false,
+            lends_list: None,
+            captured: None,
+            uses_lent: None,
+            slots: None,
+        }
+    }
+}
+
+/// What an unsolved type variable can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanBe {
+    Anything,
+    /// An integer type: an integer literal's. Left unsolved, it is `Int`.
+    Integer,
+    /// A `Char` or a `U8`: a character literal's. Left unsolved, it is
+    /// `Char`.
+    Character,
+}
+
+impl CanBe {
+    /// What a variable is if nothing says.
+    fn default(self) -> Option<Ty> {
+        match self {
+            CanBe::Anything => None,
+            CanBe::Integer => Some(Ty::Int),
+            CanBe::Character => Some(Ty::Char),
+        }
+    }
+
+    /// Whether it can be `ty`, which is no variable.
+    fn takes(self, ty: &Ty) -> bool {
+        match self {
+            CanBe::Anything => true,
+            CanBe::Integer => ty.width().is_some(),
+            CanBe::Character => matches!(ty, Ty::Char | Ty::Sized(Width::U8)),
+        }
+    }
+}
+
+/// An integer or character literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
 struct Literal {
     ty: Ty,
-    value: i128,
-    /// Where the interpreter learns its type; none for a pattern.
-    slot: Option<Rc<Cell<Width>>>,
-    line: u32,
+    value: LiteralValue,
+    pos: Pos,
+}
+
+/// A literal, and where the interpreter learns its type (none for a
+/// pattern).
+enum LiteralValue {
+    Int(i128, Option<Rc<Cell<Width>>>),
+    /// A character, and whether it is a `U8`.
+    Char(char, Option<Rc<Cell<bool>>>),
 }
 
 /// The function being checked.
@@ -301,10 +559,18 @@ struct FnCtx {
     /// For a function whose result is an `Iter` and that yields, the type
     /// of what it yields.
     yields: Option<Ty>,
+    /// Whether what it yields goes in the Stream it makes. Then `ret` is
+    /// what its code ends with: a Result, whose Err ends the Stream.
+    writes: bool,
+    /// A list lent to a function around it that it uses (captures): the
+    /// function cannot be kept, as it would keep the list.
+    uses_lent: Option<Rc<str>>,
+    /// Whether a `return` in it gives a value.
+    returns: bool,
 }
 
-/// The types the compiler needs, which the checker notes as it checks
-/// when asked to ([`Checker::recording`]): each expression's, the type
+/// The types the compiler and [`crate::purity`] need, which the checker
+/// notes as it checks: each expression's, the type
 /// each named function or method call instantiated, and each function's.
 /// Keyed by the address of the syntax node, which the compiler holds too.
 /// Types inside a generic function hold its [`Ty::Param`]s.
@@ -318,6 +584,8 @@ pub struct Recorded {
     /// For `x op= value`: the type of `x`, keyed by the value (a shift's
     /// may differ).
     pub targets: HashMap<*const Expr, Ty>,
+    /// Each `while true` with no `break`: nothing after it runs.
+    pub endless: HashSet<*const Expr>,
 }
 
 impl Recorded {
@@ -355,12 +623,54 @@ impl Generalizing {
 /// What a loop over an Iter runs, as messages name it.
 const LOOP_ITER: &str = "a loop's Iter";
 
+/// A type argument chosen for a generic function.
+struct Instance {
+    /// The function, and which of its type parameters.
+    f: Rc<str>,
+    param: usize,
+    ty: Ty,
+    pos: Pos,
+    how: Use,
+    /// Whose code it is in.
+    user: User,
+}
+
+/// How code uses a generic function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It calls it, or makes a resource whose `drop` it is.
+    Call,
+    /// It passes it on, or stores it.
+    Value,
+    /// It calls it as a trait's method: which function runs depends on a
+    /// type parameter.
+    Trait,
+}
+
+/// A type parameter of a function, by its place.
+type TypeParam = (Rc<str>, usize);
+
+/// What a function whose type parameter stands for a resource asks of the
+/// others; or why its own code cannot take one: it would copy it, say.
+/// Whether it can take one follows ([`Checker::refusal`]), so that is
+/// right whichever of them is redefined.
+type Moves = Result<Rc<[Ask]>, Rc<str>>;
+
+/// Code gives a function a resource for a type parameter, so that has to
+/// be able to stand for one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    given: TypeParam,
+    /// Why the code cannot take a resource if that cannot.
+    why: Rc<str>,
+}
+
 /// A call, for [`Checker::check_awaits`].
 #[derive(Clone)]
 struct Site {
     /// The effect of what it calls.
     eff: Eff,
-    line: u32,
+    pos: Pos,
     /// What it calls, for messages.
     what: Rc<str>,
     /// The `await` it is under, if any.
@@ -369,31 +679,36 @@ struct Site {
 
 #[derive(Default)]
 pub struct Checker {
-    /// Whether code may call [`crate::module::HOST`]: only the code a
-    /// module generates for its imports (see [`crate::module`]).
-    pub allow_host: bool,
-    /// Types recorded for the compiler, if it asked: what this input
-    /// recorded is solved and added to `recorded` when the input checks.
-    recording: Option<(Recorded, Recorded)>,
+    /// The lines whose code may call [`crate::module::HOST`]: only the code
+    /// a module generates for its imports (see [`crate::module`]).
+    pub host_lines: Range<u32>,
+    /// The types noted in this input, solved and added to `recorded` when
+    /// the input checks.
+    recording: Recorded,
+    recorded: Recorded,
+    /// The code of the functions defined so far, for [`crate::purity`].
+    pub(crate) defs: Defs,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
-    /// Which type variables must be integer types: an integer literal's
-    /// type. Left unsolved, they are `Int`.
-    ints: Vec<bool>,
+    /// What each type variable can be.
+    can_be: Vec<CanBe>,
     /// The list literals checked, and where the interpreter learns
     /// whether each one's items are resources.
-    lists: Vec<(Ty, Rc<Cell<bool>>)>,
+    lists: Vec<(Ty, Rc<Cell<Owns>>)>,
+    /// The type arguments of the calls checked, and where the interpreter
+    /// learns whether each is a resource.
+    type_args: Vec<(Ty, TypeArgs, usize)>,
     /// The integer literals checked so far, to settle once all is checked.
     literals: Vec<Literal>,
     /// Integers negated before their type was known, and the line: each
     /// must turn out signed.
-    negated: Vec<(Ty, u32)>,
+    negated: Vec<(Ty, Pos)>,
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     /// Errors found as scopes close (a local never used, a `var` never
     /// changed), with their lines: reported once the statement is
     /// otherwise checked, the earliest first.
-    strict: Vec<(u32, String)>,
+    strict: Vec<(Pos, String)>,
     /// Which functions can suspend (see [`crate::effects`]), for this
     /// input.
     effects: Effects,
@@ -407,16 +722,58 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// What each top-level `let` of the program reads or calls as it is
+    /// set, by its place in the program.
+    set_from: BTreeMap<usize, BTreeSet<Rc<str>>>,
+    /// The globals the code outside functions reads or calls, in the
+    /// top-level statement being checked.
+    reads: BTreeSet<Rc<str>>,
+    /// The methods only their own file can call, in a package.
+    pub private: crate::package::Private,
+    /// The functions of interfaces that may be missing (`use optional`),
+    /// each with its interface, and whether that has to be there to call it,
+    /// or to be missing.
+    pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
+    /// The functions of the file's fakes, by their full names.
+    pub faked: BTreeSet<Rc<str>>,
+    /// Which of those interfaces are there, and which are missing, wherever
+    /// the code being checked runs: an `if available Clock` or a `requires
+    /// Clock` around it says so.
+    /// It never changes while a component runs, so it is as true in a
+    /// closure, which may run later.
+    available: Known,
+    /// Those that were there as the block being checked started: its
+    /// functions can be called before the line they are on.
+    available_at_start: Known,
+    /// Those that some code checked so far needed.
+    relied_on: BTreeSet<Rc<str>>,
+    /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
+    /// module's, whose `Err` fails its start with the message.
+    pub top_fails: bool,
+    /// Whether the code being checked is a test's: `?` works there too, an
+    /// `Err` failing the test.
+    in_test: bool,
+    /// While checking for every error (`check_program_all`): the errors
+    /// found so far, each with its line. A top-level statement with an
+    /// error is skipped, and checking goes on with the next.
+    collected: Option<Vec<(Pos, String)>>,
     /// Why the last unification failed, if an effect made it.
     eff_error: Option<String>,
     /// The calls of this input, to check once effects are solved that
     /// each one that can suspend is under an `await`, and only those.
     sites: Vec<Site>,
     /// The `await`s of this input: their lines.
-    awaits: Vec<u32>,
+    awaits: Vec<Pos>,
+    /// The places of this input's `todo()` calls: code not written yet,
+    /// which runs (and fails there), and which `squire check` lists and
+    /// CI refuses (see [`crate::diag::in_ci`]).
+    todos: Vec<Pos>,
+    /// The types `todo()` calls gave: any the code does not pin down are
+    /// `Nil` (a function whose body is only `todo()`, say).
+    todo_types: Vec<Ty>,
     /// Results of functions of this input called before their bodies
     /// were checked, unknown then, with the callee and the line.
-    unknown_results: Vec<(Ty, Rc<str>, u32)>,
+    unknown_results: Vec<(Ty, Rc<str>, Pos)>,
     /// The `await`s the code being checked is under, innermost last
     /// (none in a function's body until it has its own).
     under: Vec<usize>,
@@ -426,8 +783,6 @@ pub struct Checker {
     globals: BTreeMap<Rc<str>, Global>,
     /// Records and enums defined so far (not the built-in ones).
     types: BTreeMap<Rc<str>, TypeInfo>,
-    /// Each case of a defined enum, and its enum.
-    cases: BTreeMap<Rc<str>, Rc<str>>,
     traits: BTreeMap<Rc<str>, TraitInfo>,
     /// Each impl, by its trait and its type's name.
     impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
@@ -441,7 +796,14 @@ pub struct Checker {
     generics: Rc<[Rc<str>]>,
     /// Local resources moved away, by scope depth and name, with the line
     /// they moved on: they cannot be used again.
-    moved: HashMap<(usize, Rc<str>), u32>,
+    moved: Moved,
+    /// For each loop being checked, innermost last.
+    loops_moved: Vec<LoopMoves>,
+    /// What the function just checked uses that was lent to a function
+    /// around it, if anything: see [`FnCtx::uses_lent`].
+    last_fn_lent: Option<Rc<str>>,
+    /// Closures that use a list lent to the function around them.
+    lent_fns: HashMap<*const FnDef, Rc<str>>,
     /// Whether the code checked last never goes on to the next statement
     /// (it returned, broke out or continued), so what it moved does not
     /// count after it.
@@ -454,20 +816,34 @@ pub struct Checker {
     next_receiver: bool,
     /// Whether the effects being unified are two Iters'.
     unifying_iter: bool,
+    /// Whether the input is the prelude, which defines the first types.
+    in_prelude: bool,
     /// The type arguments chosen for generic functions in the current
-    /// statement: none may be a resource, since a generic function can
-    /// copy its values.
-    instances: Vec<Ty>,
+    /// statement.
+    instances: Vec<Instance>,
+    /// Those that are resources, in the whole input: checked once it is
+    /// known which functions can take one.
+    given: Vec<Instance>,
+    /// What the code of the inputs so far that can run again gives a
+    /// resource, by whose it is: a function redefined has to take it still.
+    gives: BTreeMap<User, BTreeSet<TypeParam>>,
+    /// While finding out whether a type parameter of a function can stand
+    /// for a resource: which.
+    resource_param: Option<u32>,
     /// Generic classes made in the current statement: none may hold a
     /// resource through a type argument, as no class may.
     class_args: Vec<Ty>,
     /// Generic records made with `..base` in the current statement, with
     /// the line: none may turn out to hold a resource, which `..` would
     /// copy.
-    copies: Vec<(Ty, Rc<str>, u32)>,
+    copies: Vec<(Ty, Rc<str>, Pos)>,
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
-    lent_moves: Vec<(Ty, Rc<str>, u32)>,
+    lent_moves: Vec<(Ty, Rc<str>, Pos, Option<Lender>)>,
+    /// Uses of what may have moved ([`Move::unsure`]), with the error each
+    /// is if that type turns out to be a resource, once the statement is
+    /// checked.
+    unsure_uses: Vec<(Ty, Pos, String)>,
     /// The places lent to the match arms being checked, as a variable and
     /// its fields: `self.file`.
     lent_places: Vec<(Path, &'static str)>,
@@ -493,7 +869,12 @@ pub struct Checker {
     /// The globals and types the code of the current top-level statement
     /// uses inside functions: code that reads them again later.
     uses: BTreeSet<Rc<str>>,
-    line: u32,
+    /// The type wanted of the expression to be checked next, as far as it
+    /// is known: which enum `.Red` in it is a case of.
+    wanted: Option<Ty>,
+    /// Where the code being checked is: the innermost expression (or
+    /// else statement), where an error found now points.
+    pos: Pos,
 }
 
 /// How a function's own effect and the function types in its signature
@@ -540,56 +921,55 @@ pub const MAX_TYPE_SIZE: usize = 200;
 pub struct Saved {
     globals: BTreeMap<Rc<str>, Global>,
     types: BTreeMap<Rc<str>, TypeInfo>,
-    cases: BTreeMap<Rc<str>, Rc<str>>,
     traits: BTreeMap<Rc<str>, TraitInfo>,
     impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
     owners: BTreeMap<Rc<str>, Rc<str>>,
     pinned: BTreeSet<Rc<str>>,
+    gives: BTreeMap<User, BTreeSet<TypeParam>>,
+    defs: Defs,
 }
 
 impl Checker {
-    /// A checker that records types for the compiler.
-    pub fn recording() -> Checker {
-        Checker {
-            recording: Some(Default::default()),
-            ..Checker::default()
-        }
+    /// The types noted so far.
+    pub fn recorded(&self) -> &Recorded {
+        &self.recorded
     }
 
-    /// The types recorded so far, if recording.
-    pub fn recorded(&self) -> Option<&Recorded> {
-        self.recording.as_ref().map(|(done, _)| done)
+    /// The trait that gives the global `name`, a method, if one does.
+    pub fn owner(&self, name: &str) -> Option<&Rc<str>> {
+        self.owners.get(name)
+    }
+
+    /// Every type's method `method` that a trait gives it, by global name.
+    pub fn trait_methods_named(&self, method: &str) -> Vec<Rc<str>> {
+        let named = |name: &&Rc<str>| name.split_once('.').is_some_and(|(_, m)| m == method);
+        self.owners.keys().filter(named).cloned().collect()
     }
 
     fn note_expr(&mut self, expr: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.exprs.insert(expr, ty.clone());
-        }
+        self.recording.exprs.insert(expr, ty.clone());
     }
 
     fn note_callee(&mut self, call: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.callees.insert(call, ty.clone());
-        }
+        self.recording.callees.insert(call, ty.clone());
     }
 
     fn note_target(&mut self, value: &Expr, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.targets.insert(value, ty.clone());
-        }
+        self.recording.targets.insert(value, ty.clone());
     }
 
     fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
-        if let Some((_, now)) = &mut self.recording {
-            now.fns.insert(def, ty.clone());
-        }
+        self.recording.fns.insert(def, ty.clone());
+    }
+
+    fn note_endless(&mut self, expr: &Expr) {
+        self.recording.endless.insert(expr);
     }
 
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
-        let Some((mut done, now)) = self.recording.take() else {
-            return;
-        };
+        let now = std::mem::take(&mut self.recording);
+        let mut done = std::mem::take(&mut self.recorded);
         done.exprs
             .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.callees
@@ -598,7 +978,8 @@ impl Checker {
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.targets
             .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
-        self.recording = Some((done, Recorded::default()));
+        done.endless.extend(now.endless);
+        self.recorded = done;
     }
 
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
@@ -611,22 +992,24 @@ impl Checker {
         Saved {
             globals: self.globals.clone(),
             types: self.types.clone(),
-            cases: self.cases.clone(),
             traits: self.traits.clone(),
             impls: self.impls.clone(),
             owners: self.owners.clone(),
             pinned: self.pinned.clone(),
+            gives: self.gives.clone(),
+            defs: self.defs.clone(),
         }
     }
 
     pub fn restore(&mut self, saved: Saved) {
         self.globals = saved.globals;
         self.types = saved.types;
-        self.cases = saved.cases;
         self.traits = saved.traits;
         self.impls = saved.impls;
         self.owners = saved.owners;
         self.pinned = saved.pinned;
+        self.gives = saved.gives;
+        self.defs = saved.defs;
     }
 
     /// The traits defined so far.
@@ -646,29 +1029,46 @@ impl Checker {
 
     /// The record or enum `name`, built in or defined.
     pub fn type_info(&self, name: &str) -> Option<TypeInfo> {
-        built_in_type(name).or_else(|| self.types.get(name).cloned())
-    }
-
-    /// The enum the case `name` belongs to.
-    pub fn case_type(&self, name: &str) -> Option<Rc<str>> {
-        built_in_case(name)
-            .map(Rc::from)
-            .or_else(|| self.cases.get(name).cloned())
+        self.types.get(name).cloned()
     }
 
     /// Check a top-level `program`. On success its globals are defined;
-    /// on failure nothing changes.
+    /// on failure nothing changes, and the error is the first found.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
+        self.collected = None;
+        self.check_top(program).map_err(|mut errors| errors.remove(0))
+    }
+
+    /// Check a top-level `program` for every error, not only the first:
+    /// a top-level statement (a function, say) with an error is skipped,
+    /// and the next is checked. The errors come in line order. On success
+    /// its globals are defined; on failure nothing changes.
+    ///
+    /// The checks over the whole input (which calls need `await`, integer
+    /// literals that fit no type, trait obligations, Iters that recurse)
+    /// run only once no statement has an error: a skipped statement
+    /// leaves them too little to go on, and they would report errors that
+    /// only follow from it.
+    pub fn check_program_all(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
+        self.collected = Some(Vec::new());
+        let result = self.check_top(program);
+        self.collected = None;
+        result
+    }
+
+    fn check_top(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
         let saved = self.save();
-        if let Some((_, now)) = &mut self.recording {
-            *now = Recorded::default();
-        }
+        self.in_prelude = self.types.is_empty();
+        self.recording = Recorded::default();
         self.clear_vars();
         self.scopes.clear();
         self.strict.clear();
         self.fns.clear();
         self.sites.clear();
         self.awaits.clear();
+        self.todos.clear();
+        self.set_from.clear();
+        self.todo_types.clear();
         self.unknown_results.clear();
         self.under.clear();
         self.top_loops = 0;
@@ -676,39 +1076,56 @@ impl Checker {
         self.obligations.clear();
         self.removed.clear();
         self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
         self.diverges = false;
         self.instances.clear();
+        self.given.clear();
         self.class_args.clear();
         self.copies.clear();
         self.lent_moves.clear();
+        self.unsure_uses.clear();
+        self.lent_fns.clear();
+        self.last_fn_lent = None;
+        self.loops_moved.clear();
         self.lent_places.clear();
         self.walked.clear();
         self.user = User::Now;
-        self.line = program.stmts.first().map_or(1, |s| s.line);
+        self.pos = program.stmts.first().map_or(Pos::line(1), |s| s.pos);
         let result = match self.top(program) {
+            // Errors found and skipped: the passes over the whole input
+            // would only find more of the same.
+            Ok(_) if self.collected.as_ref().is_some_and(|c| !c.is_empty()) => Err(String::new()),
             Ok((shown, used_at)) => self
-                .settle_ints()
+                .settle_literals()
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.check_awaits())
+                .and_then(|()| self.check_given(program))
+                .and_then(|()| self.lets_are_set(program))
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .map(|()| shown),
             Err(e) => Err(e),
         };
+        self.in_prelude = false;
         match result {
             Ok(shown) => {
                 self.keep_recorded();
+                self.defs.add(program);
                 Ok(shown.iter().map(|s| self.shown(s)).collect())
             }
             Err(message) => {
-                if let Some((_, now)) = &mut self.recording {
-                    *now = Recorded::default();
-                }
+                self.recording = Recorded::default();
+                let mut errors: Vec<TypeError> = match self.collected.take() {
+                    Some(found) if !found.is_empty() => found
+                        .into_iter()
+                        .map(|(pos, message)| TypeError::new(pos, message))
+                        .collect(),
+                    _ => vec![TypeError::new(self.pos, message)],
+                };
+                errors.sort_by_key(|e| e.at());
                 self.restore(saved);
-                Err(TypeError {
-                    line: self.line,
-                    message,
-                })
+                Err(errors)
             }
         }
     }
@@ -725,110 +1142,322 @@ impl Checker {
         let mut shown = Vec::new();
         let mut used_at = BTreeMap::new();
         for (i, stmt) in program.stmts.iter().enumerate() {
-            self.line = stmt.line;
-            self.uses.clear();
-            // The globals this statement defines whose code reads what
-            // it uses again later; none if code it stores could be
-            // anywhere (an expression or an assignment).
-            let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
-            self.user = match &stmt.kind {
-                StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
-                    User::Global(defined_names(&stmt.kind)[0].clone())
-                }
-                StmtKind::Trait(def) => User::Trait(def.name.clone()),
-                _ => User::Stored,
-            };
-            let show = match &stmt.kind {
-                StmtKind::Expr(expr) => {
-                    let ty = self.expr(expr)?;
-                    users = None;
-                    (Shown::Nothing, Some(ty))
-                }
-                StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    let name = defined_names(&stmt.kind)[0];
-                    self.stmt(&stmt.kind)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    self.globals.get_mut(name).expect("defined").uses = uses;
-                    users = Some(vec![name.clone()]);
-                    (Shown::Defined(name.clone(), String::new()), None)
-                }
-                // Each global it defines uses what the statement does.
-                StmtKind::Unpack(..) => {
-                    let names = defined_names(&stmt.kind);
-                    self.stmt(&stmt.kind)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    for name in &names {
-                        self.globals.get_mut(*name).expect("defined").uses = uses.clone();
+            match self.top_stmt(i, stmt, &mut used_at) {
+                Ok(show) => shown.push(show),
+                Err(error) if self.collected.is_some() => self.skip(stmt, error),
+                Err(error) => return Err(error),
+            }
+        }
+        self.user = User::Now;
+        if self.collected.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Ok((shown, used_at));
+        }
+        self.check_obligations()?;
+        self.types_keep_their_keys()?;
+        Ok((shown, used_at))
+    }
+
+    /// Fail if a module's `let` calls a function, itself or through
+    /// others, that reads a `let` or `var` which is set after it.
+    fn lets_are_set(&mut self, program: &Block) -> Checked<()> {
+        let mut places: BTreeMap<&Rc<str>, usize> = BTreeMap::new();
+        for (i, stmt) in program.stmts.iter().enumerate() {
+            if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+                places.extend(defined_names(&stmt.kind).into_iter().map(|name| (name, i)));
+            }
+        }
+        for (&i, from) in &self.set_from {
+            // A module's: only their functions can use a let further down.
+            if !defined_names(&program.stmts[i].kind)
+                .iter()
+                .any(|n| n.contains('/'))
+            {
+                continue;
+            }
+            let mut seen: BTreeSet<Rc<str>> = BTreeSet::new();
+            // Each with the function the `let` calls to reach it.
+            let mut next: Vec<(Rc<str>, Rc<str>)> = from.iter().map(|f| (f.clone(), f.clone())).collect();
+            while let Some((name, through)) = next.pop() {
+                match places.get(&name) {
+                    Some(&at) if at > i => {
+                        let stmt = &program.stmts[i];
+                        self.pos = stmt.pos;
+                        return Err(format!(
+                            "{} is set before {name} (line {}), which {through} reads: define {name} first",
+                            defined_names(&stmt.kind)[0],
+                            program.stmts[at].pos.line
+                        ));
                     }
-                    users = Some(names.iter().map(|n| (*n).clone()).collect());
-                    let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
-                    (Shown::DefinedAll(shown), None)
-                }
-                StmtKind::Type(def) => {
-                    let kind = match def.body {
-                        TypeBody::Record(_) => "record",
-                        TypeBody::Class(_) => "class",
-                        TypeBody::Resource(_) => "resource",
-                        TypeBody::Enum(_) => "enum",
-                    };
-                    let params = if def.generics.is_empty() {
-                        String::new()
-                    } else {
-                        format!("<{}>", def.generics.join(", "))
-                    };
-                    (Shown::Note(format!("{kind} {}{params}", def.name)), None)
-                }
-                StmtKind::Trait(def) => {
-                    self.trait_defaults(def)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    for name in &uses {
-                        used_at
-                            .entry(name.clone())
-                            .or_insert((i, format!("trait {}", def.name)));
+                    Some(_) => {}
+                    None if seen.insert(name.clone()) => {
+                        let uses = self.globals.get(&name).into_iter().flat_map(|g| &g.uses);
+                        next.extend(uses.map(|u| (u.clone(), through.clone())));
                     }
-                    self.traits.get_mut(&def.name).expect("defined").uses = uses;
-                    (Shown::Note(format!("trait {}", def.name)), None)
+                    None => {}
                 }
-                StmtKind::Impl(def) => {
-                    users = Some(self.impl_bodies(def)?);
-                    (Shown::Note(format!("impl {}", def.title())), None)
-                }
-                kind => {
-                    self.stmt(kind)?;
-                    users = None;
-                    (Shown::Nothing, None)
-                }
-            };
-            match users {
-                Some(users) => {
-                    for user in users {
-                        for name in &self.globals[&user].uses {
-                            used_at.entry(name.clone()).or_insert((i, user.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if a type defined earlier holds a `Map` (or another type that
+    /// asks `Eq`, `Hash` or `Ord` of its arguments) whose key this input
+    /// changed so that it lacks it.
+    fn types_keep_their_keys(&self) -> Checked<()> {
+        for (name, info) in &self.types {
+            for ty in info.body.types() {
+                self.args_have_traits(ty, info)
+                    .map_err(|e| format!("{e} ({name} needs it)"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if a type written in `ty`, which `holder` holds, lacks a
+    /// built-in trait it is asked for.
+    fn args_have_traits(&self, ty: &Ty, holder: &TypeInfo) -> Checked<()> {
+        match ty {
+            Ty::List(item) | Ty::Iter(item, _) => self.args_have_traits(item, holder),
+            Ty::Tuple(parts) => parts.iter().try_for_each(|p| self.args_have_traits(p, holder)),
+            Ty::Fn(params, ret, _) => {
+                params.iter().try_for_each(|p| self.args_have_traits(p, holder))?;
+                self.args_have_traits(ret, holder)
+            }
+            Ty::Named(name, args) => {
+                if let Some(info) = self.type_info(name) {
+                    for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
+                        for which in bounds.iter().filter_map(|b| Auto::named(b)) {
+                            which.check(self, arg, &holder.generics, &holder.bounds, &mut BTreeSet::new())?;
                         }
                     }
                 }
-                // Expression and assignment statements can store
-                // functions anywhere: what those use is pinned.
-                None => {
-                    let uses = std::mem::take(&mut self.uses);
-                    self.pinned.extend(uses.iter().cloned());
-                    for name in uses {
-                        used_at
-                            .entry(name)
-                            .or_insert((i, format!("code stored on line {}", stmt.line)));
+                args.iter().try_for_each(|a| self.args_have_traits(a, holder))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Check the top-level statement `stmt`, the `i`th, for what it shows.
+    #[allow(clippy::type_complexity)]
+    fn top_stmt(
+        &mut self,
+        i: usize,
+        stmt: &Stmt,
+        used_at: &mut BTreeMap<Rc<str>, (usize, String)>,
+    ) -> Checked<(Shown, Option<Ty>)> {
+        self.pos = stmt.pos;
+        self.uses.clear();
+        self.reads.clear();
+        // The globals this statement defines whose code reads what
+        // it uses again later; none if code it stores could be
+        // anywhere (an expression or an assignment).
+        let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
+        self.user = match &stmt.kind {
+            StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
+                User::Global(defined_names(&stmt.kind)[0].clone())
+            }
+            StmtKind::Trait(def) => User::Trait(def.name.clone()),
+            _ => User::Stored,
+        };
+        let show = match &stmt.kind {
+            StmtKind::Expr(expr) => {
+                let ty = self.expr(expr)?;
+                users = None;
+                (Shown::Nothing, Some(ty))
+            }
+            StmtKind::Let(..) | StmtKind::Fn(_) => {
+                let name = defined_names(&stmt.kind)[0];
+                self.stmt(&stmt.kind)?;
+                let uses = std::mem::take(&mut self.uses);
+                self.globals.get_mut(name).expect("defined").uses = uses;
+                users = Some(vec![name.clone()]);
+                (Shown::Defined(name.clone(), String::new()), None)
+            }
+            // Each global it defines uses what the statement does.
+            StmtKind::Unpack(..) => {
+                let names = defined_names(&stmt.kind);
+                self.stmt(&stmt.kind)?;
+                let uses = std::mem::take(&mut self.uses);
+                for name in &names {
+                    self.globals.get_mut(*name).expect("defined").uses = uses.clone();
+                }
+                users = Some(names.iter().map(|n| (*n).clone()).collect());
+                let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
+                (Shown::DefinedAll(shown), None)
+            }
+            StmtKind::Type(def) => {
+                let kind = match def.body {
+                    TypeBody::Record(_) => "record",
+                    TypeBody::Class(_) => "class",
+                    TypeBody::Resource(_) => "resource",
+                    TypeBody::Enum(_) => "enum",
+                };
+                let params = if def.generics.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", def.generics.join(", "))
+                };
+                (Shown::Note(format!("{kind} {}{params}", def.name)), None)
+            }
+            StmtKind::Trait(def) => {
+                self.trait_defaults(def)?;
+                let uses = std::mem::take(&mut self.uses);
+                for name in &uses {
+                    used_at
+                        .entry(name.clone())
+                        .or_insert((i, format!("trait {}", def.name)));
+                }
+                self.traits.get_mut(&def.name).expect("defined").uses = uses;
+                (Shown::Note(format!("trait {}", def.name)), None)
+            }
+            StmtKind::Impl(def) => {
+                users = Some(self.impl_bodies(def)?);
+                (Shown::Note(format!("impl {}", def.title())), None)
+            }
+            // It keeps nothing, so what it uses may change after it.
+            StmtKind::Test(name, body) => {
+                self.test(body)?;
+                (Shown::Test(name.clone()), None)
+            }
+            kind => {
+                self.stmt(kind)?;
+                users = None;
+                (Shown::Nothing, None)
+            }
+        };
+        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+            let mut from = std::mem::take(&mut self.reads);
+            for name in defined_names(&stmt.kind) {
+                from.extend(self.globals.get(name).into_iter().flat_map(|g| g.uses.clone()));
+            }
+            self.set_from.insert(i, from);
+        }
+        match users {
+            Some(users) => {
+                for user in users {
+                    for name in &self.globals[&user].uses {
+                        used_at.entry(name.clone()).or_insert((i, user.to_string()));
                     }
                 }
             }
-            self.check_instances()?;
-            if let Some((line, error)) = self.strict.drain(..).min() {
-                self.line = line;
-                return Err(error);
+            // Expression and assignment statements can store
+            // functions anywhere: what those use is pinned.
+            None => {
+                let uses = std::mem::take(&mut self.uses);
+                self.pinned.extend(uses.iter().cloned());
+                for name in uses {
+                    used_at
+                        .entry(name)
+                        .or_insert((i, format!("code stored on line {}", stmt.pos.line)));
+                }
             }
-            shown.push(show);
         }
-        self.user = User::Now;
-        self.check_obligations()?;
-        Ok((shown, used_at))
+        self.check_instances()?;
+        match &mut self.collected {
+            Some(found) => found.append(&mut self.strict),
+            None => {
+                if let Some((line, error)) = self.strict.drain(..).min() {
+                    self.pos = line;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(show)
+    }
+
+    /// Check a test's body. Like top-level code, but it can suspend even
+    /// where a module's top-level code cannot, and its `?` on an `Err`
+    /// fails it.
+    fn test(&mut self, body: &At<Expr>) -> Checked<()> {
+        let own = self.effects.fresh();
+        let top = std::mem::replace(&mut self.top_own, own);
+        self.in_test = true;
+        // A test calls the file's functions as code that has asked does, so
+        // it has to have fakes of what they call.
+        let interfaces = self.optional.values().map(|(interface, _)| interface);
+        self.available = interfaces.map(|i| (i.clone(), true)).collect();
+        let ty = self.expr(body);
+        self.available.clear();
+        self.in_test = false;
+        self.top_own = top;
+        let Expr::Block(block) = &body.node else {
+            return ty.map(|_| ());
+        };
+        self.block_value_unused(block, &ty?)
+    }
+
+    /// Note `error` in the top-level statement `stmt` and go on as if it
+    /// were not there: what it was checking is dropped, and the globals
+    /// it defines get a type that fits anything, so their users are
+    /// checked without errors that only follow from this one.
+    fn skip(&mut self, stmt: &Stmt, error: String) {
+        let line = self.pos;
+        if let Some(found) = &mut self.collected {
+            found.push((line, error));
+            // Errors found in it before this one (a nested function's
+            // unused local, say) stand too.
+            found.append(&mut self.strict);
+        }
+        self.reset_statement();
+        // A type of any type, `<T> T`: each use gets a fresh one, so no
+        // two uses can disagree about it.
+        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+            for name in defined_names(&stmt.kind) {
+                if !self.globals.contains_key(name) {
+                    self.globals.insert(
+                        name.clone(),
+                        Global {
+                            scheme: Scheme {
+                                params: Rc::new([Rc::from("T")]),
+                                bounds: Rc::new([Rc::new([]) as Rc<[Rc<str>]>]),
+                                ty: Ty::Param(0),
+                                effects: 0,
+                            },
+                            kind: Kind::Let,
+                            uses: BTreeSet::new(),
+                            static_fn: false,
+                            owns: Rc::new([]),
+                            slots: None,
+                            moves: Rc::new([]),
+                            changes: None,
+                            layout: false,
+                            requires: Rc::new([]),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Forget what checking a top-level statement left behind.
+    fn reset_statement(&mut self) {
+        self.scopes.clear();
+        self.strict.clear();
+        self.fns.clear();
+        self.under.clear();
+        self.top_loops = 0;
+        self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
+        self.diverges = false;
+        self.lent_moves.clear();
+        self.unsure_uses.clear();
+        self.lent_fns.clear();
+        self.last_fn_lent = None;
+        self.loops_moved.clear();
+        self.lent_places.clear();
+        self.walked.clear();
+        self.clear_generics();
+    }
+
+    /// Note the generic resources that code giving a resource to `given` can
+    /// make to hold it. Such a value may be anywhere, so from now on its
+    /// `drop` has to take one.
+    fn keep_drops(&mut self, given: TypeParam) {
+        let mut seen = BTreeSet::new();
+        self.refusal_from(&given, &mut seen);
+        let drops = seen.into_iter().filter(|(f, _)| f.ends_with(".drop"));
+        self.gives.entry(User::Stored).or_default().extend(drops);
     }
 
     /// Solve what is left, check that every new global has a known type and
@@ -907,8 +1536,8 @@ impl Checker {
                     .stmts
                     .iter()
                     .find(|s| self.defines(&s.kind, name))
-                    .map_or(1, |s| s.line);
-                self.line = line;
+                    .map_or(Pos::line(1), |s| s.pos);
+                self.pos = line;
                 return Err(format!(
                     "cannot tell the type of {name} ({}): add a type, like let xs: List<Int> = []",
                     ty.show(&global.scheme.params)
@@ -927,7 +1556,10 @@ impl Checker {
                 effects: global.scheme.effects,
             };
             if let Some(old) = saved.globals.get(name)
-                && (old.scheme != scheme || old.owns != global.owns)
+                && (old.scheme != scheme
+                    || old.owns != global.owns
+                    || old.slots != global.slots
+                    || (global.changes.is_some() && old.changes.is_none()))
             {
                 let def = program
                     .stmts
@@ -957,11 +1589,15 @@ impl Checker {
                     users.push("code stored by an earlier input".into());
                 }
                 if !users.is_empty() {
-                    self.line = program.stmts[def].line;
-                    let change = if old.scheme == scheme {
-                        "would take its own parameters differently".to_string()
-                    } else {
+                    self.pos = program.stmts[def].pos;
+                    let change = if old.scheme != scheme {
                         format!("would change type from {} to {scheme}", old.scheme)
+                    } else if old.owns != global.owns {
+                        "would take its own parameters differently".to_string()
+                    } else if old.slots != global.slots {
+                        "would change the names or defaults its calls rely on".to_string()
+                    } else {
+                        "would change the Bytes it is given".to_string()
                     };
                     return Err(format!(
                         "{name} {change}, but {} {} it: redefine {} too, in the same input{}",
@@ -973,6 +1609,52 @@ impl Checker {
                 }
             }
             self.globals.get_mut(name).expect("defined").scheme = scheme;
+        }
+        // Code of earlier inputs that gives a function a resource, unless
+        // redefined now: the function has to take one still.
+        self.gives.retain(|user, _| match user {
+            User::Global(name) => !defined.contains(name) && !self.removed.contains(name),
+            User::Trait(name) => !traits_now.contains(name),
+            User::Now | User::Stored => true,
+        });
+        for (user, given) in &self.gives {
+            for given in given {
+                let (f, param) = given;
+                // One its type no longer has is no value's.
+                let known = self.globals.get(f);
+                if known.is_some_and(|g| *param >= g.scheme.params.len()) || self.refusal(given).is_none() {
+                    continue;
+                }
+                let stmt = program.stmts.iter().find(|s| self.defines(&s.kind, f));
+                self.pos = stmt.or(program.stmts.first()).map_or(self.pos, |s| s.pos);
+                let (user, instead) = match user {
+                    User::Global(name) => {
+                        let user = user_name(name);
+                        let instead = format!(": redefine {user} too, in the same input");
+                        (user, instead)
+                    }
+                    User::Trait(name) => (
+                        format!("trait {name}"),
+                        format!(": redefine trait {name} too, in the same input"),
+                    ),
+                    User::Now | User::Stored => ("code of an earlier input".into(), String::new()),
+                };
+                return Err(format!(
+                    "{f} would not take a resource, but {user} gives it one{instead}"
+                ));
+            }
+        }
+        for given in std::mem::take(&mut self.given) {
+            // A drop's is kept below, whoever gives it.
+            if given.user != User::Now && !given.f.ends_with(".drop") {
+                let gives = self.gives.entry(given.user.clone()).or_default();
+                gives.insert((given.f.clone(), given.param));
+            }
+            self.keep_drops((given.f, given.param));
+        }
+        // A function defined again may make resources its old code did not.
+        for given in self.gives.values().flatten().cloned().collect::<Vec<_>>() {
+            self.keep_drops(given);
         }
         // A type that changes takes the code that uses it along: its values
         // and the functions that make or look into them.
@@ -991,6 +1673,7 @@ impl Checker {
                 && old.class == new.class
                 && old.resource == new.resource
                 && old.vars == new.vars
+                && same_constants(&old.defaults, &new.defaults)
             {
                 continue;
             }
@@ -1012,6 +1695,7 @@ impl Checker {
                 .iter()
                 .filter(|(user, g)| {
                     !defined.contains(*user)
+                        && !self.removed.contains(*user)
                         && changed
                             .iter()
                             .any(|name| g.uses.contains(name) || g.scheme.mentions(name))
@@ -1030,7 +1714,7 @@ impl Checker {
                 users.push("code stored by an earlier input".into());
             }
             if !users.is_empty() {
-                self.line = stmt.line;
+                self.pos = stmt.pos;
                 return Err(format!(
                     "{name} would change, but {} {} it: redefine {} too, in the same input",
                     users.join(", "),
@@ -1039,7 +1723,7 @@ impl Checker {
                 ));
             }
         }
-        // A method an impl lost goes only if nothing uses it.
+        // A method an impl or a byte layout lost goes only if nothing uses it.
         for name in self.removed.clone() {
             if defined.contains(&name) {
                 continue;
@@ -1047,7 +1731,9 @@ impl Checker {
             let mut users: Vec<String> = saved
                 .globals
                 .iter()
-                .filter(|(user, g)| g.uses.contains(&name) && !defined.contains(*user))
+                .filter(|(user, g)| {
+                    g.uses.contains(&name) && !defined.contains(*user) && !self.removed.contains(*user)
+                })
                 .map(|(user, _)| user_name(user))
                 .collect();
             users.extend(trait_users(&name));
@@ -1059,11 +1745,22 @@ impl Checker {
                 let line = program
                     .stmts
                     .iter()
-                    .find(|s| matches!(&s.kind, StmtKind::Impl(def) if name.starts_with(&format!("{}.", def.target))))
-                    .map_or(self.line, |s| s.line);
-                self.line = line;
+                    .find(|s| {
+                        let ty = match &s.kind {
+                            StmtKind::Impl(def) => &def.target,
+                            StmtKind::Type(def) => &def.name,
+                            _ => return false,
+                        };
+                        name.starts_with(&format!("{ty}."))
+                    })
+                    .map_or(self.pos, |s| s.pos);
+                self.pos = line;
+                let why = match saved.globals.get(&name) {
+                    Some(global) if global.layout => "its type no longer having a byte layout",
+                    _ => "its trait no longer having it",
+                };
                 return Err(format!(
-                    "{name} would go, its trait no longer having it, but {} {} it: redefine {} too, in the same input",
+                    "{name} would go, {why}, but {} {} it: redefine {} too, in the same input",
                     users.join(", "),
                     if users.len() == 1 { "uses" } else { "use" },
                     if users.len() == 1 { "it" } else { "them" },
@@ -1133,7 +1830,7 @@ impl Checker {
                 users.push("code stored by an earlier input".into());
             }
             if !users.is_empty() {
-                self.line = stmt.line;
+                self.pos = stmt.pos;
                 return Err(format!(
                     "{what} would change, but {} {} it: redefine {} too, in the same input",
                     users.join(", "),
@@ -1168,36 +1865,40 @@ impl Checker {
         }
     }
 
+    /// Whether `name` is a trait, built in ([`Auto`]) or defined.
+    fn is_trait(&self, name: &str) -> bool {
+        Auto::named(name).is_some() || self.traits.contains_key(name)
+    }
+
     /// Note that the code being checked uses the type `name`, if it is in a
     /// function: if the type changes, that code must change with it.
     fn use_type(&mut self, name: &Rc<str>) {
-        if !self.fns.is_empty() && built_in_type(name).is_none() {
+        if !self.fns.is_empty() && !BUILT_IN_TYPES.contains(&&**name) {
             self.uses.insert(name.clone());
         }
     }
 
     /// The type of an expression, without running it (`:type`).
-    pub fn type_of(&mut self, expr: &Expr) -> Result<String, TypeError> {
+    pub fn type_of(&mut self, expr: &At<Expr>) -> Result<String, TypeError> {
         let saved = self.save();
         self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
         let result = self
             .expr(expr)
-            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
+            .and_then(|ty| self.settle_literals().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
-        result.map_err(|message| TypeError {
-            line: self.line,
-            message,
-        })
+        result.map_err(|message| TypeError::new(self.pos, message))
     }
 
     // Unification.
 
     fn clear_vars(&mut self) {
         self.subst.clear();
-        self.ints.clear();
+        self.can_be.clear();
+        self.todo_types.clear();
         self.lists.clear();
+        self.type_args.clear();
         self.literals.clear();
         self.negated.clear();
         self.effects.clear();
@@ -1215,7 +1916,7 @@ impl Checker {
     fn site(&mut self, eff: Eff, what: &str) {
         self.sites.push(Site {
             eff,
-            line: self.line,
+            pos: self.pos,
             what: what.into(),
             under: self.under.last().copied(),
         });
@@ -1226,7 +1927,7 @@ impl Checker {
     /// first by line.
     fn check_awaits(&mut self) -> Checked<()> {
         let mut used = vec![false; self.awaits.len()];
-        let mut errors: Vec<(u32, String)> = Vec::new();
+        let mut errors: Vec<(Pos, String)> = Vec::new();
         for site in &self.sites {
             let suspends = match &site.eff {
                 Eff::Node(n) => self.effects.may_suspend(*n),
@@ -1235,12 +1936,12 @@ impl Checker {
             match (suspends, site.under) {
                 (true, Some(at)) => used[at] = true,
                 (true, None) if &*site.what == LOOP_ITER => errors.push((
-                    site.line,
+                    site.pos,
                     "this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
                         .into(),
                 )),
                 (true, None) => errors.push((
-                    site.line,
+                    site.pos,
                     format!(
                         "{} can suspend, so its call needs `await` before it: other tasks may run while it waits",
                         site.what
@@ -1265,9 +1966,9 @@ impl Checker {
                 ));
             }
         }
-        match errors.into_iter().min_by_key(|(line, _)| *line) {
-            Some((line, message)) => {
-                self.line = line;
+        match errors.into_iter().min_by_key(|(pos, _)| *pos) {
+            Some((pos, message)) => {
+                self.pos = pos;
                 Err(message)
             }
             None => Ok(()),
@@ -1280,10 +1981,9 @@ impl Checker {
         self.fns.last().map_or(self.top_own, |f| f.own)
     }
 
-    /// The node of the top-level code's effect: a module's makes sure it
-    /// never suspends.
-    pub fn top_effect(&self) -> u32 {
-        self.top_own
+    /// Whether it is checking the prelude.
+    pub fn in_prelude(&self) -> bool {
+        self.in_prelude
     }
 
     /// Note that the code being checked calls something that suspends:
@@ -1292,7 +1992,7 @@ impl Checker {
         self.site(Eff::Suspends, what);
         let own = self.own();
         let why = Why {
-            line: self.line,
+            pos: self.pos,
             what: what.into(),
         };
         self.effects.flag(own, why)
@@ -1318,7 +2018,7 @@ impl Checker {
         self.site(eff.clone(), what);
         let own = self.own();
         let why = Why {
-            line: self.line,
+            pos: self.pos,
             what: what.into(),
         };
         match eff {
@@ -1341,7 +2041,7 @@ impl Checker {
             Eff::Suspends => {
                 let n = self.effects.fresh();
                 let why = Why {
-                    line: self.line,
+                    pos: self.pos,
                     what: why.into(),
                 };
                 self.effects.flag(n, why)?;
@@ -1373,21 +2073,13 @@ impl Checker {
         self.effects.pin_never(n, why.into())
     }
 
-    /// The effect of the function type `ty`, as a node, if it is one.
-    pub fn effect_of(&self, ty: &Ty) -> Option<u32> {
-        match self.resolve(ty) {
-            Ty::Fn(_, _, Eff::Node(n)) => Some(n),
-            _ => None,
-        }
-    }
-
     /// Make effects `a` and `b` one.
     fn unify_eff(&mut self, a: &Eff, b: &Eff) -> bool {
         let result = match (a, b) {
             (Eff::Node(x), Eff::Node(y)) => self.effects.union(*x, *y),
             (Eff::Node(n), Eff::Suspends) | (Eff::Suspends, Eff::Node(n)) => {
                 let why = Why {
-                    line: self.line,
+                    pos: self.pos,
                     what: "a function that can suspend".into(),
                 };
                 self.effects.flag(*n, why)
@@ -1418,7 +2110,7 @@ impl Checker {
     /// function types are in terms of its effect parameters.
     fn solve_effects(&mut self) -> Checked<()> {
         if let Err((message, line)) = self.effects.solve() {
-            self.line = line;
+            self.pos = line;
             return Err(message);
         }
         for name in std::mem::take(&mut self.trait_methods) {
@@ -1426,10 +2118,10 @@ impl Checker {
                 continue;
             };
             if let Some(why) = solved.always {
-                self.line = why.line;
+                self.pos = why.pos;
                 return Err(format!(
                     "{name} is a trait's method, and a trait's methods cannot suspend (not yet), but it calls {} (line {}), which can suspend",
-                    why.what, why.line
+                    why.what, why.pos.line
                 ));
             }
         }
@@ -1471,10 +2163,45 @@ impl Checker {
         Ok(())
     }
 
+    /// A `todo()` call, where the code being checked is. The names defined
+    /// around it count as used: the code that will use them is what is
+    /// not written yet, and the todo is reported already.
+    pub fn note_todo(&mut self) -> Ty {
+        let ty = self.fresh();
+        self.todo_types.push(ty.clone());
+        if self.todos.last() != Some(&self.pos) {
+            self.todos.push(self.pos);
+        }
+        for scope in &mut self.scopes {
+            for local in scope.values_mut() {
+                local.used = true;
+            }
+        }
+        ty
+    }
+
+    /// Where the last input's `todo()` calls are, in the order they
+    /// were checked.
+    pub fn todos(&self) -> &[Pos] {
+        &self.todos
+    }
+
     pub fn fresh(&mut self) -> Ty {
+        self.fresh_of(CanBe::Anything)
+    }
+
+    fn fresh_of(&mut self, can_be: CanBe) -> Ty {
         self.subst.push(None);
-        self.ints.push(false);
+        self.can_be.push(can_be);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// What `ty` can be, if it is an unknown.
+    fn can_be(&self, ty: &Ty) -> Option<CanBe> {
+        match self.resolve(ty) {
+            Ty::Var(v) => Some(self.can_be[v as usize]),
+            _ => None,
+        }
     }
 
     /// A function type of unknown effect.
@@ -1484,36 +2211,33 @@ impl Checker {
 
     /// An unknown that must be an integer type.
     pub fn fresh_int(&mut self) -> Ty {
-        let ty = self.fresh();
-        if let Ty::Var(v) = ty {
-            self.ints[v as usize] = true;
-        }
-        ty
+        self.fresh_of(CanBe::Integer)
     }
 
     /// Whether `ty` is an integer type, or an unknown that must be one.
     pub fn is_integer(&self, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Int | Ty::Sized(_) => true,
-            Ty::Var(v) => self.ints[v as usize],
-            _ => false,
-        }
+        self.is_int_var(ty) || self.resolve(ty).width().is_some()
     }
 
-    /// `ty` with its outermost variable solved, where an integer unknown
-    /// must be decided now (for its methods, say): it is `Int`.
+    /// Whether `ty` is `Char`, or a character literal's type.
+    pub fn is_char(&self, ty: &Ty) -> bool {
+        self.can_be(ty) == Some(CanBe::Character) || self.resolve(ty) == Ty::Char
+    }
+
+    /// `ty` with its outermost variable solved, where a literal's type
+    /// must be decided now (for its methods, say): it is `Int` or `Char`.
     pub fn concrete(&mut self, ty: &Ty) -> Ty {
         if let Ty::Var(v) = self.resolve(ty)
-            && self.ints[v as usize]
+            && let Some(ty) = self.can_be[v as usize].default()
         {
-            self.subst[v as usize] = Some(Ty::Int);
+            self.subst[v as usize] = Some(ty);
         }
         self.resolve(ty)
     }
 
     /// Whether `ty` is an unknown that must be an integer type.
     pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+        self.can_be(ty) == Some(CanBe::Integer)
     }
 
     /// An integer literal `value`, of a type to be inferred.
@@ -1521,51 +2245,85 @@ impl Checker {
         let ty = self.fresh_int();
         self.literals.push(Literal {
             ty: ty.clone(),
-            value,
-            slot: slot.cloned(),
-            line: self.line,
+            value: LiteralValue::Int(value, slot.cloned()),
+            pos: self.pos,
         });
         ty
     }
 
-    /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, and each literal must fit its type.
-    fn settle_ints(&mut self) -> Checked<()> {
+    /// The character literal `c`, of a type to be inferred: `slot` learns
+    /// whether it is a `U8`.
+    fn char_literal(&mut self, c: char, slot: Option<&Rc<Cell<bool>>>) -> Ty {
+        let ty = self.fresh_of(CanBe::Character);
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value: LiteralValue::Char(c, slot.cloned()),
+            pos: self.pos,
+        });
+        ty
+    }
+
+    /// Once everything is checked: literals' types left unsolved are `Int`
+    /// or `Char`, `todo()`'s are `Nil`, and each literal must fit its type.
+    fn settle_literals(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
-            if self.ints[v] && self.subst[v].is_none() {
-                self.subst[v] = Some(Ty::Int);
+            if self.subst[v].is_none() {
+                self.subst[v] = self.can_be[v].default();
+            }
+        }
+        for ty in std::mem::take(&mut self.todo_types) {
+            if let Ty::Var(v) = self.resolve(&ty) {
+                self.subst[v as usize] = Some(Ty::Nil);
             }
         }
         for literal in &self.literals {
             let Some(width) = self.resolve(&literal.ty).width() else {
                 continue;
             };
-            if !width.fits(literal.value) {
-                self.line = literal.line;
-                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+            let (value, slot) = match &literal.value {
+                LiteralValue::Int(value, slot) => (*value, slot),
+                LiteralValue::Char(c, slot) => {
+                    if !c.is_ascii() {
+                        self.pos = literal.pos;
+                        return Err(format!(
+                            "{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one"
+                        ));
+                    }
+                    if let Some(slot) = slot {
+                        slot.set(true);
+                    }
+                    continue;
+                }
+            };
+            if !width.fits(value) {
+                self.pos = literal.pos;
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(value)) {
                     Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
                     _ => String::new(),
                 };
                 return Err(format!(
                     "{} does not fit in {} ({} to {}){hint}",
-                    literal.value,
+                    value,
                     width.a_name(),
                     width.min(),
                     width.max()
                 ));
             }
-            if let Some(slot) = &literal.slot {
+            if let Some(slot) = slot {
                 slot.set(width);
             }
         }
-        for (ty, owns) in &self.lists {
-            owns.set(self.affine(ty));
+        for (ty, owns) in std::mem::take(&mut self.lists) {
+            owns.set(self.owns(&ty));
+        }
+        for (ty, owns, i) in std::mem::take(&mut self.type_args) {
+            owns[i].set(self.owns(&ty));
         }
         for (ty, line) in &self.negated {
             if let Some(width) = self.resolve(ty).width()
                 && !width.signed()
             {
-                self.line = *line;
+                self.pos = *line;
                 return Err(format!("cannot negate a {}: it has no sign", width.name()));
             }
         }
@@ -1617,7 +2375,7 @@ impl Checker {
     /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Iter(item, eff) => Ty::iter_eff(
                 self.zonk(&item),
@@ -1645,7 +2403,7 @@ impl Checker {
     /// parameters' nodes as those parameters and its own effect's as `own`.
     fn generalize(&self, ty: &Ty, g: &Generalizing) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.generalize(&item, g), self.generalize_eff(eff, g)),
             Ty::Cursor(item) => Ty::Cursor(Rc::new(self.generalize(&item, g))),
@@ -1700,13 +2458,17 @@ impl Checker {
                 if self.occurs(*v, ty) {
                     return false;
                 }
-                if self.ints[*v as usize] {
-                    match ty {
-                        // The other unknown must be an integer too.
-                        Ty::Var(w) => self.ints[*w as usize] = true,
-                        Ty::Int | Ty::Sized(_) => {}
+                let can_be = self.can_be[*v as usize];
+                match ty {
+                    // The other unknown can be only what both can.
+                    Ty::Var(w) => match (can_be, self.can_be[*w as usize]) {
+                        (CanBe::Anything, _) => {}
+                        (_, CanBe::Anything) => self.can_be[*w as usize] = can_be,
+                        (a, b) if a == b => {}
                         _ => return false,
-                    }
+                    },
+                    ty if !can_be.takes(ty) => return false,
+                    _ => {}
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -1778,10 +2540,19 @@ impl Checker {
         let scheme = global.scheme.clone();
         // Code outside functions runs once, now: only functions read the
         // global again later.
+        match self.fns.is_empty() {
+            true => self.reads.insert(name.into()),
+            false => self.uses.insert(name.into()),
+        };
+        Some(scheme)
+    }
+
+    /// Note that the code being checked calls the global `name`, which its
+    /// syntax does not name.
+    fn use_global(&mut self, name: &str) {
         if !self.fns.is_empty() {
             self.uses.insert(name.into());
         }
-        Some(scheme)
     }
 
     /// The static functions of the type `name` (`new` for `Counter.new`).
@@ -1797,20 +2568,54 @@ impl Checker {
     /// fresh unknowns for its type parameters, and fresh effect nodes for
     /// its effect parameters (see [`crate::effects`]).
     fn instantiate(&mut self, scheme: &Scheme, name: &str) -> Ty {
-        let ty = self.instantiate_types(scheme);
+        let (ty, vars) = self.instantiate_types(scheme);
+        self.note_instances(name, &vars, Use::Call);
         self.instantiate_effects(&ty, scheme, name, true)
     }
 
     /// [`Checker::instantiate`] for a trait's method, whichever impl's
-    /// runs: its scheme, not a default method of the same name.
+    /// runs: its scheme, not a default method of the same name. The value
+    /// it is called on, whose type is the first type parameter, is lent, so
+    /// that can be a resource.
     fn instantiate_trait_method(&mut self, scheme: &Scheme, name: &str) -> Ty {
-        let ty = self.instantiate_types(scheme);
+        let (ty, vars) = self.instantiate_types(scheme);
+        self.note_instances(name, &vars, Use::Trait);
         self.instantiate_effects(&ty, scheme, name, false)
     }
 
+    /// Note that the generic function `name` is used, as `how`, with the
+    /// type arguments `args`.
+    fn note_instances(&mut self, name: &str, args: &[Ty], how: Use) {
+        // A trait's method is lent what its first is the type of.
+        let first = usize::from(how == Use::Trait);
+        if args.len() <= first {
+            return;
+        }
+        let f: Rc<str> = name.into();
+        let user = self.user_now();
+        let noted = args.iter().enumerate().skip(first).map(|(param, ty)| Instance {
+            f: f.clone(),
+            param,
+            ty: ty.clone(),
+            pos: self.pos,
+            how,
+            user: user.clone(),
+        });
+        self.instances.extend(noted);
+    }
+
+    /// Whose the code being checked is. Only code in functions runs again
+    /// later.
+    fn user_now(&self) -> User {
+        match self.fns.is_empty() {
+            true => User::Now,
+            false => self.user.clone(),
+        }
+    }
+
     fn instantiate_effects(&mut self, ty: &Ty, scheme: &Scheme, name: &str, provisional: bool) -> Ty {
-        let why = |line| Why {
-            line,
+        let why = |pos| Why {
+            pos,
             what: name.into(),
         };
         // A function of this input: its effect is known at the end.
@@ -1834,8 +2639,7 @@ impl Checker {
             if let Ty::Fn(_, ret, _) = self.resolve_deep(&scheme.ty)
                 && ret.has_vars()
             {
-                self.unknown_results
-                    .push(((*ret).clone(), name.into(), self.line));
+                self.unknown_results.push(((*ret).clone(), name.into(), self.pos));
             }
             let ty = map_effects_with(&ty, &mut |eff| match eff {
                 Eff::Node(n) => match prov.params.iter().position(|p| p == n) {
@@ -1855,11 +2659,11 @@ impl Checker {
                 let copy = self.effects.fresh();
                 outs.push((prov.own, copy));
             }
-            self.effects.pend(name.into(), params, outs, self.line);
+            self.effects.pend(name.into(), params, outs, self.pos);
             return ty;
         }
         let params: Vec<u32> = (0..scheme.effects).map(|_| self.effects.fresh()).collect();
-        let line = self.line;
+        let line = self.pos;
         // The function's own effect: a fresh node that its effect
         // parameters reach.
         let Ty::Fn(ps, ret, own) = ty else {
@@ -1899,30 +2703,52 @@ impl Checker {
         Ty::func_eff(ps, ret, Eff::Node(node))
     }
 
-    fn instantiate_types(&mut self, scheme: &Scheme) -> Ty {
+    /// A fresh copy of `scheme`'s type, and the type arguments in it.
+    fn instantiate_types(&mut self, scheme: &Scheme) -> (Ty, Vec<Ty>) {
         if scheme.params.is_empty() {
-            return scheme.ty.clone();
+            return (scheme.ty.clone(), Vec::new());
         }
         let vars: Vec<Ty> = scheme.params.iter().map(|_| self.fresh()).collect();
-        self.instances.extend(vars.iter().cloned());
         for (var, bounds) in vars.iter().zip(scheme.bounds.iter()) {
             for bound in bounds.iter() {
-                self.obligations.push(Obligation {
-                    ty: var.clone(),
-                    trait_name: bound.clone(),
-                    line: self.line,
-                    // Only code in functions runs again later.
-                    user: if self.fns.is_empty() {
-                        User::Now
-                    } else {
-                        self.user.clone()
-                    },
-                    generics: self.generics.clone(),
-                    bounds: self.bounds.clone(),
-                });
+                self.oblige(var, bound);
             }
         }
-        replace_params(&scheme.ty, &vars)
+        (replace_params(&scheme.ty, &vars), vars)
+    }
+
+    /// Note that `ty` must have the trait `trait_name`: checked once the
+    /// input is.
+    fn oblige(&mut self, ty: &Ty, trait_name: &Rc<str>) {
+        self.obligations.push(Obligation {
+            ty: ty.clone(),
+            trait_name: trait_name.clone(),
+            pos: self.pos,
+            user: self.user_now(),
+            generics: self.generics.clone(),
+            bounds: self.bounds.clone(),
+        });
+    }
+
+    /// Fail unless `ty` has the built-in trait `which`: now if its type is
+    /// known, or else once the input is checked.
+    pub fn require(&mut self, ty: &Ty, which: Auto) -> Checked<()> {
+        let known = self.zonk(ty);
+        if !known.has_vars() {
+            which.check(self, &known, &self.generics, &self.bounds, &mut BTreeSet::new())?;
+        }
+        self.oblige(ty, &which.name().into());
+        Ok(())
+    }
+
+    /// Whether `<` orders values of `ty`: numbers, Chars and Strs, and a
+    /// type parameter with `Ord`.
+    pub fn is_ordered(&self, ty: &Ty) -> bool {
+        let ty = self.zonk(ty);
+        !matches!(ty, Ty::Var(_))
+            && Auto::Ord
+                .check(self, &ty, &self.generics, &self.bounds, &mut BTreeSet::new())
+                .is_ok()
     }
 
     /// Check that the types the input's generic calls chose have the
@@ -1930,7 +2756,7 @@ impl Checker {
     /// The code each was for notes the impls it relies on.
     fn check_obligations(&mut self) -> Checked<()> {
         for o in std::mem::take(&mut self.obligations) {
-            self.line = o.line;
+            self.pos = o.pos;
             let mut impls = Vec::new();
             self.satisfies(&o.ty, &o.trait_name, &o, &mut impls)?;
             let uses = match &o.user {
@@ -1960,6 +2786,12 @@ impl Checker {
         impls: &mut Vec<Rc<str>>,
     ) -> Checked<()> {
         let ty = self.zonk(ty);
+        if let Some(which) = Auto::named(trait_name) {
+            let mut looked = BTreeSet::new();
+            which.check(self, &ty, &o.generics, &o.bounds, &mut looked)?;
+            impls.extend(looked);
+            return Ok(());
+        }
         match &ty {
             Ty::Var(_) => Err(format!(
                 "cannot tell which type should implement {trait_name} here: add a type"
@@ -1984,6 +2816,7 @@ impl Checker {
                     ));
                 };
                 impls.push(impl_tag(trait_name, key));
+                self.impl_takes_no_resource(&ty, trait_name)?;
                 let args: Vec<Ty> = match &ty {
                     Ty::List(item) => vec![(**item).clone()],
                     Ty::Named(_, args) => args.to_vec(),
@@ -2001,17 +2834,32 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if let Some((depth, _)) = self.local_at(name)
+            && let Some(Move {
+                pos,
+                unsure: Some(ty),
+            }) = self.moved.get(&(depth, Rc::from(name))).cloned()
+        {
+            self.unsure_uses.push((ty, self.pos, moved_error(name, pos)));
+        }
         let next_receiver = std::mem::take(&mut self.next_receiver);
         if let Some((depth, local)) = self.local_at(name) {
-            if let Some(line) = self.moved.get(&(depth, Rc::from(name))) {
+            if let Some(Move { pos, unsure: None }) = self.moved.get(&(depth, Rc::from(name))) {
+                let line = pos.line;
                 if matches!(self.resolve(&local.ty), Ty::Iter(..)) {
                     return Err(format!(
                         "{name} is an Iter, and line {line} used it: an Iter is used once, so make another"
                     ));
                 }
-                return Err(format!(
-                    "{name} was moved on line {line}, so it cannot be used after that"
-                ));
+                // A list that can change has one name at a time.
+                let copy = collection(&self.resolve(&local.ty)).filter(|_| !self.affine(&local.ty));
+                return Err(match copy {
+                    Some(copy) => format!(
+                        "{name} was moved on line {line}, so it cannot be used after that: to keep using it, move a copy there: {}",
+                        copy.copy(name)
+                    ),
+                    None => moved_error(name, *pos),
+                });
             }
             if self.fns.last().is_some_and(|f| depth < f.base) && self.affine(&local.ty) {
                 return Err(format!(
@@ -2037,24 +2885,42 @@ impl Checker {
                         "a function cannot capture the Iter {name}: use it where it is made"
                     ));
                 }
-                self.moved.insert((depth, Rc::from(name)), self.line);
+                self.moved.insert((depth, Rc::from(name)), Move::at(self.pos));
+            }
+            // A function using a variable from around it: its list
+            // cannot move out of it any more.
+            if self.fns.last().is_some_and(|f| depth < f.base) {
+                let line = self.pos.line;
+                // A list lent to a function around, or a function that
+                // uses one: each function in between now uses it.
+                let (lends, ty, uses) = {
+                    let local = &self.scopes[depth][name];
+                    (local.lends_list, local.ty.clone(), local.uses_lent.clone())
+                };
+                let lent = match lends {
+                    Some(Lender::Caller) if self.list_like(&Expr::Var(name.into()), &ty).is_some() => {
+                        Some(Rc::from(name))
+                    }
+                    _ => uses,
+                };
+                if let Some(lent) = lent {
+                    for f in self.fns.iter_mut().filter(|f| depth < f.base) {
+                        f.uses_lent.get_or_insert_with(|| lent.clone());
+                    }
+                }
+                if let Some(local) = self.scopes[depth].get_mut(name) {
+                    local.captured.get_or_insert(line);
+                }
             }
         }
         if self.local_at(name).is_none()
             && let Some(scheme) = self.scheme_of(name)
         {
+            self.can_be_called(name)?;
             return Ok(self.instantiate(&scheme, name));
         }
         if let Some(scheme) = self.scheme_of(name) {
             return Ok(scheme.ty);
-        }
-        if let Some((ty, holds)) = self.case(name) {
-            if holds.is_some() {
-                return Err(format!(
-                    "{name} holds a value: write {name}(x), or pass fn(x) {{ {name}(x) }}"
-                ));
-            }
-            return Ok(ty);
         }
         if let Some(builtin) = builtins::find(name) {
             return Err(match builtin.method {
@@ -2072,39 +2938,119 @@ impl Checker {
             }
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
-                Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
+                Body::Enum(_) => format!(
+                    "{name} is a type: make one with one of its cases, like {}",
+                    case_of(name, &info.body)
+                ),
             });
         }
-        Err(format!("{name} is not defined"))
+        // Only a module's name has a path, and what it names is there.
+        if name.contains('/') {
+            return Err(format!(
+                "{name} is not set yet when this reads it: define that first, or if two modules' lets need each other's, move one to a third module"
+            ));
+        }
+        Err(format!("{name} is not defined{}", self.as_a_case(name)))
     }
 
-    /// The case `name`: the type it makes (with fresh unknowns for its
-    /// enum's type parameters) and the type of the value it holds.
-    fn case(&mut self, name: &str) -> Option<(Ty, Option<Ty>)> {
-        let owner = self.case_type(name)?;
-        let info = self.type_info(&owner)?;
-        let Body::Enum(cases) = &info.body else {
-            return None;
+    /// If an enum has a case named `name`, which is not defined, how to
+    /// write that.
+    fn as_a_case(&self, name: &str) -> String {
+        let has = |info: &TypeInfo| matches!(&info.body, Body::Enum(cases) if cases.iter().any(|(c, _)| **c == *name));
+        match self.types.iter().find(|(_, info)| has(info)) {
+            Some((owner, _)) => {
+                let owner = own_name(owner);
+                format!(": the case of {owner} is .{name}, or {owner}.{name} where nothing says its type")
+            }
+            None => String::new(),
+        }
+    }
+
+    /// The case `case`, where a `wanted` goes: the type it makes (with
+    /// fresh unknowns for its enum's type parameters) and what it holds,
+    /// each part with what is wanted of it.
+    fn case(&mut self, case: &CaseName, wanted: Option<&Ty>) -> Checked<(Ty, Holds<Part>)> {
+        let wanted = wanted.map(|ty| self.resolve(ty));
+        let owner = match (&case.owner, &wanted) {
+            (Some(owner), _) => owner.clone(),
+            (None, Some(Ty::Named(name, _))) => name.clone(),
+            (None, None | Some(Ty::Var(_))) => {
+                let has = |body: &Body| matches!(body, Body::Enum(cases) if cases.iter().any(|(c, _)| *c == case.name));
+                let owner = self.types.iter().find(|(_, info)| has(&info.body));
+                let owner = owner.map_or("Kind", |(name, _)| own_name(name));
+                return Err(format!(
+                    "nothing here says which enum {case} is a case of: write {owner}.{}",
+                    case.name
+                ));
+            }
+            (None, Some(ty)) => {
+                return Err(format!(
+                    "{case} is an enum's case, but this should be a {}",
+                    self.display(ty)
+                ));
+            }
         };
+        let Some(info) = self.type_info(&owner) else {
+            return Err(format!("unknown type {owner}"));
+        };
+        let Some(holds) = info.body.case(&case.name) else {
+            return Err(no_case(&owner, &case.name, &info));
+        };
+        case.note(&owner);
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
-        let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
-        let holds = holds.map(|ty| replace_params(ty, &vars));
+        let hints = match wanted {
+            Some(Ty::Named(name, args)) if name == owner => args.to_vec(),
+            _ => vars.clone(),
+        };
+        let holds = holds.map(|ty| Part {
+            ty: replace_params(ty, &vars),
+            wanted: replace_params(ty, &hints),
+        });
         self.use_type(&owner);
         self.well_formed(&owner, &vars);
-        Some((Ty::Named(owner, vars.into()), holds))
+        Ok((Ty::Named(owner, vars.into()), holds))
+    }
+
+    /// `case` or `case(args)`, where a `wanted` goes.
+    fn case_made(&mut self, case: &CaseName, args: Option<&Args>, wanted: Option<&Ty>) -> Checked<Ty> {
+        let (ty, holds) = self.case(case, wanted)?;
+        let holds = match (holds, args) {
+            (Holds::Nothing, None) => return Ok(ty),
+            (Holds::Nothing, Some(_)) => {
+                return Err(format!("{case} holds no value: write just {case}"));
+            }
+            (Holds::One(_), None) => {
+                return Err(format!(
+                    "{case} holds a value: write {case}(x), or pass fn(x) {{ {case}(x) }}"
+                ));
+            }
+            (Holds::Fields(fields), _) => {
+                let fields: Vec<String> = fields.iter().map(|(f, _)| format!("{f}: ...")).collect();
+                return Err(format!(
+                    "{case} holds a value for each of its fields: make one with {case} {{ {} }}",
+                    fields.join(", ")
+                ));
+            }
+            (Holds::One(holds), Some(_)) => holds,
+        };
+        let args = args.expect("matched above");
+        self.arrange(&case.shown, &None, args)?;
+        let [arg] = &args.given[..] else {
+            return Err(format!("{case} holds one value, not {}", args.given.len()));
+        };
+        self.expect_part(arg, &holds, &format!("the value in {case}"))?;
+        self.consume(arg, &holds.ty)?;
+        Ok(ty)
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
-        // A built-in method's name is only ever written after a dot, so a
-        // value may have it (`let next = a + b`); a function may not.
-        if builtins::find(name).is_some_and(|b| !b.method || kind == Kind::Fn) {
+        // A built-in method is only reached after a dot, so its name is free
+        // for anything: `let next = a + b`, `fn next(n: Int)`.
+        if builtins::find(own_name(name)).is_some_and(|b| !b.method) {
             return Err(format!("{name} is built in: pick another name"));
         }
         if let Some((key, method)) = name.split_once('.') {
             hides_built_in(key, method)?;
-        }
-        if let Some(owner) = self.case_type(name) {
-            return Err(format!("{name} is a case of {owner}: pick another name"));
         }
         if !self.scopes.is_empty() {
             self.not_shadowing(name, false)?;
@@ -2116,7 +3062,7 @@ impl Checker {
                         "{name} is already defined here: assign it with {name} = ..., or pick another name"
                     ));
                 }
-                let line = self.line;
+                let line = self.pos;
                 scope.insert(name.clone(), Local::new(ty, kind, false, line));
             }
             None => {
@@ -2138,6 +3084,11 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        slots: None,
+                        moves: Rc::new([]),
+                        changes: None,
+                        layout: false,
+                        requires: Rc::new([]),
                     },
                 );
             }
@@ -2217,7 +3168,7 @@ impl Checker {
                         .clone()
                         .ok_or_else(|| "Self is the type a trait or impl is for: use it only in one".into());
                 }
-                if self.traits.contains_key(name) {
+                if self.is_trait(name) {
                     return Err(format!(
                         "{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"
                     ));
@@ -2230,6 +3181,7 @@ impl Checker {
                     "Str" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
+                    "Writer" if self.in_prelude => Ty::Writer,
                     name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
                     "List" => {
                         arity(1)?;
@@ -2277,12 +3229,14 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
+                StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => {
+                    pattern.names()
+                }
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
                 StmtKind::Impl(def) => {
-                    self.line = stmt.line;
+                    self.pos = stmt.pos;
                     if !impls.insert((&def.trait_name, &def.target)) {
                         return Err(format!("impl {} is here twice", def.title()));
                     }
@@ -2296,7 +3250,7 @@ impl Checker {
             // `let _ = ...` drops a value on purpose, as often as needed.
             for name in defined.into_iter().filter(|name| &***name != "_") {
                 if !names.insert(name.clone()) {
-                    self.line = stmt.line;
+                    self.pos = stmt.pos;
                     if let StmtKind::Impl(def) = &stmt.kind {
                         return Err(format!(
                             "{name} is defined twice here: impl {} defines it too",
@@ -2311,7 +3265,7 @@ impl Checker {
         }
         for stmt in &block.stmts {
             if let StmtKind::Impl(def) = &stmt.kind {
-                self.line = stmt.line;
+                self.pos = stmt.pos;
                 if !self.scopes.is_empty() {
                     return Err("impls are defined at the top level, not inside a block".into());
                 }
@@ -2322,7 +3276,7 @@ impl Checker {
         }
         for stmt in &block.stmts {
             if let StmtKind::Fn(def) = &stmt.kind {
-                self.line = stmt.line;
+                self.pos = stmt.pos;
                 let top = self.scopes.is_empty();
                 if !def.generics.is_empty() && !top {
                     return Err("only top-level functions can be generic".into());
@@ -2330,6 +3284,12 @@ impl Checker {
                 let name = def.name.as_ref().expect("named");
                 if def.receiver.is_some() && !top {
                     return Err("methods are defined at the top level, not inside a block".into());
+                }
+                // `m[key]`, `==` and the interpreter count on them.
+                let built_in =
+                    of_collection(name) || name.split_once('.').is_some_and(|(key, _)| key == STREAM);
+                if !self.in_prelude && built_in && self.globals.contains_key(name) {
+                    return Err(format!("{name} is built in: pick another name"));
                 }
                 if let Some(owner) = self.owners.get(name).filter(|_| top) {
                     let (key, _) = name.split_once('.').expect("a method");
@@ -2343,11 +3303,16 @@ impl Checker {
                 } else {
                     self.signature(def)
                 };
-                let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
+                let slots = ty.and_then(|ty| {
+                    let slots = self.slots(def, &ty)?;
+                    self.define(name, ty, Kind::Fn)?;
+                    Ok(slots)
+                });
                 if top {
                     self.clear_generics();
                 }
-                ty?;
+                let slots = slots?;
+                self.requires_fit(name, def, top)?;
                 if top {
                     self.drop_method(name, def)?;
                     if let Some((key, "drop")) = name.split_once('.')
@@ -2364,9 +3329,39 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
+                    global.slots = slots;
+                    global.changes = def.params.iter().position(|p| p.changes);
+                    global.layout = def.layout;
+                    global.requires = def.requires.iter().map(|r| r.node.clone()).collect();
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
+                } else if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
+                    local.slots = slots;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if the function `name` cannot have the `requires` that `def` does.
+    fn requires_fit(&mut self, name: &str, def: &FnDef, top: bool) -> Checked<()> {
+        for one in &def.requires {
+            let interface = &one.node;
+            self.pos = one.pos;
+            if !top {
+                return Err(format!(
+                    "only top-level functions have requires: {name} can call {interface} if the block it is in is one where that is there"
+                ));
+            }
+            if name.ends_with(".drop") {
+                return Err(format!(
+                    "{name} runs by itself, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+                ));
+            }
+            if !self.may_be_missing(interface) {
+                return Err(format!(
+                    "requires is for an interface that a use optional line names, and {interface} is not one"
+                ));
             }
         }
         Ok(())
@@ -2374,7 +3369,7 @@ impl Checker {
 
     /// The type of `base.field`, a field that can change: a class's (or
     /// resource's) `var` field.
-    fn changeable_field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
+    fn changeable_field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<Ty> {
         let base_ty = self.expr(base)?;
         let field_ty = self.field_of(&base_ty, field)?;
         // A resource made just for this would never be dropped.
@@ -2388,7 +3383,7 @@ impl Checker {
         };
         let info = self.type_info(&name).expect("a known type");
         if !info.class {
-            let from = match base {
+            let from = match &base.node {
                 Expr::Var(v) => &**v,
                 _ => "x",
             };
@@ -2464,6 +3459,22 @@ impl Checker {
         Some((path, depth))
     }
 
+    /// The list, Map or Set that the chain `iter` walks: `m` in
+    /// `m.keys().filter(f)`.
+    fn iter_source<'a>(&self, iter: &'a Expr) -> Option<&'a Expr> {
+        let Expr::Method(receiver, _, _, chosen) = iter else {
+            return None;
+        };
+        let Callee::Method(method) = &*chosen.borrow() else {
+            return None;
+        };
+        match &**method {
+            "List.iter" | "List.rev" | "Map.iter" | "Map.keys" | "Map.values" | "Set.iter" => Some(receiver),
+            method if method.starts_with("Iter.") => self.iter_source(receiver),
+            _ => None,
+        }
+    }
+
     /// Fail if the list `list` that code changes in place (a push, a pop,
     /// or an item assigned) is one a loop around it walks.
     fn not_walked(&self, list: &Expr) -> Checked<()> {
@@ -2514,15 +3525,18 @@ impl Checker {
             })
             .collect();
         for (stmt, def) in &defs {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             if !self.scopes.is_empty() {
                 return Err("traits are defined at the top level, not inside a block".into());
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) || &**name == "Self" {
+            if BUILT_IN_TYPES.contains(&own_name(name))
+                || Auto::named(own_name(name)).is_some()
+                || own_name(name) == "Self"
+            {
                 return Err(format!("{name} is built in: pick another name"));
             }
-            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            if !own_name(name).starts_with(|c: char| c.is_ascii_uppercase()) {
                 return Err(format!(
                     "trait names start with a capital letter, like {}",
                     capitalize(name)
@@ -2530,9 +3544,6 @@ impl Checker {
             }
             if self.types.contains_key(name) {
                 return Err(format!("{name} is a type: pick another name for the trait"));
-            }
-            if let Some(owner) = self.case_type(name) {
-                return Err(format!("{name} is a case of {owner}: pick another name"));
             }
             // Every name first, so methods can name any of them.
             self.traits.insert(
@@ -2545,27 +3556,31 @@ impl Checker {
             );
         }
         for (stmt, def) in &defs {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             let mut methods = Vec::new();
             for method in &def.methods {
-                self.line = method.def.line;
+                self.pos = method.def.pos;
                 let scheme = self.set_generics(&method.def).and_then(|()| {
                     let ty = self.signature_as(&method.def, Sig::Trait)?;
+                    let slots = self.slots(&method.def, &ty)?;
                     let effects = match ty.eff() {
                         Some(Eff::Params(ps)) => ps.len() as u32,
                         _ => 0,
                     };
-                    Ok(Scheme {
+                    let scheme = Scheme {
                         params: self.generics.clone(),
                         bounds: self.bounds.clone(),
                         ty,
                         effects,
-                    })
+                    };
+                    Ok((scheme, slots))
                 });
                 self.clear_generics();
+                let (scheme, slots) = scheme?;
                 methods.push(TraitMethodInfo {
                     name: method.def.method_name().into(),
-                    scheme: scheme?,
+                    scheme,
+                    slots,
                     default: method.default,
                 });
             }
@@ -2582,7 +3597,7 @@ impl Checker {
             if !method.default {
                 continue;
             }
-            self.line = method.def.line;
+            self.pos = method.def.pos;
             // Its effect parameters as nodes, to see what reaches its own.
             let name: Rc<str> = format!("{}.{}", def.name, m.name).into();
             let n = m.scheme.effects;
@@ -2649,7 +3664,7 @@ impl Checker {
             }
             name => {
                 let Some(info) = self.type_info(name) else {
-                    if self.traits.contains_key(name) {
+                    if self.is_trait(name) {
                         return Err(format!(
                             "{name} is a trait: an impl is for a type, like impl Show for Point"
                         ));
@@ -2692,6 +3707,11 @@ impl Checker {
             if self.type_info(trait_name).is_some() {
                 return Err(format!("{trait_name} is a type, not a trait"));
             }
+            if Auto::named(trait_name).is_some() {
+                return Err(format!(
+                    "{trait_name} is not implemented by hand: a type has it when everything it holds does"
+                ));
+            }
             return Err(format!("unknown trait {trait_name}"));
         };
         let target = self.impl_target(def)?;
@@ -2704,7 +3724,7 @@ impl Checker {
         for method in &def.methods {
             let name = method.method_name();
             if !info.methods.iter().any(|m| *m.name == *name) {
-                self.line = method.line;
+                self.pos = method.pos;
                 let all: Vec<&str> = info.methods.iter().map(|m| &*m.name).collect();
                 return Err(format!(
                     "{trait_name} has no method {name} (its methods: {})",
@@ -2773,7 +3793,7 @@ impl Checker {
                 .collect()
         };
         for method in &def.methods {
-            self.line = method.line;
+            self.pos = method.pos;
             let name = method.name.as_ref().expect("named");
             let m = info
                 .methods
@@ -2828,7 +3848,29 @@ impl Checker {
                     "{name} should be {expected}, as trait {trait_name} says, not {found}"
                 ));
             }
+            // Calls go by the trait, whichever type's method they reach.
+            let optional = method.params.iter().find(|p| p.default.is_some());
+            if let Some(what) = optional.map(|p| &p.name).or(method.symmetric.first()) {
+                return Err(format!(
+                    "{name} takes its arguments as trait {trait_name} says: leave out what it says of {what}, its {}",
+                    if optional.is_some() {
+                        "default"
+                    } else {
+                        "symmetric"
+                    }
+                ));
+            }
+            let own = method.params.iter().filter(|p| &*p.name != "self");
+            for (slot, own) in m.slots.as_ref().into_iter().flat_map(|s| s.iter()).zip(own) {
+                if slot.named() && !same_param(&slot.name, &own.name) {
+                    return Err(format!(
+                        "{name} has {} where trait {trait_name} has {}: calls go by the trait's names, so use them here too",
+                        own.name, slot.name
+                    ));
+                }
+            }
             self.define(name, ty, Kind::Fn)?;
+            self.globals.get_mut(name).expect("defined").slots = m.slots.clone();
             self.clear_generics();
         }
         // The defaults it leaves to the trait.
@@ -2861,6 +3903,11 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    slots: m.slots.clone(),
+                    moves: Rc::new([]),
+                    changes: None,
+                    layout: false,
+                    requires: Rc::new([]),
                 },
             );
         }
@@ -2910,7 +3957,7 @@ impl Checker {
         let target = self.impl_target(def)?;
         let mut names = Vec::new();
         for method in &def.methods {
-            self.line = method.line;
+            self.pos = method.pos;
             let name = method.name.clone().expect("named");
             let ty = self.globals[&name].scheme.ty.clone();
             self.user = User::Global(name.clone());
@@ -2948,16 +3995,34 @@ impl Checker {
                 _ => None,
             })
             .collect();
-        let capital = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+        let capital = |name: &str| own_name(name).starts_with(|c: char| c.is_ascii_uppercase());
         for (stmt, def) in &defs {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             if !self.scopes.is_empty() {
                 return Err(
                     "records, classes and enums are defined at the top level, not inside a block".into(),
                 );
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) {
+            // What an earlier byte layout gave it goes: a new one gives it
+            // again.
+            let prefix = format!("{name}.");
+            let given = |global: &str, g: &Global| g.layout && global.starts_with(&prefix);
+            let stale: Vec<Rc<str>> = self
+                .globals
+                .iter()
+                .filter(|(global, g)| given(global, g))
+                .map(|(global, _)| global.clone())
+                .collect();
+            for global in stale {
+                self.globals.remove(&global);
+                self.removed.insert(global);
+            }
+            // (The prelude defines some of them.)
+            let built_in = COLLECTIONS.contains(&own_name(name))
+                || BUILT_IN_TYPES.contains(&own_name(name))
+                || own_name(name) == STREAM;
+            if built_in && !self.in_prelude {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !capital(name) {
@@ -2966,13 +4031,10 @@ impl Checker {
                     capitalize(name)
                 ));
             }
-            if let Some(owner) = self.case_type(name) {
-                return Err(format!("{name} is a case of {owner}: pick another name"));
-            }
-            if &**name == "Self" {
+            if own_name(name) == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
-            if self.traits.contains_key(name) {
+            if self.is_trait(name) {
                 return Err(format!("{name} is a trait: pick another name"));
             }
             for param in &def.generics {
@@ -2985,7 +4047,7 @@ impl Checker {
                         "{param} is a type: name {name}'s type parameter something else, like {name}<T>"
                     ));
                 }
-                if self.traits.contains_key(param) {
+                if self.is_trait(param) {
                     return Err(format!(
                         "{param} is a trait: name {name}'s type parameter something else, like {name}<T>"
                     ));
@@ -3009,23 +4071,29 @@ impl Checker {
                             .collect(),
                         _ => Rc::new([]),
                     },
-                    source: Some(def.source.clone()),
+                    defaults: Rc::default(),
+                    source: def.source.clone(),
                 },
             );
         }
-        // An enum defined again loses its old cases.
-        self.cases
-            .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             let fields: Vec<&Rc<str>> = match &def.body {
                 TypeBody::Record(fields) => fields.iter().map(|(f, _)| f).collect(),
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     fields.iter().map(|(f, ..)| f).collect()
                 }
-                TypeBody::Enum(_) => Vec::new(),
+                TypeBody::Enum(cases) => cases
+                    .iter()
+                    .filter_map(|(_, holds)| match holds {
+                        Holds::Fields(fields) => Some(fields),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|(f, _)| f)
+                    .collect(),
             };
-            if !self.allow_host
+            if !self.host_lines.contains(&def.pos.line)
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
             {
                 return Err(format!(
@@ -3037,7 +4105,7 @@ impl Checker {
                 TypeBody::Class(fields) | TypeBody::Resource(fields) => {
                     fields.iter().map(|(_, te, _)| te).collect()
                 }
-                TypeBody::Enum(cases) => cases.iter().filter_map(|(_, te)| te.as_ref()).collect(),
+                TypeBody::Enum(cases) => cases.iter().flat_map(|(_, holds)| holds.types()).collect(),
             };
             if field_types.into_iter().any(names_iter) {
                 return Err(format!(
@@ -3052,12 +4120,10 @@ impl Checker {
             self.generics = saved;
             self.bounds = saved_bounds;
             let body = body?;
-            let held: Vec<&Ty> = match &body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-            };
             for (i, param) in def.generics.iter().enumerate() {
-                if !held.iter().any(|ty| ty.has_param(i as u32)) {
+                // A Stream's say what its writer gives, which its type does not.
+                let writer = body.types().any(|ty| *ty == Ty::Writer);
+                if !writer && !body.types().any(|ty| ty.has_param(i as u32)) {
                     return Err(format!(
                         "{} never uses its type parameter {param}: give a field or case a {param}, or leave {param} out",
                         def.name
@@ -3071,12 +4137,8 @@ impl Checker {
         // `List<Tree<T>>`, not a `Tree<List<T>>`, which would hold a
         // `Tree<List<List<T>>>`, and so on without end.
         for (stmt, def) in &defs {
-            self.line = stmt.line;
-            let held: Vec<Ty> = match &self.types[&def.name].body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty.clone()).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.clone()).collect(),
-            };
-            for ty in &held {
+            self.pos = stmt.pos;
+            for ty in self.types[&def.name].body.types() {
                 if let Some(bad) = self.growing(ty, &def.name) {
                     return Err(format!(
                         "{} holds {}, which holds {} again: a type that holds itself passes its type parameters on as they are, like {}<{}>",
@@ -3093,7 +4155,7 @@ impl Checker {
         // holder has no one moment to drop it. (A record holding one is
         // moved like one, so it has one owner.)
         for (stmt, def) in &defs {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             if !matches!(def.body, TypeBody::Class(_)) {
                 continue;
             }
@@ -3123,13 +4185,205 @@ impl Checker {
                     continue;
                 }
                 if let Some((field, ty)) = fields.iter().find(|(_, ty)| self.affine(ty)) {
-                    self.line = defs[0].0.line;
+                    self.pos = defs[0].0.pos;
                     return Err(format!(
                         "{name} holds {field}: {}, which would be a resource: make {name} a resource too, in the same input",
                         self.display(ty)
                     ));
                 }
             }
+        }
+        self.defaults(defs)
+    }
+
+    /// Check the defaults of the fields of `defs`, each after those of the
+    /// records its own are made of, and note them for [`Checker::record`].
+    fn defaults(&mut self, defs: Vec<(&Stmt, &Rc<TypeDef>)>) -> Checked<()> {
+        let mut todo: Vec<&Rc<TypeDef>> = defs.into_iter().map(|(_, def)| def).collect();
+        todo.retain(|def| !def.defaults.is_empty());
+        while !todo.is_empty() {
+            let ready = |def: &&Rc<TypeDef>| {
+                let mut made = Vec::new();
+                def.defaults
+                    .iter()
+                    .for_each(|(_, value)| records_in(value, &mut made));
+                !todo.iter().any(|other| made.contains(&other.name))
+            };
+            let Some(next) = todo.iter().position(ready) else {
+                self.pos = todo[0].defaults[0].1.pos;
+                return Err(format!(
+                    "a default of {} is made with that default again, without end: give the field a value there",
+                    todo[0].name
+                ));
+            };
+            let def = todo.remove(next);
+            let info = self.types[&def.name].clone();
+            let Body::Record(fields) = &info.body else {
+                unreachable!("only fields have defaults");
+            };
+            let saved = std::mem::replace(&mut self.generics, info.generics.clone());
+            let saved_bounds = std::mem::replace(&mut self.bounds, info.bounds.clone());
+            let mut defaults = Vec::new();
+            for (field, value) in &def.defaults {
+                self.pos = value.pos;
+                let Some(constant) = value.constant() else {
+                    return Err(not_constant(field));
+                };
+                let (_, ty) = fields.iter().find(|(f, _)| f == field).expect("its own field");
+                self.expect(value, ty, &format!("the default of {field}"))?;
+                defaults.push((field.clone(), At::new(value.pos, constant)));
+            }
+            self.generics = saved;
+            self.bounds = saved_bounds;
+            self.types.get_mut(&def.name).expect("defined").defaults = Rc::new(defaults);
+        }
+        Ok(())
+    }
+
+    /// The parameters of `def`, a function of type `ty`, as its calls see
+    /// them. Their defaults have to be constants of their types.
+    fn slots(&mut self, def: &FnDef, ty: &Ty) -> Checked<Slots> {
+        let Ty::Fn(types, ..) = ty else {
+            unreachable!("a function's type");
+        };
+        let mut slots = Vec::new();
+        for (i, (param, ty)) in def.params.iter().zip(types.iter()).enumerate() {
+            if &*param.name == "self" {
+                continue;
+            }
+            let default = match &param.default {
+                Some(value) => {
+                    let outer = std::mem::replace(&mut self.pos, value.pos);
+                    let Some(constant) = value.constant() else {
+                        return Err(not_constant(&param.name));
+                    };
+                    self.expect(value, ty, &format!("the default of {}", param.name))?;
+                    self.pos = outer;
+                    Some(Rc::new(At::new(value.pos, constant)))
+                }
+                None => None,
+            };
+            slots.push(Slot {
+                name: called(&param.name),
+                twin: def.twin(i).map(called),
+                default,
+            });
+        }
+        Ok(Some(slots.into()))
+    }
+
+    /// The parameters of the function `f`, a local or a global, if calls
+    /// can name them.
+    fn slots_of(&self, f: &str) -> Slots {
+        match self.local_at(f) {
+            Some((_, local)) => local.slots.clone(),
+            None => self.globals.get(f)?.slots.clone(),
+        }
+    }
+
+    /// Match the arguments of a call of `f` with its parameters `slots`:
+    /// the names they give are right, those that have to have one do, and
+    /// each parameter left out gets its default. As in a record, a variable
+    /// with the parameter's own name says which it is: `move(from, to)`.
+    fn arrange(&mut self, f: &str, slots: &Slots, args: &Args) -> Checked<()> {
+        let names = || args.names.iter().flatten();
+        let Some(slots) = slots else {
+            return match names().next() {
+                Some(name) => {
+                    self.pos = name.pos;
+                    Err(format!(
+                        "{f} has no names for its arguments: leave out {}:",
+                        name.node
+                    ))
+                }
+                None => Ok(()),
+            };
+        };
+        // Then the call says how many it takes.
+        let all_required = slots.iter().all(|s| s.default.is_none());
+        if all_required && names().next().is_none() && args.given.len() != slots.len() {
+            return Ok(());
+        }
+        let call = self.pos;
+        let mut defaults = Vec::new();
+        let mut next = 0;
+        for ((name, value), variable) in args.names.iter().zip(&args.given).zip(&args.variables) {
+            let at = match name {
+                Some(name) => {
+                    self.pos = name.pos;
+                    let Some(at) = slots.iter().position(|s| s.name == name.node) else {
+                        let has: Vec<&str> = slots.iter().map(|s| &*s.name).collect();
+                        return Err(match has.is_empty() {
+                            true => format!("{f} has no parameter {}: it takes none", name.node),
+                            false => format!("{f} has no parameter {}, only {}", name.node, has.join(", ")),
+                        });
+                    };
+                    if at < next {
+                        let given = !defaults.iter().any(|(i, _)| *i == at);
+                        return Err(match given {
+                            true => format!("{f} gets its argument {} twice", name.node),
+                            false => format!(
+                                "{} goes before {}: arguments are in the order of {f}'s parameters",
+                                name.node,
+                                slots[next - 1].name
+                            ),
+                        });
+                    }
+                    at
+                }
+                None => {
+                    self.pos = value.pos;
+                    let Some(slot) = slots.get(next) else {
+                        let n = slots.len();
+                        return Err(format!(
+                            "{f} takes {n} argument{} at most, not {}",
+                            if n == 1 { "" } else { "s" },
+                            args.given.len()
+                        ));
+                    };
+                    let name = &slot.name;
+                    if slot.default.is_some() {
+                        let named = slots[next..]
+                            .iter()
+                            .position(|s| Some(&s.name) == variable.as_ref());
+                        next + named
+                            .ok_or_else(|| format!("{name} is optional in {f}, so name it: {name}: ..."))?
+                    } else if Some(name) == variable.as_ref() {
+                        next
+                    } else if let Some(twin) = &slot.twin {
+                        return Err(format!(
+                            "name this argument of {f}, as {name}: ... ({name} and {twin} are of one type, so nothing would tell if they were swapped)"
+                        ));
+                    } else {
+                        next
+                    }
+                }
+            };
+            self.pos = call;
+            self.left_out(f, slots, next..at, &mut defaults)?;
+            next = at + 1;
+        }
+        self.left_out(f, slots, next..slots.len(), &mut defaults)?;
+        args.defaults.get_or_init(|| defaults);
+        Ok(())
+    }
+
+    /// Give the parameters of `f` in `range`, which a call leaves out, their
+    /// defaults, or fail if one has none.
+    fn left_out(
+        &self,
+        f: &str,
+        slots: &[Slot],
+        range: std::ops::Range<usize>,
+        defaults: &mut Vec<(usize, At<Expr>)>,
+    ) -> Checked<()> {
+        for at in range {
+            let Some(value) = &slots[at].default else {
+                return Err(format!("{f} needs its argument {} too", slots[at].name));
+            };
+            let constant = value.constant().expect("checked where it is defined");
+            // An error about it is the call's.
+            defaults.push((at, At::new(self.pos, constant)));
         }
         Ok(())
     }
@@ -3143,8 +4397,8 @@ impl Checker {
             };
             for (param, bounds) in def.generics.iter().zip(&def.bounds) {
                 for bound in bounds {
-                    if !self.traits.contains_key(bound) {
-                        self.line = stmt.line;
+                    if !self.is_trait(bound) {
+                        self.pos = stmt.pos;
                         return Err(if self.type_info(bound).is_some() {
                             format!(
                                 "{bound} is a type, not a trait: {param} must be a trait's, like {param}: Show"
@@ -3167,18 +4421,7 @@ impl Checker {
         };
         for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
             for bound in bounds.iter() {
-                self.obligations.push(Obligation {
-                    ty: arg.clone(),
-                    trait_name: bound.clone(),
-                    line: self.line,
-                    user: if self.fns.is_empty() {
-                        User::Now
-                    } else {
-                        self.user.clone()
-                    },
-                    generics: self.generics.clone(),
-                    bounds: self.bounds.clone(),
-                });
+                self.oblige(arg, bound);
             }
         }
     }
@@ -3254,11 +4497,7 @@ impl Checker {
                 continue;
             };
             let mut names = Vec::new();
-            let held: Vec<&Ty> = match &info.body {
-                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-            };
-            for ty in held {
+            for ty in info.body.types() {
                 named_in(ty, &mut names);
             }
             todo.extend(names);
@@ -3283,25 +4522,14 @@ impl Checker {
             ),
             TypeBody::Enum(cases) => {
                 let mut out = Vec::new();
-                for (case, te) in cases {
-                    if !case.starts_with(|c: char| c.is_ascii_uppercase()) {
+                for (case, holds) in cases {
+                    if !own_name(case).starts_with(|c: char| c.is_ascii_uppercase()) {
                         return Err(format!(
                             "case names start with a capital letter, like {}",
                             capitalize(case)
                         ));
                     }
-                    if let Some(owner) = self.case_type(case) {
-                        return Err(format!("{case} is already a case of {owner}: pick another name"));
-                    }
-                    if self.globals.contains_key(case) || builtins::find(case).is_some() {
-                        return Err(format!("{case} is already defined: pick another name"));
-                    }
-                    self.cases.insert(case.clone(), def.name.clone());
-                    let ty = match te {
-                        Some(te) => Some(self.type_expr(te)?),
-                        None => None,
-                    };
-                    out.push((case.clone(), ty));
+                    out.push((case.clone(), holds.try_map(|te| self.type_expr(te))?));
                 }
                 Body::Enum(out)
             }
@@ -3322,6 +4550,7 @@ impl Checker {
             // So does a tuple, as a record.
             Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, seen)),
             Ty::Named(name, args) => (name, args),
+            Ty::Param(i) => return self.resource_param == Some(i),
             _ => return false,
         };
         if args.iter().any(|a| self.affine_in(a, seen)) {
@@ -3338,9 +4567,11 @@ impl Checker {
         }
         seen.push(name);
         match &info.body {
-            Body::Enum(cases) => cases
-                .iter()
-                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+            Body::Enum(cases) => cases.iter().any(|(_, holds)| {
+                holds
+                    .types()
+                    .any(|ty| self.affine_in(&replace_params(ty, &args), seen))
+            }),
             // A record holding one owns it; a class cannot hold one.
             Body::Record(fields) if !info.class => fields.iter().any(|(_, ty)| {
                 let ty = replace_params(ty, &args);
@@ -3379,7 +4610,7 @@ impl Checker {
         match outer.iter().rev().find_map(|scope| scope.get(name)) {
             Some(local) => Err(format!(
                 "{name} is already defined on line {}: pick another name for this one",
-                local.line
+                local.pos.line
             )),
             None => Ok(()),
         }
@@ -3399,10 +4630,12 @@ impl Checker {
         }
     }
 
-    /// Close the innermost scope: what moved in it is gone with it, and
-    /// each local in it must have been read, and each `var` changed.
-    fn pop_scope(&mut self) {
-        if let Some(scope) = self.scopes.last() {
+    /// Close the innermost scope: what moved in it is gone with it. If
+    /// it was checked to its end (`checked`), its locals nothing used,
+    /// or vars never changed, are errors; after an error they may only
+    /// look unused because the check stopped early.
+    fn pop_scope(&mut self, checked: bool) {
+        if let Some(scope) = self.scopes.last().filter(|_| checked) {
             for (name, local) in scope {
                 if is_ignored(name) || &**name == "self" {
                     continue;
@@ -3419,7 +4652,7 @@ impl Checker {
                 } else {
                     continue;
                 };
-                self.strict.push((local.line, error));
+                self.strict.push((local.pos, error));
             }
         }
         self.scopes.pop();
@@ -3431,15 +4664,27 @@ impl Checker {
     /// parameter or a case, or out of its block. If it is a resource in a
     /// variable, the variable is done with.
     fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        if let Some(lent) = self.fn_lent(expr) {
+            return Err(format!(
+                "this function uses {lent}, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list({lent})) and use the copy in it"
+            ));
+        }
+        self.maybe_moved(expr, ty);
+        if !self.affine(ty)
+            && let Some(kind) = self.list_like(expr, ty)
+        {
+            return self.move_list(expr, kind);
+        }
         if !self.affine(ty) {
             // A lent variable of a type not known yet may turn out to be
             // a resource: check it again once the statement is done.
             if let Expr::Var(name) = expr
                 && let Some((_, local)) = self.local_at(name)
-                && local.lent
+                && (local.lent || local.lends_list.is_some())
                 && matches!(self.resolve(ty), Ty::Var(_))
             {
-                self.lent_moves.push((ty.clone(), name.clone(), self.line));
+                let lender = local.lends_list;
+                self.lent_moves.push((ty.clone(), name.clone(), self.pos, lender));
             }
             return Ok(());
         }
@@ -3458,14 +4703,73 @@ impl Checker {
                     return Err(lent_error(name));
                 }
                 self.not_lent_place(Some((name.clone(), Vec::new())), "moved")?;
-                self.moved.insert((depth, name.clone()), self.line);
+                self.moved.insert((depth, name.clone()), Move::at(self.pos));
                 Ok(())
+            }
+            // Out of a record (or tuple) the code owns: that is done with
+            // too, and what else it holds drops when its scope ends.
+            Expr::Field(base, _) if let Some(base_ty) = self.owned_record(base) => {
+                self.consume(base, &base_ty)
             }
             Expr::Field(_, field) => Err(format!(
                 "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
             )),
             Expr::Index(..) => Err("a resource cannot be moved out of a list".into()),
             _ => Ok(()),
+        }
+    }
+
+    /// `expr`, of type `ty`, is moved. If that type is not all known yet
+    /// and may turn out to be a resource, the variable it is in may be done
+    /// with: note that, to check its later uses once the type is known.
+    fn maybe_moved(&mut self, expr: &Expr, ty: &Ty) {
+        if self.affine(ty) {
+            return;
+        }
+        let ty = self.resolve_deep(ty);
+        if !ty.has_vars() {
+            return;
+        }
+        if let Expr::Field(base, _) = expr
+            && self.owned_record(base).is_none()
+        {
+            return;
+        }
+        if let Expr::Var(_) | Expr::Field(..) = expr
+            && let Some((root, _)) = place_path(expr)
+            && let Some((depth, local)) = self.local_at(&root)
+            && !local.lent
+        {
+            let unsure = Move {
+                pos: self.pos,
+                unsure: Some(ty),
+            };
+            self.moved.entry((depth, root)).or_insert(unsure);
+        }
+    }
+
+    /// The type of the place `expr`, if it is a record or a tuple that the
+    /// code being checked owns: a local variable not lent to it, or a field
+    /// of one that is records all the way.
+    fn owned_record(&mut self, expr: &Expr) -> Option<Ty> {
+        let ty = match expr {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) if !local.lent => local.ty.clone(),
+                _ => return None,
+            },
+            Expr::Field(base, field) => {
+                let base = self.owned_record(base)?;
+                self.field_of(&base, field).ok()?
+            }
+            _ => return None,
+        };
+        match self.concrete(&ty) {
+            Ty::Tuple(_) => Some(ty),
+            Ty::Named(name, _) => self
+                .type_info(&name)
+                .is_some_and(|info| !info.class)
+                .then_some(ty),
+            _ => None,
         }
     }
 
@@ -3481,7 +4785,7 @@ impl Checker {
     /// Fail if a call of `f` is lent one resource twice (or one and a
     /// resource inside it): through either, it could change or take
     /// what the other still uses.
-    fn lent_once(&self, f: &str, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+    fn lent_once(&self, f: &str, args: &[&At<Expr>], params: &[Ty]) -> Checked<()> {
         let paths: Vec<Option<Path>> = args
             .iter()
             .zip(params)
@@ -3518,14 +4822,14 @@ impl Checker {
     /// Argument `i` of a call of `f` goes to an own parameter: move it,
     /// now, so later arguments cannot use it, and fail if an earlier
     /// argument lends the same resource.
-    fn give(&mut self, f: &str, i: usize, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+    fn give(&mut self, f: &str, i: usize, args: &[&At<Expr>], params: &[Ty]) -> Checked<()> {
         self.consume(args[i], &params[i])?;
         // A list taken by `own` may change in the function: the caller's
         // name for it must be one that may change it too.
-        if !self.affine(&params[i]) && matches!(self.resolve(&params[i]), Ty::List(_) | Ty::Bytes) {
+        if !self.affine(&params[i]) && collection(&self.resolve(&params[i])).is_some() {
             self.list_may_change(args[i])?;
         }
-        let Expr::Var(name) = args[i] else {
+        let Expr::Var(name) = &args[i].node else {
             return Ok(());
         };
         let lent = (0..i).any(|j| self.affine(&params[j]) && root_var(args[j]) == Some(name));
@@ -3561,7 +4865,7 @@ impl Checker {
             while let Some(name) = work.pop() {
                 for callee in calls.get(name).into_iter().flatten() {
                     if callee == start {
-                        self.line = defs[start].line;
+                        self.pos = defs[start].pos;
                         return Err(format!(
                             "{start} takes or makes an Iter and calls itself{}, which its code cannot do (not yet): have it take a function to call for each item",
                             if name == start {
@@ -3582,18 +4886,31 @@ impl Checker {
         Ok(())
     }
 
-    /// Fail if a generic function was given a resource for a type
-    /// parameter in the statement just checked.
+    /// Check what the statement just checked did with values whose types
+    /// were not known yet, now that they are; and note which generic
+    /// functions it gave a resource for a type parameter.
     fn check_instances(&mut self) -> Checked<()> {
-        for (ty, name, line) in std::mem::take(&mut self.lent_moves) {
+        for (ty, name, line, lender) in std::mem::take(&mut self.lent_moves) {
             if self.affine(&ty) {
-                self.line = line;
+                self.pos = line;
                 return Err(lent_error(&name));
+            }
+            if let Some(lender) = lender
+                && let Some(kind) = collection(&self.resolve(&ty))
+            {
+                self.pos = line;
+                return Err(lent_list_error(&name, &name, lender, kind, &name));
+            }
+        }
+        for (ty, pos, error) in std::mem::take(&mut self.unsure_uses) {
+            if self.affine(&ty) {
+                self.pos = pos;
+                return Err(error);
             }
         }
         for (ty, name, line) in std::mem::take(&mut self.copies) {
             if self.affine(&ty) {
-                self.line = line;
+                self.pos = line;
                 return Err(copied_resource(&name));
             }
         }
@@ -3609,21 +4926,208 @@ impl Checker {
                 ));
             }
         }
-        for ty in std::mem::take(&mut self.instances) {
-            if iter_in(&self.resolve_deep(&ty)) {
+        for instance in std::mem::take(&mut self.instances) {
+            if iter_in(&self.resolve_deep(&instance.ty)) {
                 return Err(format!(
                     "generic functions cannot take an Iter ({}): an Iter is used where it is made",
-                    self.display(&ty)
+                    self.display(&instance.ty)
                 ));
             }
-            if self.affine(&ty) {
+            if self.affine(&instance.ty) {
+                self.given.push(instance);
+            }
+        }
+        Ok(())
+    }
+
+    /// Work out which type parameters of the generic functions of `program`
+    /// can stand for a resource, and fail if one that cannot was given one.
+    ///
+    /// Nothing in a function's signature says so, as nothing says whether
+    /// it suspends: its code does. A type parameter can if the code is
+    /// right with that type a resource: it moves each value once, say. So
+    /// each function is checked again for each of its type parameters.
+    fn check_given(&mut self, program: &Block) -> Checked<()> {
+        let defs: Vec<(&Rc<str>, &FnDef)> = program
+            .stmts
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) => Some((def.name.as_ref()?, &**def)),
+                _ => None,
+            })
+            .filter(|(name, _)| !self.globals[*name].scheme.params.is_empty())
+            .collect();
+        if !defs.is_empty() {
+            // In a checker of its own, so nothing it notes is kept.
+            let mut trial = Checker {
+                host_lines: self.host_lines.clone(),
+                host_async: self.host_async.clone(),
+                private: self.private.clone(),
+                optional: self.optional.clone(),
+                faked: self.faked.clone(),
+                in_prelude: self.in_prelude,
+                subst: self.subst.clone(),
+                can_be: self.can_be.clone(),
+                effects: self.effects.clone(),
+                globals: std::mem::take(&mut self.globals),
+                types: std::mem::take(&mut self.types),
+                traits: std::mem::take(&mut self.traits),
+                impls: std::mem::take(&mut self.impls),
+                owners: std::mem::take(&mut self.owners),
+                ..Checker::default()
+            };
+            // Its functions' types are solved: each use gets nodes of its own.
+            trial.effects.provisional.clear();
+            for (name, def) in defs {
+                let params = 0..trial.globals[name].scheme.params.len();
+                let moves = params.map(|param| trial.moves(name, def, param)).collect();
+                trial.globals.get_mut(name).expect("defined").moves = moves;
+            }
+            self.globals = trial.globals;
+            self.types = trial.types;
+            self.traits = trial.traits;
+            self.impls = trial.impls;
+            self.owners = trial.owners;
+        }
+        for given in &self.given {
+            let refusal = match given.how {
+                Use::Call => self.refusal(&(given.f.clone(), given.param)),
+                how => Some(not_called(&given.f, how)),
+            };
+            if let Some(why) = refusal {
+                self.pos = given.pos;
+                let ty = self.display(&given.ty);
+                let instead = match &*given.f {
+                    "List.iter" | "List.rev" => ": loop over the list itself, which lends each",
+                    _ => "",
+                };
                 return Err(format!(
-                    "generic functions cannot take a resource ({}) yet",
-                    self.display(&ty)
+                    "{} cannot take a resource ({ty}): {why}{instead}",
+                    given.f
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Why the type parameter `given` cannot stand for a resource, if it
+    /// cannot.
+    fn refusal(&self, given: &TypeParam) -> Option<Rc<str>> {
+        self.refusal_from(given, &mut BTreeSet::new())
+    }
+
+    /// [`Checker::refusal`], unless it is that of one in `seen`: functions
+    /// can call each other. Adds what it asked to `seen`; that is all that
+    /// the code reaches if there is no refusal.
+    fn refusal_from(&self, given: &TypeParam, seen: &mut BTreeSet<TypeParam>) -> Option<Rc<str>> {
+        if !seen.insert(given.clone()) {
+            return None;
+        }
+        let (f, param) = given;
+        if *param >= MAX_RESOURCE_PARAMS {
+            return Some(format!("only its first {MAX_RESOURCE_PARAMS} type parameters can be one").into());
+        }
+        // A resource's drop that is not defined takes anything.
+        match self.globals.get(f)?.moves.get(*param) {
+            Some(Ok(asks)) => {
+                let mut asks = asks.iter();
+                let ask = asks.find(|ask| self.refusal_from(&ask.given, seen).is_some())?;
+                Some(ask.why.clone())
+            }
+            Some(Err(why)) => Some(why.clone()),
+            // Not checked: an impl's.
+            None => Some(not_called(f, Use::Trait)),
+        }
+    }
+
+    /// Check the code of the generic function `name` again, with its type
+    /// parameter `param` a resource.
+    fn moves(&mut self, name: &Rc<str>, def: &FnDef, param: usize) -> Moves {
+        self.reset_statement();
+        self.instances.clear();
+        self.given.clear();
+        self.class_args.clear();
+        self.copies.clear();
+        self.obligations.clear();
+        self.resource_param = Some(param as u32);
+        self.pos = def.pos;
+        let ty = self.globals[name].scheme.ty.clone();
+        let checked = self
+            .set_generics(def)
+            .and_then(|()| self.function(def, &ty))
+            .and_then(|()| self.check_instances())
+            .and_then(|()| self.impls_take_no_resource());
+        if let Err(why) = checked {
+            return Err(self.why_at(self.pos, &why));
+        }
+        let given = std::mem::take(&mut self.given);
+        let ask = |given: Instance| match given.how {
+            Use::Call => Ok(Ask {
+                why: self.why_at(given.pos, &format!("it passes one to {}, which cannot", given.f)),
+                given: (given.f, given.param),
+            }),
+            how => Err(self.why_at(
+                given.pos,
+                &format!(
+                    "it passes one to {}, which cannot: {}",
+                    given.f,
+                    not_called(&given.f, how)
+                ),
+            )),
+        };
+        given.into_iter().map(ask).collect()
+    }
+
+    /// `why`, found at `pos`, as the reason a function cannot take a
+    /// resource. The prelude's code is not the program's to look at.
+    fn why_at(&self, pos: Pos, why: &str) -> Rc<str> {
+        match self.in_prelude {
+            true => "it would copy one, or keep one it is lent".into(),
+            false => format!("on line {}, {why}", pos.line).into(),
+        }
+    }
+
+    /// Fail if a trait is asked of a generic type that holds a resource
+    /// through a type argument: its impl was checked as if none was one.
+    fn impls_take_no_resource(&mut self) -> Checked<()> {
+        for o in std::mem::take(&mut self.obligations) {
+            self.impl_takes_no_resource(&o.ty, &o.trait_name)?;
+        }
+        Ok(())
+    }
+
+    fn impl_takes_no_resource(&self, ty: &Ty, trait_name: &str) -> Checked<()> {
+        let ty = self.zonk(ty);
+        let args: &[Ty] = match &ty {
+            Ty::List(item) => std::slice::from_ref(item),
+            Ty::Named(_, args) => args,
+            _ => &[],
+        };
+        if Auto::named(trait_name).is_none() && args.iter().any(|arg| self.affine(arg)) {
+            return Err(format!(
+                "impl {trait_name} for {} cannot take a resource ({}) (not yet)",
+                type_key(&ty).unwrap_or("it"),
+                self.display(&ty)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `ty`, in the function being checked, is or holds a resource,
+    /// for the interpreter.
+    fn owns(&mut self, ty: &Ty) -> Owns {
+        let always = self.affine(ty);
+        let mut params = Vec::new();
+        params_in(&self.resolve_deep(ty), &mut params);
+        let mut owns = Owns { always, params: 0 };
+        for i in params {
+            self.resource_param = Some(i);
+            if self.affine(ty) {
+                owns.params |= crate::ast::param_bit(i as usize);
+            }
+        }
+        self.resource_param = None;
+        owns
     }
 
     /// Check `branches` (an if's, a match's arms) one after another, each
@@ -3635,13 +5139,13 @@ impl Checker {
         mut branch: impl FnMut(&mut Self, usize) -> Checked<T>,
     ) -> Checked<Vec<T>> {
         let before = self.moved.clone();
-        let mut after: Option<HashMap<(usize, Rc<str>), u32>> = None;
+        let mut after: Option<Moved> = None;
         let mut all_diverge = count > 0;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             self.moved = before.clone();
             self.diverges = false;
-            out.push(branch(self, i)?);
+            out.push(self.knowing(&Known::new(), |c| branch(c, i))?);
             if self.diverges {
                 continue;
             }
@@ -3649,7 +5153,7 @@ impl Checker {
             let moved = std::mem::take(&mut self.moved);
             match &mut after {
                 None => after = Some(moved),
-                Some(after) => after.extend(moved),
+                Some(after) => add_moves(after, moved),
             }
         }
         self.moved = after.unwrap_or(before);
@@ -3659,17 +5163,82 @@ impl Checker {
 
     /// Check a loop's body: it must not move what was defined outside it,
     /// which it would move again the next time round.
-    fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+    /// `head` runs each time round too, but a break or continue in it is
+    /// the loop's around this one. `body`, given what `head` gives, notes
+    /// where the loop can end ([`Self::loop_can_end`]).
+    fn loop_body<T>(
+        &mut self,
+        head: impl FnOnce(&mut Self) -> Checked<T>,
+        body: impl FnOnce(&mut Self, T) -> Checked<()>,
+    ) -> Checked<()> {
         let before = self.moved.clone();
-        let outside = self.scopes.len();
-        body(self)?;
-        let again = self
+        let head = head(self)?;
+        // A continue goes round again from where it is, and a break
+        // leaves from there: noted there.
+        self.loops_moved.push(LoopMoves {
+            outside: self.scopes.len(),
+            before,
+            at_breaks: Moved::new(),
+            ends: false,
+        });
+        let result = body(self, head);
+        let LoopMoves {
+            outside,
+            before,
+            at_breaks,
+            ends,
+        } = self.loops_moved.pop().expect("pushed");
+        result?;
+        // A body that always leaves does not go round again.
+        if !self.diverges {
+            self.not_moved_again(outside, &before)?;
+        }
+        // What follows runs from where the loop ended. After one that does
+        // not end, only code that did not run it (what comes after a closure
+        // holding it, say): what was moved before it still is.
+        self.moved = if ends { at_breaks } else { before };
+        self.diverges = !ends;
+        Ok(())
+    }
+
+    /// The loop being checked can end here, by a `break` or as its head is
+    /// done: what is moved now is moved after it.
+    fn loop_can_end(&mut self) {
+        let moved = self.moved.clone();
+        if let Some(this) = self.loops_moved.last_mut() {
+            this.ends = true;
+            let outside = this.outside;
+            add_moves(
+                &mut this.at_breaks,
+                moved.into_iter().filter(|((depth, _), _)| *depth < outside),
+            );
+        }
+    }
+
+    /// Fail if something defined outside a loop (scopes below `outside`)
+    /// was moved since `before`, the loop's start: the next time round
+    /// would move it again.
+    fn not_moved_again(&mut self, outside: usize, before: &Moved) -> Checked<()> {
+        let again: Vec<(Rc<str>, Move)> = self
             .moved
             .iter()
-            .find(|(key, _)| key.0 < outside && !before.contains_key(*key))
-            .map(|((_, name), line)| (name.clone(), *line));
-        if let Some((name, line)) = again {
-            self.line = line;
+            .filter(|(key, new)| {
+                key.0 < outside
+                    && before
+                        .get(*key)
+                        .is_none_or(|old| old.unsure.is_some() && new.unsure.is_none())
+            })
+            .map(|((_, name), new)| (name.clone(), new.clone()))
+            .collect();
+        for (name, Move { pos, unsure }) in again {
+            let error = format!(
+                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+            );
+            if let Some(ty) = unsure {
+                self.unsure_uses.push((ty, pos, error));
+                continue;
+            }
+            self.pos = pos;
             if self
                 .local_at(&name)
                 .is_some_and(|(_, local)| matches!(self.resolve(&local.ty), Ty::Iter(..)))
@@ -3678,11 +5247,8 @@ impl Checker {
                     "{name} is an Iter, used once, so a loop cannot use it: make it inside the loop"
                 ));
             }
-            return Err(format!(
-                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
-            ));
+            return Err(error);
         }
-        self.diverges = false;
         Ok(())
     }
 
@@ -3728,7 +5294,7 @@ impl Checker {
         let (generics, bounds) = self.generics_of(def);
         for (name, bounds) in generics.iter().zip(bounds.iter()) {
             for bound in bounds.iter() {
-                if !self.traits.contains_key(bound) {
+                if !self.is_trait(bound) {
                     return Err(if self.type_info(bound).is_some() {
                         format!("{bound} is a type, not a trait: {name} must be a trait's, like {name}: Show")
                     } else {
@@ -3766,6 +5332,17 @@ impl Checker {
                 return Err("a trait's method cannot take or make an Iter (not yet)".into());
             }
             _ => {}
+        }
+        if !matches!(sig, Sig::Top(_)) && crate::ast::writes_stream(def).is_some() {
+            return Err(match sig {
+                Sig::Trait => {
+                    "a trait's default method cannot yield to a Stream (not yet): call a function that does"
+                }
+                _ => {
+                    "only a function defined at the top level can yield to a Stream (not yet): call one here"
+                }
+            }
+            .into());
         }
         self.fn_effs = match &sig {
             Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
@@ -3857,17 +5434,31 @@ impl Checker {
 
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
-        let ty = self.block_in_scope(block);
-        self.pop_scope();
+        let ty = self.knowing(&Known::new(), |c| c.block_in_scope(block));
+        self.pop_scope(ty.is_ok());
         ty
     }
 
+    /// [`Self::block`], where a `wanted` goes, as [`Self::expr_for`].
+    fn block_for(&mut self, block: &Block, wanted: Option<&Ty>) -> Checked<Ty> {
+        self.wanted = wanted.cloned();
+        self.block(block)
+    }
+
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
+        let outer = std::mem::replace(&mut self.available_at_start, self.available.clone());
+        let ty = self.statements(block);
+        self.available_at_start = outer;
+        ty
+    }
+
+    fn statements(&mut self, block: &Block) -> Checked<Ty> {
+        let wanted = self.wanted.take();
         self.hoist(block)?;
         let mut ty = Ty::Nil;
         let mut ended: Option<u32> = None;
         for (i, stmt) in block.stmts.iter().enumerate() {
-            self.line = stmt.line;
+            self.pos = stmt.pos;
             if let Some(line) = ended
                 && !matches!(
                     stmt.kind,
@@ -3879,17 +5470,35 @@ impl Checker {
                 ));
             }
             self.diverges = false;
-            ty = self.stmt(&stmt.kind)?;
-            // break and continue leave the block but not the function, so
-            // they do not make it diverge.
-            if self.diverges || matches!(stmt.kind, StmtKind::Break | StmtKind::Continue) {
-                ended = Some(stmt.line);
-            }
             let last = i + 1 == block.stmts.len();
+            if last && matches!(stmt.kind, StmtKind::Expr(_)) {
+                self.wanted = wanted.clone();
+            }
+            ty = self.stmt(&stmt.kind)?;
+            if self.diverges {
+                ended = Some(stmt.pos.line);
+            }
             if let StmtKind::Expr(expr) = &stmt.kind {
                 match last {
-                    // The block's value moves out of it.
-                    true => self.consume(expr, &ty)?,
+                    // The block's value moves out of it. A list moves only
+                    // where it gets a name (the code taking the block's
+                    // value moves the lists in its tails): the value may
+                    // only be read, as in (if c { xs } else { ys }).len().
+                    // One in a name of this block moves here: the name
+                    // ends with the block.
+                    true if self.affine(&ty) || self.list_like(expr, &ty).is_none() => {
+                        self.consume(expr, &ty)?
+                    }
+                    true => {
+                        let kind = self.list_like(expr, &ty).expect("checked above");
+                        for place in tails(expr) {
+                            if let Some((root, _)) = place_path(place)
+                                && self.scopes.last().is_some_and(|scope| scope.contains_key(&root))
+                            {
+                                self.move_place(place, kind)?;
+                            }
+                        }
+                    }
                     false => self.not_dropped(expr, &ty)?,
                 }
             }
@@ -3901,10 +5510,10 @@ impl Checker {
     /// takes, is not `Nil`: a result dropped by mistake (an error from a
     /// save, say). `let _ = f()` drops one on purpose.
     fn not_dropped(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
-        let ty = match self.is_int_var(ty) {
-            true => Ty::Int,
-            false => self.resolve_deep(ty),
-        };
+        let ty = self
+            .can_be(ty)
+            .and_then(CanBe::default)
+            .unwrap_or_else(|| self.resolve_deep(ty));
         if holds_nothing(&ty) {
             return Ok(());
         }
@@ -3922,49 +5531,161 @@ impl Checker {
     /// else): fail if its last line gives one, which would be dropped.
     fn block_value_unused(&mut self, body: &Block, ty: &Ty) -> Checked<()> {
         if let Some(Stmt {
-            line,
             kind: StmtKind::Expr(expr),
+            ..
         }) = body.stmts.last()
         {
-            self.line = *line;
+            self.pos = expr.pos;
             self.not_dropped(expr, ty)?;
         }
         Ok(())
     }
 
-    /// Fail if `name`, being given `value` of type `ty`, would share a
-    /// list (or Bytes) with another name that can change it, or (when
-    /// `changes`: a var, or a class's var field) could change it itself:
-    /// changing one would change the other, and a frozen list would
-    /// change after all. A list that cannot change may have many names.
+    /// Fail if `name`, being given `value` of type `ty`, could change
+    /// (`changes`: a var, or a class's var field) a list (or Bytes) that
+    /// never changes: changing one would change the other, and a frozen
+    /// list would change after all. A list that can change moves instead,
+    /// or must be copied ([`Self::move_list`]); one that cannot change may
+    /// have many names.
     fn not_shared(&mut self, name: &str, value: &Expr, ty: &Ty, changes: bool) -> Checked<()> {
         // A list of resources moves: the old name cannot be used again.
-        if self.affine(ty) {
+        if !changes || self.affine(ty) {
             return Ok(());
         }
-        let copy = match self.resolve(ty) {
-            Ty::List(_) => "list",
-            Ty::Bytes => "bytes",
-            _ => return Ok(()),
+        let Some(kind) = collection(&self.resolve(ty)) else {
+            return Ok(());
         };
         for place in tails(value) {
-            if !changes && self.list_frozen(place)?.is_some() {
+            if self.list_frozen(place)?.is_none() {
                 continue;
             }
             let Some(path) = place_path(place) else {
                 continue;
             };
             let shown = show_path(&path);
-            let arg = if path.1.iter().any(|f| &**f == "[]") {
-                "..."
-            } else {
-                &shown
-            };
+            let arg = copy_arg(&path);
             return Err(format!(
-                "{name} would share its list with {shown}, so changing one would change both: copy it with {copy}({arg})"
+                "{name} would share its {} with {shown}, so changing one would change both: copy it with {}",
+                kind.noun(),
+                kind.copy(&arg)
             ));
         }
         Ok(())
+    }
+
+    /// The lent list a function value `expr` gives uses, if it uses one
+    /// (see [`FnCtx::uses_lent`]).
+    fn fn_lent(&self, expr: &Expr) -> Option<Rc<str>> {
+        let one = |expr: &Expr| match expr {
+            Expr::Fn(def) => self.lent_fns.get(&(&**def as *const FnDef)).cloned(),
+            Expr::Var(name) => self.local_at(name).and_then(|(_, l)| l.uses_lent.clone()),
+            _ => None,
+        };
+        one(expr).or_else(|| tails(expr).into_iter().find_map(one))
+    }
+
+    /// A function's body gives `ty`, its result: a list on its last line
+    /// moves out of it.
+    fn list_returned(&mut self, body: &Block, ty: &Ty) -> Checked<()> {
+        if let Some(Stmt {
+            pos,
+            kind: StmtKind::Expr(expr),
+            ..
+        }) = body.stmts.last()
+            && !self.affine(ty)
+            && let Some(copy) = self.list_like(expr, ty)
+        {
+            self.pos = *pos;
+            self.move_list(expr, copy)?;
+        }
+        Ok(())
+    }
+
+    /// Who lends the items of the list at `list` that are lists too, if
+    /// they may change after a name for one is taken: each is one of the
+    /// list's places that can change, or the list is lent. A list made
+    /// just now, or one that never changes, gives its items away.
+    fn item_lender(&mut self, list: &Expr) -> Checked<Option<Lender>> {
+        let Some((root, fields)) = place_path(list) else {
+            return Ok(None);
+        };
+        if fields.iter().all(|f| &**f == "[]")
+            && let Some((_, local)) = self.local_at(&root)
+            && local.lends_list.is_some()
+        {
+            return Ok(Some(Lender::Loop));
+        }
+        Ok(match self.list_frozen(list)? {
+            Some(_) => None,
+            None => Some(Lender::Loop),
+        })
+    }
+
+    /// The kind of collection `ty` is, if one that does not hold
+    /// resources.
+    fn list_like(&self, expr: &Expr, ty: &Ty) -> Option<Collection> {
+        let ty = match self.resolve(ty) {
+            // A variable's type may be known when the slot's is not yet.
+            Ty::Var(_) => match expr {
+                Expr::Var(name) => self.resolve(&self.local_at(name)?.1.ty),
+                _ => return None,
+            },
+            ty => ty,
+        };
+        collection(&ty).filter(|_| !self.affine(&ty))
+    }
+
+    /// The list (or Bytes) `expr` gives gets a second name: a variable,
+    /// a field, an item, an own parameter, or the code a block's value
+    /// goes to. A list that can change has one name at a time, so the
+    /// name it has moves: a `var` (or `own` parameter) holding it is done
+    /// with until it is assigned again. A list in any other place that
+    /// can change (a global var, a class's var field, an item of a list
+    /// that can change) stays there: copy it. A lent list cannot be kept.
+    /// A list that never changes may have many names.
+    fn move_list(&mut self, expr: &Expr, kind: Collection) -> Checked<()> {
+        for place in tails(expr) {
+            self.move_place(place, kind)?;
+        }
+        Ok(())
+    }
+
+    /// The list at `place` gets a second name (see [`Self::move_list`]).
+    fn move_place(&mut self, place: &Expr, kind: Collection) -> Checked<()> {
+        let Some(path) = place_path(place) else {
+            return Ok(());
+        };
+        let (root, fields) = &path;
+        let items_only = fields.iter().all(|f| &**f == "[]");
+        let shown = show_path(&path);
+        let arg = copy_arg(&path);
+        if let Some((depth, local)) = self.local_at(root) {
+            if items_only && let Some(lender) = local.lends_list {
+                return Err(lent_list_error(&shown, root, lender, kind, &arg));
+            }
+            if fields.is_empty() && (local.kind == Kind::Var || local.own) {
+                if let Some(line) = local.captured {
+                    return Err(format!(
+                        "{root} is used by the function on line {line}, which could still change it, so the {} cannot move out of {root}: keep a copy: {}",
+                        kind.noun(),
+                        kind.copy(root)
+                    ));
+                }
+                self.moved.insert((depth, root.clone()), Move::at(self.pos));
+                return Ok(());
+            }
+        }
+        if self.list_frozen(place)?.is_some() {
+            return Ok(());
+        }
+        let copy = kind.copy(&arg);
+        Err(if self.local_at(root).is_none() && fields.is_empty() {
+            format!("{shown} is a global var, so what it holds stays in it: keep a copy: {copy}")
+        } else if items_only {
+            format!("{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}")
+        } else {
+            format!("{shown} is a var field, so what it holds stays in it: keep a copy: {copy}")
+        })
     }
 
     /// Check a statement, for its type as the last one in a block.
@@ -3972,8 +5693,8 @@ impl Checker {
         match stmt {
             StmtKind::Expr(expr) => self.expr(expr),
             StmtKind::Let(name, te, value, mutable) => {
-                if matches!(value, Expr::Method(_, method, ..) if &**method == "cursor") {
-                    self.cursor_let = Some(value as *const Expr);
+                if matches!(&value.node, Expr::Method(_, method, ..) if &**method == "cursor") {
+                    self.cursor_let = Some(&value.node as *const Expr);
                 }
                 let ty = match te {
                     Some(te) => {
@@ -3983,7 +5704,15 @@ impl Checker {
                     }
                     None => self.expr(value)?,
                 };
-                self.consume(value, &ty)?;
+                // A function using a lent list may have a let name, which
+                // it cannot be kept through either.
+                let uses_lent = match mutable.0 {
+                    false => self.fn_lent(value),
+                    true => None,
+                };
+                if uses_lent.is_none() {
+                    self.consume(value, &ty)?;
+                }
                 self.cursor_let = None;
                 if matches!(self.resolve(&ty), Ty::Cursor(_)) {
                     if mutable.0 {
@@ -4011,48 +5740,41 @@ impl Checker {
                 }
                 self.not_shared(name, value, &ty, mutable.0)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
+                if uses_lent.is_some()
+                    && let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name))
+                {
+                    local.uses_lent = uses_lent;
+                }
                 Ok(Ty::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
-                let ty = self.expr(value)?;
-                // Taking apart a lent variable lends its parts, as a
-                // match on it does. A global's or a field's resources
-                // would be lent for the rest of the block: match on it.
-                let lends = match value {
-                    Expr::Var(name) => match self.local_at(name) {
-                        Some((_, local)) => local.lent,
-                        None => !self.scopes.is_empty(),
-                    },
-                    value => is_place(value),
-                };
-                if lends
-                    && self.affine(&ty)
-                    && !matches!(value, Expr::Var(name) if self.local_at(name).is_some())
-                {
-                    return Err(format!(
-                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
-                        if matches!(value, Expr::Var(_)) {
-                            "global"
-                        } else {
-                            "field"
-                        }
-                    ));
+                let (ty, lends) = self.unpacked(value)?;
+                self.always_fits(pattern)?;
+                self.names_of(pattern, &ty, lends)?;
+                Ok(Ty::Nil)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (ty, lends) = self.unpacked(value)?;
+                // It leaves, so what it moves does not count after it.
+                let moved = self.moved.clone();
+                self.diverges = false;
+                self.block(otherwise)?;
+                if !self.diverges && !ends_in_todo(otherwise) {
+                    self.pos = pattern.pos;
+                    return Err(
+                        "the else of this let goes on, with no value for its names: end it with return, break or continue".into(),
+                    );
                 }
-                if !lends {
-                    self.consume(value, &ty)?;
-                }
-                self.pattern(pattern, &ty)?;
-                if lends && let Some(scope) = self.scopes.last_mut() {
-                    for name in pattern.names() {
-                        if let Some(local) = scope.get_mut(name) {
-                            local.lent = true;
-                        }
-                    }
-                }
+                self.diverges = false;
+                self.moved = moved;
+                self.pos = pattern.pos;
+                self.names_of(pattern, &ty, lends)?;
+                self.may_not_fit(pattern, &ty, NO_ELSE)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
-            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
+            // (A test is only at the top level.)
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
                 let name = def.name.as_ref().expect("named");
                 let top = self.scopes.is_empty();
@@ -4064,12 +5786,21 @@ impl Checker {
                 let result = if top {
                     self.set_generics(def).and_then(|()| self.function(def, &ty))
                 } else {
-                    self.function(def, &ty)
+                    let start = self.available_at_start.clone();
+                    let here = std::mem::replace(&mut self.available, start);
+                    let result = self.function(def, &ty);
+                    self.available = here;
+                    result
                 };
                 if top {
                     self.clear_generics();
                 }
                 result?;
+                if let Some(lent) = self.last_fn_lent.take()
+                    && let Some(local) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
+                {
+                    local.uses_lent = Some(lent);
+                }
                 Ok(Ty::Nil)
             }
             StmtKind::Assign(target, op, value) => {
@@ -4106,13 +5837,35 @@ impl Checker {
                         if op.is_none() {
                             self.not_shared(name, value, &ty, true)?;
                         }
-                        self.consume(value, &ty)?;
+                        // x op= v only reads v: a list in it does not move.
+                        if op.is_none() || self.list_like(value, &ty).is_none() {
+                            self.consume(value, &ty)?;
+                        }
                         if let Some(slot) = &slot {
                             self.moved.remove(slot);
                         }
                     }
                     Target::Index(list, index) => {
                         let list_ty = self.expr(list)?;
+                        if let Some((key, item)) = map_types(&self.resolve(&list_ty)) {
+                            self.expect(index, &key, "the key")?;
+                            self.consume(index, &key)?;
+                            self.list_may_change(list)?;
+                            self.not_walked(list)?;
+                            self.assign(&item, *op, value, "the value")?;
+                            if self.affine(&item) {
+                                return Err(format!(
+                                    "a class cannot hold a resource ({}), so a Map cannot either",
+                                    self.display(&item)
+                                ));
+                            }
+                            self.item_assigned(list, *op, value, &item)?;
+                            self.use_global("Map.insert");
+                            if op.is_some() {
+                                self.use_global("Map.at");
+                            }
+                            return Ok(Ty::Nil);
+                        }
                         let item = match self.resolve(&list_ty) {
                             Ty::List(item) => (*item).clone(),
                             Ty::Bytes => Ty::Sized(Width::U8),
@@ -4137,7 +5890,7 @@ impl Checker {
                             self.not_lent_place(path, "changed")?;
                         }
                         self.assign(&item, *op, value, "the element")?;
-                        self.consume(value, &item)?;
+                        self.item_assigned(list, *op, value, &item)?;
                         self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
@@ -4161,7 +5914,10 @@ impl Checker {
                         if op.is_none() {
                             self.not_shared(field, value, &field_ty, true)?;
                         }
-                        self.consume(value, &field_ty)?;
+                        // x op= v only reads v: a list in it does not move.
+                        if op.is_none() || self.list_like(value, &field_ty).is_none() {
+                            self.consume(value, &field_ty)?;
+                        }
                         self.not_into_itself(base)?;
                     }
                 }
@@ -4173,6 +5929,12 @@ impl Checker {
                 };
                 if self.fns.last().is_some_and(|f| f.yields.is_some()) {
                     if value.is_some() {
+                        if self.fns.last().is_some_and(|f| f.writes) {
+                            return Err(
+                                "this function yields to its Stream, so return takes no value: return ends the Stream, and Err(e)? ends it with an error"
+                                    .into(),
+                            );
+                        }
                         return Err(
                             "this function yields its items, so return takes no value: return ends the Iter"
                                 .into(),
@@ -4188,6 +5950,9 @@ impl Checker {
                 }
                 match value {
                     Some(value) => {
+                        if let Some(f) = self.fns.last_mut() {
+                            f.returns = true;
+                        }
                         self.expect(value, &ret, "the returned value")?;
                         self.consume(value, &ret)?;
                     }
@@ -4203,7 +5968,7 @@ impl Checker {
                         Some(f) if matches!(self.resolve(&f.ret), Ty::Iter(..)) => {
                             "a closure cannot make an Iter yet: use a named function".into()
                         }
-                        _ => "yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+                        _ => "yield is for a function whose result is an Iter or a Stream, like fn evens() -> Iter<Int>"
                             .into(),
                     });
                 };
@@ -4223,34 +5988,82 @@ impl Checker {
                         }
                     ));
                 }
-                // Unlike return, what a branch moved before break or
-                // continue stays moved: the loop goes on, or what follows
-                // it does.
+                // What was moved here is moved when the loop goes round
+                // again (continue), or after it (break); the code after
+                // this branch runs only if it was not taken.
+                if let StmtKind::Continue = stmt {
+                    if let Some(LoopMoves { outside, before, .. }) = self.loops_moved.last() {
+                        let (outside, before) = (*outside, before.clone());
+                        self.not_moved_again(outside, &before)?;
+                    }
+                } else {
+                    self.loop_can_end();
+                }
+                self.diverges = true;
                 Ok(self.fresh())
             }
         }
     }
 
-    fn assign(&mut self, ty: &Ty, op: Option<BinOp>, value: &Expr, what: &str) -> Checked<()> {
+    /// `value`, of type `ty`, becomes an item of the list or Map `list`.
+    fn item_assigned(&mut self, list: &Expr, op: Option<BinOp>, value: &At<Expr>, ty: &Ty) -> Checked<()> {
+        if op.is_none() {
+            let name = place_path(list).map_or("the item".into(), |path| format!("{}[_]", show_path(&path)));
+            self.not_shared(&name, value, ty, true)?;
+        }
+        // x op= v only reads v: a list in it does not move.
+        if op.is_none() || self.list_like(value, ty).is_none() {
+            self.consume(value, ty)?;
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, ty: &Ty, op: Option<BinOp>, value: &At<Expr>, what: &str) -> Checked<()> {
         match op {
             None => self.expect(value, ty, what),
             Some(op) => {
-                let value_ty = self.expr(value)?;
+                let value_ty = self.expr_for(value, Some(ty))?;
                 let result = self.arithmetic(op, ty, &value_ty)?;
                 self.want(&result, ty, what)
             }
         }
     }
 
-    /// Check a function's body against its type `ty`.
+    /// Check a function's body against its type `ty`, where the interfaces
+    /// it requires are there: each of which it has to need.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
+        let mut known: Known = def.requires.iter().map(|r| (r.node.clone(), true)).collect();
+        // A fake's functions are the interface's own.
+        if let Some(name) = &def.name
+            && self.faked.contains(name)
+            && let Some((interface, _)) = name.split_once('.')
+        {
+            known.insert((interface.into(), true));
+        }
+        let relied_on = std::mem::take(&mut self.relied_on);
+        let result = self.knowing(&known, |c| c.function_body(def, ty));
+        let relied_on = std::mem::replace(&mut self.relied_on, relied_on);
+        result?;
+        if let Some(needless) = def.requires.iter().find(|r| !relied_on.contains(&r.node)) {
+            self.pos = needless.pos;
+            return Err(format!(
+                "{} requires {interface}, but nothing in it needs that: leave requires {interface} out",
+                def.name.as_deref().unwrap_or("this function"),
+                interface = needless.node
+            ));
+        }
+        self.relied_on.extend(relied_on);
+        Ok(())
+    }
+
+    fn function_body(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
         let Ty::Fn(params, ret, eff) = self.resolve(ty) else {
             return Err(format!(
                 "{} is not a function here",
                 def.name.as_deref().unwrap_or("this")
             ));
         };
-        let line = self.line;
+        let line = self.pos;
         let name = def.name.as_deref().unwrap_or("this function");
         if mentions_iter(def)
             && let Some(ty) = params.iter().find(|ty| self.affine(ty))
@@ -4278,7 +6091,21 @@ impl Checker {
         // yield, its value is the Iter it hands on).
         let yields = match self.resolve(&ret) {
             Ty::Iter(item, _) if crate::ast::yields(&def.body) => Some((*item).clone()),
+            Ty::Named(stream, args) if &*stream == STREAM && crate::ast::yields(&def.body) => {
+                self.keeps_params(name, def, &params)?;
+                Some(args[0].clone())
+            }
             _ => None,
+        };
+        // One that writes a Stream runs as the Stream is read, and may
+        // suspend then: calling it does not.
+        let writes = match (self.resolve(&ret), &yields) {
+            (Ty::Named(_, args), Some(_)) => Some(args[1].clone()),
+            _ => None,
+        };
+        let (ret, own) = match &writes {
+            Some(error) => (Rc::new(Ty::result(Ty::Nil, error.clone())), self.effects.fresh()),
+            None => (ret, own),
         };
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
@@ -4286,6 +6113,9 @@ impl Checker {
             loops: 0,
             base: self.scopes.len(),
             yields: yields.clone(),
+            writes: writes.is_some(),
+            uses_lent: None,
+            returns: false,
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -4297,6 +6127,10 @@ impl Checker {
             }
             let mut local = Local::new(ty.clone(), Kind::Let, !param.own, line);
             local.own = param.own;
+            local.changes = param.changes;
+            if !param.own {
+                local.lends_list = Some(Lender::Caller);
+            }
             scope.insert(param.name.clone(), local);
         }
         self.scopes.push(scope);
@@ -4304,16 +6138,21 @@ impl Checker {
         // Its body may run after the loops around it end (the run time
         // checks a call while they walk).
         let walked = std::mem::take(&mut self.walked);
-        let body = self.block_in_scope(&def.body);
+        self.wanted = Some((*ret).clone());
+        let body = self
+            .block_in_scope(&def.body)
+            .and_then(|ty| self.list_returned(&def.body, &ty).map(|()| ty));
         self.walked = walked;
-        self.diverges = diverges;
-        self.pop_scope();
-        self.fns.pop();
+        let endless = std::mem::replace(&mut self.diverges, diverges);
+        self.pop_scope(body.is_ok());
+        let ctx = self.fns.pop();
+        let returns = ctx.as_ref().is_some_and(|f| f.returns);
+        self.last_fn_lent = ctx.and_then(|f| f.uses_lent);
         self.under = under;
         let body = body?;
         if yields.is_some() {
             if !self.unify(&body, &Ty::Nil) {
-                self.line = def.body.stmts.last().map_or(line, |s| s.line);
+                self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
                 return Err(format!(
                     "{name} yields its items, so its last line has no value, but it is {}",
                     self.display(&body)
@@ -4329,7 +6168,7 @@ impl Checker {
             && self.unify(&inner, &item)
         {
             let why = Why {
-                line: def.body.stmts.last().map_or(line, |s| s.line),
+                pos: def.body.stmts.last().map_or(line, |s| s.pos),
                 what: "the Iter it hands on".into(),
             };
             match inner_eff {
@@ -4340,8 +6179,12 @@ impl Checker {
             }
             return Ok(());
         }
+        // It never gives a value, and nothing says what it would be.
+        if endless && !returns && matches!(self.resolve(&ret), Ty::Var(_)) {
+            self.unify(&ret, &Ty::Nil);
+        }
         if !self.unify(&body, &ret) {
-            self.line = def.body.stmts.last().map_or(line, |s| s.line);
+            self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
             let name = def.name.as_deref().unwrap_or("this function");
             return Err(format!(
                 "{name} should return {}, but its last line is {}",
@@ -4352,23 +6195,88 @@ impl Checker {
         Ok(())
     }
 
+    /// Fail unless the function `def`, which writes a Stream, keeps what it
+    /// is passed (its parameters' types are `params`): it runs as the
+    /// Stream is read, after the call that made it.
+    fn keeps_params(&self, name: &str, def: &FnDef, params: &[Ty]) -> Checked<()> {
+        for (param, ty) in def.params.iter().zip(params) {
+            let ty = self.resolve(ty);
+            if matches!(ty, Ty::Iter(..)) {
+                return Err(format!(
+                    "{name} writes its Stream after the call that made it, and an Iter ends with that call: take a List instead of the Iter {}",
+                    param.name
+                ));
+            }
+            let lent =
+                self.affine(&ty) || collection(&ty).is_some() || matches!(ty, Ty::Param(_) | Ty::Fn(..));
+            if lent && !param.own {
+                return Err(format!(
+                    "{name} writes its Stream after the call that made it, so it must keep what it is passed: write own {}",
+                    param.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Expressions.
 
     /// Check `expr` against the type it should have. A function literal
     /// gets its parameter types from it: `xs.iter().map(fn(x) { x * 2 })`.
-    fn expect(&mut self, expr: &Expr, expected: &Ty, what: &str) -> Checked<()> {
-        if let Expr::Fn(def) = expr {
+    fn expect(&mut self, expr: &At<Expr>, expected: &Ty, what: &str) -> Checked<()> {
+        if let Expr::Fn(def) = &expr.node
+            && (def.builtin.is_none() || matches!(self.resolve(expected), Ty::Fn(..)))
+        {
+            let outer = std::mem::replace(&mut self.pos, expr.pos);
             let ty = self.signature(def)?;
             self.want(&ty, expected, what)?;
             self.note_expr(expr, &ty);
             self.note_fn(def, &ty);
-            return self.function(def, &ty);
+            self.function(def, &ty)?;
+            self.pos = outer;
+            return Ok(());
         }
-        let ty = self.expr(expr)?;
-        self.want(&ty, expected, what)
+        let ty = self.expr_for(expr, Some(expected))?;
+        let outer = std::mem::replace(&mut self.pos, expr.pos);
+        self.want(&ty, expected, what)?;
+        self.pos = outer;
+        Ok(())
     }
 
-    pub fn expr(&mut self, expr: &Expr) -> Checked<Ty> {
+    /// [`Self::expect`], for a part of a value that has unknowns in its
+    /// type, where what is wanted of the value may say more.
+    fn expect_part(&mut self, expr: &At<Expr>, part: &Part, what: &str) -> Checked<()> {
+        if matches!(expr.node, Expr::Fn(_)) || !self.resolve_deep(&part.ty).has_vars() {
+            return self.expect(expr, &part.ty, what);
+        }
+        let wanted = match self.resolve(&part.wanted) {
+            Ty::Var(_) => &part.ty,
+            _ => &part.wanted,
+        };
+        let ty = self.expr_for(expr, Some(wanted))?;
+        let outer = std::mem::replace(&mut self.pos, expr.pos);
+        self.want(&ty, &part.ty, what)?;
+        self.pos = outer;
+        Ok(())
+    }
+
+    /// The type of `expr`, where a `wanted` goes, if that is known: only a
+    /// case written `.Red` needs it. The caller checks that it is one.
+    fn expr_for(&mut self, expr: &At<Expr>, wanted: Option<&Ty>) -> Checked<Ty> {
+        self.wanted = wanted.cloned();
+        self.expr(expr)
+    }
+
+    /// The type of `expr`. An error in it is where the innermost
+    /// expression being checked is: the place stays there.
+    pub fn expr(&mut self, expr: &At<Expr>) -> Checked<Ty> {
+        let outer = std::mem::replace(&mut self.pos, expr.pos);
+        let ty = self.expr_here(expr)?;
+        self.pos = outer;
+        Ok(ty)
+    }
+
+    fn expr_here(&mut self, expr: &Expr) -> Checked<Ty> {
         let ty = self.expr_type(expr)?;
         self.iter_where_made(expr, &ty)?;
         self.note_expr(expr, &ty);
@@ -4383,14 +6291,14 @@ impl Checker {
     /// The type of what a `for` loop walks, `iter`; with `for await`, an
     /// [`Expr::Await`] around it, which covers both the code making it and
     /// the loop asking an Iter for items.
-    fn loop_head(&mut self, iter: &Expr) -> Checked<Ty> {
-        let Expr::Await(inner) = iter else {
+    fn loop_head(&mut self, iter: &At<Expr>) -> Checked<Ty> {
+        let Expr::Await(inner) = &iter.node else {
             let ty = self.expr(iter)?;
             self.pulls(&ty)?;
             return Ok(ty);
         };
         self.under.push(self.awaits.len());
-        self.awaits.push(self.line);
+        self.awaits.push(self.pos);
         let ty = self.expr(inner).and_then(|ty| self.pulls(&ty).map(|()| ty));
         self.under.pop();
         let ty = ty?;
@@ -4398,11 +6306,32 @@ impl Checker {
         Ok(ty)
     }
 
+    /// A loop over `iter`, a Stream of type `ty`: it takes the Stream, which
+    /// ends with it, and is the loop `stream` ([`over_stream`]).
+    fn for_stream(&mut self, iter: &At<Expr>, ty: Ty, stream: &At<Expr>) -> Checked<()> {
+        if !matches!(iter.node, Expr::Await(_)) {
+            return Err(
+                "this loop waits for its Stream's parts, so it needs `await`: for await part in ...".into(),
+            );
+        }
+        self.consume(crate::ast::loop_head(iter), &ty)?;
+        let local = Local::new(ty, Kind::Let, false, self.pos);
+        self.scopes.push(HashMap::from([(LOOP_STREAM.into(), local)]));
+        let ty = self.expr(stream);
+        self.pop_scope(ty.is_ok());
+        ty.map(drop)
+    }
+
     /// A loop over something of type `ty` asks it for items: an Iter's
     /// code runs then, and may suspend.
     fn pulls(&mut self, ty: &Ty) -> Checked<()> {
         match self.resolve(ty) {
             Ty::Iter(_, eff) => self.reaches(eff, LOOP_ITER),
+            // Its loop calls Stream.next, which suspends.
+            Ty::Named(name, _) if &*name == STREAM => {
+                self.site(Eff::Suspends, "a loop's Stream");
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -4417,11 +6346,6 @@ impl Checker {
                 "an Iter cannot be kept in a {}: use it where it is made, like xs.iter().map(f).sum()",
                 self.display(&ty)
             ));
-        }
-        if let Ty::Iter(item, _) = &ty
-            && self.affine(item)
-        {
-            return Err("an Iter of resources is not supported yet: loop over the list".into());
         }
         if matches!(ty, Ty::Iter(..))
             && !matches!(
@@ -4457,18 +6381,27 @@ impl Checker {
     }
 
     fn expr_type(&mut self, expr: &Expr) -> Checked<Ty> {
+        let wanted = self.wanted.take();
+        let wanted = wanted.as_ref();
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
-            Expr::Char(_) => Ty::Char,
+            Expr::Char(c, byte) => self.char_literal(*c, Some(byte)),
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
+                let part = Part {
+                    ty: item.clone(),
+                    wanted: match wanted.map(|ty| self.resolve(ty)) {
+                        Some(Ty::List(wanted)) => (*wanted).clone(),
+                        _ => item.clone(),
+                    },
+                };
                 // Each moved in as it comes, so a later item cannot use it.
                 for (i, expr) in items.iter().enumerate() {
-                    self.expect(expr, &item, &format!("item {i} of the list"))?;
+                    self.expect_part(expr, &part, &format!("item {i} of the list"))?;
                     self.consume(expr, &item)?;
                 }
                 let ty = Ty::list(item);
@@ -4487,18 +6420,24 @@ impl Checker {
                     ));
                 }
                 self.note_read(name);
-                self.var(name)?
+                let first = self.instances.len();
+                let ty = self.var(name)?;
+                self.instances[first..]
+                    .iter_mut()
+                    .for_each(|i| i.how = Use::Value);
+                ty
             }
+            Expr::Case(case) => self.case_made(case, None, wanted)?,
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
                 if self.is_int_var(&ty) {
                     // Its type is not known yet: it must turn out signed.
                     if *op == UnOp::Neg {
-                        self.negated.push((ty.clone(), self.line));
+                        self.negated.push((ty.clone(), self.pos));
                     }
                     return Ok(ty);
                 }
-                match (op, self.resolve(&ty)) {
+                match (op, self.concrete(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
                     (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
                     (UnOp::Neg, Ty::Sized(w)) => {
@@ -4519,30 +6458,25 @@ impl Checker {
             }
             Expr::Binary(op, left, right) => {
                 let l = self.expr(left)?;
-                let r = self.expr(right)?;
+                let r = self.expr_for(right, Some(&l))?;
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
                         if self.affine(&l) {
                             return Err(format!("resources cannot be compared ({})", self.display(&l)));
                         }
-                        match self.resolve(&l) {
-                            Ty::Fn(..) => return Err("functions cannot be compared".into()),
-                            Ty::Iter(..) => {
-                                return Err("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()".into());
-                            }
-                            _ => {}
-                        }
+                        self.require(&l, Auto::Eq)?;
                         Ty::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
-                            Ty::Float | Ty::Char | Ty::Str => Ty::Bool,
+                            ty if self.is_ordered(&ty) => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
+                            ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
                             ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
                         }
                     }
@@ -4552,7 +6486,19 @@ impl Checker {
             Expr::And(left, right) | Expr::Or(left, right) => {
                 let op = if matches!(expr, Expr::And(..)) { "&&" } else { "||" };
                 self.expect(left, &Ty::Bool, &format!("the left of {op}"))?;
-                self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                // The right may not run: if it leaves, what follows ran only
+                // the left.
+                let (diverges, moved) = (self.diverges, self.moved.clone());
+                self.diverges = false;
+                let [holds, fails] = known_after(left);
+                let known = if op == "&&" { holds } else { fails };
+                self.knowing(&known, |c| {
+                    c.expect(right, &Ty::Bool, &format!("the right of {op}"))
+                })?;
+                if self.diverges {
+                    self.moved = moved;
+                }
+                self.diverges = diverges;
                 Ty::Bool
             }
             Expr::Range(start, end) => {
@@ -4560,11 +6506,13 @@ impl Checker {
                 self.expect(end, &Ty::Int, "the end of the range")?;
                 Ty::Range
             }
+            Expr::Call(callee, args, _) if let Expr::Case(case) = &callee.node => {
+                self.case_made(case, Some(args), wanted)?
+            }
             Expr::Call(callee, args, new) => {
                 // `Counter(args)`: `Counter.new(args)`.
-                if let Expr::Var(ty_name) = &**callee
+                if let Expr::Var(ty_name) = &callee.node
                     && !self.is_value_name(ty_name)
-                    && self.case_type(ty_name).is_none()
                     && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
                 {
                     if !self.globals.contains_key(&*format!("{ty_name}.new")) {
@@ -4583,15 +6531,15 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                let args: Vec<&Expr> = args.iter().collect();
-                match &**callee {
+                match &callee.node {
                     Expr::Var(name) => {
                         self.note_read(name);
-                        self.call_named(expr, name, &args)?
+                        self.call_named(expr, name, args)?
                     }
-                    callee => {
+                    _ => {
+                        self.arrange("this function", &None, args)?;
                         let ty = self.expr(callee)?;
-                        self.call(None, &ty, &args, &[])?
+                        self.call(None, &ty, &args.all(), &[], &None)?
                     }
                 }
             }
@@ -4600,8 +6548,14 @@ impl Checker {
             }
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
+                // `m[key]`: the key's value, which must be there.
+                if let Some((key, value)) = map_types(&self.resolve(&base_ty)) {
+                    self.expect(index, &key, "the key")?;
+                    self.use_global("Map.at");
+                    return Ok(value);
+                }
                 self.expect(index, &Ty::Int, "the index")?;
-                match self.resolve(&base_ty) {
+                match self.concrete(&base_ty) {
                     // A list made just for this would end, with its
                     // resources, as soon as one is read.
                     Ty::List(item) if !is_place(base) && self.affine(&item) => {
@@ -4623,20 +6577,34 @@ impl Checker {
                     ty => return Err(format!("cannot index a {}", self.display(&ty))),
                 }
             }
-            Expr::Block(block) => self.block(block)?,
+            Expr::Block(block) => self.block_for(block, wanted)?,
             Expr::If(cond, then, otherwise) => {
-                self.expect(cond, &Ty::Bool, "the condition")?;
-                let mut tys = self.branches(2, |c, i| match (i, otherwise) {
-                    (0, Some(_)) => c.block(then),
-                    // Without an else, nothing takes the value.
-                    (0, None) => {
-                        let ty = c.block(then)?;
-                        c.block_value_unused(then, &ty)?;
-                        Ok(ty)
-                    }
-                    (_, Some(otherwise)) => c.expr(otherwise),
-                    (_, None) => Ok(Ty::Nil),
+                let known = self.condition(cond)?;
+                let mut leaves = [false; 2];
+                let mut tys = self.branches(2, |c, i| {
+                    let ty = c.knowing(&known[i], |c| match (i, otherwise) {
+                        (0, Some(_)) => c.block_for(then, wanted),
+                        // Without an else, nothing takes the value.
+                        (0, None) => {
+                            let ty = c.block(then)?;
+                            c.block_value_unused(then, &ty)?;
+                            Ok(ty)
+                        }
+                        (_, Some(otherwise)) => c.expr_for(otherwise, wanted),
+                        (_, None) => Ok(Ty::Nil),
+                    });
+                    leaves[i] = c.diverges;
+                    ty
                 })?;
+                // `if !available Clock { return }`: what follows ran the
+                // other branch.
+                let [holds, fails] = known;
+                if leaves[0] {
+                    self.available.extend(fails);
+                }
+                if leaves[1] {
+                    self.available.extend(holds);
+                }
                 let else_ty = tys.pop().expect("two");
                 let then_ty = tys.pop().expect("two");
                 match otherwise {
@@ -4655,28 +6623,73 @@ impl Checker {
             }
             Expr::While(cond, body) => {
                 // The condition runs again each time round, like the body.
-                self.loop_body(|c| {
-                    c.expect(cond, &Ty::Bool, "the condition")?;
-                    let ty = c.in_loop(|c| c.block(body))?;
-                    c.block_value_unused(body, &ty)
+                let endless = matches!(cond.node, Expr::Bool(true));
+                self.loop_body(
+                    |c| c.condition(cond),
+                    |c, [holds, _]| {
+                        if !endless {
+                            c.loop_can_end();
+                        }
+                        let ty = c.knowing(&holds, |c| c.in_loop(|c| c.block(body)))?;
+                        c.block_value_unused(body, &ty)
+                    },
+                )?;
+                match self.diverges {
+                    // Nothing after it runs: it fits any type.
+                    true => {
+                        self.note_endless(expr);
+                        self.fresh()
+                    }
+                    false => Ty::Nil,
+                }
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                self.loop_body(|c| c.subject(value), |c, (ty, lends)| {
+                    c.loop_can_end();
+                    c.matched(pattern, pattern.pos, value, &ty, lends, "this while let", |c| {
+                        let ty = c.in_loop(|c| c.block(body))?;
+                        c.block_value_unused(body, &ty)
+                    })?;
+                    if c.missing(&[&pattern.node], &ty).is_none() {
+                        c.pos = pattern.pos;
+                        return Err(format!(
+                            "this pattern fits every {}, so the while let would never end: use while true, with a let in it",
+                            c.display(&ty)
+                        ));
+                    }
+                    Ok(())
                 })?;
                 Ty::Nil
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, stream) => {
                 let iter_ty = self.loop_head(iter)?;
+                if matches!(self.resolve(&iter_ty), Ty::Named(name, _) if &*name == STREAM) {
+                    let stream = stream.get_or_init(|| Box::new(over_stream(name, body, self.pos)));
+                    return self.for_stream(iter, iter_ty, stream).map(|()| Ty::Nil);
+                }
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
-                let item = match self.resolve(&iter_ty) {
+                let item = match self.concrete(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
                     Ty::Str => Ty::Char,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
-                    ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
+                    ty => {
+                        let hint = match collection(&ty) {
+                            Some(Collection::Map) => {
+                                ": say what to loop over, like for (key, value) in m.iter(), or for key in m.keys()"
+                            }
+                            Some(_) => ": loop over its items, like for x in s.iter()",
+                            None => "",
+                        };
+                        return Err(format!("cannot loop over a {}{hint}", self.display(&ty)));
+                    }
                 };
                 // A list of resources lends each to the body, and stays put
                 // while it does; a list made just for the loop ends after it.
-                let owns = self.affine(&item);
+                // An Iter gives the body each item, for good.
+                let owns = self.affine(&item) && matches!(self.resolve(&iter_ty), Ty::List(_));
                 let lent_place = match owns {
                     true => place_path(iter).map(|(root, mut fields)| {
                         fields.push("[]".into());
@@ -4688,40 +6701,64 @@ impl Checker {
                 // change it (a list of resources cannot change while lent).
                 let walked = match self.resolve(&iter_ty) {
                     Ty::List(_) if !owns => self.walked_place(iter),
+                    Ty::Iter(..) => self
+                        .iter_source(iter)
+                        .and_then(|source| self.walked_place(source)),
+                    _ => None,
+                };
+                // An item that is itself a list, of a list that can change
+                // (or is lent), is lent to the body: it could change after.
+                let lends_list = match self.resolve(&iter_ty) {
+                    Ty::List(_) if !owns && collection(&self.resolve(&item)).is_some() => {
+                        self.item_lender(iter)?
+                    }
                     _ => None,
                 };
                 self.not_shadowing(name, true)?;
                 let mut scope = HashMap::new();
-                scope.insert(name.clone(), Local::new(item, Kind::Let, owns, self.line));
-                self.loop_body(|c| {
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this loop"));
-                    }
-                    let walking = walked.is_some();
-                    c.walked.extend(walked);
-                    c.scopes.push(scope);
-                    let body = c
-                        .in_loop(|c| c.block(body))
-                        .and_then(|ty| c.block_value_unused(body, &ty));
-                    c.pop_scope();
-                    if walking {
-                        c.walked.pop();
-                    }
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    body
-                })?;
+                let mut local = Local::new(item, Kind::Let, owns, self.pos);
+                local.lends_list = lends_list;
+                scope.insert(name.clone(), local);
+                self.loop_body(
+                    |_| Ok(()),
+                    |c, ()| {
+                        c.loop_can_end();
+                        let pushed = lent_place.is_some();
+                        if let Some(path) = lent_place {
+                            c.lent_places.push((path, "this loop"));
+                        }
+                        let walking = walked.is_some();
+                        c.walked.extend(walked);
+                        c.scopes.push(scope);
+                        let body = c
+                            .in_loop(|c| c.block(body))
+                            .and_then(|ty| c.block_value_unused(body, &ty));
+                        c.pop_scope(body.is_ok());
+                        if walking {
+                            c.walked.pop();
+                        }
+                        if pushed {
+                            c.lent_places.pop();
+                        }
+                        body
+                    },
+                )?;
                 Ty::Nil
             }
             Expr::Fn(def) => {
+                // Only where a function is wanted is a built-in's name one.
+                if let Some(name) = &def.builtin {
+                    return self.var(name);
+                }
                 let ty = self.signature(def)?;
                 if iter_in(&self.resolve_deep(&ty)) {
                     return Err("a closure cannot take or make an Iter yet: use a named function".into());
                 }
                 self.note_fn(def, &ty);
                 self.function(def, &ty)?;
+                if let Some(lent) = self.last_fn_lent.take() {
+                    self.lent_fns.insert(&**def as *const FnDef, lent);
+                }
                 ty
             }
             Expr::Interp(pieces) => {
@@ -4737,72 +6774,88 @@ impl Checker {
                 }
                 Ty::Str
             }
-            Expr::Record(name, fields, base) => self.record(name, fields, base.as_deref())?,
+            Expr::Record(name, fields, base, defaults) => match name {
+                Maker::Record(name) => self.record(name, fields, base.as_deref(), defaults, wanted)?,
+                Maker::Case(case) => self.case_with_fields(case, fields, base.as_deref(), wanted)?,
+            },
             // Each part moved in as it comes, as a record's fields.
             Expr::Tuple(parts) => {
                 let mut tys = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let ty = self.expr(part)?;
+                let wanted = match wanted.map(|ty| self.resolve(ty)) {
+                    Some(Ty::Tuple(wanted)) => wanted,
+                    _ => Rc::from([]),
+                };
+                for (i, part) in parts.iter().enumerate() {
+                    let ty = self.expr_for(part, wanted.get(i))?;
                     self.consume(part, &ty)?;
                     tys.push(ty);
                 }
                 Ty::tuple(tys)
             }
             Expr::Field(base, field) => self.field(base, field)?,
-            Expr::Match(subject, arms) => {
-                let subject_ty = self.expr(subject)?;
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the subject.
-                let lends = match &**subject {
-                    Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
-                    expr => is_place(expr),
+            Expr::Match(subject, arms, form) => {
+                let (subject_ty, lends) = match form {
+                    Form::Is => self.looked_at(subject)?,
+                    _ => self.subject(subject)?,
                 };
-                if !lends {
-                    self.consume(subject, &subject_ty)?;
-                }
                 let result = self.fresh();
+                // What the guards so far moved: they ran before a later arm.
+                let mut guards = Moved::new();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    c.line = arm.line;
-                    c.scopes.push(HashMap::new());
-                    // Its resource must stay put while the arm has it.
-                    let lent_place = match lends && c.affine(&subject_ty) {
-                        true => place_path(subject),
-                        false => None,
+                    add_moves(&mut c.moved, guards.clone());
+                    let what = match form {
+                        Form::Match => "this match's arm",
+                        Form::IfLet | Form::IfLetElse => "this if let",
+                        Form::Is => "this is",
                     };
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this match's arm"));
-                    }
-                    let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
-                        if lends {
-                            let scope = c.scopes.last_mut().expect("the arm's");
-                            scope.values_mut().for_each(|local| local.lent = true);
+                    c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
+                        if let Some(guard) = &arm.guard {
+                            c.guard(guard, lends)?;
+                            let [holds, _] = known_after(guard);
+                            c.available.extend(holds);
+                            guards = c.moved.clone();
                         }
-                        let ty = c.expr(&arm.body)?;
+                        let ty = c.expr_for(&arm.body, wanted)?;
+                        // Without an else, nothing takes the value.
+                        if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
+                            c.block_value_unused(body, &ty)?;
+                            return Ok(Ty::Nil);
+                        }
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
-                    });
-                    c.pop_scope();
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    ty
+                    })
                 })?;
                 for (arm, ty) in arms.iter().zip(tys) {
-                    self.line = arm.line;
+                    self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
-                        return Err(format!(
-                            "the arms of this match give different types, {} and {}: end them all with the same type",
-                            self.display(&result),
-                            self.display(&ty)
-                        ));
+                        let (first, second) = (self.display(&result), self.display(&ty));
+                        return Err(match form {
+                            Form::Match | Form::Is => format!(
+                                "the arms of this match give different types, {first} and {second}: end them all with the same type"
+                            ),
+                            Form::IfLet | Form::IfLetElse => format!(
+                                "the branches of this if give different types, {first} and {second}: end both with the same type"
+                            ),
+                        });
                     }
                 }
-                let patterns: Vec<&Pattern> = arms.iter().map(|a| &a.pattern).collect();
+                let otherwise = match form {
+                    Form::Match => None,
+                    Form::IfLet | Form::IfLetElse => Some(NO_ELSE),
+                    Form::Is => Some("this is always true: leave it out"),
+                };
+                if let Some(otherwise) = otherwise {
+                    self.pos = arms[0].pos;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty, otherwise)?;
+                }
+                let patterns: Vec<&Pattern> = arms
+                    .iter()
+                    .filter(|a| a.guard.is_none())
+                    .map(|a| &a.pattern)
+                    .collect();
                 match self.missing(&patterns, &subject_ty).as_deref() {
-                    None => {}
+                    None => self.no_gaps(arms)?,
                     Some("_") => {
                         return Err(format!(
                             "this match does not cover every {}: add an arm _ => ...",
@@ -4817,8 +6870,8 @@ impl Checker {
             }
             Expr::Await(inner) => {
                 self.under.push(self.awaits.len());
-                self.awaits.push(self.line);
-                let ty = self.expr(inner);
+                self.awaits.push(self.pos);
+                let ty = self.expr_for(inner, wanted);
                 self.under.pop();
                 ty?
             }
@@ -4826,7 +6879,26 @@ impl Checker {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
-                    return Err("? returns early, so it works only inside a function".into());
+                    if !self.top_fails && !self.in_test {
+                        return Err("? returns early, so it works only inside a function".into());
+                    }
+                    // A module's top-level code: an Err fails its start.
+                    return match self.concrete(&ty) {
+                        Ty::Named(name, args) if &*name == "Result" && self.unify(&args[1], &Ty::Str) => {
+                            Ok(args[0].clone())
+                        }
+                        Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
+                        ty => {
+                            let (place, fails) = match self.in_test {
+                                true => ("a test", "test"),
+                                false => ("the top-level code", "start"),
+                            };
+                            Err(format!(
+                                "? in {place} works on a Result whose Err is a Str, which fails the {fails} with its message, not a {}",
+                                self.display(&ty)
+                            ))
+                        }
+                    };
                 };
                 match self.concrete(&ty) {
                     Ty::Named(name, args) if &*name == "Option" => {
@@ -4862,14 +6934,23 @@ impl Checker {
         })
     }
 
-    /// `name { fields, ..base }`.
-    fn record(&mut self, name: &Rc<str>, fields: &[(Rc<str>, Expr)], base: Option<&Expr>) -> Checked<Ty> {
+    /// `name { fields, ..base }`. Without a base, `filled` gets the fields
+    /// left out that have a default.
+    fn record(
+        &mut self,
+        name: &Rc<str>,
+        fields: &[(Rc<str>, At<Expr>)],
+        base: Option<&At<Expr>>,
+        filled: &OnceCell<Box<Filled>>,
+        wanted: Option<&Ty>,
+    ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
-            return Err(format!("unknown type {name}"));
+            return Err(format!("unknown type {name}{}", self.as_a_case(name)));
         };
         let Body::Record(def) = &info.body else {
             return Err(format!(
-                "{name} is an enum, not a record: make one with one of its cases"
+                "{name} is an enum, not a record: make one with one of its cases, like {}",
+                case_of(name, &info.body)
             ));
         };
         if def.iter().any(|(f, _)| f.starts_with("__")) {
@@ -4877,24 +6958,44 @@ impl Checker {
                 "{name} is a resource the world imports: make one with {name}(...), if it has a constructor"
             ));
         }
+        if !self.may_look_into(name) {
+            return Err(format!(
+                "{name}'s fields are its own: make one with {name}() or {name}.from(...)"
+            ));
+        }
         self.use_type(name);
         // A generic record's type arguments: unknowns, found from its
         // fields (or from where it goes).
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+        let hints = match wanted.map(|ty| self.resolve(ty)) {
+            Some(Ty::Named(wanted, args)) if wanted == *name => args.to_vec(),
+            _ => vars.clone(),
+        };
+        let hinted = def;
         let def: Vec<(Rc<str>, Ty)> = def
             .iter()
             .map(|(f, t)| (f.clone(), replace_params(t, &vars)))
             .collect();
         self.well_formed(name, &vars);
-        let ty = Ty::Named(name.clone(), vars.into());
+        let ty = Ty::Named(name.clone(), vars.clone().into());
         if info.class && !info.resource && info.params > 0 {
             self.class_args.push(ty.clone());
+        }
+        // Its drop runs without a call: for these type arguments too. A
+        // later input may be what defines it.
+        if info.resource && !vars.is_empty() {
+            self.note_instances(&format!("{name}.drop"), &vars, Use::Call);
         }
         for (field, value) in fields {
             let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
                 return Err(no_field(name, field, &def));
             };
-            self.expect(value, field_ty, &format!("the field {field}"))?;
+            let (_, hint) = hinted.iter().find(|(f, _)| f == field).expect("the same fields");
+            let part = Part {
+                ty: field_ty.clone(),
+                wanted: replace_params(hint, &hints),
+            };
+            self.expect_part(value, &part, &format!("the field {field}"))?;
             // A class's var field can change the list it is given. A
             // record's fields cannot (a list it is built from may still
             // change, through a var: not checked yet).
@@ -4912,19 +7013,40 @@ impl Checker {
                     return Err(copied_resource(name));
                 }
                 if self.resolve_deep(&ty).has_vars() {
-                    self.copies.push((ty.clone(), name.clone(), self.line));
+                    self.copies.push((ty.clone(), name.clone(), self.pos));
                 }
             }
             None => {
-                let missing: Vec<&str> = def
+                // As if they were written here, so that a generic record's
+                // are of this one's type.
+                let defaulted = info
+                    .defaults
                     .iter()
-                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g))
-                    .map(|(f, _)| &**f)
-                    .collect();
-                if !missing.is_empty() {
+                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
+                let filled = filled.get_or_init(|| {
+                    Box::new(Filled {
+                        defaults: defaulted
+                            .map(|(f, value)| {
+                                let constant = value.constant().expect("checked where it is defined");
+                                (f.clone(), At::new(value.pos, constant))
+                            })
+                            .collect(),
+                        resources: match info.resource {
+                            true => vars.iter().map(|_| Cell::default()).collect(),
+                            false => TypeArgs::default(),
+                        },
+                    })
+                });
+                for (i, ty) in vars.iter().enumerate().take(filled.resources.len()) {
+                    self.type_args.push((ty.clone(), filled.resources.clone(), i));
+                }
+                for (field, value) in &filled.defaults {
+                    let (_, field_ty) = def.iter().find(|(f, _)| f == field).expect("its own field");
+                    self.expect(value, field_ty, &format!("the field {field}"))?;
+                }
+                if let Some(missing) = left_out(&def, fields.iter().chain(&filled.defaults)) {
                     return Err(format!(
-                        "{name} needs {} too (or ..other to copy the rest from another {name})",
-                        missing.join(", ")
+                        "{name} needs {missing} too (or ..other to copy the rest from another {name})"
                     ));
                 }
             }
@@ -4932,8 +7054,46 @@ impl Checker {
         Ok(ty)
     }
 
+    /// `name { fields }`, making a case with named fields.
+    fn case_with_fields(
+        &mut self,
+        name: &CaseName,
+        fields: &[(Rc<str>, At<Expr>)],
+        base: Option<&At<Expr>>,
+        wanted: Option<&Ty>,
+    ) -> Checked<Ty> {
+        let (ty, holds) = self.case(name, wanted)?;
+        let def = match holds {
+            Holds::Fields(def) => def,
+            Holds::One(_) => return Err(format!("{name} holds a value with no name: write {name}(x)")),
+            Holds::Nothing => return Err(format!("{name} holds no value: write just {name}")),
+        };
+        if base.is_some() {
+            return Err(format!(
+                "{name} is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case"
+            ));
+        }
+        for (field, value) in fields {
+            let Some((_, part)) = def.iter().find(|(f, _)| f == field) else {
+                return Err(no_field(&name.shown, field, &def));
+            };
+            self.expect_part(value, part, &format!("the field {field}"))?;
+            self.consume(value, &part.ty)?;
+        }
+        match left_out(&def, fields) {
+            Some(missing) => Err(format!("{name} needs {missing} too")),
+            None => Ok(ty),
+        }
+    }
+
+    /// Whether the code being checked may use the fields of the type
+    /// `name`: a Map's and a Set's are for the prelude's methods.
+    fn may_look_into(&self, name: &str) -> bool {
+        self.in_prelude || !(COLLECTIONS.contains(&name) || name == STREAM)
+    }
+
     /// `base.field`.
-    fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
+    fn field(&mut self, base: &At<Expr>, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
         let field_ty = self.field_of(&ty, field)?;
         // A resource made just for this ends as soon as its field is read.
@@ -4956,6 +7116,11 @@ impl Checker {
         match self.concrete(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
+                if !self.may_look_into(&name) {
+                    return Err(format!(
+                        "{name}'s fields are its own: use its methods, like x.len()"
+                    ));
+                }
                 match &info.body {
                     Body::Record(fields) => match fields.iter().find(|(f, _)| f == field) {
                         Some((_, field_ty)) => {
@@ -5015,15 +7180,27 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
-            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
+            Pattern::Char(c) => {
+                let char = self.char_literal(*c, None);
+                literal(self, char, format!("{c:?}"))
+            }
+            Pattern::Range(range) if range.chars => {
+                let ends = [range.start, range.end].into_iter().flatten();
+                for c in ends.filter_map(|n| char::from_u32(n as u32)) {
+                    self.pattern(&Pattern::Char(c), ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Range(range) => {
+                for n in [range.start, range.end].into_iter().flatten() {
+                    self.pattern(&Pattern::Int(n), ty)?;
+                }
+                Ok(())
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
-                let Some((case_ty, holds)) = self.case(name) else {
-                    return Err(format!(
-                        "there is no case named {name} (in a pattern, a name with a capital letter is a case)"
-                    ));
-                };
+                let (case_ty, holds) = self.case(name, Some(ty))?;
                 if !self.unify(ty, &case_ty) {
                     return Err(format!(
                         "{name} is a case of {}, but this matches a {}",
@@ -5032,14 +7209,19 @@ impl Checker {
                     ));
                 }
                 match (holds, inner) {
-                    (Some(holds), Some(inner)) => self.pattern(inner, &holds),
-                    (Some(_), None) => Err(format!(
+                    (Holds::One(holds), Some(inner)) => self.pattern(inner, &holds.ty),
+                    (Holds::One(_), None) => Err(format!(
                         "{name} holds a value: match it with {name}(x), or {name}(_) to ignore it"
                     )),
-                    (None, Some(_)) => Err(format!("{name} holds no value: write just {name}")),
-                    (None, None) => Ok(()),
+                    (Holds::Nothing, Some(_)) => Err(format!("{name} holds no value: write just {name}")),
+                    (Holds::Nothing, None) => Ok(()),
+                    (Holds::Fields(fields), _) => Err(format!(
+                        "{name} holds a value for each of its fields: match it with {name} {{ {} }}, or {name} {{ .. }} to ignore them",
+                        names_of(&fields)
+                    )),
                 }
             }
+            Pattern::Fields(pattern) => self.fields_pattern(pattern, ty),
             Pattern::Tuple(parts) => {
                 let tys: Vec<Ty> = parts.iter().map(|_| self.fresh()).collect();
                 if !self.unify(ty, &Ty::tuple(tys.clone())) {
@@ -5054,6 +7236,213 @@ impl Checker {
                 }
                 Ok(())
             }
+            Pattern::Or(either) => self.either(either, ty),
+        }
+    }
+
+    /// Check the guard of an arm, whose pattern's names are defined: they
+    /// are lent to it, and then to the arm if `lends`.
+    fn guard(&mut self, guard: &At<Expr>, lends: bool) -> Checked<()> {
+        let depth = self.scopes.len() - 1;
+        for local in self.scopes[depth].values_mut() {
+            local.lent = true;
+        }
+        self.expect(guard, &Ty::Bool, "the condition of this arm")?;
+        if let Some(((_, name), moved)) = self.moved.iter().find(|((d, _), _)| *d == depth) {
+            let error = format!(
+                "this arm's condition only looks at {name}, so it cannot move it: the next arm is tried with it if the condition is false"
+            );
+            self.pos = moved.pos;
+            return Err(error);
+        }
+        for local in self.scopes[depth].values_mut() {
+            local.lent = lends;
+        }
+        Ok(())
+    }
+
+    /// Fail if a range written with `..` in a pattern of `arms` leaves out
+    /// just the one value before where another starts, `0..9` and then
+    /// `10..=20`, and no arm has it: `..=` was meant.
+    fn no_gaps(&mut self, arms: &[Arm]) -> Checked<()> {
+        // Where one ends just before the next, if both can be asked of one
+        // value: `(0..9, true)` and `(10.., false)` cannot.
+        let mut gaps = Vec::new();
+        for arm in arms.iter().filter(|arm| leaves_out(&arm.pattern)) {
+            for other in arms {
+                adjacent(&arm.pattern, &other.pattern, "", &mut |place, range, end| {
+                    gaps.push((arm.pos, place, range, end));
+                });
+            }
+        }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        // An arm may have the number, or ask for it in its condition.
+        for arm in arms {
+            taken(&arm.pattern, "", arm.guard.is_some(), &mut |place, range| {
+                gaps.retain(|(_, at, _, end)| {
+                    let inside = at
+                        .strip_prefix(place)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+                    !(inside && range.is_none_or(|range| range.contains(*end)))
+                });
+            });
+        }
+        // The first in the code.
+        let Some((pos, _, range, end)) = gaps
+            .into_iter()
+            .min_by_key(|(pos, _, _, end)| (pos.line, pos.col, *end))
+        else {
+            return Ok(());
+        };
+        self.pos = pos;
+        let with = RangePattern {
+            included: true,
+            ..range
+        };
+        Err(format!(
+            "{range} leaves out {end}, and no arm has it, though one starts at {}: write {with}, or give {end} an arm",
+            end + 1
+        ))
+    }
+
+    /// Check the patterns `either` of a [`Pattern::Or`] as
+    /// [`Self::pattern`]: whichever fits, the same names are defined.
+    fn either(&mut self, either: &[Pattern], ty: &Ty) -> Checked<()> {
+        let mut scopes = Vec::with_capacity(either.len());
+        for pattern in either {
+            self.scopes.push(HashMap::new());
+            let checked = self.pattern(pattern, ty);
+            let scope = self.scopes.pop().expect("the pattern's");
+            checked?;
+            scopes.push(scope);
+        }
+        for name in either.iter().flat_map(Pattern::names) {
+            if !scopes.iter().all(|scope| scope.contains_key(name)) {
+                return Err(format!(
+                    "only some of the patterns between | name {name}: name it in each, or write _ for it"
+                ));
+            }
+        }
+        let mut scopes = scopes.into_iter();
+        let first = scopes.next().expect("two or more patterns");
+        for scope in scopes {
+            for name in either[0].names() {
+                if !self.unify(&first[name].ty, &scope[name].ty) {
+                    return Err(format!(
+                        "{name} is a different type in the patterns between |, {} and {}: use another name in an arm of its own",
+                        self.display(&first[name].ty),
+                        self.display(&scope[name].ty)
+                    ));
+                }
+            }
+        }
+        for name in either[0].names() {
+            self.define(name, first[name].ty.clone(), Kind::Let)?;
+        }
+        Ok(())
+    }
+
+    /// Fail if the pattern of a `let` or a `for` names a case: a value may be
+    /// another.
+    fn always_fits(&self, pattern: &Pattern) -> Checked<()> {
+        match pattern {
+            Pattern::Tuple(parts) => parts.iter().try_for_each(|p| self.always_fits(p)),
+            Pattern::Fields(FieldsPattern { name, fields, .. }) => {
+                if let Maker::Case(case) = name {
+                    return Err(format!(
+                        "{case} is a case, and let and for take apart only what always fits, a record or a tuple: match on it"
+                    ));
+                }
+                fields.iter().try_for_each(|(_, p)| self.always_fits(p))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail if `pattern`, an `if let`'s, a `let ... else`'s or an `is`'s,
+    /// fits every value of `ty`, so `otherwise`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty, otherwise: &str) -> Checked<()> {
+        match self.missing(&[pattern], ty) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "this pattern fits every {}, so {otherwise}",
+                self.display(ty)
+            )),
+        }
+    }
+
+    /// Check `name { fields }` as [`Self::pattern`]: a record's, or a
+    /// case's with named fields.
+    fn fields_pattern(&mut self, pattern: &FieldsPattern, ty: &Ty) -> Checked<()> {
+        let maker = &pattern.name;
+        let (of, def) = match maker {
+            Maker::Record(name) => {
+                let Some(info) = self.type_info(name) else {
+                    return Err(format!("there is no record named {name}{}", self.as_a_case(name)));
+                };
+                let Body::Record(def) = &info.body else {
+                    return Err(format!("{name} is an enum, not a record: match its cases"));
+                };
+                if !self.may_look_into(name) {
+                    return Err(format!(
+                        "a pattern looks into records and cases, and {name} is a class: name it, and use its methods, like x.len()"
+                    ));
+                }
+                if info.class {
+                    let kind = if info.resource { "resource" } else { "class" };
+                    return Err(format!(
+                        "a pattern looks into records and cases, and {name} is a {kind}: name it, and use its fields, like x.{}",
+                        def.first().map_or("field", |(f, _)| &**f)
+                    ));
+                }
+                self.use_type(name);
+                let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+                let def = def.iter().map(|(f, t)| (f.clone(), replace_params(t, &vars)));
+                let def: Vec<(Rc<str>, Ty)> = def.collect();
+                self.well_formed(name, &vars);
+                (Ty::Named(name.clone(), vars.into()), def)
+            }
+            Maker::Case(name) => match self.case(name, Some(ty))? {
+                (of, Holds::Fields(def)) => (of, def.into_iter().map(|(f, part)| (f, part.ty)).collect()),
+                (_, Holds::One(_)) => {
+                    return Err(format!(
+                        "{name} holds a value with no name: match it with {name}(x)"
+                    ));
+                }
+                (_, Holds::Nothing) => {
+                    return Err(format!("{name} holds no value: write just {name}"));
+                }
+            },
+        };
+        let name = &*maker.to_string();
+        if !self.unify(ty, &of) {
+            return Err(format!(
+                "a pattern of a {name} cannot match a {}",
+                self.display(ty)
+            ));
+        }
+        for (field, inner) in &pattern.fields {
+            let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
+                // `_x`, as a name not used is written elsewhere.
+                return Err(match field.strip_prefix('_') {
+                    Some(f) if def.iter().any(|(g, _)| **g == *f) => {
+                        format!("{name} has no field {field}: to ignore {f}, write {f}: _")
+                    }
+                    _ => no_field(name, field, &def),
+                });
+            };
+            self.pattern(inner, field_ty)?;
+        }
+        match (left_out(&def, &pattern.fields), pattern.rest) {
+            (Some(missing), false) => Err(format!(
+                "this pattern leaves out {missing} of {name}: match every field, or end it with .. to ignore the rest"
+            )),
+            (None, true) => Err(format!(
+                "this pattern has every field of {name}, so its .. ignores nothing: leave out the .."
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -5067,13 +7456,21 @@ impl Checker {
 
     /// Values of `tys`, one of each, that no row of `rows` (a pattern for
     /// each of `tys`) matches, as patterns, if there are some. The cases
-    /// of an enum, `true` and `false`, and a tuple's parts are tried one by
-    /// one; any other value only `_` or a name surely matches.
+    /// of an enum, `true` and `false`, a tuple's parts and a record's
+    /// fields are tried one by one; any other value only `_` or a name surely matches.
     fn missing_in(&self, rows: &[Vec<&Pattern>], tys: &[Ty]) -> Option<Vec<String>> {
         const ANY: &Pattern = &Pattern::Any;
         let Some((ty, rest)) = tys.split_first() else {
             return rows.is_empty().then(Vec::new);
         };
+        // A row for each pattern between |s.
+        let mut either = Vec::with_capacity(rows.len());
+        for row in rows {
+            each_of(row[0], &mut |head| {
+                either.push(std::iter::once(head).chain(row[1..].iter().copied()).collect());
+            });
+        }
+        let rows: &[Vec<&Pattern>] = &either;
         if rows.is_empty() {
             return Some(vec!["_".into(); tys.len()]);
         }
@@ -5129,36 +7526,190 @@ impl Checker {
             }
             Ty::Named(name, args)
                 if let Some(info) = self.type_info(&name)
-                    && let Body::Enum(cases) = &info.body =>
+                    && !info.class =>
             {
+                // A record is as an enum with one case.
+                let (cases, an_enum) = match info.body {
+                    Body::Enum(cases) => (cases, true),
+                    Body::Record(fields) => (vec![(name.clone(), Holds::Fields(fields))], false),
+                };
                 cases.iter().find_map(|(case, holds)| {
-                    let n = usize::from(holds.is_some());
-                    let rows = specialize(n, &|p| match p {
-                        Pattern::Case(c, inner) if c == case => Some(inner.iter().map(|p| &**p).collect()),
+                    let held = holds.types().map(|ty| replace_params(ty, &args));
+                    let tys: Vec<Ty> = held.chain(rest.iter().cloned()).collect();
+                    let n = tys.len() - rest.len();
+                    let rows = specialize(n, &|p| match (p, holds) {
+                        (Pattern::Case(c, inner), _) if c.name == *case => {
+                            Some(inner.iter().map(|p| &**p).collect())
+                        }
+                        (Pattern::Fields(p), Holds::Fields(fields)) if p.name.own() == case => {
+                            Some(fields.iter().map(|(f, _)| p.field(f)).collect())
+                        }
                         _ => None,
                     });
-                    let held = holds.as_ref().map(|h| replace_params(h, &args));
-                    let tys: Vec<Ty> = held.into_iter().chain(rest.iter().cloned()).collect();
                     let mut found = self.missing_in(&rows, &tys)?;
                     let after = found.split_off(n);
-                    let value = match found.pop() {
-                        Some(inner) => format!("{case}({inner})"),
-                        None => case.to_string(),
+                    let shown = match an_enum {
+                        true => case_shown(&name, case),
+                        false => case.to_string(),
+                    };
+                    let value = match holds {
+                        Holds::Nothing => shown,
+                        Holds::One(_) => format!("{shown}({})", found[0]),
+                        Holds::Fields(fields) => missing_fields(&shown, fields, &found),
                     };
                     Some(with(value, after))
                 })
             }
-            _ => {
+            ty => {
+                // Numbers, by the stretches that every pattern takes whole
+                // or not at all.
+                // A type not known yet can turn out to be any of them.
+                let ends = match ty.width() {
+                    Some(width) => Some((width.min(), width.max())),
+                    None => self.is_int_var(&ty).then(|| (Width::S64.min(), Width::U64.max())),
+                };
+                if let Some((min, max)) = ends {
+                    let mut starts = vec![min];
+                    for row in rows {
+                        if let Some(range) = numbers(row[0]) {
+                            starts.extend(range.start);
+                            starts.extend(range.last().map(|last| last + 1));
+                        }
+                    }
+                    starts.retain(|n| (min..=max).contains(n));
+                    starts.sort_unstable();
+                    starts.dedup();
+                    return starts.iter().enumerate().find_map(|(i, &first)| {
+                        let last = starts.get(i + 1).map_or(max, |next| next - 1);
+                        let rows = specialize(0, &|p| numbers(p)?.contains(first).then(Vec::new));
+                        let found = self.missing_in(&rows, rest)?;
+                        // One that goes on to the type's end is any other.
+                        let value = match (first == min || last == max, first == last) {
+                            (true, _) => "_".into(),
+                            (_, true) => first.to_string(),
+                            _ => format!("{first}..={last}"),
+                        };
+                        Some(with(value, found))
+                    });
+                }
                 let rows = specialize(0, &|_| None);
                 self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
         }
     }
 
+    /// The type of what a `let` takes apart, and whether it only looks at
+    /// it.
+    fn unpacked(&mut self, value: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(value)?;
+        // Taking apart a lent variable lends its parts, as a
+        // match on it does. A global's or a field's resources
+        // would be lent for the rest of the block: match on it.
+        let lends = match &value.node {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) => local.lent,
+                None => !self.scopes.is_empty(),
+            },
+            value => is_place(value),
+        };
+        if lends
+            && self.affine(&ty)
+            && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
+        {
+            return Err(format!(
+                "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                if matches!(&value.node, Expr::Var(_)) {
+                    "global"
+                } else {
+                    "field"
+                }
+            ));
+        }
+        if !lends {
+            self.consume(value, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Define the names of a `let`'s `pattern`, taking apart a value of
+    /// type `ty`, lent if `lends`.
+    fn names_of(&mut self, pattern: &Pattern, ty: &Ty, lends: bool) -> Checked<()> {
+        self.pattern(pattern, ty)?;
+        if lends && let Some(scope) = self.scopes.last_mut() {
+            for name in pattern.names() {
+                if let Some(local) = scope.get_mut(name) {
+                    local.lent = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn in_loop(&mut self, f: impl FnOnce(&mut Self) -> Checked<Ty>) -> Checked<Ty> {
         *self.loops() += 1;
         let result = f(self);
         *self.loops() -= 1;
+        result
+    }
+
+    /// The type of what a match or a `while let` matches, and whether it
+    /// only looks at it: what it names in a field, a global or a lent
+    /// variable is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(subject)?;
+        let lends = match &subject.node {
+            Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
+            expr => is_place(expr),
+        };
+        if !lends {
+            self.consume(subject, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// As [`Self::subject`], of an `is`, which only looks at a variable too.
+    fn looked_at(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        match is_place(&subject.node) {
+            true => Ok((self.expr(subject)?, true)),
+            false => self.subject(subject),
+        }
+    }
+
+    /// Check `body` with the names of `pattern` (at `pos`), which matches
+    /// `subject`, of type `ty`, lent to `what` if `lends`.
+    #[allow(clippy::too_many_arguments)]
+    fn matched<T>(
+        &mut self,
+        pattern: &Pattern,
+        pos: Pos,
+        subject: &Expr,
+        ty: &Ty,
+        lends: bool,
+        what: &'static str,
+        body: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<T> {
+        self.pos = pos;
+        self.scopes.push(HashMap::new());
+        // Its resource must stay put while the body has it.
+        let lent_place = match lends && self.affine(ty) {
+            true => place_path(subject),
+            false => None,
+        };
+        let pushed = lent_place.is_some();
+        if let Some(path) = lent_place {
+            self.lent_places.push((path, what));
+        }
+        let result = self.pattern(pattern, ty).and_then(|()| {
+            if lends {
+                let scope = self.scopes.last_mut().expect("the pattern's");
+                scope.values_mut().for_each(|local| local.lent = true);
+            }
+            body(self)
+        });
+        self.pop_scope(result.is_ok());
+        if pushed {
+            self.lent_places.pop();
+        }
         result
     }
 
@@ -5199,18 +7750,17 @@ impl Checker {
         );
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // How far to shift can be any integer.
-            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+            let int = self.fresh_int();
+            if !self.unify(r, &int) {
                 return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
             }
-            let int = self.fresh_int();
-            self.unify(r, &int);
         } else {
             self.same(op, l, r)?;
         }
         if self.is_integer(l) {
             return Ok(self.resolve(l));
         }
-        match (op, self.resolve(l)) {
+        match (op, self.concrete(l)) {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
@@ -5229,20 +7779,26 @@ impl Checker {
     fn method_call(
         &mut self,
         call: &Expr,
-        receiver: &Expr,
+        receiver: &At<Expr>,
         name: &Rc<str>,
-        args: &[Expr],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
+        if let Some(interface) = asks_about(call)
+            && !self.may_be_missing(interface)
+        {
+            return Err(format!(
+                "available asks about an interface that a use optional line names, and {interface} is not one"
+            ));
+        }
         // `Counter.new(...)`: a type's name, not a value's.
-        if let Expr::Var(ty_name) = receiver
+        if let Expr::Var(ty_name) = &receiver.node
             && !self.is_value_name(ty_name)
-            && self.case_type(ty_name).is_none()
             && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
         {
             return self.static_call(call, ty_name, name, args, chosen);
         }
-        self.next_receiver = &**name == "next" && matches!(receiver, Expr::Var(_));
+        self.next_receiver = &**name == "next" && matches!(&receiver.node, Expr::Var(_));
         let receiver_ty = self.expr(receiver);
         self.next_receiver = false;
         let receiver_ty = receiver_ty?;
@@ -5260,11 +7816,22 @@ impl Checker {
                     "{method} is a static function: call it on the type, like {key}.{name}(...)"
                 ));
             }
+            if !self.in_prelude && COLLECTION_OWN.contains(&&*method) {
+                return Err(format!(
+                    "{key}'s method {name} is its own: use its others, like x.len()"
+                ));
+            }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
+                self.visible(&method)?;
+                self.can_be_called(&method)?;
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
+                self.note_type_args(scheme.params.len(), args);
                 let owns = self.owns_of(&method);
-                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
+                let slots = self.globals[&method].slots.clone();
+                self.arrange(&method, &slots, args)?;
+                let args = args.all();
+                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, &args, &owns, &slots)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok(ret);
             }
@@ -5275,31 +7842,27 @@ impl Checker {
                 .get(i as usize)
                 .cloned()
                 .unwrap_or_else(|| Rc::from([]));
-            let found: Vec<(Rc<str>, Scheme)> = traits
+            let found: Vec<(Rc<str>, Scheme, Slots)> = traits
                 .iter()
                 .filter_map(|t| {
                     let m = self.traits.get(t)?.methods.iter().find(|m| m.name == *name)?;
-                    Some((t.clone(), m.scheme.clone()))
+                    Some((t.clone(), m.scheme.clone(), m.slots.clone()))
                 })
                 .collect();
             match &found[..] {
                 [] => {}
-                [(trait_name, scheme)] => {
+                [(trait_name, scheme, slots)] => {
                     self.use_type(trait_name);
-                    let ty = self.instantiate_trait_method(scheme, &format!("{trait_name}.{name}"));
+                    let method = format!("{trait_name}.{name}");
+                    let ty = self.instantiate_trait_method(scheme, &method);
                     self.note_callee(call, &ty);
-                    let ret = self.apply_method(
-                        &format!("{trait_name}.{name}"),
-                        &ty,
-                        receiver,
-                        &receiver_ty,
-                        args,
-                        &[],
-                    )?;
+                    self.arrange(&method, slots, args)?;
+                    let ret =
+                        self.apply_method(&method, &ty, receiver, &receiver_ty, &args.all(), &[], slots)?;
                     *chosen.borrow_mut() = Callee::Trait(name.clone());
                     return Ok(ret);
                 }
-                [(a, _), (b, _), ..] => {
+                [(a, ..), (b, ..), ..] => {
                     return Err(format!(
                         "{name} is a method of both {a} and {b}: which one {} means is unclear",
                         self.display(&resolved)
@@ -5314,11 +7877,19 @@ impl Checker {
                     builtin.usage()
                 ));
             }
+            self.arrange(name, &builtins::slots(name), args)?;
+            let args = &args.given;
             *chosen.borrow_mut() = Callee::Builtin;
             let made_in_let = self.cursor_let.take() == Some(call as *const Expr);
             let mut tys = vec![receiver_ty];
-            for arg in args {
-                tys.push(self.expr(arg)?);
+            // What a list is given is likely one of its items.
+            let item = match self.resolve(&tys[0]) {
+                Ty::List(item) => Some(item),
+                _ => None,
+            };
+            for (i, arg) in args.iter().enumerate() {
+                let index = &**name == "insert" && i == 0;
+                tys.push(self.expr_for(arg, if index { Some(&Ty::Int) } else { item.as_deref() })?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
@@ -5327,7 +7898,7 @@ impl Checker {
                     "a cursor is kept in a let of its own and used as c.next(): let c = it.cursor()".into(),
                 );
             }
-            self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
+            self.list_changes(name, receiver, &args.iter().collect::<Vec<_>>(), &tys)?;
             return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
@@ -5355,6 +7926,8 @@ impl Checker {
                 {
                     let source = if key == "Str" { "s.chars()" } else { "xs.iter()" };
                     format!(": {name} is a method of Iter, so write {source}.{name}(...){then}")
+                } else if let Some(pattern) = tested_with_is(key, name) {
+                    format!(": write x is {pattern}")
                 } else if self.kind_of(name) == Some(Kind::Fn) {
                     format!(": {name}(x) calls the function {name}")
                 } else {
@@ -5370,14 +7943,16 @@ impl Checker {
 
     /// Check a call of the method `method`, of type `ty`, on a
     /// `receiver_ty`, for its result.
+    #[allow(clippy::too_many_arguments)]
     fn apply_method(
         &mut self,
         method: &str,
         ty: &Ty,
-        receiver: &Expr,
+        receiver: &At<Expr>,
         receiver_ty: &Ty,
-        args: &[Expr],
+        args: &[&At<Expr>],
         owns: &[bool],
+        slots: &Slots,
     ) -> Checked<Ty> {
         let Ty::Fn(params, ret, _) = ty else {
             return Err(format!("{method} is not a function"));
@@ -5399,18 +7974,98 @@ impl Checker {
             ));
         }
         let mut all = vec![receiver];
-        all.extend(args.iter());
+        all.extend(args);
         if owns.first() == Some(&true) {
             self.give(method, 0, &all, params)?;
         }
         for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+            self.expect(arg, param, &argument(method, i, slots))?;
             if owns.get(i + 1) == Some(&true) {
                 self.give(method, i + 1, &all, params)?;
             }
         }
         self.lent_once(method, &all, params)?;
+        if COLLECTION_CHANGES.contains(&method) {
+            self.list_may_change(receiver)?;
+            self.not_walked(receiver)?;
+        }
+        if let Some(i) = self.globals.get(method).and_then(|g| g.changes) {
+            self.list_may_change(all[i])?;
+        }
         Ok((**ret).clone())
+    }
+
+    /// Fail if the method `f` is another file's own.
+    fn visible(&self, f: &str) -> Checked<()> {
+        match self.private.get(f) {
+            Some(lines) if !lines.contains(&self.pos.line) => Err(format!(
+                "{f} is private to the file it is in: mark it pub there to call it here"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The call with `args` is of a function that was just instantiated, with
+    /// `n` type arguments: note whether each is a resource.
+    fn note_type_args(&mut self, n: usize, args: &Args) {
+        if n == 0 {
+            return;
+        }
+        let owns = args.resources.get_or_init(|| vec![Cell::default(); n].into());
+        for (i, instance) in self.instances[self.instances.len() - n..].iter().enumerate() {
+            self.type_args.push((instance.ty.clone(), owns.clone(), i));
+        }
+    }
+
+    /// Fail if the function `name` calls an interface that may be missing
+    /// here: it is one of its functions, or it `requires` it.
+    fn can_be_called(&mut self, name: &str) -> Checked<()> {
+        let own = match self.optional.get(name).cloned() {
+            Some((interface, false)) => {
+                if self.available.contains(&(interface.clone(), false)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{name} says why {interface} is missing, so it is for where that is known: put this in if !available {interface} {{ ... }}, or in the else of an if available {interface}"
+                ));
+            }
+            own => own.map(|(interface, _)| interface),
+        };
+        let requires = self.globals.get(name).map(|g| g.requires.clone());
+        for interface in own.iter().chain(requires.iter().flat_map(|r| r.iter())) {
+            self.relied_on.insert(interface.clone());
+            if !self.available.contains(&(interface.clone(), true)) {
+                let why = match own {
+                    Some(_) => "which may be missing (its use line says optional)",
+                    None => "which it requires and which may be missing",
+                };
+                return Err(format!(
+                    "{name} needs {interface}, {why}: put this in if available {interface} {{ ... }}, or in a function that requires {interface}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a `use optional` line names `interface`.
+    fn may_be_missing(&self, interface: &str) -> bool {
+        self.globals.contains_key(&*format!("{interface}.{AVAILABLE}"))
+    }
+
+    /// Check a condition, for what is known of interfaces if it holds, and
+    /// what if it does not.
+    fn condition(&mut self, cond: &At<Expr>) -> Checked<[Known; 2]> {
+        self.expect(cond, &Ty::Bool, "the condition")?;
+        Ok(known_after(cond))
+    }
+
+    /// Run `f` where `known` is known too.
+    fn knowing<T>(&mut self, known: &Known, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.available.clone();
+        self.available.extend(known.iter().cloned());
+        let result = f(self);
+        self.available = outer;
+        result
     }
 
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
@@ -5419,7 +8074,7 @@ impl Checker {
         call: &Expr,
         ty_name: &Rc<str>,
         name: &Rc<str>,
-        args: &[Expr],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
         let f: Rc<str> = format!("{ty_name}.{name}").into();
@@ -5436,12 +8091,16 @@ impl Checker {
                 ));
             }
         }
+        self.visible(&f)?;
+        self.can_be_called(&f)?;
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
-        let args: Vec<&Expr> = args.iter().collect();
+        self.note_type_args(scheme.params.len(), args);
         let owns = self.owns_of(&f);
-        let ret = self.call(Some(&f), &ty, &args, &owns)?;
+        let slots = self.globals[&f].slots.clone();
+        self.arrange(&f, &slots, args)?;
+        let ret = self.call(Some(&f), &ty, &args.all(), &owns, &slots)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -5453,26 +8112,26 @@ impl Checker {
 
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
-    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
+    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &Args) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
-        if !defined && let Some((ty, holds)) = self.case(name) {
-            let Some(holds) = holds else {
-                return Err(format!("{name} holds no value: write just {name}"));
-            };
-            if args.len() != 1 {
-                return Err(format!("{name} holds one value, not {}", args.len()));
-            }
-            self.expect(args[0], &holds, &format!("the value in {name}"))?;
-            self.consume(args[0], &holds)?;
-            return Ok(ty);
+        let slots = match defined {
+            true => self.slots_of(name),
+            false => builtins::slots(name),
+        };
+        let known =
+            defined || builtins::find(name).is_some() || builtins::is_place_form(name, args.given.len());
+        if known {
+            self.arrange(name, &slots, args)?;
         }
-        if !defined && self.allow_host && **name == *crate::module::HOST {
+        let given = args;
+        let args = &args.all()[..];
+        if !defined && self.host_lines.contains(&self.pos.line) && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
             // Then which arguments the import takes for good, as bits.
             let index = args.first().ok_or("takes an import's index")?;
             self.expect(index, &Ty::Int, "the import's index")?;
-            let Some(Expr::Int(owns, _)) = args.get(1) else {
+            let Some(Expr::Int(owns, _)) = args.get(1).map(|a| &a.node) else {
                 return Err("__host takes which arguments it owns second, as a number".into());
             };
             let owns = *owns as u64;
@@ -5483,7 +8142,7 @@ impl Checker {
                 }
             }
             // An async import's call waits for it.
-            if let Expr::Int(i, _) = index
+            if let Expr::Int(i, _) = &index.node
                 && self.host_async.get(*i as usize) == Some(&true)
             {
                 self.suspends_here("an async import")?;
@@ -5529,7 +8188,7 @@ impl Checker {
                 .find(|w| w.name().eq_ignore_ascii_case(name));
             let mut tys = Vec::new();
             for arg in args {
-                tys.push(match (converts_to, arg) {
+                tys.push(match (converts_to, &arg.node) {
                     (Some(width), Expr::Int(..)) => {
                         self.expect(arg, &width.ty(), "the argument")?;
                         width.ty()
@@ -5542,26 +8201,25 @@ impl Checker {
             if &**name == "drop" {
                 self.consume(args[0], &tys[0])?;
             }
-            if let Some(list) = args.first() {
-                self.list_changes(name, list, &tys[0], args.get(1).copied(), tys.get(1))?;
-            }
             return Ok(ty);
         }
+        let first = self.instances.len();
         let ty = self.var(name).map_err(|e| {
             if self.kind_of(name).is_none() && builtins::find(name).is_none() {
-                format!("no function named {name}")
+                format!("no function named {name}{}", self.as_a_case(name))
             } else {
                 e
             }
         })?;
         self.note_callee(call, &ty);
+        self.note_type_args(self.instances.len() - first, given);
         let owns = self.owns_of(name);
-        self.call(Some(name), &ty, args, &owns)
+        self.call(Some(name), &ty, args, &owns, &slots)
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
-    /// it: only print, str and drop take one, and len, push and pop a list
-    /// of them.
+    /// it: only print, str and drop take one, and len, push, insert and pop a
+    /// list of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
         if name != "cursor" && tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(..))) {
             return Err(format!(
@@ -5571,7 +8229,7 @@ impl Checker {
         if matches!(name, "print" | "str" | "drop") {
             return Ok(());
         }
-        if matches!(name, "len" | "push" | "pop")
+        if matches!(name, "len" | "push" | "insert" | "pop")
             && tys
                 .first()
                 .is_some_and(|ty| matches!(self.resolve(ty), Ty::List(_) | Ty::Var(_)))
@@ -5584,31 +8242,27 @@ impl Checker {
         }
     }
 
-    /// `push` and `pop` change the list of resources at `list`, which so
-    /// cannot be lent to a match arm; `push` moves its item in.
-    fn list_changes(
-        &mut self,
-        name: &str,
-        list: &Expr,
-        list_ty: &Ty,
-        item: Option<&Expr>,
-        item_ty: Option<&Ty>,
-    ) -> Checked<()> {
-        if matches!(name, "push" | "pop" | "push_str" | "set_be" | "set_le") {
+    /// `push`, `insert` and `pop` change the list of resources at `list`,
+    /// which so cannot be lent to a match arm; the first two move their
+    /// item in. `args` are all the arguments but the list, and `tys` the
+    /// types of all, the list's first.
+    fn list_changes(&mut self, name: &str, list: &Expr, args: &[&At<Expr>], tys: &[Ty]) -> Checked<()> {
+        if matches!(
+            name,
+            "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+        ) {
             self.list_may_change(list)?;
         }
-        if !matches!(name, "push" | "pop") {
+        if !matches!(name, "push" | "insert" | "pop") {
             return Ok(());
         }
-        if self.affine(list_ty) {
+        if self.affine(&tys[0]) {
             self.not_global_list(list)?;
         }
         self.not_lent_place(place_path(list), "changed")?;
         self.not_walked(list)?;
-        if name == "push"
-            && let (Some(item), Some(ty)) = (item, item_ty)
-        {
-            self.consume(item, ty)?;
+        if let Some(i) = builtins::item_of(name) {
+            self.consume(args[i - 1], &tys[i])?;
             self.not_into_itself(list)?;
         }
         Ok(())
@@ -5650,14 +8304,19 @@ impl Checker {
             return Ok(None);
         };
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
-            let copy = self.copy_fn(list);
-            if self.local_at(&root).is_some_and(|(_, local)| local.own) {
+            let kind = self.kind_at(&root);
+            if self
+                .local_at(&root)
+                .is_some_and(|(_, local)| local.own || local.changes)
+            {
                 return Ok(None);
             }
             return Ok(match self.kind_of(&root) {
                 Some(Kind::Var) | None => None,
                 Some(_) => Some(format!(
-                    "{root} is not a var, so the list in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {copy}({root})"
+                    "{root} is not a var, so the {} in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {}",
+                    kind.noun(),
+                    kind.copy(&root)
                 )),
             });
         };
@@ -5673,12 +8332,17 @@ impl Checker {
             ty = match &**field {
                 "[]" => match self.resolve(&ty) {
                     Ty::List(item) => (*item).clone(),
-                    _ => return Ok(None),
+                    ty => match map_types(&ty) {
+                        Some((_, value)) => value,
+                        None => return Ok(None),
+                    },
                 },
                 _ => self.field_of(&ty, field)?,
             };
         }
         let field = &path[last];
+        let held = self.field_of(&ty, field)?;
+        let held = collection(&self.resolve(&held)).map_or("list", Collection::noun);
         let holder = self.resolve(&ty);
         let info = match &holder {
             Ty::Named(name, _) => self.type_info(name),
@@ -5687,27 +8351,25 @@ impl Checker {
         Ok(match info {
             Some(info) if info.class && info.vars.contains(field) => None,
             Some(info) if info.class => Some(format!(
-                "the field {field} is not a var, so the list in it cannot change: declare it var {field}"
+                "the field {field} is not a var, so the {held} in it cannot change: declare it var {field}"
             )),
             _ if matches!(holder, Ty::Tuple(_)) => Some(format!(
-                "a tuple's parts do not change, so neither does the list in .{field}: build a new tuple with a new list"
+                "a tuple's parts do not change, so neither does the {held} in .{field}: build a new tuple with a new {held}"
             )),
             _ => Some(format!(
-                "a record's fields do not change, so neither does the list in .{field}: build a new record with a new list"
+                "a record's fields do not change, so neither does the {held} in .{field}: build a new record with a new {held}"
             )),
         })
     }
 
-    /// The function that copies what `expr` holds: `list` or `bytes`.
-    fn copy_fn(&self, expr: &Expr) -> &'static str {
-        let ty = place_path(expr).and_then(|(root, _)| match self.local_at(&root) {
-            Some((_, local)) => Some(local.ty.clone()),
-            None => self.globals.get(&root).map(|g| g.scheme.ty.clone()),
-        });
-        match ty.map(|ty| self.resolve(&ty)) {
-            Some(Ty::Bytes) => "bytes",
-            _ => "list",
-        }
+    /// What kind of collection the variable `root` holds.
+    fn kind_at(&self, root: &str) -> Collection {
+        let ty = match self.local_at(root) {
+            Some((_, local)) => Some(&local.ty),
+            None => self.globals.get(root).map(|g| &g.scheme.ty),
+        };
+        ty.and_then(|ty| collection(&self.resolve(ty)))
+            .unwrap_or(Collection::List)
     }
 
     /// Fail if what was just moved into `place` was what holds it: a
@@ -5717,15 +8379,29 @@ impl Checker {
             return Ok(());
         };
         match self.local_at(&root) {
-            Some((depth, _)) if self.moved.contains_key(&(depth, root.clone())) => Err(format!(
-                "{root} is moved into a place inside itself: a resource cannot hold itself"
-            )),
+            Some((depth, _))
+                if self
+                    .moved
+                    .get(&(depth, root.clone()))
+                    .is_some_and(|m| m.unsure.is_none()) =>
+            {
+                Err(format!(
+                    "{root} is moved into a place inside itself: a resource cannot hold itself"
+                ))
+            }
             _ => Ok(()),
         }
     }
 
-    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr], owns: &[bool]) -> Checked<Ty> {
-        let ty = match self.resolve(ty) {
+    fn call(
+        &mut self,
+        name: Option<&str>,
+        ty: &Ty,
+        args: &[&At<Expr>],
+        owns: &[bool],
+        slots: &Slots,
+    ) -> Checked<Ty> {
+        let ty = match self.concrete(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
                 let ret = self.fresh();
@@ -5750,7 +8426,7 @@ impl Checker {
             ));
         }
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {name}", i + 1))?;
+            self.expect(arg, param, &argument(name, i, slots))?;
             if owns.get(i) == Some(&true) {
                 self.give(name, i, args, &params)?;
             }
@@ -5801,6 +8477,18 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     }
 }
 
+/// The pattern to test for with `is`, for a method that Rust's `Option` or
+/// `Result` has for that.
+fn tested_with_is(key: &str, method: &str) -> Option<&'static str> {
+    match (key, method) {
+        ("Option", "is_some") => Some("Some(_)"),
+        ("Option", "is_none") => Some("None"),
+        ("Result", "is_ok") => Some("Ok(_)"),
+        ("Result", "is_err") => Some("Err(_)"),
+        _ => None,
+    }
+}
+
 /// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
 /// functions, unknowns and type parameters have none.
 /// Fail if the method `key.method` would hide a built-in method: a
@@ -5829,15 +8517,111 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Range => "Range",
         Ty::List(_) => "List",
         Ty::Iter(..) => "Iter",
-        Ty::Cursor(_) => "Cursor",
         Ty::Named(name, _) => name,
-        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+        // A cursor's one method is built in, and no code names its type,
+        // so the name stays free: lib/sqlite has a Cursor of its own.
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Cursor(_) => return None,
     })
 }
 
-fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
+/// The names of `fields`: `x, y`.
+fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
     let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
-    format!("{name} has no field {field} (its fields: {})", names.join(", "))
+    names.join(", ")
+}
+
+/// What calls name the parameter `name`: `_x` is an `x` the function does
+/// not use, which is not theirs to know.
+fn called(name: &Rc<str>) -> Rc<str> {
+    match name.strip_prefix('_') {
+        Some(used) if !used.is_empty() => used.into(),
+        _ => name.clone(),
+    }
+}
+
+/// Whether a function's parameter `own` has the name `wanted` that its
+/// trait or contract gives it.
+pub(crate) fn same_param(wanted: &str, own: &str) -> bool {
+    own == wanted || own.strip_prefix('_') == Some(wanted)
+}
+
+/// That the default of `name` is no constant.
+fn not_constant(name: &str) -> String {
+    format!(
+        "the default of {name} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
+    )
+}
+
+/// What to call argument `i` of `f` in an error: by its name if calls have
+/// to give it, or else by its place.
+fn argument(f: &str, i: usize, slots: &Slots) -> String {
+    match slots.as_ref().and_then(|slots| slots.get(i)) {
+        Some(slot) if slot.named() => format!("the argument {} of {f}", slot.name),
+        _ => format!("argument {} of {f}", i + 1),
+    }
+}
+
+/// Those of the fields `def` that are not in `given`, if any: `x, y`.
+fn left_out<'a, T: 'a, U>(
+    def: &[(Rc<str>, U)],
+    given: impl IntoIterator<Item = &'a (Rc<str>, T), IntoIter: Clone>,
+) -> Option<String> {
+    let given = given.into_iter();
+    let missing: Vec<&str> = def
+        .iter()
+        .filter(|(f, _)| !given.clone().any(|(g, _)| f == g))
+        .map(|(f, _)| &**f)
+        .collect();
+    (!missing.is_empty()).then(|| missing.join(", "))
+}
+
+/// A pattern of `name` with the pattern `found` for each of its `fields`,
+/// leaving out those that match anything: `Rect { filled: true, .. }`.
+fn missing_fields(name: &str, fields: &[(Rc<str>, Ty)], found: &[String]) -> String {
+    let mut parts: Vec<String> = fields
+        .iter()
+        .zip(found)
+        .filter(|(_, value)| *value != "_")
+        .map(|((field, _), value)| format!("{field}: {value}"))
+        .collect();
+    if parts.len() < fields.len() {
+        parts.push("..".into());
+    }
+    match parts.is_empty() {
+        true => format!("{name} {{}}"),
+        false => format!("{name} {{ {} }}", parts.join(", ")),
+    }
+}
+
+/// A part of a value: what it is, and what is wanted of it, as far as that
+/// is known.
+#[derive(Clone)]
+struct Part {
+    ty: Ty,
+    wanted: Ty,
+}
+
+/// That the enum (or not one) `owner` has no case `case`.
+fn no_case(owner: &str, case: &str, info: &TypeInfo) -> String {
+    match &info.body {
+        Body::Enum(cases) => {
+            let cases: Vec<&str> = cases.iter().map(|(c, _)| &**c).collect();
+            format!("{owner} has no case {case} (its cases: {})", cases.join(", "))
+        }
+        Body::Record(_) => format!("{owner} is no enum, so it has no case {case}"),
+    }
+}
+
+/// How to write a case of the enum `name`, as an example.
+fn case_of(name: &str, body: &Body) -> String {
+    match body {
+        Body::Enum(cases) => format!("{}.{}", own_name(name), cases.first().map_or("Case", |(c, _)| c)),
+        Body::Record(_) => name.into(),
+    }
+}
+
+fn no_field<T>(name: &str, field: &str, fields: &[(Rc<str>, T)]) -> String {
+    format!("{name} has no field {field} (its fields: {})", names_of(fields))
 }
 
 fn capitalize(name: &str) -> String {
@@ -5848,13 +8632,55 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The globals a `let` or `fn` statement defines.
+/// Whether `block` ends by calling `todo`, which stops the program.
+fn ends_in_todo(block: &Block) -> bool {
+    matches!(
+        block.stmts.last().map(|stmt| &stmt.kind),
+        Some(StmtKind::Expr(At { node: Expr::Call(f, ..), .. })) if matches!(&f.node, Expr::Var(name) if &**name == "todo")
+    )
+}
+
+/// The names a `let` or `fn` statement defines.
 fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
         StmtKind::Let(name, ..) => vec![name],
-        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Why an `if let` or a `let ... else` may not have a pattern that always
+/// fits.
+const NO_ELSE: &str = "there is no else to go to: use a plain let";
+
+/// What is known of interfaces: that one is there, or (false) that it is
+/// missing.
+type Known = BTreeSet<(Rc<str>, bool)>;
+
+/// What is known of interfaces if the condition `cond` holds, and what if it
+/// does not.
+fn known_after(cond: &Expr) -> [Known; 2] {
+    if let Some(interface) = asks_about(cond) {
+        return [true, false].map(|there| Known::from([(interface.clone(), there)]));
+    }
+    match cond {
+        Expr::Unary(UnOp::Not, cond) => {
+            let [holds, fails] = known_after(cond);
+            [fails, holds]
+        }
+        // Both hold, or it is not known which failed; and the reverse.
+        Expr::And(left, right) => {
+            let ([mut holds, left], [right, fails]) = (known_after(left), known_after(right));
+            holds.extend(right);
+            [holds, &left & &fails]
+        }
+        Expr::Or(left, right) => {
+            let ([left, mut fails], [holds, right]) = (known_after(left), known_after(right));
+            fails.extend(right);
+            [&left & &holds, fails]
+        }
+        _ => [Known::new(), Known::new()],
     }
 }
 
@@ -5867,16 +8693,59 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
     }
 }
 
+/// `name` is used after the move at `pos`.
+fn moved_error(name: &str, pos: Pos) -> String {
+    format!(
+        "{name} was moved on line {}, so it cannot be used after that",
+        pos.line
+    )
+}
+
+/// Why the generic function `f`, used as `how` and not called by its own
+/// name, cannot take a resource there.
+fn not_called(f: &str, how: Use) -> Rc<str> {
+    match how {
+        Use::Trait => "it is a trait's method, and those cannot (not yet)".into(),
+        _ => format!("only a call gives it one, so call it in a function: fn(x) {{ {f}(x) }}").into(),
+    }
+}
+
 fn lent_error(name: &str) -> String {
     format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
+}
+
+/// The list (or other collection) at `shown`, in `root`, is lent, so it
+/// cannot be kept.
+fn lent_list_error(shown: &str, root: &str, lender: Lender, kind: Collection, arg: &str) -> String {
+    let copy = kind.copy(arg);
+    match lender {
+        Lender::Caller => format!(
+            "{shown} is lent to this function, which cannot keep the {} or give it a second name: take it with own {root}, or keep a copy: {copy}",
+            kind.noun()
+        ),
+        Lender::Loop => format!(
+            "{root} is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: {copy}"
+        ),
+    }
+}
+
+/// What to show as the argument of a copy of the list at `path`: the
+/// place, unless it is an item of a list (its index is not known here).
+fn copy_arg(path: &Path) -> String {
+    if path.1.iter().any(|f| &**f == "[]") {
+        "...".into()
+    } else {
+        show_path(path)
+    }
 }
 
 /// A place as a variable and the fields under it: `p.a.b`.
 type Path = (Rc<str>, Vec<Rc<str>>);
 
-/// The place `expr` names, if it is one: `p`, `p.a`, `p.a.b`.
 /// The places `expr` may give as its value: itself, or the last lines
-/// of its block, its if's branches or its match's arms.
+/// of its block, its if's branches or its match's arms. Not those in a
+/// name its block or arm defines, which is gone when `expr` is done (and
+/// checked there).
 fn tails(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::Var(_) | Expr::Field(..) | Expr::Index(..) => vec![expr],
@@ -5888,18 +8757,166 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             }
             all
         }
-        Expr::Match(_, arms) => arms.iter().flat_map(|arm| tails(&arm.body)).collect(),
+        Expr::Match(_, arms, _) => arms
+            .iter()
+            .flat_map(|arm| outside(tails(&arm.body), &arm.pattern.names()))
+            .collect(),
         _ => Vec::new(),
     }
+}
+
+/// What a pattern of integers takes, as a range.
+fn numbers(pattern: &Pattern) -> Option<RangePattern> {
+    match pattern {
+        Pattern::Int(n) => Some(RangePattern {
+            chars: false,
+            start: Some(*n),
+            end: Some(*n),
+            included: true,
+        }),
+        // An ASCII character, of a U8.
+        Pattern::Char(c) => numbers(&Pattern::Int(u32::from(*c).into())),
+        Pattern::Range(range) => Some(*range),
+        _ => None,
+    }
+}
+
+/// Whether `pattern` has a range written with `..` that has an end.
+fn leaves_out(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Range(range) => !range.included && range.end.is_some(),
+        Pattern::Or(parts) | Pattern::Tuple(parts) => parts.iter().any(leaves_out),
+        Pattern::Case(_, Some(inner)) => leaves_out(inner),
+        Pattern::Fields(pattern) => pattern.fields.iter().any(|(_, p)| leaves_out(p)),
+        _ => false,
+    }
+}
+
+/// Whether one value can fit both `a` and `b`, of one type.
+fn overlap(a: &Pattern, b: &Pattern) -> bool {
+    match (a, b) {
+        (Pattern::Or(either), other) | (other, Pattern::Or(either)) => {
+            either.iter().any(|p| overlap(p, other))
+        }
+        (Pattern::Any | Pattern::Bind(_), _) | (_, Pattern::Any | Pattern::Bind(_)) => true,
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => a.iter().zip(b).all(|(a, b)| overlap(a, b)),
+        (Pattern::Case(a, None), Pattern::Case(b, None)) => a.name == b.name,
+        (Pattern::Case(a, Some(p)), Pattern::Case(b, Some(q))) => a.name == b.name && overlap(p, q),
+        (Pattern::Fields(a), Pattern::Fields(b)) => {
+            a.name.own() == b.name.own() && a.fields.iter().all(|(field, p)| overlap(p, b.field(field)))
+        }
+        (Pattern::Str(a), Pattern::Str(b)) => a == b,
+        (Pattern::Bool(a), Pattern::Bool(b)) => a == b,
+        (a, b) => match (numbers(a), numbers(b)) {
+            (Some(a), Some(b)) => {
+                let before = |a: RangePattern, b: RangePattern| {
+                    a.last().zip(b.start).is_some_and(|(last, start)| last < start)
+                };
+                !before(a, b) && !before(b, a)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Call `f` with each range in `a` that is written with `..` and ends just
+/// before where a number or a range in `b` starts, and with the one number
+/// between them. They are for the same part of the value (`place`, and in
+/// it), and its other parts can fit both.
+fn adjacent(a: &Pattern, b: &Pattern, place: &str, f: &mut impl FnMut(String, RangePattern, i128)) {
+    match (a, b) {
+        (Pattern::Or(either), b) => either.iter().for_each(|a| adjacent(a, b, place, f)),
+        (a, Pattern::Or(either)) => either.iter().for_each(|b| adjacent(a, b, place, f)),
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => {
+            let fits = |i: usize| overlap(&a[i], &b[i]);
+            for i in 0..a.len() {
+                if (0..a.len()).all(|other| other == i || fits(other)) {
+                    adjacent(&a[i], &b[i], &format!("{place}.{i}"), f);
+                }
+            }
+        }
+        (Pattern::Case(case, Some(a)), Pattern::Case(other, Some(b))) if case.name == other.name => {
+            adjacent(a, b, &format!("{place}.{}", case.name), f);
+        }
+        (Pattern::Fields(a), Pattern::Fields(b)) if a.name.own() == b.name.own() => {
+            for (field, p) in &a.fields {
+                let mut others = a.fields.iter().filter(|(other, _)| other != field);
+                if others.all(|(other, p)| overlap(p, b.field(other))) {
+                    adjacent(p, b.field(field), &format!("{place}.{}.{field}", a.name.own()), f);
+                }
+            }
+        }
+        (Pattern::Range(range), b) if !range.included => {
+            if let (Some(end), Some(next)) = (range.end, numbers(b))
+                && next.start == Some(end + 1)
+            {
+                f(place.into(), *range, end);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call `f` with each number and range of numbers in `pattern`, and which
+/// part of the value matched it is for (`place`, or in it). With `any`,
+/// also with the parts where it takes anything, and no range.
+fn taken(pattern: &Pattern, place: &str, any: bool, f: &mut impl FnMut(&str, Option<RangePattern>)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| taken(p, place, any, f)),
+        Pattern::Tuple(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                taken(part, &format!("{place}.{i}"), any, f);
+            }
+        }
+        Pattern::Case(case, Some(inner)) => taken(inner, &format!("{place}.{}", case.name), any, f),
+        Pattern::Fields(FieldsPattern { name, fields, rest }) => {
+            let name = name.own();
+            for (field, inner) in fields {
+                taken(inner, &format!("{place}.{name}.{field}"), any, f);
+            }
+            if any && *rest {
+                f(&format!("{place}.{name}"), None);
+            }
+        }
+        Pattern::Any | Pattern::Bind(_) if any => f(place, None),
+        pattern => {
+            if let Some(range) = numbers(pattern) {
+                f(place, Some(range));
+            }
+        }
+    }
+}
+
+/// Call `f` with each pattern between `|`s in `pattern`, or with
+/// `pattern` itself.
+fn each_of<'a>(pattern: &'a Pattern, f: &mut impl FnMut(&'a Pattern)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| each_of(p, f)),
+        pattern => f(pattern),
+    }
+}
+
+/// The `places` that are not in a variable of `names`.
+fn outside<'a>(places: Vec<&'a Expr>, names: &[&Rc<str>]) -> Vec<&'a Expr> {
+    let inside = |place: &&Expr| place_path(place).is_some_and(|(root, _)| names.contains(&&root));
+    places.into_iter().filter(|place| !inside(place)).collect()
 }
 
 fn block_tails(block: &Block) -> Vec<&Expr> {
     match block.stmts.last().map(|stmt| &stmt.kind) {
-        Some(StmtKind::Expr(expr)) => tails(expr),
+        Some(StmtKind::Expr(expr)) => {
+            let names: Vec<&Rc<str>> = block
+                .stmts
+                .iter()
+                .flat_map(|stmt| defined_names(&stmt.kind))
+                .collect();
+            outside(tails(expr), &names)
+        }
         _ => Vec::new(),
     }
 }
 
+/// The place `expr` names, if it is one: `p`, `p.a`, `p.a.b`.
 fn place_path(expr: &Expr) -> Option<Path> {
     match expr {
         Expr::Var(name) => Some((name.clone(), Vec::new())),
@@ -5924,7 +8941,8 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 fn show_path(path: &Path) -> String {
-    let mut out = path.0.to_string();
+    // As its file writes it, as messages say what to write.
+    let mut out = own_name(&path.0).to_string();
     for field in &path.1 {
         match &**field {
             "[]" => out.push_str("[_]"),
@@ -5990,6 +9008,16 @@ fn named_in(ty: &Ty, out: &mut Vec<Rc<str>>) {
     }
 }
 
+/// Add the type parameters that `ty` holds to `out`.
+fn params_in(ty: &Ty, out: &mut Vec<u32>) {
+    match ty {
+        Ty::Param(i) => out.push(*i),
+        Ty::List(item) | Ty::Iter(item, _) => params_in(item, out),
+        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().for_each(|p| params_in(p, out)),
+        _ => {}
+    }
+}
+
 /// Whether `ty` holds a type parameter.
 fn has_any_param(ty: &Ty) -> bool {
     match ty {
@@ -6014,7 +9042,7 @@ fn is_ignored(name: &str) -> bool {
 /// A short name for the expression `expr` in an error: `save(...)`.
 fn describe(expr: &Expr) -> String {
     match expr {
-        Expr::Call(callee, ..) => match &**callee {
+        Expr::Call(callee, ..) => match &callee.node {
             Expr::Var(name) => format!("{name}(...)"),
             _ => "this call".into(),
         },

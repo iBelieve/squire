@@ -1,0 +1,14 @@
+// One interface, imported three times: under two names, and as itself.
+// `for` says what an import is for, to whoever links it.
+use test:abi/Host as LeftSide for "test:left"
+use test:abi/Host as Right
+use test:abi/Host for "test:plain one"
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let names = args.slice(start: 1, end: args.len())
+    print("left: {LeftSide.echo_names(names).join(", ")}")
+    print("right: {Right.echo_names(names).join(", ")}")
+    print("char: {Host.echo_char('q')}")
+    print("left again: {LeftSide.echo_names(names).join(", ")}")
+    Ok(nil)
+}

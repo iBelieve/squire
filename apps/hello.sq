@@ -1,5 +1,5 @@
-// The first program Squire runs, now written in Squire: a component in
-// the `squire:console/app` world (wit/console.wit).
+// The first program Squire ran: a component in the `squire:console/app`
+// world (wit/console.wit).
 //
 // It greets whoever its arguments name, through the console's `print`
 // import. Its arguments come from the composition graph (`run hello
@@ -13,7 +13,7 @@ fn greetee(args: List<Str>) -> Str {
     if args.len() < 2 {
         return "world"
     }
-    args.slice(1, args.len()).join(" ")
+    args[1..args.len()].join(" ")
 }
 
 // The nth Fibonacci number, counted up from 0 and 1.
@@ -33,4 +33,19 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print("hello, {greetee(args)}!")
     print("fib(90) = {fib(90)}")
     Ok(nil)
+}
+
+test "greets its arguments after the program's name, or the world" {
+    assert_eq(greetee(["hello", "Squire", "OS"]), "Squire OS")
+    assert_eq(greetee(["hello"]), "world")
+    assert_eq(greetee([]), "world")
+}
+
+test "Fibonacci numbers, up to one that needs 64 bits" {
+    assert_eq((0..8).iter().map(fib).to_list(), [0, 1, 1, 2, 3, 5, 8, 13])
+    assert_eq(fib(90), 2880067194370816120)
+}
+
+test "it runs" {
+    run(["hello"])?
 }

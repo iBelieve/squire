@@ -1,0 +1,365 @@
+//! Calls of small functions, compiled in place: `self.peek(0)` is the
+//! code of `peek`, not a call. A lexer looks at the next byte, and asks
+//! what kind it is, for every byte: a call costs more than either.
+//! Cranelift could do this too, but it looks at every call and takes about
+//! three times as long; the compiler knows which functions are small.
+//!
+//! A function goes into its callers if its code is small ([`LIMIT`], by
+//! [`Size`]) and has no loop (whose time dwarfs the call's), makes no
+//! function, handles no resource (what a call replaced drops as it
+//! returns) and cannot suspend. What it does is the same as when called:
+//! its arguments are evaluated first, in order, and its names are its own.
+
+use super::*;
+use crate::ast::Filled;
+
+/// The biggest function compiled in place, by [`Size`]. What it calls is
+/// too, as long as they fit in this together. This much takes in a check of
+/// what kind a character is, or a read with a check for the end; twice as
+/// much makes neither a lexer faster nor programs bigger.
+const LIMIT: u32 = 24;
+
+/// How much code a call is, with an operator as 1 and a name or a number
+/// as nothing.
+const CALL: u32 = 3;
+/// How much code making an object is.
+const MAKE: u32 = 8;
+
+/// A function small enough to compile in place: about how much code it is.
+pub(in crate::compile) struct Small {
+    size: u32,
+    /// Whether it leaves before its end (`return` or `?`).
+    leaves: bool,
+    /// Its expressions, to look at their types: a generic function's
+    /// depend on the copy.
+    exprs: Vec<*const Expr>,
+}
+
+/// The functions being compiled in place, and the locals they use.
+#[derive(Default)]
+pub(super) struct Inlining {
+    /// The name of each function whose code this is, the innermost last:
+    /// none goes into itself.
+    names: Vec<Rc<str>>,
+    /// How much more code may go in the innermost one.
+    left: Option<u32>,
+    /// The locals that the innermost one has used.
+    used: Vec<u32>,
+    /// The locals that those done used, for the next to use again: a
+    /// function that can suspend saves all its locals each time it does.
+    free: Vec<(ValType, u32)>,
+}
+
+impl Inlining {
+    /// In the code of the function `name`.
+    pub(super) fn of(name: Rc<str>) -> Inlining {
+        Inlining {
+            names: vec![name],
+            ..Inlining::default()
+        }
+    }
+
+    /// Whether code is being compiled in place.
+    pub(super) fn active(&self) -> bool {
+        self.left.is_some()
+    }
+}
+
+impl FnGen {
+    /// The function `name`, in the copy for `type_args` and `effs`, if
+    /// calls of it here are compiled in place.
+    pub(super) fn small(
+        &self,
+        c: &mut Compiler,
+        name: &Rc<str>,
+        type_args: &[Ty],
+        effs: &[bool],
+    ) -> Option<Rc<Small>> {
+        let def = &c.fns[name];
+        let small = c
+            .small
+            .entry(Rc::as_ptr(def))
+            .or_insert_with(|| Size::of(def).map(Rc::new))
+            .clone()?;
+        if small.size > self.inlining.left.unwrap_or(LIMIT) || self.inlining.names.contains(name) {
+            return None;
+        }
+        let scheme = &c.checker.globals()[name].scheme;
+        let Ty::Fn(params, _, eff) = concrete_in(&scheme.ty, type_args, effs) else {
+            return None;
+        };
+        let subst = c.body_types(name, type_args);
+        let plain = |ty: &Ty| !matches!(ty, Ty::Iter(..)) && !c.checker.affine(ty);
+        let plain = eff != crate::types::Eff::Suspends
+            && params.iter().all(plain)
+            && small.exprs.iter().all(|e| {
+                c.rec
+                    .exprs
+                    .get(e)
+                    .is_none_or(|ty| plain(&concrete_in(ty, &subst, effs)))
+            });
+        plain.then_some(small)
+    }
+
+    /// A call of the function `name` with `args` (its receiver first), as
+    /// its code.
+    pub(super) fn call_small(
+        &mut self,
+        c: &mut Compiler,
+        name: &Rc<str>,
+        small: &Small,
+        (type_args, effs): (Vec<Ty>, Vec<bool>),
+        args: &[&Expr],
+    ) -> Gen {
+        let def = c.fns[name].clone();
+        let (_, ret) = c.signature(name, &type_args)?;
+        // The arguments: a number stays one in the function's code.
+        let mut scope = Vec::new();
+        let mut locals = Vec::new();
+        for (param, arg) in def.params.iter().zip(args) {
+            self.expr(c, arg)?;
+            let binding = match self.take_number() {
+                Some(i) => Binding::Constant(i),
+                None => {
+                    let val = c.val(&self.ty(c, arg));
+                    let local = self.free_local(val);
+                    self.emit(I::LocalSet(local));
+                    locals.push(local);
+                    Binding::Local(local)
+                }
+            };
+            scope.push((param.name.clone(), binding));
+        }
+        let subst = c.body_types(name, &type_args).into();
+        let val = c.val(&ret);
+        // As the caller resumes, all of it ran before.
+        self.resumable(c, false, Some(val), |f, c| {
+            let left = f.inlining.left.unwrap_or(LIMIT) - small.size;
+            let left = f.inlining.left.replace(left);
+            let used = std::mem::replace(&mut f.inlining.used, locals);
+            f.inlining.names.push(name.clone());
+            let leaving = small.leaves.then(|| {
+                let result = f.local(val);
+                (f.open(I::Block(BlockType::Empty)), result)
+            });
+            let outer = f.swap_ctx(iter::Ctx {
+                scopes: vec![scope],
+                loops: Vec::new(),
+                subst,
+                effs: effs.into(),
+                ret,
+                inline: leaving.map(|(label, result)| iter::Inline {
+                    label,
+                    result: Some(result),
+                    frames: f.frames.len(),
+                }),
+            });
+            let memo = f.begin_inlined();
+            let generated = f.block(c, &def.body);
+            f.end_inlined(memo);
+            f.swap_ctx(outer);
+            generated?;
+            if let Some((_, result)) = leaving {
+                f.emit(I::LocalSet(result));
+                f.close();
+                f.emit(I::LocalGet(result));
+            }
+            f.inlining.names.pop();
+            f.inlining.left = left;
+            for local in std::mem::replace(&mut f.inlining.used, used) {
+                let val = f.local_type(local);
+                f.inlining.free.push((val, local));
+            }
+            Ok(())
+        })
+    }
+
+    /// A local that code compiled in place used before, or a new one.
+    pub(super) fn free_local(&mut self, val: ValType) -> u32 {
+        match self.inlining.free.iter().rposition(|(ty, _)| *ty == val) {
+            Some(at) => self.inlining.free.swap_remove(at).1,
+            None => self.new_local(val),
+        }
+    }
+
+    /// Note that the code being compiled in place uses `local`.
+    pub(super) fn use_local(&mut self, local: u32) {
+        self.inlining.used.push(local);
+    }
+}
+
+/// Adds up how much code a function is.
+#[derive(Default)]
+struct Size {
+    size: u32,
+    leaves: bool,
+    exprs: Vec<*const Expr>,
+}
+
+impl Size {
+    /// `def`, if it is small and holds nothing that keeps it a call.
+    fn of(def: &FnDef) -> Option<Small> {
+        let mut s = Size::default();
+        s.block(&def.body)?;
+        Some(Small {
+            size: s.size,
+            leaves: s.leaves,
+            exprs: s.exprs,
+        })
+    }
+
+    /// `n` more; `None` once it is too much.
+    fn add(&mut self, n: u32) -> Option<()> {
+        self.size += n;
+        (self.size <= LIMIT).then_some(())
+    }
+
+    fn block(&mut self, block: &Block) -> Option<()> {
+        block.stmts.iter().try_for_each(|stmt| match &stmt.kind {
+            StmtKind::Let(_, _, value, _) | StmtKind::Expr(value) => self.expr(value),
+            StmtKind::Unpack(pattern, value) => {
+                self.pattern(pattern)?;
+                self.expr(value)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.pattern(pattern)?;
+                self.expr(value)?;
+                self.block(otherwise)
+            }
+            StmtKind::Assign(target, op, value) => {
+                self.add(1 + u32::from(op.is_some()))?;
+                match target {
+                    Target::Var(_) => {}
+                    Target::Index(list, index) => {
+                        self.add(CALL)?;
+                        self.expr(list)?;
+                        self.expr(index)?;
+                    }
+                    Target::Field(object, _) => self.expr(object)?,
+                }
+                self.expr(value)
+            }
+            StmtKind::Return(value) => {
+                self.leaves = true;
+                self.add(1)?;
+                value.iter().try_for_each(|value| self.expr(value))
+            }
+            StmtKind::Fn(_)
+            | StmtKind::Type(_)
+            | StmtKind::Trait(_)
+            | StmtKind::Impl(_)
+            | StmtKind::Yield(_)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Test(..) => None,
+        })
+    }
+
+    fn all<'e>(&mut self, exprs: impl IntoIterator<Item = &'e At<Expr>>) -> Option<()> {
+        exprs.into_iter().try_for_each(|e| self.expr(e))
+    }
+
+    fn expr(&mut self, e: &Expr) -> Option<()> {
+        self.exprs.push(e);
+        match e {
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Var(_)
+            | Expr::Case(_) => Some(()),
+            Expr::Str(_) => self.add(CALL),
+            Expr::List(items, _) | Expr::Tuple(items) => {
+                self.add(MAKE + items.len() as u32)?;
+                self.all(items)
+            }
+            Expr::Await(x) => self.expr(x),
+            Expr::Unary(_, x) | Expr::Field(x, _) => {
+                self.add(1)?;
+                self.expr(x)
+            }
+            Expr::Try(x) => {
+                self.leaves = true;
+                self.add(MAKE)?;
+                self.expr(x)
+            }
+            Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+                self.add(1)?;
+                self.expr(a)?;
+                self.expr(b)
+            }
+            Expr::Index(a, b) => {
+                self.add(CALL)?;
+                self.expr(a)?;
+                self.expr(b)
+            }
+            Expr::Range(a, b) => {
+                self.add(MAKE)?;
+                self.expr(a)?;
+                self.expr(b)
+            }
+            // `u8('a')`: a number.
+            Expr::Call(callee, args, _)
+                if matches!(&callee.node, Expr::Var(f) if Width::ALL.iter().any(|w| w.name().to_lowercase() == **f))
+                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(..))) =>
+            {
+                Some(())
+            }
+            Expr::Call(callee, args, _) => {
+                self.add(CALL)?;
+                self.expr(callee)?;
+                self.all(args.all())
+            }
+            Expr::Method(receiver, _, args, _) => {
+                self.add(CALL)?;
+                self.expr(receiver)?;
+                self.all(args.all())
+            }
+            Expr::Record(_, fields, base, filled) => {
+                // The fields left out are code here too.
+                let defaults = Filled::defaults(filled);
+                self.add(MAKE + fields.len() as u32 + defaults.len() as u32)?;
+                self.all(defaults.iter().map(|(_, value)| value))?;
+                self.all(fields.iter().map(|(_, value)| value))?;
+                self.all(base.as_deref())
+            }
+            Expr::Block(block) => self.block(block),
+            Expr::If(cond, then, otherwise) => {
+                self.add(1)?;
+                self.expr(cond)?;
+                self.block(then)?;
+                self.all(otherwise.as_deref())
+            }
+            Expr::Match(subject, arms, _) => {
+                self.expr(subject)?;
+                arms.iter().try_for_each(|arm| {
+                    self.pattern(&arm.pattern)?;
+                    self.all(arm.guard.as_ref())?;
+                    self.expr(&arm.body)
+                })
+            }
+            Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) | Expr::Fn(_) | Expr::Interp(_) => None,
+        }
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) -> Option<()> {
+        match pattern {
+            Pattern::Any | Pattern::Bind(_) => Some(()),
+            Pattern::Tuple(parts) => {
+                self.add(parts.len() as u32)?;
+                parts.iter().try_for_each(|p| self.pattern(p))
+            }
+            Pattern::Fields(p) => {
+                self.add(p.fields.len() as u32)?;
+                p.fields.iter().try_for_each(|(_, p)| self.pattern(p))
+            }
+            Pattern::Case(_, inner) => {
+                self.add(2)?;
+                inner.iter().try_for_each(|p| self.pattern(p))
+            }
+            Pattern::Or(either) => either.iter().try_for_each(|p| self.pattern(p)),
+            _ => self.add(2),
+        }
+    }
+}

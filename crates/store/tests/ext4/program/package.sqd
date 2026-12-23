@@ -1,0 +1,4 @@
+// What the tests in ../main.rs use lib/ext4 with.
+package: "squire:ext4-program@0.1.0"
+
+library ext4 { path: "../../../../../lib/ext4" }

@@ -3,7 +3,7 @@
 // (system/boot.graph), and system/tests/todo-client.sq uses it too.
 //
 // The file defines what it offers: its package line names the WIT
-// package, and `service Todos` is the interface, with its types and its
+// package, and `provide Todos` is the interface, with its types and its
 // code. squire-mkimage generates the WIT from it (wit/gen/squire-todo.wit, which
 // tools/gen-wit.sh writes and CI checks), so a component in any language
 // can import it, and compiles the file to a component that exports it.
@@ -14,7 +14,7 @@ var items: List<Item> = []
 /// A to-do list, kept in memory. Every function returns a result, even
 /// where it never fails, so that a caller gets an error, not a trap of its
 /// own, if the service traps.
-service Todos {
+provide Todos {
     /// One thing to do.
     record Item {
         /// Its number, from 1, in the order items were added.
@@ -47,6 +47,31 @@ service Todos {
 
     /// Every item, in the order they were added.
     fn all() -> Result<List<Item>, Str> {
-        Ok(items)
+        Ok(list(items))
     }
+}
+
+test "items are numbered from 1, in order" {
+    assert_eq(Todos.add("buy milk")?, Item { id: 1, text: "buy milk", done: false })
+    assert_eq(Todos.add("walk the dog")?.id, 2)
+    assert_eq(Todos.all()?.iter().map(fn(item) { item.text }).to_list(), ["buy milk", "walk the dog"])
+}
+
+test "an empty item is refused" {
+    assert_eq(Todos.add(""), Err("say what to do: todo add TEXT"))
+    assert_eq(Todos.all()?, [])
+}
+
+test "finishing an item marks only that one done" {
+    for text in ["a", "b", "c"] {
+        let _ = Todos.add(text)?
+    }
+    assert(Todos.finish(2)?.done, "the result is not done")
+    assert_eq(Todos.all()?.iter().map(fn(item) { item.done }).to_list(), [false, true, false])
+}
+
+test "there is no item 0, or one past the last" {
+    let _ = Todos.add("the only one")?
+    assert_eq(Todos.finish(0), Err("there is no item 0"))
+    assert_eq(Todos.finish(2), Err("there is no item 2"))
 }

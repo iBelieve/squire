@@ -88,3 +88,20 @@ a
 b
 a
 b
+---
+[1, 2]
+[3, 4]
+[5]
+[7, 8, 0] [9, 10]
+---
+[5, 4, 3, 2, 1, 0, -1, -3, -5, -4, -2, 0, 0, 10, 20, 30, 40, 50] 18
+[[1], [4, 3], [2]] [200]
+Some(5) Some(50)
+None
+error: insert: index 19 is out of range (the length is 18)
+---
+error: insert: index -1 is out of range (the length is 2)
+---
+error: insert: the list cannot change while a loop walks it
+---
+error: insert: lists and strings can hold at most 1048576 items

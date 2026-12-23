@@ -1,0 +1,160 @@
+// The commands that ask other services: `random`, `fetch` and `todo`. The
+// shell can do without each of them: its command says why it is missing.
+use optional squire:net/Http
+use optional squire:random/Entropy
+use optional squire:todo/Todos
+use @/args/number
+use terminal/text_lines
+
+// The most bytes `random` prints, and how many a line.
+let MAX_RANDOM = u32(256)
+let RANDOM_WIDTH = 32
+
+// The lines of a page `fetch` prints, and how much of each.
+let MAX_LINES = 20
+let WIDTH = 100
+
+/// `random [N]`: N bytes from the entropy device, in hex.
+pub fn random(args: List<Str>) -> Result<List<Str>, Str> {
+    if !available Entropy {
+        return Err("no random numbers: {Entropy.why_missing().message()}")
+    }
+    Ok(hex_lines(Entropy.read(random_count(args)?)?))
+}
+
+fn random_count(args: List<Str>) -> Result<U32, Str> {
+    let count = number(args.first().unwrap_or("16")).unwrap_or(u32(0))
+    if count < 1 || count > MAX_RANDOM {
+        return Err("takes a count of 1 to {MAX_RANDOM}")
+    }
+    Ok(count)
+}
+
+fn hex_lines(random: Bytes) -> List<Str> {
+    random.chunks(RANDOM_WIDTH).map(fn(line) { line.hex() }).to_list()
+}
+
+/// `fetch URL`: GET an `https` address, and print the start of the answer.
+/// It reaches the hosts the shell was granted, and nothing else.
+pub fn fetch(url: Str) -> Result<List<Str>, Str> {
+    if !available Http {
+        return Err("no HTTP service: {Http.why_missing().message()}")
+    }
+    Ok(page(await Http.get(url)?))
+}
+
+fn page(response: Response) -> List<Str> {
+    let cut = if response.truncated { ", cut short" } else { "" }
+    let status = "{response.status} {response.reason} ({response.body.len()} bytes{cut})"
+    let lines = text_lines(response.body, WIDTH)
+    let shown = [status] + lines.iter().take(MAX_LINES).to_list()
+    if lines.len() > MAX_LINES {
+        return shown + ["({lines.len() - MAX_LINES} more lines)"]
+    }
+    shown
+}
+
+/// `todo`, `todo add TEXT` or `todo done N`: the to-do list. Every function
+/// of the service returns a result, so if it traps the command prints the
+/// error and the shell carries on.
+pub fn todo_list(args: List<Str>) -> Result<List<Str>, Str> {
+    if available Todos { ask_todos(args) } else { Err("no to-do list: {Todos.why_missing().message()}") }
+}
+
+fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires Todos {
+    if args.len() == 0 {
+        let items = Todos.all()?
+        return Ok(if items.len() == 0 { ["nothing to do"] } else { items.iter().map(fn(i) { item_line(i) }).to_list() })
+    }
+    if args[0] == "add" {
+        return Ok([item_line(Todos.add(args[1..args.len()].join(" "))?)])
+    }
+    match number(args.get(1).unwrap_or("")) {
+        Some(id) => if args[0] == "done" && args.len() == 2 { Ok([item_line(Todos.finish(id)?)]) } else { usage() },
+        None => usage(),
+    }
+}
+
+fn usage() -> Result<List<Str>, Str> {
+    Err("takes nothing, add TEXT, or done N")
+}
+
+fn item_line(item: Item) -> Str {
+    let mark = if item.done { "x" } else { " " }
+    "[{mark}] {item.id} {item.text}"
+}
+
+test "random takes 1 to 256 bytes, and 16 if not told" {
+    assert_eq(random_count([]), Ok(u32(16)))
+    assert_eq(random_count(["256"]), Ok(MAX_RANDOM))
+    for bad in ["0", "257", "x"] {
+        assert_eq(random_count([bad]), Err("takes a count of 1 to 256"))
+    }
+}
+
+test "random bytes print in hex, 32 to a line" {
+    let lines = hex_lines(bytes((0..40).iter().map(fn(i) { u8(i) }).to_list()))
+    assert_eq(lines.len(), 2)
+    assert_eq(lines[0].byte_len(), 64)
+    assert_eq(lines[1], "2021222324252627")
+}
+
+fn response(body: Str, truncated: Bool) -> Response {
+    Response { status: u16(200), reason: "OK", headers: [], body: bytes(body), truncated: truncated }
+}
+
+test "fetch prints the status and the start of the page" {
+    let body = (1..26).iter().map(fn(i) { "line {i}\n" }).to_list().join("")
+    let lines = page(response(body, false))
+    assert_eq(lines.len(), 22)
+    assert_eq([lines[0], lines[1], lines[21]], ["200 OK (191 bytes)", "line 1", "(5 more lines)"])
+    assert_eq(page(response("a\tb", true)), ["200 OK (3 bytes, cut short)", "a b"])
+}
+
+test "todo shows what is done, and how it is used" {
+    let item = Item { id: u32(1), text: "buy milk", done: false }
+    assert_eq(item_line(item), "[ ] 1 buy milk")
+    assert_eq(item_line(Item { done: true, ..item }), "[x] 1 buy milk")
+    for args in [["frob"], ["done"], ["done", "x"], ["done", "1", "2"]] {
+        assert_eq(ask_todos(args), usage())
+    }
+}
+
+test "a command says why its service is missing" {
+    // They have no fakes, so a test has none of them.
+    for (made, why) in [
+        (random([]), "no random numbers: nothing provides it"),
+        (await fetch("https://example.com/"), "no HTTP service: nothing provides it"),
+    ] {
+        assert_eq(made, Err(why))
+    }
+}
+
+fake Todos {
+    var items: List<Item> = []
+
+    fn add(text: Str) -> Result<Item, Str> {
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        Ok(item)
+    }
+
+    fn finish(id: U32) -> Result<Item, Str> {
+        if int(id) > items.len() {
+            return Err("no item {id}")
+        }
+        let item = Item { done: true, ..items[int(id) - 1] }
+        items[int(id) - 1] = item
+        Ok(item)
+    }
+
+    fn all() -> Result<List<Item>, Str> { Ok(list(items)) }
+}
+
+test "todo lists, adds and finishes" {
+    assert_eq(todo_list([])?, ["nothing to do"])
+    assert_eq(todo_list(["add", "buy", "milk"])?, ["[ ] 1 buy milk"])
+    assert_eq(todo_list(["done", "1"])?, ["[x] 1 buy milk"])
+    assert_eq(todo_list(["done", "2"]), Err("no item 2"))
+    assert_eq(todo_list([])?, ["[x] 1 buy milk"])
+}

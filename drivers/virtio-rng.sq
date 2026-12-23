@@ -1,0 +1,120 @@
+// The virtio entropy driver, written in Squire: an ordinary untrusted
+// component.
+//
+// All it gets from the kernel is the console to log on and a virtio
+// device (its `use` line: `squire:virtio/device` in wit/virtio.wit,
+// which brings DMA buffers and queues with it), which init's graph links
+// to a virtio-rng device (`device <- kernel virtio-rng`). The line says
+// which device it is for, `virtio:rng`, and the kernel links it to no
+// other, so the driver need not check what it got. It never sees a
+// register or an address: it starts the device with one queue, allocates
+// a buffer, and hands the buffer to the queue for the device to fill. The
+// kernel writes the buffer's address into the ring, and gives the buffer
+// back once the device is done. With that it serves
+// `squire:random/entropy` (system/random.sq) through its `provide` block.
+//
+// It sets the device up as it starts: the kernel runs a Squire file's
+// top-level code before anyone can call it (wit/lifecycle.wit). If that
+// fails, the driver fails to start, and is not restarted.
+//
+// It never waits as an async function would: `wait` on the queue blocks
+// until the device is done, and the kernel runs other tasks meanwhile.
+package squire:virtio-rng@0.1.0
+use squire:virtio/Device for "virtio:rng"
+use squire:virtio/Dma
+
+// The size of its one queue (requestq): one buffer at a time is plenty.
+let QUEUE_SIZE = u16(4)
+
+// The most bytes one `read` returns.
+let MAX_READ = 4096
+
+// The device's queue, which the driver sets up as it starts: if it
+// cannot, the `?` fails the start with the message.
+let queue = open()?
+
+provide squire:random/Entropy {
+    /// `len` bytes of entropy, 1 to 4096.
+    fn read(len: U32) -> Result<Bytes, Str> {
+        let n = int(len)
+        if n < 1 || n > MAX_READ {
+            return Err("entropy comes 1 to {MAX_READ} bytes at a time, not {len}")
+        }
+        fill(queue, n)
+    }
+}
+
+// Start the device: no features, one queue.
+fn open() -> Result<Queue, Str> {
+    // A device starts once per driver: anything that fails from here on
+    // fails the driver's start, and the kernel resets the device as it
+    // drops the driver, rather than leave it started with no queue.
+    var queues = Device.start(u64(0), [QUEUE_SIZE])?
+    // The one queue asked for (if there were none, pop fails: a trap).
+    let q = queues.pop()
+    print("virtio-rng driver ready (a queue of {q.size()})")
+    Ok(q)
+}
+
+// `n` bytes from the device, in as many requests as it takes: each a
+// buffer the device fills, dropped (freed) once read.
+fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
+    var out = bytes(0)
+    while out.len() < n {
+        let want = u32(n - out.len())
+        let buffer = Dma.allocate(want)?
+        let _ = q.submit([Part { buffer: buffer, len: want, device_writes: true }])
+        let used = q.wait()
+        for b in used.buffers {
+            out = out + b.read(offset: u32(0), len: used.written)
+        }
+    }
+    Ok(out)
+}
+
+// A device that fills at most 100 bytes of a buffer at a time, with ones.
+fake Device {
+    resource Queue { var chain: List<Part> }
+
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+        assert_eq(queue_sizes, [QUEUE_SIZE])
+        Ok([Queue { chain: [] }])
+    }
+
+    fn Queue.size(self) -> U32 { u32(QUEUE_SIZE) }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chain = chain
+        u32(1)
+    }
+
+    fn Queue.wait(self) -> Used {
+        var chain = replace(self.chain, [])
+        let part = chain.pop()
+        assert(part.device_writes, "the device fills the buffer")
+        let written = min(part.len, u32(100))
+        for i in 0..int(written) { part.buffer.bytes[i] = 1 }
+        Used { token: u32(1), written: written, buffers: [part.buffer] }
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+}
+
+test "a read is as long as asked, however little the device gives at a time" {
+    for n in [1, 100, 101, 250, MAX_READ] {
+        let got = Entropy.read(u32(n))?
+        assert_eq(got.len(), n)
+        assert(got.iter().all(fn(b) { b == 1 }), "not all of it came from the device")
+    }
+}
+
+test "a read of nothing, or of too much, is an error" {
+    assert_eq(Entropy.read(0), Err("entropy comes 1 to 4096 bytes at a time, not 0"))
+    assert_eq(Entropy.read(4097), Err("entropy comes 1 to 4096 bytes at a time, not 4097"))
+}

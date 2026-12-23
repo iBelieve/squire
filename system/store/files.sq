@@ -1,0 +1,285 @@
+// Folders and files in the zones.
+use @/blobs/{Draft, keep, load, load_all}
+use @/place/Place
+use @/store/{PART, Store, TMP}
+use @/versions/{Saved, no_versions, parse}
+use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
+
+/// The extended attribute with a file's labels, one a line.
+let LABELS = "user.squire.labels"
+
+/// What a place can be.
+pub enum Found {
+    Folder,
+    /// How many bytes its newest version has, and how many versions it has.
+    File { size: Int, versions: Int },
+}
+
+/// What a folder has.
+pub record Listed {
+    name: Str,
+    found: Found,
+    /// When it last changed, in seconds since 1970; 0 if nobody knows.
+    modified: Int,
+}
+
+/// What `place` is, if it is there.
+pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str> {
+    match store.find(place.path())? {
+        Some(inode) => Ok(Some(what(store, inode)?)),
+        None => Ok(None),
+    }
+}
+
+fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
+    if inode.is_folder() {
+        return Ok(.Folder)
+    }
+    let versions = listed(store, inode)?
+    let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
+    Ok(.File { size: size, versions: versions.len() })
+}
+
+/// The versions that `file` lists.
+fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Saved>, Str> {
+    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
+}
+
+/// What is in the folder `place`, by name.
+pub fn entries<D: Disk>(store: Store<D>, place: Place) -> Result<List<Listed>, Str> {
+    var inodes = Map()
+    for entry in store.volume.list(folder(store, place.path())?)? {
+        inodes.insert(entry.name, entry.inode)
+    }
+    var all = []
+    for name in inodes.keys().to_list().sort() {
+        let inode = store.volume.inode(inodes[name])?
+        all.push(Listed { name: name, found: what(store, inode)?, modified: inode.modified })
+    }
+    Ok(all)
+}
+
+/// The folder at `path`.
+fn folder<D: Disk>(store: Store<D>, path: Str) -> Result<Inode, Str> {
+    match store.find(path)? {
+        Some(inode) => if inode.is_folder() { Ok(inode) } else { Err("that is not a folder") },
+        None => Err("there is no such folder"),
+    }
+}
+
+/// The file at `place`.
+fn file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    match store.find(place.path())? {
+        Some(inode) => if inode.is_folder() { Err("that is a folder") } else { Ok(inode) },
+        None => Err("there is no such file"),
+    }
+}
+
+/// Make the folder `place`, in one that exists.
+pub fn create_folder<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() {
+        let _ = store.volume.create_folder(folder(store, place.folder)?, place.entry)?
+        Ok(nil)
+    })
+}
+
+/// Make the file `place`, empty, with its zone's labels.
+pub fn create_file<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() {
+        let _ = make(store, place)?
+        Ok(nil)
+    })
+}
+
+fn make<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let made = store.volume.create(folder(store, place.folder)?, place.entry)?
+    store.volume.set_attribute(made, LABELS, bytes(place.zone.labels().join("\n")))?
+    store.volume.write(made, 0, bytes(no_versions()))
+}
+
+/// The labels of the file `place`.
+pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
+    for attribute in store.volume.attributes(file(store, place)?)? {
+        if attribute.name == LABELS {
+            return match attribute.value.utf8() {
+                Some(text) => Ok(text.split("\n")),
+                None => Err("a file's labels are corrupt"),
+            }
+        }
+    }
+    Ok([])
+}
+
+/// The versions of the file `place`, oldest first.
+pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, Str> {
+    listed(store, file(store, place)?)
+}
+
+/// The contents of the file `place`: version `number`, or the newest.
+pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Stream<Bytes, Str>, Str> {
+    let versions = versions(store, place)?
+    match number {
+        Some(n) => load(store, version(versions, n)?),
+        None => if versions.len() == 0 { Ok(nothing()) } else { load(store, versions[versions.len() - 1]) },
+    }
+}
+
+fn nothing() -> Stream<Bytes, Str> {
+    if false {
+        yield bytes(0)
+    }
+}
+
+/// The contents of the newest version of the file `place`, which can be at
+/// most `MAX_READ`.
+pub fn read_all<D: Disk>(store: Store<D>, place: Place) -> Result<Bytes, Str> {
+    let versions = versions(store, place)?
+    if versions.len() == 0 { Ok(bytes(0)) } else { load_all(store, versions[versions.len() - 1]) }
+}
+
+fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
+    if number < 1 || number > versions.len() {
+        return Err("the file has no version {number}")
+    }
+    Ok(versions[number - 1])
+}
+
+/// Save `data` as the newest version of the file `place`, which is made if
+/// it is not there. Gives the version's number.
+///
+/// Other changes happen while it waits for more of `data`. So what came goes
+/// to a draft, a part at a time, and the version is there once all of it is.
+/// If the file was removed or moved by then, that stands, and this fails.
+pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, data, draft, PART)
+    if result is Err(_) {
+        draft.discard(store)
+    }
+    result
+}
+
+/// `write`, with parts of `size` bytes, to `draft`.
+fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft, size: Int) -> Result<Int, Str> {
+    let before = store.find(place.path())?
+    var part = bytes(0)
+    for await more? in data {
+        part.push_bytes(more)
+        while part.len() >= size {
+            draft.add(store, part[0..size])?
+            part = part[size..part.len()]
+        }
+    }
+    if let Some(file) = before {
+        if !is_at(store, place, file)? {
+            return Err("the file was removed or moved while it was saved")
+        }
+    }
+    if draft.size == 0 {
+        return write_all(store, place, part)
+    }
+    draft.add(store, part)?
+    store.change(fn() {
+        let there = file_or_new(store, place)?
+        add_version(store, there, draft.keep(store)?)
+    })
+}
+
+/// Whether `file` is still the one at `place`.
+fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool, Str> {
+    match store.find(place.path())? {
+        Some(there) => Ok(there.number == file.number),
+        None => Ok(false),
+    }
+}
+
+/// `write` for `data` that is all there, in one change.
+pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
+    // Callers can send more than Bytes can hold here.
+    if data.len() > MAX_READ {
+        return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
+    }
+    let saved = Saved.of(data)
+    store.change(fn() {
+        let there = file_or_new(store, place)?
+        keep(store, saved, data)?
+        add_version(store, there, saved)
+    })
+}
+
+fn file_or_new<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    if store.find(place.path())? is None { make(store, place) } else { file(store, place) }
+}
+
+/// Make version `number` of the file `place` its newest again. Gives the new
+/// version's number.
+pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int, Str> {
+    store.change(fn() {
+        let there = file(store, place)?
+        add_version(store, there, version(listed(store, there)?, number)?)
+    })
+}
+
+/// Save the newest version of the file `from` as the newest of the file
+/// `to`, which is made if it is not there. Gives the version's number.
+pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
+    let versions = versions(store, from)?
+    if versions.len() == 0 {
+        return Err("that file was never saved")
+    }
+    store.change(fn() { add_version(store, file_or_new(store, to)?, versions[versions.len() - 1]) })
+}
+
+fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
+    let count = listed(store, file)?.len()
+    let _ = store.volume.write(file, file.size, bytes(saved.line()))?
+    Ok(count + 1)
+}
+
+/// Remove the file or empty folder `place`. A file's versions stay in their
+/// blobs.
+pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
+}
+
+/// Move the file or folder `from` to `to`, where nothing can be. Unless
+/// `replace`: then it takes the place of a file there, or of an empty folder
+/// if `from` is a folder.
+pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -> Result<Nil, Str> {
+    store.change(fn() {
+        store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
+    })
+}
+
+/// `parts`, one at a time, and then the error `why` unless that is "".
+fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
+    for part in parts {
+        yield bytes(part)
+    }
+    if why != "" {
+        Err(why)?
+    }
+}
+
+/// Save `parts` as the file `place`, through a draft.
+fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, sent(parts, why), draft, 1000)
+    if result is Err(_) {
+        draft.discard(store)
+    }
+    result
+}
+
+test "large files are saved in parts" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let data = bytes(700)
+    assert_eq(await save_parts(store, place, [data, data, data], "")?, 1)
+    assert_eq(read_all(store, place)?.len(), 2100)
+    // The same contents again are kept once, and none of a draft is left.
+    assert_eq(await save_parts(store, place, [data, bytes(1400)], "")?, 2)
+    assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
+    assert_eq(versions(store, place)?.len(), 2)
+    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
+}

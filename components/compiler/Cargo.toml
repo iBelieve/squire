@@ -19,12 +19,11 @@ wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 # To switch off Cranelift's pass timing, which reads a clock that
 # wasm32-unknown-unknown does not have, and to build both compilers' aarch64
 # backends (the device's), which Wasmtime leaves to its `all-arch` feature.
-# Only aarch64: other hosts' `mkimage run` uses Pulley. Keep both in step
-# with Wasmtime's.
-cranelift-codegen = { version = "=0.138.1", default-features = false, features = ["arm64"] }
-winch-codegen = { version = "=51.0.1", default-features = false, features = ["arm64"] }
+# Keep both in step with Wasmtime's.
+cranelift-codegen = { version = "=0.139.0", default-features = false, features = ["arm64"] }
+winch-codegen = { version = "=52.0.0", default-features = false, features = ["arm64"] }
 # Composing components (fused links between them), on the device.
-wac-graph = "0.12.1"
+squire-compose.workspace = true
 
 [dev-dependencies]
 wat = "1"

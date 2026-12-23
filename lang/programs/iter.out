@@ -178,3 +178,201 @@ a Some(10)
 b Some(10)
 a Some(20) None
 b Some(20) None
+---
+[104, 195, 169, 108, 108, 111] 6 0
+[104, 195, 169, 108, 108, 111] 2
+bytes([0x01, 0x02, 0x01, 0x02])
+bytes([0x01, 0x02, 0x01])
+bytes([0x02])
+bytes([0x01, 0x09])
+---
+bytes([0x61, 0x62, 0x63]) Some("abc")
+bytes([0x64, 0x65, 0x66]) Some("def")
+bytes([0x67]) Some("g")
+1 [bytes([0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67])] 0
+[[0, 1, 2], [3, 4, 5], [6]] [[0, 1, 2], [3, 4, 5]]
+0
+[97, 98]
+[99, 100]
+[101, 102]
+[103]
+16384
+[["a", "b"], ["c"]]
+[4, 5]
+---
+[[0, 10], [20, 30], [40]]
+---
+error: assert: chunks of 0: ask for at least 1
+---
+error: assert: chunks of -2: ask for at least 1
+---
+[97, 98] ["1", "2"]
+['a', 'b'] [104, 233, 121]
+9 3
+1
+2
+-3
+7
+str
+[1, 2]
+[3]
+5
+11
+1 [0]
+1 [1]
+["4"]
+---
+error: u8: 300 does not fit in a U8 (0 to 255)
+---
+0
+2
+read log
+closing log
+error: push: the list cannot change while a loop walks it
+---
+opening 0
+in 0
+closing 0
+opening 1
+in 1
+closing 1
+done with log
+closing log
+-- continue and break
+opening 0
+in 0
+closing 0
+opening 1
+closing 1
+opening 2
+closing 2
+closing log
+-- moved on
+opening 0
+opening 1
+closing 1
+opening 2
+done with log
+closing log
+2
+-- return
+opening 0
+closing log
+close 0
+closing 0
+-- not used
+opening 0
+closing 0
+done with log
+closing log
+end
+closing 0
+closing 2
+---
+took f4
+closing f4
+took f3
+closing f3
+left 3
+closing f2
+closing f1
+kept f0
+closing f0
+list of 3
+chunk of 2
+closing f4
+closing f3
+chunk of 2
+closing f2
+closing f1
+chunk of 1
+closing f0
+0 f2
+closing f2
+1 f1
+closing f1
+2 f0
+closing f0
+closing f2
+closing f1
+closing f0
+["f2", "f1", "f0"]
+closing f3
+found f2
+closing f2
+closing f1
+closing f0
+2 0
+closing f2
+closing f1
+true
+closing f0
+false
+f1 a
+closing f1
+f0 b
+closing f0
+closing f1
+closing f0
+f1f0
+got new f1
+closing new f1
+closing f1
+got new f0
+closing new f0
+closing f0
+closing f2
+closing f1
+closing f0
+---
+1 1 1
+[[1], []] [[1], []]
+closing g
+closing h
+closing late
+end
+---
+closing a log0
+closing b log0
+in a log1
+in b log1
+in a log2
+in b log2
+closing a log2
+closing a log
+closing b log2
+closing b log
+closing a log
+closing a log0
+closing a log1
+closing a log2
+closing a log3
+closing a log1
+closing b log
+closing b log0
+closing b log1
+closing b log2
+closing b log3
+closing b log1
+[5, 5]
+---
+error: assert: stop
+---
+closing a0
+in a1
+closing a1
+in a2
+closing a2
+closing b1
+closing b0
+last b2
+closing b2
+closing d0
+closing d1
+closing d2
+closing c0
+closing d0
+closing d1
+closing c1
+Some("c1d1")
+[2, 3]

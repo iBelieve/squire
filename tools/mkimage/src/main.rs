@@ -4,9 +4,7 @@
 //!
 //! - `compiler/aarch64.cwasm`: the compiler component
 //!   (`components/compiler`), precompiled to native aarch64 code for the
-//!   kernel, and `compiler/pulley.cwasm`, the same precompiled to Pulley
-//!   bytecode, to compare with (kernel command line `compiler=pulley`).
-//!   This is how the device gets a compiler in the first place.
+//!   kernel. This is how the device gets a compiler in the first place.
 //! - `compiler/precompiled/HASH.cwasm`: the components that `build`'s
 //!   `--precompile` names, precompiled to native aarch64 code with
 //!   Cranelift, each named by the SHA-256 of the component
@@ -20,7 +18,7 @@
 //!   the kernel starts (precompiled, or compiled on the device).
 //! - Whatever init reads: the composition graphs (`system/boot.graph`,
 //!   `system/demos.graph`), and the components they name, such as
-//!   `drivers/pl011.wasm` and `apps/hello.wasm`.
+//!   `services/shell/shell.wasm` and `apps/hello.wasm`.
 //!
 //! - `compiler/cache.key`: 32 random bytes, new with every image, which the
 //!   kernel seals compiled code with before it keeps it on disk, and checks
@@ -29,17 +27,25 @@
 //!
 //! ```text
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
-//! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
-//! squire-mkimage wit [--check] <wit-dir> <file.sq>...
+//! squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+//! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
+//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
 //! ```
 //!
-//! `wit` writes the WIT package of each Squire service among the files
+//! `wit` writes the WIT package of each Squire package file among the files
 //! (a file that starts with a `package` line and defines contracts in
-//! `interface` and `service Name` blocks) to `<wit-dir>/gen/NAMESPACE-NAME.wit`, where other
+//! `interface` and `provide Name` blocks) to `<wit-dir>/gen/NAMESPACE-NAME.wit`, where other
 //! components, in any language, find it. With `--check` it changes
 //! nothing and fails if a file there is not what it would write, or is
-//! left over from a service that is gone (`squire.rs`).
+//! left over from a package file that is gone (`squire.rs`).
+//!
+//! `wire` works out how the services in the image are linked, from what
+//! their components (the `FILE`s at `services/...`, made into components
+//! as `build` does) import and export, the `service.sqd` files in
+//! `<services-dir>` and the init file, and writes the graph init follows
+//! at boot to `<boot.graph>`. An import that nothing may provide is an
+//! error. With `--check` it changes nothing and fails if `<boot.graph>` is
+//! not what it would write (`wiring.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
 //! component at a `PATH` that `--precompile` names. For each component at a
@@ -61,51 +67,34 @@
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
-//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, with
-//! Squire's store on it (`crates/store`) holding each `FILE` at `PLACE`:
-//! `user/PATH`, `system/PATH` or `apps/NAME/PATH`, turning `.wasm` files
-//! into components as `build` does, and compiling a `.sq` file placed at a
-//! `.wasm` path as `build` does (with `--squire`); a `.sq` file placed at a
-//! `.sq` path stays source, for the shell's `squire build`. Like `build`,
-//! it does nothing if the image is up to date.
-//! `run` does on the host what the kernel does at boot, with the same code
-//! (`squire-runtime`, on the `squire-sched` scheduler): have the compiler
-//! compile init and start it with `arg...`. The compiler runs as native
-//! code for the host by default, compiled from the `compiler.wasm` the
-//! image was built from (and kept next to the image), or as the image's
-//! Pulley bytecode with `--compiler pulley`. It compiles components as the
-//! kernel does (`--code`, like the kernel's `code=`): to native code for the
-//! host, Winch's first and Cranelift's in the background, by default on an
-//! aarch64 host; to Pulley bytecode by default on any other, because the
-//! compiler component only has aarch64 backends. A thread advances the
-//! epoch 100 times a second, as the kernel's timer does. It runs until every task is
-//! done, which is never if init spawned something that loops forever
-//! (Ctrl-C then). It is handy for debugging, and for timing compiles on the
-//! host. The host has no devices to give drivers, so `system/boot.graph`
-//! cannot start its serial driver or the shell there; `run boot.img
-//! system/demos.graph` runs the demos.
+//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, on
+//! which the store (`<store-package>`, `system/store`), run here, saves each
+//! `FILE` at `PLACE`: `user/PATH`, `system/PATH` or `apps/NAME/PATH`. It
+//! turns `.wasm` files into components as `build` does, and compiles a
+//! `.sq` file placed at a `.wasm` path; one placed at a `.sq` path stays
+//! source, for the shell's `squire build`. Like `build`, it does nothing if
+//! the image is up to date.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 mod disk;
 mod share;
 mod squire;
+mod wiring;
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
-       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
-       squire-mkimage wit [--check] <wit-dir> <file.sq>...";
+       squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+       squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
+       squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
+       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -142,6 +131,16 @@ fn main() -> Result<()> {
             };
             squire::wit(wit, files, check)
         }
+        Some((cmd, args)) if cmd == "wire" => {
+            let (check, args) = match args {
+                [flag, rest @ ..] if flag == "--check" => (true, rest),
+                args => (false, args),
+            };
+            let [wit, init, services, graph, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            wiring::wire(init, services, graph, files, wit, check)
+        }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
             if let [flag, value, rest @ ..] = args
@@ -150,41 +149,17 @@ fn main() -> Result<()> {
                 mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
                 args = rest;
             }
-            let (wit, args) = match args {
-                [flag, wit, rest @ ..] if flag == "--squire" => (Some(wit.as_path()), rest),
-                args => (None, args),
-            };
-            let [out, files @ ..] = args else {
+            let [wit, store, out, files @ ..] = args else {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files, wit)
+            make_disk(out, mib, &files, wit, store)
         }
-        Some((cmd, mut args)) if cmd == "run" => {
-            let mut kind = Kind::Native;
-            // Native code only where the compiler component has a backend.
-            let mut code = match cfg!(target_arch = "aarch64") {
-                true => squire_runtime::Code::Tiered,
-                false => squire_runtime::Code::Pulley,
-            };
-            while let [flag, value, rest @ ..] = args
-                && flag.to_str().is_some_and(|f| f.starts_with("--"))
-            {
-                match (flag.to_str(), value.to_str()) {
-                    (Some("--compiler"), Some("native")) => kind = Kind::Native,
-                    (Some("--compiler"), Some("pulley")) => kind = Kind::Pulley,
-                    (Some("--code"), Some(value)) if let Some(c) = squire_runtime::Code::parse(value) => {
-                        code = c
-                    }
-                    _ => bail!("{USAGE}"),
-                }
-                args = rest;
-            }
-            let [image, args @ ..] = args else {
-                bail!("{USAGE}");
-            };
-            run(image, kind, code, args)
-        }
+        Some((cmd, args)) if cmd == "lang" => match args {
+            [flag, core, out] if flag == "--browser" => join_lang(core, out, true),
+            [core, out] => join_lang(core, out, false),
+            _ => bail!("{USAGE}"),
+        },
         _ => bail!("{USAGE}"),
     }
 }
@@ -218,19 +193,45 @@ fn manifest(
     extra: &[PathBuf],
 ) -> Result<Option<String>> {
     let mut manifest = format!("{first}\n");
+    let mut timestamps: Vec<PathBuf> = extra.to_vec();
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
+        if is_squire(file) {
+            // Every file of a package, and of the libraries it uses.
+            let source = squire::load(file)?;
+            // Cargo knows what each Rust crate is made of. The module's hash
+            // and not its time, as Cargo can put back an older one.
+            for folder in source.crates() {
+                let module = fs::read(squire::build_crate(&folder)?)?;
+                let hash: String = Sha256::digest(&module)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                manifest += &format!("  {} {hash}\n", folder.display());
+            }
+            for part in source.paths() {
+                if part != *file {
+                    manifest += &format!("  {}\n", part.display());
+                }
+                timestamps.push(part);
+            }
+        } else {
+            timestamps.push(file.clone());
+        }
     }
     // The argument list, so adding or removing a file forces a rebuild.
     let same_inputs = fs::read_to_string(manifest_path(out)).is_ok_and(|m| m == manifest);
-    let mut timestamps: Vec<PathBuf> = extra.to_vec();
-    timestamps.extend(inputs.iter().map(|(_, file)| file.clone()));
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
         return Ok(None);
     }
     Ok(Some(manifest))
+}
+
+/// Whether an input is Squire: a file, or a package's folder.
+fn is_squire(file: &Path) -> bool {
+    file.is_dir() || file.extension().is_some_and(|e| e == "sq")
 }
 
 /// Where `out`'s manifest is kept.
@@ -246,9 +247,6 @@ fn build(
     share: &[String],
     squire: Option<&Path>,
 ) -> Result<()> {
-    // The compiler's full path: `run` finds it here, from any directory.
-    let compiler = &fs::canonicalize(compiler).with_context(|| format!("reading {}", compiler.display()))?;
-    // The compiler first: `run` reads it from the manifest's first line.
     let mut first = compiler.display().to_string();
     for path in precompile {
         first += &format!("\nprecompile {path}");
@@ -256,7 +254,7 @@ fn build(
     for path in share {
         first += &format!("\nshare {path}");
     }
-    let mut extra = vec![compiler.clone()];
+    let mut extra = vec![compiler.to_path_buf()];
     if let Some(wit) = squire {
         first += &format!("\nsquire {}", wit.display());
         for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
@@ -272,16 +270,7 @@ fn build(
         if files.iter().any(|(p, _)| p == path) {
             bail!("{path} is in the image twice");
         }
-        let data = match file.extension().and_then(|e| e.to_str()) {
-            Some("wasm") => componentize(file)?,
-            Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}")))?,
-            Some("sq") => match squire {
-                Some(wit) => squire::compile(file, wit)?,
-                None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
-            },
-            _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
-        };
-        files.push((path.clone(), data));
+        files.push((path.clone(), load(file, squire)?));
     }
 
     // The engines the components in `share` carry, taken out of them:
@@ -314,10 +303,7 @@ fn build(
         let Some((_, file)) = inputs.iter().find(|(p, _)| p == path) else {
             bail!("--precompile {path}: the image has no {path}");
         };
-        if !file
-            .extension()
-            .is_some_and(|e| e == "wasm" || e == "wat" || e == "sq")
-        {
+        if !is_squire(file) && !file.extension().is_some_and(|e| e == "wasm" || e == "wat") {
             bail!("--precompile {path}: {} is not a component", file.display());
         }
         let (_, data) = files
@@ -364,15 +350,17 @@ fn cache_key() -> Result<Vec<u8>> {
 }
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
-/// zones.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Path>) -> Result<()> {
-    let mut first = format!("disk {mib} MiB");
+/// zones, by the store whose source is in `store`.
+fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: &Path, store: &Path) -> Result<()> {
+    let store = squire::compile(store, wit)?;
+    let first = format!(
+        "disk {mib} MiB\nsquire {}\nstore {}",
+        wit.display(),
+        sha256_hex(&store)
+    );
     let mut extra = Vec::new();
-    if let Some(wit) = wit {
-        first += &format!("\nsquire {}", wit.display());
-        for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
-            extra.push(entry?.path());
-        }
+    for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
+        extra.push(entry?.path());
     }
     let Some(manifest) = manifest(out, &first, inputs, &extra)? else {
         return Ok(());
@@ -383,42 +371,39 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Pa
         let extension = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
         let data = if extension(file, "wasm") {
             componentize(file)?
-        } else if extension(file, "sq") && extension(Path::new(place), "wasm") {
-            // A Squire file placed as a component is compiled; placed as a
-            // `.sq` file, it is source for the shell's `squire build`.
-            let Some(wit) = wit else {
-                bail!(
-                    "{}: compiling a Squire file needs --squire\n{USAGE}",
-                    file.display()
-                );
-            };
+        } else if file.is_dir() || extension(file, "sq") && extension(Path::new(place), "wasm") {
+            // A Squire file placed as a component is compiled, as a package
+            // is; placed as a `.sq` file, it is source for the shell's
+            // `squire build`.
             squire::compile(file, wit)?
         } else {
+            if extension(file, "sq") {
+                squire::refuse_todos(file, Some(wit))?;
+            }
             fs::read(file).with_context(|| format!("reading {}", file.display()))?
         };
         files.push((place.clone(), data));
     }
-    disk::build(out, mib, &files)?;
+    disk::build(out, mib, &store, &files)?;
     fs::write(manifest_path(out), manifest)?;
     eprintln!("wrote {} ({mib} MiB, {} files)", out.display(), files.len());
     Ok(())
 }
 
-/// What `build` precompiles on the host, at their paths in the image: the
-/// compiler component, as native code for the kernel and as Pulley
-/// bytecode, and each of `components` (path in the image, component) as
-/// native code for the kernel, optimized (Cranelift's), at
-/// `squire_runtime::precompiled::path`. They compile at once, each on a
-/// thread of its own.
+/// What `build` precompiles on the host, at their paths in the image, all as
+/// optimized native code (Cranelift's) for the kernel: the compiler
+/// component, and each of `components` (path in the image, component) and
+/// `modules` at `squire_runtime::precompiled::path`. They compile at once,
+/// each on a thread of its own.
 ///
 /// Each is kept in `cache_dir`, with a key beside it (`.key`): a SHA-256
 /// of what it was compiled from and the engine's compatibility hash
 /// (Wasmtime's version and configuration). A build whose source and
 /// engine match the key reuses the file, so a boot image whose other files
 /// changed (tools/qemu-test.sh writes a new network test graph every run)
-/// is packed again without compiling again. The compiler's are
-/// `compiler-aarch64.cwasm` and `compiler-pulley.cwasm`; a component's is
-/// under `precompiled/`, named after its path in the image ([`cache_name`]).
+/// is packed again without compiling again. The compiler's is
+/// `compiler-aarch64.cwasm`; a component's is under `precompiled/`, named
+/// after its path in the image ([`cache_name`]).
 fn precompile_all(
     compiler: &Path,
     components: &[(&str, &[u8])],
@@ -427,41 +412,15 @@ fn precompile_all(
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let device = || squire_engine::Tier::Optimized.config(Some(squire_engine::DEVICE_TARGET));
     let compiler_wasm = fs::read(compiler).with_context(|| format!("reading {}", compiler.display()))?;
-    // Turned into a component only if a target needs compiling, once for
-    // both.
-    let compiler_component: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
-    let mut jobs = Vec::new();
-    for (path, target, config) in [
-        (
-            squire_runtime::NATIVE_COMPILER,
-            squire_engine::DEVICE_TARGET,
-            squire_engine::compiler_config(Some(squire_engine::DEVICE_TARGET))?,
-        ),
-        (
-            squire_runtime::PULLEY_COMPILER,
-            squire_engine::PULLEY_TARGET,
-            squire_engine::config(),
-        ),
-    ] {
-        let component = compiler_component.clone();
-        jobs.push(Precompile {
-            path: path.to_string(),
-            what: format!("the compiler for {target}"),
-            config,
-            source_hash: sha256_hex(&compiler_wasm),
-            cached: cache_dir.join(path.replace('/', "-")),
-            component: Box::new(move || {
-                // Held while turning it into a component, so the other
-                // target waits for it rather than doing the same.
-                let mut component = component.lock().expect("componentizing panicked");
-                if component.is_none() {
-                    *component = Some(componentize(compiler)?);
-                }
-                Ok(component.clone().expect("just made"))
-            }),
-            module: false,
-        });
-    }
+    let mut jobs = vec![Precompile {
+        path: squire_runtime::COMPILER.to_string(),
+        what: format!("the compiler for {}", squire_engine::DEVICE_TARGET),
+        config: device()?,
+        source_hash: sha256_hex(&compiler_wasm),
+        cached: cache_dir.join(squire_runtime::COMPILER.replace('/', "-")),
+        component: Box::new(|| componentize(compiler)),
+        module: false,
+    }];
     for &(path, component) in components {
         let component = component.to_vec();
         jobs.push(Precompile {
@@ -536,7 +495,12 @@ impl Precompile<'_> {
         let engine = Engine::new(&config)?;
         let mut engine_hash = DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut engine_hash);
-        let key = format!("{source_hash} {:016x}\n", engine_hash.finish());
+        // The engine's hash does not tell our Wasmtime tags apart.
+        let key = format!(
+            "{source_hash} {:016x} {}\n",
+            engine_hash.finish(),
+            squire_engine::WASMTIME_TAG
+        );
         let key_path = cached.with_extension("cwasm.key");
         if fs::read_to_string(&key_path).is_ok_and(|k| k == key)
             && let Ok(cwasm) = fs::read(&cached)
@@ -588,17 +552,59 @@ fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What goes in the image for `file`: a component for a `.wasm`, `.wat` or
+/// `.sq` file or a Squire package's folder (with the WIT files in `wit`),
+/// anything else as it is.
+fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
+    match file.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => componentize(file),
+        Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}"))),
+        _ if is_squire(file) => match wit {
+            Some(wit) => squire::compile(file, wit),
+            None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
+        },
+        _ => fs::read(file).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
 /// Turn the core module at `path`, which carries its WIT world in a custom
-/// section (as `wit-bindgen` puts it there), into a component.
+/// section (as `wit-bindgen` puts it there), into a component, which can do
+/// without the same imports (`squire_optional::imports!`).
 fn componentize(path: &Path) -> Result<Vec<u8>> {
     let core = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if is_component(&core) {
         return Ok(core);
     }
-    wit_component::ComponentEncoder::default()
+    let mut component = wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
-        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))?;
+    let optional =
+        squire_optional::read(&core).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+    squire_optional::add(&mut component, optional.iter().map(String::as_str));
+    Ok(component)
+}
+
+/// Make the language component at `out`: the part of it written in Rust (the
+/// core module at `core`) joined with the part written in Squire, the lexer and
+/// the parser.
+/// `browser` keeps the Squire part to what browsers can run.
+fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
+    let parser = match browser {
+        true => lang::front::component_for_browsers(),
+        false => lang::front::component(),
+    };
+    let joined = squire_compose::compose(componentize(core)?, vec![parser.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the parser: {e}", core.display())))?;
+    // Written only if it changed: the boot image is made again when a file
+    // that goes into it is newer.
+    if fs::read(out).is_ok_and(|old| old == joined) {
+        return Ok(());
+    }
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
 }
 
 /// Whether `wasm` is a component already (a TypeScript app, which
@@ -624,205 +630,6 @@ fn is_up_to_date(out: &Path, inputs: &[PathBuf]) -> Result<bool> {
     Ok(true)
 }
 
-/// Which compiler `run` uses.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Native code for the host, compiled from the compiler component the
-    /// image was built from.
-    Native,
-    /// The Pulley bytecode in the image.
-    Pulley,
-}
-
-/// Do what the kernel does at boot, on the host: have the compiler of
-/// `kind` compile init to code of `code`, and start init with `args` after
-/// its name.
-fn run(image: &Path, kind: Kind, code: squire_runtime::Code, args: &[PathBuf]) -> Result<()> {
-    use squire_engine::Tier;
-    let files = read_image(image)?;
-    let host = target_lexicon::HOST.to_string();
-    let engines = squire_runtime::Engines {
-        pulley: Engine::new(&squire_engine::config())?,
-        baseline: Engine::new(&Tier::Baseline.config(Some(&host))?)?,
-        optimized: Engine::new(&Tier::Optimized.config(Some(&host))?)?,
-        target: host,
-    };
-    let engine = &engines.pulley;
-    let (compiler_engine, compiler_code, compiler_kind) = match kind {
-        Kind::Native => {
-            let engine = Engine::new(&squire_engine::compiler_config(None)?)?;
-            let code = host_compiler(image, &engine)?;
-            (engine, code, "native host")
-        }
-        Kind::Pulley => {
-            let Some(code) = files.get(squire_runtime::PULLEY_COMPILER) else {
-                bail!("{} has no {}", image.display(), squire_runtime::PULLEY_COMPILER);
-            };
-            (engine.clone(), code.clone(), "Pulley")
-        }
-    };
-    let files: Vec<squire_runtime::File<'_>> = files
-        .iter()
-        .map(|(name, data)| squire_runtime::File { name, data })
-        .collect();
-    let args: Vec<String> = args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let options = squire_runtime::Options { args: &args, code };
-    // One ticker per engine (the Pulley compiler runs in the Pulley engine).
-    let mut tickers = vec![&engines.pulley, &engines.baseline, &engines.optimized];
-    if !Engine::same(&compiler_engine, &engines.pulley) {
-        tickers.push(&compiler_engine);
-    }
-    for engine in tickers {
-        let ticker = engine.weak();
-        std::thread::spawn(move || {
-            while let Some(engine) = ticker.upgrade() {
-                engine.increment_epoch();
-                drop(engine);
-                std::thread::sleep(TICK);
-            }
-        });
-    }
-    let compiler = squire_runtime::CompilerCode {
-        kind: compiler_kind,
-        code: &compiler_code,
-        engine: &compiler_engine,
-    };
-    let mut scheduler = squire_sched::Scheduler::new(&Host);
-    // SAFETY: the compiler's code came from `build` or `host_compiler` with
-    // this same Wasmtime and configuration (deserializing checks both).
-    let boot = unsafe {
-        squire_runtime::boot(
-            engines.clone(),
-            compiler,
-            &Host,
-            scheduler.handle(),
-            &files,
-            &options,
-        )?
-    };
-    let failed = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let result = failed.clone();
-    scheduler.handle().spawn(async move {
-        if let Err(e) = boot.await {
-            *result.lock().unwrap() = Some(e);
-        }
-    });
-    scheduler.run();
-    match failed.lock().unwrap().take() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// The compiler component as native code for the host, for `engine`. It is
-/// compiled from the `compiler.wasm` that `image` was built from (the first
-/// line of `boot.img.inputs`, a full path) and kept next to the image, as
-/// `boot.img.host-compiler.cwasm`, until either changes.
-fn host_compiler(image: &Path, engine: &Engine) -> Result<Vec<u8>> {
-    let manifest_path = image.with_extension("img.inputs");
-    let manifest = fs::read_to_string(&manifest_path)
-        .with_context(|| format!("reading {} to find the compiler", manifest_path.display()))?;
-    let Some(compiler) = manifest.lines().next() else {
-        bail!("{} is empty", manifest_path.display());
-    };
-    let compiler = PathBuf::from(compiler);
-    let cached = image.with_extension("img.host-compiler.cwasm");
-    if is_up_to_date(
-        &cached,
-        &[compiler.clone(), image.to_path_buf(), std::env::current_exe()?],
-    )? {
-        return Ok(fs::read(&cached)?);
-    }
-    let component = componentize(&compiler)?;
-    let start = Instant::now();
-    let code = engine
-        .precompile_component(&component)
-        .context("precompiling the compiler for the host")?;
-    eprintln!(
-        "precompiled the compiler to native code for the host ({} KiB) in {:.1?}",
-        code.len() >> 10,
-        start.elapsed()
-    );
-    // Write next to it and rename, so an interrupted run never leaves a
-    // truncated file that looks up to date.
-    let tmp = cached.with_extension("cwasm.tmp");
-    fs::write(&tmp, &code)?;
-    fs::rename(&tmp, &cached)?;
-    Ok(code)
-}
-
-/// How often the epoch advances, like the kernel's timer.
-const TICK: Duration = Duration::from_millis(10);
-
-/// The terminal and the host's clock, for the runtime and the scheduler.
-struct Host;
-
-impl squire_sched::Clock for Host {
-    fn now_ns(&self) -> u64 {
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
-    }
-
-    fn idle(&self, until: Option<u64>) {
-        let wait = until.map_or(TICK, |until| {
-            Duration::from_nanos(until.saturating_sub(self.now_ns())).min(TICK)
-        });
-        std::thread::sleep(wait);
-    }
-}
-
-impl squire_runtime::Platform for Host {
-    fn unix_time(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
-
-    fn log(&self, line: fmt::Arguments<'_>) {
-        println!("{line}");
-    }
-
-    fn guest_line(&self, name: &str, line: &str) {
-        println!("[{}] {}", escape(name), escape(line));
-    }
-
-    fn report(&self, prefix: &str, text: &str) {
-        let mut lines = text.lines();
-        println!("{prefix}{}", escape(lines.next().unwrap_or("")));
-        for line in lines {
-            println!("    {}", escape(line));
-        }
-    }
-}
-
-/// Like the kernel, show control characters escaped, so a line cannot start
-/// a new one or drive the terminal.
-fn escape(line: &str) -> String {
-    line.chars()
-        .map(|c| match c.is_control() {
-            true => c.escape_debug().to_string(),
-            false => c.to_string(),
-        })
-        .collect()
-}
-
-fn read_image(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    for entry in tar::Archive::new(file).entries()? {
-        let mut entry = entry?;
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        files.insert(name, data);
-    }
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests {
     use super::parse_file;
@@ -838,13 +645,17 @@ mod tests {
         assert_eq!((path.as_str(), file), ("a", PathBuf::from("b=c")));
     }
 
-    /// The engine fingerprint names the Wasmtime version that the workspace
+    /// The engine fingerprint names the Wasmtime tag that the workspace
     /// pins.
     #[test]
-    fn the_engine_knows_its_wasmtime_version() {
+    fn the_engine_knows_its_wasmtime_tag() {
         let manifest = include_str!("../../../Cargo.toml");
-        let pinned = format!("wasmtime = {{ version = \"={}\"", squire_engine::WASMTIME_VERSION);
-        assert!(manifest.contains(&pinned), "Cargo.toml does not pin {pinned}");
+        let pinned = format!("tag = \"{}\"", squire_engine::WASMTIME_TAG);
+        let tags = manifest.lines().filter(|line| line.contains("tag = "));
+        assert!(tags.clone().count() > 0);
+        for line in tags {
+            assert!(line.contains(&pinned), "not {pinned}: {line}");
+        }
     }
 
     #[test]

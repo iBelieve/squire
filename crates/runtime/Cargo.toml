@@ -10,6 +10,7 @@ publish.workspace = true
 # The engine fingerprint, which the compile cache keys entries by.
 squire-engine.workspace = true
 squire-link.workspace = true
+squire-optional.workspace = true
 squire-sched.workspace = true
 squire-virtio.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
@@ -21,12 +22,12 @@ sha2 = { version = "0.11.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 # Finding the shared core modules a component imports before compiling it
 # (the version Wasmtime itself uses).
-wasmparser = { version = "0.258.3", default-features = false, features = ["component-model"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["component-model"] }
 
 [dev-dependencies]
 # Host tests run on Wasmtime's std platform (the kernel brings its own), and
-# compile their WebAssembly to Pulley, which runs on any host.
-wasmtime = { workspace = true, features = ["std", "cranelift", "pulley", "wat"] }
+# compile their WebAssembly for the host.
+wasmtime = { workspace = true, features = ["std", "cranelift", "wat"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

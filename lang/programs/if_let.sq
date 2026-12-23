@@ -1,0 +1,244 @@
+// if let runs its block if the value fits the pattern, and the else if not.
+fn first(xs: List<Int>) -> Str {
+    if let Some(x) = xs.get(0) { "first {x}" } else { "empty" }
+}
+print(first([7]), first([]))
+fn kind(x: Result<Int, Str>) -> Str {
+    if let Ok(0) = x {
+        "zero"
+    } else if let Err(why) = x {
+        "failed: {why}"
+    } else if x == Ok(1) {
+        "one"
+    } else {
+        "more"
+    }
+}
+print(kind(Ok(0)), kind(Ok(1)), kind(Ok(5)), kind(Err("no")))
+var total = 0
+for x in [Some(1), None, Some(5)] {
+    if let Some(n) = x { total += n }
+}
+print(total)
+print(if let (a, true) = (3, 2 > 1) { a } else { 0 })
+// Without an else, its value is nil, whatever its last line gives.
+fn each(x: Option<Int>, ys: List<Int>) {
+    if let Some(n) = x { ys.iter().map(fn(y) { print(y + n) }).to_list() }
+}
+each(Some(10), [1, 2])
+each(None, [3])
+print(if let Some(_) = Some(1) { (nil, nil) })
+enum Shape { Dot, Rect { width: Int, height: Int } }
+fn area(s: Shape) -> Int {
+    if let .Rect { width, height } = s {
+        return width * height
+    }
+    0
+}
+print(area(.Dot), area(.Rect { width: 3, height: 4 }))
+---
+// let ... else names what the pattern does for the rest of the block, or
+// leaves.
+fn port(text: Str) -> Result<Int, Str> {
+    let Ok(n) = text.parse_int() else { return Err("{text} is not a port") }
+    let (true, wide) = (n > 0, n > 1023) else {
+        return Err("{n} is too low")
+    }
+    Ok(if wide { n } else { -n })
+}
+print(port("8080"), port("80"), port("0"), port("web"))
+fn sums(xs: List<Option<(Int, Int)>>) -> List<Int> {
+    var out = []
+    for x in xs {
+        let Some((a, b)) = x else { continue }
+        let (_, 1) = (a, b % 2) else { break }
+        out.push(a + b)
+    }
+    out
+}
+print(sums([Some((1, 1)), None, Some((2, 3)), Some((4, 4)), Some((5, 5))]))
+enum Token { Num(Int), Op { sign: Char, tight: Bool }, End }
+fn show(t: Token) -> Str {
+    let .End = t else {
+        let .Op { sign, tight: true } = t else { return "other" }
+        return "tight {sign}"
+    }
+    "end"
+}
+print(show(.End), show(.Num(1)), show(.Op { sign: '+', tight: true }), show(.Op { sign: '-', tight: false }))
+// The else sees what a name was before.
+fn before(n: Option<Int>) -> Str {
+    let text = "none"
+    {
+        let Some(m) = n else { return text }
+        let more = fn() { m + 1 }
+        fn twice() -> Int { m * 2 }
+        "{m} {more()} {twice()}"
+    }
+}
+print(before(None), before(Some(4)))
+fn endless(x: Option<Int>) -> Int {
+    var i = 0
+    let Some(n) = x else {
+        while true {
+            i += 1
+            if i == 4 { return -i }
+        }
+    }
+    n
+}
+print(endless(Some(2)), endless(None))
+---
+// What the pattern names is the block's; what it does not name, or a value
+// that does not fit, ends at once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(n: Int) -> Result<(File, File), File> {
+    if n > 0 {
+        Ok((File { name: "a{n}" }, File { name: "b{n}" }))
+    } else {
+        Err(File { name: "bad" })
+    }
+}
+fn by_let(n: Int) -> Str {
+    let outer = File { name: "outer" }
+    let Ok((f, _)) = open(n) else {
+        print("no file")
+        return "left"
+    }
+    print("using", f.name)
+    let Ok((g, h)) = open(n + 1) else { return "never" }
+    "{outer.name} {g.name} {h.name}"
+}
+print(by_let(1))
+print(by_let(0))
+fn by_if(n: Int) {
+    if let Ok((f, _)) = open(n) {
+        print("using", f.name)
+    } else {
+        print("no file")
+    }
+    if let Err(f) = open(n) { print("only", f.name) }
+    print("done")
+}
+by_if(1)
+by_if(0)
+// A lent value stays its owner's.
+fn look(x: Option<File>) -> Str {
+    let Some(f) = x else { return "nothing" }
+    if let Some(g) = x { print("also", g.name) }
+    f.name
+}
+let one = Some(File { name: "lent" })
+print(look(one), look(None))
+fn own_it(own f: File) { print("took {f.name}") }
+fn give(own x: Option<File>) {
+    let Some(f) = x else { return }
+    own_it(f)
+    print("gave")
+}
+give(Some(File { name: "given" }))
+---
+// They wait like any other code, in the value, the block and the else.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn later(n: Int) -> Option<File> {
+    await yield_now()
+    if n > 0 { Some(File { name: "f{n}" }) } else { None }
+}
+fn run(n: Int) -> Str {
+    let kept = File { name: "kept" }
+    let Some(f) = await later(n) else {
+        await yield_now()
+        print("none", kept.name)
+        await yield_now()
+        return "left"
+    }
+    await yield_now()
+    if let Some(g) = await later(n - 1) {
+        await yield_now()
+        print("both", f.name, g.name)
+        await yield_now()
+    } else {
+        await yield_now()
+        print("one", f.name)
+    }
+    await yield_now()
+    f.name
+}
+print(await run(2))
+print(await run(1))
+print(await run(0))
+fn misfit() -> Str {
+    let Err(why) = await opened() else {
+        await yield_now()
+        return "opened"
+    }
+    why
+}
+fn opened() -> Result<File, Str> {
+    await yield_now()
+    Ok(File { name: "open" })
+}
+print(await misfit())
+fn evens(xs: List<Option<Int>>) -> Iter<Int> {
+    for x in xs {
+        let Some(n) = x else { continue }
+        if let 0 = n % 2 { yield n }
+    }
+}
+print(evens([Some(1), None, Some(4), Some(6)]).to_list())
+---
+// A small one is compiled into its callers, leaving only itself.
+fn or_zero(x: Option<Int>) -> Int {
+    let Some(n) = x else { return 0 }
+    n
+}
+fn or_one(x: Option<Int>) -> Int { if let Some(n) = x { n } else { return 1 } }
+var sum = 0
+for x in [Some(4), None, Some(5)] { sum += or_zero(x) * 10 + or_one(x) }
+print(sum)
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn name_of(own x: Option<File>) -> Str {
+    let Some(f) = x else { return "none" }
+    f.name
+}
+print(name_of(Some(File { name: "a" })), name_of(None))
+---
+// Either may take several patterns.
+enum Shape { Dot, Circle(Int), Square(Int) }
+fn size(s: Shape) -> Int {
+    if let .Circle(n) | .Square(n) = s { n } else { -1 }
+}
+print(size(.Dot), size(.Circle(2)), size(.Square(3)))
+fn twice(s: Shape) -> Int {
+    let .Circle(n) | .Square(n) = s else { return 0 }
+    let more = fn() { n * 2 }
+    fn next() -> Int { n + 1 }
+    more() + next()
+}
+print(twice(.Dot), twice(.Circle(2)), twice(.Square(3)))
+fn vowel(b: U8) -> Bool {
+    let 'a' | 'e' | 'i' | 'o' | 'u' = b else { return false }
+    true
+}
+print(vowel(u8(101)), vowel(u8(102)))
+fn some(x: Option<Int>) -> Str {
+    let None | Some(0) = x else { return "some" }
+    "none"
+}
+print(some(None), some(Some(0)), some(Some(1)))
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+enum Held { Left((File, File)), Right((File, File)), Neither(File) }
+fn keep(own h: Held) -> Str {
+    let .Left((f, _)) | .Right((_, f)) = h else { return "neither" }
+    print("kept", f.name)
+    await yield_now()
+    f.name
+}
+fn file(name: Str) -> File { File { name: name } }
+print(await keep(.Left((file("a"), file("b")))))
+print(await keep(.Right((file("a"), file("b")))))
+print(await keep(.Neither(file("c"))))

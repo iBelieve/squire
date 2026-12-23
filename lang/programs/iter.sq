@@ -247,8 +247,9 @@ print(await early())
 // A list cannot change while an Iter walks it.
 var xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
+fn grow(x: Int) { xs.push(x) }
 for x in xs.iter() {
-    xs.push(x)
+    grow(x)
 }
 ---
 // An error in a closure of a chain stops it.
@@ -269,9 +270,10 @@ for (i, s) in (1..10).rev().zip(["x", "y"].iter()) {
 ---
 // rev walks a list where it is: it cannot change meanwhile.
 var xs = [1, 2, 3]
+fn shrink() { let _ = xs.pop() }
 for x in xs.rev() {
     print(x)
-    let _ = xs.pop()
+    shrink()
 }
 ---
 // The prelude's functions can be redefined: count uses this iter.
@@ -471,7 +473,6 @@ fn first_big(limit: Int) -> Int {
             }
         }
     }
-    0
 }
 print(first_big(50))
 fn divide() {
@@ -491,3 +492,320 @@ fn go(tag: Str) {
     print(tag, c.next(), c.next())
 }
 await at_once([fn() { await go("a") }, fn() { await go("b") }])
+---
+// Bytes, one at a time.
+let b = bytes("héllo")
+print(b.iter().to_list(), b.iter().count(), bytes(0).iter().count())
+print(b.iter().map(fn(x) { u32(x) }).to_list(), b.iter().filter(fn(x) { x > 127 }).count())
+// A loop goes through the bytes as they were when it started.
+var grows = bytes([u8(1), 2])
+for x in grows.iter() {
+    grows.push(x)
+}
+print(grows)
+for part in grows.chunks(3) {
+    print(part)
+    grows[1] = 9
+    let _ = grows.pop()
+}
+print(grows)
+---
+// Chunks: of Bytes as Bytes, of any Iter as lists; the last may be short.
+let b = bytes("abcdefg")
+for part in b.chunks(3) {
+    print(part, part.utf8())
+}
+print(b.chunks(7).count(), b.chunks(100).to_list(), bytes(0).chunks(4).count())
+print((0..7).iter().chunks(3).to_list(), (0..6).iter().chunks(3).to_list())
+print([].iter().chunks(2).map(fn(c) { c.len() }).sum())
+for part in b.iter().map(fn(x) { u32(x) }).chunks(2) {
+    print(part)
+}
+// Many chunks of many bytes: each costs what it copies.
+print(bytes(262144).chunks(16).count())
+// Each chunk is new: what is done to one stays there.
+var kept = []
+for part in ["a", "b", "c"].iter().chunks(2) {
+    kept.push(part)
+}
+print(kept)
+// Leaving early.
+for (i, part) in (0..1000000).iter().chunks(2).enumerate() {
+    if i == 2 {
+        print(part)
+        break
+    }
+}
+---
+// A chunk's items may come from code that suspends.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 10
+}
+print(await (0..5).iter().map(fn(x) { await slow(x) }).chunks(2).to_list())
+---
+print(bytes(3).chunks(0).count())
+---
+let size = -2
+print([1].iter().chunks(size).to_list())
+---
+// A built-in function passed by its name, as a function of the program is.
+print(bytes("ab").iter().map(u32).to_list(), [1, 2].iter().map(str).to_list())
+print([97, 98].iter().map(char).to_list(), "héy".chars().map(int).to_list())
+print([3, 9, 4].iter().reduce(0, max), [3, 9, 4].iter().reduce(100, min))
+[1, 2].iter().map(print).count()
+fn twice<T>(x: T, f: fn(T) -> T) -> T {
+    await f(await f(x))
+}
+fn show(f: fn(Int) -> Str) {
+    print(await f(7))
+    print(f)
+}
+print(twice(-3, int))
+show(str)
+for values in bytes([u8(1), 2, 3]).iter().map(u32).chunks(2) {
+    print(values)
+}
+// A parameter or a loop's variable may have such a name: then it is that.
+fn total(int: Int, u32: fn(Int) -> Int) -> Int {
+    print("{max(int, await [1].iter().map(u32).sum())}")
+    await [int].iter().map(u32).sum() + min(int, 100)
+}
+print(total(5, fn(str) { max(str, 3) + 1 }))
+for str in 0..2 {
+    print(max(str, 1), [str].iter().map(fn(x) { max(x, str) }).to_list())
+}
+print([4].iter().map(str).to_list())
+---
+print([1, 300].iter().map(u8).to_list())
+---
+// `continue` goes on to the next item: the Iter's code keeps what it has.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn lines() -> Iter<Int> {
+    let f = File { name: "log" }
+    for i in 0..3 {
+        yield i
+    }
+    print("read {f.name}")
+}
+for line in lines() {
+    if line == 1 {
+        continue
+    }
+    print(line)
+}
+var xs = [1, 2, 3]
+fn grow(x: Int) { xs.push(x) }
+for x in xs.iter() {
+    if x == 1 {
+        continue
+    }
+    grow(x)
+}
+---
+// An Iter of resources: the loop's body owns each item, and drops it as
+// its round ends, unless it moves it on.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files(n: Int) -> Iter<File> {
+    let log = File { name: "log" }
+    for i in 0..n {
+        print("opening {i}")
+        yield File { name: str(i) }
+    }
+    print("done with {log.name}")
+}
+for f in files(2) {
+    print("in {f.name}")
+}
+print("-- continue and break")
+for f in files(4) {
+    if f.name == "1" { continue }
+    if f.name == "2" { break }
+    print("in {f.name}")
+}
+print("-- moved on")
+var kept = []
+for f in files(3) {
+    if f.name != "1" { kept.push(f) }
+}
+print(kept.len())
+fn close(own f: File) { print("close {f.name}") }
+fn first(n: Int) -> Option<File> {
+    for f in files(n) {
+        return Some(f)
+    }
+    None
+}
+print("-- return")
+match first(3) {
+    Some(f) => close(f),
+    None => print("none"),
+}
+print("-- not used")
+for _ in files(1) {
+}
+print("end")
+---
+// The Iter methods that move each item once take resources. An item that
+// is left out drops there.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+var waiting = 0
+fn poll() -> Option<File> {
+    if waiting == 0 { return None }
+    waiting -= 1
+    Some(File { name: "f{waiting}" })
+}
+fn files() -> Iter<File> {
+    while let Some(f) = poll() { yield f }
+}
+fn go() {
+    waiting = 5
+    for f in files().take(2) {
+        print("took {f.name}")
+    }
+    print("left {waiting}")
+    for f in files().skip(1).filter(fn(f) { f.name != "f1" }) {
+        print("kept {f.name}")
+    }
+    waiting = 3
+    let xs = files().to_list()
+    print("list of {xs.len()}")
+    waiting = 5
+    for pair in files().chunks(2) {
+        print("chunk of {pair.len()}")
+        if pair.len() == 1 { break }
+    }
+    waiting = 3
+    for (i, f) in files().enumerate() {
+        print(i, f.name)
+    }
+    waiting = 3
+    let names = files().map(fn(f) { f.name }).to_list()
+    print(names)
+    waiting = 4
+    if let Some(f) = files().find(fn(f) { f.name == "f2" }) {
+        print("found {f.name}")
+    }
+    print(files().count(), waiting)
+    waiting = 3
+    print(files().any(fn(f) { f.name == "f1" }))
+    print(files().all(fn(f) { f.name == "f1" }))
+    waiting = 2
+    for (f, tag) in files().zip(["a", "b"].iter()) {
+        print(f.name, tag)
+    }
+    waiting = 2
+    print(files().reduce("", fn(all, f) { all + f.name }))
+    waiting = 2
+    for f in files().map(fn(f) { File { name: "new " + f.name } }) {
+        print("got {f.name}")
+    }
+}
+go()
+---
+// Empty lists that a generic function makes own what is put in later.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn none() -> Iter<File> {
+    for i in 0..0 { yield File { name: str(i) } }
+}
+fn groups<T>(own a: T) -> List<List<T>> {
+    var out = [[]]
+    out[0].push(a)
+    out.push([])
+    out
+}
+fn go() {
+    var xs = none().to_list()
+    xs.push(File { name: "late" })
+    var all = groups(File { name: "g" })
+    all[1].push(File { name: "h" })
+    let moved = all
+    print(moved[0].len(), moved[1].len(), xs.len())
+    let ints = groups(1)
+    let same = ints
+    print(ints, same)
+}
+go()
+print("end")
+---
+// An Iter of resources that suspends, in a loop that does too.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn slow(own f: File) -> File {
+    await yield_now()
+    f
+}
+fn files(tag: Str) -> Iter<File> {
+    let log = File { name: "{tag} log" }
+    for i in 0..4 {
+        yield await slow(File { name: "{log.name}{i}" })
+    }
+}
+fn work(tag: Str) -> Int {
+    var kept = []
+    for await f in files(tag).filter(fn(f) { await yield_now(); !f.name.ends_with("0") }) {
+        await yield_now()
+        print("in {f.name}")
+        if f.name.ends_with("1") {
+            kept.push(f)
+            await yield_now()
+            continue
+        }
+        await yield_now()
+        break
+    }
+    let last = await files(tag).to_list()
+    kept.len() + last.len()
+}
+print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// A failure in a loop over an Iter drops nothing.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files() -> Iter<File> {
+    let log = File { name: "log" }
+    yield File { name: "a" }
+    print(log.name)
+}
+for f in files() {
+    assert(f.name == "b", "stop")
+}
+---
+// A function that hands on an Iter, or is given one and functions, takes
+// resources as the prelude's do.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files(tag: Str) -> Iter<File> {
+    for i in 0..5 { yield File { name: "{tag}{i}" } }
+}
+fn some<T>(it: Iter<T>, keep: fn(T) -> Bool) -> Iter<T> {
+    it.filter(keep).take(2)
+}
+fn last<T>(it: Iter<T>) -> Option<T> {
+    var found = None
+    for await x in it { found = Some(x) }
+    found
+}
+for f in some(files("a"), keep: fn(f) { f.name != "a0" }) {
+    print("in {f.name}")
+}
+if let Some(f) = last(some(files("b"), keep: fn(f) { f.name != "b1" })) {
+    print("last {f.name}")
+}
+// An Iter in an Iter's loop, and a loop left from inside both.
+fn pairs() -> Option<Str> {
+    for a in files("c") {
+        for b in files("d").skip(1) {
+            if a.name == "c1" { return Some(a.name + b.name) }
+            if b.name == "d2" { break }
+            continue
+        }
+    }
+    None
+}
+print(pairs())
+print(some([1, 2, 3].iter(), keep: fn(x) { x > 1 }).to_list())
