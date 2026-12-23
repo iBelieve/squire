@@ -67,14 +67,14 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
-- Use contracts in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Use contracts in `lang/parser` and the prelude.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `map` and `ok_or`.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Use `first` and `use` lists over several lines in `lang/parser`.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
