@@ -64,11 +64,18 @@ pub record Contract {
     fns: List<Named>,
     /// The functions of its classes and resources.
     methods: List<Named>,
+    /// The functions of its records and enums.
+    carried: List<Carried>,
     types: List<Named>,
     /// Which functions can wait, if the file does not have their code:
     /// `Todos.add`, or a method's name.
     waits: List<Str>,
 }
+
+/// A function of a contract's record or enum, `Page.lines`, and its source
+/// with the indentation of its `fn` taken off: whoever uses the contract gets
+/// it, and runs it.
+pub record Carried { name: Named, source: Str }
 
 pub enum ContractKind {
     /// `interface Todos { ... }`: others serve it.

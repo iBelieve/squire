@@ -8,9 +8,11 @@
 //          | ["pub"] "use" PATH (["as" NAME] | "/" "{" {NAME ["as" NAME] ","} "}")
 // interface = PATH | PATH "/" "{" {NAME ","} "}" ["@" INT {"." INT}]
 // contract = "provide" (NAME | interface) "{" {(item | type) (NEWLINE | ";")} "}"
-//          | "interface" NAME "{" {(["async"] signature | "resource" NAME | type) (NEWLINE | ";")} "}"
+//          | "interface" NAME "{" {(["async"] signature | "resource" NAME | type | item) (NEWLINE | ";")} "}"
 //                                                    (items: functions; types: records and enums,
-//                                                     and in a provide block classes and resources)
+//                                                     and in a provide block classes and resources;
+//                                                     in an interface block, items are functions of
+//                                                     its records and enums)
 // signature = "fn" [TYPE [tparams] "."] NAME [tparams] "(" params ")" ["->" type] [alike] [needs]
 //                                                    (with TYPE: a method if self is
 //                                                     first, else a static function)
@@ -80,7 +82,7 @@
 // and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
 use @/header/{as_interface, is_id, is_interface_name, is_item_name, is_module_name, is_package_name, is_version, versioned}
-use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
+use @/tree/{Arg, Arm, Carried, CaseDef, CaseName, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
 use @/tree/{FieldValue, File, Form, Function, Generic, Header, Holds, ImplDef, Integer, InterfaceUse, ItemUse}
 use @/tree/{Maker, Mention, Method, Named, Op, Package, Param, Part, Pattern, Place, Stmt, StmtKind, TraitDef}
 use @/tree/{Type, TypeBody, TypeDef, Used}
@@ -607,6 +609,9 @@ class ContractParts {
     kind: ContractKind,
     var fns: List<Named>,
     var methods: List<Named>,
+    /// Its records and enums, those further down too.
+    plain: List<Str>,
+    var carried: List<Carried>,
     var types: List<Named>,
     var waits: List<Str>,
 }
@@ -641,7 +646,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
     }
     self.note_doc(name, at, start)
     self.expect(.LBrace)?
-    let holds = ContractParts { owner: name, kind, fns: [], methods: [], types: [], waits: [] }
+    let holds = ContractParts { owner: name, kind, fns: [], methods: [], plain: self.plain_types(), carried: [], types: [], waits: [] }
     self.in_contract = true
     var stmts: List<Stmt> = []
     while true {
@@ -662,6 +667,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         at, name, kind,
         fns: replace(holds.fns, []),
         methods: replace(holds.methods, []),
+        carried: replace(holds.carried, []),
         types: replace(holds.types, []),
         waits: replace(holds.waits, []),
     }
@@ -684,6 +690,27 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         all.push(stmt)
     }
     Ok(all)
+}
+
+/// The records and enums of the block whose first token is next.
+fn Parser.plain_types(self) -> List<Str> {
+    var names: List<Str> = []
+    var depth = 0
+    var at = self.at
+    while depth >= 0 && at < self.tokens.len() {
+        match self.tokens[at].tok {
+            .LBrace => { depth += 1 }
+            .RBrace => { depth -= 1 }
+            .Record | .Enum if depth == 0 && at + 1 < self.tokens.len() => {
+                if let .Name(name) = self.tokens[at + 1].tok {
+                    names.push(name)
+                }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    names
 }
 
 /// Note the `///` comment on `of`, which starts at `at`, the byte `start`.
@@ -735,8 +762,13 @@ fn Parser.contract_item(self, contract: ContractParts) -> Result<StmtKind, Synta
             if !is_interface {
                 return Err(self.wrong("whether a function here can wait follows from its code: write fn, without async (only an interface block, which has no code, says it)"))
             }
+            let at = self.pos()
             self.at += 1
+            let carried = contract.carried.len()
             let def = self.contract_fn(contract)?
+            if contract.carried.len() > carried {
+                return Err(wrong_at(at, "whether {contract.carried[carried].name.name} can wait follows from its code: write fn, without async"))
+            }
             if let Some(full) = def.name {
                 contract.waits.push(full)
             }
@@ -785,10 +817,21 @@ fn Parser.contract_fn(self, contract: ContractParts) -> Result<Function, SyntaxE
     let name = full.byte_slice(start: of.byte_len() + 1, end: full.byte_len())
     let is_method = def.receiver != None
     let shown = if is_method { full } else { name }
-    if (if is_method { contract.methods } else { contract.fns }).iter().any(fn(f) { f.name == shown }) {
+    let known = (if is_method { contract.methods } else { contract.fns }).iter().any(fn(f) { f.name == shown })
+    if known || contract.carried.iter().any(fn(c) { c.name.name == shown }) {
         return Err(wrong_at(def.at, "{owner} has two functions named {shown}"))
     }
     let named = Named { at: def.at, name: shown }
+    if is_method && contract.plain.contains(of) {
+        self.note_doc(full, def.at, def.start)
+        if !self.is(.LBrace) {
+            return Err(wrong_at(def.at, "{full} has no body: {of} is no resource, so its functions run in whoever calls them, and their code is part of the contract"))
+        }
+        let whole = self.with_body(def)?
+        let source = self.source.byte_slice(start: int(def.start), end: int(self.end()))
+        contract.carried.push(Carried { name: named, source: unindented(source, int(def.at.col) - 1) })
+        return Ok(whole)
+    }
     if is_method { contract.methods.push(named) } else { contract.fns.push(named) }
     self.note_doc(full, def.at, def.start)
     let has_body = self.is(.LBrace)
@@ -805,6 +848,19 @@ fn Parser.contract_fn(self, contract: ContractParts) -> Result<Function, SyntaxE
         return Err(wrong_at(def.at, "{full} is not the contract's: a {of} drops when its handle goes, and whoever serves it says what that does"))
     }
     Ok(def.standing_in(owner).calling_itself(of, name))
+}
+
+/// `code`, which starts after `indent` spaces, with as many taken off its
+/// other lines.
+fn unindented(code: Str, indent: Int) -> Str {
+    let lines = code.lines().iter().map(fn(line) {
+        var start = 0
+        while start < indent && start < line.byte_len() && line.byte_at(start) == ' ' {
+            start += 1
+        }
+        line.byte_slice(start, end: line.byte_len())
+    })
+    lines.to_list().join("\n")
 }
 
 /// The function with a body that is never run, for the checker to read its

@@ -13,6 +13,15 @@
 //!     fn Box.add(self, item: Item) -> Result<Nil, Str>
 //! }
 //!
+//! /// Code can go with a record or an enum, in either kind of block that
+//! /// defines one: it runs in the component that calls it.
+//! interface Pages {
+//!     record Page { title: Str, text: Str }
+//!     fn Page.lines(self) -> List<Str> { self.text.lines() }
+//!
+//!     fn get(name: Str) -> Page
+//! }
+//!
 //! /// A contract the file defines and serves: its types and its code.
 //! provide Todos {
 //!     /// One thing to do.
@@ -53,6 +62,13 @@
 //! a resource's own `drop` is not the contract's. A signature in an
 //! `interface` gets a body that is never run, so the checker reads its
 //! types, and a resource there gets no fields: whoever serves it has them.
+//!
+//! WIT gives records and enums no functions, so those of a contract's are
+//! no part of what crosses: the generated WIT has their Squire code, in the
+//! type's documentation ([`FUNCTIONS`]), and a Squire file that uses the
+//! contract gets it with the type. So they can use the types that theirs is
+//! made of, as WIT gives them back, and the prelude, and nothing else of the
+//! file ([`crate::module::check_carried`]).
 
 use crate::ast::{
     Args, At, Block, CaseName, Constant, Expr, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr,
@@ -107,11 +123,38 @@ pub struct Interface {
     /// constructor, a function with `self` a method, any other a static
     /// function, and a resource's `drop` its own, not the contract's.
     pub methods: Vec<(String, String, u32)>,
+    /// The functions of its records and enums, in the file's order.
+    pub code: Vec<Carried>,
     /// The types it defines, with their lines.
     pub types: Vec<(String, u32)>,
     /// The functions that a contract says are async: `Todos.add`.
     pub waits: Vec<String>,
     pub line: u32,
+}
+
+/// A function of a contract's record or enum, whose code goes to whoever
+/// uses the contract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Carried {
+    /// The type and the function's name: `Page`, `lines`.
+    pub ty: String,
+    pub name: String,
+    pub line: u32,
+    /// Its source, with its indentation taken off.
+    pub source: String,
+}
+
+/// The line, in the WIT documentation of a record or variant, after which
+/// all is the Squire code of its functions.
+pub const FUNCTIONS: &str = "@functions";
+
+/// The Squire code of its functions in `docs`, a WIT type's.
+pub fn functions_in(docs: &str) -> Option<&str> {
+    let (_, code) = docs
+        .strip_prefix(FUNCTIONS)
+        .map(|code| ("", code))
+        .or_else(|| docs.split_once(&format!("\n{FUNCTIONS}\n")))?;
+    Some(code)
 }
 
 impl Interface {
@@ -403,6 +446,33 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The code of the functions of the record or enum `ty`, as more of its
+    /// documentation.
+    fn functions(&self, out: &mut String, ty: &str, indent: &str) {
+        let blocks = self.exports.interfaces.iter();
+        let mut code = blocks.flat_map(|b| &b.code).filter(|c| c.ty == ty).peekable();
+        if code.peek().is_none() {
+            return;
+        }
+        if self.exports.docs.contains_key(ty) {
+            _ = writeln!(out, "{indent}///");
+        }
+        _ = writeln!(out, "{indent}/// {FUNCTIONS}");
+        for (i, one) in code.enumerate() {
+            let docs = self.exports.docs.get(&format!("{ty}.{}", one.name));
+            let docs = docs.into_iter().flat_map(|d| d.lines());
+            let docs = docs.map(|line| format!("// {line}").trim_end().to_string());
+            let blank = (i > 0).then(String::new);
+            for line in blank
+                .into_iter()
+                .chain(docs)
+                .chain(one.source.lines().map(String::from))
+            {
+                _ = writeln!(out, "{}", format!("{indent}/// {line}").trim_end());
+            }
+        }
+    }
+
     /// The `fields` of `of` (a record, or a case with named fields) in WIT.
     fn fields(
         &self,
@@ -440,6 +510,7 @@ impl<'a> Contract<'a> {
             ));
         }
         self.doc(out, name, indent);
+        self.functions(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
         // The records of an enum's cases with named fields, after it.
@@ -827,14 +898,9 @@ pub fn wit(
                     .is_some();
             if !ours {
                 return Err(format!(
-                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own {} (a WIT resource)",
+                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own types",
                     if iface.served() { "provide" } else { "interface" },
                     iface.name,
-                    if iface.served() {
-                        "classes or resources"
-                    } else {
-                        "resources"
-                    },
                 ));
             }
         }

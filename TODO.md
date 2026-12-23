@@ -79,6 +79,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
+- Let the functions of a contract's records use more than the contract's types and the prelude, such as a library or the contract's own functions.
+- Let a contract's classes and resources give their callers functions that run in the caller, as its records can.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 - Hold the prelude to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
@@ -96,6 +98,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- HTTP: turn a response's JSON into a record of the app's own, `response.json()`. It needs a JSON library that can fill in records.
+- HTTP: read the rest of a streamed body in one call, as Bytes or text, up to a limit.
 - Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.

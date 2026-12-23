@@ -176,6 +176,18 @@ interface http {
   /// What a server answered. The reason and the headers are printable
   /// ASCII, whatever the server sent, and the headers' names are in lower
   /// case.
+  ///
+  /// @functions
+  /// // The body as text: an error if it was cut, or is not UTF-8.
+  /// fn Response.text(self) -> Result<Str, Str> {
+  ///     if self.truncated {
+  ///         return Err("the body is too long: only its first {self.body.len()} bytes came")
+  ///     }
+  ///     match self.body.utf8() {
+  ///         Some(text) => Ok(text),
+  ///         None => Err("the body is not text in UTF-8"),
+  ///     }
+  /// }
   record response {
     status: u16,
     reason: string,

@@ -216,6 +216,13 @@ fn Writer.used(self, names: List<Used>) {
     }
 }
 
+fn Writer.all_named(self, list: List<Named>) {
+    self.count(list.len())
+    for one in list {
+        self.named(one)
+    }
+}
+
 fn Writer.contract(self, contract: Contract) {
     self.pos(contract.at)
     self.text(contract.name)
@@ -227,12 +234,14 @@ fn Writer.contract(self, contract: Contract) {
             self.interface_use(served)
         }
     }
-    for list in [contract.fns, contract.methods, contract.types] {
-        self.count(list.len())
-        for one in list {
-            self.named(one)
-        }
+    self.all_named(contract.fns)
+    self.all_named(contract.methods)
+    self.count(contract.carried.len())
+    for one in contract.carried {
+        self.named(one.name)
+        self.text(one.source)
     }
+    self.all_named(contract.types)
     self.names(contract.waits)
 }
 

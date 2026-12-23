@@ -12,7 +12,7 @@ use crate::ast::{
     Maker, Mutable, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod,
     TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::export::{Exports, Interface, Kind};
+use crate::export::{Carried, Exports, Interface, Kind};
 use crate::front::{self, Reader};
 use crate::layout::{self, Order};
 use crate::lexer::{Pos, SyntaxError};
@@ -263,6 +263,16 @@ impl Reader<'_> {
                     (of.to_string(), name.to_string(), line)
                 })
                 .collect(),
+            code: self.list(|p| {
+                let (full, line) = named(p);
+                let (ty, name) = full.split_once('.').expect("a type's function");
+                Carried {
+                    ty: ty.to_string(),
+                    name: name.to_string(),
+                    line,
+                    source: p.string(),
+                }
+            }),
             types: self.list(named),
             waits: self.list(Self::string),
         }
