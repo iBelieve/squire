@@ -136,6 +136,7 @@ impl Reader<'_> {
             2 => Callee::Method(self.text()),
             3 => Callee::Static(self.text()),
             4 => Callee::Trait(self.text()),
+            5 => Callee::Cases(self.text()),
             kind => panic!("the checker gave a callee of kind {kind}, which this compiler does not know"),
         };
         args.defaults = self.list(|p| (p.number() as usize, p.expr()));

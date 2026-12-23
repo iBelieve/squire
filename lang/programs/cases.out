@@ -15,3 +15,14 @@ None Some("a") Some("a") true
 ---
 true Sat sat sat sun
 [Sun]
+---
+[0, 0, 2, 1]
+[Edge, Newline, Word, Other] 4 [Only] 0
+0 Edge e true
+1 Newline n true
+2 Word w true
+3 Other o true
+[Other, Newline, Word, Other, Edge] [Edge, Newline, Word, Other]
+[1, 3]
+---
+2 1

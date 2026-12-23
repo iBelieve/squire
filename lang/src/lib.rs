@@ -37,6 +37,12 @@
 //! list a loop walks cannot change, whichever call the loop is in: one that
 //! awaits is best over a copy, `list(items)`.)
 //!
+//! The cases of an enum are numbered from 0, in the order it defines them.
+//! If they all hold nothing, `int(side)` is a case's number, and
+//! `Side.cases()` a list of them all. So a list with an item for each case
+//! is `Side.cases().iter().map(...).to_list()`, and `xs[int(side)]` is the
+//! item for one.
+//!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its
 //! contracts and serving them in Squire ([`export`]), is a component of

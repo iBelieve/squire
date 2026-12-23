@@ -3,13 +3,12 @@ use @/args/argument
 use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/Checker
-use @/known/Slot
+use @/known/{Slot, TraitMethod, TypeInfo}
 use @/notes/{Filled, Note}
 use @/places/Place
 use @/scope/BUILT_IN_TYPES
 use @/tree/{Arg, Expr}
 use @/types/{INT, Ty, option}
-use @/known/TraitMethod
 use @/own/collection
 
 /// The methods of Map and Set that change them, so that need one that may change.
@@ -65,12 +64,26 @@ fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) ->
     match self.known.globals.get(f) {
         Some(global) if global.is_static => {}
         Some(_) => return Err("{f} is a method: call it on a {of}, like x.{name}()"),
+        None if name == "cases" && self.known.types.get(of) is Some(TypeInfo { body: .Enum(_), .. }) => return self.cases_call(note, of, args),
         None => return Err("{of} has no static function {name}: fn {of}.{name}(...) defines one"),
     }
     let (called, all) = self.called_global(note, f, args)?
     let ret = self.call(called, all)?
     note.callee = Some(.Static(f))
     Ok(ret)
+}
+
+/// `Side.cases()`: every case of an enum, in the order of their numbers.
+fn Checker.cases_call(self, note: Note, of: Str, args: List<Arg>) -> Result<Ty, Str> {
+    if args.len() > 0 {
+        return Err("{of}.cases takes 0 arguments, not {args.len()}")
+    }
+    let ty = Ty.Named { name: of, args: [] }
+    if !self.known.is_plain_enum(ty) {
+        return Err("{of}.cases() lists the cases of an enum that all hold nothing, and some of {of}'s hold values")
+    }
+    note.callee = Some(.Cases(of))
+    Ok(.List(ty))
 }
 
 /// The global function `f`, for a call of it with `args`, and all its arguments.

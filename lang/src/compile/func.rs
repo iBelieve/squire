@@ -1922,6 +1922,10 @@ impl FnGen {
                         let method: Rc<str> = format!("{key}.{name}").into();
                         self.call_global(c, e, &method, Some(receiver), &args.all())?;
                     }
+                    Callee::Cases(_) => {
+                        let ty = self.ty(e);
+                        self.cases(c, &ty)?;
+                    }
                     Callee::Builtin => {
                         let mut all: Vec<&At<Expr>> = vec![receiver];
                         all.extend(&args.given);
@@ -2476,6 +2480,30 @@ impl FnGen {
             }
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
+        Ok(())
+    }
+
+    /// A new list, of the type `ty`, of all the cases of the enum it holds,
+    /// none of which holds a value.
+    fn cases(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        let (Ty::List(item), Lowered::List { list, array }) = (ty, c.lower(ty)) else {
+            return Err(format!("{ty} is not a list"));
+        };
+        let Lowered::Enum { cases, .. } = c.lower(item) else {
+            return Err(format!("{item} is not an enum"));
+        };
+        self.emit(I::I32Const(cases.len() as i32));
+        for (name, _) in cases.iter() {
+            self.case(c, name, item, None)?;
+            self.stored(item);
+        }
+        self.emit(I::ArrayNewFixed {
+            array_type_index: array,
+            array_size: cases.len() as u32,
+        });
+        // No loop is walking it yet.
+        self.emit(I::I32Const(0));
+        self.emit(I::StructNew(list));
         Ok(())
     }
 

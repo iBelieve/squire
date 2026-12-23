@@ -232,10 +232,10 @@ fn to_list_of(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
 fn to_int(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     arity(args, 1)?
     let known = checker.resolve(args[0])
-    if checker.unknowns.is_integer(known) || checker.unknowns.is_char(known) || known is .Float | .Str {
+    if checker.unknowns.is_integer(known) || checker.unknowns.is_char(known) || known is .Float | .Str || checker.known.is_plain_enum(known) {
         return Ok(INT)
     }
-    Err("takes an integer, Float, Char or Str, not {checker.shown(known)}")
+    Err("takes an integer, Float, Char, Str or an enum whose cases all hold nothing, not {checker.shown(known)}")
 }
 
 fn to_float(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
@@ -446,7 +446,7 @@ test "built-in functions of lists and Bytes" {
 
 test "built-in functions of numbers" {
     assert_eq((given("int", [.Char]), given("int", [.Str]), given("float", [INT])), ("Int", "Int", "Float"))
-    assert_eq(given("int", [.Bool]), "takes an integer, Float, Char or Str, not Bool")
+    assert_eq(given("int", [.Bool]), "takes an integer, Float, Char, Str or an enum whose cases all hold nothing, not Bool")
     assert_eq(given("float", [.Bool]), "takes an integer or Str, not Bool")
     assert_eq((given("abs", [.Float]), given("abs", [.Str])), ("Float", "takes an integer or Float, not Str"))
     assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
