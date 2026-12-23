@@ -1197,11 +1197,16 @@ pub struct Param {
     pub changes: bool,
 }
 
+/// Whether a function's type is written `sync fn(...)`: one that cannot
+/// suspend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsSync(pub bool);
+
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Named(Rc<str>, Vec<TypeExpr>),
-    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
+    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
 }

@@ -8,7 +8,7 @@ use @/literals/UnknownResult
 use @/own/{collection, moved_error}
 use @/scope/{Local, own_name}
 use @/tree/{Arg, CaseName}
-use @/types/{Scheme, Ty}
+use @/types/{NEVER, Scheme, Ty}
 use @/own/UnsureUse
 
 /// The type of the variable `name`, for one use of it.
@@ -27,13 +27,24 @@ pub fn Checker.variable(self, name: Str) -> Result<Ty, Str> {
             // An Iter is used once: using it moves it.
             self.move_local(depth, name)
         }
-        return Ok(local.ty)
+        // One that cannot suspend also goes where one that can does.
+        return Ok(match self.resolve(local.ty) {
+            .Fn { params, ret, eff } if eff == NEVER => self.unknowns.fresh_fn(params, ret),
+            _ => local.ty,
+        })
     }
     if let Some(scheme) = self.scheme_of(name) {
         self.can_be_called(name)?
         return Ok(self.instantiate(scheme, name))
     }
     Err(self.not_a_value(name))
+}
+
+/// The type of the variable `name` as a place that code changes: its own, which a
+/// new value has to fit. `variable` can give a copy, for what is read there.
+pub fn Checker.variable_place(self, name: Str) -> Result<Ty, Str> {
+    let read = self.variable(name)?
+    Ok(match self.scheme_of(name) { Some(scheme) if scheme.params.len() == 0 => scheme.ty, _ => read })
 }
 
 /// How many scopes are around the function being checked.
