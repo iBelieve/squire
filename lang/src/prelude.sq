@@ -43,6 +43,21 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// A copy in the order of what key gives for each item, like
+// people.sort_by(fn(p) { (p.city, p.age) }). Items with equal keys keep
+// their order.
+fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
+    var places = []
+    for x in self {
+        places.push((await key(x), places.len()))
+    }
+    var out = []
+    for (_, i) in places.sort() {
+        out.push(self[i])
+    }
+    out
+}
+
 // The first item, or None if there are none.
 fn List<T>.first(self) -> Option<T> {
     self.get(0)

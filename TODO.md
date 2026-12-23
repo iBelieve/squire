@@ -64,7 +64,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give Option and Result the usual methods, such as `map` and `ok_or`.
 - Give Bytes `insert`. Only lists have it.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
@@ -73,7 +73,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
-- Order tuples and records with `<`, and sort by them.
+- Order Bools, enums (Options too) and lists with `<`, and sort by them, so that a key can be `(is_file, name)`.
+- Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.

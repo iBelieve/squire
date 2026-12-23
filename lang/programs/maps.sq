@@ -201,3 +201,39 @@ fn largest<T: Ord>(xs: List<T>) -> T {
 }
 print(largest([1, 5, 3]), largest(["b", "a"]), largest(['x', 'z', 'y']), largest([1.5, 0.5]))
 print(['c', 'a', 'b'].sort(), min('a', 'b'), max('a', 'b'))
+---
+// Tuples and records: by the first part or field that differs.
+record Place { line: Int, column: U32 }
+record Range2<T> { low: T, high: T }
+record Error { at: Place, text: Str }
+fn orders<T: Ord>(a: T, b: T) -> Str symmetric(a, b) {
+    "{tests(a, b)} {min(a, b)} {max(a, b)} {[b, a, b].sort()}"
+}
+fn tests<T: Ord>(a: T, b: T) -> Str symmetric(a, b) {
+    "{a < b} {a <= b} {a > b} {a >= b}"
+}
+let errors = [
+    Error { at: Place { line: 3, column: 1 }, text: "c" },
+    Error { at: Place { line: 1, column: 9 }, text: "b" },
+    Error { at: Place { line: 1, column: 10 }, text: "a" },
+    Error { at: Place { line: 1, column: 9 }, text: "a" },
+]
+print(errors.sort())
+print(errors.sort_by(fn(e) { e.at }))
+print(errors.sort_by(fn(e) { (e.text, -e.at.line) }))
+print(errors.sort_by(fn(e) { e.text }).iter().map(fn(e) { e.at.line }).to_list())
+print((1, 2) < (1, 3), (1, "b") < (1, "a"), (2, 'a') > (1, 'b'), (1, 2) <= (1, 2), (1, 2) >= (1, 3))
+print(orders((1, "a"), (1, "b")), orders((2, 1), (1, 2)), orders((1, 'x'), (1, 'x')))
+print(orders(Range2 { low: u64(1), high: 18446744073709551615 }, Range2 { low: 1, high: 2 }))
+print(orders((s8(-1), u8(200)), (s8(1), u8(100))), orders(((1, 2), "x"), ((1, 1), "y")))
+let nan = 0.0 / 0.0
+print(tests((1.0, 1), (nan, 1)), tests((nan, 1), (1.0, 2)), tests((1, nan), (2, nan)), min((1.0, 1), (nan, 1)))
+print(orders((0.0, 2), (-0.0, 1)), [(0.0, 1), (-0.0, 2), (-1.5, 3)].sort(), [2.5, -0.0, 0.0].sort_by(fn(x) { x }))
+let none: List<(Int, Str)> = []
+print(none.sort(), [(1, 2)].sort(), none.sort_by(fn(x) { x.1 }))
+var many = []
+for i in 0..1000 {
+    many.push((i * 7919 % 31, i * 104729 % 1009, i))
+}
+let sorted = many.sort()
+print((1..1000).iter().all(fn(i) { sorted[i - 1] < sorted[i] }), many.sort_by(fn(x) { x.0 })[0..40])

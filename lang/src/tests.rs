@@ -2295,7 +2295,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -4045,7 +4045,12 @@ fn tuples_hold_several_values() {
             "(1, \"a\").2",
             "type error: a (Int, Str) has no part 2: its parts are .0 to .1",
         ),
-        ("(1, 2) < (1, 3)", "type error: cannot order (Int, Int)s with <"),
+        ("(1, 2) < (1, 3)", "true : Bool"),
+        ("(2, \"a\") < (1, \"b\")", "false : Bool"),
+        (
+            "(1, true) < (1, false)",
+            "type error: (Int, Bool) does not implement Ord: it holds a Bool, and only integers, Floats, Chars, Strs, and tuples and records of them have an order",
+        ),
         (
             "let (a, b) = (1, 2, 3)",
             "type error: a pattern of a tuple of 2 parts cannot match a (Int, Int, Int)",
@@ -5702,7 +5707,9 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
             "fn biggest<T: Ord>(xs: List<T>) -> T { xs.sort()[xs.len() - 1] }",
             "biggest([[1], [2]])"
         ]),
-        ["type error: List<Int> does not implement Ord: only integers, Floats, Chars and Strs have an order"]
+        [
+            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"
+        ]
     );
     // Nobody gives them by hand, or takes their names.
     assert_eq!(
@@ -5747,6 +5754,57 @@ fn a_key_type_stays_one_while_code_needs_it() {
         ]),
         ["type error: line 1: Inner would change, but count uses it: redefine it too, in the same input"]
     );
+}
+
+#[test]
+fn records_and_tuples_have_the_order_of_what_they_hold() {
+    let error = |input: &str| {
+        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { A, B }";
+        eval(&[id, input]).pop().unwrap_or_default()
+    };
+    let only = "only integers, Floats, Chars, Strs, and tuples and records of them have an order";
+    for (input, want) in [
+        (
+            "fn f(a: (Int, Seat)) -> Bool { a < a }",
+            format!("type error: (Int, Seat) does not implement Ord: it holds a Seat, and {only}"),
+        ),
+        (
+            "[(1, Kind.A)].sort()",
+            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {only}"),
+        ),
+        (
+            "min(Some(1), None)",
+            format!("type error: min: Option<Int> does not implement Ord: {only}"),
+        ),
+        (
+            "[1, 2].sort_by(fn(n) { [n] })",
+            format!("type error: List<Int> does not implement Ord: {only}"),
+        ),
+        (
+            "fn f<T>(a: (T, Int)) -> Bool { a < a }",
+            "type error: T does not implement Ord: require it, like <T: Ord>".into(),
+        ),
+        // What the tuple holds is known only after the comparison.
+        (
+            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(Some(1), None) }",
+            format!(
+                "type error: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and {only}"
+            ),
+        ),
+        // As Eq for what a record holds.
+        (
+            "fn f<T: Ord>(a: (T, Id)) -> Bool { a == a && a <= a }",
+            "f : fn<T: Ord>((T, Id)) -> Bool".into(),
+        ),
+    ] {
+        assert_eq!(error(input), want, "{input}");
+    }
+    // Code that orders Ids must still check when Id changes.
+    let user = "fn last(ids: List<Id>) -> Id { ids.sort()[ids.len() - 1] }";
+    let changes = "type error: Id would change, but last uses it: redefine it too, in the same input";
+    for change in ["record Id { n: Bool }", "class Id { n: Int }", "enum Id { A }"] {
+        assert_eq!(eval(&["record Id { n: Int }", user, change]), [changes]);
+    }
 }
 
 #[test]

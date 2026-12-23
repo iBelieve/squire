@@ -12,7 +12,7 @@ use crate::ast::{
 };
 use crate::builtins;
 use crate::types::Width;
-use crate::value::{Closure, Held, IterCall, Object, Record, Value, equal};
+use crate::value::{Closure, Floats, Held, IterCall, Object, Record, Value, compare, equal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -2410,7 +2410,7 @@ impl Interp {
     }
 
     pub fn binary(&self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
-        use Value::{Char, Float, Str};
+        use Value::{Float, Str};
         if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
             && !matches!(op, BinOp::Eq | BinOp::Ne)
         {
@@ -2453,15 +2453,9 @@ impl Interp {
                 Value::list(items)
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
-                let ordering = match (&l, &r) {
-                    (Float(a), Float(b)) => a.partial_cmp(b),
-                    (Char(a), Char(b)) => a.partial_cmp(b),
-                    (Str(a), Str(b)) => {
-                        self.charge(a.len().min(b.len()))?;
-                        a.partial_cmp(b)
-                    }
-                    _ => return self.fail(format!("cannot order these with {op}")),
-                };
+                let mut work = 0;
+                let ordering = compare(&l, &r, Floats::Numbers, &mut work);
+                self.charge(work)?;
                 Value::Bool(match ordering {
                     None => false,
                     Some(o) => match op {
