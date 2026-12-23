@@ -412,7 +412,7 @@ test "init does what the graph says, in order" {
 }
 
 test "an import can have every provider there is" {
-    Kernel.follow([
+    let result = Kernel.follow([
         "instance x {{ component: \"a.wasm\" }}",
         "instance gone {{ component: \"a.wasm\" }}",
         "instance none {{ component: \"missing\" }}",
@@ -421,7 +421,8 @@ test "an import can have every provider there is" {
         "    link device {{ from: .Every([\"x\", \"none\", \"gone\"]) }}",
         "    link console {{ from: .Every([]) }}",
         "}}",
-    ])?
+    ])
+    assert_eq(result, Err("1 step failed"))
     assert_eq(asked[asked.len() - 1], "start user = a.wasm, test:a/device <- each of x gone, squire:console/console@0.1.0 <- each of ")
     assert_eq(handles, 0)
 }

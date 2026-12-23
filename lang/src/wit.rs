@@ -530,7 +530,9 @@ fn file_world(
         let Some(name) = iface.name.as_deref().map(type_name) else {
             continue;
         };
+        // (One with every provider only brings its types.)
         if !plain.contains_key(id)
+            && !found.iter().any(|f| f.0.every && f.4 == *id)
             && !iface.functions.is_empty()
             && let Some(line) = types.get(&name)
         {

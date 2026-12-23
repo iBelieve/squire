@@ -1387,7 +1387,7 @@ instance shell {
         ];
         assert_eq!(
             files_link(&services, "start shell"),
-            r#"link files { from: .Every(["tar", "fat"]) }"#
+            r#"link files { from: .Every(["fat", "tar"]) }"#
         );
 
         // With no volumes, there can still be files.

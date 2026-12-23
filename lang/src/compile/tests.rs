@@ -3061,12 +3061,18 @@ fn a_package_file_is_checked() {
 #[test]
 fn every_provider_can_have_any_result() {
     let (resolve, packages) = world_wit();
-    let source = "use every test:abi/Shelf\nuse every test:abi/Books\n\
-        fn run(_args: List<Str>) -> Result<Nil, Str> {\n    \
-        for shelf in Shelf.providers() {\n        \
-        assert(shelf.check() is Ok(_))\n        assert(shelf.size() is Ok(_))\n        \
-        shelf.clear()?\n        assert(shelf.first().pages > 0)\n    }\n    \
-        assert(Books.providers().len() > 0)\n    Ok(nil)\n}\n";
+    let source = r#"use every test:abi/Shelf
+use every test:abi/Books
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    for shelf in Shelf.providers() {
+        let is_ok = shelf.check() is Ok(_) && shelf.size() is Ok(_)
+        shelf.clear()?
+        print("{is_ok} {shelf.first().pages} {Books.providers().len()}")
+    }
+    Ok(nil)
+}
+"#;
     let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
     crate::module::Module::check(&desc).unwrap();
 }
