@@ -1021,7 +1021,9 @@ impl<'a> Trier<'a> {
             let (call, other) = (self.code(property, args), self.code(property, &swapped));
             let message = match self.call(property, &swapped) {
                 Did::Gave(second) => {
-                    if !property.compares || equal(&first, &second, &mut 0).unwrap_or(true) {
+                    // Results that hold objects are not compared at all.
+                    let no_objects = &mut |_: &_, _: &_, _| Ok::<_, ()>(true);
+                    if !property.compares || equal(&first, &second, &mut 0, no_objects).unwrap_or(true) {
                         continue;
                     }
                     format!("{call} is {}, and {other} is {}", first.repr(), second.repr())

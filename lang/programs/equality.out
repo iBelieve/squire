@@ -1,0 +1,21 @@
+== true false true true
+!= false true false false
+=== false false true true
+!== true true false false
+.eq true false
+record true false false
+enum true false true false false
+list true false false
+tuple true false
+option true false false
+map true false
+contains true false
+generic 2 2 2
+cell true false true true false
+cell === true false
+changed true false
+words true false
+chain true false
+ring true true true
+place Some(1) None 1
+levels true true true

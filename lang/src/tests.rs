@@ -2324,7 +2324,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2355,13 +2355,13 @@ fn classes() {
         eval(&[counter, new, bump, "let c = Counter(\"b\")", "c.bump()", "c"]),
         ["Counter { name: \"b\", count: 1 } : Counter"]
     );
-    // Objects are equal only to themselves.
+    // An object has an identity.
     assert_eq!(
         eval(&[
             counter,
             new,
             "let c = Counter.new(\"a\")",
-            "[c == c, c == Counter.new(\"a\")]"
+            "[c === c, c === Counter.new(\"a\")]"
         ]),
         ["[true, false] : List<Bool>"]
     );
@@ -6155,7 +6155,7 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     );
     assert_eq!(
         error("fn f(_s: Set<Cell>) {}"),
-        "type error: Cell does not implement Hash: an object of a class is equal only to itself, so it cannot be a key: use a field that names it, like an id"
+        "type error: Cell does not implement Hash: an object of a class can change, so it cannot be a key: use a field that names it, like an id"
     );
     assert_eq!(
         error("[fn(x: Int) { x }] == []"),
@@ -6200,7 +6200,11 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     // Nobody gives them by hand, or takes their names.
     assert_eq!(
         error("impl Eq for Spot {}"),
-        "type error: Eq is not implemented by hand: a type has it when everything it holds does"
+        "type error: impl Eq is only for a class: any other type has Eq when everything it holds does"
+    );
+    assert_eq!(
+        error("impl Hash for Cell {}"),
+        "type error: Hash is not implemented by hand: a type has it when everything it holds does"
     );
     assert_eq!(
         error("trait Hash {}"),
@@ -6822,4 +6826,184 @@ fn iters_of_resources_give_their_items() {
         err("fn end(own _f: File) {}\nfor f in files() { end(f); print(f.n) }"),
         ["type error: line 5: f was moved on line 5, so it cannot be used after that"]
     );
+}
+
+#[test]
+fn a_class_says_when_two_are_equal() {
+    const NAME: &str = "class Name { text: Str, var uses: Int }\nlet a = Name { text: \"a\", uses: 0 }\nlet b = Name { text: \"a\", uses: 1 }";
+    const EQ: &str = "impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }";
+    let last = |inputs: &[&str]| eval(inputs).pop().expect("a line");
+    // Without an impl neither it nor what holds it can be compared.
+    let hint = "a class says when two are equal, with impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }, and === asks whether they are the same object";
+    assert_eq!(
+        last(&[NAME, "a == b"]),
+        format!("type error: Name does not implement Eq: {hint}")
+    );
+    assert_eq!(
+        last(&[NAME, "record Typed { name: Name }", "[Typed { name: a }] != []"]),
+        format!("type error: List<Typed> does not implement Eq: it holds a Name, and {hint}")
+    );
+    assert_eq!(
+        last(&[NAME, "[a].contains(b)"]),
+        format!("type error: Name does not implement Eq: {hint}")
+    );
+    assert_eq!(
+        last(&[NAME, EQ, "([a].contains(b), a === b)"]),
+        "(true, false) : (Bool, Bool)"
+    );
+    // What a class asks of its type parameters.
+    const CELL: &str = "class Cell<T> { value: T }\nfn cell<T>(value: T) -> Cell<T> { Cell { value } }";
+    assert_eq!(
+        last(&[CELL, "cell(1) == cell(1)"]),
+        "type error: Cell<Int> does not implement Eq: a class says when two are equal, with impl<T: Eq> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { ... } }, and === asks whether they are the same object"
+    );
+    const CELL_EQ: &str =
+        "impl<T: Eq> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { self.value == other.value } }";
+    assert_eq!(last(&[CELL, CELL_EQ, "cell(1) == cell(1)"]), "true : Bool");
+    assert_eq!(
+        last(&[CELL, CELL_EQ, "cell(fn() { 1 }) == cell(fn() { 1 })"]),
+        "type error: Cell<fn() -> Int> does not implement Eq: it holds a fn() -> Int, and functions cannot be compared"
+    );
+    assert_eq!(
+        last(&[
+            CELL,
+            "trait Show { fn show(self) -> Str }",
+            "impl<T: Show> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { self.value.show() == other.value.show() } }",
+            "cell(1) == cell(1)"
+        ]),
+        "type error: Cell<Int> does not implement Eq: Int does not implement Show: impl Show for Int { ... } adds it (impl Eq for Cell<T> needs it)"
+    );
+    // Eq and another trait can need each other, through a type that holds itself.
+    assert_eq!(
+        last(&[
+            CELL,
+            "trait Show { fn show(self) -> Str }",
+            "impl<T: Eq> Show for List<T> { fn show(self) -> Str { \"{self.len()}\" } }",
+            "impl<T: Show> Eq for Cell<T> { fn eq(self, other: Cell<T>) -> Bool { self.value.show() == other.value.show() } }",
+            "record R { c: Cell<List<R>> }",
+            "R { c: cell([]) } == R { c: cell([]) }"
+        ]),
+        "true : Bool"
+    );
+    // A type that needs Eq of what it is made of, in any order.
+    assert_eq!(
+        last(&[
+            "class Pair<T: Eq> { a: T, b: T }\nrecord Two { pair: Pair<Id> }\nclass Id { n: Int }\nimpl Eq for Id { fn eq(self, other: Id) -> Bool { self.n == other.n } }",
+            "fn alike(two: Two) -> Bool { two.pair.a == two.pair.b }",
+            "alike(Two { pair: Pair { a: Id { n: 1 }, b: Id { n: 1 } } })"
+        ]),
+        "true : Bool"
+    );
+    // Not for what has it already, or cannot.
+    assert_eq!(
+        last(&["resource File { n: Int }\nimpl Eq for File { fn eq(self, _other: File) -> Bool { true } }"]),
+        "type error: line 2: File is a resource, and resources cannot be compared"
+    );
+    for of in ["Int", "Map<K, V>"] {
+        let generics = if of == "Int" { "" } else { "<K: Hash, V>" };
+        assert_eq!(
+            last(&[&format!(
+                "impl{generics} Eq for {of} {{ fn eq(self, _other: {of}) -> Bool {{ true }} }}"
+            )]),
+            "type error: impl Eq is only for a class: any other type has Eq when everything it holds does"
+        );
+    }
+    // It is an operator, not a method any type has.
+    assert!(
+        last(&["fn f<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a.eq(b) }"]).starts_with("type error: ")
+    );
+    assert_eq!(
+        last(&[
+            NAME,
+            "impl Eq for Name { fn eq(self, _other: Name) -> Int { 1 } }"
+        ]),
+        "type error: Name.eq should be fn(Name, Name) -> Bool, as trait Eq says, not fn(Name, Name) -> Int"
+    );
+}
+
+#[test]
+fn eq_only_looks_at_its_values() {
+    const NAME: &str = "class Name { text: Str, var uses: Int }";
+    let last = |inputs: &[&str]| eval(inputs).pop().expect("a line");
+    let says = "Name.eq says whether two values are equal, so it can only look at them, but it";
+    let eq = |body: &str| format!("impl Eq for Name {{ fn eq(self, other: Name) -> Bool {{ {body} }} }}");
+    assert_eq!(
+        last(&[NAME, &eq("print(1); self.text == other.text")]),
+        format!("type error: {says} prints")
+    );
+    assert_eq!(
+        last(&[NAME, &eq("self.uses += 1; self.text == other.text")]),
+        format!("type error: {says} changes self")
+    );
+    // Nor can what it calls do more later.
+    let inputs = [
+        NAME,
+        "fn key(text: Str) -> Str { text.trim() }",
+        &eq("key(self.text) == key(other.text)"),
+        "fn key(text: Str) -> Str { print(text); text.trim() }",
+        "Name { text: \"a \", uses: 0 } == Name { text: \"a\", uses: 1 }",
+    ];
+    assert_eq!(
+        last(&inputs[..4]),
+        format!("type error: {says} calls key, which prints")
+    );
+    // The key from before is still there.
+    assert_eq!(last(&inputs), "true : Bool");
+    let waits = last(&[NAME, &eq("await yield_now(); self.text == other.text")]);
+    assert!(waits.contains("cannot suspend"), "{waits}");
+}
+
+#[test]
+fn identity_is_only_for_classes() {
+    let asks = |op: &str, left: &str, ty: &str, instead: &str| {
+        let shown = eval(&[&format!("{left} {op} {left}")]).pop().expect("a line");
+        assert_eq!(
+            shown,
+            format!(
+                "type error: {op} asks whether two values are the same object of a class, and {ty} is not a class: write {instead}"
+            )
+        );
+    };
+    asks("===", "1", "Int", "==");
+    asks("!==", "\"a\"", "Str", "!=");
+    asks("===", "[1]", "List<Int>", "==");
+    asks("===", "Set.from([1].iter())", "Set<Int>", "==");
+    asks("===", "Some(StrBuilder())", "Option<StrBuilder>", "==");
+    assert_eq!(
+        eval(&["fn f<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a === b }"]),
+        [
+            "type error: === asks whether two values are the same object of a class, and T is not a class: write =="
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            "class A { n: Int }\nclass B { n: Int }",
+            "A { n: 1 } === B { n: 1 }"
+        ])
+        .pop(),
+        Some("type error: cannot use === on A and B".into())
+    );
+    assert_eq!(
+        eval(&["let b = StrBuilder()", "b === b"]).pop(),
+        Some("true : Bool".into())
+    );
+}
+
+/// Comparing objects that hold objects takes the interpreter's stack too.
+#[test]
+fn deep_comparisons_fit_the_stack() {
+    let stack = crate::STACK_SIZE * if cfg!(debug_assertions) { 8 } else { 1 };
+    let compare = || {
+        // In records within records, which take the stack between objects.
+        let node = "class Node { var next: Option<Holder> }\nrecord Holder { held: (((Option<Node>, Int), Int), Int) }\nimpl Eq for Node { fn eq(self, other: Node) -> Bool { self.next == other.next } }";
+        let ring = "fn ring() -> Node { let node = Node { next: None }; node.next = Some(Holder { held: (((Some(node), 1), 1), 1) }); node }";
+        let lines = eval(&[node, ring, "ring() == ring()"]);
+        let last = lines.last().expect("a line");
+        assert!(last.starts_with("error: nested too deeply"), "{last}");
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(compare)
+        .unwrap();
+    thread.join().unwrap();
 }

@@ -732,12 +732,18 @@ impl Entries {
 
     /// Whether both have the same keys with the same values, in any
     /// order (the prelude's `Map.same`).
-    fn same(&self, other: &Entries, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
+    fn same<E>(
+        &self,
+        other: &Entries,
+        depth: u32,
+        lists: u32,
+        comparing: &mut Comparing<E>,
+    ) -> Result<bool, Stopped<E>> {
         if self.numbers().count() != other.numbers().count() {
             return Ok(false);
         }
         for i in self.numbers() {
-            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, work)? else {
+            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, comparing)? else {
                 return Ok(false);
             };
             if !equal_at(
@@ -745,7 +751,7 @@ impl Entries {
                 &other.values.borrow()[j],
                 depth,
                 lists,
-                work,
+                comparing,
             )? {
                 return Ok(false);
             }
@@ -755,19 +761,19 @@ impl Entries {
 
     /// The number of the entry with the key `key`, whose hash is `hash`
     /// (the prelude's `Map.entry_of`).
-    fn find(
+    fn find<E>(
         &self,
         key: &Value,
         hash: i64,
         depth: u32,
         lists: u32,
-        work: &mut usize,
-    ) -> Result<Option<usize>, String> {
+        comparing: &mut Comparing<E>,
+    ) -> Result<Option<usize>, Stopped<E>> {
         let table = self.table.borrow();
         let mut at = hash as usize & (table.len() - 1);
         while let Value::Int(number @ 1..) = table[at] {
             let i = number as usize - 1;
-            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, work)? {
+            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
                 return Ok(Some(i));
             }
             at = (at + 1) & (table.len() - 1);
@@ -890,17 +896,48 @@ pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option
     }
 }
 
-/// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
-/// records, cases, Maps and Sets part by part, other objects only to
-/// themselves. `work` counts the values it looked at.
-pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
-    equal_at(a, b, 0, 0, work)
+/// How `equal` compares two different objects of a class that says when two
+/// are: with its `impl Eq`. It gets how deep in the values they are.
+pub type ByEq<'a, E> = dyn FnMut(&Rc<Object>, &Rc<Object>, u32) -> Result<bool, E> + 'a;
+
+/// Why two values could not be compared.
+#[derive(Debug, PartialEq)]
+pub enum Stopped<E> {
+    /// They are too big, or nested too deeply.
+    TooMuch(&'static str),
+    /// An `eq` failed.
+    Eq(E),
 }
 
-fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
-    *work += 1;
-    if *work > MAX_COMPARE {
-        return Err("these values are too big to compare".into());
+struct Comparing<'a, E> {
+    /// How many values it looked at.
+    work: &'a mut usize,
+    by_eq: &'a mut ByEq<'a, E>,
+}
+
+/// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
+/// records, cases, Maps and Sets part by part, other objects as `by_eq`
+/// says (one is always equal to itself). `work` counts the values it
+/// looked at.
+pub fn equal<'a, E>(
+    a: &Value,
+    b: &Value,
+    work: &'a mut usize,
+    by_eq: &'a mut ByEq<'a, E>,
+) -> Result<bool, Stopped<E>> {
+    equal_at(a, b, 0, 0, &mut Comparing { work, by_eq })
+}
+
+fn equal_at<E>(
+    a: &Value,
+    b: &Value,
+    depth: u32,
+    lists: u32,
+    comparing: &mut Comparing<E>,
+) -> Result<bool, Stopped<E>> {
+    *comparing.work += 1;
+    if *comparing.work > MAX_COMPARE {
+        return Err(Stopped::TooMuch("these values are too big to compare"));
     }
     Ok(match (a, b) {
         (Value::Nil, Value::Nil) => true,
@@ -912,7 +949,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             let (a, b) = (a.borrow(), b.borrow());
-            *work += a.len().min(b.len()) / 16;
+            *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
         (Value::Float(a), Value::Float(b)) => a == b,
@@ -925,14 +962,14 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             if lists > 16 {
-                return Err("lists nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("lists nested too deeply to compare"));
             }
             let (a, b) = (a.borrow(), b.borrow());
             if a.len() != b.len() {
                 return Ok(false);
             }
             for (a, b) in a.iter().zip(b.iter()) {
-                if !equal_at(a, b, depth + 1, lists + 1, work)? {
+                if !equal_at(a, b, depth + 1, lists + 1, comparing)? {
                     return Ok(false);
                 }
             }
@@ -944,22 +981,22 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             let (Some(a), Some(b)) = (Entries::of(a), Entries::of(b)) else {
-                return Ok(false);
+                return (comparing.by_eq)(a, b, depth).map_err(Stopped::Eq);
             };
             if lists > 16 || depth > MAX_RECORD_DEPTH {
-                return Err("maps nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("maps nested too deeply to compare"));
             }
-            a.same(&b, depth + 1, lists + 1, work)?
+            a.same(&b, depth + 1, lists + 1, comparing)?
         }
         (Value::Record(a), Value::Record(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
             if depth > MAX_RECORD_DEPTH {
-                return Err("records nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("records nested too deeply to compare"));
             }
             for ((_, a), (_, b)) in a.fields.iter().zip(b.fields.iter()) {
-                if !equal_at(a, b, depth + 1, lists, work)? {
+                if !equal_at(a, b, depth + 1, lists, comparing)? {
                     return Ok(false);
                 }
             }
@@ -970,10 +1007,10 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             if depth > MAX_RECORD_DEPTH {
-                return Err("tuples nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("tuples nested too deeply to compare"));
             }
             for (a, b) in a.parts.iter().zip(b.parts.iter()) {
-                if !equal_at(a, b, depth + 1, lists, work)? {
+                if !equal_at(a, b, depth + 1, lists, comparing)? {
                     return Ok(false);
                 }
             }
@@ -986,11 +1023,11 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
             match (x, y) {
                 (Some(x), Some(y)) => {
                     if depth > MAX_RECORD_DEPTH {
-                        return Err("values nested too deeply to compare".into());
+                        return Err(Stopped::TooMuch("values nested too deeply to compare"));
                     }
                     // Named fields are the case's own, no deeper than it.
                     let inner = if x.named { depth } else { depth + 1 };
-                    equal_at(x.value(), y.value(), inner, lists, work)?
+                    equal_at(x.value(), y.value(), inner, lists, comparing)?
                 }
                 _ => true,
             }
@@ -1002,6 +1039,11 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether two values without objects are equal.
+    fn same(a: &Value, b: &Value) -> Result<bool, Stopped<()>> {
+        equal(a, b, &mut 0, &mut |_, _, _| Err(()))
+    }
 
     #[test]
     fn values_print_as_source() {
@@ -1040,7 +1082,7 @@ mod tests {
             Value::tuple(vec![Value::str("a"), Value::Nil]),
         ]);
         assert_eq!(tuple.repr(), r#"(1, ("a", nil))"#);
-        assert_eq!(equal(&tuple, &tuple.clone(), &mut 0), Ok(true));
+        assert_eq!(same(&tuple, &tuple.clone()), Ok(true));
     }
 
     #[test]
@@ -1049,7 +1091,7 @@ mod tests {
         let Value::List(items) = &list else { unreachable!() };
         items.change().push(list.clone());
         assert!(list.repr().contains("[...]"));
-        assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
+        assert_eq!(same(&list, &list.clone()), Ok(true));
         // Break the cycle so the test does not leak.
         items.change().clear();
     }
@@ -1063,21 +1105,18 @@ mod tests {
 
     #[test]
     fn equality() {
-        assert_eq!(equal(&Value::Int(1), &Value::Float(1.0), &mut 0), Ok(true));
-        assert_eq!(equal(&Value::Int(1), &Value::str("1"), &mut 0), Ok(false));
+        assert_eq!(same(&Value::Int(1), &Value::Float(1.0)), Ok(true));
+        assert_eq!(same(&Value::Int(1), &Value::str("1")), Ok(false));
         let a = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
         let b = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
-        assert_eq!(equal(&a, &b, &mut 0), Ok(true));
+        assert_eq!(same(&a, &b), Ok(true));
         let byte = |n| Value::of_int(Width::U8, n).unwrap();
-        assert_eq!(equal(&byte(1), &byte(1), &mut 0), Ok(true));
-        assert_eq!(equal(&byte(1), &byte(2), &mut 0), Ok(false));
+        assert_eq!(same(&byte(1), &byte(1)), Ok(true));
+        assert_eq!(same(&byte(1), &byte(2)), Ok(false));
         assert_eq!(
-            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2]), &mut 0),
+            same(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2])),
             Ok(true)
         );
-        assert_eq!(
-            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1]), &mut 0),
-            Ok(false)
-        );
+        assert_eq!(same(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1])), Ok(false));
     }
 }
