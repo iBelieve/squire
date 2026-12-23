@@ -3442,6 +3442,11 @@ impl FnGen {
             return ints::binary(c, self, op, width, by);
         }
         match op {
+            Same => self.emit(I::RefEq),
+            NotSame => {
+                self.emit(I::RefEq);
+                self.emit(I::I32Eqz);
+            }
             Eq | Ne => {
                 self.equal(c, ty)?;
                 if op == Ne {

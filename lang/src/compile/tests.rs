@@ -559,7 +559,7 @@ let c = Counter.new("clicks")
 let d = c
 d.bump()
 d.count += 10
-print(c, c.count, d == c, c == Counter.new("clicks"))
+print(c, c.count, d === c, c === Counter.new("clicks"))
 let e = Counter("b")
 e.bump()
 print(e)
@@ -4662,6 +4662,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "Point { x: 1, y: 2 } 3 Point { x: 11, y: 4 } false Point { x: 4, y: 5 }",
             "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
             "hi! x  | q",
+            "true true false",
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",

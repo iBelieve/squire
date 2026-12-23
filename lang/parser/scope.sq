@@ -382,7 +382,8 @@ test "a name is one thing at a time" {
     assert_eq(wrong(checker.not_shadowing("x", is_fresh: true)), wrong(checker.define("x", .Nil, .Let)))
     assert_eq(wrong(checker.define("len", .Nil, .Let)), "len is built in: pick another name")
     assert_eq(wrong(checker.define("Str.byte_len", .Nil, .Fn)), "byte_len is a built-in method (s.byte_len()): Str cannot have one of its own, so pick another name")
-    assert_eq((checker.kind_of("x"), checker.slots_of("x"), checker.slots_of("top"), checker.slots_of("y")), (Some(.Let), None, None, None))
+    assert_eq(checker.kind_of("x"), Some(.Let))
+    assert(["x", "top", "y"].iter().all(fn(name) { checker.slots_of(name) is None }), "none is a function")
     assert_eq((checker.scheme_of("x"), checker.scheme_of("top"), checker.scheme_of("y")), (Some(mono(.Nil)), Some(mono(.Str)), None))
     assert_eq((checker.reads.contains("top"), checker.uses.len()), (true, 0))
 }

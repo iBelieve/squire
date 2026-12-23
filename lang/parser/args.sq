@@ -52,7 +52,7 @@ pub fn Checker.arrange(self, f: Str, slots: Option<List<Slot>>, args: List<Arg>)
     }
     // Then the call says how many it takes.
     let are_required = known.iter().all(fn(s) { s.default is None })
-    if are_required && named == None && args.len() != known.len() {
+    if are_required && named is None && args.len() != known.len() {
         return Ok([])
     }
     let call = self.at

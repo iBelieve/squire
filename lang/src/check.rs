@@ -16,7 +16,7 @@ use crate::ast::{
 use crate::front::{self, Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::Pos;
 use crate::package::AllFaked;
-use crate::purity::{Defs, Pass};
+use crate::purity::{Defs, Pass, Purity};
 use crate::rules;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty};
@@ -115,6 +115,10 @@ pub struct TypeInfo {
     /// Its definition, for `:show`.
     pub source: Rc<str>,
 }
+
+/// The method of an `impl Eq`, which says when two objects of a class are
+/// equal.
+pub const EQ: &str = "eq";
 
 /// The prelude's resource that is a WIT stream.
 pub(crate) const STREAM: &str = "Stream";
@@ -479,6 +483,7 @@ impl Checker {
             .expect("no reader has them any more")
             .add_code(&checked.block);
         let right = self.contracts_are_pure(&checked.block, changed);
+        let right = right.and_then(|()| self.eqs_are_pure(&checked.block));
         match right.and_then(|()| self.note_keepers(&checked.block)) {
             Ok(()) => Ok(checked),
             Err(problem) => {
@@ -490,6 +495,34 @@ impl Checker {
                 })
             }
         }
+    }
+
+    /// Fail if a class's `eq` is not pure, or one from before is not any
+    /// more, now that `program` is defined: `==` looks at its values, however
+    /// often it calls `eq` for that.
+    fn eqs_are_pure(&self, program: &Block) -> Result<(), Problem> {
+        for (_, class) in self.impls.keys().filter(|(of, _)| &**of == "Eq") {
+            let why = match Pass::new(self).function(&format!("{class}.{EQ}").into()) {
+                Purity::Pure => continue,
+                Purity::IfPassed => "calls a function that a value holds".into(),
+                Purity::Not(why) => why.to_string(),
+            };
+            let here = program.stmts.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::Impl(def) if &*def.trait_name == "Eq" && def.target == *class => {
+                    def.methods.first().map(|method| method.pos)
+                }
+                _ => None,
+            });
+            // The code of one from before is not this input's.
+            let last = program.stmts.last().map(|stmt| stmt.pos);
+            return Err(wrong(
+                here.or(last).unwrap_or_default(),
+                format!(
+                    "{class}.{EQ} says whether two values are equal, so it can only look at them, but it {why}"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Fail if a contract in `program` is not pure, or one from before is not

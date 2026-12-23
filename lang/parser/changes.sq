@@ -368,8 +368,8 @@ fn Checker.still_takes(self, input: Input, user: User, one: TypeParam) -> Result
 /// Whether values of the type are as those of the `old` one, and made in the same ways.
 fn TypeInfo.is_same(self, old: TypeInfo) -> Bool {
     let titles = fn(info: TypeInfo) { info.rules.iter().map(fn(rule) { rule.title }).to_list() }
-    let is_shaped = TypeInfo { defaults: [], rules: [], ..self } == TypeInfo { defaults: [], rules: [], ..old }
-    is_shaped && constants_text(self.defaults) == constants_text(old.defaults) && titles(self) == titles(old)
+    let shape = fn(info: TypeInfo) { (list(info.generics), list(info.bounds), info.body, info.is_class, info.is_resource, list(info.vars)) }
+    shape(self) == shape(old) && constants_text(self.defaults) == constants_text(old.defaults) && titles(self) == titles(old)
 }
 
 /// A type that changes takes the code that uses it along: its values, and the functions

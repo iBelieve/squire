@@ -225,7 +225,7 @@ fn Checker.is_drop_method(self, name: Str, def: Function) -> Result<Nil, Str> {
 /// Fail if a trait cannot have the name.
 fn Checker.names_a_new_trait(self, name: Str) -> Result<Nil, Str> {
     let short = own_name(name)
-    if BUILT_IN_TYPES.contains(short) || auto_named(short) is Some(_) || short == "Self" {
+    if BUILT_IN_TYPES.contains(short) || (auto_named(short) is Some(_) && !self.in_prelude) || short == "Self" {
         return Err(built_in(name))
     }
     if !starts_with_capital(name) {

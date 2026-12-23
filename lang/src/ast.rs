@@ -602,6 +602,9 @@ pub enum BinOp {
     /// signed integer.
     Shl,
     Shr,
+    /// `a === b`, `a !== b`: whether they are one object of a class.
+    Same,
+    NotSame,
 }
 
 impl Expr {
@@ -766,6 +769,8 @@ impl fmt::Display for BinOp {
             BinOp::Rem => "%",
             BinOp::Eq => "==",
             BinOp::Ne => "!=",
+            BinOp::Same => "===",
+            BinOp::NotSame => "!==",
             BinOp::Lt => "<",
             BinOp::Le => "<=",
             BinOp::Gt => ">",

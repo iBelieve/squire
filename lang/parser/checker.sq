@@ -388,7 +388,7 @@ pub fn Checker.user_now(self) -> User { if self.functions.len() == 0 { .Now } el
 pub fn Checker.require(self, ty: Ty, which: Auto) -> Result<Nil, Str> {
     let known = self.unknowns.settled(ty)
     if !known.has_vars() {
-        let _ = which.check(known, self.known, self.generics)?
+        let _ = which.check(known, self, self.generics)?
     }
     self.need(ty, which.name())
     Ok(nil)
@@ -427,7 +427,7 @@ pub fn Checker.satisfies(self, ty: Ty, trait_name: Str, generics: Generics) -> R
     let given = self.unknowns.settled(ty)
     let known = self.known.refined(given).unwrap_or(given)
     if let Some(which) = auto_named(trait_name) {
-        let looked = which.check(known, self.known, generics)?
+        let looked = which.check(known, self, generics)?
         return Ok(looked.iter().to_list())
     }
     let shown = known.shown(names: generics.names)

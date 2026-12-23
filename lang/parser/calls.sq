@@ -1,5 +1,6 @@
 // Calls: of functions, methods and what is built in.
 use @/args/argument
+use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/Checker
 use @/known/Slot
@@ -311,7 +312,11 @@ fn Checker.has_method(self, key: Str, name: Str) -> Result<Bool, Str> {
 fn Checker.method_of_param(self, param: Int, name: Str) -> Result<Option<(Str, TraitMethod)>, Str> {
     var found: List<(Str, TraitMethod)> = []
     for trait_name in self.generics.bounds.get(param).unwrap_or([]) {
+        // == uses Eq, which is no method that every type with it has.
         let Some(info) = self.known.traits.get(trait_name) else { continue }
+        if auto_named(trait_name) is Some(_) {
+            continue
+        }
         if let Some(method) = info.methods.iter().find(fn(m) { m.name == name }) {
             found.push((trait_name, method))
         }

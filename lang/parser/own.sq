@@ -267,7 +267,7 @@ pub fn Checker.owns_of(self, f: Str) -> List<Bool> {
 pub fn Checker.global_resource(self, expr: Expr) -> Option<Str> {
     let root = expr.place()?.root
     let global = self.known.globals.get(root)?
-    if self.local(root) == None && self.is_affine(global.scheme.ty) { Some(root) } else { None }
+    if self.local(root) is None && self.is_affine(global.scheme.ty) { Some(root) } else { None }
 }
 
 // Lists that can change.
@@ -404,7 +404,7 @@ fn item_of(ty: Ty) -> Option<Ty> {
     Some(map_types(ty)?.1)
 }
 
-fn Checker.is_class(self, name: Str) -> Bool { match self.known.types.get(name) { Some(info) => info.is_class, None => false } }
+pub fn Checker.is_class(self, name: Str) -> Bool { match self.known.types.get(name) { Some(info) => info.is_class, None => false } }
 
 /// Whether `field` is a `var` field of the class `name`.
 fn Checker.changes_field(self, name: Str, field: Str) -> Bool {

@@ -485,7 +485,7 @@ test "unknown arguments" {
 }
 
 test "how built-in functions are called" {
-    let of = fn(name: Str) { match builtin(name) { Some(b) => Some((b.arity_as_value(), b.item(), b.slots() != None)), None => None } }
+    let of = fn(name: Str) { match builtin(name) { Some(b) => Some((b.arity_as_value(), b.item(), b.slots() is Some(_))), None => None } }
     assert_eq(of("push"), Some((None, Some(1), false)))
     assert_eq(of("insert"), Some((None, Some(2), false)))
     assert_eq(of("slice"), Some((None, None, true)))

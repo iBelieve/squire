@@ -25,7 +25,7 @@ pub enum Outcome {
 pub struct Session {
     checker: Checker,
     pub(crate) interp: Interp,
-    /// The globals and types the prelude defined.
+    /// The globals, types and traits the prelude defined.
     prelude: BTreeSet<Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
     last_error: Option<(crate::diag::Kind, String)>,
@@ -47,6 +47,7 @@ impl Default for Session {
         );
         session.prelude = session.checker.globals().keys().cloned().collect();
         session.prelude.extend(session.checker.types().keys().cloned());
+        session.prelude.extend(session.checker.traits().keys().cloned());
         session
     }
 }
@@ -306,7 +307,12 @@ impl Session {
                             format!("{kind} {name}")
                         }),
                 );
-                lines.extend(self.checker.traits().keys().map(|name| format!("trait {name}")));
+                let traits = self.checker.traits().keys();
+                lines.extend(
+                    traits
+                        .filter(|name| !self.prelude.contains(*name))
+                        .map(|name| format!("trait {name}")),
+                );
                 lines.extend(self.checker.impls().map(|title| format!("impl {title}")));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());

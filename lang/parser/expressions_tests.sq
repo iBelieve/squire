@@ -4,7 +4,8 @@ use @/checks/{all_answer, all_follow}
 test "expressions" {
     all_answer([
         ("1 < 2 && !(2 == 3)", "Bool"),
-        ("test \"a\" {{ let _ = Some(1)? }}", "1:27: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Option<Int>"),
+        ("test \"a\" {{ let _ = Some(1)? }}", "1:27: ? in a test needs to say why it fails, which a None does not: write .ok_or(\"why\")? on this Option"),
+        ("test \"a\" {{ let _ = 1? }}", "1:21: ? in a test works on a Result whose Err is a Str, which fails the test with its message, not a Int"),
         ("-u8(1)", "1:1: cannot negate a U8: it has no sign"),
         ("'a' == \"a\"", "1:5: cannot use == on Char and Str"),
         ("[\"a\"].iter().map(u32).to_list()", "1:18: u32: the argument or a Char should be an integer, not Str"),
@@ -91,5 +92,25 @@ test "expressions, one input after another" {
             ("fn g() {{ f() }}", "g: fn()"),
             ("fn f(_a: E = .C {{ n: 2 }}, _b: R = R {{ x: 2 }}) {{}}", "1:1: f would change the names or defaults its calls rely on, but g uses it: redefine it too, in the same input"),
         ],
+    ])
+}
+
+test "== and === on objects" {
+    let cell = "class Cell<T> {{ value: T }}\nimpl<T: Eq> Eq for Cell<T> {{ fn eq(self, other: Cell<T>) -> Bool {{ self.value == other.value }} }}\n"
+    all_answer([
+        ("class C {{}}\nC {{}} == C {{}}", "2:6: C does not implement Eq: a class says when two are equal, with impl Eq for C {{ fn eq(self, other: C) -> Bool {{ ... }} }}, and === asks whether they are the same object"),
+        ("class C {{}}\n[C {{}}] == []", "2:8: List<C> does not implement Eq: it holds a C, and a class says when two are equal, with impl Eq for C {{ fn eq(self, other: C) -> Bool {{ ... }} }}, and === asks whether they are the same object"),
+        ("class C<A, B> {{ a: A, b: B }}\nC {{ a: 1, b: 2 }} == C {{ a: 1, b: 2 }}", "2:18: C<Int, Int> does not implement Eq: a class says when two are equal, with impl<A: Eq, B: Eq> Eq for C<A, B> {{ fn eq(self, other: C<A, B>) -> Bool {{ ... }} }}, and === asks whether they are the same object"),
+        ("{cell}Cell {{ value: 1 }} == Cell {{ value: 1 }}", "Bool"),
+        ("{cell}Cell {{ value: print }} == Cell {{ value: print }}", ""),
+        ("{cell}(Cell {{ value: 1 }}).eq(Cell {{ value: 1 }})", "Bool"),
+        ("class C {{}}\nC {{}} === C {{}}", "Bool"),
+        ("class C {{}}\nC {{}} !== C {{}}", "Bool"),
+        ("1 === 1", "1:3: === asks whether two values are the same object of a class, and Int is not a class: write =="),
+        ("[1] !== [1]", "1:5: !== asks whether two values are the same object of a class, and List<Int> is not a class: write !="),
+        ("fn f<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) {{ a === b }}", "1:53: === asks whether two values are the same object of a class, and T is not a class: write =="),
+        ("fn f<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) {{ a.eq(b) }}", "1:55: ?"),
+        ("class A {{}}\nclass B {{}}\nA {{}} === B {{}}", "3:6: cannot use === on A and B"),
+        ("resource R {{ x: Int }}\nfn f(a: R, b: R) -> Bool symmetric(a, b) {{ a === b }}", "2:46: resources cannot be compared (R)"),
     ])
 }

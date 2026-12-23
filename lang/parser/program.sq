@@ -389,7 +389,7 @@ fn Checker.args_have_traits(self, ty: Ty, holder: TypeInfo) -> Result<Nil, Str> 
             for (arg, traits) in args.iter().zip(info.bounds) {
                 for one in traits {
                     if let Some(which) = auto_named(one) {
-                        let _ = which.check(arg, self.known, Generics { names: holder.generics, bounds: holder.bounds })?
+                        let _ = which.check(arg, self, Generics { names: holder.generics, bounds: holder.bounds })?
                     }
                 }
             }

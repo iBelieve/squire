@@ -9,6 +9,7 @@ use @/program/Shown
 let PRELUDE = [
     "enum Option<T> {{ Some(T), None }}",
     "enum Result<T, E> {{ Ok(T), Err(E) }}",
+    "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
     "fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {{ assert(got == want, \"got {{[got]}}\") }}",
     "fn List<T: Eq>.contains(self, _item: T) -> Bool {{ todo() }}",
     "fn List<T>.first(self) -> Option<T> {{ todo() }}",

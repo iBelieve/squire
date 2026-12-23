@@ -39,7 +39,7 @@
 //          | "return" [expr] | "yield" expr | "break" | "continue"
 //          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 // expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
-// cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range | "is" pattern]
+// cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
 //                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
 // product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
@@ -1796,7 +1796,7 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
             return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
         }
         if let Some(last) = names.last() {
-            if at == 0 || params[at - 1].name != last || !same_type(params[at - 1].ty, params[at].ty) {
+            if at == 0 || params[at - 1].name != last || params[at - 1].ty != params[at].ty {
                 return Err(self.error("symmetric is for parameters of one type side by side, in order: {last} and {name} are not"))
             }
         }
@@ -1829,7 +1829,7 @@ fn Parser.claims(self, owner: Option<Str>, params: List<Param>) -> Result<Claims
         let asked = if ends { None } else { interfaces(condition) }
         if let Some(names) = asked {
             for asked_for in names {
-                if needs.iter().any(fn(n) { n.name.text == asked_for.name.text }) {
+                if needs.iter().any(fn(n) { n.name == asked_for.name }) {
                     return Err(wrong_at(asked_for.at, "requires names {asked_for.name.text} twice"))
                 }
                 needs.push(asked_for)
@@ -2118,6 +2118,8 @@ fn operator(tok: Tok) -> Option<Op> {
         .AndAnd => Some(.And),
         .Eq => Some(.Equal),
         .Ne => Some(.NotEqual),
+        .Same => Some(.Same),
+        .NotSame => Some(.NotSame),
         .Lt => Some(.Less),
         .Le => Some(.LessOrEqual),
         .Gt => Some(.Greater),
@@ -2148,7 +2150,7 @@ fn Op.level(self) -> Int {
     match self {
         .Or => 1,
         .And => 2,
-        .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
+        .Equal | .NotEqual | .Same | .NotSame | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
         .To => RANGES,
         .BitOr => 5,
         .BitXor => 6,

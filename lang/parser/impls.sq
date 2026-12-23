@@ -1,6 +1,6 @@
 // `impl Trait for Type`: the methods it gives the type, its own and the trait's
 // defaults.
-use @/auto_traits/{Generics, auto_named}
+use @/auto_traits/{Auto, Generics, auto_named}
 use @/checker/Checker
 use @/known/{Global, ImplInfo, TraitInfo, TraitMethod, TypeInfo}
 use @/scope/hides_built_in
@@ -41,6 +41,22 @@ pub fn Checker.impl_target(self, def: ImplDef) -> Result<Ty, Str> {
     Ok(.Named { name, args })
 }
 
+/// Fail unless an impl can give the type `target` the built-in trait `which`: only `Eq`, and
+/// only for a class.
+fn Checker.can_implement(self, which: Auto, target: Str) -> Result<Nil, Str> {
+    let name = which.name()
+    if which != .Eq {
+        let has = if which == .Ord { "only integers, Floats, Chars and Strs have an order" } else { "a type has it when everything it holds does" }
+        return Err("{name} is not implemented by hand: {has}")
+    }
+    match self.known.types.get(target) {
+        Some(info) if info.is_resource => Err("{target} is a resource, and resources cannot be compared"),
+        // The prelude's Map and Set are classes that count as values.
+        Some(info) if info.is_class && target != "Map" && target != "Set" => Ok(nil),
+        _ => Err("impl {name} is only for a class: any other type has {name} when everything it holds does"),
+    }
+}
+
 /// The trait of an impl.
 fn Checker.trait_of(self, name: Str) -> Result<TraitInfo, Str> {
     if let Some(info) = self.known.traits.get(name) {
@@ -48,9 +64,6 @@ fn Checker.trait_of(self, name: Str) -> Result<TraitInfo, Str> {
     }
     if self.known.types.contains_key(name) {
         return Err("{name} is a type, not a trait")
-    }
-    if auto_named(name) is Some(_) {
-        return Err("{name} is not implemented by hand: a type has it when everything it holds does")
     }
     Err("unknown trait {name}")
 }
@@ -92,6 +105,9 @@ fn Impl.scheme(self, scheme: Scheme) -> Scheme {
 /// from the trait's defaults. `names` are the block's other definitions.
 pub fn Checker.define_impl(self, def: ImplDef, names: Set<Str>) -> Result<Nil, Str> {
     let trait_name = def.trait_name.means
+    if let Some(which) = auto_named(trait_name) {
+        self.can_implement(which, target: def.target.means)?
+    }
     let info = self.trait_of(trait_name)?
     let target = self.impl_target(def)?
     let key = def.target.means

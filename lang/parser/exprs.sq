@@ -2,7 +2,7 @@
 use @/builtins/builtin
 use @/checker/Checker
 use @/lookup/Part
-use @/own/map_types
+use @/own/{collection, map_types}
 use @/tree/{Arg, Expr, ExprKind, Function, Name, Op, Param, Part as Piece, Stmt}
 use @/types/{INT, Ty}
 use @/generic/Instance
@@ -345,6 +345,8 @@ pub fn Op.shown(self) -> Str {
         .Rem => "%",
         .Equal => "==",
         .NotEqual => "!=",
+        .Same => "===",
+        .NotSame => "!==",
         .Less => "<",
         .LessOrEqual => "<=",
         .Greater => ">",
@@ -409,9 +411,33 @@ fn Checker.binary(self, _expr: Expr, op: Op, left: Expr, right: Expr) -> Result<
             self.require(l, .Eq)?
             Ok(.Bool)
         }
+        .Same | .NotSame => {
+            self.same(op, l, r)?
+            self.has_identity(op, l)?
+            Ok(.Bool)
+        }
         .Less | .LessOrEqual | .Greater | .GreaterOrEqual => self.ordered(op, l, r),
         _ => self.arithmetic(op, l, r),
     }
+}
+
+/// `===` and `!==` ask whether two values are one object, so `ty` must be a class.
+fn Checker.has_identity(self, op: Op, ty: Ty) -> Result<Nil, Str> {
+    let known = self.unknowns.concrete(ty)
+    if known is .Var(_) {
+        return Err("cannot tell the type of the operands: add a type")
+    }
+    let shown = self.shown(known)
+    if self.is_affine(known) {
+        return Err("resources cannot be compared ({shown})")
+    }
+    if let .Named { name, .. } = known {
+        if collection(known) is None && self.is_class(name) {
+            return Ok(nil)
+        }
+    }
+    let instead = if op == .Same { "==" } else { "!=" }
+    Err("{op.shown()} asks whether two values are the same object of a class, and {shown} is not a class: write {instead}")
 }
 
 fn Checker.ordered(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
@@ -499,6 +525,8 @@ fn Checker.try_at_top(self, ty: Ty) -> Result<Ty, Str> {
     match ty {
         .Named { name: "Result", args } if self.unify(args[1], .Str) => Ok(args[0]),
         .Var(_) => Err("cannot tell the type of this, for its ?: add a type"),
+        .Named { name: "Option", .. } if self.in_test =>
+            Err("? in a test needs to say why it fails, which a None does not: write .ok_or(\"why\")? on this Option"),
         _ => {
             let (place, fails) = if self.in_test { ("a test", "test") } else { ("the top-level code", "start") }
             Err("? in {place} works on a Result whose Err is a Str, which fails the {fails} with its message, not a {self.shown(ty)}")
