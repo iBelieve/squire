@@ -261,17 +261,17 @@ const one: Result<Int, Str> = Ok(1)
 print(await Some(1).map(slow), await one.map(slow))
 print(await Some(1).and_then(fn(n) { Some(await slow(n)) }), await one.and_then(fn(n) { Err("{await slow(n)}") }))
 ---
-// A function that calls one it is passed without await runs in one step, in
-// tasks too, and beside one that waits.
-fn twice(f: fn(Int) -> Int, n: Int) -> Int { f(f(n)) }
-fn sum_of(xs: Iter<Int>, f: fn(Int) -> Int) -> Int {
+// A `sync` function is called without await, in tasks too, and beside one
+// that may wait.
+fn twice(f: sync fn(Int) -> Int, n: Int) -> Int { f(f(n)) }
+fn sum_of(xs: Iter<Int>, f: sync fn(Int) -> Int) -> Int {
     var sum = 0
-    for x in xs {
+    for await x in xs {
         sum += f(x)
     }
     sum
 }
-fn mixed(name: Str, quick: fn(Int) -> Int, wait: fn(Int) -> Int) -> Int {
+fn mixed(name: Str, quick: sync fn(Int) -> Int, wait: fn(Int) -> Int) -> Int {
     var total = 0
     for i in 0..3 {
         total += twice(quick, i) + await wait(i)

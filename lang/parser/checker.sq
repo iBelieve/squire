@@ -7,7 +7,7 @@
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/changes/Input
-use @/effects/{LOOP_ITER, Never, Provisional, Solved, Why}
+use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
@@ -74,6 +74,9 @@ pub record Site {
     /// Which of the input's `await`s it is under, if any.
     under: Option<Int>,
 }
+
+/// What a loop over an Iter runs, as errors name it.
+pub let LOOP_ITER = "a loop's Iter"
 
 pub class Checker {
     var known: Known,
@@ -548,9 +551,7 @@ pub fn Checker.note_todo(self) -> Ty {
 }
 
 /// Once effects are solved: a call that can suspend needs `await`, and an
-/// `await` needs a call that can suspend. The error is the first by place. (A call that
-/// only what the function is passed could make suspend needs none: without it, the
-/// function takes none that does.)
+/// `await` needs a call that can suspend. The error is the first by place.
 pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     var used: Set<Int> = Set()
     var wrong: List<(Pos, Str)> = []
@@ -564,6 +565,8 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         } else {
             wrong.push((site.at, if site.what == LOOP_ITER {
                 "this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+            } else if self.passed_decides(site.eff) {
+                "{site.what} can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)"
             } else {
                 "{site.what} can suspend, so its call needs `await` before it: other tasks may run while it waits"
             }))
@@ -571,10 +574,7 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     }
     for (i, at) in self.awaits.iter().enumerate() {
         if !used.contains(i) {
-            wrong.push((at, match self.kept_from_suspending(i) {
-                Some(call) => "nothing after this `await` can suspend, as {call.has_no_await()}: add one there, or remove this one"
-                None => "nothing after this `await` can suspend: remove the `await`"
-            }))
+            wrong.push((at, "nothing after this `await` can suspend: remove the `await`"))
         }
     }
     for call in self.unknown_results {
@@ -587,17 +587,9 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
     Err(message)
 }
 
-/// The call without `await` that says that what is after the `i`th `await` does not
-/// suspend, if one does.
-fn Checker.kept_from_suspending(self, i: Int) -> Option<Why> {
-    for site in self.sites {
-        if let (true, .Node(n)) = (site.under == Some(i), site.eff) {
-            if let Some(Never { unmarked: Some(call), .. }) = self.unknowns.effects.never(n) {
-                return Some(call)
-            }
-        }
-    }
-    None
+/// Whether only what the function is passed makes code of the effect suspend.
+fn Checker.passed_decides(self, eff: Eff) -> Bool {
+    match eff { .Node(n) => self.unknowns.effects.settled(n, labels: true) is .Params(_), _ => false }
 }
 
 /// The first of them by place.
@@ -618,13 +610,7 @@ pub fn Pos.is_before(self, other: Pos) -> Bool { self.line < other.line || (self
 /// top-level function of the input its effect.
 pub fn Checker.solve_effects(self) -> Result<Nil, Str> {
     let effects = self.unknowns.effects
-    var calls: List<(Int, Why)> = []
-    for site in self.sites {
-        if let (None, .Node(n)) = (site.under, site.eff) {
-            calls.push((n, Why { at: site.at, what: site.what }))
-        }
-    }
-    if let Err((message, at)) = effects.solve(calls, methods: self.trait_methods) {
+    if let Err((message, at)) = effects.solve() {
         self.at = at
         return Err(message)
     }

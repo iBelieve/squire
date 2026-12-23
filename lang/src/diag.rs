@@ -838,7 +838,6 @@ static CODES: &[Code] = &[
         patterns: &[
             "parameters differently",
             "would change type from",
-            "would change which functions it is passed",
             "would change the names or defaults",
             "would change, but",
             "would go, its trait no longer having it",
@@ -852,8 +851,9 @@ static CODES: &[Code] = &[
         explain: "A call that can suspend (it waits, so other tasks run) is marked with await, so readers\n\
                   see where the world may change. await before a call that cannot suspend is an error too.\n\n\
                   let body = await fetch(url)\n\n\
-                  A function that calls what it is passed chooses: with await, that may suspend, and then\n\
-                  so does the function. Without, only functions that do not suspend can be passed to it.",
+                  A function can be passed one that suspends, and calls it with await: it then suspends\n\
+                  if that one does. If it should not, say so in the type, and call it without await:\n\n\
+                  fn until(is_ready: sync fn() -> Bool) { while !is_ready() { await yield_now() } }",
         patterns: &[
             "the loop needs `await`",
             "so it needs `await`",
@@ -866,8 +866,7 @@ static CODES: &[Code] = &[
         title: "code that can suspend where nothing may",
         explain: "Some places run without waiting: a trait's methods, a record's function fields, a\n\
                   module's top-level code. A function that can suspend cannot go there (not yet). Nor can it\n\
-                  be passed to a function that calls it without await: add await to that call, and the\n\
-                  function takes both kinds.",
+                  go to a parameter whose type is sync fn(...): its function calls it without waiting.",
         patterns: &[
             "cannot suspend",
             "a function that can suspend cannot go",

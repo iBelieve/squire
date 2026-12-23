@@ -48,7 +48,7 @@ class SqdScanner {
 
 // The data file `text`, as `read` reads the record it holds. `schema` is what
 // a file's first line can call that record.
-fn read_sqd<T>(text: Str, read: fn(SqdValue) -> Result<T, Str>, schema: Str) -> Result<T, Str> {
+fn read_sqd<T>(text: Str, read: sync fn(SqdValue) -> Result<T, Str>, schema: Str) -> Result<T, Str> {
     let scanner = SqdScanner { text, end: text.byte_len(), at: 0, line: 1, nesting: 0 }
     scanner.schema_line(schema)?
     let entries = scanner.entries(false)?
@@ -477,7 +477,7 @@ fn sqd_u8(value: SqdValue) -> Result<U8, Str> {
 }
 
 // An Option's value is written without Some.
-fn sqd_option<T>(value: SqdValue, read: fn(SqdValue) -> Result<T, Str>) -> Result<Option<T>, Str> {
+fn sqd_option<T>(value: SqdValue, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<Option<T>, Str> {
     match value.plain()?.node {
         .Name("None") => Ok(None),
         _ => Ok(Some(read(value)?)),
@@ -485,7 +485,7 @@ fn sqd_option<T>(value: SqdValue, read: fn(SqdValue) -> Result<T, Str>) -> Resul
 }
 
 // A list written as one value, in brackets.
-fn sqd_list<T>(value: SqdValue, read: fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
+fn sqd_list<T>(value: SqdValue, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
     match value.plain()?.node {
         .List(items) => {
             var out = []
@@ -561,7 +561,7 @@ fn SqdFields.missing(self, field: Str) -> Str {
 }
 
 // The value of a field that is not a list.
-fn SqdFields.one<T>(self, field: Str, read: fn(SqdValue) -> Result<T, Str>) -> Result<T, Str> {
+fn SqdFields.one<T>(self, field: Str, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<T, Str> {
     let set = self.entries.iter().filter(fn(entry) { entry.field == field }).to_list()
     if set.len() == 0 { return Err(self.missing(field)) }
     if !set[0].setting { return Err("line {set[0].line}: {field} is one value: write `{field}: ...`") }
@@ -570,7 +570,7 @@ fn SqdFields.one<T>(self, field: Str, read: fn(SqdValue) -> Result<T, Str>) -> R
 }
 
 // The items of a field that is a list, one for each of its lines.
-fn SqdFields.items<T>(self, field: Str, read: fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
+fn SqdFields.items<T>(self, field: Str, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
     if !self.has(field) { return Err(self.missing(field)) }
     var out = []
     for entry in self.entries {

@@ -285,7 +285,7 @@ test "attributes are kept in the inode, or in a block" {
 
 /// A change that has to fail, on a disk with a file and a folder with one
 /// in it: why it did. Nothing can be committed after it.
-fn refused(change: fn(Volume<Memory>) -> Result<Nil, Str>) -> Result<Str, Str> {
+fn refused(change: sync fn(Volume<Memory>) -> Result<Nil, Str>) -> Result<Str, Str> {
     let volume = Volume.open_to_write(formatted(.Plain)?)?
     let folder = volume.create_folder(volume.root()?, "folder")?
     let _ = volume.create(folder, "in it")?

@@ -570,7 +570,7 @@ const SIZE = 40
 /// A disk with a GPT of two partitions. `first` changes the header of its
 /// first copy, and `second` that of the second, before their checksums are
 /// put in.
-fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes {
+fn with_gpt(first: sync fn(Header) -> Header, second: sync fn(Header) -> Header) -> Bytes {
     var entry = bytes(128)
     entry.set_bytes(0, bytes([u8(1)]))
     entry.set_le(32, u64(5))

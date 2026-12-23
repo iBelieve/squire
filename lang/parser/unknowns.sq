@@ -235,9 +235,9 @@ fn Unknowns.generalized_node(self, n: Int, of: Generalizing) -> Eff {
     }
     match place_of(of.known.params, n) {
         // A parameter's: itself, unless the function makes it suspend (passing
-        // it one that does) or needs one that does not, or it is one with another
-        // parameter (one is passed to the other).
-        Some(i) => if self.effects.why(n) != None { .Suspends } else if self.effects.never(n) != None { NEVER } else { .Params([of.first[i]]) },
+        // it one that does), or it is one with another parameter (one is passed
+        // to the other).
+        Some(i) => if self.effects.why(n) != None { .Suspends } else { .Params([of.first[i]]) },
         None => of.canonical(self.effects.settled_for(n, of.name)),
     }
 }

@@ -40,7 +40,7 @@ pub fn no_versions() -> Str { "{HEADER}\n" }
 /// The versions that a file lists. It can be longer than Bytes can hold, so
 /// it is read in parts: `read(start, count)` gives `count` bytes of it, or
 /// those there are.
-pub fn parse(read: fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List<Version>, Str> {
+pub fn parse(read: sync fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result<List<Version>, Str> {
     let header = bytes(no_versions())
     if read(0, header.len())? != header {
         return corrupt()

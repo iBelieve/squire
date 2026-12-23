@@ -236,7 +236,8 @@ pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Exp
 
 pub enum Type {
     Named { name: Name, args: List<Type> },
-    Fn { params: List<Type>, ret: Option<Type> },
+    /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
+    Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
     Tuple(List<Type>),
 }
 

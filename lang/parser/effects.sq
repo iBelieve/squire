@@ -17,9 +17,6 @@
 //   from a suspending call), or if one of those parameters suspends (`deps`),
 //   or never. Each call instantiates that afresh, so a function that calls what
 //   it is passed is as polymorphic in whether it suspends as it is in its types.
-// - That is so for a call with `await`. One without (`f(x)`) says that `f` does not
-//   suspend: if only what the function is passed could make it, then those effect
-//   parameters must not, and passing one that suspends is an error (`hold`).
 //
 // Functions of the input being checked call each other before all their bodies
 // are checked, so their calls wait in `pending` until the end of the input,
@@ -27,31 +24,12 @@
 use @/lexer/Pos
 use @/types/{Eff, NEVER, Ty}
 
-/// What a loop over an Iter runs, as errors name it.
-pub let LOOP_ITER = "a loop's Iter"
-
 /// Why a node suspends: the call that makes it, and what that calls
 /// (`yield_now`, `fetch`), for messages.
 pub record Why { at: Pos, what: Str }
 
-/// Why a node must not suspend.
-pub record Never {
-    /// As errors say it: "a module's code cannot suspend".
-    why: Str,
-    /// Where the code is that asks it.
-    at: Pos,
-    /// The call without `await` that says so, if one does.
-    unmarked: Option<Why>,
-}
-
-/// The call, which has no `await`, says that what it runs does not suspend.
-fn unmarked(call: Why) -> Never { Never { why: "{call.has_no_await()}, so what it runs cannot suspend", at: call.at, unmarked: Some(call) } }
-
-/// That the call has no `await`, as errors say it.
-pub fn Why.has_no_await(self) -> Str {
-    let call = if self.what == LOOP_ITER { "the loop over an Iter" } else { "the call of {self.what}" }
-    "{call} has no `await` (line {self.at.line})"
-}
+/// Why a node must not suspend, and where the code is that asks it.
+pub record Never { why: Str, at: Pos }
 
 /// An effect parameter: the top-level function whose it is, and which.
 pub record Label { owner: Str, index: Int }
@@ -151,17 +129,13 @@ pub fn Effects.flag(self, n: Int, why: Why) {
     }
 }
 
-/// The node `n` must never suspend, because `why`: the code at `at` asks it.
-pub fn Effects.pin_never(self, n: Int, why: Str, at: Pos) { let _ = self.pin(n, Never { why, at, unmarked: None }) }
-
-/// The node `n` must never suspend. Whether that is new.
-fn Effects.pin(self, n: Int, never: Never) -> Bool {
+/// The node `n` must never suspend, because `why`: the code at
+/// `at` asks it.
+pub fn Effects.pin_never(self, n: Int, why: Str, at: Pos) {
     let root = self.nodes[self.find(n)]
-    if root.never != None {
-        return false
+    if root.never == None {
+        root.never = Some(Never { why, at })
     }
-    root.never = Some(never)
-    true
 }
 
 /// Merge the classes of `a` and `with`.
@@ -210,96 +184,26 @@ pub fn Effects.pend(self, callee: Str, params: List<Int>, outs: List<Copied>, at
 
 /// Work out which classes suspend, to a fixed point: a call of a function of
 /// this input suspends if that function does (with the arguments it gets).
-/// `calls` are those without `await`, each with its effect's node, and `methods`
-/// this input's trait methods. Errors if a node that must never suspend does, with
-/// where the call that makes it is.
-pub fn Effects.solve(self, calls: List<(Int, Why)> = [], methods: List<Str> = []) -> Result<Nil, (Str, Pos)> {
+/// Errors if a node that must never suspend does, with where the call that makes
+/// it is, or could: if an effect parameter reaches it.
+pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
     var reached = self.reach()
     while self.follow_calls(reached) {
         reached = self.reach()
     }
-    self.hold(reached, calls, methods)
     for (i, node) in self.nodes.iter().enumerate() {
         if let (true, Some(never), Some(why)) = (node.parent == i, node.never, reached[i].why) {
             return Err(("{never.why}, but it calls {why.what} (line {why.at.line}), which can suspend", why.at))
         }
     }
-    self.methods_take_any(methods)?
-    self.solved = Some(self.reach())
+    for (i, node) in self.nodes.iter().enumerate() {
+        if let (true, Some(never), Some(label)) = (node.parent == i, node.never, self.labels_of(reached[i]).first()) {
+            return Err(("{never.why}, but {label.owner} can be passed one that suspends: write sync fn(...) for the type of its parameter", never.at))
+        }
+    }
+    self.solved = Some(reached)
     Ok(nil)
 }
-
-/// Find the effect parameters that must not suspend: those that alone could make one
-/// of `calls` do, which have no `await`, those that reach a node that must not, and
-/// those passed on as one of these. What must not suspend has no effect parameters
-/// then.
-fn Effects.hold(self, reached: List<Reach>, calls: List<(Int, Why)>, methods: List<Str>) {
-    for (n, call) in calls {
-        let of = reached[self.find(n)]
-        // One that suspends anyway lacks its `await`.
-        if of.why == None {
-            for label in self.labels_of(of) {
-                // So does one in a trait's method, which can be passed any function.
-                if !methods.contains(label.owner) {
-                    let _ = self.pin_param(label, unmarked(call))
-                }
-            }
-        }
-    }
-    while self.pass_never_on(reached) {}
-    for (i, node) in self.nodes.iter().enumerate() {
-        if node.never != None && node.parent == i {
-            node.labels = Set()
-        }
-    }
-}
-
-/// What reaches a node that must not suspend must not either, nor what a call passes
-/// where the function it calls takes one that must not. Whether any of it is new.
-fn Effects.pass_never_on(self, reached: List<Reach>) -> Bool {
-    var changed = false
-    for (i, node) in self.nodes.iter().enumerate() {
-        if let (true, Some(never)) = (node.parent == i, node.never) {
-            for label in self.labels_of(reached[i]) {
-                if self.pin_param(label, never) {
-                    changed = true
-                }
-            }
-        }
-    }
-    for call in self.pending {
-        let params = match self.functions.get(call.callee) { Some(callee) => callee.params, None => [] }
-        for (param, copy) in params.iter().zip(call.params) {
-            if let Some(never) = self.never(param) {
-                if self.pin(copy, Never { at: call.at, ..never }) {
-                    changed = true
-                }
-            }
-        }
-    }
-    changed
-}
-
-/// The effect parameter must not suspend. Whether that is new.
-fn Effects.pin_param(self, label: Label, never: Never) -> Bool {
-    match self.functions.get(label.owner) { Some(function) => self.pin(function.params[label.index], never), None => false }
-}
-
-/// Fail if a trait's method takes only functions that do not suspend: a call through
-/// the trait does not know which type's method it is of.
-fn Effects.methods_take_any(self, methods: List<Str>) -> Result<Nil, (Str, Pos)> {
-    for name in methods {
-        for param in match self.functions.get(name) { Some(method) => method.params, None => [] } {
-            if let Some(never) = self.never(param) {
-                return Err(("{name} is a trait's method, which can be passed a function that suspends, but {never.why}", never.at))
-            }
-        }
-    }
-    Ok(nil)
-}
-
-/// Why `n` must not suspend, if it must not.
-pub fn Effects.never(self, n: Int) -> Option<Never> { self.nodes[self.find(n)].never }
 
 /// Give each pending call what its callee turned out to do. Whether that
 /// changed the graph.
@@ -522,32 +426,14 @@ test "one class suspends as a whole" {
     effects.flag(a, why(1, "sleep"))
     effects.union(a: b, with: a)
     effects.union(a: a, with: b)
-    effects.pin_never(c, "g is passed to a driver", at: Pos { line: 1, col: 1 })
     assert_eq(effects.find(a), effects.find(b))
     effects.solve().map_err(fn(e) { e.0 })?
-    assert_eq((effects.settled(b, labels: true), effects.settled(c, labels: true)), (.Suspends, NEVER))
+    assert_eq((effects.settled(b, labels: true), effects.settled(c, labels: true)), (.Suspends, .Params([0])))
+    // What is passed to g can suspend, unless its type says that it does not.
+    effects.pin_never(c, "it goes to a driver", at: Pos { line: 4, col: 1 })
+    assert_eq(effects.solve(), Err(("it goes to a driver, but g can be passed one that suspends: write sync fn(...) for the type of its parameter", Pos { line: 4, col: 1 })))
     effects.union(a: c, with: a)
-    assert_eq(effects.solve(), Err(("g is passed to a driver, but it calls sleep (line 1), which can suspend", Pos { line: 1, col: 1 })))
-}
-
-test "a call without await takes no function that suspends" {
-    let effects = Effects.new()
-    let apply = effects.with_function("apply", params: 2)
-    let (quiet, waits) = (apply.params[0], apply.params[1])
-    effects.edge(from: quiet, to: apply.own_node, why(1, "quiet"))
-    effects.edge(from: waits, to: apply.own_node, why(1, "waits"))
-    // It passes its own parameter on as the first.
-    let on = effects.with_function("on", params: 1)
-    let other = effects.fresh()
-    effects.pend("apply", params: [on.params[0], other], outs: [Copied { node: apply.own_node, copy: on.own_node }], at: Pos { line: 3, col: 1 })
-    let calls = [(quiet, why(1, "quiet"))]
-    effects.solve(calls).map_err(fn(e) { e.0 })?
-    let of = fn(n: Int) { effects.settled(n, labels: true) }
-    assert_eq((of(quiet), of(waits), of(on.params[0]), of(on.own_node)), (NEVER, .Params([1]), NEVER, NEVER))
-    let never = effects.never(on.params[0])
-    assert_eq(never, Some(Never { why: "the call of quiet has no `await` (line 1), so what it runs cannot suspend", at: Pos { line: 3, col: 1 }, unmarked: Some(calls[0].1) }))
-    assert_eq(effects.solve(calls, methods: ["on"]), Err(("on is a trait's method, which can be passed a function that suspends, but {never.map(fn(n) { n.why }).unwrap_or("")}", Pos { line: 3, col: 1 })))
-    assert_eq(why(2, LOOP_ITER).has_no_await(), "the loop over an Iter has no `await` (line 2)")
+    assert_eq(effects.solve(), Err(("it goes to a driver, but it calls sleep (line 1), which can suspend", Pos { line: 1, col: 1 })))
 }
 
 test "two parameters that are one in the function are one at its calls" {

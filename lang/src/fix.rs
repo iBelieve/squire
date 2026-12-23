@@ -508,8 +508,8 @@ fn argument_name(code: &Code, message: &str) -> Option<Edits> {
 /// `await` goes before a call, or after a loop's `for`; or out.
 fn needs_await(code: &Code, message: &str) -> Option<Edits> {
     let here = code.here;
-    // Either this `await` goes or another call gets one: only its author knows.
-    if message.contains("or remove this one") {
+    // Its author knows whether what it is passed may suspend.
+    if message.contains("unless its parameter's type is sync fn") {
         return None;
     }
     if message.contains("remove the `await`") {
@@ -866,8 +866,8 @@ mod tests {
                 "fn f(xs: List<Str>) { for x in xs { print(x) } }",
             ),
         ]);
-        // Either call may be the wrong one.
-        left(&[("fn f(g: fn()) { g(); await g() }", "needs-await")]);
+        // It may be meant for a `sync fn`.
+        left(&[("fn f(g: fn()) { g() }", "needs-await")]);
     }
 
     #[test]

@@ -1507,7 +1507,7 @@ impl<'a> Compiler<'a> {
 fn names_stream(te: &TypeExpr) -> bool {
     match te {
         TypeExpr::Named(name, args) => &**name == crate::check::STREAM || args.iter().any(names_stream),
-        TypeExpr::Fn(params, ret) => params.iter().chain(ret.as_deref()).any(names_stream),
+        TypeExpr::Fn(params, ret, _) => params.iter().chain(ret.as_deref()).any(names_stream),
         TypeExpr::Tuple(parts) => parts.iter().any(names_stream),
     }
 }
