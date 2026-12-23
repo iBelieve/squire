@@ -123,12 +123,11 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
                 None => None,
             }
             for arm in arms {
-                let test = arm.test.of(row)?
-                let result = match value {
-                    Some(v) => compare(.Equal, left: v, right: test, arm.rule),
-                    None => test,
+                let fits = match value {
+                    Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
+                    None => arm.test.holds(row, false)?,
                 }
-                if result.is_true() == Some(true) {
+                if fits {
                     return arm.then.of(row)
                 }
             }
@@ -154,14 +153,32 @@ pub fn Code.of(self, row: Row) -> Result<Value, Str> {
     }
 }
 
+/// Whether the expression is true for `row`, or `unknown` if it is NULL. As
+/// in SQLite, this is where only what is needed is worked out, so that an
+/// error in the rest does not matter.
+pub fn Code.holds(self, row: Row, unknown: Bool) -> Result<Bool, Str> {
+    match self {
+        .And { left, right } => Ok(left.holds(row, unknown)? && right.holds(row, unknown)?),
+        .Or { left, right } => Ok(left.holds(row, unknown)? || right.holds(row, unknown)?),
+        .Not(of) => Ok(!of.holds(row, !unknown)?),
+        .Truth { of, wanted, negated } => Ok(of.holds(row, !wanted)? == (wanted != negated)),
+        .Between { of, low, high, low_rule, high_rule } => {
+            let value = of.of(row)?
+            let above = compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true()
+            if !above.unwrap_or(unknown) {
+                return Ok(false)
+            }
+            Ok(compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true().unwrap_or(unknown))
+        }
+        _ => Ok(self.of(row)?.is_true().unwrap_or(unknown)),
+    }
+}
+
 /// `deciding` if one of `left` and `right` is, whatever the other is.
 fn either(deciding: Bool, left: Code, right: Code, row: Row) -> Result<Value, Str> {
     let first = left.of(row)?.is_true()
-    if first == Some(deciding) {
-        return Ok(truth(deciding))
-    }
     let second = right.of(row)?.is_true()
-    Ok(if second == Some(deciding) {
+    Ok(if first == Some(deciding) || second == Some(deciding) {
         truth(deciding)
     } else if first == None || second == None {
         .Null

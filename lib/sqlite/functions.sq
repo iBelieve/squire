@@ -60,6 +60,15 @@ pub fn Function.named(name: Str, count: Int) -> Result<Function, Str> {
 pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<Value, Str> {
     // These have something to say about NULL.
     match self {
+        .Like | .Glob => {
+            let size = values[0].as_bytes().len()
+            if size > MAX_PATTERN {
+                return Err("LIKE or GLOB pattern too complex")
+            }
+            if values.len() > 2 {
+                let _ = escape_in(values[2])?
+            }
+        }
         .Char => { return characters(values) }
         .Concat => { return concat(values, "") }
         .Quote => { return quote(values[0]) }
@@ -137,18 +146,25 @@ fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
         .Glob => truth(fits(text: seen(texts[1]), pattern: seen(first), .Glob)),
         _ => {
             let escape = match texts.get(2) {
-                Some(s) => {
-                    let escape = seen(s)
-                    if escape == "" || escape.char_at_byte(0).len_utf8() != escape.byte_len() {
-                        return Err("ESCAPE expression must be a single character")
-                    }
-                    Some(escape.char_at_byte(0))
-                }
+                Some(s) => escape_in(.Text(s))?,
                 None => None,
             }
             truth(fits(text: seen(texts[1]), pattern: seen(first), .Like { escape }))
         }
     })
+}
+
+/// The most bytes of a pattern.
+let MAX_PATTERN = 50_000
+
+/// The character that is all of `value`; None for NULL.
+fn escape_in(value: Value) -> Result<Option<Char>, Str> {
+    let Some(text) = value.as_text()? else { return Ok(None) }
+    let escape = seen(text)
+    if escape == "" || escape.char_at_byte(0).len_utf8() != escape.byte_len() {
+        return Err("ESCAPE expression must be a single character")
+    }
+    Ok(Some(escape.char_at_byte(0)))
 }
 
 fn type_name(value: Value) -> Str {
@@ -166,8 +182,10 @@ fn characters(values: List<Value>) -> Result<Value, Str> {
     let text = StrBuilder()
     for value in values {
         let code = value.as_int()
-        let valid = code >= 0 && code < 0xd800 || code > 0xdfff && code <= 0x10ffff
-        text.push_char(char(if valid { code } else { 0xfffd }))
+        if code >= 0xd800 && code <= 0xdfff {
+            return Err("{code} is half of a character, which text here cannot have")
+        }
+        text.push_char(char(if code >= 0 && code <= 0x10ffff { code } else { 0xfffd }))
     }
     Ok(.Text(text.to_str()))
 }

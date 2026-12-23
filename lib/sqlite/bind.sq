@@ -102,6 +102,8 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             let a = self.bind(left)?
             let b = self.bind(right)?
             let code: Code = match op {
+                .And | .Or if self.decided(expr) != None =>
+                    .Constant(.Integer(if self.decided(expr) == Some(true) { 1 } else { 0 })),
                 .And => .And { left: a.code, right: b.code },
                 .Or => .Or { left: a.code, right: b.code },
                 .Equal | .Unequal | .Is | .IsNot | .Less | .LessEqual | .Greater | .GreaterEqual =>
@@ -133,11 +135,32 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
         .Case { base, arms, other } => self.case(base, arms, other),
         .Cast { of, name } => {
             let bound = self.bind(of)?
-            let affinity = Affinity.of_type(name)
+            // Unlike a column without a type, a CAST to none is to a number.
+            let affinity = if name == "" { Affinity.Numeric } else { Affinity.of_type(name) }
             Ok(Bound { code: .Cast { of: bound.code, affinity }, affinity: Some(affinity), ..bound })
         }
         .Collate { of, name } => Ok(Bound { explicit: Some(Collation.named(name)?), ..self.bind(of)? }),
         .Call { name, arguments, distinct, all } => self.call(name, arguments, distinct, all),
+    }
+}
+
+/// Whether `expr` is true, if a number in it says so and the rest of it does
+/// not matter.
+fn Binder.decided(self, expr: Expr) -> Option<Bool> {
+    match expr {
+        // SQLite only looks at integers of 32 bits here.
+        .Constant(.Integer(n)) if n >= 0 && n < 1 << 31 => Some(n != 0),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            let deciding = op == .Or
+            let sides = (self.decided(left), self.decided(right))
+            match sides {
+                (Some(a), _) if a == deciding => Some(deciding),
+                (_, Some(b)) if b == deciding => Some(deciding),
+                (Some(_), Some(_)) => Some(!deciding),
+                _ => None,
+            }
+        }
+        _ => self.truth_in(expr),
     }
 }
 

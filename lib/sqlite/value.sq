@@ -183,7 +183,9 @@ pub fn Value.with_affinity(self, affinity: Affinity) -> Value {
 fn Value.as_numeric(self) -> Value {
     match self {
         .Text(s) if find_number(s).alone => match number_in(s) {
-            .Real(x) => without_point(x),
+            // Text that is the least integer is one already, so a Float
+            // like it was of other digits. And only a Float has a -0.0.
+            .Real(x) if x > -TOO_BIG && !(x == 0.0 && 1.0 / x < 0.0) => without_point(x),
             other => other,
         },
         .Real(x) => without_point(x),
@@ -198,8 +200,9 @@ fn without_point(x: Float) -> Value {
     }
 }
 
-/// The most that CAST to NUMERIC makes an integer of, from text with a point.
-let MAX_CAST = 2251799813685248.0
+/// Text with a point only becomes an integer in a CAST, or in a sum, from the
+/// negative of this to one less.
+pub let MAX_SMALL = 2251799813685248
 
 /// CAST to a type with `affinity`.
 pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {
@@ -212,13 +215,25 @@ pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {
         .Real => .Real(self.as_float()),
         .Integer => .Integer(self.as_int()),
         .Numeric => match self {
-            .Text(_) | .Blob(_) => match self.number() {
-                .Real(x) if x.abs() < MAX_CAST => without_point(x),
-                other => other,
-            },
+            .Text(s) => cast_number(s),
+            .Blob(b) => cast_number(latin(b)),
             _ => self,
         },
     })
+}
+
+/// CAST to NUMERIC of the text `s`.
+fn cast_number(s: Str) -> Value {
+    let found = find_number(s)
+    if !found.real {
+        if let Some(n) = whole_number(s.byte_slice(start: found.start, end: found.end)) {
+            return .Integer(n)
+        }
+    }
+    match number_in(s) {
+        .Real(x) if x >= -float(MAX_SMALL) && x < float(MAX_SMALL) => without_point(x),
+        other => other,
+    }
 }
 
 /// The integer that `s` starts with, without regard to a point or an

@@ -1,6 +1,6 @@
 // SQL's grammar: a SELECT to a tree. schema.sq reads CREATE TABLE with the
 // same parser.
-use @/number/LEAST
+use @/number/{LEAST, TOO_BIG, is_space, whole_number}
 use @/tokens/{Tok, Token, tokens}
 use @/value/{Value, lower, same_name}
 
@@ -237,7 +237,11 @@ fn Parser.output(self) -> Result<Output, Str> {
     }
     let start = self.tokens[self.at].start
     let expr = self.expr()?
-    let end = self.tokens[self.at - 1].end
+    // With any comments before the next token, but no spaces.
+    var end = self.tokens[self.at].start
+    while is_space(self.sql.byte_at(end - 1)) {
+        end -= 1
+    }
     let text = self.sql.byte_slice(start: start, end: end)
     Ok(.One { expr, name: self.alias()?, text })
 }
@@ -451,21 +455,44 @@ pub fn Parser.prefixed(self) -> Result<Expr, Str> {
         _ => { return self.primary() }
     }
     self.advance()
-    // The least integer is a number too big, and a minus.
-    let token = self.tokens[self.at]
-    if op == .Negate && self.sql.byte_slice(start: token.start, end: token.end) == "9223372036854775808" {
-        self.advance()
-        self.height = 1
-        return Ok(.Constant(.Integer(LEAST)))
-    }
+    let first = self.at
     self.depth += 1
     if self.depth > MAX_HEIGHT {
         return too_deep()
     }
-    let of = if op == .Not { self.above(NOT)? } else { self.prefixed()? }
+    let operand = if op == .Not { self.above(NOT)? } else { self.prefixed()? }
+    // A plus after a minus or a plus is nothing.
+    let of = match operand {
+        .Unary { op: .Plus, of: inner } if op == .Negate || op == .Plus => inner,
+        _ => operand,
+    }
     self.depth -= 1
     self.grow(0)?
+    if let (.Negate, .Constant(number)) = (op, of) {
+        if let Some(least) = self.least(first, number)? {
+            return Ok(.Constant(least))
+        }
+    }
     Ok(.Unary { op, of })
+}
+
+/// The least integer, if it is a minus and `number`, which is written at the
+/// token `first` or after parentheses and pluses there. Without the minus it is too big.
+fn Parser.least(self, first: Int, number: Value) -> Result<Option<Value>, Str> {
+    var at = first
+    while self.tokens[at].tok == .Sign("(") || self.tokens[at].tok == .Sign("+") {
+        at += 1
+    }
+    let token = self.tokens[at]
+    if token.tok != .Constant(number) {
+        return Ok(None)
+    }
+    if number == .Integer(LEAST) {
+        return Err("hex literal too big: -{self.sql.byte_slice(start: token.start, end: token.end)}")
+    }
+    let digits = self.sql.byte_slice(start: token.start, end: token.end).replace(from: "_", to: "")
+    // An integer too big for one became a Float.
+    Ok(if number == .Real(TOO_BIG) && whole_number("-{digits}") == Some(LEAST) { Some(.Integer(LEAST)) } else { None })
 }
 
 fn Parser.primary(self) -> Result<Expr, Str> {

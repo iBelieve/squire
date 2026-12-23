@@ -343,7 +343,7 @@ fn Rows<F>.matching(self) -> Result<Option<Row>, Str> {
     while let Some(here) = self.record()? {
         let row = Row { table: query.table, record: here, aggregates: [], exists: true }
         let fits = match query.filter {
-            Some(code) => code.of(row)?.is_true() == Some(true),
+            Some(code) => code.holds(row, false)?,
             None => true,
         }
         if fits {

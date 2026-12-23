@@ -65,14 +65,15 @@ fn Lexer.skip_name(self) {
 }
 
 fn Lexer.skip_digits(self) {
-    while self.peek(0).is_ascii_digit() || self.at_joint() {
+    while self.peek(0).is_ascii_digit() || self.at_joint(10) {
         self.at += 1
     }
 }
 
-/// Whether a `_` between two digits is next.
-fn Lexer.at_joint(self) -> Bool {
-    self.peek(0) == '_' && self.at > 0 && digit(self.sql.byte_at(self.at - 1)) >= 0 && digit(self.peek(1)) >= 0
+/// Whether a `_` between two digits is next, of numbers in base `base`.
+fn Lexer.at_joint(self, base: Int) -> Bool {
+    let is_digit = fn(b: U8) { digit(b) >= 0 && digit(b) < base }
+    self.peek(0) == '_' && self.at > 0 && is_digit(self.sql.byte_at(self.at - 1)) && is_digit(self.peek(1))
 }
 
 fn Lexer.text_from(self, start: Int) -> Str {
@@ -101,7 +102,9 @@ fn Lexer.next(self) -> Result<Bool, Str> {
         .Word(upper(self.text_from(start)))
     } else if b == '?' {
         self.at += 1
-        self.skip_digits()
+        while self.peek(0).is_ascii_digit() {
+            self.at += 1
+        }
         let number = self.text_from(start + 1)
         .Parameter(if number == "" { None } else { Some(whole_number(number).unwrap_or(-1)) })
     } else {
@@ -116,13 +119,18 @@ fn Lexer.next(self) -> Result<Bool, Str> {
 fn Lexer.skip_spaces(self) {
     let end = self.sql.byte_len()
     while self.at < end {
-        if is_space(self.peek(0)) {
-            self.at += 1
+        // A vertical tab is only one after another space.
+        if is_space(self.peek(0)) && self.peek(0) != 11 {
+            while is_space(self.peek(0)) {
+                self.at += 1
+            }
+        } else if self.peek(0) == 0xef && self.peek(1) == 0xbb && self.peek(2) == 0xbf {
+            self.at += 3
         } else if self.peek(0) == '-' && self.peek(1) == '-' {
             while self.at < end && self.peek(0) != '\n' {
                 self.at += 1
             }
-        } else if self.peek(0) == '/' && self.peek(1) == '*' {
+        } else if self.peek(0) == '/' && self.peek(1) == '*' && self.at + 2 < end {
             self.at += 2
             while self.at < end && !(self.peek(0) == '*' && self.peek(1) == '/') {
                 self.at += 1
@@ -187,7 +195,7 @@ fn Lexer.number(self) -> Result<Tok, Str> {
         self.at += 2
         var number = 0
         var digits = 0
-        while digit(self.peek(0)) >= 0 || self.at_joint() {
+        while digit(self.peek(0)) >= 0 || self.at_joint(16) {
             if self.peek(0) == '_' {
                 self.at += 1
                 continue

@@ -2,7 +2,8 @@
 // documents: the file format (https://sqlite.org/fileformat.html), the types
 // (https://sqlite.org/datatype3.html) and the language
 // (https://sqlite.org/lang.html). Where they leave something open, it does
-// what the real SQLite was seen to do. None of it is from SQLite's code.
+// what the real SQLite does. SQLite's code is in the public domain, and was
+// read to find where the two differed.
 //
 // It gives exactly what SQLite 3.55 does, down to the last digit of a number,
 // also where that is odd: "x" in double quotes is text if nothing has that

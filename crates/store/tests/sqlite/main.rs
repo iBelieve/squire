@@ -3,9 +3,8 @@
 //! damaged database has to give errors, never a trap.
 //!
 //! `program`, a Squire app compiled here, uses the library. The real SQLite
-//! is the one in the Python package apsw (`judge.py`), whose code nobody who
-//! works on the library looks at. Without it the tests are skipped, unless
-//! SQUIRE_REQUIRE_JUDGES is 1.
+//! is the one in the Python package apsw (`judge.py`). Without it the tests
+//! are skipped, unless SQUIRE_REQUIRE_JUDGES is 1.
 
 #[path = "../common/mod.rs"]
 mod common;

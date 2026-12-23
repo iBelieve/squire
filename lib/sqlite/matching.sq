@@ -122,7 +122,8 @@ fn in_set(c: Char, pattern: Str, start: Int) -> (Bool, Int) {
             }
             _ => {
                 found = found || here == c
-                from = Some(here)
+                // A `]` that is in the set starts no range.
+                from = if here == ']' { None } else { Some(here) }
             }
         }
     }
@@ -169,6 +170,8 @@ test "GLOB" {
         ("*", "[*]", true),
         ("^", "[b^]", true),
         ("]", "[^a]", true),
+        ("^", "[]-a]", false),
+        ("-", "[]-a]", true),
         ("a", "[^]", false),
         ("c", "[c-a]", true),
         ("x", "[]", false),

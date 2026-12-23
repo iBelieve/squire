@@ -1,8 +1,8 @@
 // What the aggregate functions gather, row by row.
 use @/bind/Aggregate
 use @/code/Row
-use @/number/{MOST, TOO_BIG, find_number, nearest_int, whole_number}
-use @/value/{Value, joined, key_of, real}
+use @/number/{find_number, whole_number}
+use @/value/{MAX_SMALL, Value, joined, key_of, real}
 
 /// The most different values that DISTINCT can tell apart.
 pub let MAX_DISTINCT = 500_000
@@ -74,12 +74,21 @@ pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
     Ok(false)
 }
 
+/// The integer that `number` is, if it is small enough to be one after it
+/// was a Float.
+fn small(number: Option<Int>) -> Option<Int> {
+    let Some(n) = number else { return None }
+    if n >= -MAX_SMALL && n < MAX_SMALL { number } else { None }
+}
+
 fn Tally.sum(self, value: Value) {
     let integer = match value {
         .Integer(n) => Some(n),
         .Text(s) => {
             let found = find_number(s)
-            if found.alone { whole_number(s.byte_slice(start: found.start, end: found.end)) } else { None }
+            let number = whole_number(s.byte_slice(start: found.start, end: found.end))
+            // Before a NUL, a number is one that went through a Float.
+            if !found.alone { None } else if found.cut { small(number) } else { number }
         }
         _ => None,
     }
@@ -102,11 +111,7 @@ fn Tally.sum(self, value: Value) {
         Some(n) => self.add_int(n),
         None => {
             self.integers = false
-            match value.number() {
-                .Integer(n) => self.add_int(n),
-                .Real(x) => self.add_float(x),
-                _ => {}
-            }
+            self.add_float(value.as_float())
         }
     }
 }
@@ -118,13 +123,14 @@ fn Tally.add_float(self, x: Float) {
     self.total = sum
 }
 
-/// Add `n` as the Float next to it, and then the rest.
+/// Add `n`: in two parts if it has more bits than a Float may have room for.
 fn Tally.add_int(self, n: Int) {
-    let near = float(n)
-    self.add_float(near)
-    // The Float next to the greatest integers is 2^63.
-    let rest = if near == TOO_BIG { n - MOST - 1 } else { n - nearest_int(near) }
-    self.add_float(float(rest))
+    let limit = 1 << 52
+    let rest = if n <= -limit || n >= limit { n % 16384 } else { 0 }
+    self.add_float(float(n - rest))
+    if rest != 0 {
+        self.add_float(float(rest))
+    }
 }
 
 /// The sum as a Float.
