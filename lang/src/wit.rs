@@ -995,14 +995,15 @@ pub fn describe_as(
                 && exported_interfaces.contains(&id)
             {
                 let iface = &resolve.interfaces[id];
-                let shown = interface.as_deref().unwrap_or("an interface");
+                let used_as = interface.as_deref().map(type_name);
+                let shown = used_as.as_deref().unwrap_or("an interface");
                 let is_resource = |t: &TypeId| matches!(resolve.types[*t].kind, TypeDefKind::Resource);
                 if iface.types.values().any(is_resource) {
                     return Err(format!(
                         "the world imports and exports {shown}: Squire cannot tell their resources apart yet"
                     ));
                 }
-                if interface == iface.name {
+                if used_as == iface.name.as_deref().map(type_name) {
                     return Err(format!(
                         "the world imports and exports {shown}: give the one it uses another name, as in `use .. as Other`"
                     ));

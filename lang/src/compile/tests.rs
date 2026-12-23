@@ -2300,13 +2300,15 @@ provide test:abi/Relay {
     );
 
     // Under its own name, it would be both.
-    let source = source.replace(" as LeftSide", "").replace("LeftSide", "Relay");
-    let (resolve, packages) = world_wit();
-    let error = crate::wit::component_in(&source, resolve, &packages).unwrap_err();
-    assert!(
-        error.contains("the world imports and exports relay: give the one it uses another name"),
-        "{error}"
-    );
+    for own in ["", " as Relay"] {
+        let source = source.replace(" as LeftSide", own).replace("LeftSide", "Relay");
+        let (resolve, packages) = world_wit();
+        let error = crate::wit::component_in(&source, resolve, &packages).unwrap_err();
+        assert!(
+            error.contains("the world imports and exports Relay: give the one it uses another name"),
+            "{error}"
+        );
+    }
 }
 
 /// An interface used under two names is two imports, each with what its
