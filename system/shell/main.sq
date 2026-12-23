@@ -403,7 +403,7 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "zone" => nothing(self.place.go_to_zone(args)),
         "cat" => await cat(self.place, args),
         "write" => write_file(self.place, args),
-        "cp" => cp(self.place, args),
+        "cp" => await cp(self.place, args),
         "mkdir" => mkdir(self.place, args),
         "rm" => rm(self.place, args),
         "mv" => mv(self.place, args),

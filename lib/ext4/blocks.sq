@@ -163,6 +163,36 @@ fn Blocks<D>.send(self) -> Result<Nil, Str> {
     self.disk.write(self.queued_at / SECTOR, data)
 }
 
+/// Write `data` over what the disk has from byte `at` of block `start` on,
+/// now: it is not part of a transaction.
+pub fn Blocks<D>.overwrite(self, start: Int, at: Int, data: Bytes) -> Result<Nil, Str> {
+    let end = at + data.len()
+    let count = (end + self.size - 1) / self.size
+    if !self.has(start, count) {
+        return Err("the file system is damaged: it points to block {start}, which the disk does not have")
+    }
+    for number in start..start + count {
+        let _ = self.kept.remove(number)
+    }
+    var done = 0
+    while done < data.len() {
+        let from = start * self.size + at + done
+        let skipped = from % SECTOR
+        let part = data[done..done + min(data.len() - done, MAX_SECTORS * SECTOR - skipped)]
+        if skipped == 0 && part.len() % SECTOR == 0 {
+            self.disk.write(from / SECTOR, part)?
+        } else {
+            // The rest of its sectors stays.
+            let sectors = (skipped + part.len() + SECTOR - 1) / SECTOR
+            var whole = read_bytes(self.disk, start: from - skipped, count: sectors * SECTOR)?
+            whole.set_bytes(skipped, part)
+            self.disk.write(from / SECTOR, whole)?
+        }
+        done += part.len()
+    }
+    Ok(nil)
+}
+
 /// Make all that was queued durable.
 pub fn Blocks<D>.flush(self) -> Result<Nil, Str> {
     self.send()?

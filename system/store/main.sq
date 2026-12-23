@@ -1,4 +1,4 @@
-// The store: the one component that holds the disk. It serves folders, files
+// The store: the one component that holds Squire's partition of the disk. It serves folders, files
 // and the compile cache (system/storage.sq).
 //
 // The disk is ext4 (lib/ext4), so that independent judges can check every
@@ -14,6 +14,8 @@
 //   folders of folders and files. A file there is a list of versions, each
 //   the hash and size of a blob (versions.sq). Saving a file adds a blob and
 //   a line, so old versions stay.
+//   An unversioned one, for a database, is just what is in it
+//   (unversioned.sq).
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
 // - `tmp`: blobs and compile cache entries that are not all there yet.
@@ -22,6 +24,7 @@
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
+use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 use @/disk/Device
 use @/files/{
     Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
@@ -68,7 +71,7 @@ provide squire:storage/Files {
         let place = self.place.join(path)?
         match look(store()?, place)? {
             Some(.Folder) => Ok(Folder { place }),
-            Some(.File { .. }) => Err("{path} is a file"),
+            Some(.File { .. } | .Unversioned(_)) => Err("{path} is a file"),
             None => Err("there is no folder {path}"),
         }
     }
@@ -82,7 +85,7 @@ provide squire:storage/Files {
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(.File { .. }) => {}
+            Some(.File { .. } | .Unversioned(_)) => {}
             Some(.Folder) => { return Err("{path} is a folder") }
             None => {
                 if !create {
@@ -92,6 +95,22 @@ provide squire:storage/Files {
             }
         }
         Ok(File { place })
+    }
+
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str> {
+        let place = self.place.join(path)?
+        match look(store()?, place)? {
+            Some(.Unversioned(_)) => {}
+            Some(.File { .. }) => { return Err("{path} has versions") }
+            Some(.Folder) => { return Err("{path} is a folder") }
+            None => {
+                if !create {
+                    return Err("there is no file {path}")
+                }
+                create_unversioned(store()?, place)?
+            }
+        }
+        Ok(UnversionedFile { place })
     }
 
     fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
@@ -107,7 +126,7 @@ provide squire:storage/Files {
     }
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
-        Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
+        Ok(u32((await copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?))?))
     }
 
     resource File { place: Place }
@@ -149,12 +168,38 @@ provide squire:storage/Files {
     fn File.labels(self) -> Result<List<Str>, Str> {
         labels(store()?, self.place)
     }
+
+    resource UnversionedFile { place: Place }
+
+    fn UnversionedFile.size(self) -> Result<U64, Str> {
+        Ok(u64(unversioned_size(store()?, self.place)?))
+    }
+
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str> {
+        read_at(store()?, self.place, offset: place_of(offset), count: int(count))
+    }
+
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str> {
+        write_at(store()?, self.place, place_of(offset), data)
+    }
+
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str> {
+        resize(store()?, self.place, place_of(size))
+    }
+
+    fn UnversionedFile.flush(self) -> Result<Nil, Str> {
+        flush(store()?, self.place)
+    }
 }
+
+/// `at` as an Int, or one that is past the end of any file.
+fn place_of(at: U64) -> Int { int(min(at, 1 << 62)) }
 
 fn info(found: Found) -> Option<FileInfo> {
     match found {
         .Folder => None,
-        .File { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
+        .File { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions), unversioned: false }),
+        .Unversioned(size) => Some(FileInfo { size: u64(size), versions: u32(0), unversioned: true }),
     }
 }
 
@@ -203,7 +248,7 @@ test "folders and files are kept in their zone" {
     assert_eq(note.write_all(bytes("hello"))?, 1)
 
     let docs = user.open_folder("docs")?
-    let file = FileInfo { size: 5, versions: 1 }
+    let file = FileInfo { size: 5, versions: 1, unversioned: false }
     assert_eq(docs.entries()?, [Entry { name: "note.txt", modified: Some(1_800_000_000), file: Some(file) }])
     assert_eq(user.entries()?, [Entry { name: "docs", modified: Some(1_800_000_000), file: None }])
     assert_eq(docs.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
@@ -235,7 +280,7 @@ test "files move, and go" {
     user.rename(old_path: "a", new_path: "docs/b", replace: false)?
     assert_eq(user.open_file("docs/b", create: false)?.read_all()?, bytes("text"))
     user.rename(old_path: "docs", new_path: "papers", replace: false)?
-    assert_eq(user.copy(path: "papers/b", copy_path: "c")?, 1)
+    assert_eq((await user.copy(path: "papers/b", copy_path: "c"))?, 1)
     assert_eq(user.rename(old_path: "c", new_path: "papers/b", replace: false), Err("there is something named 'b' already"))
     user.rename(old_path: "c", new_path: "papers/b", replace: true)?
     user.remove("papers/b")?
@@ -262,6 +307,67 @@ test "what is not there, or is something else, is an error" {
     assert_eq(why(user.create_folder("none/a")), "there is no such folder")
     assert_eq(why(user.create_folder("note/a")), "that is not a folder")
     assert_eq(why(user.open_folder("../system")), "'..' is not a name for a file or folder")
+}
+
+test "an unversioned file changes in place" {
+    let user = Zones.user()?
+    assert_eq(why(user.open_unversioned("db", create: false)), "there is no file db")
+    let db = user.open_unversioned("db", create: true)?
+    db.set_size(5000)?
+    db.write(4000, bytes("here"))?
+    db.write(4002, bytes("!"))?
+    db.flush()?
+    // Another handle has the same file.
+    let same = user.open_unversioned("db", create: false)?
+    assert_eq((same.size()?, same.read(3999, 6)?), (5000, bytes("\0he!e\0")))
+    assert_eq(same.read(4998, 10)?, bytes(2))
+    let info = FileInfo { size: 5000, versions: 0, unversioned: true }
+    assert_eq(user.entries()?, [Entry { name: "db", modified: Some(1_800_000_000), file: Some(info) }])
+    assert_eq(same.write(4999, bytes("no")), Err("the file has 5000 bytes, and not 2 from byte 4999"))
+    assert(same.write(0xffff_ffff_ffff_ffff, bytes("no")) is Err(_), "no file is that long")
+    db.set_size(3)?
+    assert_eq(db.size()?, 3)
+
+    // Neither kind is the other.
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("note", create: true)?
+    assert_eq(why(user.open_unversioned("docs", create: true)), "docs is a folder")
+    assert_eq(why(user.open_unversioned("note", create: true)), "note has versions")
+
+    // As a file it can be read, and copied to one that has versions.
+    db.write(0, bytes("one"))?
+    let file = user.open_file("db", create: false)?
+    assert_eq((file.read_all()?, file.labels()?), (bytes("one"), ["private"]))
+    assert_eq((await whole(file.read()?))?, bytes("one"))
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    let copied = user.open_unversioned("copy", create: false)?
+    assert_eq((copied.read(0, 9)?, user.open_file("copy", create: false)?.labels()?), (bytes("one"), ["private"]))
+    // Each changes alone, and another copy takes its place.
+    copied.write(0, bytes("two"))?
+    assert_eq(db.read(0, 9)?, bytes("one"))
+    db.set_size(20_000)?
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    assert_eq((copied.size()?, copied.read(0, 4)?), (20_000, bytes("one\0")))
+    db.set_size(0)?
+    assert_eq((await user.copy(path: "db", copy_path: "none"))?, 0)
+    assert_eq(user.open_unversioned("none", create: false)?.size()?, 0)
+    assert_eq((await user.copy(path: "db", copy_path: "db")), Err("a file cannot be copied to itself"))
+    assert_eq((await user.copy(path: "db", copy_path: "docs")), Err("that is a folder"))
+    assert_eq((await user.copy(path: "db", copy_path: "no/where")), Err("there is no such folder"))
+    assert((await user.copy(path: "db", copy_path: "note")) is Err(_), "its versions would be lost")
+    let refused = "that file is unversioned"
+    assert_eq(file.write_all(bytes("new")), Err(refused))
+    assert_eq((await user.copy(path: "note", copy_path: "db")), Err("that file was never saved"))
+    assert_eq(user.open_file("text", create: true)?.write_all(bytes("text"))?, 1)
+    assert_eq((await user.copy(path: "text", copy_path: "db")), Err(refused))
+    assert_eq((await user.save("db", sent(["new"]))), Err(refused))
+    assert_eq((file.versions() is Err(_), file.revert(1) is Err(_)), (true, true))
+
+    // What takes its place while it is read is not taken for it.
+    db.set_size(9)?
+    let reading = file.read()?
+    user.rename(old_path: "note", new_path: "db", replace: true)?
+    assert((await whole(reading)) is Err(_), "it is another file")
 }
 
 test "a cache entry is there once all its parts are" {

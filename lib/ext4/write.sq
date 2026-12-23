@@ -153,6 +153,40 @@ pub fn Volume<D>.write(self, file: Inode, start: Int, data: Bytes) -> Result<Ino
     self.changed(self.write_to(file, start, data))
 }
 
+/// Write `data` over what `file` has from byte `start` on, at once: it is not
+/// part of a transaction, nor in the journal. Until `flush`, a crash can
+/// leave any of the disk's sectors in it as they were.
+///
+/// Gives how many bytes it wrote. It stops at the end of the file, and where
+/// the file has no place on the disk yet: `write` gives it one.
+pub fn Volume<D>.overwrite(self, file: Inode, start: Int, data: Bytes) -> Result<Int, Str> {
+    let now = self.now_of_kind(file, .File)?
+    if self.blocks.changed.len() > 0 {
+        return Err("a file can only change in place between transactions")
+    }
+    if start < 0 {
+        return Err("a file cannot have bytes at {start}")
+    }
+    let size = self.superblock.block_size
+    let length = min(data.len(), max(0, now.size - start))
+    var done = 0
+    while done < length {
+        let at = start + done
+        let run = self.run(now, at / size)?
+        let Some(place) = run.start else { break }
+        let part = min(length - done, run.count * size - at % size)
+        self.blocks.overwrite(start: place, at: at % size, data[done..done + part])?
+        done += part
+    }
+    Ok(done)
+}
+
+/// Make all that `overwrite` wrote durable.
+pub fn Volume<D>.flush(self) -> Result<Nil, Str> {
+    self.writable()?
+    self.blocks.flush()
+}
+
 /// Make `file` `size` bytes long: what is past them is gone, and what is
 /// missing reads as zeros.
 pub fn Volume<D>.truncate(self, file: Inode, size: Int) -> Result<Inode, Str> {

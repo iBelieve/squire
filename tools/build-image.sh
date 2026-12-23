@@ -34,8 +34,8 @@
 # SQUIRE_TIME_CONFIG names a file to use instead of system/time.sqd, which
 # says which time servers a machine without a clock asks.
 #
-# Next to it, it makes a fresh disk (out-fresh-disk.img, ext4 with Squire's store
-# on it; needs e2fsprogs) holding the components in disk_files, for the
+# Next to it, it makes a fresh disk (out-fresh-disk.img, with a partition
+# for Squire's store: ext4; needs e2fsprogs) holding the components in disk_files, for the
 # shell to run from storage. tools/qemu-run.sh copies it to a disk of its
 # own the first time.
 set -euo pipefail
@@ -140,6 +140,7 @@ squire_files=(
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/disks.wasm=system/disks
     services/storage/store.wasm=system/store
     services/terminal/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell

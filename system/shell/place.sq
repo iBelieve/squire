@@ -120,7 +120,7 @@ pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str>
 
 pub fn Place.copy(self, from: Str, to: Str) -> Result<U32, Str> {
     let top = self.top()?
-    self.steps[top].folder.copy(path: from, copy_path: to)
+    await self.steps[top].folder.copy(path: from, copy_path: to)
 }
 
 // Which step is the folder the shell is in.
@@ -183,7 +183,7 @@ fake Zones {
         let files = saved.iter().filter(fn(kept) { kept.0.starts_with(start) })
         Ok(inside.map(fn(path) { Entry { name: Zones.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
             let (path, versions) = kept
-            let info = FileInfo { size: u64(versions[versions.len() - 1].len()), versions: u32(versions.len()) }
+            let info = FileInfo { size: u64(versions[versions.len() - 1].len()), versions: u32(versions.len()), unversioned: false }
             Entry { name: Zones.last(path), modified: None, file: Some(info) }
         }).to_list())
     }

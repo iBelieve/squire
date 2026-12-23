@@ -4,6 +4,7 @@
 //                                bytes
 //     program read START COUNT PATH    prints a sum of a part of one file
 //     program label              prints the volume's name
+//     program free               prints how many bytes are free
 //     program change CHANGE...   makes changes, such as "save|/a.txt|100|7":
 //                                see `make`
 use @/data/{SUM, made_up, sum}
@@ -47,6 +48,10 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
         "walk" => walk(volume, volume.root(), "", most: args[2].parse_int()?, depth: 0),
         "label" => {
             print(volume.label()?)
+            Ok(nil)
+        }
+        "free" => {
+            print(volume.free_bytes()?)
             Ok(nil)
         }
         _ => {
@@ -139,6 +144,8 @@ fn make(volume: Volume<Device>, line: Str) -> Result<Nil, Str> {
                 volume.save("{path}/{parts[3]}{i}", bytes(0))?
             }
         }
+        // Print how many bytes are free.
+        "free" => print(volume.free_bytes()?),
         // As many bytes as fit, a megabyte at a time.
         "fill" => {
             let file = volume.new_file()?

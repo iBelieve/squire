@@ -68,8 +68,8 @@
 //! (`lang::compile::Profile`), here as for `disk`. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
-//! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
-//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, on
+//! `disk` makes a fresh disk image (sparse), with a partition of Squire's
+//! own (256 MiB unless `--size` says): ext4, made by `mke2fs` from e2fsprogs, on
 //! which the store (`<store-package>`, `system/store`), run here, saves each
 //! `FILE` at `PLACE`: `user/PATH`, `system/PATH` or `apps/NAME/PATH`. It
 //! turns `.wasm` files into components as `build` does, and compiles a
@@ -85,6 +85,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 mod disk;
+mod gpt;
 mod share;
 mod squire;
 mod wiring;
