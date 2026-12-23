@@ -91,27 +91,34 @@ print([Day.Sat, .Sun, .Sat].iter().filter(fn(d) { d != .Sat }).to_list())
 // The number of a case, from 0, and a list with an item for each.
 enum Side { Edge, Newline, Word, Other }
 enum One { Only }
-fn Side.short(self) -> Str { ["e", "n", "w", "o"][int(self)] }
+fn Side.short(self) -> Str { ["e", "n", "w", "o"][self.index()] }
 class Counts {
     var of: List<Int>,
 }
-fn Counts.add(self, side: Side) { self.of[int(side)] += 1 }
+fn Counts.add(self, side: Side) { self.of[side.index()] += 1 }
 let counts = Counts { of: Side.cases().iter().map(fn(_) { 0 }).to_list() }
 for side in [Side.Word, .Other, .Word] {
     counts.add(side)
 }
 print(counts.of)
-print(Side.cases(), Side.cases().len(), One.cases(), int(One.Only))
+print(Side.cases(), Side.cases().len(), One.cases(), One.Only.index())
 for side in Side.cases() {
-    print(int(side), side, side.short(), Side.cases()[int(side)] == side)
+    print(side.index(), side, side.short(), Side.cases()[side.index()] == side)
 }
 var sides = Side.cases()
 sides.push(.Edge)
 sides[0] = .Other
 print(sides, Side.cases())
-print([Side.Newline, .Other].iter().map(int).to_list())
+print([Side.Newline, .Other].iter().map(fn(s) { s.index() }).to_list())
 ---
 // A function of the enum's own named cases comes first.
 enum Dir { Up, Down }
 fn Dir.cases() -> Int { 2 }
-print(Dir.cases(), int(Dir.Down))
+print(Dir.cases(), Dir.Down.index())
+---
+// So does its own index. What it is called on runs once.
+enum Day { Fri, Sat, Sun }
+enum Place { Here, There }
+fn Place.index(self) -> Str { "mine" }
+fn first(days: List<Day>) -> Day { print("asked"); days[0] }
+print(Day.Sun.index(), first([.Sat]).index(), Place.There.index())

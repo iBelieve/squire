@@ -210,6 +210,11 @@ pub fn Known.define_type(self, name: Str, info: TypeInfo) {
     self.hold_lists.clear()
 }
 
+pub fn Known.is_enum(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    self.types.get(name) is Some(TypeInfo { body: .Enum(_), .. })
+}
+
 /// Whether the type is an enum whose cases all hold nothing, so that they are its only
 /// values.
 pub fn Known.is_plain_enum(self, ty: Ty) -> Bool {

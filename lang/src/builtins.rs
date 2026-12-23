@@ -420,8 +420,8 @@ pub const BUILTINS: &[Builtin] = &[
         method: false,
         effect: Does::Nothing,
         compile: compiled::int,
-        doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point, a Str or the number of an enum's case (from 0) as an Int",
-        run: |interp, args| match &args[0] {
+        doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point or a Str as an Int",
+        run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
             // From -2^63 to the last Float before 2^63.
@@ -430,10 +430,6 @@ pub const BUILTINS: &[Builtin] = &[
             Value::Str(s) => crate::text::parse_int(s.as_bytes())
                 .map(Value::Int)
                 .ok_or_else(|| format!("{} is not an Int", quote(s))),
-            Value::Case(case, None) => {
-                let number = interp.case_number(case).map(Value::Int);
-                number.ok_or_else(|| format!("{case} is not a case"))
-            }
             _ => Err("bad argument".into()),
         },
     },

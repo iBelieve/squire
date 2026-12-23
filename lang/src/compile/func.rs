@@ -1926,6 +1926,19 @@ impl FnGen {
                         let ty = self.ty(e);
                         self.cases(c, &ty)?;
                     }
+                    Callee::CaseIndex => {
+                        let ty = self.ty(receiver);
+                        let Lowered::Enum { base, .. } = c.lower(&ty) else {
+                            return Err(format!("{ty} is not an enum"));
+                        };
+                        self.expr(c, receiver)?;
+                        // A case's tag is its index.
+                        self.emit(I::StructGet {
+                            struct_type_index: base,
+                            field_index: 0,
+                        });
+                        self.emit(I::I64ExtendI32U);
+                    }
                     Callee::Builtin => {
                         let mut all: Vec<&At<Expr>> = vec![receiver];
                         all.extend(&args.given);

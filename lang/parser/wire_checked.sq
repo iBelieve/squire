@@ -94,6 +94,7 @@ pub fn Writer.called(self, note: Note) {
             self.put(5)
             self.text(name)
         }
+        Some(.CaseIndex) => self.put(6),
     }
     self.filled(note)
 }

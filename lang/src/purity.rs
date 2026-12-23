@@ -1575,6 +1575,10 @@ impl<'p, 'a> Walk<'p, 'a> {
                     }
                     // A new list, of plain values.
                     Callee::Cases(_) => walk.made(node, 0, &Things::new()),
+                    Callee::CaseIndex => {
+                        walk.expr(receiver);
+                        Things::new()
+                    }
                     Callee::Builtin => {
                         let args = walk.args(Some(receiver), args);
                         walk.pos = at.pos;

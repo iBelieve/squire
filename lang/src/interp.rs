@@ -2123,10 +2123,13 @@ impl Interp {
         self.types.borrow().cases.get(name).cloned().unwrap_or_default()
     }
 
-    /// The number of `case` (its whole name) in its enum, from 0.
-    pub fn case_number(&self, case: &str) -> Option<i64> {
+    /// Which of its enum's cases `value` is, from 0.
+    fn case_index(&self, value: &Value) -> Option<i64> {
+        let Value::Case(case, _) = value else {
+            return None;
+        };
         let cases = self.cases_of(case.rsplit_once('.')?.0);
-        i64::try_from(cases.iter().position(|c| **c == *case)?).ok()
+        i64::try_from(cases.iter().position(|c| c == case)?).ok()
     }
 
     /// Evaluate a method call.
@@ -2148,6 +2151,15 @@ impl Interp {
                 all.extend(args);
                 match chosen {
                     Callee::Cases(_) => unreachable!("has no receiver"),
+                    Callee::CaseIndex => {
+                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
+                        let index = self.case_index(&values[0]);
+                        self.drop_all(temps)?;
+                        match index {
+                            Some(index) => Value::Int(index),
+                            None => return self.fail("not a case".into()),
+                        }
+                    }
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(f, &all, resources, env).await?
                     }

@@ -470,6 +470,8 @@ pub enum Callee {
     /// `Side.cases()`: a list of the cases of the enum with this name, which
     /// all hold nothing. `x` is the enum, as for a static function.
     Cases(Rc<str>),
+    /// `side.index()`: where the case `x` is in that list.
+    CaseIndex,
 }
 
 /// A piece of an interpolated string.

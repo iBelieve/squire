@@ -302,17 +302,6 @@ pub fn int(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         Ty::Float => f.emit(I::Call(rt::func::float_to_int)),
         Ty::Str => f.emit(I::Call(rt::func::parse_int)),
-        // A case's tag is its number.
-        ty @ Ty::Named(..) => {
-            let Lowered::Enum { base, .. } = c.lower(ty) else {
-                return Err(format!("int of a {ty}"));
-            };
-            f.emit(I::StructGet {
-                struct_type_index: base,
-                field_index: 0,
-            });
-            f.emit(I::I64ExtendI32U);
-        }
         _ => to_width(f, c, tys, Width::S64, "int")?,
     }
     Ok(())

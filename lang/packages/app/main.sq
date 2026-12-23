@@ -39,7 +39,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
         folded = if width > 1 { .Oblong { width: width / 2, height } } else { .Square(height) }
     }
     print(folded)
-    print(Lap.cases(), Lap.cases().iter().map(fn(lap) { int(lap) }).sum(), int(Lap.Last))
+    print(Lap.cases(), Lap.cases().iter().map(fn(lap) { lap.index() }).sum(), Lap.Last.index())
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
     var raw = Stored { x: 1, y: -2 }.to_bytes()
     Stored { x: 3, y: 4 }.write_to(raw, 0)
