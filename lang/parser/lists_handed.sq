@@ -380,7 +380,7 @@ pub fn Checker.used_after(self, name: Str, depth: Int) {
 pub fn Checker.names_differ(self, expr: Expr) -> Result<Nil, Str> {
     let Some(place) = expr.place() else { return Ok(nil) }
     let root = place.root
-    for around in self.loops {
+    for around in self.loops + self.heads {
         around.places_changed.push(place)
     }
     if let (true, Some((depth, _))) = (place.only_items(), self.local(root)) {
@@ -441,19 +441,23 @@ pub fn Checker.changing_places(self, value: Expr) -> Result<List<Place>, Str> {
     var places: List<Place> = []
     for tail in value.tails() {
         let Some(place) = tail.place() else { continue }
-        let found = self.local(place.root)
-        // Another name for one is a name for the same place.
-        if let (0, Some((depth, _))) = (place.fields.len(), found) {
-            places = places + self.named_places(depth, place.root)
-        }
-        let walked = match found { Some((_, local)) => local.item_of, None => None }
+        places = places + self.also_at(place)
+        let walked = match self.local(place.root) { Some((_, local)) => local.item_of, None => None }
         if let Some(items) = walked {
-            places.push(Place { root: items.root, fields: items.fields + place.fields })
+            let walked_at = Place { root: items.root, fields: items.fields + place.fields }
+            places = places + self.also_at(walked_at)
+            places.push(walked_at)
         } else if self.is_value(place.root) && self.list_frozen(tail)? is None {
             places.push(place)
         }
     }
     Ok(places)
+}
+
+/// The other places that `place` is, if its variable is another name for a list.
+fn Checker.also_at(self, place: Place) -> List<Place> {
+    let Some((depth, _)) = self.local(place.root) else { return [] }
+    self.named_places(depth, place.root).iter().map(fn(named) { Place { root: named.root, fields: named.fields + place.fields } }).to_list()
 }
 
 /// The places that `name`, of the scope at `depth`, is another name for.
@@ -468,6 +472,11 @@ pub fn Checker.note_name(self, depth: Int, name: Str, places: List<Place>) {
         Snapshot { depth, name, place, place_depth, at: self.at }
     }
     self.snapshots = self.snapshots.with(Snapshots { all: places.iter().map(of).to_list() })
+}
+
+/// The variable `name`, of the scope at `depth`, is no name for a list in another place any more.
+pub fn Checker.no_name(self, depth: Int, name: Str) {
+    self.snapshots = self.snapshots.only(fn(s) { s.depth != depth || s.name != name })
 }
 
 /// Forget the names in the scope at `depth`, which is closed, those for what is in it, and what its
