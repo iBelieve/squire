@@ -9,9 +9,17 @@
 //! function, handles no resource (what a call replaced drops as it
 //! returns) and cannot suspend. What it does is the same as when called:
 //! its arguments are evaluated first, in order, and its names are its own.
+//!
+//! One argument can wait: text, as in `ports.get(name).ok_or("no port for
+//! {name}")`, is made only where the function's code uses it. Most of the
+//! time it does not, and making it costs far more than the rest. Nobody can
+//! tell, as making it changes nothing and cannot fail
+//! ([`FnGen::can_wait`]; a string of more than 1 MiB can, which is then an
+//! error only if it is used), and the code does nothing before it that could
+//! change what it says ([`Quiet`]).
 
 use super::*;
-use crate::ast::Filled;
+use crate::ast::{Filled, Stmt};
 
 /// The biggest function compiled in place, by [`Size`]. What it calls is
 /// too, as long as they fit in this together. This much takes in a check of
@@ -33,6 +41,9 @@ pub(in crate::compile) struct Small {
     /// Its expressions, to look at their types: a generic function's
     /// depend on the copy.
     exprs: Vec<*const Expr>,
+    /// Whether its last parameter can be made late: it is used in one place,
+    /// and the code only looks at values until then.
+    late: bool,
 }
 
 /// The functions being compiled in place, and the locals they use.
@@ -116,7 +127,14 @@ impl FnGen {
         // The arguments: a number stays one in the function's code.
         let mut scope = Vec::new();
         let mut locals = Vec::new();
-        for (param, arg) in def.params.iter().zip(args) {
+        for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
+            if small.late && i + 1 == args.len() && self.can_wait(c, arg) {
+                let start = self.code.len();
+                self.expr(c, arg)?;
+                let code = self.code.split_off(start);
+                scope.push((param.name.clone(), Binding::Late(code.into())));
+                continue;
+            }
             self.expr(c, arg)?;
             let binding = match self.take_number() {
                 Some(i) => Binding::Constant(i),
@@ -174,6 +192,41 @@ impl FnGen {
         })
     }
 
+    /// Whether `e` is text that can as well be made later, or never: its
+    /// parts are names, fields and lengths, which cannot fail.
+    pub(super) fn can_wait(&self, c: &Compiler, e: &Expr) -> bool {
+        match e {
+            Expr::Str(_) => true,
+            Expr::Interp(pieces) => pieces.iter().all(|piece| match piece {
+                Piece::Text(_) => true,
+                Piece::Code(e) => {
+                    let ty = self.ty(c, e);
+                    let shows =
+                        ty.width().is_some() || matches!(ty, Ty::Str | Ty::Bool | Ty::Char | Ty::Float);
+                    shows && self.only_reads(c, e)
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` only reads what is there for sure.
+    fn only_reads(&self, c: &Compiler, e: &Expr) -> bool {
+        match e {
+            Expr::Str(_) | Expr::Int(..) | Expr::Bool(_) | Expr::Char(..) | Expr::Float(_) => true,
+            // A global may have no value yet.
+            Expr::Var(name) => self.lookup(name).is_some() || c.consts.contains_key(name),
+            Expr::Field(of, _) => self.only_reads(c, of),
+            Expr::Method(of, name, args, chosen) => {
+                matches!(&**name, "len" | "byte_len" | "char_len")
+                    && matches!(*chosen.borrow(), Callee::Builtin)
+                    && args.all().is_empty()
+                    && self.only_reads(c, of)
+            }
+            _ => false,
+        }
+    }
+
     /// A local that code compiled in place used before, or a new one.
     pub(super) fn free_local(&mut self, val: ValType) -> u32 {
         match self.inlining.free.iter().rposition(|(ty, _)| *ty == val) {
@@ -201,7 +254,13 @@ impl Size {
     fn of(def: &FnDef) -> Option<Small> {
         let mut s = Size::default();
         s.block(&def.body)?;
+        let mut quiet = Quiet {
+            name: def.params.last().map(|p| &*p.name),
+            uses: 0,
+        };
+        let late = quiet.block(&def.body) && quiet.uses == 1;
         Some(Small {
+            late,
             size: s.size,
             leaves: s.leaves,
             exprs: s.exprs,
@@ -307,6 +366,29 @@ impl Size {
             {
                 Some(())
             }
+            // Its message is code for when it fails: next to nothing where
+            // the function is called, but it has to go somewhere.
+            Expr::Call(callee, args, _)
+                if matches!(&callee.node, Expr::Var(f) if &**f == "assert")
+                    && matches!(args.given.get(1).map(|why| &why.node), Some(Expr::Interp(_))) =>
+            {
+                self.add(CALL)?;
+                self.expr(&args.given[0])?;
+                let Expr::Interp(pieces) = &args.given[1].node else {
+                    unreachable!("seen above")
+                };
+                pieces.iter().try_for_each(|piece| match piece {
+                    Piece::Text(_) => self.add(1),
+                    Piece::Code(e) => {
+                        self.add(CALL)?;
+                        self.expr(e)
+                    }
+                })
+            }
+            // It only ends by failing, so there is no loop to speak of.
+            Expr::While(cond, body) if matches!(cond.node, Expr::Bool(true)) && only_fails(body) => {
+                self.block(body)
+            }
             Expr::Call(callee, args, _) => {
                 self.add(CALL)?;
                 self.expr(callee)?;
@@ -366,6 +448,73 @@ impl Size {
             }
             Pattern::Or(either) => either.iter().try_for_each(|p| self.pattern(p)),
             _ => self.add(2),
+        }
+    }
+}
+
+/// Whether `body` is just `assert(false, why)`: in a `while true`, code that
+/// fails where a value of any type goes.
+fn only_fails(body: &Block) -> bool {
+    matches!(&body.stmts[..], [Stmt { kind: StmtKind::Expr(e), .. }] if matches!(&e.node, Expr::Call(callee, args, _)
+        if matches!(&callee.node, Expr::Var(f) if &**f == "assert")
+            && matches!(args.given.first().map(|ok| &ok.node), Some(Expr::Bool(false)))))
+}
+
+/// Looks for the uses of the parameter `name` in code that changes nothing
+/// and calls nothing, but for an `assert`.
+struct Quiet<'a> {
+    name: Option<&'a str>,
+    uses: u32,
+}
+
+impl Quiet<'_> {
+    fn block(&mut self, block: &Block) -> bool {
+        block.stmts.iter().all(|stmt| match &stmt.kind {
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Return(e) => e.iter().all(|e| self.expr(e)),
+            _ => false,
+        })
+    }
+
+    fn expr(&mut self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(name) => {
+                self.uses += u32::from(self.name == Some(&**name));
+                true
+            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Str(_)
+            | Expr::Case(_) => true,
+            Expr::Field(of, _) | Expr::Unary(_, of) => self.expr(of),
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) => self.expr(a) && self.expr(b),
+            Expr::Interp(pieces) => pieces.iter().all(|piece| match piece {
+                Piece::Text(_) => true,
+                Piece::Code(e) => self.expr(e),
+            }),
+            Expr::Call(callee, args, _) => {
+                let quiet = match &callee.node {
+                    Expr::Case(_) => true,
+                    Expr::Var(f) => &**f == "assert",
+                    _ => false,
+                };
+                quiet && args.all().iter().all(|arg| self.expr(arg))
+            }
+            Expr::Block(block) => self.block(block),
+            Expr::If(cond, then, otherwise) => {
+                self.expr(cond) && self.block(then) && otherwise.iter().all(|e| self.expr(e))
+            }
+            Expr::Match(subject, arms, _) => {
+                self.expr(subject)
+                    && arms
+                        .iter()
+                        .all(|arm| arm.guard.iter().all(|e| self.expr(e)) && self.expr(&arm.body))
+            }
+            Expr::While(_, body) => only_fails(body) && self.block(body),
+            _ => false,
         }
     }
 }

@@ -122,7 +122,7 @@ pub fn Blocks<D>.forget(self, number: Int) -> Nil {
 /// something else there (journal.sq).
 pub fn Blocks<D>.settle(self) -> Nil {
     for number in self.changed.keys().to_list() {
-        var data = self.changed.remove(number).unwrap_or(bytes(0))
+        var data = self.changed.remove(number).expect("a block that changed has data")
         if number != START / self.size {
             self.keep(number, data)
         }

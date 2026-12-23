@@ -157,6 +157,19 @@ fn closures_count() {
 }
 
 #[test]
+fn an_underscore_is_no_name() {
+    let error = "type error: _ is no name: it drops a value on purpose, so give the value a name to use it";
+    for code in [
+        "fn f() -> Int { let _ = 5; _ + 1 }",
+        "fn f() { var _ = 5; _ = 7 }",
+        "record P { x: Int }; fn f(p: P) -> Int { let _ = p; _.x }",
+    ] {
+        assert_eq!(eval(&[code]).last().unwrap(), error, "{code}");
+    }
+    assert_eq!(eval(&["let _ = 5", "_ + 1"]).last().unwrap(), error);
+}
+
+#[test]
 fn type_errors_stop_a_program_before_it_runs() {
     assert_eq!(
         one("1 + \"a\""),
@@ -2311,7 +2324,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }

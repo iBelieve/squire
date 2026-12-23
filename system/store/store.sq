@@ -100,10 +100,7 @@ pub fn Store<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
 
 /// What is at `path` on the disk, or an error if nothing is.
 pub fn Store<D>.inode(self, path: Str) -> Result<Inode, Str> {
-    match self.find(path)? {
-        Some(inode) => Ok(inode),
-        None => Err("there is no such file or folder"),
-    }
+    self.find(path)?.ok_or("there is no such file or folder")
 }
 
 /// All of the small file `file`.

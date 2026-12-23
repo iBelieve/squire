@@ -3219,6 +3219,39 @@ fn small_functions_are_compiled_in_place() {
 }
 
 #[test]
+fn a_message_is_made_only_where_it_is_used() {
+    // Making this one fails, so that it was made shows.
+    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+        fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
+    let program = |code: &str| {
+        format!(
+            "{start}fn go() -> Result<Nil, Str> {{ let a = long()\nprint(a.byte_len())\n{code}\nOk(nil) }}\nprint(go())"
+        )
+    };
+    for code in [
+        "print(found(1).ok_or(\"{a}{a}\")?)",
+        "print(found(1).expect(\"{a}{a}\"))",
+        "let r: Result<Int, Str> = Ok(1)\nprint(r.expect(\"{a}{a}\"))",
+        "assert(a != \"\", \"{a}{a}\")",
+    ] {
+        let run = compiled(&program(code));
+        assert!(run.1.is_none(), "{code}: {:?}", run.1);
+        let used = code
+            .replace("found(1)", "found(0)")
+            .replace("Ok(1)", "Err(\"no\")")
+            .replace("!=", "==");
+        assert!(compiled(&program(&used)).1.is_some(), "{used}");
+    }
+    // What can fail, or that the code changes before it is used, is made first.
+    for code in [
+        "let xs = [1]\nprint(found(1).ok_or(\"{xs[1]}\")?)",
+        "print(found(1).ok_or(str(1 / 0))?)",
+    ] {
+        assert!(compiled(&program(code)).1.is_some(), "{code}");
+    }
+}
+
+#[test]
 fn a_function_with_big_defaults_is_not_small() {
     let numbers = vec!["1"; 100].join(", ");
     let source = format!(

@@ -357,10 +357,11 @@ pub(crate) fn test_module(
     c.m.finish()
 }
 
-/// The names a top-level `let` or `var` defines.
+/// The names a top-level `let` or `var` defines. `_` is none: no code can
+/// read it, and each may have a type of its own.
 pub(crate) fn let_names(stmt: &Stmt) -> Vec<&Rc<str>> {
     match &stmt.kind {
-        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Let(name, ..) if &**name != "_" => vec![name],
         StmtKind::Unpack(pattern, _) => pattern.names(),
         _ => Vec::new(),
     }
@@ -687,17 +688,7 @@ impl<'a> Compiler<'a> {
             for name in let_names(stmt) {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
                 let ty = concrete(&ty, &[]);
-                let val = self.val(&ty);
-                let index = self.m.add_global(
-                    GlobalType {
-                        val_type: val,
-                        mutable: true,
-                        shared: false,
-                    },
-                    zero(val),
-                );
-                self.m.name_global(index, name.to_string());
-                self.globals.insert(name.clone(), (index, ty));
+                self.define_global(name, ty);
                 let set = self.m.add_global(
                     GlobalType {
                         val_type: ValType::I32,
@@ -716,7 +707,23 @@ impl<'a> Compiler<'a> {
         }
         self.consts = constants(stmts);
         self.consts
-            .retain(|name, _| self.globals[name].1.width().is_some());
+            .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
+    }
+
+    /// Add the global that holds `name`, a value of type `ty`.
+    pub(super) fn define_global(&mut self, name: &Rc<str>, ty: Ty) -> u32 {
+        let val = self.val(&ty);
+        let index = self.m.add_global(
+            GlobalType {
+                val_type: val,
+                mutable: true,
+                shared: false,
+            },
+            zero(val),
+        );
+        self.m.name_global(index, name.to_string());
+        self.globals.insert(name.clone(), (index, ty));
+        index
     }
 
     /// Functions running `stmts`, top-level statements, named after `name`.

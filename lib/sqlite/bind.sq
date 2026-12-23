@@ -379,7 +379,7 @@ fn Binder.case(self, base: Option<Expr>, arms: List<(Expr, Expr)>, other: Option
         None => nothing,
     }
     let code = Code.Case {
-        base: match value { Some(v) => Some(v.code), None => None },
+        base: value.map(fn(v) { v.code }),
         arms: all,
         other: otherwise.code,
     }

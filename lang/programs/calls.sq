@@ -157,3 +157,30 @@ var x = lowest + 1
 x += -1
 print(x)
 x += -1
+---
+// A message is made where it is used, and says what it would have before.
+class Counter { var n: Int }
+fn either(ok: Bool, why: Str) -> Str { if ok { "fine" } else { why } }
+fn after(c: Counter, why: Str) -> Str {
+    c.n += 1
+    why
+}
+fn twice(ok: Bool, why: Str) -> Str { if ok { either(false, why) } else { why } }
+fn port(ports: Map<Str, Int>, name: Str) -> Result<Int, Str> {
+    let n = ports.get(name).ok_or("no port for {name} in {ports.len()}")?
+    assert(n > 0, "the port of {name} is {n}")
+    Ok(n)
+}
+let c = Counter { n: 1 }
+print(either(true, "{c.n}"), either(false, "{c.n}"), after(c, "{c.n}"), c.n, twice(true, "{c.n}!"), twice(false, "{c.n}?"))
+let ports = Map.from([("http", 80), ("none", 0)].iter())
+print(port(ports, "http"), port(ports, "ftp"))
+for i in 1..3 {
+    var name = "a{i}"
+    let r = ports.get(name).ok_or("{i}: {name} of {name.byte_len()}")
+    name = "changed"
+    print(r, name)
+}
+let f = fn(o: Option<Int>, why: Str) { o.expect("{why} {c.n}") }
+print(f(Some(1), "x"))
+print(port(ports, "none"))

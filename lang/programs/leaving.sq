@@ -138,3 +138,45 @@ fn quarter(n: Int) -> Result<Int, Str> {
 print(quarter(8), quarter(6), quarter(5))
 let none: List<Str> = []
 print([1, 2, 3].last(), none.last(), ["a"].last())
+---
+// What to do with the value of an Option or a Result, without a match.
+fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
+let one = Some(4)
+let none: Option<Int> = None
+print(one.map(fn(n) { "<{n}>" }), none.map(fn(n) { "<{n}>" }))
+print(one.and_then(fn(n) { half(n).ok() }), Some(5).and_then(fn(n) { half(n).ok() }), none.and_then(fn(n) { half(n).ok() }))
+print(one.ok_or("nothing"), none.ok_or("nothing"), none.ok_or(7))
+print(half(4).map(fn(n) { [n, n] }), half(5).map(fn(n) { [n, n] }))
+print(half(8).and_then(half), half(6).and_then(half), half(5).and_then(half))
+print(half(4).ok(), half(5).ok(), half(5).ok().unwrap_or(-1))
+// f runs only if there is a value for it.
+var calls = 0
+let _ = none.map(fn(_) { calls += 1 })
+let _ = half(5).map(fn(_) { calls += 1 })
+let _ = one.map(fn(_) { calls += 1 })
+print(calls)
+fn third(xs: List<Int>) -> Result<Int, Str> {
+    let x = xs.get(2).ok_or("only {xs.len()}")?
+    Ok(x + 1)
+}
+print(third([1, 2, 3]), third([1]))
+print(one.expect("it is there"), half(4).expect("4 is even"))
+print(none.expect("it is there"))
+---
+fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
+print(half(5).expect("they are all even"))
+---
+// A list taken out of an Option or a Result changes on its own.
+let o = Some([1])
+var a = o.expect("x")
+a.push(2)
+let r: Result<List<Int>, Str> = o.ok_or("x")
+var b = r.expect("y")
+b.push(3)
+var c = r.ok().unwrap_or([])
+c.push(4)
+var e = [5]
+let none: Option<Int> = None
+let failed = none.ok_or(list(e))
+e.push(6)
+print(o, r, a, b, c, e, failed)
