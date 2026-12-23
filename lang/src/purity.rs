@@ -67,6 +67,11 @@ impl Defs {
         })
     }
 
+    /// The function or method with this global name.
+    pub fn function(&self, name: &str) -> Option<&Rc<FnDef>> {
+        self.fns.get(name)
+    }
+
     /// The code of them all.
     pub fn all(&self) -> impl Iterator<Item = &Rc<FnDef>> {
         self.fns.values().chain(self.defaults.values())
@@ -498,7 +503,7 @@ impl<'a> Pass<'a> {
                 ..Summary::default()
             };
         };
-        let params = match checker.recorded().fns.get(&(&**def as *const FnDef)) {
+        let params = match &def.ty {
             Some(Ty::Fn(params, ..)) => params.to_vec(),
             _ => vec![Ty::Var(0); def.params.len()],
         };
@@ -1208,16 +1213,10 @@ impl<'p, 'a> Walk<'p, 'a> {
         self.inside = inside.clone();
         self.inside.push(&**def);
         self.scopes.push(HashMap::new());
-        let ty = self
-            .pass
-            .checker
-            .recorded()
-            .fns
-            .get(&(&**def as *const FnDef))
-            .cloned();
+        let ty = &def.ty;
         for (i, param) in def.params.iter().enumerate() {
             let mut given = self.outside();
-            if let Some(Ty::Fn(params, ..)) = &ty {
+            if let Some(Ty::Fn(params, ..)) = ty {
                 given = self.fitting(given, &params[i]);
             }
             self.define(place(param), &param.name, given);
@@ -1356,23 +1355,18 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn set_field(&mut self, into: &Things, base: &At<Expr>, field: &str, value: &Things) {
-        let part = match self.ty(base) {
+        let part = match base.known_ty().cloned() {
             Some(Ty::Named(name, _)) => self.pass.types.is_part(&name, field),
             _ => false,
         };
         self.put(into, value, part);
     }
 
-    fn ty(&self, expr: &Expr) -> Option<Ty> {
-        let recorded: &'a crate::check::Recorded = self.pass.checker.recorded();
-        recorded.exprs.get(&(expr as *const Expr)).cloned()
-    }
-
     /// Walk `expr`, for what its value may be.
     fn expr(&mut self, expr: &At<Expr>) -> Things {
         self.pos = expr.pos;
         let value = self.value(expr);
-        match self.ty(expr) {
+        match expr.known_ty().cloned() {
             Some(ty) => self.fitting(value, &ty),
             None => value,
         }
@@ -1421,7 +1415,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             Expr::Field(base, field) => {
                 let value = self.expr(base);
-                match self.ty(base) {
+                match base.known_ty().cloned() {
                     Some(Ty::Named(ty, _)) => self.field(&value, &ty, field),
                     _ => self.all_in(&value),
                 }
@@ -1470,7 +1464,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 };
                 debug_assert!(std::ptr::eq(loop_head(iter), &**iter));
                 let items = self.expr(iter);
-                if let Some(Ty::Iter(item, _)) = self.ty(iter) {
+                if let Some(Ty::Iter(item, _)) = iter.known_ty().cloned() {
                     self.pos = iter.pos;
                     self.pull(
                         &items,
@@ -1481,7 +1475,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.owns(node, &each, &item);
                 }
                 self.scopes.push(HashMap::new());
-                match stream.get() {
+                match stream {
                     Some(stream) => {
                         self.define(node, &LOOP_STREAM.into(), items);
                         self.expr(stream);
@@ -1531,7 +1525,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.put(&new, &parts, true);
                 }
                 self.pos = at.pos;
-                if let Some(ty) = self.ty(expr) {
+                if let Some(ty) = at.known_ty().cloned() {
                     self.owns(node, &new, &ty);
                 }
                 new
@@ -1540,32 +1534,28 @@ impl<'p, 'a> Walk<'p, 'a> {
                 Some(name) => self.builtin_value(name),
                 None => self.closure(def),
             },
-            Expr::Call(callee, args, chosen) => {
-                let chosen = chosen.borrow().clone();
-                self.called(at, |walk| match (&chosen, &callee.node) {
-                    (Some(f), _) => {
-                        let args = walk.args(None, args);
-                        walk.pos = at.pos;
-                        walk.call(node, f, &args)
-                    }
-                    (None, Expr::Case(_)) => {
-                        let held = walk.exprs(args.all());
-                        walk.made(node, 0, &held)
-                    }
-                    (None, Expr::Var(name)) => walk.call_name(at, name, args),
-                    (None, _) => {
-                        let function = walk.expr(callee);
-                        let args = walk.args(None, args).into_iter().flatten().collect();
-                        walk.pos = at.pos;
-                        walk.run(node, &function, &args, &unknown(at.pos, "a function"))
-                    }
-                })
-            }
+            Expr::Call(callee, args, chosen) => self.called(at, |walk| match (chosen, &callee.node) {
+                (Some(f), _) => {
+                    let args = walk.args(None, args);
+                    walk.pos = at.pos;
+                    walk.call(node, f, &args)
+                }
+                (None, Expr::Case(_)) => {
+                    let held = walk.exprs(args.all());
+                    walk.made(node, 0, &held)
+                }
+                (None, Expr::Var(name)) => walk.call_name(at, name, args),
+                (None, _) => {
+                    let function = walk.expr(callee);
+                    let args = walk.args(None, args).into_iter().flatten().collect();
+                    walk.pos = at.pos;
+                    walk.run(node, &function, &args, &unknown(at.pos, "a function"))
+                }
+            }),
             // Whether an interface is there never changes while code runs.
             Expr::Method(..) if asks_about(expr).is_some() => Things::new(),
             Expr::Method(receiver, name, args, chosen) => {
-                let chosen = chosen.borrow().clone();
-                self.called(at, |walk| match &chosen {
+                self.called(at, |walk| match chosen {
                     Callee::Static(f) => {
                         let args = walk.args(None, args);
                         walk.pos = at.pos;
@@ -1598,7 +1588,7 @@ impl<'p, 'a> Walk<'p, 'a> {
     fn called(&mut self, at: &At<Expr>, walk: impl FnOnce(&mut Self) -> Things) -> Things {
         let value = walk(self);
         self.pos = at.pos;
-        if let Some(ty) = self.ty(at) {
+        if let Some(ty) = at.known_ty().cloned() {
             self.owns(place(&at.node), &value, &ty);
         }
         value
@@ -2285,16 +2275,12 @@ fn f(c: Counter, g: fn() -> Int) -> Int {
     let _e = [1, 2].iter().map(fn(x) { x * c.n }).sum() > 0
     1
 }";
-        let mut checker = Checker::default();
-        checker
-            .check_program(&crate::parser::parse(crate::session::PRELUDE).unwrap())
-            .unwrap();
-        let block = crate::parser::parse(program).unwrap();
-        checker.check_program(&block).unwrap();
+        let (mut checker, _) = Checker::new();
+        let block = checker.code(program, 1, None).unwrap().block;
         let StmtKind::Fn(def) = &block.stmts.last().unwrap().kind else {
             panic!("f is a function");
         };
-        let Some(Ty::Fn(params, ..)) = checker.recorded().fns.get(&(&**def as *const FnDef)) else {
+        let Some(Ty::Fn(params, ..)) = &def.ty else {
             panic!("f has a type");
         };
         let names: Vec<(Rc<str>, Ty)> = def

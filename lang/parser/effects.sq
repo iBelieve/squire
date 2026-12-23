@@ -1,0 +1,438 @@
+// Which functions can suspend: the checker's effect inference.
+//
+// Squire has no `async fn`, but in an `interface` block, whose functions have
+// no code to tell from. A function suspends (waits while other tasks run) if
+// it calls something that suspends: a built-in like `yield_now`, an async
+// import of its world, or another function that suspends, including one it was
+// passed. The checker works this out as it checks, with a graph:
+//
+// - Every function type's effect (`Eff`) is a node. Unifying two function types
+//   merges their nodes into one class, as values flow where values of the other
+//   type flow: a list holding two closures suspends when called if either does.
+// - Calling a function adds an edge from the callee's node to the caller's own:
+//   if the callee suspends, so does the caller. Edges point one way, so a
+//   caller that suspends does not make its callees suspend.
+// - A top-level function's parameters of function type are labelled effect
+//   parameters, and its own effect is whatever reaches it: always (some path
+//   from a suspending call), or if one of those parameters suspends (`deps`),
+//   or never. Each call instantiates that afresh, so a function that calls what
+//   it is passed is as polymorphic in whether it suspends as it is in its types.
+//
+// Functions of the input being checked call each other before all their bodies
+// are checked, so their calls wait in `pending` until the end of the input,
+// when `Effects.solve` works the graph out to a fixed point.
+use @/lexer/Pos
+use @/types/{Eff, NEVER, Ty}
+
+/// Why a node suspends: the call that makes it, and what that calls
+/// (`yield_now`, `fetch`), for messages.
+pub record Why { at: Pos, what: Str }
+
+/// An effect parameter: the top-level function whose it is, and which.
+pub record Label { owner: Str, index: Int }
+
+class Node {
+    var parent: Int,
+    /// Why it suspends by itself, if it does: a suspending built-in, or an
+    /// annotation.
+    var suspends: Option<Why>,
+    /// The effect parameters in its class, by their places in `Effects.labels`.
+    var labels: Set<Int>,
+    /// Why it must not suspend, if it must not.
+    var never: Option<Str>,
+}
+
+record Edge { from: Int, to: Int, why: Why }
+
+/// A copy that a call has of a node of its callee's type.
+pub record Copied { node: Int, copy: Int }
+
+/// A call of a function of this input, whose effect is not known until its body
+/// is checked.
+record Pending {
+    callee: Str,
+    /// Its effect parameters' nodes at the call.
+    params: List<Int>,
+    /// Its own effect, and those of functions it gives back.
+    outs: List<Copied>,
+    at: Pos,
+}
+
+/// A function of the input being checked: its effect parameters' nodes
+/// (labelled), and its own effect's node.
+pub record Provisional { params: List<Int>, own_node: Int }
+
+/// What a top-level function's effect turned out to be.
+pub record Solved {
+    /// Why it suspends whatever it is passed, if it does.
+    always: Option<Why>,
+    /// The effect parameters that make it suspend.
+    deps: List<Int>,
+}
+
+/// Why a class suspends, if it does, and the labels that reach it.
+class Reach {
+    var why: Option<Why>,
+    var labels: Set<Int>,
+}
+
+pub class Effects {
+    var nodes: List<Node>,
+    /// Every effect parameter.
+    var labels: List<Label>,
+    var edges: List<Edge>,
+    var known_edges: Set<(Int, Int)>,
+    var pending: List<Pending>,
+    /// The functions of the input.
+    var functions: Map<Str, Provisional>,
+    /// Once `solve` ran, what reaches the root of each class.
+    var solved: Option<List<Reach>>,
+}
+
+pub fn Effects.new() -> Effects {
+    Effects { nodes: [], labels: [], edges: [], known_edges: Set(), pending: [], functions: Map(), solved: None }
+}
+
+pub fn Effects.fresh(self) -> Int {
+    let n = self.nodes.len()
+    self.nodes.push(Node { parent: n, suspends: None, labels: Set(), never: None })
+    n
+}
+
+/// A node for effect parameter `index` of the top-level function `owner`.
+pub fn Effects.labelled(self, owner: Str, index: Int) -> Int {
+    let n = self.fresh()
+    self.nodes[n].labels.insert(self.labels.len())
+    self.labels.push(Label { owner, index })
+    n
+}
+
+/// The root of the class that `n` is in.
+pub fn Effects.find(self, n: Int) -> Int {
+    let node = self.nodes[n]
+    if node.parent != n {
+        // Those after the next are then that much nearer.
+        node.parent = self.find(node.parent)
+    }
+    node.parent
+}
+
+/// The node `n` suspends by itself. (`solve` finds out about one that must
+/// not.)
+pub fn Effects.flag(self, n: Int, why: Why) {
+    let root = self.nodes[self.find(n)]
+    if root.suspends == None {
+        root.suspends = Some(why)
+    }
+}
+
+/// The node `n` must never suspend, because `why`.
+pub fn Effects.pin_never(self, n: Int, why: Str) {
+    let root = self.nodes[self.find(n)]
+    if root.never == None {
+        root.never = Some(why)
+    }
+}
+
+/// Merge the classes of `a` and `with`.
+pub fn Effects.union(self, a: Int, with: Int) {
+    let (root, other) = (self.find(a), self.find(with))
+    if root == other {
+        return
+    }
+    let (into, from) = (self.nodes[root], self.nodes[other])
+    from.parent = root
+    into.labels = into.labels.union(from.labels)
+    if into.suspends == None {
+        into.suspends = from.suspends
+    }
+    if into.never == None {
+        into.never = from.never
+    }
+}
+
+/// A copy to check functions with whose own effects are known.
+pub fn Effects.for_trial(self) -> Effects {
+    let nodes = self.nodes.iter().map(fn(n) { Node { parent: n.parent, suspends: n.suspends, labels: n.labels.copy(), never: n.never } }).to_list()
+    Effects { nodes: list(nodes), labels: list(self.labels), edges: list(self.edges), known_edges: self.known_edges.copy(), pending: [], functions: Map(), solved: None }
+}
+
+/// Calling something of effect `from` makes `to` suspend if it does.
+pub fn Effects.edge(self, from: Int, to: Int, why: Why) {
+    if !self.known_edges.contains((from, to)) {
+        self.known_edges.insert((from, to))
+        self.edges.push(Edge { from, to, why })
+    }
+}
+
+/// `name` is a function of this input.
+pub fn Effects.define(self, name: Str, known: Provisional) { self.functions.insert(name, known) }
+
+/// The function `name` of this input.
+pub fn Effects.function(self, name: Str) -> Option<Provisional> { self.functions.get(name) }
+
+/// A call of `callee`, a function of this input, at which its effect parameters
+/// are the nodes `params`, and nodes of its type are copied as `outs`: its own
+/// effect's, and those of the functions it gives back.
+pub fn Effects.pend(self, callee: Str, params: List<Int>, outs: List<Copied>, at: Pos) {
+    self.pending.push(Pending { callee, params: list(params), outs: list(outs), at })
+}
+
+/// Work out which classes suspend, to a fixed point: a call of a function of
+/// this input suspends if that function does (with the arguments it gets).
+/// Errors if a node that must never suspend does, with where the call that makes
+/// it is.
+pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
+    var reached = self.reach()
+    while self.follow_calls(reached) {
+        reached = self.reach()
+    }
+    for (i, node) in self.nodes.iter().enumerate() {
+        if let (true, Some(never), Some(why)) = (node.parent == i, node.never, reached[i].why) {
+            return Err(("{never}, but it calls {why.what} (line {why.at.line}), which can suspend", why.at))
+        }
+    }
+    self.solved = Some(reached)
+    Ok(nil)
+}
+
+/// Give each pending call what its callee turned out to do. Whether that
+/// changed the graph.
+fn Effects.follow_calls(self, reached: List<Reach>) -> Bool {
+    var changed = false
+    for call in list(self.pending) {
+        if let Some(callee) = self.functions.get(call.callee) {
+            let why = Why { at: call.at, what: call.callee }
+            if self.follow_params(call, callee.params, reached, why) {
+                changed = true
+            }
+            for out in call.outs {
+                if self.follow_out(call, out, reached, why) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The call's parameters: one that the function makes suspend (passing it one
+/// that does) suspends at the call too, and two of one class (one passed to the
+/// other) are one class at the call too.
+fn Effects.follow_params(self, call: Pending, params: List<Int>, reached: List<Reach>, why: Why) -> Bool {
+    var changed = false
+    for ((i, node), copy) in params.iter().enumerate().zip(call.params) {
+        if reached[self.find(node)].why != None && self.suspend_at_call(copy, reached, why) {
+            changed = true
+        }
+        for j in (i + 1)..min(params.len(), call.params.len()) {
+            if self.find(node) == self.find(params[j]) && self.find(copy) != self.find(call.params[j]) {
+                self.union(a: copy, with: call.params[j])
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// What the call has of the callee's effect, or of a function's that it gives
+/// back.
+fn Effects.follow_out(self, call: Pending, out: Copied, reached: List<Reach>, why: Why) -> Bool {
+    let of = reached[self.find(out.node)]
+    var changed = of.why != None && self.suspend_at_call(out.copy, reached, why)
+    for label in self.labels_of(of) {
+        if let (true, Some(param)) = (label.owner == call.callee, call.params.get(label.index)) {
+            if !self.known_edges.contains((param, out.copy)) {
+                self.edge(from: param, to: out.copy, why)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// The class of `copy` suspends. Whether that is new.
+fn Effects.suspend_at_call(self, copy: Int, reached: List<Reach>, why: Why) -> Bool {
+    let root = self.find(copy)
+    if reached[root].why != None || self.nodes[root].suspends != None {
+        return false
+    }
+    self.nodes[root].suspends = Some(why)
+    true
+}
+
+/// For each class's root: why it suspends, if it does (the call that makes it,
+/// the nearest first), and the labels that reach it, through its class and
+/// calls.
+fn Effects.reach(self) -> List<Reach> {
+    let reached = self.nodes.iter().map(fn(node) { Reach { why: node.suspends, labels: node.labels.copy() } }).to_list()
+    let edges = self.edges.iter().map(fn(e) { Edge { from: self.find(e.from), to: self.find(e.to), why: e.why } })
+        .filter(fn(e) { e.from != e.to }).to_list()
+    var changed = true
+    while changed {
+        changed = false
+        for edge in edges {
+            let to = reached[edge.to]
+            if reached[edge.from].why != None && to.why == None {
+                to.why = Some(edge.why)
+                changed = true
+            }
+        }
+    }
+    spread_labels(reached, edges)
+    reached
+}
+
+/// Give each class the labels of those that lead to it.
+fn spread_labels(reached: List<Reach>, edges: List<Edge>) {
+    var next: List<List<Int>> = reached.iter().map(fn(_) { [] }).to_list()
+    for edge in edges {
+        next[edge.from].push(edge.to)
+    }
+    // Each label that a class got, and has not passed on yet.
+    var fresh: List<(Int, Int)> = []
+    for (class_at, reach) in reached.iter().enumerate() {
+        for label in reach.labels.iter() {
+            fresh.push((class_at, label))
+        }
+    }
+    while fresh.len() > 0 {
+        let (from, label) = fresh.pop()
+        for to in next[from] {
+            let known = reached[to]
+            if !known.labels.contains(label) {
+                known.labels.insert(label)
+                fresh.push((to, label))
+            }
+        }
+    }
+}
+
+/// The effect parameters that reach a class.
+fn Effects.labels_of(self, reached: Reach) -> List<Label> { reached.labels.iter().map(fn(label) { self.labels[label] }).to_list() }
+
+/// Once solved, what reaches the class of `n`.
+fn Effects.reach_of(self, n: Int) -> Option<Reach> { self.solved?.get(self.find(n)) }
+
+/// What the effect of the top-level function `name` turned out to be, once
+/// solved.
+pub fn Effects.solved_function(self, name: Str) -> Option<Solved> {
+    let reached = self.reach_of(self.functions.get(name)?.own_node)?
+    Some(Solved { always: reached.why, deps: indices(self.labels_of(reached).iter().filter(fn(l) { l.owner == name }).to_list()) })
+}
+
+/// Which effect parameters they are, in order.
+fn indices(labels: List<Label>) -> List<Int> { labels.iter().map(fn(l) { l.index }).to_list().sort() }
+
+/// The effect a node turned out to have, once solved: in terms of the effect
+/// parameters of the one function whose they are, or `Suspends` if they are of
+/// several (or `labels` is false: in a global's type, which no function's
+/// parameters can reach). Before solving, the node itself.
+pub fn Effects.settled(self, n: Int, labels: Bool) -> Eff {
+    let Some(reached) = self.reach_of(n) else { return .Node(self.find(n)) }
+    let known = self.labels_of(reached)
+    if reached.why != None {
+        .Suspends
+    } else if known.len() == 0 {
+        NEVER
+    } else if labels && known.iter().all(fn(l) { l.owner == known[0].owner }) {
+        .Params(indices(known))
+    } else {
+        .Suspends
+    }
+}
+
+/// `settled` for a node of the type of the function `owner`: in terms of its
+/// effect parameters, or `Suspends` if another function's reach it too.
+pub fn Effects.settled_for(self, n: Int, owner: Str) -> Eff {
+    match self.reach_of(n) {
+        Some(reached) if self.labels_of(reached).iter().any(fn(l) { l.owner != owner }) => .Suspends,
+        _ => self.settled(n, labels: true),
+    }
+}
+
+/// Once solved: whether `n` can suspend in some call of the function whose code
+/// it is in (it suspends, or an effect parameter reaches it).
+pub fn Effects.may_suspend(self, n: Int) -> Bool { self.settled(n, labels: false) != NEVER }
+
+/// Why `n` is known to suspend now, if it is: before solving, only if it was
+/// flagged.
+pub fn Effects.why(self, n: Int) -> Option<Why> {
+    match self.reach_of(n) {
+        Some(reached) => reached.why,
+        None => self.nodes[self.find(n)].suspends,
+    }
+}
+
+/// `ty` with every effect node replaced as `settled` says.
+pub fn Effects.settled_type(self, ty: Ty, labels: Bool) -> Ty {
+    ty.with(
+        fn(part) { self.settled_type(part, labels) },
+        effect: fn(eff) { match eff { .Node(n) => self.settled(n, labels), _ => eff } },
+    )
+}
+
+fn why(line: U32, what: Str) -> Why { Why { at: Pos { line, col: 1 }, what } }
+
+/// A function `name` of the input, with this many effect parameters.
+fn Effects.with_function(self, name: Str, params: Int) -> Provisional {
+    let nodes = (0..params).iter().map(fn(i) { self.labelled(name, i) }).to_list()
+    let known = Provisional { params: nodes, own_node: self.fresh() }
+    self.define(name, known)
+    known
+}
+
+test "a function that calls what it is passed suspends if that does" {
+    let effects = Effects.new()
+    let each = effects.with_function("each", params: 2)
+    // It calls its second parameter.
+    effects.edge(from: each.params[1], to: each.own_node, why(2, "f"))
+    // One calls each with a function that suspends, and one with one that
+    // does not.
+    let waits = effects.with_function("waits", params: 0)
+    let (quiet, passed) = (effects.fresh(), effects.fresh())
+    effects.flag(passed, why(5, "yield_now"))
+    effects.pend("each", params: [quiet, passed], outs: [Copied { node: each.own_node, copy: waits.own_node }], at: Pos { line: 6, col: 1 })
+    let calm = effects.with_function("calm", params: 0)
+    effects.pend("each", params: [passed, quiet], outs: [Copied { node: each.own_node, copy: calm.own_node }], at: Pos { line: 9, col: 1 })
+    assert_eq((effects.why(passed), effects.why(waits.own_node)), (Some(why(5, "yield_now")), None))
+    assert_eq(effects.settled(quiet, labels: true), .Node(quiet))
+    effects.solve().map_err(fn(e) { e.0 })?
+    assert_eq(effects.solved_function("each"), Some(Solved { always: None, deps: [1] }))
+    assert_eq(effects.solved_function("waits"), Some(Solved { always: Some(why(6, "each")), deps: [] }))
+    assert_eq(effects.solved_function("calm"), Some(Solved { always: None, deps: [] }))
+    assert_eq(effects.solved_function("other"), None)
+    assert_eq((effects.settled(each.own_node, labels: true), effects.settled(each.own_node, labels: false)), (.Params([1]), .Suspends))
+    assert_eq((effects.settled_for(each.own_node, "each"), effects.settled_for(each.own_node, "calm")), (.Params([1]), .Suspends))
+    assert_eq((effects.may_suspend(waits.own_node), effects.may_suspend(calm.own_node)), (true, false))
+    assert_eq(effects.why(waits.own_node), Some(why(6, "each")))
+    let made = effects.settled_type(.List(.Fn { params: [], ret: .Nil, eff: .Node(quiet) }), labels: true)
+    assert_eq(made, .List(.Fn { params: [], ret: .Nil, eff: NEVER }))
+    assert_eq(effects.function("calm"), Some(calm))
+}
+
+test "one class suspends as a whole" {
+    let effects = Effects.new()
+    let (a, b, c) = (effects.fresh(), effects.labelled("f", 0), effects.labelled("g", 0))
+    effects.flag(a, why(1, "sleep"))
+    effects.union(a: b, with: a)
+    effects.union(a: a, with: b)
+    effects.pin_never(c, "g is passed to a driver")
+    assert_eq(effects.find(a), effects.find(b))
+    effects.solve().map_err(fn(e) { e.0 })?
+    assert_eq((effects.settled(b, labels: true), effects.settled(c, labels: true)), (.Suspends, .Params([0])))
+    effects.union(a: c, with: a)
+    assert_eq(effects.solve(), Err(("g is passed to a driver, but it calls sleep (line 1), which can suspend", Pos { line: 1, col: 1 })))
+}
+
+test "two parameters that are one in the function are one at its calls" {
+    let effects = Effects.new()
+    let both = effects.with_function("both", params: 2)
+    effects.union(a: both.params[0], with: both.params[1])
+    effects.flag(both.params[0], why(1, "sleep"))
+    let (x, y) = (effects.fresh(), effects.fresh())
+    effects.pend("both", params: [x, y], outs: [], at: Pos { line: 3, col: 1 })
+    effects.solve().map_err(fn(e) { e.0 })?
+    assert_eq(effects.find(x), effects.find(y))
+    assert_eq(effects.why(y), Some(why(3, "both")))
+}
