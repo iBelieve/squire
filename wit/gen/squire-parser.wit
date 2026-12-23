@@ -3,29 +3,49 @@
 package squire:parser@0.1.0;
 
 interface syntax {
-  /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
-  ///
-  /// It is not types of its own because a compiler reads the parser's
-  /// source with the parser from before a change to it (the seed): new
-  /// syntax must not change what the two agree on.
-  record encoded {
-    /// All of the numbers are one list, in parts because a list holds
-    /// only so many.
-    numbers: list<list<u32>>,
-    /// Names and strings, which the numbers count from 0.
-    texts: list<string>,
-    floats: list<f64>,
-  }
-
-  /// Why source text is not a program, and where: a line and a column (in
-  /// characters), from 1.
-  record syntax-error {
+  /// A place in the source: a line and a column (in characters), from 1.
+  record pos {
     line: u32,
     col: u32,
+  }
+
+  /// Why source text is not a program, and where.
+  record syntax-error {
+    at: pos,
     message: string,
-    /// Whether the source just stopped too soon: more lines could finish
-    /// it.
+    /// Whether the source just stopped too soon: more lines could finish it
+    /// (an open bracket, a trailing operator).
     incomplete: bool,
+  }
+
+  /// What a package calls a library, and which of the packages it is.
+  record library {
+    name: string,
+    %package: s64,
+  }
+
+  record %package {
+    name: string,
+    libraries: list<library>,
+  }
+
+  /// What is wrong with a program, and where.
+  record problem {
+    at: pos,
+    message: string,
+    is-syntax: bool,
+  }
+
+  record source {
+    /// Where it is, as the person knows it.
+    path: string,
+    /// Which of the packages it is in.
+    %package: s64,
+    /// Its path in the module tree, `commands/ls`; empty for the root.
+    module: string,
+    /// The number of its first line in the whole program.
+    line: u32,
+    text: string,
   }
 
   /// A file, or the files of a package and of the libraries it uses.
@@ -38,36 +58,18 @@ interface syntax {
     library: bool,
   }
 
-  record source {
-    /// Where it is, as the person knows it.
-    path: string,
-    /// Which of the packages it is in.
-    %package: u32,
-    /// Its path in the module tree, `commands/ls`; empty for the root.
-    module: string,
-    /// The number of its first line in the whole program.
-    line: u32,
-    text: string,
-  }
-
-  record %package {
-    name: string,
-    libraries: list<library>,
-  }
-
-  /// What a package calls a library, and which of the packages it is.
-  record library {
-    name: string,
-    %package: u32,
-  }
-
-  /// What is wrong with a program, and where: with its syntax, or what its
-  /// files ask of each other.
-  record problem {
-    line: u32,
-    col: u32,
-    message: string,
-    is-syntax: bool,
+  /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+  ///
+  /// It is not types of its own because a compiler reads the parser's
+  /// source with the parser from before a change to it (the seed): new
+  /// syntax must not change what the two agree on.
+  record encoded {
+    /// All of the numbers are one list, in parts because a list holds
+    /// only so many.
+    numbers: list<list<u32>>,
+    /// Names and strings, which the numbers count from 0.
+    texts: list<string>,
+    floats: list<f64>,
   }
 
   /// The tokens of `source`, whose first line is number `line`.
