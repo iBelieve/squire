@@ -95,6 +95,7 @@ const HELP: &[&str] = &[
     "  let b: U8 = 0xff                sized integers: U8 U16 U32 U64 S8 S16 S32 (Int is 64 bits);",
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
+    "  [0].repeat(n)   [a, b].repeat(n)    a list's items n times over: here, a list of n zeros",
     "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
     "  p.set_bytes(2, q)  p.push_bytes(q)              write Bytes over, or after, others",
     "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
