@@ -1,0 +1,54 @@
+use disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
+
+/// A disk, which nothing more is written to once it failed: what is on it
+/// is not known then, so what depends on it could be damaged.
+pub class Sectors<D: Disk> {
+    disk: D,
+    var failed: Option<Str>,
+}
+
+pub fn Sectors<D>.new(disk: D) -> Sectors<D> {
+    Sectors { disk: disk, failed: None }
+}
+
+/// The `count` sectors from sector `start`: any number of them.
+pub fn Sectors<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
+    self.noted(read_bytes(self.disk, start: start * SECTOR, count: count * SECTOR))
+}
+
+/// Write `data`, whole sectors, from sector `start` on.
+pub fn Sectors<D>.write(self, start: Int, data: Bytes) -> Result<Nil, Str> {
+    self.check()?
+    let most = MAX_SECTORS * SECTOR
+    var at = 0
+    while at < data.len() {
+        let end = min(data.len(), at + most)
+        let whole = at == 0 && end == data.len()
+        let sector = start + at / SECTOR
+        self.noted(if whole { self.disk.write(sector, data) } else { self.disk.write(sector, data[at..end]) })?
+        at = end
+    }
+    Ok(nil)
+}
+
+/// Make all that was written durable, before what is written next.
+pub fn Sectors<D>.flush(self) -> Result<Nil, Str> {
+    self.check()?
+    self.noted(self.disk.flush())
+}
+
+/// Fail if the disk did.
+pub fn Sectors<D>.check(self) -> Result<Nil, Str> {
+    match self.failed {
+        Some(why) => Err("the disk failed, so the volume has to be opened again: {why}"),
+        None => Ok(nil),
+    }
+}
+
+fn Sectors<D>.noted<T>(self, result: Result<T, Str>) -> Result<T, Str> {
+    match result {
+        Ok(_) => {}
+        Err(why) => { self.failed = Some(why) }
+    }
+    result
+}

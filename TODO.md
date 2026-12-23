@@ -5,13 +5,30 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## ext4 in Squire (`lib/ext4`)
 
 - Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
-- Move a folder into another folder.
-- Rename over a name that exists, replacing it in one step.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
 - Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
 - Test with disks that the Linux kernel's own driver wrote. The tests only use e2fsprogs.
+
+## FAT in Squire (`lib/fat`)
+
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
+- Rename in one step. A crash in the middle of it can leave a file with both names.
+- Change part of a file, or add to its end. Files are written whole now.
+- Fill the gaps in a root folder of fixed size (FAT12 and FAT16) with long names that cross a sector. It can be full too early.
+- Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
+- Read exFAT, which SD cards and USB sticks larger than 32 GB have.
+- Say how much room is free.
+- Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
+
+## Partitions (`lib/disk`)
+
+- List the partitions inside an extended one: those after the fourth of an old partition table (MBR).
+- Use the second copy of a GPT when the first is damaged. It is an error now.
+- Make and change partition tables. They can only be read.
+- Use disks with sectors other than 512 bytes.
 
 ## The store (`system/store`)
 
@@ -20,7 +37,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
-- Give files the time they changed. The disk says 1970 for all of them.
+- Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
+- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
 ## Language
 
@@ -33,7 +51,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
-- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
@@ -50,6 +67,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
@@ -61,6 +80,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Restart the SSH server if it traps. It stays stopped now.
 - Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
-- Keep the times and permissions of copied files (`scp -p`). The store has neither.
+- Show when files changed over `sftp`, which the store knows.
+- Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

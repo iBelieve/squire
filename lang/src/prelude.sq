@@ -776,10 +776,7 @@ fn Str.find(self, part: Str) -> Option<Int> {
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    match self.byte_find(part) {
-        Some(_) => true
-        None => false
-    }
+    self.byte_find(part) is Some(_)
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

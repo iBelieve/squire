@@ -1,4 +1,5 @@
 // The file system the store is in, and how it changes.
+use squire:clock/WallClock
 use ext4/{Disk, Inode, Volume}
 
 /// The folder all of it is in, and the file there that says what it is.
@@ -56,9 +57,17 @@ pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
     Ok(store)
 }
 
-/// Do `f`, which makes changes: all of them if it succeeds, or none.
+/// The time, in seconds since 1970; 0 if the machine has no clock that knows
+/// it.
+pub fn Store<D>.now(self) -> Int {
+    int(WallClock.now())
+}
+
+/// Do `f`, which makes changes: all of them if it succeeds, or none. What it
+/// changes gets the time that it is now.
 pub fn Store<D>.change<T>(self, f: fn() -> Result<T, Str>) -> Result<T, Str> {
     self.recover()?
+    self.volume.set_time(self.now())
     match await f() {
         Ok(value) => {
             self.unsure = true
