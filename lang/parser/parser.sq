@@ -18,7 +18,7 @@
 // item     = ("let" | "var") NAME [":" type] "=" expr
 //          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
 //                                                       unpack: NAME | "_" | tuple)
-//          | signature block
+//          | signature {claim} block
 //          | "record" NAME "{" {NAME ":" type ","} "}"
 //          | "record" NAME ("le" | "be") "{" {NAME ":" type "at" INT [".." INT] ","} "}"
 //          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
@@ -52,11 +52,16 @@
 //          | (NAME | case) "{" {NAME [":" pattern] ","} [".."] "}"
 // range    = [end] ".." [end] | [end] "..=" end;  end = ["-"] INT | CHAR   (of CHARs: only "..=")
 // tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
-// method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike]
+// method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike] {contract}
 // params   = [param {"," param}];  param = ["own"] NAME [":" type ["=" expr]]
 // alike    = "symmetric" "(" NAME "," NAME {"," NAME} ")"
-// needs    = "requires" NAME {"," NAME}               (interfaces; `requires` and `available`
-//                                                     are names anywhere else)
+// claim    = "requires" expr                          (`available NAME`s with "&&" between them:
+//                                                     the interfaces it needs)
+//          | "ensures" [pattern "=>"] expr           (where `result` is what the function gives,
+//                                                     which the pattern is for, and `old(expr)`
+//                                                     a value from its start)
+//                                                     (`requires`, `ensures`, `old` and
+//                                                     `available` are names anywhere else)
 // args     = [arg {"," arg}];  arg = [NAME ":"] expr
 // ```
 //
@@ -78,9 +83,10 @@
 //
 // `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
 // and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
+use @/claims/{Claims, RESULT, interfaces, mixed_in, shown_in}
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
 use @/header/{as_interface, is_id, is_interface_name, is_item_name, is_module_name, is_package_name, is_version, versioned}
-use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
+use @/tree/{Arg, Arm, CaseDef, CaseName, Claim, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
 use @/tree/{FieldValue, File, Form, Function, Generic, Header, Holds, ImplDef, Integer, InterfaceUse, ItemUse}
 use @/tree/{Maker, Mention, Method, Named, Op, Package, Param, Part, Pattern, Place, Stmt, StmtKind, TraitDef}
 use @/tree/{Type, TypeBody, TypeDef, Used}
@@ -125,12 +131,20 @@ class Parser {
     /// Whether `Name {` starts a block, not a record: in the condition of an
     /// `if` or `while`, what a `for` loops over, what a `match` matches.
     var no_record: Bool,
-    /// The parameters and loop variables whose code this is: the only names
-    /// that may hide a built-in function's.
+    /// The parameters, loop variables and other names of the function whose
+    /// code this is.
     var locals: List<Str>,
     /// The names of the file's tests so far.
     var tests: List<Str>,
     var fakes: List<Fake>,
+    /// Whether `old(...)` means something: in an `ensures`.
+    var in_ensures: Bool,
+    /// The `locals` that an `old(...)` cannot use, from the first to before
+    /// the last: the condition around it names them. And the one it uses.
+    var not_old: (Int, Int),
+    var wrongly_old: Option<Str>,
+    /// The `let`s of the `old(...)`s in the function's contracts so far.
+    var olds: List<Stmt>,
     var contracts: List<Contract>,
     var docs: List<Doc>,
     /// The last line that has something `docs` could be about: a comment is
@@ -150,8 +164,9 @@ class Parser {
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
-        source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], contracts: [], docs: [],
-        documented: 0, interfaces: [], in_contract: false, tested: false, mentions: [], prints: false, shared,
+        source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false,
+        not_old: (0, 0), wrongly_old: None, olds: [], contracts: [], docs: [], documented: 0, interfaces: [],
+        in_contract: false, tested: false, mentions: [], prints: false, shared,
     }
 }
 
@@ -791,12 +806,16 @@ fn Parser.contract_fn(self, contract: ContractParts) -> Result<Function, SyntaxE
     let named = Named { at: def.at, name: shown }
     if is_method { contract.methods.push(named) } else { contract.fns.push(named) }
     self.note_doc(full, def.at, def.start)
-    let has_body = self.is(.LBrace)
+    let claims = match self.peek_past_newlines() { .Name("requires" | "ensures") => true, _ => false }
+    let has_body = claims || self.is(.LBrace)
+    if claims && contract.kind == .Interface {
+        return Err(wrong_at(def.at, "{full} has no code here, so it has nothing to require or ensure: put that in the provide block that serves it"))
+    }
     if contract.kind != .Interface {
         if !has_body {
             return Err(wrong_at(def.at, "{full} has no body: a provide block serves its functions, so each has its code (a contract alone is interface {owner} {{ ... }})"))
         }
-        return Ok(self.with_body(def)?.standing_in(owner))
+        return self.with_body(def.standing_in(owner))
     }
     if has_body {
         return Err(wrong_at(def.at, "an interface is a contract, so {shown} has no body here: to define and serve it, write provide {owner} {{ ... }}"))
@@ -926,7 +945,9 @@ fn Parser.block(self) -> Result<List<Stmt>, SyntaxError> {
     self.nest()?
     self.expect(.LBrace)?
     let no_record = replace(self.no_record, false)
+    let locals = self.locals.len()
     let stmts = self.stmts(.RBrace)?
+    self.drop_locals(locals)
     self.expect(.RBrace)?
     self.close(no_record)
     Ok(stmts)
@@ -934,15 +955,25 @@ fn Parser.block(self) -> Result<List<Stmt>, SyntaxError> {
 
 /// A block whose code has the parameters or loop variables `names`.
 fn Parser.block_with(self, names: List<Str>) -> Result<List<Stmt>, SyntaxError> {
+    let outer = self.add_locals(names)
+    let stmts = self.block()?
+    self.drop_locals(outer)
+    Ok(stmts)
+}
+
+/// Add `names` to the locals. What it gives is for `drop_locals`.
+fn Parser.add_locals(self, names: List<Str>) -> Int {
     let outer = self.locals.len()
     for name in names {
         self.locals.push(name)
     }
-    let stmts = self.block()?
+    outer
+}
+
+fn Parser.drop_locals(self, outer: Int) {
     while self.locals.len() > outer {
         let _ = self.locals.pop()
     }
-    Ok(stmts)
 }
 
 fn Parser.stmt(self) -> Result<Stmt, SyntaxError> {
@@ -1034,6 +1065,7 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
             return self.let_else(at, pattern, value)
         }
         unpacks?
+        self.let_names(pattern.names())
         return Ok(.Unpack { pattern, value })
     }
     let name = self.value_name()?
@@ -1044,7 +1076,18 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
     match (mutable, ty) {
         // The checker says that a name always fits.
         (false, None) if self.peek_past_newlines() == .Else => self.let_else(at, .Bind(name), value),
-        _ => Ok(.Let { name, ty, value, mutable }),
+        _ => {
+            self.let_names([name])
+            Ok(.Let { name, ty, value, mutable })
+        }
+    }
+}
+
+/// Add what a `let` names to the locals, up to the end of its block. At the
+/// top level, they are globals.
+fn Parser.let_names(self, names: List<Str>) {
+    if self.nesting > 0 {
+        let _ = self.add_locals(names)
     }
 }
 
@@ -1055,7 +1098,9 @@ fn Parser.let_else(self, at: Pos, pattern: Pattern, value: Expr) -> Result<StmtK
         return Err(self.wrong("let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value"))
     }
     self.expect(.Else)?
-    Ok(.LetElse { at, pattern, value, otherwise: self.block()? })
+    let otherwise = self.block()?
+    self.let_names(pattern.names())
+    Ok(.LetElse { at, pattern, value, otherwise })
 }
 
 /// An expression, or an assignment.
@@ -1446,13 +1491,14 @@ fn Parser.close_angle(self) -> Result<Nil, SyntaxError> {
 /// `fn [NAME] (params) [-> type] block`, at `fn`.
 fn Parser.function(self) -> Result<Function, SyntaxError> { self.with_body(self.signature()?) }
 
-/// The function `def`, whose body is next.
+/// The function `def`, whose contracts and body are next.
 fn Parser.with_body(self, def: Function) -> Result<Function, SyntaxError> {
-    let body = self.block_with(def.params.iter().map(fn(p) { p.name }).to_list())?
-    Ok(Function { body, end: self.end(), ..def })
+    let claims = self.claims(def.name, def.params)?
+    let body = self.body(claims, def.params)?
+    Ok(Function { requires: claims.needs, body, end: self.end(), ..def })
 }
 
-/// A function up to its body, at `fn`.
+/// A function up to its contracts and body, at `fn`.
 fn Parser.signature(self) -> Result<Function, SyntaxError> {
     let start = self.start()
     let at = self.pos()
@@ -1482,8 +1528,7 @@ fn Parser.signature(self) -> Result<Function, SyntaxError> {
     let params = self.params(method: is_method, need_self: false, named: is_named)?
     let ret = self.ret()?
     let symmetric = self.symmetric(params)?
-    let requires = self.requires()?
-    Ok(Function { name, receiver, generics, params, ret, symmetric, requires, body: [], at, start, end: self.end() })
+    Ok(Function { name, receiver, generics, params, ret, symmetric, requires: [], body: [], at, start, end: self.end() })
 }
 
 /// The name of a method or a trait's function.
@@ -1587,31 +1632,157 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
     Ok(names)
 }
 
-/// `requires Clock, Rng`, if there: the interfaces that have to be there to
-/// call the function.
-fn Parser.requires(self) -> Result<List<Named>, SyntaxError> {
-    var needed: List<Named> = []
-    if !self.eat_word("requires") {
-        return Ok(needed)
-    }
+/// The `requires` and `ensures` that are here, of the function `owner`.
+fn Parser.claims(self, owner: Option<Str>, params: List<Param>) -> Result<Claims, SyntaxError> {
+    var needs: List<Named> = []
+    var requires: List<Stmt> = []
+    var ensures: List<Stmt> = []
+    // A function in a contract's condition may have its own.
+    let outer_olds = replace(self.olds, [])
     while true {
-        let at = self.pos()
-        let name = match self.peek() {
-            .Name(name) if is_capital(name) => name,
-            _ => return Err(self.wrong("requires names interfaces that a `use optional` line names, like requires Clock")),
-        }
-        if needed.iter().any(fn(n) { n.name == name }) {
-            return Err(self.wrong("requires names {name} twice"))
-        }
-        self.at += 1
-        self.mention(at, of: name, name: "requires")
-        needed.push(Named { at, name })
-        if !self.eat(.Comma) {
+        let ends = self.eat_word("ensures")
+        if !ends && !self.eat_word("requires") {
             break
         }
+        let (at, first) = (self.pos(), self.at)
+        let (condition, shown) = self.condition(params, ends)?
+        let asked = if ends { None } else { interfaces(condition) }
+        if let Some(names) = asked {
+            for asked_for in names {
+                if needs.iter().any(fn(n) { n.name == asked_for.name }) {
+                    return Err(wrong_at(asked_for.at, "requires names {asked_for.name} twice"))
+                }
+                needs.push(asked_for)
+            }
+            continue
+        }
+        if let (false, Some(interface_name)) = (ends, mixed_in(condition)) {
+            return Err(wrong_at(at, "give this a requires of its own: requires available {interface_name}"))
+        }
+        if let .Var(name) = condition.kind {
+            if is_capital(name) {
+                return Err(wrong_at(at, "requires takes a condition: write requires available {name}"))
+            }
+        }
+        let Some(name) = owner else {
+            return Err(wrong_at(at, "only a function with a name has requires and ensures"))
+        }
+        let word = if ends { "ensures" } else { "requires" }
+        let kind = StmtKind.Contract(Claim {
+            ensures: ends,
+            title: "{name} {word} {self.text_from(first)}",
+            condition,
+            shown,
+        })
+        let stmt = Stmt { at, end: self.tokens[self.at - 1].at.line, public: false, kind }
+        if ends { ensures.push(stmt) } else { requires.push(stmt) }
+    }
+    if needs.len() + requires.len() + ensures.len() > 0 && self.peek_past_newlines() == .LBrace {
         self.skip_newlines()
     }
-    Ok(needed)
+    Ok(Claims { needs, requires, olds: replace(self.olds, list(outer_olds)), ensures })
+}
+
+/// What a contract says of a function with `params`, and what to show of it
+/// when it is false: an `ensures` if it `ends` it.
+fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<(Expr, List<FieldValue>), SyntaxError> {
+    var names = params.iter().map(fn(p) { p.name }).to_list()
+    if ends {
+        if names.contains(RESULT) {
+            return Err(self.wrong("in an ensures, {RESULT} is what the function gives: pick another name for the parameter"))
+        }
+        names.push(RESULT)
+    }
+    let locals = self.add_locals(names)
+    let in_ensures = replace(self.in_ensures, ends)
+    self.not_old = (locals + params.len(), 0)
+    let at = self.pos()
+    let of_result = if ends { self.result_pattern() } else { None }
+    let held = match of_result {
+        Some(pattern) => pattern.names(),
+        None => [],
+    }
+    let _ = self.add_locals(held)
+    let condition = self.head()?
+    if self.is(.FatArrow) {
+        return Err(self.wrong("a pattern before => is for what the function gives, as in ensures Some(x) => x > 0"))
+    }
+    self.in_ensures = in_ensures
+    self.drop_locals(locals)
+    let Some(pattern) = of_result else { return Ok((condition, shown_in(condition, []))) }
+    let subject = Expr { at, kind: .Var(RESULT) }
+    let fits = Arm { at, pattern, guard: None, body: condition }
+    let rest = Arm { at, pattern: .Any, guard: None, body: Expr { at, kind: .Bool(true) } }
+    let whole = Expr { at, kind: .Match { subject, arms: [fits, rest], form: .Ensures } }
+    var shown = [FieldValue { name: RESULT, value: subject }]
+    for one in shown_in(condition, held) {
+        if one.name != RESULT {
+            shown.push(one)
+        }
+    }
+    Ok((whole, shown))
+}
+
+/// The pattern of `ensures pattern => condition`, and its arrow, if they are
+/// here: else nothing is taken.
+fn Parser.result_pattern(self) -> Option<Pattern> {
+    let (at, nesting) = (self.at, self.nesting)
+    if let Ok(pattern) = self.pattern() {
+        if self.eat(.FatArrow) {
+            self.skip_newlines()
+            return Some(pattern)
+        }
+    }
+    self.at = at
+    self.nesting = nesting
+    None
+}
+
+/// `old(expr)`, whose `old` was at `at`, at the `(`: a name for the value that
+/// `expr` has when the function is called.
+fn Parser.old(self, at: Pos) -> Result<Expr, SyntaxError> {
+    let first = self.at - 1
+    self.at += 1
+    let in_ensures = replace(self.in_ensures, false)
+    let no_record = replace(self.no_record, false)
+    let (from, end) = self.not_old
+    self.not_old = (from, self.locals.len())
+    let value = self.expr()?
+    self.expect(.RParen)?
+    self.not_old = (from, end)
+    if let Some(name) = replace(self.wrongly_old, None) {
+        return Err(wrong_at(at, "old(...) is what something was when the function was called, so it cannot use {name}, which the condition names"))
+    }
+    self.no_record = no_record
+    self.in_ensures = in_ensures
+    let name = self.text_from(first)
+    let known = self.olds.iter().any(fn(s) { match s.kind { .Let { name: other, .. } => other == name, _ => false } })
+    if !known {
+        self.olds.push(Stmt { at, end: at.line, public: false, kind: .Let { name, ty: None, value, mutable: false } })
+    }
+    Ok(Expr { at, kind: .Var(name) })
+}
+
+/// The code from token `first` to the last one taken, on one line and with no
+/// comments.
+fn Parser.text_from(self, first: Int) -> Str {
+    let text = StrBuilder.new()
+    for i in first..self.at {
+        let token = self.tokens[i]
+        if i > first {
+            let between = self.source.byte_slice(start: int(self.tokens[i - 1].end), end: int(token.start))
+            text.push(if between.trim() == "" && !between.contains("\n") { between } else { " " })
+        }
+        text.push(self.source.byte_slice(start: int(token.start), end: int(token.end)))
+    }
+    text.to_str()
+}
+
+/// A function's block, with what it `claims`.
+fn Parser.body(self, claims: Claims, params: List<Param>) -> Result<List<Stmt>, SyntaxError> {
+    let at = self.pos()
+    var stmts = self.block_with(params.iter().map(fn(p) { p.name }).to_list())?
+    Ok(claims.around(stmts, at, end: self.tokens[self.at - 1].at.line))
 }
 
 /// `trait NAME { fn ... }`, at `trait`.
@@ -1708,12 +1879,18 @@ fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_bo
         Some(ty) => ty,
     }
     let symmetric = self.symmetric(params)?
-    let requires = self.requires()?
-    if requires.len() > 0 {
-        return Err(self.wrong("{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {requires[0].name} {{ ... }}"))
+    let claims = self.claims(Some("{owner}.{name}"), params)?
+    if claims.needs.len() > 0 {
+        return Err(self.wrong("{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {claims.needs[0].name} {{ ... }}"))
+    }
+    if claims.requires.len() > 0 {
+        return Err(self.wrong("{owner}.{name} is a trait's method, and what calls one may not know whose it is, so it cannot have requires: check inside it, and give an Err or a None"))
     }
     let has_body = need_body || self.is(.LBrace)
-    let body = if has_body { self.block_with(params.iter().map(fn(p) { p.name }).to_list())? } else { [] }
+    if !has_body && claims.ensures.len() > 0 {
+        return Err(self.wrong("{owner}.{name} has no code here, so it has nothing to ensure: put ensures on the methods of its impls"))
+    }
+    let body = if has_body { self.body(claims, params)? } else { [] }
     let def = Function {
         name: Some("{owner}.{name}"),
         receiver: Some(receiver),
@@ -1721,7 +1898,7 @@ fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_bo
         params,
         ret: Some(ret),
         symmetric,
-        requires,
+        requires: [],
         body,
         at,
         start,
@@ -1948,6 +2125,7 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
         }
         let start = self.pos()
         expr = match self.peek() {
+            .LParen if self.in_ensures && is_old(expr) => self.old(expr.at)?,
             .LParen => {
                 self.at += 1
                 if expr.kind == .Var("print") && !self.tested {
@@ -1979,6 +2157,10 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
     }
     self.nesting = nesting
     Ok(expr)
+}
+
+fn is_old(expr: Expr) -> Bool {
+    match expr.kind { .Var(name) => name == "old", _ => false }
 }
 
 /// What is after `base.`: a field, a tuple's part (`pair.0`) or a method call.
@@ -2020,7 +2202,7 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {
                 return Ok(Expr { at, kind: self.record(.Record(name))? })
             }
-            return Ok(Expr { at, kind: .Var(name) })
+            return Ok(self.named(name, at))
         }
         .Interp(pieces) => {
             self.at += 1
@@ -2041,6 +2223,22 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
     }
     self.at += 1
     Ok(Expr { at, kind })
+}
+
+/// What the name at `at` stands for.
+fn Parser.named(self, name: Str, at: Pos) -> Expr {
+    let (from, end) = self.not_old
+    if end > from {
+        // The last of a name is the one that counts.
+        var last = -1
+        for i in 0..self.locals.len() {
+            if self.locals[i] == name { last = i }
+        }
+        if last >= from && last < end {
+            self.wrongly_old = Some(name)
+        }
+    }
+    Expr { at, kind: .Var(name) }
 }
 
 /// `(a)`, or a tuple: `(a, b)`.
@@ -2096,7 +2294,7 @@ fn Parser.record(self, maker: Maker) -> Result<ExprKind, SyntaxError> {
                 self.skip_newlines()
                 self.expr()?
             } else {
-                Expr { at, kind: .Var(field) }
+                self.named(field, at)
             }
             fields.push(FieldValue { name: field, value })
         }
@@ -2123,8 +2321,11 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
     let parser = Parser.new(self.source, lex_code(self.source, start, end, at)?, shared: false)
     parser.nesting = self.nesting
     parser.locals = list(self.locals)
+    parser.not_old = self.not_old
     parser.tested = self.tested
-    match parser.expr() {
+    let code = parser.expr()
+    if parser.wrongly_old is Some(_) { self.wrongly_old = parser.wrongly_old }
+    match code {
         Ok(expr) if parser.is(.Eof) => {
             for mention in parser.mentions {
                 self.mentions.push(mention)
@@ -2226,7 +2427,8 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     self.expect(.In)?
     let head = self.head()?
     let items = if awaited { Expr { at: head.at, kind: .Await(head) } } else { head }
-    let stmts = self.block_with([name])?
+    let names = match unpack { Some(pattern) => pattern.names(), None => [name] }
+    let stmts = self.block_with(names)?
     // What the program calls the item, if that is not its name.
     var value = Expr { at, kind: .Var(item) }
     if tries {
@@ -2258,10 +2460,12 @@ fn Parser.match_expr(self) -> Result<Expr, SyntaxError> {
     while !self.at_close(.RBrace) {
         let at = self.pos()
         let pattern = self.pattern()?
+        let locals = self.add_locals(pattern.names())
         let guard = if self.eat(.If) { Some(self.expr()?) } else { None }
         self.expect(.FatArrow)?
         self.skip_newlines()
         arms.push(Arm { at, pattern, guard, body: self.arm_body()? })
+        self.drop_locals(locals)
         self.separator(.RBrace)?
     }
     self.close(outer)

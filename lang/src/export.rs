@@ -726,6 +726,11 @@ impl<'a> Contract<'a> {
                 needed.node
             ));
         }
+        if def.checks_caller() {
+            return Err(format!(
+                "{key} is an interface's function, which any component can call, so it cannot have requires: check inside it, and give an Err or a None"
+            ));
+        }
         let mut notes = Vec::new();
         for p in &def.params {
             if let Some(default) = &p.default {
