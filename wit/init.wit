@@ -54,6 +54,11 @@ interface kernel {
     /// one, each through a kernel link of its own. The new
     /// instance takes the handle (see `instance.share`).
     export-of(instance),
+    /// All of these instances, for an import that takes every provider of
+    /// an interface (`use every` in Squire), and for the imports that one
+    /// has its types from. The component calls each by the name it was
+    /// started with. There can be none.
+    every(list<instance>),
     /// Nothing: the component runs without it. Only for an import that is
     /// optional, which the component says in its `squire:optional` section.
     nothing,

@@ -169,6 +169,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
+- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so `Disk.providers().iter().map(..)` and `copy(disks[0], disks[1])` are errors.
+- Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
@@ -208,6 +211,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
 - Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
 - Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
+
+## The network stack (`components/netstack`)
+
+- Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
+- Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
+- Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
+- Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
+- Find out how large packets to a peer can be, and listen to what routers say (ICMP). It sends up to 1,500 bytes, and a path that takes less stalls a connection.
+- Put IP packets together that came in fragments. They are dropped, so a DNS answer that a router split never arrives.
+- Speak IPv6.
 
 ## The shell and SSH
 

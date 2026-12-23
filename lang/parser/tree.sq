@@ -50,6 +50,8 @@ pub record InterfaceUse {
     at: Pos,
     /// Whether the file can do without them.
     optional: Bool,
+    /// Whether it uses every provider there is, each a value: `use every`.
+    every: Bool,
     package: Str,
     version: Option<Str>,
     /// As Squire writes them.

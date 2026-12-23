@@ -1,0 +1,26 @@
+// Generated from system/tests/drive.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/tests/drive.sq and run it again.
+package squire:drive@0.1.0;
+
+/// Folders, for the test of a component that uses every provider of an
+/// interface. What it hands out has the same type whoever provides it.
+interface drives {
+  resource folder {
+    /// What is in the folder.
+    files: func() -> result<string, string>;
+    /// Save a file called `name` in it.
+    save: func(name: string) -> result<_, string>;
+  }
+
+  /// Make the folder `name`.
+  create: func(name: string) -> result<folder, string>;
+
+  /// The names of its folders.
+  names: func() -> result<list<string>, string>;
+
+  /// Whether `folder` is one of its own. (Another drive's never gets here.)
+  has: func(folder: borrow<folder>) -> result<bool, string>;
+
+  /// Trap, if there is any folder.
+  smash: func() -> result<_, string>;
+}
