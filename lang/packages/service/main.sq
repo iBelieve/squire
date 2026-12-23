@@ -1,4 +1,4 @@
-use @/store/{keep, kept}
+use @/store/{counted, keep, kept}
 use @/trips/{add, last}
 use geometry/Point as Place
 
@@ -16,7 +16,7 @@ provide Points {
     }
 
     fn later(n: U32) -> U32 {
-        print("later {n + u32(kept().len())}")
+        print("later {n + u32(kept().len())} {counted(kept()[0])}")
         n + u32(kept().len())
     }
 

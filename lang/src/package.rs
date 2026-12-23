@@ -1795,6 +1795,27 @@ mod tests {
             ),
         ]);
         assert_eq!(same, Vec::<String>::new());
+        // So can a type parameter, there or in a library; a built-in type's
+        // name is taken everywhere.
+        let generic = |param: &str| {
+            errors(&[
+                (
+                    "p/main.sq",
+                    "use geo/Box\nprovide P {\n    use @/a/R\n    fn g(r: R) -> R { Box { it: r }.it }\n}\n",
+                ),
+                ("p/a.sq", "pub record R { x: Int }\n"),
+                (
+                    "geo/lib.sq",
+                    &format!("pub record Box<{param}> {{ it: {param} }}\n"),
+                ),
+            ])
+        };
+        assert_eq!(generic("R"), Vec::<String>::new());
+        assert!(
+            generic("Map")[0].contains("Map is a type: name"),
+            "{:?}",
+            generic("Map")
+        );
         // A library's type can go by another name there, not in a contract.
         let renamed = errors(&[
             (
