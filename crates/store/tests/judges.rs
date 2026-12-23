@@ -583,9 +583,9 @@ fn large_files_and_long_lists_read_back() {
     let started = std::time::Instant::now();
     store.write(Zone::User, "large", b"small").unwrap();
     eprintln!("erased a file with 19,501 versions in {:?}", started.elapsed());
-    let deleted = judges.dir.join("deleted.img");
-    std::fs::write(&deleted, &*data.lock().unwrap()).unwrap();
-    assert_eq!(judges.names_in(&deleted, "/squire/deleted"), [""; 0]);
+    let trash = judges.dir.join("trash.img");
+    std::fs::write(&trash, &*data.lock().unwrap()).unwrap();
+    assert_eq!(judges.names_in(&trash, "/squire/trash"), [""; 0]);
     drop(store);
     judges.check(&data.lock().unwrap(), false, "large files");
     judges.check_blobs(&data.lock().unwrap(), "large files");
@@ -636,7 +636,7 @@ fn folders_move_and_files_are_replaced() {
     let before = snapshot(&mut store);
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after moving folders");
-    // The files that were replaced are among the deleted ones.
+    // The files that were replaced are in the trash.
     judges.check_blobs(&data.lock().unwrap(), "after moving folders");
     assert_eq!(snapshot(&mut open(&data, &Arc::default())), before);
 }

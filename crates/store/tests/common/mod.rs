@@ -117,7 +117,7 @@ impl Judges {
     }
 
     /// Fail unless the blobs on `image` are those that versions use, of files
-    /// in zones and deleted ones, each with the number of these as its count.
+    /// in zones and in the trash, each with the number of these as its count.
     pub fn check_blobs(&self, image: &[u8], what: &str) {
         let disk = self.dir.join("blobs.img");
         write_sparse(&disk, image);
@@ -126,10 +126,10 @@ impl Judges {
         std::fs::create_dir(&out).unwrap();
         self.debugfs_all(
             &disk,
-            &["blobs", "zones", "deleted"].map(|f| format!("rdump /squire/{f} {}", out.display())),
+            &["blobs", "zones", "trash"].map(|f| format!("rdump /squire/{f} {}", out.display())),
         );
         let mut used = BTreeMap::new();
-        for folder in ["zones", "deleted"] {
+        for folder in ["zones", "trash"] {
             for file in files_in(&out.join(folder)) {
                 for line in std::fs::read_to_string(file).unwrap().lines().skip(1) {
                     let hash = line.split(' ').nth(1).unwrap().to_string();

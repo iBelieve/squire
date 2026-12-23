@@ -15,7 +15,7 @@
 //   with the hash and size of a blob (versions.sq). Saving a file adds a blob
 //   and a line. It also drops the old versions that need not stay
 //   (history.sq), and a blob that no version uses is removed.
-// - `deleted`: files that were deleted in the last 30 days (deleted.sq).
+// - `trash`: files that were deleted in the last 30 days (trash.sq).
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
 // - `tmp`: blobs and compile cache entries that are not all there yet.

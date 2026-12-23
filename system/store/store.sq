@@ -9,8 +9,8 @@ let FORMAT_TEXT = "squire-store 2\n"
 /// Blobs and compile cache entries that are not all there yet.
 pub let TMP = "/squire/tmp"
 
-/// Files that were deleted (deleted.sq).
-pub let DELETED = "/squire/deleted"
+/// Files that were deleted (trash.sq).
+pub let TRASH = "/squire/trash"
 
 /// The most bytes of something large that are read or written at a time, so
 /// that the store's other callers do not wait long.
@@ -23,7 +23,7 @@ let FOLDERS = [
     "/squire/zones/apps",
     "/squire/compile-cache",
     TMP,
-    DELETED,
+    TRASH,
 ]
 
 /// The store on a disk.
@@ -33,7 +33,7 @@ pub class Store<D: Disk> {
     /// Whether the disk failed as a change was made: whether the change is
     /// there is unknown until the disk is read again.
     var unsure: Bool,
-    /// When old deleted files were last erased, or 0.
+    /// When old files in the trash were last erased, or 0.
     var cleaned: Int,
     /// How many drafts there were (blobs.sq).
     var drafts: Int,

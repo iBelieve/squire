@@ -1,6 +1,6 @@
 // Folders and files in the zones.
 use @/blobs/{Draft, keep, keep_again, load, load_all}
-use @/deleted/{clean_up, set_aside}
+use @/trash/{clean_up, set_aside}
 use @/lists/{add_version, listed, newest}
 use @/place/Place
 use @/store/{PART, Store}
@@ -254,7 +254,7 @@ pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str
 }
 
 /// Remove the file or empty folder `place`. A file can be brought back for a
-/// while (deleted.sq).
+/// while (trash.sq).
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
     store.change(fn() {
         if let Some(there) = store.find(place.path())? {
