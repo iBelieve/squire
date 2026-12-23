@@ -30,7 +30,7 @@
 //!
 //! ```text
 //! use @/commands/ls/run as ls
-//! use @/url/{Url, encode}
+//! use @/url/{Url, encode} // the list can go on over more lines
 //! use http/get               // of the library http: what its lib.sq has
 //! ```
 //!

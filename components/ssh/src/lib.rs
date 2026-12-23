@@ -49,10 +49,11 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+use futures::channel::oneshot;
 use futures::future::{join, join3};
 use keys::Config;
 use session::{Request, Session};
-use sftp::{Entry, Files, Sftp};
+use sftp::{Entry, Files, Reading, Saving, Sftp};
 use squire::clock::{clock, timer};
 use squire::console::console::print;
 use squire::net::listen::{Accepted, Listener, tcp_listen};
@@ -64,6 +65,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
+use wit_bindgen::{FutureReader, FutureWriter, StreamReader, StreamResult, StreamWriter};
 
 const PORT: u16 = 22;
 
@@ -82,6 +84,9 @@ const LOOK_NS: u64 = 1_000_000_000;
 
 /// The most bytes to take from the network at a time.
 const MAX_RECEIVE: u32 = 16 * 1024;
+
+/// The most bytes of a file to take from the store at a time.
+const MAX_PART: usize = 64 * 1024;
 
 /// A command waits once this much of what it showed has not been sent.
 const MAX_UNSHOWN: usize = 64 * 1024;
@@ -397,9 +402,11 @@ async fn serve_files(login: &Rc<Login>, number: u32) -> Result<bool, String> {
         if input.is_empty() {
             return Ok(false);
         }
+        // There is room for more.
+        login.step();
         sftp.input(&input);
         loop {
-            match sftp.answer() {
+            match sftp.answer().await {
                 Ok(Some(answer)) => login.session.borrow_mut().show(number, &answer),
                 Ok(None) => break,
                 Err(e) => {
@@ -438,7 +445,64 @@ impl Store {
     }
 }
 
+/// A file that the store sends.
+struct Incoming {
+    parts: StreamReader<u8>,
+    /// How it ended, until that was asked.
+    end: Option<FutureReader<Result<(), String>>>,
+}
+
+impl Reading for Incoming {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        while self.end.is_some() {
+            let (result, part) = self.parts.read(Vec::with_capacity(MAX_PART)).await;
+            if !part.is_empty() {
+                return Ok(Some(part));
+            }
+            if result == StreamResult::Dropped
+                && let Some(end) = self.end.take()
+            {
+                end.await?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A file that the store is sent. If this is dropped, `end` says that the
+/// copy broke off, and the store leaves the file as it was.
+struct Outgoing {
+    parts: StreamWriter<u8>,
+    end: FutureWriter<Result<(), String>>,
+    /// What the store says once it is done.
+    saved: oneshot::Receiver<Result<u32, String>>,
+}
+
+impl Saving for Outgoing {
+    async fn add(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        if self.parts.write_all(bytes).await.is_empty() {
+            return Ok(());
+        }
+        // The store takes no more.
+        match (&mut self.saved).await {
+            Ok(Err(e)) => Err(e),
+            _ => Err("the store stopped".into()),
+        }
+    }
+
+    async fn finish(self) -> Result<(), String> {
+        drop(self.parts);
+        // If the store took no more, `saved` says why.
+        let _ = self.end.write(Ok(())).await;
+        self.saved.await.map_err(|_| "the store stopped")??;
+        Ok(())
+    }
+}
+
 impl Files for Store {
+    type Reading = Incoming;
+    type Saving = Outgoing;
+
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String> {
         let entries = self.folder(path)?.entries()?.into_iter().map(|entry| Entry {
             name: entry.name,
@@ -447,20 +511,26 @@ impl Files for Store {
         Ok(entries.collect())
     }
 
-    fn read(&self, path: &[String]) -> Result<Vec<u8>, String> {
+    async fn read(&self, path: &[String]) -> Result<Incoming, String> {
         let (folder, name) = self.place(path)?;
-        folder.open_file(name, false)?.read_all()
+        let (parts, end) = folder.open_file(name, false)?.read().await?;
+        Ok(Incoming {
+            parts,
+            end: Some(end),
+        })
     }
 
-    fn write(&self, path: &[String], data: &[u8]) -> Result<(), String> {
+    fn save(&self, path: &[String]) -> Result<Outgoing, String> {
         let (folder, name) = self.place(path)?;
-        let file = folder.open_file(name, true)?;
-        let saved = file.write_all(data);
-        if saved.is_err() && file.versions().is_ok_and(|versions| versions.is_empty()) {
-            // It was made just now, for nothing.
-            folder.remove(name)?;
-        }
-        saved.map(|_| ())
+        let name = name.to_string();
+        let (parts, all_parts) = wit_stream::new();
+        let (end, ending) = wit_future::new(|| Err("the copy broke off".into()));
+        let (done, saved) = oneshot::channel();
+        wit_bindgen::spawn_local(async move {
+            // Nobody waits for it if the copy broke off.
+            let _ = done.send(folder.save(name, (all_parts, ending)).await);
+        });
+        Ok(Outgoing { parts, end, saved })
     }
 
     fn make_folder(&self, path: &[String]) -> Result<(), String> {
@@ -479,7 +549,7 @@ impl Files for Store {
             return Err("a file cannot move to another zone".into());
         }
         self.folder(&from[..1])?
-            .rename(&from[1..].join("/"), &to[1..].join("/"))
+            .rename(&from[1..].join("/"), &to[1..].join("/"), false)
     }
 }
 

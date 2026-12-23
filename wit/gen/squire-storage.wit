@@ -24,6 +24,10 @@ interface files {
   /// What is in a folder: a file or another folder.
   record entry {
     name: string,
+    /// When it last changed, in seconds since 1970: a file when a version
+    /// was saved, a folder when a name in it came or went. None if the
+    /// clock did not know the time then.
+    modified: option<u64>,
     /// What the file is like; None for a folder.
     file: option<file-info>,
   }
@@ -60,8 +64,17 @@ interface files {
     open-file: func(path: string, create: bool) -> result<file, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
-    /// Move the file `old_path` to `new_path`, both inside it.
-    rename: func(old-path: string, new-path: string) -> result<_, string>;
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, which goes with its versions, and a folder
+    /// replaces an empty one.
+    ///
+    /// @default replace = false
+    rename: func(old-path: string, new-path: string, replace: bool) -> result<_, string>;
+    /// Save `data` as the newest version of the file `path` inside it, and
+    /// return the version's number, as `File.write` does. If there is no such
+    /// file, it is made, once all of `data` has come.
+    save: async func(path: string, data: tuple<stream<u8>, future<result<_, string>>>) -> result<u32, string>;
     /// Save the newest version of the file `path` as the newest of the file
     /// `copy_path`, which is made if it is not there, and return the
     /// version's number. Both are inside it. The contents take no more

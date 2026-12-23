@@ -1,0 +1,225 @@
+// The first sector of a volume says how the rest is laid out: some sectors
+// for the system, the table of clusters (twice, usually), the root folder if
+// it is not a file like the others, and then the clusters, which files and
+// folders are made of.
+use @/sectors/Sectors
+use disk/{Disk, SECTOR}
+
+/// Where the parts of a volume are, in sectors of 512 bytes from its start.
+pub record Layout {
+    /// How many bits an entry of the table has: 12, 16 or 32.
+    bits: Int,
+    /// Where the first table is, how many sectors each has, and how many
+    /// tables there are.
+    table: Int,
+    table_sectors: Int,
+    tables: Int,
+    /// The only table that is kept up to date, if not all are.
+    active: Option<Int>,
+    /// Where the root folder is, and how many sectors it has; 0 if it has
+    /// clusters.
+    root: Int,
+    root_sectors: Int,
+    /// The root folder's first cluster, if it has clusters; or else 0.
+    root_cluster: Int,
+    /// Where cluster 2, the first one, is.
+    data: Int,
+    cluster_sectors: Int,
+    /// The number of the last cluster.
+    last: Int,
+    /// The sector that says how many clusters are free, if there is one.
+    info: Option<Int>,
+    label: Bytes,
+    /// Whether the first sector says that the volume was not closed, as some
+    /// systems do there and not in the table.
+    unclosed: Bool,
+}
+
+/// The first sector, up to where FAT32 differs from the others.
+record Boot le {
+    name: Bytes at 3..11
+    sector_size: U16 at 11
+    cluster_sectors: U8 at 13
+    reserved: U16 at 14
+    tables: U8 at 16
+    root_entries: U16 at 17
+    /// How many sectors there are, if that fits; else it is in `sectors`.
+    few_sectors: U16 at 19
+    /// 0 on FAT32.
+    table_sectors: U16 at 22
+    sectors: U32 at 32
+    /// Its lowest bit is set while the volume is not in order.
+    state: U8 at 37
+    label: Bytes at 43..54
+    magic: U16 at 510
+}
+
+/// The rest of it on FAT32.
+record Boot32 le {
+    table_sectors: U32 at 36
+    /// Bit 7 says that only one table is kept up to date, bits 0 to 3 which.
+    flags: U16 at 40
+    version: U16 at 42
+    root_cluster: U32 at 44
+    info: U16 at 48
+    state: U8 at 65
+    label: Bytes at 71..82
+}
+
+let MAGIC = u16(0xaa55)
+
+/// The largest cluster, in bytes. The specification has 32 KiB, but Windows
+/// makes these too.
+let MAX_CLUSTER = 65536
+
+/// The largest root folder that is not a file: as large as any folder.
+let MAX_ROOT = 65536
+
+/// With this many clusters, FAT12 becomes FAT16, and FAT16 FAT32.
+let MANY = 4085
+let MOST = 65525
+let MOST_32 = 0x0fff_fff5
+
+let DAMAGED = "the file system's first sector is damaged"
+
+/// Where FAT12 has the state in the first sector: its table has none.
+pub let STATE_AT = 37
+
+/// How the volume on `disk` is laid out, or why it cannot be read.
+pub fn Layout.read<D: Disk>(disk: Sectors<D>, disk_sectors: Int) -> Result<Layout, Str> {
+    if disk_sectors < 1 {
+        return Err("the disk is empty")
+    }
+    let first = disk.read(start: 0, count: 1)?
+    let boot = Boot.from_bytes(first, 0)?
+    if boot.name == bytes("EXFAT   ") {
+        return Err("the file system is exFAT, which cannot be read yet")
+    }
+    let sector_size = int(boot.sector_size)
+    let sizes = [512, 1024, 2048, 4096]
+    if boot.magic != MAGIC || !sizes.contains(sector_size) || boot.tables == 0 || boot.reserved == 0 {
+        return Err("the disk has no FAT file system")
+    }
+    layout(boot, Boot32.from_bytes(first, 0)?, disk_sectors)
+}
+
+fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str> {
+    let wide = boot.table_sectors == 0
+    // Its sectors can be larger than the disk's.
+    let scale = int(boot.sector_size) / SECTOR
+    let per_cluster = int(boot.cluster_sectors)
+    let cluster_sectors = per_cluster * scale
+    if per_cluster == 0 || per_cluster & (per_cluster - 1) != 0 || cluster_sectors * SECTOR > MAX_CLUSTER {
+        return Err(DAMAGED)
+    }
+    let sectors = scale * if boot.few_sectors != 0 { int(boot.few_sectors) } else { int(boot.sectors) }
+    if sectors > disk_sectors {
+        return Err("the file system is larger than its disk")
+    }
+    let table_sectors = scale * if wide { int(more.table_sectors) } else { int(boot.table_sectors) }
+    let tables = int(boot.tables)
+    let table = int(boot.reserved) * scale
+    let root = table + tables * table_sectors
+    let entry_bytes = int(boot.root_entries) * 32
+    let root_sectors = (entry_bytes + int(boot.sector_size) - 1) / int(boot.sector_size) * scale
+    let data = root + root_sectors
+    let clusters = (sectors - data) / cluster_sectors
+    if data > sectors || clusters < 1 || wide != (root_sectors == 0) {
+        return Err(DAMAGED)
+    }
+    // By the specification only the number of clusters tells. But small
+    // FAT32 volumes are common, and laid out like large ones.
+    let bits = if wide { 32 } else if clusters < MANY { 12 } else { 16 }
+    let most = if wide { MOST_32 } else { MOST }
+    let last = clusters + 1
+    if clusters >= most || (last + 1) * bits > table_sectors * SECTOR * 8 {
+        return Err(DAMAGED)
+    }
+    let root_cluster = if wide { int(more.root_cluster) & 0x0fff_ffff } else { 0 }
+    let one_table = wide && more.flags & 0x80 != 0
+    let active = int(more.flags & 0xf)
+    if wide && (root_cluster < 2 || root_cluster > last) || one_table && active >= tables {
+        return Err(DAMAGED)
+    }
+    if wide && more.version != 0 {
+        return Err("the file system is of a FAT32 version this does not know")
+    }
+    let info = int(more.info)
+    Ok(Layout {
+        bits: bits,
+        table: table,
+        table_sectors: table_sectors,
+        tables: tables,
+        active: if one_table { Some(active) } else { None },
+        root: root,
+        root_sectors: root_sectors,
+        root_cluster: root_cluster,
+        data: data,
+        cluster_sectors: cluster_sectors,
+        last: last,
+        info: if wide && info > 0 && info < int(boot.reserved) { Some(info * scale) } else { None },
+        label: if wide { more.label } else { boot.label },
+        unclosed: (if wide { more.state } else { boot.state }) & 1 != 0,
+    })
+}
+
+/// A cluster's size in bytes.
+pub fn Layout.cluster_size(self) -> Int {
+    self.cluster_sectors * SECTOR
+}
+
+/// The first sector of cluster `number`.
+pub fn Layout.sector_of(self, number: Int) -> Int {
+    self.data + (number - 2) * self.cluster_sectors
+}
+
+/// The cluster that starts at sector `sector`.
+pub fn Layout.cluster_at(self, sector: Int) -> Int {
+    (sector - self.data) / self.cluster_sectors + 2
+}
+
+pub fn Layout.has(self, cluster: Int) -> Bool {
+    cluster >= 2 && cluster <= self.last
+}
+
+test "how a volume is laid out decides what FAT it has" {
+    let boot = Boot {
+        name: bytes("squire  "),
+        sector_size: 512,
+        cluster_sectors: 4,
+        reserved: 1,
+        tables: 2,
+        root_entries: 512,
+        few_sectors: 0,
+        table_sectors: 64,
+        sectors: 1 + 128 + 32 + 4 * 4085,
+        state: 0,
+        label: bytes(11),
+        magic: MAGIC,
+    }
+    let more = Boot32 {
+        table_sectors: 600,
+        flags: 0,
+        version: 0,
+        root_cluster: 2,
+        info: 1,
+        state: 0,
+        label: bytes(11),
+    }
+    fn bits(first: Boot, rest: Boot32) -> Result<Int, Str> {
+        Ok(layout(first, rest, 1000000)?.bits)
+    }
+    assert_eq(bits(boot, more), Ok(16))
+    assert_eq(bits(Boot { sectors: boot.sectors - 1, ..boot }, more), Ok(12))
+    assert_eq(bits(Boot { table_sectors: 15, ..boot }, more), Err(DAMAGED))
+    assert_eq(bits(Boot { cluster_sectors: 3, ..boot }, more), Err(DAMAGED))
+    assert_eq(bits(Boot { sectors: 100, ..boot }, more), Err(DAMAGED))
+    assert_eq(bits(Boot { sectors: 1000001, ..boot }, more), Err("the file system is larger than its disk"))
+
+    let wide = Boot { table_sectors: 0, root_entries: 0, reserved: 32, ..boot }
+    assert_eq(bits(wide, more), Ok(32))
+    assert_eq(bits(Boot { root_entries: 512, ..wide }, more), Err(DAMAGED))
+    assert_eq(bits(wide, Boot32 { root_cluster: 1, ..more }), Err(DAMAGED))
+    assert_eq(bits(wide, Boot32 { flags: 0x82, ..more }), Err(DAMAGED))
+    assert_eq(bits(wide, Boot32 { table_sectors: 0xffff_ffff, ..more }), Err(DAMAGED))
+}

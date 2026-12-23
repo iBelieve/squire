@@ -115,6 +115,8 @@ test("highlighting keeps every character, and finds the parts", () => {
   assert.deepEqual(words.map((t) => t.text), ["test", "let"]);
   const faked = squire('fake Clock { let fake = 1 }').filter((t) => t.type === "keyword");
   assert.deepEqual(faked.map((t) => t.text), ["fake", "let"]);
+  const asked = squire('let is = x is .Red | .Blue').filter((t) => t.type === "keyword");
+  assert.deepEqual(asked.map((t) => t.text), ["let", "is"]);
 
   const module = text(PROGRAMS.closures);
   assert.equal(wat(module).map((t) => t.text).join(""), module);

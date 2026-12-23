@@ -23,7 +23,10 @@
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
-use @/files/{Found, copy, create_file, create_folder, entries, labels, look, read, read_all, remove, rename, revert, versions, write, write_all}
+use @/files/{
+    Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
+    remove, rename, revert, versions, write, write_all,
+}
 use @/place/{Place, Zone}
 use @/store/Store
 
@@ -56,7 +59,8 @@ provide squire:storage/Files {
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
         Ok(entries(store()?, self.place)?.iter().map(fn(entry) {
-            Entry { name: entry.0, file: info(entry.1) }
+            let modified = if entry.modified > 0 { Some(u64(entry.modified)) } else { None }
+            Entry { name: entry.name, modified: modified, file: info(entry.found) }
         }).to_list())
     }
 
@@ -94,8 +98,12 @@ provide squire:storage/Files {
         remove(store()?, self.place.join(path)?)
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
-        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
+    }
+
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place.join(path)?, data))?))
     }
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
@@ -166,7 +174,7 @@ provide squire:storage/Zones {
 
 fn zone(zone: Zone) -> Result<Folder, Str> {
     let place = Place.of(zone)?
-    if look(store()?, place)? == None {
+    if look(store()?, place)? is None {
         create_folder(store()?, place)?
     }
     Ok(Folder { place })

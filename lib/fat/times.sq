@@ -1,0 +1,59 @@
+// Times, which FAT keeps as a date and a time of day, by the clock on the
+// wall. It does not say in which time zone: this takes them as UTC.
+
+let DAY = 86400
+
+/// The first and the last second of the years there can be: 1980 to 2107.
+let FIRST = 315532800
+let LAST = 4354819199
+
+/// How many days there are from 1970 to a date.
+fn days_to(year: Int, month: Int, day: Int) -> Int {
+    // Years that start in March have the leap day at their end.
+    let y = if month <= 2 { year - 1 } else { year }
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    y * 365 + y / 4 - y / 100 + y / 400 + of_year - 719468
+}
+
+/// The seconds from 1970 to what `date` and `time` say; 0 if they say
+/// nothing.
+pub fn from_fat(date: U16, time: U16) -> Int {
+    let month = int(date >> 5 & 0xf)
+    let day = int(date & 0x1f)
+    if month < 1 || month > 12 || day < 1 {
+        return 0
+    }
+    let days = days_to(year: 1980 + int(date >> 9), month, day)
+    days * DAY + int(time >> 11) * 3600 + int(time >> 5 & 0x3f) * 60 + int(time & 0x1f) * 2
+}
+
+/// The date and the time that are `seconds` after 1970, or the nearest there
+/// can be. Odd seconds cannot.
+pub fn to_fat(seconds: Int) -> (U16, U16) {
+    let at = min(max(seconds, FIRST), LAST)
+    let days = at / DAY
+    var year = 1980
+    while days >= days_to(year: year + 1, month: 1, day: 1) {
+        year += 1
+    }
+    var month = 12
+    while days < days_to(year, month, day: 1) {
+        month -= 1
+    }
+    let day = days - days_to(year, month, day: 1) + 1
+    let rest = at % DAY
+    let time = rest / 3600 << 11 | rest % 3600 / 60 << 5 | rest % 60 / 2
+    (u16(year - 1980 << 9 | month << 5 | day), u16(time))
+}
+
+test "times go to FAT and back" {
+    // 2000-02-29 23:59:58, and 1980 and 2107, the ends.
+    for seconds in [951868798, FIRST, 946684800, 1797978738, 4354819198] {
+        let (date, time) = to_fat(seconds)
+        assert_eq(from_fat(date: date, time: time), seconds)
+    }
+    assert_eq(to_fat(951868798), (u16(20 << 9 | 2 << 5 | 29), u16(23 << 11 | 59 << 5 | 29)))
+    assert_eq(to_fat(0), to_fat(FIRST))
+    assert_eq(to_fat(1 << 50), to_fat(LAST))
+    assert_eq(from_fat(date: 0, time: 0), 0)
+}

@@ -456,6 +456,24 @@ fn use_up(own f: File) { print("using {f.name}") }
     print("end")
 }
 ---
+// A list takes a resource put in it, and drops them in order.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn put() {
+    var files = [File { name: "a" }, File { name: "c" }]
+    files.insert(1, File { name: "b" })
+    let lead = File { name: "first" }
+    files.insert(0, lead)
+    for f in files { print(f.name) }
+    drop(files.pop())
+}
+put()
+fn too_far() {
+    var files = [File { name: "a" }]
+    files.insert(2, File { name: "lost" })
+}
+too_far()
+---
 // Generic functions take resources, if their code moves each once or only
 // looks at it.
 resource File { name: Str }

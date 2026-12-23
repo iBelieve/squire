@@ -2324,6 +2324,24 @@ fn all() -> List<Item> { swap(); list(items) }",
     }
 
     #[test]
+    fn a_block_s_docs_and_resources_are_only_its_own() {
+        let exports = |code: &str| {
+            let source = Source::from(format!("package a:b@0.1.0\n{code}"));
+            source.read(&HashSet::new()).map_err(Wrong::message)
+        };
+        // What a class holds is its own, so what is said of it is too, also
+        // where a method has the name.
+        let read = exports(
+            "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        // A use line is no code that uses a contract's resource.
+        exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
+            .unwrap();
+    }
+
+    #[test]
     fn wit_names_become_squire_names() {
         assert_eq!(type_name("wall-clock"), "WallClock");
         assert_eq!(value_name("wait-for").unwrap(), "wait_for");
