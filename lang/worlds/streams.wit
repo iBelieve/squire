@@ -1,0 +1,32 @@
+package test:flow@0.1.0;
+
+/// Passes streams, for `streams.sq`.
+interface source {
+  /// `n` bytes, 0 to 9 over and over, which fail at the end if `fails`.
+  open: async func(n: u32, fails: bool) -> tuple<stream<u8>, future<result<_, string>>>;
+  /// How many bytes `s` has, once all of them came: what it ended with.
+  take: async func(s: tuple<stream<u8>, future<result<_, string>>>) -> result<u32, string>;
+  /// Returns at once, and reads `s` later.
+  keep: async func(s: tuple<stream<u8>, future<result<_, string>>>);
+}
+
+/// Streams in records, which end with an error of a type of their own. Not
+/// over a kernel link yet, so no contract in Squire can say this.
+interface answers {
+  /// Why a body stopped.
+  variant broke {
+    empty,
+    at(u32),
+  }
+
+  /// A number, and bytes that come later.
+  record answer {
+    code: u32,
+    body: tuple<stream<u8>, future<result<_, broke>>>,
+  }
+
+  /// One that fails after a part, or before.
+  reply: async func(at: u32) -> answer;
+  /// As `reply`, if there is an answer.
+  ask: async func(at: u32) -> result<answer, string>;
+}

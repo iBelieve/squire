@@ -1717,17 +1717,17 @@ impl Names<'_, '_> {
             }
             Expr::While(cond, body) => {
                 self.expr(cond);
-                self.block(body);
+                self.block(fresh(body));
             }
             Expr::WhileLet(pattern, value, body) => {
                 self.expr(value);
                 self.pos = pattern.pos;
                 self.scoped(|n| {
                     n.pattern(&mut pattern.node);
-                    n.block(body);
+                    n.block(fresh(body));
                 });
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, _) => {
                 self.expr(iter);
                 self.scoped(|n| {
                     n.define(name);
