@@ -56,6 +56,8 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Char => "Char".into(),
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
+        Ty::U8x16 => "U8x16".into(),
+        Ty::Mask16 => "Mask16".into(),
         Ty::Range => "Range".into(),
         Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
@@ -182,6 +184,8 @@ pub const FORMS: &[&str] = &[
     "callee method",
     "callee static",
     "callee trait",
+    "callee cases",
+    "callee index of a case",
     "piece text",
     "piece code",
 ];
@@ -288,6 +292,8 @@ pub fn callee(callee: &Callee) -> &'static str {
         Callee::Method(_) => "callee method",
         Callee::Static(_) => "callee static",
         Callee::Trait(_) => "callee trait",
+        Callee::Cases(_) => "callee cases",
+        Callee::CaseIndex => "callee index of a case",
     }
 }
 
