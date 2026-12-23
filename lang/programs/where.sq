@@ -162,3 +162,12 @@ print(wider(Span { lo: 1, hi: 2 }, -3))
 record Pair<T> { a: T, b: T, n: Int } where n > 0
 fn pair<T>(a: T, n: Int) -> Pair<T> { Pair { a, b: a, n } }
 print(pair("a", 1).b, pair(1, 0).b)
+---
+// One that takes its object is checked too.
+class Count { var n: Int, invariant n > 0 }
+fn Count.reset(own self) -> Count {
+    self.n = 0
+    self.n += 1
+    self
+}
+print(Count { n: 5 }.reset().n)

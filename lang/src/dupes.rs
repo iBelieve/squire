@@ -364,7 +364,8 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
-    for def in defs {
+    // Those that check a type's rules are not the program's own code.
+    for def in defs.into_iter().filter(|def| !def.is_check()) {
         fns.push(def);
         out.push(&def.body);
         walk_blocks(&def.body, out, fns);
@@ -1063,6 +1064,33 @@ print(a([1]) + b([2]) + c([3]))
             branch.replace("xs", "ys")
         );
         assert_eq!(errors(&source).len(), 1);
+    }
+
+    #[test]
+    fn long_rules_of_two_types_are_no_repeat() {
+        let of = |name: &str, base: &str, parts: [&str; 5]| {
+            format!(
+                "type {name} = {base}\n    where {}\n",
+                parts.join(" &&\n        ")
+            )
+        };
+        let low = of(
+            "Low",
+            "Int",
+            ["self > 0", "self < 90", "self != 7", "self != 8", "self != 9"],
+        );
+        let word = of(
+            "Word",
+            "Str",
+            [
+                "self.byte_len() > 0",
+                "!self.contains(\" \")",
+                "self.char_len() < 9",
+                "self != \"a\"",
+                "!self.starts_with(\"-\")",
+            ],
+        );
+        assert_eq!(errors(&format!("{low}{word}")).len(), 0);
     }
 
     #[test]

@@ -116,14 +116,18 @@ class Parser {
     /// Whether `Name {` starts a block, not a record: in the condition of an
     /// `if` or `while`, what a `for` loops over, what a `match` matches.
     var no_record: Bool,
-    /// The parameters and loop variables whose code this is: the only names
-    /// that may hide a built-in function's.
+    /// The parameters, loop variables and other names of the function whose
+    /// code this is.
     var locals: List<Str>,
     /// The names of the file's tests so far.
     var tests: List<Str>,
     var fakes: List<Fake>,
     /// Whether `old(...)` means something: in an `ensures`.
     var in_ensures: Bool,
+    /// The `locals` that an `old(...)` cannot use, from the first to before
+    /// the last: the condition around it names them. And the one it uses.
+    var not_old: (Int, Int),
+    var wrongly_old: Option<Str>,
     /// The `let`s of the `old(...)`s in the function's contracts so far.
     var olds: List<Stmt>,
     /// The fields of the type whose `where` or `invariant` this is: their
@@ -135,7 +139,7 @@ class Parser {
 }
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
-    Parser { source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false, olds: [], own_fields: [], made: [], shared }
+    Parser { source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], made: [], shared }
 }
 
 /// The cases of the prelude's enums (lang/src/prelude.sq), which need no dot,
@@ -374,7 +378,9 @@ fn Parser.block(self) -> Result<List<Stmt>, SyntaxError> {
     self.nest()?
     self.expect(.LBrace)?
     let no_record = replace(self.no_record, false)
+    let locals = self.locals.len()
     let stmts = self.stmts(.RBrace)?
+    self.drop_locals(locals)
     self.expect(.RBrace)?
     self.close(no_record)
     Ok(stmts)
@@ -494,6 +500,7 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
             return self.let_else(at, pattern, value)
         }
         unpacks?
+        self.let_names(pattern.names())
         return Ok(.Unpack { pattern, value })
     }
     let name = self.value_name()?
@@ -504,7 +511,18 @@ fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
     match (mutable, ty) {
         // The checker says that a name always fits.
         (false, None) if self.peek_past_newlines() == .Else => self.let_else(at, .Bind(name), value),
-        _ => Ok(.Let { name, ty, value, mutable }),
+        _ => {
+            self.let_names([name])
+            Ok(.Let { name, ty, value, mutable })
+        }
+    }
+}
+
+/// Add what a `let` names to the locals, up to the end of its block. At the
+/// top level, they are globals.
+fn Parser.let_names(self, names: List<Str>) {
+    if self.nesting > 0 {
+        let _ = self.add_locals(names)
     }
 }
 
@@ -515,7 +533,9 @@ fn Parser.let_else(self, at: Pos, pattern: Pattern, value: Expr) -> Result<StmtK
         return Err(self.wrong("let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value"))
     }
     self.expect(.Else)?
-    Ok(.LetElse { at, pattern, value, otherwise: self.block()? })
+    let otherwise = self.block()?
+    self.let_names(pattern.names())
+    Ok(.LetElse { at, pattern, value, otherwise })
 }
 
 /// An expression, or an assignment.
@@ -1142,6 +1162,7 @@ fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<(Expr, List
     }
     let locals = self.add_locals(names)
     let in_ensures = replace(self.in_ensures, ends)
+    self.not_old = (locals + params.len(), 0)
     let at = self.pos()
     let of_result = if ends { self.result_pattern() } else { None }
     let held = match of_result {
@@ -1191,8 +1212,14 @@ fn Parser.old(self, at: Pos) -> Result<Expr, SyntaxError> {
     self.at += 1
     let in_ensures = replace(self.in_ensures, false)
     let no_record = replace(self.no_record, false)
+    let (from, end) = self.not_old
+    self.not_old = (from, self.locals.len())
     let value = self.expr()?
     self.expect(.RParen)?
+    self.not_old = (from, end)
+    if let Some(name) = replace(self.wrongly_old, None) {
+        return Err(wrong_at(at, "old(...) is what something was when the function was called, so it cannot use {name}, which the condition names"))
+    }
     self.no_record = no_record
     self.in_ensures = in_ensures
     let name = self.text_from(first)
@@ -1654,6 +1681,17 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
 /// What the name at `at` stands for: in a type's `where` or `invariant`, its
 /// fields are those of `self`.
 fn Parser.named(self, name: Str, at: Pos) -> Expr {
+    let (from, end) = self.not_old
+    if end > from {
+        // The last of a name is the one that counts.
+        var last = -1
+        for i in 0..self.locals.len() {
+            if self.locals[i] == name { last = i }
+        }
+        if last >= from && last < end {
+            self.wrongly_old = Some(name)
+        }
+    }
     if self.own_fields.contains(name) && !self.locals.contains(name) { own_field(name, at) } else { Expr { at, kind: .Var(name) } }
 }
 
@@ -1738,7 +1776,10 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
     parser.nesting = self.nesting
     parser.locals = list(self.locals)
     parser.own_fields = list(self.own_fields)
-    match parser.expr() {
+    parser.not_old = self.not_old
+    let code = parser.expr()
+    if parser.wrongly_old is Some(_) { self.wrongly_old = parser.wrongly_old }
+    match code {
         Ok(expr) if parser.is(.Eof) => Ok(expr),
         Ok(_) => Err(parser.error("expected }} in the string, found {parser.peek().shown()}")),
         // The string is closed: more lines cannot finish its code.
@@ -1834,7 +1875,8 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     self.expect(.In)?
     let head = self.head()?
     let items = if awaited { Expr { at: head.at, kind: .Await(head) } } else { head }
-    let stmts = self.block_with([name])?
+    let names = match unpack { Some(pattern) => pattern.names(), None => [name] }
+    let stmts = self.block_with(names)?
     // What the program calls the item, if that is not its name.
     var value = Expr { at, kind: .Var(item) }
     if tries {
@@ -1866,10 +1908,12 @@ fn Parser.match_expr(self) -> Result<Expr, SyntaxError> {
     while !self.at_close(.RBrace) {
         let at = self.pos()
         let pattern = self.pattern()?
+        let locals = self.add_locals(pattern.names())
         let guard = if self.eat(.If) { Some(self.expr()?) } else { None }
         self.expect(.FatArrow)?
         self.skip_newlines()
         arms.push(Arm { at, pattern, guard, body: self.arm_body()? })
+        self.drop_locals(locals)
         self.separator(.RBrace)?
     }
     self.close(outer)
