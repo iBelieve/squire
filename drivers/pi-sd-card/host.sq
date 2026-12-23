@@ -296,6 +296,8 @@ fake Device {
     /// other has 8 GiB.
     var old = false
     var protected = false
+    /// Whether it works with 3.3 volts.
+    var fits = true
     /// The next sector that moves fails with these bits.
     var fails = u32(0)
     /// The next command that moves data never gets anywhere.
@@ -396,7 +398,7 @@ fake Device {
         }
         happened = happened | ANSWERED | (if index == 7 || index == 12 { OVER } else { u32(0) })
         answer[0] = match index {
-            8 => argument,
+            8 => if fits { argument } else { u32(0) },
             41 => {
                 starts += 1
                 let large = if old { u32(0) } else { argument & (u32(1) << 30) }
@@ -479,6 +481,16 @@ test "without a card, it does not start" {
         Ok(_) => assert(false, "it started"),
         Err(why) => assert_eq(why, "there is no SD card that works: the SD card does not answer"),
     }
+}
+
+test "a card for another voltage is not started" {
+    fits = false
+    commands = []
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the SD card does not work with 3.3 volts"),
+    }
+    assert(!commands.contains(41), "it was told to start")
 }
 
 test "after a transfer that failed, the card is told to stop, and the next one works" {

@@ -9,7 +9,7 @@ A small `no_std` Rust kernel for aarch64. It boots, sets up memory, interrupts a
 3. It turns on the MMU with an identity map. Kernel code is read-only, and no page is ever writable and executable at once. Unmapped guard pages below the stacks turn an overflow into a clean panic.
 4. It sets up the frame allocator, the heap, the interrupt controller and a timer that ticks 100 times a second.
 5. It creates two Wasmtime engines: one for code from Winch, which compiles fast, and one for code from Cranelift, which runs fast.
-6. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.graph`) to start everything else.
+6. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.sqd`) to start everything else.
 
 ## Running components
 
@@ -56,7 +56,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 cargo run              # debug build
 cargo run --release
 SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
-SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run   # words after -- are init's arguments: the graphs to follow
+SQUIRE_CMDLINE="-- system/demos.sqd system/boot.sqd" cargo run   # words after -- are init's arguments: the graphs to follow
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
 ```
 

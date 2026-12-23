@@ -1,0 +1,10 @@
+schema squire:init-service/graph/Graph
+
+// hello's steps from system/demos.sqd, with its console link taken out.
+// hello imports the console, so init cannot start it: a component gets
+// nothing the graph does not link it to. tools/qemu-test.sh follows this
+// graph after demos.sqd and checks that hello's greeting is missing.
+instance hello {
+    component: "apps/hello.wasm"
+    run { arg Squire }
+}

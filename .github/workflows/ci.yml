@@ -15,7 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # Not RUSTFLAGS, which would replace the flags in .cargo/config.toml.
+  CARGO_BUILD_WARNINGS: deny
   RUSTDOCFLAGS: -D warnings
 
 jobs:
@@ -74,14 +75,24 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: Install mtools and dosfstools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools
+      - name: Install SQLite for the tests
+        # Its answers change from version to version.
+        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
       - name: host tools and apps
-        # The store's tests check its disks with e2fsprogs (on the runner).
+        # The tests of disks and file systems check them with e2fsprogs and
+        # fdisk (on the runner), mtools and dosfstools, and those of
+        # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
+        # with Linux, through sudo.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
-        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
         run: cargo test --doc --workspace --exclude squire-kernel
@@ -125,7 +136,7 @@ jobs:
     name: web REPL
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -151,7 +162,7 @@ jobs:
       # For .github/workflows/deploy-web.yml.
       - name: Upload the site
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: web-repl
           path: web/public
@@ -189,7 +200,7 @@ jobs:
       # source (starlingmonkey-ng has no releases yet), once per pinned
       # commit, which is in the script.
       - name: Cache StarlingMonkey
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             target/starling/bin
@@ -204,10 +215,10 @@ jobs:
       # minute or more of the boot image's build). Both profiles build the
       # same boot image; only the release job on master saves it. Keyed by
       # Cargo.lock too: mkimage's key names Wasmtime's version, which stays
-      # the same across the fork's tags (squire-52.0.0-2, -3), whose code
+      # the same across the fork's tags (squire-52.0.1, -2), whose code
       # can differ.
       - name: Restore precompiled code
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: |
             target/squire/*.cwasm
@@ -226,7 +237,7 @@ jobs:
       - name: Cache the Raspberry Pi 4 emulator
         if: matrix.profile == 'release'
         id: pi-qemu
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             target/pi/qemu-system-aarch64
@@ -244,7 +255,7 @@ jobs:
         run: tools/pi-test.sh
       - name: Save precompiled code
         if: matrix.profile == 'release' && github.ref == 'refs/heads/master'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: |
             target/squire/*.cwasm

@@ -1,5 +1,5 @@
 // Which part of a card is Squire's.
-use disk/{Disk, Part, PartitionKind, SECTOR, SQUIRE, crc32, partitions}
+use disk/{Disk, Part, SECTOR, SQUIRE, crc32, partitions}
 
 /// The partition of `disk` that is Squire's own. The driver touches nothing
 /// else of a card, as that can be somebody's files. So it takes a partition
@@ -7,7 +7,7 @@ use disk/{Disk, Part, PartitionKind, SECTOR, SQUIRE, crc32, partitions}
 /// if there is none or if there are two.
 pub fn storage<D: Disk>(disk: D) -> Result<Part<D>, Str> {
     let found = match partitions(disk) {
-        Ok(all) => all.iter().filter(fn(one) { one.kind == Gpt(SQUIRE) }).to_list(),
+        Ok(all) => all.iter().filter(fn(one) { one.kind == .Gpt(SQUIRE) }).to_list(),
         Err(why) => { return Err("the SD card is left alone: {why}") }
     }
     match found.len() {

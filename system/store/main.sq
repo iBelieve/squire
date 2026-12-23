@@ -16,14 +16,17 @@
 //   a line, so old versions stay.
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
-// - `tmp`: compile cache entries that are not all there yet. Opening the disk
-//   removes them.
+// - `tmp`: blobs and compile cache entries that are not all there yet.
+//   Opening the disk removes them.
 //
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
-use @/files/{Found, create_file, create_folder, entries, labels, look, read, remove, rename, revert, versions, write}
+use @/files/{
+    Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
+    remove, rename, revert, versions, write, write_all,
+}
 use @/place/{Place, Zone}
 use @/store/Store
 
@@ -56,15 +59,16 @@ provide squire:storage/Files {
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
         Ok(entries(store()?, self.place)?.iter().map(fn(entry) {
-            Entry { name: entry.0, file: info(entry.1) }
+            let modified = if entry.modified > 0 { Some(u64(entry.modified)) } else { None }
+            Entry { name: entry.name, modified: modified, file: info(entry.found) }
         }).to_list())
     }
 
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(IsFolder) => Ok(Folder { place }),
-            Some(IsFile { .. }) => Err("{path} is a file"),
+            Some(.Folder) => Ok(Folder { place }),
+            Some(.File { .. }) => Err("{path} is a file"),
             None => Err("there is no folder {path}"),
         }
     }
@@ -78,8 +82,8 @@ provide squire:storage/Files {
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         let place = self.place.join(path)?
         match look(store()?, place)? {
-            Some(IsFile { .. }) => {}
-            Some(IsFolder) => { return Err("{path} is a folder") }
+            Some(.File { .. }) => {}
+            Some(.Folder) => { return Err("{path} is a folder") }
             None => {
                 if !create {
                     return Err("there is no file {path}")
@@ -94,8 +98,16 @@ provide squire:storage/Files {
         remove(store()?, self.place.join(path)?)
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
-        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?, replace)
+    }
+
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place.join(path)?, data))?))
+    }
+
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
+        Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
     }
 
     resource File { place: Place }
@@ -104,12 +116,20 @@ provide squire:storage/Files {
         Ok(self.place.name)
     }
 
-    fn File.read(self) -> Result<Bytes, Str> {
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
         read(store()?, self.place, None)
     }
 
-    fn File.write(self, data: Bytes) -> Result<U32, Str> {
-        Ok(u32(write(store()?, self.place, data)?))
+    fn File.read_all(self) -> Result<Bytes, Str> {
+        read_all(store()?, self.place)
+    }
+
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        Ok(u32((await write(store()?, self.place, data))?))
+    }
+
+    fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
+        Ok(u32(write_all(store()?, self.place, data)?))
     }
 
     fn File.versions(self) -> Result<List<Version>, Str> {
@@ -118,7 +138,7 @@ provide squire:storage/Files {
         }).to_list())
     }
 
-    fn File.read_version(self, number: U32) -> Result<Bytes, Str> {
+    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str> {
         read(store()?, self.place, Some(int(number)))
     }
 
@@ -133,28 +153,28 @@ provide squire:storage/Files {
 
 fn info(found: Found) -> Option<FileInfo> {
     match found {
-        IsFolder => None,
-        IsFile { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
+        .Folder => None,
+        .File { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
     }
 }
 
 provide squire:storage/Zones {
     fn system() -> Result<Folder, Str> {
-        zone(System)
+        zone(.System)
     }
 
     fn user() -> Result<Folder, Str> {
-        zone(User)
+        zone(.User)
     }
 
     fn app(name: Str) -> Result<Folder, Str> {
-        zone(App(name))
+        zone(.App(name))
     }
 }
 
 fn zone(zone: Zone) -> Result<Folder, Str> {
     let place = Place.of(zone)?
-    if look(store()?, place)? == None {
+    if look(store()?, place)? is None {
         create_folder(store()?, place)?
     }
     Ok(Folder { place })
@@ -172,4 +192,136 @@ provide squire:storage/CompileCache {
     fn put_done(key: Str, size: U64) -> Result<Nil, Str> {
         put_done(store()?, key, int(size))
     }
+}
+
+test "folders and files are kept in their zone" {
+    let user = Zones.user()?
+    assert_eq(user.name()?, "Files")
+    assert_eq(user.create_folder("docs")?.name()?, "docs")
+    let note = user.open_file("docs/note.txt", create: true)?
+    assert_eq((note.name()?, note.read_all()?, note.labels()?), ("note.txt", bytes(0), ["private"]))
+    assert_eq(note.write_all(bytes("hello"))?, 1)
+
+    let docs = user.open_folder("docs")?
+    let file = FileInfo { size: 5, versions: 1 }
+    assert_eq(docs.entries()?, [Entry { name: "note.txt", modified: Some(1_800_000_000), file: Some(file) }])
+    assert_eq(user.entries()?, [Entry { name: "docs", modified: Some(1_800_000_000), file: None }])
+    assert_eq(docs.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
+    // The other zones have none of it.
+    assert_eq(Zones.system()?.entries()?, [])
+    assert_eq(Zones.app("notes")?.entries()?, [])
+    assert_eq(Zones.app("notes")?.name()?, "notes")
+}
+
+test "a file keeps every version" {
+    let file = Zones.user()?.open_file("note", create: true)?
+    assert_eq(file.write_all(bytes("one"))?, 1)
+    assert_eq(file.write_all(bytes("three"))?, 2)
+    assert_eq(file.read_all()?, bytes("three"))
+    assert_eq((await whole(file.read_version(1)?))?, bytes("one"))
+    assert_eq(file.revert(1)?, 3)
+    assert_eq(file.read_all()?, bytes("one"))
+    let versions = file.versions()?
+    assert_eq(versions.iter().map(fn(v) { (v.number, v.size) }).to_list(), [(u32(1), u64(3)), (u32(2), u64(5)), (u32(3), u64(3))])
+    assert_eq(versions[0].hash, versions[2].hash)
+    assert_eq(why(file.read_version(4)), "the file has no version 4")
+    assert_eq(file.revert(0), Err("the file has no version 0"))
+}
+
+test "files move, and go" {
+    let user = Zones.user()?
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("a", create: true)?.write_all(bytes("text"))?
+    user.rename(old_path: "a", new_path: "docs/b", replace: false)?
+    assert_eq(user.open_file("docs/b", create: false)?.read_all()?, bytes("text"))
+    user.rename(old_path: "docs", new_path: "papers", replace: false)?
+    assert_eq(user.copy(path: "papers/b", copy_path: "c")?, 1)
+    assert_eq(user.rename(old_path: "c", new_path: "papers/b", replace: false), Err("there is something named 'b' already"))
+    user.rename(old_path: "c", new_path: "papers/b", replace: true)?
+    user.remove("papers/b")?
+    user.remove("papers")?
+    assert_eq(user.entries()?, [])
+}
+
+/// The error of `result`, or "" if it is none.
+fn why<T>(result: Result<T, Str>) -> Str {
+    match result {
+        Ok(_) => "",
+        Err(why) => why,
+    }
+}
+
+test "what is not there, or is something else, is an error" {
+    let user = Zones.user()?
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("note", create: true)?
+    assert_eq(why(user.open_folder("note")), "note is a file")
+    assert_eq(why(user.open_folder("none")), "there is no folder none")
+    assert_eq(why(user.open_file("docs", create: true)), "docs is a folder")
+    assert_eq(why(user.open_file("none", create: false)), "there is no file none")
+    assert_eq(why(user.create_folder("none/a")), "there is no such folder")
+    assert_eq(why(user.create_folder("note/a")), "that is not a folder")
+    assert_eq(why(user.open_folder("../system")), "'..' is not a name for a file or folder")
+}
+
+test "a cache entry is there once all its parts are" {
+    let key = bytes(32).hex()
+    assert_eq(CompileCache.get_part(key, 0)?, None)
+    assert_eq(CompileCache.put_part(key, 5, bytes("x")), Err("that entry was not started"))
+    // One that was begun before, and not finished.
+    CompileCache.put_part(key, 0, bytes("other"))?
+    CompileCache.put_part(key, 0, bytes("hello"))?
+    assert_eq(CompileCache.put_part(key, 4, bytes("x")), Err("the parts of an entry come in order"))
+    CompileCache.put_part(key, 5, bytes(" there"))?
+    assert_eq(CompileCache.put_done(key, 5), Err("that entry is not all there"))
+    assert_eq(CompileCache.get_part(key, 0)?, None)
+    CompileCache.put_done(key, 11)?
+    assert_eq(CompileCache.get_part(key, 6)?, Some(bytes("there")))
+    // A new entry takes the place of the old one.
+    assert_eq(CompileCache.put_done(key, 11), Err("that entry is not all there"))
+    CompileCache.put_part(key, 0, bytes("new"))?
+    CompileCache.put_done(key, 3)?
+    assert_eq(CompileCache.get_part(key, 0)?, Some(bytes("new")))
+    assert_eq(CompileCache.get_part("key", 0), Err("a compile cache key is 64 lowercase hex digits"))
+}
+
+test "old cache entries make room for new ones" {
+    // Three of 48 KiB are more than a quarter of the disk.
+    let keys = [1, 2, 3].iter().map(fn(n) { (bytes(31) + bytes([u8(n)])).hex() }).to_list()
+    for key in keys {
+        CompileCache.put_part(key, 0, bytes(48 * 1024))?
+        CompileCache.put_done(key, 48 * 1024)?
+    }
+    var there = 0
+    for key in keys {
+        if CompileCache.get_part(key, 0)? != None {
+            there += 1
+        }
+    }
+    assert_eq(there, 2)
+    assert(CompileCache.get_part(keys[2], 0)? != None, "the newest one went")
+}
+
+test "files are read and saved as streams" {
+    let user = Zones.user()?
+    assert_eq(await user.save("note", sent(["one, ", "two"]))?, 1)
+    let note = user.open_file("note", create: false)?
+    assert_eq(await whole(note.read()?)?, bytes("one, two"))
+    assert_eq(await note.write(sent(["three"]))?, 2)
+    assert_eq(await whole(note.read()?)?, bytes("three"))
+}
+
+fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
+    for part in parts {
+        yield bytes(part)
+    }
+}
+
+/// All of `data`.
+fn whole(own data: Stream<Bytes, Str>) -> Result<Bytes, Str> {
+    var all = bytes(0)
+    for await part? in data {
+        all.push_bytes(part)
+    }
+    Ok(all)
 }

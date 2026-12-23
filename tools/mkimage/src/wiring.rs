@@ -1,5 +1,6 @@
 //! `wire`: works out how the services in the boot image are linked, and
-//! writes the composition graph init follows at boot (`system/boot.graph`).
+//! writes the composition graph init follows at boot (`system/boot.sqd`, a
+//! data file: `system/init/graph.sq` has its schema).
 //!
 //! A service is a folder of components, `services/NAME/` in the image: its
 //! drivers in `drivers/`, the rest beside it. Its `service.sqd`
@@ -19,6 +20,9 @@
 //! start shell {                           start the service at boot
 //!     give Launcher                       a restricted interface it gets
 //!     allow "example.com"                 a host its egress lets it reach
+//!     config: "system/shell.conf"         a file in the image whose text it
+//!                                         gets; without the file, it does
+//!                                         not run
 //! }
 //! ```
 //!
@@ -36,12 +40,15 @@
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
 //!
+//! What a service is given, or allowed, is also for the instances of per-app
+//! components that work for it: they serve nobody else.
+//!
 //! Drivers of one service that export the same interface are for the same
 //! thing in different machines: what uses it is linked to all of them, and
 //! init picks the one whose device the machine has.
 //!
 //! An optional import (`use optional`) that no service in the image provides,
-//! or whose restricted interface is not given, is linked to `nothing`: the
+//! or whose restricted interface is not given, is linked to `.Nothing`: the
 //! graph shows it, and the component starts without it.
 //!
 //! Anything else is an error, and so no image: an import nobody provides,
@@ -159,6 +166,8 @@ struct Start {
     service: String,
     give: Vec<String>,
     allow: Vec<String>,
+    /// The file in the image whose text is its argument.
+    config: Option<String>,
 }
 
 /// What the data file `text`, which is named like `name`, holds.
@@ -228,14 +237,16 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
             service,
             give: once(s.field("give").list().iter(), "given", &mut errors),
             allow: once(s.field("allow").list().iter(), "allowed", &mut errors),
+            config: Some(s.field("config").str())
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
         })
         .collect();
     errors.is_empty().then_some(starts).ok_or(errors)
 }
 
-/// Whether `text` could be a host, or `*.` and a domain: one word of the
-/// graph's `run` line, and not one that means something else to egress,
-/// which checks the rest.
+/// Whether `text` could be a host, or `*.` and a domain, and not a
+/// word that means something else to egress, which checks the rest.
 fn is_host(text: &str) -> bool {
     let name = text.strip_prefix("*.").unwrap_or(text);
     !name.is_empty()
@@ -496,10 +507,77 @@ fn places(service: usize, components: &[usize]) -> Vec<Place> {
 type Client = Vec<usize>;
 
 /// An instance the graph starts.
-struct Instance {
+struct Instance<'a> {
     place: Place,
     client: Client,
     name: String,
+    /// Its component's path.
+    component: &'a str,
+    restart: bool,
+    keep_compiled: bool,
+    /// What it is linked to: each interface, and who provides it, as the
+    /// graph writes that.
+    links: Vec<(String, String)>,
+    /// What the graph says of how it runs, if it does.
+    run: Vec<String>,
+}
+
+/// `text` as a value in a data file.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '{' | '}' => out.extend([c, c]),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// `name` as what follows an item's word, which needs quotes only if it is
+/// not one word of letters, digits and `_`.
+fn item(name: &str) -> String {
+    let plain = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // The words for a Bool are none.
+    match plain && !matches!(name, "true" | "false") {
+        true => name.into(),
+        false => quoted(name),
+    }
+}
+
+/// The graph as a data file.
+fn written(instances: &[Instance]) -> String {
+    let mut out = String::from(HEADER);
+    let mut line = |text: String| out.extend([&*text, "\n"]);
+    for instance in instances {
+        line(format!("\ninstance {} {{", item(&instance.name)));
+        line(format!("    component: {}", quoted(instance.component)));
+        if instance.restart {
+            line("    restart: true".into());
+        }
+        if instance.keep_compiled {
+            line("    keep_compiled: true".into());
+        }
+        for (interface, provider) in &instance.links {
+            line(format!("    link {} {{ from: {provider} }}", item(interface)));
+        }
+        match &instance.run[..] {
+            [] => {}
+            [how] => line(format!("    run {{ {how} }}")),
+            several => {
+                line("    run {".into());
+                for how in several {
+                    line(format!("        {how}"));
+                }
+                line("    }".into());
+            }
+        }
+        line("}".into());
+    }
+    out
 }
 
 /// The composition graph for `services`, starting `starts`.
@@ -513,20 +591,21 @@ fn link(services: &[Service], starts: &[Start]) -> Result<String> {
         devices: Vec::new(),
         used: Vec::new(),
         allowed: Vec::new(),
-        graph: HEADER.into(),
     };
     linker.link()?;
-    Ok(linker.graph)
+    Ok(written(&linker.instances))
 }
 
 const HEADER: &str = "\
-# Generated by squire-mkimage from system/init.sqd, what the services provide
-# (services/NAME/service.sqd) and what their components import and export.
-# Do not edit: change those and run tools/build-image.sh --wire.
-#
-# Init follows it at boot (system/init has the syntax). Its links are all
-# that each component can use, so a change here is a change in what a
-# component can do.
+schema squire:init-service/graph/Graph
+
+// Generated by squire-mkimage from system/init.sqd, what the services provide
+// (services/NAME/service.sqd) and what their components import and export.
+// Do not edit: change those and run tools/build-image.sh --wire.
+//
+// Init follows it at boot (system/init/graph.sq says what it can hold). Its
+// links are all that each component can use, so a change here is a change in
+// what a component can do.
 ";
 
 struct Linker<'a> {
@@ -535,7 +614,7 @@ struct Linker<'a> {
     /// The component each of `starts` runs.
     started: Vec<Place>,
     /// Those in the graph so far.
-    instances: Vec<Instance>,
+    instances: Vec<Instance<'a>>,
     /// Those whose providers are being started, outermost first.
     starting: Vec<Place>,
     /// The devices linked so far, and to which component.
@@ -544,7 +623,6 @@ struct Linker<'a> {
     used: Vec<(&'a str, &'a str)>,
     /// The services whose `allow` has configured their egress.
     allowed: Vec<&'a str>,
-    graph: String,
 }
 
 impl<'a> Linker<'a> {
@@ -552,7 +630,7 @@ impl<'a> Linker<'a> {
         let (services, starts) = (self.services, self.starts);
         let mut names: Vec<&Component> = Vec::new();
         for component in services.iter().flat_map(|s| &s.components) {
-            if matches!(&*component.name, "kernel" | "init" | "nothing") {
+            if component.name == "init" {
                 bail!(
                     "{}: {} is not a name for a component",
                     component.path,
@@ -575,12 +653,16 @@ impl<'a> Linker<'a> {
             let [place] = *places.as_slice() else {
                 bail!("drivers cannot provide {COMPILE_CACHE}");
             };
-            let cache = self.provided(&[place], &[])?;
-            writeln!(self.graph, "keep-compiled {cache}")?;
+            let cache = self.provided(place, &[])?;
+            self.named(&cache).keep_compiled = true;
         }
-        for place in self.started.clone() {
+        for (place, start) in self.started.clone().into_iter().zip(starts) {
             let name = self.instance(place, Vec::new())?;
-            writeln!(self.graph, "spawn {name}")?;
+            let mut how = vec!["background: true".to_string()];
+            if let Some(path) = &start.config {
+                how.push(format!("config: {}", quoted(path)));
+            }
+            self.named(&name).run = how;
         }
         // Once everything is linked: another service may be what starts a
         // component that uses them.
@@ -601,6 +683,12 @@ impl<'a> Linker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The instance called `name`, which the graph has.
+    fn named(&mut self, name: &str) -> &mut Instance<'a> {
+        let mut instances = self.instances.iter_mut();
+        instances.find(|i| i.name == name).expect("it was just started")
     }
 
     /// The component that starting the service `name` runs.
@@ -687,7 +775,7 @@ impl<'a> Linker<'a> {
                 .provider(place, import, &user)
                 .with_context(|| format!("linking {} of {}", import.name, component.path))?
             {
-                links.push(format!("{} <- {provider}", component.written(import)));
+                links.push((component.written(import).to_string(), provider));
             }
         }
         links.sort();
@@ -705,47 +793,39 @@ impl<'a> Linker<'a> {
         if self.instances.iter().any(|i| i.name == name) {
             bail!("two instances would be called {name}: rename a component");
         }
-        self.graph.push('\n');
-        if !self.instances.iter().any(|i| i.place == place) {
-            writeln!(self.graph, "component {} = {}", component.name, component.path)?;
-        }
-        // An instance that was run is not restarted: it would come back
-        // without running, or without its configuration.
-        let restart = match self.started.contains(&place) || !allow.is_empty() {
-            true => "",
-            false => " restart",
-        };
-        writeln!(self.graph, "instance {name} = {}{restart}", component.name)?;
-        for link in links {
-            writeln!(self.graph, "    {link}")?;
-        }
+        let mut run = Vec::new();
         if !allow.is_empty() {
-            writeln!(self.graph, "run {name} allow {}", allow.join(" "))?;
+            run.push("arg allow".to_string());
+            run.extend(allow.iter().map(|host| format!("arg {}", quoted(host))));
         }
         self.instances.push(Instance {
             place,
             client,
             name: name.clone(),
+            component: &component.path,
+            // One that was run is not: it would come back without running,
+            // or without its configuration.
+            restart: !self.started.contains(&place) && allow.is_empty(),
+            keep_compiled: false,
+            links,
+            run,
         });
         Ok(name)
     }
 
-    /// The hosts that the egress `component` lets `client` reach. Only a
-    /// service the init file starts can be allowed any: another's egress
-    /// would refuse every host, so it is an error.
+    /// The hosts that the egress `component` lets `client` reach: those of
+    /// the service it works for in the end. Only one the init file starts can
+    /// be allowed any: another's egress would refuse every host, so it is an
+    /// error.
     fn allow(&mut self, component: &Component, client: &[usize]) -> Result<&'a [String]> {
         let name = match *client {
             [] => bail!(
                 "{} has to be provided per app: each client has its own hosts",
                 squire_name(EGRESS)
             ),
-            [.., service] => self.services[service].name.as_str(),
+            [service, ..] => self.services[service].name.as_str(),
         };
-        let start = self
-            .starts
-            .iter()
-            .find(|s| client.len() == 1 && s.service == name);
-        let Some(start) = start else {
+        let Some(start) = self.starts.iter().find(|s| s.service == name) else {
             bail!("{name} uses Egress, but the init file does not start it, so cannot allow it any hosts");
         };
         if !start.allow.is_empty() && !component.runs {
@@ -785,15 +865,15 @@ impl<'a> Linker<'a> {
             return Ok(None);
         }
         if KERNEL.contains(&interface) {
-            return Ok(Some("kernel".into()));
+            return Ok(Some(".Kernel".into()));
         }
-        let nothing = || Ok(Some("nothing".into()));
+        let nothing = || Ok(Some(".Nothing".into()));
         if KERNEL_RESTRICTED.contains(&interface) {
-            if import.optional && !self.is_given(place, interface) {
+            if import.optional && !self.is_given(user[0], interface) {
                 return nothing();
             }
-            self.check_given(place, interface)?;
-            return Ok(Some("kernel".into()));
+            self.check_given(place, user[0], interface)?;
+            return Ok(Some(".Kernel".into()));
         }
 
         let own = &self.services[place.service];
@@ -814,19 +894,19 @@ impl<'a> Linker<'a> {
                         [client @ .., _] if !client.is_empty() => client,
                         _ => user,
                     };
-                    return self.provided(&places(place.service, &inside), user).map(Some);
+                    return self.linked(&places(place.service, &inside), user);
                 }
             }
         }
         let providers = self.providers(|i| i == interface);
         if let Some((provides, provider)) = self.only(&short, providers)? {
             if provides.restricted {
-                if import.optional && !self.is_given(place, interface) {
+                if import.optional && !self.is_given(user[0], interface) {
                     return nothing();
                 }
-                self.check_given(place, interface)?;
+                self.check_given(place, user[0], interface)?;
             }
-            return self.provided(&provider, user).map(Some);
+            return self.linked(&provider, user);
         }
         let private = self.services.iter().find(|s| {
             s.components
@@ -845,19 +925,27 @@ impl<'a> Linker<'a> {
 
     /// The instances at `providers`, for `user` if they are per app, as a
     /// link names them.
-    fn provided(&mut self, providers: &[Place], user: &[usize]) -> Result<String> {
+    fn linked(&mut self, providers: &[Place], user: &[usize]) -> Result<Option<String>> {
         let mut names = Vec::new();
         for &provider in providers {
-            if self.started.contains(&provider) {
-                bail!(
-                    "{} runs from boot on, so it cannot serve calls",
-                    self.component(provider).name
-                );
-            }
-            let per_app = self.services[provider.service].is_per_app(provider.component);
-            names.push(self.instance(provider, if per_app { user.to_vec() } else { Vec::new() })?);
+            names.push(quoted(&self.provided(provider, user)?));
         }
-        Ok(names.join(" or "))
+        Ok(Some(match names.as_slice() {
+            [name] => format!(".Instance({name})"),
+            _ => format!(".FirstOf([{}])", names.join(", ")),
+        }))
+    }
+
+    /// The instance at `provider`, for `user` if it is per app.
+    fn provided(&mut self, provider: Place, user: &[usize]) -> Result<String> {
+        if self.started.contains(&provider) {
+            bail!(
+                "{} runs from boot on, so it cannot serve calls",
+                self.component(provider).name
+            );
+        }
+        let per_app = self.services[provider.service].is_per_app(provider.component);
+        self.instance(provider, if per_app { user.to_vec() } else { Vec::new() })
     }
 
     /// The kernel's device for `import`, a device import of `component`.
@@ -875,25 +963,25 @@ impl<'a> Linker<'a> {
             bail!("the device for {id} is linked to {other} already");
         }
         self.devices.push((device.clone(), &component.name));
-        Ok(format!("kernel {device}"))
+        Ok(format!(".Device({})", quoted(&device)))
     }
 
-    /// Whether the init file gives `interface` to the service of the
-    /// component at `place`.
-    fn is_given(&self, place: Place, interface: &str) -> bool {
-        let service = &self.services[place.service].name;
+    /// Whether the init file gives `interface` to the service that the
+    /// instance of the component at `place` works for.
+    fn is_given(&self, service: usize, interface: &str) -> bool {
+        let service = &self.services[service].name;
         let start = self.starts.iter().find(|s| s.service == *service);
         start.is_some_and(|s| s.give.iter().any(|g| is_named(interface, g)))
     }
 
     /// Fail unless the init file gives the restricted `interface` to the
-    /// service of the component at `place`.
-    fn check_given(&mut self, place: Place, interface: &str) -> Result<()> {
+    /// service that the instance of the component at `place` works for.
+    fn check_given(&mut self, place: Place, service: usize, interface: &str) -> Result<()> {
         let short = squire_name(interface);
         if self.component(place).driver {
             bail!("{short} is restricted, and a driver is given nothing restricted");
         }
-        let service = &self.services[place.service].name;
+        let service = &self.services[service].name;
         let Some(start) = self.starts.iter().find(|s| s.service == *service) else {
             bail!("{short} is restricted, and the init file does not start {service}, so gives it nothing");
         };
@@ -1019,30 +1107,40 @@ mod tests {
             )
             .unwrap(),
             "
-component virtio-blk = services/storage/drivers/virtio-blk.wasm
-instance virtio-blk = virtio-blk restart
-    console <- kernel
-    device <- kernel virtio-blk
+instance \"virtio-blk\" {
+    component: \"services/storage/drivers/virtio-blk.wasm\"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device(\"virtio-blk\") }
+}
 
-component store = services/storage/store.wasm
-instance store = store restart
-    block-device <- virtio-blk
-    console <- kernel
-keep-compiled store
+instance store {
+    component: \"services/storage/store.wasm\"
+    restart: true
+    keep_compiled: true
+    link \"block-device\" { from: .Instance(\"virtio-blk\") }
+    link console { from: .Kernel }
+}
 
-component egress = services/network/egress.wasm
-instance shell-egress = egress
-    console <- kernel
-run shell-egress allow example.com *.example.com
+instance \"shell-egress\" {
+    component: \"services/network/egress.wasm\"
+    link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"example.com\"
+        arg \"*.example.com\"
+    }
+}
 
-component shell = services/shell/shell.wasm
-instance shell = shell
-    console <- kernel
-    egress <- shell-egress
-    files <- store
-    launcher <- kernel
-    zones <- store
-spawn shell
+instance shell {
+    component: \"services/shell/shell.wasm\"
+    link console { from: .Kernel }
+    link egress { from: .Instance(\"shell-egress\") }
+    link files { from: .Instance(\"store\") }
+    link launcher { from: .Kernel }
+    link zones { from: .Instance(\"store\") }
+    run { background: true }
+}
 "
         );
     }
@@ -1079,26 +1177,35 @@ spawn shell
         assert_eq!(
             graph(&[random, disks], "start disks").unwrap(),
             "
-component virtio-blk = services/disks/drivers/virtio-blk.wasm
-instance virtio-blk = virtio-blk restart
-    device <- kernel virtio-blk
+instance \"virtio-blk\" {
+    component: \"services/disks/drivers/virtio-blk.wasm\"
+    restart: true
+    link device { from: .Device(\"virtio-blk\") }
+}
 
-component other = services/disks/drivers/other.wasm
-instance other = other restart
+instance other {
+    component: \"services/disks/drivers/other.wasm\"
+    restart: true
+}
 
-component virtio-rng = services/random/drivers/virtio-rng.wasm
-instance virtio-rng = virtio-rng restart
-    device <- kernel virtio-rng
+instance \"virtio-rng\" {
+    component: \"services/random/drivers/virtio-rng.wasm\"
+    restart: true
+    link device { from: .Device(\"virtio-rng\") }
+}
 
-component pi-rng = services/random/drivers/pi-rng.wasm
-instance pi-rng = pi-rng restart
-    device <- kernel rng
+instance \"pi-rng\" {
+    component: \"services/random/drivers/pi-rng.wasm\"
+    restart: true
+    link device { from: .Device(\"rng\") }
+}
 
-component disks = services/disks/disks.wasm
-instance disks = disks
-    block-device <- virtio-blk or other
-    entropy <- virtio-rng or pi-rng
-spawn disks
+instance disks {
+    component: \"services/disks/disks.wasm\"
+    link \"block-device\" { from: .FirstOf([\"virtio-blk\", \"other\"]) }
+    link entropy { from: .FirstOf([\"virtio-rng\", \"pi-rng\"]) }
+    run { background: true }
+}
 "
         );
     }
@@ -1112,23 +1219,32 @@ spawn disks
         assert_eq!(
             graph(&services, "start mail { allow \"mail.example\" }\nstart chat").unwrap(),
             "
-component egress = services/network/egress.wasm
-instance mail-egress = egress
-    console <- kernel
-run mail-egress allow mail.example
+instance \"mail-egress\" {
+    component: \"services/network/egress.wasm\"
+    link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"mail.example\"
+    }
+}
 
-component mail = services/mail/mail.wasm
-instance mail = mail
-    egress <- mail-egress
-spawn mail
+instance mail {
+    component: \"services/mail/mail.wasm\"
+    link egress { from: .Instance(\"mail-egress\") }
+    run { background: true }
+}
 
-instance chat-egress = egress restart
-    console <- kernel
+instance \"chat-egress\" {
+    component: \"services/network/egress.wasm\"
+    restart: true
+    link console { from: .Kernel }
+}
 
-component chat = services/chat/chat.wasm
-instance chat = chat
-    egress <- chat-egress
-spawn chat
+instance chat {
+    component: \"services/chat/chat.wasm\"
+    link egress { from: .Instance(\"chat-egress\") }
+    run { background: true }
+}
 "
         );
     }
@@ -1155,31 +1271,128 @@ spawn chat
             )
             .unwrap(),
             "
-component egress = services/network/egress.wasm
-instance shell-egress = egress
-run shell-egress allow a.example
+instance \"shell-egress\" {
+    component: \"services/network/egress.wasm\"
+    run {
+        arg allow
+        arg \"a.example\"
+    }
+}
 
-component http = services/network/http.wasm
-instance shell-http = http restart
-    egress <- shell-egress
+instance \"shell-http\" {
+    component: \"services/network/http.wasm\"
+    restart: true
+    link egress { from: .Instance(\"shell-egress\") }
+}
 
-component shell = services/shell/shell.wasm
-instance shell = shell
-    http <- shell-http
-spawn shell
+instance shell {
+    component: \"services/shell/shell.wasm\"
+    link http { from: .Instance(\"shell-http\") }
+    run { background: true }
+}
 
-instance chat-egress = egress
-run chat-egress allow b.example
+instance \"chat-egress\" {
+    component: \"services/network/egress.wasm\"
+    run {
+        arg allow
+        arg \"b.example\"
+    }
+}
 
-instance chat-http = http restart
-    egress <- chat-egress
+instance \"chat-http\" {
+    component: \"services/network/http.wasm\"
+    restart: true
+    link egress { from: .Instance(\"chat-egress\") }
+}
 
-component chat = services/chat/chat.wasm
-instance chat = chat
-    egress <- chat-egress
-    http <- chat-http
-spawn chat
+instance chat {
+    component: \"services/chat/chat.wasm\"
+    link egress { from: .Instance(\"chat-egress\") }
+    link http { from: .Instance(\"chat-http\") }
+    run { background: true }
+}
 "
+        );
+    }
+
+    /// What a service is given and allowed goes for the per-app components
+    /// that work for it, however far down.
+    #[test]
+    fn what_works_for_a_service_gets_what_it_is_given() {
+        let shells = "squire:shells/shells@0.1.0";
+        let shell = service(
+            "shell",
+            "provide Shells { restricted: true, per_app: true }",
+            vec![component("shell/shell", &[ZONES, NET, LAUNCHER], &[shells])],
+        );
+        let services = [
+            storage(),
+            network(),
+            shell,
+            app("terminal", &[shells]),
+            app("ssh", &[shells]),
+        ];
+        let given = "give Launcher, give Zones, give Shells";
+        let init = format!(
+            "start terminal {{ {given}, allow \"a.example\" }}\nstart ssh {{ {given}, config: \"system/keys\" }}"
+        );
+        let linked = graph(&services, &init).unwrap();
+        assert!(
+            linked.ends_with(
+                "
+instance \"terminal-shell-egress\" {
+    component: \"services/network/egress.wasm\"
+    link console { from: .Kernel }
+    run {
+        arg allow
+        arg \"a.example\"
+    }
+}
+
+instance \"terminal-shell\" {
+    component: \"services/shell/shell.wasm\"
+    restart: true
+    link egress { from: .Instance(\"terminal-shell-egress\") }
+    link launcher { from: .Kernel }
+    link zones { from: .Instance(\"store\") }
+}
+
+instance terminal {
+    component: \"services/terminal/terminal.wasm\"
+    link shells { from: .Instance(\"terminal-shell\") }
+    run { background: true }
+}
+
+instance \"ssh-shell-egress\" {
+    component: \"services/network/egress.wasm\"
+    restart: true
+    link console { from: .Kernel }
+}
+
+instance \"ssh-shell\" {
+    component: \"services/shell/shell.wasm\"
+    restart: true
+    link egress { from: .Instance(\"ssh-shell-egress\") }
+    link launcher { from: .Kernel }
+    link zones { from: .Instance(\"store\") }
+}
+
+instance ssh {
+    component: \"services/ssh/ssh.wasm\"
+    link shells { from: .Instance(\"ssh-shell\") }
+    run {
+        background: true
+        config: \"system/keys\"
+    }
+}
+"
+            ),
+            "{linked}"
+        );
+        assert!(
+            error(&services, "start terminal { give Shells, give Zones }").ends_with(
+                "Launcher is restricted: it needs `give Launcher` under `start terminal` in the init file"
+            )
         );
     }
 
@@ -1188,24 +1401,26 @@ spawn chat
     #[test]
     fn only_started_services_are_allowed_hosts() {
         let http = "squire:http/http@0.1.0";
-        for provides in ["provide Http", "provide Http { per_app: true }"] {
-            let services = [
-                network(),
-                service("http", provides, vec![component("http/http", &[NET], &[http])]),
-                app("shell", &[http]),
-                app("shell-http", &[NET]),
-            ];
-            let message = error(
-                &services,
-                "start \"shell-http\" { allow \"secret.example\" }\nstart shell",
-            );
-            assert!(
-                message.ends_with(
-                    "http uses Egress, but the init file does not start it, so cannot allow it any hosts"
-                ),
-                "{message}"
-            );
-        }
+        let services = [
+            network(),
+            service(
+                "http",
+                "provide Http",
+                vec![component("http/http", &[NET], &[http])],
+            ),
+            app("shell", &[http]),
+            app("shell-http", &[NET]),
+        ];
+        let message = error(
+            &services,
+            "start \"shell-http\" { allow \"secret.example\" }\nstart shell",
+        );
+        assert!(
+            message.ends_with(
+                "http uses Egress, but the init file does not start it, so cannot allow it any hosts"
+            ),
+            "{message}"
+        );
         let shared = service(
             "network",
             "provide Egress",
@@ -1223,21 +1438,27 @@ spawn chat
         let shell = || app("shell", &[&files, &zones, &launcher, LINK]);
         let links = |services: &[Service], init: &str| {
             let graph = graph(services, init).unwrap();
-            let (_, links) = graph.split_once("instance shell = shell\n").unwrap();
+            let (_, links) = graph.split_once("shell.wasm\"\n").unwrap();
             links.to_string()
         };
         assert_eq!(
             links(&[shell()], "start shell"),
-            "    files <- nothing\n    launcher <- nothing\n    zones <- nothing\nspawn shell\n"
+            "    link files { from: .Nothing }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n    run { background: true }
+}
+"
         );
         // Provided, but not given.
         assert_eq!(
             links(&[storage(), shell()], "start shell"),
-            "    files <- store\n    launcher <- nothing\n    zones <- nothing\nspawn shell\n"
+            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Nothing }\n    link zones { from: .Nothing }\n    run { background: true }
+}
+"
         );
         assert_eq!(
             links(&[storage(), shell()], "start shell { give Zones, give Launcher }"),
-            "    files <- store\n    launcher <- kernel\n    zones <- store\nspawn shell\n"
+            "    link files { from: .Instance(\"store\") }\n    link launcher { from: .Kernel }\n    link zones { from: .Instance(\"store\") }\n    run { background: true }
+}
+"
         );
         // One that is there, but private, is a mistake.
         let block = optional(BLOCK);
@@ -1281,8 +1502,8 @@ spawn chat
             app("shell", &[search]),
         ];
         let graph = graph(&services, "start shell").unwrap();
-        assert!(graph.contains("instance search = search restart\n"), "{graph}");
-        assert!(graph.contains("instance shell = shell\n"), "{graph}");
+        assert!(graph.contains("search.wasm\"\n    restart: true\n"), "{graph}");
+        assert!(graph.contains("shell.wasm\"\n    link"), "{graph}");
     }
 
     #[test]
@@ -1472,8 +1693,8 @@ spawn chat
             "services/a/same.wasm and services/b/same.wasm have the same name"
         );
         assert_eq!(
-            error(&[service("a", "", vec![component("a/kernel", &[], &[])])], ""),
-            "services/a/kernel.wasm: kernel is not a name for a component"
+            error(&[service("a", "", vec![component("a/init", &[], &[])])], ""),
+            "services/a/init.wasm: init is not a name for a component"
         );
         // Two interfaces of one name are written in full.
         let (one, two) = ("squire:one/port@0.1.0", "squire:two/port@0.1.0");
@@ -1487,7 +1708,9 @@ spawn chat
         ];
         let graph = graph(&services, "start shell").unwrap();
         assert!(
-            graph.contains(&format!("    {one} <- p\n    {two} <- p\n")),
+            graph.contains(&format!(
+                "    link \"{one}\" {{ from: .Instance(\"p\") }}\n    link \"{two}\" {{ from: .Instance(\"p\") }}\n"
+            )),
             "{graph}"
         );
     }
@@ -1533,7 +1756,6 @@ spawn chat
         );
     }
 
-    /// Each is one word in the graph, so it can add nothing else to it.
     #[test]
     fn allowed_hosts_are_hosts() {
         let allow = |host: &str| parse_init(&format!("start shell {{ allow \"{host}\" }}"));

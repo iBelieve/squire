@@ -73,6 +73,44 @@ interface Sockets {
     fn udp_bind() -> Result<UdpSocket, Str>
 }
 
+/// TCP connections from outside, as the network stack serves them. Its calls
+/// wait as those of `Sockets` do. Whoever has it can take connections, but
+/// not make any.
+interface Listen {
+    /// A port that takes connections. Dropping it resets those not accepted
+    /// yet.
+    resource Listener
+
+    /// A connection that came in, after waiting for one.
+    async fn Listener.accept(self) -> Result<Option<Accepted>, Str>
+
+    /// Take connections on `port`, which nothing else listens on.
+    fn tcp_listen(port: U16) -> Result<Listener, Str>
+
+    /// A TCP connection from outside. Dropping it closes it. It ends when
+    /// the peer has not been heard from for 30 seconds; one that is only
+    /// quiet is asked every 10 whether it is there.
+    resource Accepted
+
+    /// Who it is from: `192.0.2.1:50000`.
+    fn Accepted.peer(self) -> Result<Str, Str>
+
+    /// Queue `bytes` to send, without waiting, and return how many fit.
+    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str>
+
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    async fn Accepted.has_room(self) -> Result<Bool, Str>
+
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    async fn Accepted.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+
+    /// Close the sending side, once everything queued is sent.
+    fn Accepted.close(self) -> Result<Nil, Str>
+}
+
 /// The one way out: TLS connections to the hosts a component was granted,
 /// by name.
 ///
@@ -149,17 +187,16 @@ interface Http {
     /// What a server answers before the body: as in `Response`.
     record Head { status: U16, reason: Str, headers: List<(Str, Str)> }
 
-    /// A response whose body still comes. Dropping it before its end closes
-    /// the connection. An app can have 8 requests under way at most, of any
-    /// kind: each has a connection.
-    resource Incoming
-
-    fn Incoming.head(self) -> Head
-
-    /// The next bytes of the body, as soon as some come, and none at its
-    /// end. An error if none come for half a minute, or the body stops too
-    /// soon. Do not leave it unread for long: the server may give up.
-    async fn Incoming.read(self) -> Result<Option<Bytes>, Str>
+    /// A response whose body still comes. An app can have 8 requests under
+    /// way at most, of any kind: each has a connection.
+    record Incoming {
+        head: Head,
+        /// The body, in parts as they come. It ends with an error if nothing
+        /// comes for half a minute, or it stops too soon. Leaving it before
+        /// its end closes the connection. Do not leave it unread for long:
+        /// the server may give up.
+        body: Stream<Bytes, Str>,
+    }
 
     /// Send `request`, as `send` does, but return once the response's head
     /// is there: for a body that comes bit by bit, or is long.
@@ -174,7 +211,7 @@ interface Http {
 
     /// `send` with one method, for most requests: `Http.get(url)`, or with
     /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
-    /// library `http` has some ready, such as `Header.content_type(Json)`.
+    /// library `http` has some ready, such as `Header.content_type(.Json)`.
     async fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
     async fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>

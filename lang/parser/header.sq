@@ -1,0 +1,95 @@
+// What a file's first lines name, before its code: packages, interfaces,
+// modules and what is in them. The parser (parser.sq) reads the lines, and
+// asks here whether each name can be one.
+use @/lexer/is_keyword
+
+/// Whether `name` is one or more of WIT's words, as in `http-client`.
+fn is_wit_name(name: Str) -> Bool {
+    name.split("-").iter().all(fn(word) { is_lowercase_word(word) && !word.contains("_") })
+}
+
+/// Whether `word` is lowercase letters, digits and `_`, and starts with a
+/// letter.
+fn is_lowercase_word(word: Str) -> Bool {
+    word != "" && is_lowercase(word.byte_at(0)) &&
+        bytes(word).iter().all(fn(b) { is_lowercase(b) || b.is_ascii_digit() || b == '_' })
+}
+
+fn is_lowercase(b: U8) -> Bool { b >= 'a' && b <= 'z' }
+
+/// Whether `name` is a package's: `squire:todo`.
+pub fn is_package_name(name: Str) -> Bool {
+    let parts = name.split(":")
+    parts.len() == 2 && parts.iter().all(is_wit_name)
+}
+
+/// Whether `name` can be a module's, or a library's.
+pub fn is_module_name(name: Str) -> Bool { is_lowercase_word(name) }
+
+/// Whether `name` can be an interface's: `WallClock`.
+pub fn is_interface_name(name: Str) -> Bool {
+    name != "" && char(name.byte_at(0)).is_ascii_uppercase() && is_word(name) && !name.contains("_")
+}
+
+/// Whether `name` can be that of something a module defines.
+pub fn is_item_name(name: Str) -> Bool {
+    name != "" && !name.byte_at(0).is_ascii_digit() && is_word(name) && name != "self" && !is_keyword(name)
+}
+
+fn is_word(name: Str) -> Bool { bytes(name).iter().all(fn(b) { b.is_ascii_alphanumeric() || b == '_' }) }
+
+/// Whether `version` is up to three numbers: `0.1`.
+pub fn is_version(version: Str) -> Bool {
+    let parts = version.split(".")
+    parts.len() <= 3 && parts.iter().all(fn(n) { n != "" && bytes(n).iter().all(fn(b) { b.is_ascii_digit() }) })
+}
+
+/// Whether `id` can say what an interface is for: `virtio:rng`.
+pub fn is_id(id: Str) -> Bool {
+    id != "" && bytes(id).iter().all(fn(b) { b >= ' ' && b <= '~' && b != '"' && b != '\\' })
+}
+
+/// `text` before its first `@`, and what is after that, if it has one.
+pub fn versioned(text: Str) -> (Str, Option<Str>) {
+    match text.byte_find("@") {
+        Some(at) => (text.byte_slice(start: 0, end: at), Some(text.byte_slice(start: at + 1, end: text.byte_len()))),
+        None => (text, None),
+    }
+}
+
+/// How Squire writes the interface that WIT calls `name`, if WIT could:
+/// `wall-clock` as `WallClock`.
+pub fn as_interface(name: Str) -> Option<Str> {
+    if !is_wit_name(name) {
+        return None
+    }
+    let words = name.split("-").iter()
+    Some(words.map(fn(w) { "{char(w.byte_at(0)).to_ascii_uppercase()}{w.byte_slice(start: 1, end: w.byte_len())}" }).to_list().join(""))
+}
+
+test "names in the first lines" {
+    assert(is_package_name("wasi:http2-client"), "a name of two words")
+    for bad in ["squire", "squire:", ":todo", "squire:Todo", "squire:a_b", "squire:2d", "a:b:c", "a:b-"] {
+        assert(!is_package_name(bad), bad)
+    }
+    assert(is_interface_name("Vec2"), "a word and a number")
+    for bad in ["", "todos", "Wall_Clock", "wall-clock", "2D"] {
+        assert(!is_interface_name(bad), bad)
+    }
+    for good in ["_x", "Url", "x2"] {
+        assert(is_item_name(good), good)
+    }
+    for bad in ["", "fn", "self", "2x", "a-b"] {
+        assert(!is_item_name(bad), bad)
+    }
+    for good in ["0", "0.1", "10.0.2"] {
+        assert(is_version(good), good)
+    }
+    for bad in ["", "1.0.0.0", "1.", "v1"] {
+        assert(!is_version(bad), bad)
+    }
+    assert_eq(versioned("Todos@0.1"), ("Todos", Some("0.1")))
+    assert_eq(versioned("Todos"), ("Todos", None))
+    assert_eq(as_interface("wall-clock"), Some("WallClock"))
+    assert_eq(as_interface("wall_clock"), None)
+}

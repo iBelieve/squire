@@ -1,7 +1,11 @@
-use @/store/{keep, kept}
+use @/store/{counted, keep, kept}
+use @/trips/{add, last}
 use geometry/Point as Place
 
 provide Points {
+    use @/trips/{Trip, End}
+    use geometry/Stored
+
     /// A point, as others see it.
     record Point { x: S32, y: S32 }
 
@@ -12,7 +16,28 @@ provide Points {
     }
 
     fn later(n: U32) -> U32 {
-        print("later {n + u32(kept().len())}")
+        print("later {n + u32(kept().len())} {counted(kept()[0])}")
         n + u32(kept().len())
     }
+
+    fn plan(name: Str, days: U32) -> Trip {
+        let trip = Trip { name, from: Stored { x: s32(1), y: s32(2) }, end: if days == 0 { .Open } else { .Closed { days } } }
+        add(trip)
+        print("{trip.shown()}: {trip}")
+        trip
+    }
+
+    /// The day after.
+    fn extend(trip: Trip) -> End {
+        print("extend {trip.shown()} from {trip.from.to_bytes()}")
+        match trip.end {
+            .Open => .Open,
+            .Closed { days } => .Closed { days: days + 1 },
+        }
+    }
+}
+
+provide Guide {
+    /// The last trip, whose type is the other block's.
+    fn last_trip() -> Option<Trip> { last() }
 }

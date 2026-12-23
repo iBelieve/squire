@@ -1,7 +1,8 @@
 //! `lib/ext4`, the ext4 library written in Squire, on disks made by
 //! e2fsprogs, by this crate's store and by itself. It has to find
 //! everything that was put on them (`read`), and what it writes has to pass
-//! `e2fsck`, whenever it is cut short (`write`).
+//! `e2fsck`, whenever it is cut short (`write`). It takes turns with Linux's
+//! own driver, too (`linux`).
 //!
 //! `program`, a Squire app compiled here, uses the library: it prints what
 //! it finds, and makes the changes it is told to. Needs e2fsprogs, as
@@ -9,6 +10,9 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod journal;
+#[cfg(target_os = "linux")]
+mod linux;
 #[path = "../common/machine.rs"]
 mod machine;
 mod read;

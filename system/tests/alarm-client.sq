@@ -1,5 +1,5 @@
 // Calls a service (`alarm.sq`) while other calls of it wait: tools/qemu-test.sh
-// runs it from system/tests/squire.graph, and checks that each call returns
+// runs it from system/tests/squire.sqd, and checks that each call returns
 // when it is due, not when those before it did; and that a trap ends them
 // all, and not this component.
 use squire:alarm/Alarm
@@ -25,4 +25,23 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     ])
     told("asleep now", Alarm.asleep())
     Ok(nil)
+}
+
+fake Alarm {
+    var calls: List<Str> = []
+
+    fn ring_in(name: Str, _ms: U32) -> Result<U32, Str> {
+        await yield_now()
+        calls.push(name)
+        if name.starts_with("late") { Err("gone") } else { Ok(0) }
+    }
+
+    fn asleep() -> Result<U32, Str> { Ok(2) }
+
+    fn smash() -> Result<U32, Str> { Err("smashed") }
+}
+
+test "it makes its calls, and goes on after an error" {
+    await run([])?
+    assert_eq(calls, ["slow", "quick", "late", "later"])
 }

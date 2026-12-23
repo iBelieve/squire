@@ -9,7 +9,7 @@
 //! (so they can call each other and themselves), before the block's names
 //! have their values.
 
-use crate::ast::{Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target};
+use crate::ast::{Block, Expr, FnDef, LOOP_STREAM, Pattern, Piece, Stmt, StmtKind, Target};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -169,6 +169,10 @@ impl Resolver {
                 }
             }
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(e),
+            StmtKind::Contract(contract) => {
+                self.expr(&contract.condition);
+                contract.shown.iter().for_each(|(_, e)| self.expr(e));
+            }
         }
     }
 
@@ -186,7 +190,13 @@ impl Resolver {
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Char(..)
+            | Expr::Str(_)
+            | Expr::Case(_) => {}
             Expr::Var(name) => self.use_name(name),
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
@@ -206,7 +216,7 @@ impl Resolver {
                 self.expr(receiver);
                 args.given.iter().for_each(|e| self.expr(e));
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.expr(cond);
                 self.block(then);
@@ -225,9 +235,15 @@ impl Resolver {
                 self.block(body);
                 self.scopes.pop();
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, stream) => {
                 self.expr(iter);
                 self.scopes.push(Vec::new());
+                if let Some(stream) = stream.get() {
+                    self.bind(&LOOP_STREAM.into(), key(expr), false);
+                    self.expr(stream);
+                    self.scopes.pop();
+                    return;
+                }
                 self.bind(name, key(expr), false);
                 self.block(body);
                 self.scopes.pop();
@@ -300,6 +316,7 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
                 walk(value, add);
             }
             StmtKind::Return(Some(value)) | StmtKind::Expr(value) => walk(value, add),
+            StmtKind::Contract(contract) => walk(&contract.condition, add),
             _ => {}
         }
     }
@@ -322,7 +339,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(receiver, add);
             args.given.iter().for_each(|e| walk(e, add));
         }
-        Expr::Block(block) => walk_block(block, add),
+        Expr::Block(block) | Expr::Body(block) => walk_block(block, add),
         Expr::If(cond, then, otherwise) => {
             walk(cond, add);
             walk_block(then, add);
@@ -334,9 +351,12 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(cond, add);
             walk_block(body, add);
         }
-        Expr::For(_, iter, body) => {
+        Expr::For(_, iter, body, stream) => {
             walk(iter, add);
-            walk_block(body, add);
+            match stream.get() {
+                Some(stream) => walk(stream, add),
+                None => walk_block(body, add),
+            }
         }
         Expr::Fn(def) => walk_block(&def.body, add),
         Expr::Interp(pieces) => {
@@ -361,6 +381,12 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(&arm.body, add);
             }
         }
-        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(..)
+        | Expr::Float(_)
+        | Expr::Char(..)
+        | Expr::Str(_)
+        | Expr::Case(_) => {}
     }
 }

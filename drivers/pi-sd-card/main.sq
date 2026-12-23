@@ -87,6 +87,7 @@ fn number(sector: U64) -> Int {
 
 test "the disk is Squire's partition, and nothing else of the card" {
     assert_eq(BlockDevice.sectors()?, 100)
+    assert(!BlockDevice.read_only()?, "nothing protects it")
     var data = bytes(2 * SECTOR)
     for i in 0..data.len() { data[i] = u8(i % 251) }
     BlockDevice.write(u64(98), data)?

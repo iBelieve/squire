@@ -52,17 +52,7 @@ pub resource Card {
 pub fn Card.start() -> Result<Card, Str> {
     let host = Host.start()?
     let _ = host.command(GO_IDLE, argument: u32(0), answer: NOTHING)?
-    // Cards older than version 2.00 do not know this one.
-    let newer = match host.command(SEND_VOLTAGE, argument: VOLTAGE, answer: SHORT) {
-        Ok(answer) => {
-            if answer[0] & 0xfff != VOLTAGE {
-                return Err("the SD card does not work with 3.3 volts")
-            }
-            true
-        }
-        Err(_) => false,
-    }
-    let in_sectors = started(host, newer)?
+    let in_sectors = started(host, is_newer(host)?)?
 
     let _ = host.command(SEND_ID, argument: u32(0), answer: LONG)?
     let address = host.command(SEND_ADDRESS, argument: u32(0), answer: SHORT)?[0] & 0xffff_0000
@@ -77,6 +67,15 @@ pub fn Card.start() -> Result<Card, Str> {
     // Protected for good, or for now.
     let read_only = field(about, start: 12, count: 2) != 0
     Ok(Card { host, address, in_sectors, sectors, read_only })
+}
+
+// Whether the card is of version 2.00 or later: older ones do not know
+// SEND_VOLTAGE. An error if it cannot work with 3.3 volts.
+fn is_newer(host: Host) -> Result<Bool, Str> {
+    match host.command(SEND_VOLTAGE, argument: VOLTAGE, answer: SHORT) {
+        Ok(answer) => if answer[0] & 0xfff == VOLTAGE { Ok(true) } else { Err("the SD card does not work with 3.3 volts") },
+        Err(_) => Ok(false),
+    }
 }
 
 // Tell the card to start, and wait until it has. Returns whether it counts in

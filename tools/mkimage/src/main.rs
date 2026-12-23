@@ -16,8 +16,8 @@
 //!   code is under `compiler/precompiled/` too, by the same hash.
 //! - `system/init.wasm`: init, the root component (`system/init`), which
 //!   the kernel starts (precompiled, or compiled on the device).
-//! - Whatever init reads: the composition graphs (`system/boot.graph`,
-//!   `system/demos.graph`), and the components they name, such as
+//! - Whatever init reads: the composition graphs (`system/boot.sqd`,
+//!   `system/demos.sqd`), and the components they name, such as
 //!   `services/shell/shell.wasm` and `apps/hello.wasm`.
 //!
 //! - `compiler/cache.key`: 32 random bytes, new with every image, which the
@@ -29,7 +29,7 @@
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
+//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -43,8 +43,8 @@
 //! their components (the `FILE`s at `services/...`, made into components
 //! as `build` does) import and export, the `service.sqd` files in
 //! `<services-dir>` and the init file, and writes the graph init follows
-//! at boot to `<boot.graph>`. An import that nothing may provide is an
-//! error. With `--check` it changes nothing and fails if `<boot.graph>` is
+//! at boot to `<boot.sqd>`. An import that nothing may provide is an
+//! error. With `--check` it changes nothing and fails if `<boot.sqd>` is
 //! not what it would write (`wiring.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
@@ -94,7 +94,7 @@ const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share
        squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
        squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
+       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -586,15 +586,16 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
-/// core module at `core`) joined with the part written in Squire, the lexer.
+/// core module at `core`) joined with the part written in Squire, the lexer and
+/// the parser.
 /// `browser` keeps the Squire part to what browsers can run.
 fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
-    let lexer = match browser {
-        true => lang::lexer::component_for_browsers(),
-        false => lang::lexer::component(),
+    let parser = match browser {
+        true => lang::front::component_for_browsers(),
+        false => lang::front::component(),
     };
-    let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
-        .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    let joined = squire_compose::compose(componentize(core)?, vec![parser.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the parser: {e}", core.display())))?;
     // Written only if it changed: the boot image is made again when a file
     // that goes into it is newer.
     if fs::read(out).is_ok_and(|old| old == joined) {

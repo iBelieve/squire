@@ -4,7 +4,7 @@
 //     program read NUMBER SECTOR COUNT    prints the first byte of each sector
 //                                    read from a partition
 //     program write NUMBER SECTOR COUNT   writes sectors of `!` in a partition
-use disk/{Disk, Part, PartitionKind, SECTOR, SQUIRE, partitions}
+use disk/{Disk, Part, SECTOR, SQUIRE, partitions}
 use squire:block/BlockDevice
 
 record Device {}
@@ -32,8 +32,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     if args[1] == "list" {
         for one in all {
             let kind = match one.kind {
-                Mbr(number) => number.hex(),
-                Gpt(guid) => if guid == SQUIRE { "Squire" } else { guid },
+                .Mbr(number) => number.hex(),
+                .Gpt(guid) => if guid == SQUIRE { "Squire" } else { guid },
             }
             print("{one.number} {one.start} {one.sectors} {kind} {one.name}")
         }

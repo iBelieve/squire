@@ -31,6 +31,8 @@ if [[ "${1:-}" == --storage-only ]]; then
     shift
 fi
 out="${1:-$root/target/pi/$name.img}"
+# With SSH the card has the server's secret key (tools/build-image.sh).
+[[ -z "${SQUIRE_SSH_KEYS:-}" ]] || umask 077
 
 if [[ "$name" == squire-storage ]]; then
     boot_image=$("$root/tools/build-image.sh" | tail -n 1)

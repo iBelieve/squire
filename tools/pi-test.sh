@@ -7,7 +7,7 @@
 # it off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Three machines:
 #
-# - The first has the card in its slot. It must follow system/boot.graph to
+# - The first has the card in its slot. It must follow system/boot.sqd to
 #   its end, and leave out what needs a device that is not there: virtio's
 #   disk, network and entropy. It must keep a file on the card, in Squire's
 #   partition and nowhere else. Its own network card has a network
