@@ -9,7 +9,8 @@ use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
     field_name, param_name, type_name, value_name,
 };
-use crate::package::{Calls, Source, Wrong};
+use crate::package::{Source, Wrong};
+use crate::parser::{Asks, Mention};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -727,7 +728,7 @@ fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         .try_for_each(|file| unused_in(file, resolve, desc))
 }
 
-fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
@@ -749,10 +750,10 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         .iter()
         .filter_map(|f| f.interface.as_deref().map(type_name))
         .chain(desc.types.iter().map(|t| t.name().to_string()))
-        .chain(file.names.iter().cloned())
+        .chain(file.taken.iter().map(|(_, name)| name.clone()))
         .collect();
-    for crate::parser::Mention { of: ty, line, .. } in &file.mentions {
-        if imported.iter().any(|i| **i == **ty) || file.defined.contains(ty) {
+    for Mention { of: ty, line, .. } in &file.mentions {
+        if imported.iter().any(|i| **i == **ty) || file.defined.iter().any(|d| d.is_type && d.name == *ty) {
             continue;
         }
         let mut could: Vec<String> = resolve

@@ -1,0 +1,450 @@
+// Packages: the files of a program as one (lang/src/package.rs says what a
+// package is). Each file is parsed by itself, then each of its names gets the
+// one thing it means (names.sq), and all of their statements become one list,
+// which the rest of the compiler takes as it takes a single file's.
+use @/lexer/{Pos, SyntaxError}
+use @/names/{Modules, Private}
+use @/parser/parse
+use @/tree/{File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
+
+/// A file, or the files of a package and of the libraries it uses.
+pub record Sources {
+    /// The root first.
+    files: List<Source>,
+    /// The program's own package first; none for a file on its own.
+    packages: List<Package>,
+    /// Whether the program's own package is a library.
+    library: Bool,
+}
+
+pub record Source {
+    /// Where it is, as the person knows it.
+    path: Str,
+    /// Which of the packages it is in.
+    package: Int,
+    /// Its path in the module tree, `commands/ls`; empty for the root.
+    module: Str,
+    /// The number of its first line in the whole program.
+    line: U32,
+    text: Str,
+}
+
+pub record Package { name: Str, libraries: List<Library> }
+
+/// What a package calls a library, and which of the packages it is.
+pub record Library { name: Str, package: Int }
+
+/// What is wrong with a program, and where.
+pub record Problem { at: Pos, message: Str, is_syntax: Bool }
+
+fn wrong(at: Pos, message: Str) -> Problem { Problem { at, message, is_syntax: false } }
+
+/// What a program is.
+pub enum Kind {
+    /// One with no interfaces of its own, such as a library.
+    Program,
+    /// The world it implements.
+    World(Str),
+    /// A package file, or a package that provides something.
+    Serves,
+    /// One that uses interfaces.
+    Uses,
+}
+
+/// A program's files, parsed.
+pub class Parsed {
+    sources: Sources,
+    files: List<File>,
+}
+
+/// The last program, as the compiler asks what it is and then for its code.
+var last: Option<Parsed> = None
+
+/// The files of `sources`, parsed.
+pub fn parsed(sources: Sources) -> Result<Parsed, Problem> {
+    if let Some(known) = last {
+        if known.sources == sources {
+            return Ok(known)
+        }
+    }
+    last = None
+    var files: List<File> = []
+    for source in sources.files {
+        // In a package, all but main.sq are for others to use.
+        let shared = sources.packages.len() > 0 && (files.len() > 0 || sources.library)
+        files.push(parse(source.text, source.line, shared).map_err(fn(e) {
+            Problem { at: e.at, message: e.message, is_syntax: true }
+        })?)
+    }
+    let program = Parsed { sources, files }
+    last = Some(program)
+    Ok(program)
+}
+
+let NO_FAKES = "a fake stands in for an interface the file uses, and this code uses none"
+let NO_BLOCKS = "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"
+
+/// Parse a program that is no component, like what a REPL is given: its code,
+/// whose first line is number `line`.
+pub fn code_only(source: Str, line: U32) -> Result<List<Stmt>, SyntaxError> {
+    let file = parse(source, line, shared: false)?
+    let refused = fn(at: Pos, message: Str) { Err(SyntaxError { at, message, incomplete: false }) }
+    if let Some(at) = file.header.start() {
+        return refused(at, "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)")
+    }
+    if file.contracts.len() > 0 {
+        return refused(file.contracts[0].at, NO_BLOCKS)
+    }
+    if file.fakes.len() > 0 {
+        return refused(file.fakes[0].at, NO_FAKES)
+    }
+    Ok(file.stmts)
+}
+
+/// What the program is, and every interface it uses; or what is wrong with
+/// its files' first lines.
+pub fn Parsed.kind(self) -> Result<(Kind, List<InterfaceUse>), Problem> {
+    for (i, _) in self.files.iter().enumerate() {
+        self.fits(i)?
+    }
+    let root = self.files[0]
+    let used = root.header.interfaces
+    if self.sources.packages.len() == 0 {
+        return Ok(match (root.header.world, root.header.package) {
+            (Some(world), _) => (.World(world.name), []),
+            (_, Some(_)) => (.Serves, used),
+            _ if used.len() == 0 => (.Program, []),
+            _ => (.Uses, used),
+        })
+    }
+    if self.sources.library {
+        return Ok((.Program, []))
+    }
+    let uses = self.uses()?
+    if let Some(world) = root.header.world {
+        if uses.len() > 0 {
+            return Err(wrong(uses[0].at, "main.sq names a world, which says what the package imports: take this line out, and call the interface from main.sq"))
+        }
+        return Ok((.World(world.name), uses))
+    }
+    Ok((if root.contracts.len() > 0 { .Serves } else { .Uses }, uses))
+}
+
+/// Fail if the first lines or the blocks of the file `i` are not what it can
+/// have.
+fn Parsed.fits(self, i: Int) -> Result<Nil, Problem> {
+    let source = self.sources.files[i]
+    let File { header, contracts, .. } = self.files[i]
+    let alone = self.sources.packages.len() == 0
+    if contracts.len() > 0 && (header.world != None || (alone && header.package == None)) {
+        return Err(Problem { at: contracts[0].at, message: NO_BLOCKS, is_syntax: true })
+    }
+    if alone {
+        if header.items.len() > 0 {
+            return Err(wrong(header.items[0].at, "a use line names an item of a module only in a package, a folder with a package.sqd, and this file is not in one"))
+        }
+        return Ok(nil)
+    }
+    let is_root = source.module == ""
+    let in_library = source.package > 0 || self.sources.library
+    if let Some(package) = header.package {
+        return Err(wrong(package.at, "the package's name is in its manifest, package.sqd: take this line out"))
+    }
+    if let Some(world) = header.world {
+        if in_library || !is_root {
+            return Err(wrong(world.at, "only a package's main.sq names a world: this file is a part of whatever uses it"))
+        }
+    }
+    if in_library && header.interfaces.len() > 0 {
+        return Err(wrong(header.interfaces[0].at, "a library uses no interfaces of its own: it works with what its caller passes it (a function that reads, say), so using it gives a program no new way out"))
+    }
+    if is_root && in_library {
+        return Ok(nil)
+    }
+    match header.items.iter().find(fn(one) { one.public }) {
+        Some(one) => Err(wrong(one.at, "only a library's lib.sq passes on names with pub use: use the module that defines it")),
+        None => Ok(nil),
+    }
+}
+
+/// Every interface the files use, once each.
+fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
+    var uses: List<InterfaceUse> = []
+    // Which file each of them is from.
+    var from: List<Int> = []
+    for (i, file) in self.files.iter().enumerate() {
+        for whole in file.header.interfaces {
+            for used in whole.names {
+                let one = InterfaceUse { names: [used], ..whole }
+                let shown = one.path(used)
+                let same = uses.iter().enumerate().filter(fn(u) { u.1.is_of(one) }).to_list()
+                if let Some((_, other)) = same.iter().find(fn(u) { u.1.names[0].alias == used.alias && u.1.id == one.id }) {
+                    if other.optional != one.optional {
+                        return Err(wrong(one.at, "line {other.at.line} says otherwise about whether {shown} is optional: a package can do without it, or not"))
+                    }
+                    if other.version != one.version {
+                        return Err(wrong(one.at, "line {other.at.line} uses another version of {shown}: a package uses one"))
+                    }
+                    continue
+                }
+                // Another name for it, in another file: one import has one
+                // name. (A file can import it twice, for two things.)
+                if let (None, Some((n, other))) = (one.id, same.iter().find(fn(u) { u.1.id == None })) {
+                    if from[n] != i {
+                        return Err(wrong(one.at, "line {other.at.line} uses {shown} by another name: a package calls an interface the same in every file"))
+                    }
+                }
+                uses.push(one)
+                from.push(i)
+            }
+        }
+    }
+    Ok(uses)
+}
+
+/// `squire:todo/Todos`: the interface `used` of the line, as code names it.
+pub fn InterfaceUse.path(self, used: Used) -> Str { "{self.package}/{used.name}" }
+
+/// Where one of the lines is, if there are any.
+fn Header.start(self) -> Option<Pos> {
+    match self {
+        Header { world: Some(world), .. } => Some(world.at),
+        Header { package: Some(package), .. } => Some(package.at),
+        Header { interfaces, items, .. } => {
+            match (interfaces.first(), items.first()) {
+                (Some(a), Some(b)) => Some(if a.at.line <= b.at.line { a.at } else { b.at }),
+                (Some(a), None) => Some(a.at),
+                (None, Some(b)) => Some(b.at),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+/// Whether it names the same interface as `other`, each being of one.
+fn InterfaceUse.is_of(self, other: InterfaceUse) -> Bool {
+    self.package == other.package && self.names[0].name == other.names[0].name
+}
+
+/// A file's code as the rest of the compiler gets it.
+pub record Placed { file: Int, stmt: Stmt, in_fake: Bool }
+
+/// A fake whose code is in a program.
+pub record Faked {
+    /// The interface, as the program calls it.
+    name: Str,
+    at: Pos,
+    /// Its functions (`Egress.connect`), and where they are.
+    fns: List<Named>,
+    /// The types it defines, but for those of its own, which have the names of
+    /// what its file defines.
+    types: List<FakedType>,
+    /// Whether it has a function `available() -> Bool`.
+    says_available: Bool,
+}
+
+/// A type of an interface's, as its fake defines it.
+pub record FakedType { name: Str, at: Pos, is_resource: Bool }
+
+/// A program's code.
+pub record Program {
+    /// Every file's code, with each name set to the thing it means: the
+    /// modules' lets, each module's after those of the modules it uses, then
+    /// the rest of the modules, and the root last.
+    stmts: List<Placed>,
+    /// The methods only their own file can call.
+    private: List<Private>,
+    /// The fakes in `stmts`, if it is for its tests.
+    fakes: List<Faked>,
+    /// Whether the files have fakes, whatever it is for.
+    has_fakes: Bool,
+}
+
+/// The program's code, for its tests or not. `world` names what the program's
+/// imports define (types and interfaces), once that is known: a library
+/// cannot name them.
+pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, List<Problem>> {
+    let (kind, _) = self.kind().map_err(fn(e) { [e] })?
+    let fakes = self.fakes(kind, world).map_err(fn(e) { [e] })?
+    let has_fakes = fakes.len() > 0
+    let codes = self.files.iter().enumerate().map(fn(file) { file_code(file.0, file.1, has_fakes, tests) }).to_list()
+    let placed: List<Faked> = if tests { fakes } else { [] }
+    if self.sources.packages.len() == 0 {
+        return Ok(Program { stmts: fakes_first(codes[0]), private: [], fakes: placed, has_fakes })
+    }
+    let modules = Modules.new(self.sources, self.files, codes, world.copy(), placed, left_out: has_fakes && !tests)
+    modules.imports()
+    for (file, code) in codes.iter().enumerate() {
+        modules.file(file, code)
+    }
+    let problems = modules.problems()
+    if problems.len() > 0 {
+        return Err(problems)
+    }
+    var lets: List<Placed> = []
+    var rest: List<Placed> = []
+    for file in modules.order() {
+        for one in codes[file] {
+            // Every module's lets go before the functions, so that any
+            // function can use any let, also of a module in a circle with its
+            // own.
+            if one.is_let() && (file > 0 || self.sources.library) {
+                lets.push(one)
+            } else {
+                rest.push(one)
+            }
+        }
+    }
+    for one in rest {
+        lets.push(one)
+    }
+    Ok(Program { stmts: fakes_first(lets), private: modules.private_methods(), fakes: placed, has_fakes })
+}
+
+/// The statements of the file number `file`, and of its fakes if they are for
+/// its tests. If not, and some file has fakes, the tests are left out, which
+/// may use them.
+fn file_code(number: Int, file: File, has_fakes: Bool, tests: Bool) -> List<Placed> {
+    var code: List<Placed> = []
+    for stmt in file.stmts {
+        match stmt.kind {
+            .Test { .. } if has_fakes && !tests => {}
+            _ => code.push(Placed { file: number, stmt, in_fake: false }),
+        }
+    }
+    if tests {
+        for fake in file.fakes {
+            for stmt in fake.stmts {
+                code.push(Placed { file: number, stmt, in_fake: true })
+            }
+        }
+    }
+    code
+}
+
+fn Placed.is_let(self) -> Bool { self.stmt.kind is .Let { .. } | .Unpack { .. } }
+
+/// `code` with what its fakes hold first, so that the file's own lets can call
+/// them.
+fn fakes_first(code: List<Placed>) -> List<Placed> {
+    var first: List<Placed> = []
+    var rest: List<Placed> = []
+    for one in code {
+        if one.in_fake && one.is_let() { first.push(one) } else { rest.push(one) }
+    }
+    for one in rest {
+        first.push(one)
+    }
+    first
+}
+
+/// What the fakes stand in for, in a program that is `kind`.
+fn Parsed.fakes(self, kind: Kind, world: Set<Str>) -> Result<List<Faked>, Problem> {
+    var found: List<Faked> = []
+    for (i, file) in self.files.iter().enumerate() {
+        for fake in file.fakes {
+            if kind == .Program {
+                return Err(wrong(fake.at, NO_FAKES))
+            }
+            if let Some(other) = found.iter().find(fn(f) { f.name == fake.name }) {
+                return Err(wrong(fake.at, "the package has two fakes of {fake.name}: one is on line {other.at.line}"))
+            }
+            if self.sources.packages.len() > 0 && self.sources.files[i].package > 0 {
+                return Err(wrong(fake.at, NO_FAKES))
+            }
+            var fns: List<Named> = []
+            var types: List<FakedType> = []
+            var says_available = false
+            for stmt in fake.stmts {
+                match stmt.kind {
+                    .Fn(Function { name: Some(name), params, ret, .. }) => {
+                        if name.text.ends_with(".available") && params.len() == 0 {
+                            says_available = says_available || is_bool(ret)
+                        }
+                        fns.push(Named { at: stmt.at, name: name.text })
+                    }
+                    .Type(TypeDef { name, body, .. }) if world.contains(name.text) => types.push(FakedType {
+                        name: name.text,
+                        at: stmt.at,
+                        is_resource: body is .Resource(_),
+                    }),
+                    _ => {}
+                }
+            }
+            found.push(Faked { name: fake.name, at: fake.at, fns, types, says_available })
+        }
+    }
+    Ok(found)
+}
+
+fn is_bool(ty: Option<Type>) -> Bool { match ty { Some(.Named { name, .. }) => name.text == "Bool", _ => false } }
+
+/// What the statement gives a name in its file, if it does: a function, a
+/// variable, a trait or a type.
+pub fn StmtKind.defines(self) -> Option<Str> {
+    match self {
+        .Let { name, .. } => Some(name.text),
+        .Fn(Function { receiver: None, name: Some(name), .. }) => Some(name.text),
+        .Trait(def) => Some(def.name.text),
+        .Type(def) => Some(def.name.text),
+        _ => None,
+    }
+}
+
+/// Whether it defines a type or a trait.
+pub fn StmtKind.is_type(self) -> Bool { self is .Type(_) | .Trait(_) }
+
+/// A package with these files, each a module and its text, the root first.
+fn package_of(files: List<(Str, Str)>) -> Result<Parsed, Problem> {
+    var line = u32(1)
+    var sources: List<Source> = []
+    for (module, text) in files {
+        sources.push(Source { path: "{module}.sq", package: 0, module, line, text })
+        line += 100
+    }
+    parsed(Sources { files: sources, packages: [Package { name: "test:p", libraries: [] }], library: false })
+}
+
+/// What each statement of a package defines, in order, by its whole name; or
+/// what is wrong, each with its line.
+fn defined(files: List<(Str, Str)>) -> Result<List<Str>, List<Str>> {
+    let shown = fn(problems: List<Problem>) { problems.iter().map(fn(p) { "{p.at.line}: {p.message}" }).to_list() }
+    let program = package_of(files).map_err(fn(e) { shown([e]) })?.program(Set(), tests: false).map_err(shown)?
+    Ok(program.stmts.iter().map(fn(one) {
+        match one.stmt.kind {
+            .Let { name, .. } | .Fn(Function { name: Some(name), .. }) | .Type(TypeDef { name, .. }) => name.means,
+            _ => "",
+        }
+    }).to_list())
+}
+
+test "a module's lets come first, and its names say where they are from" {
+    let files = [
+        ("", "use @/a/b/{{Url, home}}\nlet here = home\nfn go(u: Url) {{}}\n"),
+        ("a/b", "pub record Url {{ path: Str }}\npub let home = Url {{ path: \"/\" }}\n"),
+    ]
+    assert_eq(defined(files), Ok(["a/b/home", "a/b/Url", "here", "go"]))
+}
+
+test "every wrong use of another file's names is found" {
+    let files = [
+        ("", "use @/a/{{hidden, missing}}\nuse @/b/x\nprint(hidden())\n"),
+        ("a", "fn hidden() {{}}\npub fn shown() {{ hidden() }}\n"),
+    ]
+    match defined(files) {
+        Ok(_) => assert(false, "it cannot use those"),
+        Err(found) => assert_eq(found.iter().map(fn(e) { e.byte_slice(start: 0, end: 2) }).to_list(), ["1:", "1:", "2:"]),
+    }
+}
+
+test "an interface that two files use is one import" {
+    let of = fn(second: Str) { package_of([("", "use a:b/C\n"), ("m", second)]).map_err(fn(e) { e.message })?.kind().map_err(fn(e) { e.message }) }
+    match of("use a:b/{{C, D}}\n")? {
+        (kind, uses) => {
+            assert_eq(kind, .Uses)
+            assert_eq(uses.iter().map(fn(u) { u.path(u.names[0]) }).to_list(), ["a:b/C", "a:b/D"])
+        }
+    }
+    assert_eq(of("use optional a:b/C\n").map_err(fn(e) { e.starts_with("line 1 says otherwise") }), Err(true))
+    assert_eq(of("use a:b/C as E\n").map_err(fn(e) { e.starts_with("line 1 uses a:b/C by another name") }), Err(true))
+}

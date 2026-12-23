@@ -4543,7 +4543,9 @@ impl Checker {
     /// apart. Parameters and a loop's variable go in a scope not pushed
     /// yet (`fresh` true): every scope there is now is around them.
     fn not_shadowing(&self, name: &str, fresh: bool) -> Checked<()> {
-        if is_ignored(name) {
+        // (A name no program can write is the parser's, as for the item of a
+        // loop that takes it apart: its uses are where it is defined.)
+        if is_ignored(name) || name.starts_with('(') {
             return Ok(());
         }
         let outer = match (self.scopes.len(), fresh) {
