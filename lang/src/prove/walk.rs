@@ -1290,7 +1290,14 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn stmt(&mut self, s: &mut State, stmt: &Stmt) -> Go<Val> {
-        self.at = stmt.pos;
+        // Back to the statement around this one, or the call, at its end.
+        let around = std::mem::replace(&mut self.at, stmt.pos);
+        let val = self.stmt_kind(s, stmt);
+        self.at = around;
+        val
+    }
+
+    fn stmt_kind(&mut self, s: &mut State, stmt: &Stmt) -> Go<Val> {
         match &stmt.kind {
             StmtKind::Let(name, _, value, _) => {
                 let val = self.expr(s, value)?;

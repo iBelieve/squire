@@ -2,20 +2,25 @@
 //! proves of made-up programs, whose contracts are often wrong, never fails
 //! in the interpreter, which checks every contract.
 
-use super::Outcome;
+use super::{Outcome, Shown};
 use crate::check::Checker;
 use crate::parser::{parse, prelude};
 
 /// The checks of `source`, each as `squire prove` shows it, or its error.
 fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
+    let all = try_shown(source)?;
+    Ok(all.into_iter().map(|shown| (shown.what, shown.outcome)).collect())
+}
+
+fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
     let mut checker = Checker::default();
     let prelude = prelude();
     checker.check_program(&prelude).expect("the prelude checks");
     let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
     checker.check_program(&program).map_err(|e| e.to_string())?;
-    let proofs = crate::compile::proofs(&checker, &[prelude, program]);
-    let all = proofs.all().iter();
-    Ok(all.map(|shown| (shown.what.clone(), shown.outcome)).collect())
+    Ok(crate::compile::proofs(&checker, &[prelude, program])
+        .all()
+        .to_vec())
 }
 
 /// Fail unless the checks of `source` are `proved` and `checked`.
@@ -40,6 +45,19 @@ fn fails(source: &str, what: &str) {
     assert!(error.contains(what), "{error}");
     let proved = |(shown, outcome): &(String, Outcome)| shown == what && *outcome == Outcome::Proved;
     assert!(!found.iter().any(proved), "{what} is proved, of\n{source}");
+}
+
+#[test]
+fn where_a_check_is() {
+    let source = "fn twice(n: Int) -> Int {
+    n * 2
+}
+record Span { size: Int } where size >= 0
+let span = Span { size: twice(3) }
+span.size";
+    let shown = try_shown(source).expect("it checks");
+    let lines: Vec<u32> = shown.iter().map(|shown| shown.at.line).collect();
+    assert_eq!(lines, [5], "not the line of the function it calls");
 }
 
 #[test]
