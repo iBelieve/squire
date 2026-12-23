@@ -53,3 +53,25 @@ Some("c6789c6789")
 error: set_bytes: 3 bytes at 8 are not within the 10 there are
 ---
 error: set_bytes: 1 bytes at -1 are not within the 2 there are
+---
+818283848586878800 8182838485868788 8887868584838281
+818182838485868788 8182838485868788 8887868584838281
+8181828384fcfdfeff fcfdfeff fffefdfc feff fffe
+---
+error: u64_be: 8 bytes at 2 are not within the 9 there are
+---
+error: u16_le: 2 bytes at 9223372036854775807 are not within the 9 there are
+---
+error: u64_le: 8 bytes at -9223372036854775807 are not within the 0 there are
+---
+error: set_be: 4 bytes at -1 are not within the 9 there are
+---
+error: index 2 is out of range (the length is 2)
+---
+error: index -1 is out of range (the length is 2)
+---
+error: index -9223372036854775807 is out of range (the length is 2)
+---
+error: index 2 is out of range (the length is 2)
+---
+error: index -1 is out of range (the length is 2)

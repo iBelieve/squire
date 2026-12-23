@@ -52,11 +52,11 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
 fn show(shell: Shell, first: Result<Shown, Str>) -> Result<Bool, Str> {
     var shown = first?
     write(shown.text)
-    while shown.doing == Running {
+    while shown.doing == .Running {
         shown = await shell.more()?
         write(shown.text)
     }
-    Ok(shown.doing != Over)
+    Ok(shown.doing != .Over)
 }
 
 // Send `text` to the terminal. If the port fails, say so on the console:
@@ -111,18 +111,18 @@ fake Shells {
     fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
         await yield_now()
         let text = bytes.utf8().unwrap_or("")
-        let doing = match text {
+        let doing: Doing = match text {
             "trap" => return Err("trapped"),
-            "run" => Running,
-            "exit" => Over,
-            _ => Waiting,
+            "run" => .Running,
+            "exit" => .Over,
+            _ => .Waiting,
         }
         Ok(Shown { text: "{self.number}{text} ", doing: doing, has_failed: false })
     }
 
     fn Shell.more(self) -> Result<Shown, Str> {
         await yield_now()
-        Ok(Shown { text: "", doing: Waiting, has_failed: false })
+        Ok(Shown { text: "", doing: .Waiting, has_failed: false })
     }
 }
 

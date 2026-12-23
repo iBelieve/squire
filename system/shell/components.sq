@@ -105,7 +105,7 @@ fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, 
         return Err("give it a component's file")
     }
     let file = place.open_file(args[0], false)?
-    let wasm = file.read()?
+    let wasm = file.read_all()?
     let before = Clock.now()
     let file_name = name_of(file, args[0])
     let component = Component.compile(file_name, wasm)?
@@ -161,13 +161,13 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     }
     let source = args[1]
     let out = args.get(2).unwrap_or(wasm_name(source))
-    match place.open_file(source, false)?.read()?.utf8() {
+    match place.open_file(source, false)?.read_all()?.utf8() {
         Some(text) => {
             let before = Clock.now()
             let wasm = Compiler.build(text)?
             let ms = ms_since(before)
             let file = place.open_file(out, true)?
-            let version = file.write(wasm)?
+            let version = file.write_all(wasm)?
             let kib = (wasm.len() + 1023) / 1024
             Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
         }
@@ -357,8 +357,8 @@ fake Compiler {
 fn place_with_components() -> Result<Place, Str> {
     let place = Place()
     place.go_to_zone(["user"])?
-    let _ = place.open_file("hi.wasm", true)?.write(bytes("wants:{CONSOLE} one two"))?
-    let _ = place.open_file("greedy.wasm", true)?.write(bytes("wants:{ZONES}"))?
+    let _ = place.open_file("hi.wasm", true)?.write_all(bytes("wants:{CONSOLE} one two"))?
+    let _ = place.open_file("greedy.wasm", true)?.write_all(bytes("wants:{ZONES}"))?
     Ok(place)
 }
 
@@ -375,7 +375,7 @@ test "a program runs until it is done" {
 
 test "spawned ones are listed, and can be stopped" {
     let place = place_with_components()?
-    let _ = place.open_file("plain.wasm", true)?.write(bytes("x"))?
+    let _ = place.open_file("plain.wasm", true)?.write_all(bytes("x"))?
     assert_eq(spawn(place, ["plain.wasm"])?, ["started plain in 0 ms (no links)", "plain runs in the background: stop plain stops it"])
     assert_eq(ps()[1], "plain                    plain.wasm       running, started here")
     assert_eq(stop(["plain"])?, ["stopping plain: it stops at the next timer tick it runs in"])
@@ -384,7 +384,7 @@ test "spawned ones are listed, and can be stopped" {
 
 test "what cannot start says why" {
     let place = place_with_components()?
-    let _ = place.open_file("bad.wasm", true)?.write(bytes([u8(0xff)]))?
+    let _ = place.open_file("bad.wasm", true)?.write_all(bytes([u8(0xff)]))?
     assert_eq(spawn(place, ["none.wasm"]), Err("no file none.wasm"))
     assert_eq(spawn(place, ["bad.wasm"]), Err("not a component"))
     assert_eq(spawn(place, ["greedy.wasm"]), Err("it wants zones, and the shell gives only the console, the clock and entropy"))
@@ -392,7 +392,7 @@ test "what cannot start says why" {
 
 test "a program is built, and then runs" {
     let place = place_with_components()?
-    let _ = place.open_file("a.sq", true)?.write(bytes("code"))?
+    let _ = place.open_file("a.sq", true)?.write_all(bytes("code"))?
     assert_eq(build(place, ["build", "a.sq"])?, ["built a.wasm version 1 (1 KiB) in 0 ms: run a.wasm runs it"])
     assert_eq(build(place, ["build", "a.sq", "b.wasm"])?, ["built b.wasm version 1 (1 KiB) in 0 ms: run b.wasm runs it"])
     let (program, _) = run(place, ["b.wasm"])?
@@ -401,8 +401,8 @@ test "a program is built, and then runs" {
 
 test "what is not a program is not built" {
     let place = place_with_components()?
-    let _ = place.open_file("empty.sq", true)?.write(bytes(""))?
-    let _ = place.open_file("bad.sq", true)?.write(bytes([u8(0xff)]))?
+    let _ = place.open_file("empty.sq", true)?.write_all(bytes(""))?
+    let _ = place.open_file("bad.sq", true)?.write_all(bytes([u8(0xff)]))?
     assert_eq(build(place, ["build", "empty.sq"]), Err("no code"))
     assert_eq(build(place, ["build", "bad.sq"]), Err("bad.sq is not UTF-8 text"))
     assert_eq(build(place, ["build", "none.sq"]), Err("no file none.sq"))

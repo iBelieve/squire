@@ -57,6 +57,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
         Ty::Range => "Range".into(),
+        Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
         Ty::Iter(item, _) => format!("Iter<{}>", kind(checker, item)),
         Ty::Tuple(_) => "tuple".into(),
@@ -194,6 +195,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
+        Expr::Case(_) => "expr case",
         Expr::Unary(..) => "expr unary",
         Expr::Await(_) => "expr await",
         Expr::Binary(..) => "expr binary",
@@ -220,6 +222,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Match(_, _, Form::Match) => "expr match",
         Expr::Match(_, _, Form::IfLet) => "expr if let",
         Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
+        Expr::Match(_, _, Form::Is) => "expr is",
         Expr::Try(_) => "expr ?",
     }
 }

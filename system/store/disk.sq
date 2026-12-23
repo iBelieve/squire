@@ -29,7 +29,7 @@ fn no_disk<T>(why: Str) -> Result<T, Str> {
 
 // A small disk in memory, for each test. It is there from the first use on.
 fake BlockDevice {
-    let disk = formatted(false)
+    let disk = formatted(.Plain)
 
     fn sectors() -> Result<U64, Str> { Ok(u64(disk?.sectors()?)) }
     fn read(sector: U64, count: U32) -> Result<Bytes, Str> { disk?.read(sector: int(sector), count: int(count)) }

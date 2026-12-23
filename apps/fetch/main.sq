@@ -126,7 +126,7 @@ record Asked {
 
 fn read_args(args: List<Str>) -> Result<Asked, Str> {
     let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL..."
-    var method = Get
+    var method = Method.Get
     var body = bytes(0)
     var headers: List<(Str, Str)> = []
     var urls: List<Str> = []
@@ -147,7 +147,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         at += 1
         match word {
             "--post" => {
-                method = Post
+                method = .Post
                 body = bytes(value)
             }
             "--header" => {
@@ -237,11 +237,11 @@ test "its words say what to ask for" {
     let read = read_args(["fetch", "--stream", "--post", "{{}}", "--header", "Accept: text/html", "https://a.test/"])?
     assert(read.stream, "it should stream")
     let request = read.requests[0]
-    assert_eq(request.method, Post)
+    assert_eq(request.method, .Post)
     assert_eq(request.url, "https://a.test/")
     assert_eq(request.headers, [("Accept", "text/html")])
     assert_eq(request.body, bytes("{{}}"))
     for bad in [["fetch"], ["fetch", "--post"], ["fetch", "--header", "none", "url"], ["fetch", "--what", "x", "url"]] {
-        assert(read_args(bad).is_err(), "{bad} should be refused")
+        assert(read_args(bad) is Err(_), "{bad} should be refused")
     }
 }

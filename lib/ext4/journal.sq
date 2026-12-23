@@ -9,10 +9,12 @@
 // around its end, though one that Linux wrote may.
 //
 // Its numbers are big-endian, unlike the rest of ext4's. Of its features
-// (checksums, wider block numbers, blocks not to be replayed) it uses none,
-// and refuses to replay a journal that has some.
-use @/disk/{Blocks, Disk, read_bytes}
-use @/superblock/{START, SIZE, recovering}
+// (checksums, wider block numbers, blocks not to be replayed) it uses none
+// to write, but can replay a journal that Linux wrote with them.
+use @/blocks/Blocks
+use @/checksum/{NOTHING, crc32c, sum_without}
+use @/superblock/{START, SIZE, damaged_superblock, recovering}
+use disk/{Disk, read_bytes}
 
 /// What each of its own blocks starts with.
 record Header be {
@@ -37,12 +39,25 @@ record Log be {
     start: U32 at 0x1c
 }
 
-/// The features it has: what they are matters only in that there are none.
+/// The features it has.
 record Features be {
     compat: U32 at 0x24
     incompat: U32 at 0x28
     read_only: U32 at 0x2c
 }
+
+/// Those of `incompat` that can be replayed: blocks not to be replayed,
+/// block numbers of 64 bits, and checksums, for which tags are larger.
+let REVOKES = u32(0x1)
+let WIDE = u32(0x2)
+let CHECKSUMS = u32(0x10)
+
+/// Which checksum its first block says it has, where that has its own, and
+/// how many bytes of it that is of.
+let CHECKSUM_TYPE_AT = 0x50
+let CRC32C = u8(4)
+let LOG_SUM_AT = 0xfc
+let LOG_SIZE = 1024
 
 /// Where a block that follows belongs.
 record Tag be {
@@ -51,14 +66,39 @@ record Tag be {
     flags: U16 at 6
 }
 
+/// The same, in a journal with checksums.
+record LargeTag be {
+    block: U32 at 0
+    flags: U32 at 4
+    /// Counts only with the feature WIDE.
+    block_high: U32 at 8
+    checksum: U32 at 12
+}
+
+/// What a block of tags has after a Tag, if its numbers have 64 bits.
+let HIGH_SIZE = 4
+
 let MAGIC = u32(0xc03b3998)
 
-/// Kinds of blocks: one of tags, the end of a transaction, and the two
-/// versions of the first block, of which only the second has features.
+/// Kinds of blocks: one of tags, the end of a transaction, the two versions of
+/// the first block, of which only the second has features, and one of blocks
+/// that are not to be replayed from its transaction or those before.
 let TAGS = u32(1)
 let END = u32(2)
 let LOG_1 = u32(3)
 let LOG_2 = u32(4)
+let REVOKED = u32(5)
+
+/// Where the end of a transaction has its checksum. Blocks of tags, and of
+/// blocks not to be replayed, have it in their last 4 bytes.
+let END_SUM_AT = 16
+
+/// The most different blocks not to be replayed: more would not fit in a Map.
+let MAX_REVOKED = 500_000
+
+/// Where the numbers of blocks not to be replayed start: before them is how
+/// many bytes the block has with them.
+let REVOKED_AT = 16
 
 /// A tag's flags. A block that starts as the journal's own do has zeros
 /// there in the journal, and is ESCAPED. A tag that is not SAME has the 16
@@ -89,8 +129,9 @@ pub class Journal {
 }
 
 /// The journal in the blocks `places`, after finishing what a crash left in
-/// it.
-pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result<Journal, Str> {
+/// it. If the superblock on the disk is not `sound`, that has to give it a new
+/// one.
+pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>, sound: Bool) -> Result<Journal, Str> {
     if places.len() < 2 {
         return damaged()
     }
@@ -111,12 +152,16 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result
         stale: true,
         broken: false,
     }
-    journal.replay(blocks)?
+    journal.replay(blocks, sound)?
     Ok(journal)
 }
 
 fn damaged<T>() -> Result<T, Str> {
     Err("the file system's journal is damaged")
+}
+
+fn needs_repair<T>() -> Result<T, Str> {
+    Err("the file system's journal is damaged: let e2fsck repair it")
 }
 
 fn read_block<D: Disk>(blocks: Blocks<D>, number: Int) -> Result<Bytes, Str> {
@@ -264,35 +309,19 @@ fn Journal.write_blocks<D: Disk>(self, blocks: Blocks<D>, numbers: List<Int>) ->
 /// Finish the transactions that a crash left in the journal, and empty it. If
 /// there are none, this writes nothing, so that a disk that cannot be written
 /// can still be read.
-fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
+fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, Str> {
     let log = Log.from_bytes(self.log, 0)?
     let features = if log.kind == LOG_2 { Features.from_bytes(self.log, 0)? } else { NO_FEATURES }
     if log.start != 0 {
-        if features.incompat != 0 {
-            return Err("the journal has changes to replay in a form that cannot be read yet: let e2fsck do it")
+        let found = self.ended(blocks, int(log.start), self.form(features)?)?
+        if !sound && !found.copies.iter().any(fn(copy) { copy.to == START / blocks.size }) {
+            return damaged_superblock()
         }
-        let found = self.ended(blocks, int(log.start))?
-        // Where a block is in several transactions, the last one holds.
-        var latest: Map<Int, Int> = Map()
-        for i in 0..found.len() {
-            latest.insert(found[i].to, i)
-        }
-        for i in 0..found.len() {
-            let copy = found[i]
-            if latest[copy.to] != i {
-                continue
-            }
-            var data = read_block(blocks, self.places[copy.from])?
-            if copy.escaped {
-                data.set_be(0, MAGIC)
-            }
-            if copy.to == START / blocks.size {
-                // Until all blocks are where they belong.
-                data = recovering(data, START % blocks.size, true)
-            }
-            blocks.queue(copy.to * blocks.size, data)?
-        }
+        self.put_back(blocks, found)?
         blocks.flush()?
+    }
+    if log.start == 0 && !sound {
+        return damaged_superblock()
     }
     // Linux gives an empty journal features again as it needs them.
     if log.kind == LOG_2 {
@@ -312,23 +341,109 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// Put the blocks that `found` has where they belong.
+fn Journal.put_back<D: Disk>(self, blocks: Blocks<D>, found: Ended) -> Result<Nil, Str> {
+    // Where a block is in several transactions, the last one holds.
+    var latest: Map<Int, Int> = Map()
+    for i in 0..found.copies.len() {
+        latest.insert(found.copies[i].to, i)
+    }
+    for i in 0..found.copies.len() {
+        let copy = found.copies[i]
+        if latest[copy.to] != i || found.revoked.get(copy.to).unwrap_or(0) >= copy.transaction {
+            continue
+        }
+        var data = read_block(blocks, self.places[copy.from])?
+        if let Some(sum) = copy.sum {
+            if crc32c(sum.start, data) != sum.sum {
+                return needs_repair()
+            }
+        }
+        if copy.escaped {
+            data.set_be(0, MAGIC)
+        }
+        if copy.to == START / blocks.size {
+            // Until all blocks are where they belong.
+            data = recovering(data, START % blocks.size, true)
+        }
+        blocks.queue(copy.to * blocks.size, data)?
+    }
+    Ok(nil)
+}
+
 let NO_FEATURES = Features { compat: 0, incompat: 0, read_only: 0 }
+
+/// How a journal's blocks are written.
+record Form {
+    /// Whether the numbers of blocks have 64 bits.
+    wide: Bool,
+    /// What its checksums go on from, if it has any.
+    seed: Option<U32>,
+}
+
+fn Journal.form(self, features: Features) -> Result<Form, Str> {
+    if features.incompat & !(REVOKES | WIDE | CHECKSUMS) != 0 {
+        return Err("the journal has changes to replay in a form that cannot be read yet: let e2fsck do it")
+    }
+    let wide = features.incompat & WIDE != 0
+    if features.incompat & CHECKSUMS == 0 {
+        return Ok(Form { wide: wide, seed: None })
+    }
+    let log = self.log[0..LOG_SIZE]
+    if log[CHECKSUM_TYPE_AT] != CRC32C || log.u32_be(LOG_SUM_AT) != sum_without(NOTHING, log, at: LOG_SUM_AT, size: 4) {
+        return damaged()
+    }
+    Ok(Form { wide: wide, seed: Some(crc32c(NOTHING, self.uuid)) })
+}
+
+/// Whether `raw`, one of the journal's own blocks, of the kind `kind`, has the
+/// checksum it should.
+fn Form.is_sound(self, raw: Bytes, kind: U32) -> Bool {
+    let at = if kind == END { END_SUM_AT } else { raw.len() - 4 }
+    match self.seed {
+        Some(seed) => raw.u32_be(at) == sum_without(seed, raw, at, size: 4),
+        None => true,
+    }
+}
+
+/// A checksum, and what it goes on from.
+record Sum {
+    start: U32,
+    sum: U32,
+}
 
 /// A block in the journal, and the disk's block it is to be.
 record Copy {
     from: Int,
     to: Int,
     escaped: Bool,
+    /// The checksum of what the journal has.
+    sum: Option<Sum>,
+    /// The transaction it is of: they count from 1.
+    transaction: Int,
 }
 
-/// The blocks of the transactions from the journal's block `start` on that
-/// have an end, in their order. Goes on to the number after them.
-fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<List<Copy>, Str> {
+/// What transactions that have an end say.
+record Ended {
+    copies: List<Copy>,
+    /// The blocks not to be replayed, and the last transaction to say so: it
+    /// is about those before it and itself, as one that writes a block again
+    /// no longer says so.
+    revoked: Map<Int, Int>,
+}
+
+/// The transactions from the journal's block `start` on that have an end, in
+/// their order. Goes on to the number after them.
+fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int, form: Form) -> Result<Ended, Str> {
     if start < self.first || start >= self.places.len() {
         return damaged()
     }
     var ended = []
-    var under_way = []
+    var revoked: Map<Int, Int> = Map()
+    // Those of the transaction under way.
+    var copies = []
+    var revokes = Set()
+    var transaction = 1
     var at = start
     // No more than the journal has: a damaged one could go round and round.
     var left = self.places.len() - self.first
@@ -340,27 +455,62 @@ fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<List<Co
         }
         at = self.after(at)
         left -= 1
+        if !form.is_sound(raw, header.kind) {
+            // A crash can leave such a block in the last transaction, before
+            // that has its end. If there is an end, the disk lost something.
+            if self.has_end(blocks, form)? {
+                return needs_repair()
+            }
+            break
+        }
         if header.kind == TAGS {
-            for tag in tags_in(raw)? {
-                let to = int(tag.block)
-                if !blocks.has(start: to, count: 1) && to != START / blocks.size {
+            for tag in form.tags_in(raw, self.sequence)? {
+                if !blocks.has(start: tag.to, count: 1) && tag.to != START / blocks.size {
                     return damaged()
                 }
-                under_way.push(Copy { from: at, to: to, escaped: tag.flags & ESCAPED != 0 })
+                copies.push(Copy { from: at, transaction: transaction, ..tag })
                 at = self.after(at)
                 left -= 1
             }
+        } else if header.kind == REVOKED {
+            for block in form.revoked_in(raw)? {
+                revokes.insert(block)
+            }
+            if revokes.len() + revoked.len() > MAX_REVOKED {
+                return needs_repair()
+            }
         } else if header.kind == END {
-            for copy in under_way {
+            for copy in copies {
                 ended.push(copy)
             }
-            under_way = []
+            for block in revokes.iter() {
+                revoked.insert(block, transaction)
+            }
+            copies = []
+            revokes = Set()
+            transaction += 1
             self.sequence = self.sequence.wrapping_add(1)
         } else {
             break
         }
     }
-    Ok(ended)
+    Ok(Ended { copies: ended, revoked: revoked })
+}
+
+/// Whether the journal has the end of transaction `self.sequence`, or of a
+/// later one.
+fn Journal.has_end<D: Disk>(self, blocks: Blocks<D>, form: Form) -> Result<Bool, Str> {
+    for at in self.first..self.places.len() {
+        let raw = read_block(blocks, self.places[at])?
+        let header = Header.from_bytes(raw, 0)?
+        // The numbers start again from 0 after the last. A transaction has at
+        // least a block, so those of one journal are not far apart.
+        let is_later = int(header.sequence.wrapping_sub(self.sequence)) < self.places.len()
+        if header.magic == MAGIC && header.kind == END && is_later && form.is_sound(raw, END) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 /// The journal's block after its block `at`, which can be its first again.
@@ -368,16 +518,70 @@ fn Journal.after(self, at: Int) -> Int {
     if at + 1 < self.places.len() { at + 1 } else { self.first }
 }
 
-fn tags_in(raw: Bytes) -> Result<List<Tag>, Str> {
-    var tags = []
-    var at = Header.size()
-    while at + Tag.size() <= raw.len() {
-        let tag = Tag.from_bytes(raw, at)?
-        tags.push(tag)
-        if tag.flags & LAST != 0 {
-            return Ok(tags)
-        }
-        at += Tag.size() + if tag.flags & SAME != 0 { 0 } else { UUID_SIZE }
+/// What the tags in `raw`, a block of transaction `sequence`, say: all but
+/// where in the journal the copies are, and of which transaction.
+fn Form.tags_in(self, raw: Bytes, sequence: U32) -> Result<List<Copy>, Str> {
+    var number = bytes(4)
+    number.set_be(0, sequence)
+    let (size, end) = match self.seed {
+        Some(_) => (LargeTag.size(), raw.len() - 4),
+        None => (Tag.size() + if self.wide { HIGH_SIZE } else { 0 }, raw.len()),
     }
-    damaged()
+    var copies = []
+    var at = Header.size()
+    while at + size <= end {
+        let (low, high, flags, sum) = match self.seed {
+            Some(seed) => {
+                let tag = LargeTag.from_bytes(raw, at)?
+                let start = crc32c(seed, number)
+                (tag.block, tag.block_high, tag.flags, Some(Sum { start: start, sum: tag.checksum }))
+            }
+            None => {
+                let tag = Tag.from_bytes(raw, at)?
+                (tag.block, if self.wide { raw.u32_be(at + Tag.size()) } else { 0 }, u32(tag.flags), None)
+            }
+        }
+        copies.push(Copy {
+            from: 0,
+            to: self.block(low, high)?,
+            escaped: flags & u32(ESCAPED) != 0,
+            sum: sum,
+            transaction: 0,
+        })
+        if flags & u32(LAST) != 0 {
+            return Ok(copies)
+        }
+        at += size + if flags & u32(SAME) != 0 { 0 } else { UUID_SIZE }
+    }
+    // A full block need not say which is the last (those of debugfs do not).
+    Ok(copies)
+}
+
+/// The disk's block with the number that `low` and `high` are the halves of.
+fn Form.block(self, low: U32, high: U32) -> Result<Int, Str> {
+    if !self.wide {
+        return Ok(int(low))
+    }
+    // More than any disk has, and too much for an Int.
+    if high >= 0x8000_0000 { damaged() } else { Ok(int(low) | int(high) << 32) }
+}
+
+/// The blocks that `raw` says are not to be replayed.
+fn Form.revoked_in(self, raw: Bytes) -> Result<List<Int>, Str> {
+    let end = int(raw.u32_be(REVOKED_AT - 4))
+    let size = if self.wide { 8 } else { 4 }
+    if end < REVOKED_AT || end > raw.len() || (end - REVOKED_AT) % size != 0 {
+        return damaged()
+    }
+    var all = []
+    var at = REVOKED_AT
+    while at < end {
+        all.push(if self.wide {
+            self.block(low: raw.u32_be(at + 4), high: raw.u32_be(at))?
+        } else {
+            int(raw.u32_be(at))
+        })
+        at += size
+    }
+    Ok(all)
 }

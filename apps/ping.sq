@@ -26,12 +26,12 @@ enum Call {
 
 fn label(call: Call) -> Str {
     match call {
-        Local => "local call (baseline)",
-        Nop => "pong.nop",
-        CounterAdd => "counter.add",
-        CounterNew => "new counter + drop",
-        Echo(16) => "echo, 16 B string",
-        Echo(n) => "echo, {n / 1024} KiB string",
+        .Local => "local call (baseline)",
+        .Nop => "pong.nop",
+        .CounterAdd => "counter.add",
+        .CounterNew => "new counter + drop",
+        .Echo(16) => "echo, 16 B string",
+        .Echo(n) => "echo, {n / 1024} KiB string",
     }
 }
 
@@ -58,7 +58,7 @@ fn number_of_calls(arg: Str) -> Result<Int, Str> {
 // Time `iterations` calls of each kind, and print the average of each.
 fn bench(iterations: Int) -> Result<Nil, Str> {
     print("calls to pong, in ns per call (average of {iterations})")
-    for call in [Local, Nop, CounterAdd, CounterNew, Echo(16), Echo(4096)] {
+    for call in [Call.Local, .Nop, .CounterAdd, .CounterNew, .Echo(16), .Echo(4096)] {
         // A first round, so one-time costs (growing memories, first-use
         // paths) stay out of the timing.
         let _ = calls(call, 10)
@@ -80,30 +80,30 @@ fn bench(iterations: Int) -> Result<Nil, Str> {
 fn calls(call: Call, n: Int) -> Int {
     var sum = 0
     match call {
-        Local => {
+        .Local => {
             for i in 0..n {
                 sum += local(i)
             }
         }
-        Nop => {
+        .Nop => {
             for _ in 0..n {
                 Pong.nop()
                 sum += 1
             }
         }
-        CounterAdd => {
+        .CounterAdd => {
             let counter = Counter(u64(0))
             for _ in 0..n {
                 sum = int(counter.add(u64(1)))
             }
         }
-        CounterNew => {
+        .CounterNew => {
             for i in 0..n {
                 drop(Counter(u64(i)))
                 sum += 1
             }
         }
-        Echo(size) => {
+        .Echo(size) => {
             let s = repeat("x", size)
             for _ in 0..n {
                 sum += Pong.echo(s).byte_len()
@@ -117,11 +117,11 @@ fn calls(call: Call, n: Int) -> Int {
 fn checksum(call: Call, n: Int) -> Int {
     match call {
         // local gives 1 for each odd number below n.
-        Local => n / 2,
+        .Local => n / 2,
         // One for each call (the counter starts at 0 and gains 1 per
         // call).
-        Nop | CounterAdd | CounterNew => n,
-        Echo(size) => n * size,
+        .Nop | .CounterAdd | .CounterNew => n,
+        .Echo(size) => n * size,
     }
 }
 
@@ -148,13 +148,13 @@ test "the number of calls is a positive number" {
 
 test "local calls add up to their checksum" {
     for n in [0, 1, 10, 1001] {
-        assert_eq(calls(Local, n), checksum(Local, n))
+        assert_eq(calls(.Local, n), checksum(.Local, n))
     }
 }
 
 test "labels name the size of an echo" {
-    assert_eq(label(Echo(16)), "echo, 16 B string")
-    assert_eq(label(Echo(4096)), "echo, 4 KiB string")
+    assert_eq(label(.Echo(16)), "echo, 16 B string")
+    assert_eq(label(.Echo(4096)), "echo, 4 KiB string")
 }
 
 test "repeat" {
@@ -185,7 +185,7 @@ fake Pong {
 
 test "every kind of call is made and checked" {
     run(["ping", "3"])?
-    for call in [Nop, CounterAdd, CounterNew, Echo(5)] {
+    for call in [Call.Nop, .CounterAdd, .CounterNew, .Echo(5)] {
         assert_eq(calls(call, 7), checksum(call, 7))
     }
 }

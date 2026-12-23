@@ -195,6 +195,12 @@ done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
+# A file on the disk larger than one call between components can pass (1 MiB).
+large="$net/numbers.txt"
+seq 200000 >"$large"
+large_size=$(wc -c <"$large" | tr -d ' ')
+large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
+image_files+=("disk:user/numbers.txt=$large")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
@@ -361,7 +367,7 @@ shell_typist() {
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
     printf 'ls\r'
-    wait_for_match "^readme\\.txt +562 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  readme\\.txt +562 bytes  v1\$" || return 0
     printf 'cat readme.txt\r'
     wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
     printf 'write note.txt first\r'
@@ -376,18 +382,31 @@ shell_typist() {
     wait_for_line "labels: private" || return 0
     printf 'revert note.txt x\r'
     wait_for_line "revert: not a version number: x" || return 0
-    # Folders: a file moved into one, and both removed.
+    # The large file, and a copy of it, which has its hash.
+    printf 'cp numbers.txt copy.txt\r'
+    wait_for_line "saved copy.txt version 1" || return 0
+    printf 'versions copy.txt\r'
+    wait_for_match "^v1 +$large_size bytes  $large_hash\$" || return 0
+    # Folders: a file moved into one, which moves into another, where a second
+    # file replaces the first; and all of it removed.
     printf 'mkdir box\r'
     printf 'write draft.txt a draft\r'
     printf 'mv draft.txt box/moved.txt\r'
-    printf 'cd box\r'
+    printf 'mkdir crate\r'
+    printf 'mv box crate/box\r'
+    printf 'write other.txt another draft\r'
+    printf 'mv other.txt crate/box/moved.txt\r'
+    wait_for_match "^mv: .*already: mv --replace other\\.txt crate/box/moved\\.txt replaces it\$" || return 0
+    printf 'mv --replace other.txt crate/box/moved.txt\r'
+    printf 'cd crate/box\r'
     printf 'ls\r'
-    wait_for_match "^moved\\.txt +7 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +13 bytes  v1\$" || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
-    printf 'rm box\r'
-    printf 'cd box\r'
-    wait_for_match "^cd: .*box" || return 0
+    printf 'rm crate/box\r'
+    printf 'rm crate\r'
+    printf 'cd crate\r'
+    wait_for_match "^cd: .*crate" || return 0
     printf 'zone system\r'
     printf 'cd ..\r'
     wait_for_line "cd: this is the top of the zone" || return 0
@@ -571,7 +590,7 @@ expected_boot=(
     "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
+    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -685,6 +704,7 @@ expected_shell=(
     "v1            5 bytes  a7937b64b8caa58f"
     "v2            6 bytes  16367aacb67a4a01"
     "v3            5 bytes  a7937b64b8caa58f"
+    "saved copy.txt version 1"
     # hello.wasm from the disk
     "wasm: compiled hello ("
     "[hello] hello, disk!"
@@ -1193,7 +1213,7 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] terminal-shell-egress finished" \
         "[init] spawned terminal" \

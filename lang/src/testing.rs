@@ -83,9 +83,8 @@ use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, Wrong, own_name};
-use crate::parser::parse;
+use crate::parser::prelude;
 use crate::risk::{Risk, Taken};
-use crate::session::PRELUDE;
 use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
@@ -159,7 +158,7 @@ impl Suite {
             .read(&HashSet::new())
             .map_err(|wrong| source.locate(Wrong::message(wrong)))?;
         let mut checker = Checker::recording();
-        let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {e}"))?;
+        let prelude = prelude();
         checker
             .check_program(&prelude)
             .map_err(|e| format!("the prelude: {e}"))?;

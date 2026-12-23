@@ -2,7 +2,7 @@
 //! function: its CRAP score (Change Risk Anti-Patterns).
 //!
 //! ```text
-//! score = complexity² × (1 − coverage)³ + complexity
+//! score = complexity² × (1 − coverage)³ + branches
 //! ```
 //!
 //! A function's complexity is 1, and 1 more for each `if`, `while`, `for`,
@@ -14,9 +14,15 @@
 //! Functions inside a function count as its code. A `while true` is no
 //! choice.
 //!
+//! Its branches are its complexity, but with each `match` as 1, whatever
+//! its arms. (CRAP proper adds the complexity there too.) A match on an enum
+//! names each of its cases, so a flat one over a large enum can have 40 arms
+//! and be as simple as code gets: nothing would be better for splitting it.
+//! Each arm still needs a test, as it counts in the complexity.
+//!
 //! So code that is both complex and untested scores high. A score of
 //! [`LIMIT`] or more is an error of `squire test` (`risky-code`): with no
-//! tests, that is a complexity of 5, and with every way tested, one of 30.
+//! tests, that is a complexity of 5, and with every way tested, 30 branches.
 //!
 //! The interpreter notes each way it goes ([`Taken`]).
 
@@ -73,6 +79,8 @@ pub struct Risk {
     pub name: String,
     pub pos: Pos,
     pub complexity: usize,
+    /// The complexity, but with each `match` as 1.
+    pub branches: usize,
     /// How many ways its code can go, and how many of them tests took.
     pub ways: usize,
     pub taken: usize,
@@ -89,12 +97,14 @@ impl Risk {
             name: name.into(),
             pos: def.pos,
             complexity: 1,
+            branches: 1,
             ways: 0,
             taken: 0,
             missed: Vec::new(),
         };
         for choice in &choices {
             risk.complexity += 1;
+            risk.branches += usize::from(choice.branches);
             for &(way, missed) in &choice.ways {
                 risk.ways += 1;
                 match taken.has(choice.node, way) {
@@ -120,8 +130,15 @@ impl Risk {
     }
 
     pub fn score(&self) -> f64 {
-        let complexity = self.complexity as f64;
-        complexity.powi(2) * (1.0 - self.coverage()).powi(3) + complexity
+        (self.complexity as f64).powi(2) * (1.0 - self.coverage()).powi(3) + self.branches as f64
+    }
+
+    /// Its complexity, as text.
+    pub fn complexity_text(&self) -> String {
+        match self.branches == self.complexity {
+            true => self.complexity.to_string(),
+            false => format!("{} ({} with each match as 1)", self.complexity, self.branches),
+        }
     }
 
     /// The error it is, if it [is over](Risk::is_over) the limit.
@@ -151,7 +168,7 @@ impl Risk {
             "{} has a CRAP score of {:.1}, and it must be below {LIMIT}: its complexity is {}, and tests take {} of the {} ways it can go: {fix}",
             self.name,
             self.score(),
-            self.complexity,
+            self.complexity_text(),
             self.taken,
             self.ways
         )
@@ -166,6 +183,9 @@ impl Risk {
 struct Choice {
     node: usize,
     line: u32,
+    /// Whether it is one of the function's branches: not a match's arm
+    /// after its first.
+    branches: bool,
     /// Each way, and what is missing if it was not taken.
     ways: Vec<(usize, &'static str)>,
 }
@@ -173,15 +193,19 @@ struct Choice {
 /// The choices in `block`, and in the functions inside it.
 fn choices_in(block: &Block, out: &mut Vec<Choice>) {
     walk(block, true, &mut |node, pos| {
-        let mut add = |node: usize, line: u32, ways: &[(usize, &'static str)]| {
-            let ways = ways.to_vec();
-            out.push(Choice { node, line, ways });
+        let mut add = |node: usize, line: u32, branches: bool, ways: &[(usize, &'static str)]| {
+            out.push(Choice {
+                node,
+                line,
+                branches,
+                ways: ways.to_vec(),
+            });
         };
         let expr = match node {
             Node::Expr(expr) => expr,
             Node::Stmt(StmtKind::LetElse(_, _, otherwise)) => {
                 let ways = [(IN, "a value that fits"), (PAST, "the else")];
-                return add(address(otherwise), pos.line, &ways);
+                return add(address(otherwise), pos.line, true, &ways);
             }
             Node::Stmt(_) => return,
         };
@@ -197,20 +221,21 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
                     (arm(0), "a value that fits"),
                     (arm(1), "a value that does not fit"),
                 ];
-                return add(address(expr), pos.line, &ways);
+                return add(address(expr), pos.line, true, &ways);
             }
             Expr::Match(_, arms, Form::Match) => {
                 for (i, a) in arms.iter().enumerate() {
-                    add(address(expr), a.pos.line, &[(arm(i), "the arm")]);
+                    add(address(expr), a.pos.line, i == 0, &[(arm(i), "the arm")]);
                     if let Some(guard) = &a.guard {
                         let ways = [(guard_fails(i), "the arm's guard being false")];
-                        add(address(expr), guard.pos.line, &ways);
+                        add(address(expr), guard.pos.line, true, &ways);
                     }
                 }
                 return;
             }
+            // `is` is no choice, as `==` is none: what asks it is one.
             _ => return,
         };
-        add(address(expr), pos.line, &[(IN, into), (PAST, past)]);
+        add(address(expr), pos.line, true, &[(IN, into), (PAST, past)]);
     });
 }

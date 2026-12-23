@@ -1,0 +1,379 @@
+// Floats as decimal digits, and digits as Floats, with the same last digits
+// as the real SQLite. It counts with only the first bits of the powers of ten,
+// so now and then it is a little off, and this has to be off in the same way:
+// `power_of_ten`, `decimal`, `real_text` and `float_of` go step by step like
+// powerOfTen, sqlite3Fp2Convert10, sqlite3FpDecode and sqlite3Fp10Convert2 of
+// SQLite 3.55.
+use @/number/{from_bits, power_of_two, whole_number}
+
+/// The powers of ten that are POWERS apart, from that of FIRST_POWER *
+/// POWERS on, each as its first 96 bits, rounded: 64 and 32 of them.
+let POWERS = 27
+let FIRST_POWER = -13
+let TENS: List<(U64, U64)> = [
+    (0x8049a4ac0c5811ae, 0x205b896d),
+    (0xcf42894a5dce35ea, 0x52064cad),
+    (0xa76c582338ed2621, 0xaf2af2b8),
+    (0x873e4f75e2224e68, 0x5a7744a7),
+    (0xda7f5bf590966848, 0xaf39a475),
+    (0xb080392cc4349dec, 0xbd8d794e),
+    (0x8e938662882af53e, 0x547eb47b),
+    (0xe65829b3046b0afa, 0x0cb4a5a3),
+    (0xba121a4650e4ddeb, 0x92f34d62),
+    (0x964e858c91ba2655, 0x3a6a07f9),
+    (0xf2d56790ab41c2a2, 0xfae27299),
+    (0xc428d05aa4751e4c, 0xaa97e14c),
+    (0x9e74d1b791e07e48, 0x775ea265),
+    (0x8000000000000000, 0x00000000),
+    (0xcecb8f27f4200f3a, 0x00000000),
+    (0xa70c3c40a64e6c51, 0x999090b6),
+    (0x86f0ac99b4e8dafd, 0x69a028bb),
+    (0xda01ee641a708de9, 0xe80e6f48),
+    (0xb01ae745b101e9e4, 0x5ec05dd0),
+    (0x8e41ade9fbebc27d, 0x14588f14),
+    (0xe5d3ef282a242e81, 0x8f1668c9),
+    (0xb9a74a0637ce2ee1, 0x6d953e2c),
+    (0x95f83d0a1fb69cd9, 0x4abdaf10),
+    (0xf24a01a73cf2dccf, 0xbc633b39),
+    (0xc3b8358109e84f07, 0x0a862f81),
+    (0x9e19db92b4e31ba9, 0x6c07a2c2),
+]
+
+/// The lowest 32 bits.
+let HALF: U64 = 0xffff_ffff
+
+/// Digits of a positive number, which is `digits` * 10^-`places`.
+record Decimal { digits: Int, places: Int }
+
+/// The first 64 bits of `a` * `b`, and the others.
+fn multiply(a: U64, b: U64) -> (U64, U64) symmetric(a, b) {
+    let low = (a & HALF) * (b & HALF)
+    let across = (a >> 32) * (b & HALF) + (low >> 32)
+    let other = (a & HALF) * (b >> 32) + (across & HALF)
+    ((a >> 32) * (b >> 32) + (across >> 32) + (other >> 32), other << 32 | low & HALF)
+}
+
+/// The first 64 bits of 10 to the power of `n`, of which the first is 1, and
+/// the 32 bits after them. `n` is from -348 to 347.
+fn power_of_ten(n: Int) -> (U64, U64) {
+    if n == -1 {
+        return (0xcccc_cccc_cccc_cccc, 0xcccc_cccc)
+    }
+    let step = floor_divided(n, by: POWERS)
+    let (high, low) = TENS[step - FIRST_POWER]
+    let left = n - step * POWERS
+    if left == 0 {
+        return (high, low)
+    }
+    var rest: U64 = 1
+    for _ in 0..left {
+        rest = rest * 5
+    }
+    while rest >> 63 == 0 {
+        rest <<= 1
+    }
+    if step == 0 {
+        return (rest, 0)
+    }
+    let (first, second) = multiply(high, rest)
+    let (more, end) = multiply(low, rest)
+    let sum = second.wrapping_add(more << 32 | end >> 32)
+    let whole = if sum < second { first + 1 } else { first }
+    let after = sum >> 32
+    if whole >> 63 == 1 { (whole, after) } else { (whole << 1 | after >> 31, after << 1 & HALF | 1) }
+}
+
+fn floor_divided(n: Int, by: Int) -> Int {
+    if n < 0 { -((by - 1 - n) / by) } else { n / by }
+}
+
+/// 18 or 19 digits of `x`, which is positive and not infinite. The last can
+/// be one off.
+fn decimal(x: Float) -> Decimal {
+    // As a fraction from 1/2 to 1, times 2 to the power of `exponent`.
+    var fraction = x
+    var exponent = 0
+    for step in [512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+        if fraction >= power_of_two(step) {
+            fraction = fraction * power_of_two(-step)
+            exponent += step
+        } else if fraction < power_of_two(-step) {
+            fraction = fraction * power_of_two(step)
+            exponent -= step
+        }
+    }
+    while fraction >= 1.0 {
+        fraction = fraction * 0.5
+        exponent += 1
+    }
+    while fraction < 0.5 {
+        fraction = fraction * 2.0
+        exponent -= 1
+    }
+    let bits = u64(int(fraction * power_of_two(53))) << 11
+    // How many digits a power of 2 has: 1262611 / 2^22 is log10(2).
+    let places = 17 - ((exponent - 1) * 1262611 >> 22)
+    let (power, _) = power_of_ten(places)
+    let (product, _) = multiply(bits, power)
+    // 1741647 / 2^19 is log2(10).
+    // One more bit than there are, for the nearest.
+    let halves = product >> u64(62 - exponent - (places * 1741647 >> 19))
+    Decimal { digits: int(halves + 1 >> 1), places: places }
+}
+
+/// The Float that is `digits` * 10^`power`: the nearest, but for a few that
+/// are almost in the middle of two.
+fn float_of(digits: U64, power: Int) -> Float {
+    if digits == 0 || power < -348 {
+        return 0.0
+    }
+    if power > 347 {
+        return 1.0 / 0.0
+    }
+    var number = digits
+    var spare = 0
+    while number >> 63 == 0 {
+        number <<= 1
+        spare += 1
+    }
+    // The Float is a whole number times 2 to the power of -`exponent`.
+    var exponent = spare - 11 - (power * 1741647 >> 19)
+    if exponent >= 1130 {
+        return 0.0
+    }
+    // The bits too many: more for the least Floats, which have fewer.
+    let extra = u64(8 + max(0, exponent - 1074))
+    exponent = min(exponent, 1074)
+    // The power a little too big, and by how much.
+    let (first, after) = power_of_ten(power)
+    let (high, above) = if after == 0 { (first, after) } else { (first + 1, HALF - after) }
+    let (whole_product, second) = multiply(number, high)
+    var product = whole_product
+    // Whether there is anything after the bits that count.
+    var rest: U64 = 1
+    if product & (1 << extra) - 1 == 0 {
+        let (more, _) = multiply(number, above << 32)
+        let before = second >> 32
+        let less = more >> 32
+        rest = if before.wrapping_sub(less) & HALF > 1 { 1 } else { 0 }
+        if before < less {
+            product -= 1
+        }
+    }
+    // With two bits more than it has, to round by.
+    var bits = product >> extra | rest
+    if bits >= (1 << 55) - 2 {
+        bits = bits >> 1 | bits & 1
+        exponent -= 1
+    }
+    let whole = bits + 1 + (bits >> 2 & 1) >> 2
+    if exponent <= -972 {
+        return 1.0 / 0.0
+    }
+    let size: U64 = if whole >> 52 == 1 { u64(1074 - exponent) << 52 } else { 0 }
+    from_bits(whole + size).unwrap_or(0.0)
+}
+
+/// `n` without its last `count` digits, to the nearest.
+fn without_last(n: Int, count: Int) -> Int {
+    if count > 18 {
+        return 0
+    }
+    var unit = 1
+    for _ in 0..count {
+        unit = unit * 10
+    }
+    (n + unit / 2) / unit
+}
+
+/// `x` as SQL has it in text: always with a point, and with an exponent if
+/// it is very big or very small. It has 17 digits, unless fewer give the
+/// same number.
+pub fn real_text(x: Float) -> Str {
+    if x == 0.0 {
+        return "0.0"
+    }
+    if x.abs() == 1.0 / 0.0 {
+        return if x > 0.0 { "Inf" } else { "-Inf" }
+    }
+    let Decimal { digits, places } = decimal(x.abs())
+    let all = "{digits}"
+    var count = 17
+    // The end is 99 or 00 if fewer digits may do.
+    if all.byte_slice(start: 14, end: 16) == "99" || ends_in_zeros(all, places) {
+        var fewer = without_last(n: digits, count: all.byte_len() - 15)
+        var power = all.byte_len() - 15 - places
+        while fewer % 10 == 0 {
+            fewer = fewer / 10
+            power += 1
+        }
+        if float_of(u64(fewer), power) == x.abs() {
+            count = 15
+        }
+    }
+    let kept = "{without_last(n: digits, count: all.byte_len() - count)}"
+    // The power of ten of the first digit. All nines become one more.
+    let power = all.byte_len() - 1 - places + kept.byte_len() - count
+    var last = kept.byte_len()
+    while kept.byte_at(last - 1) == '0' {
+        last -= 1
+    }
+    let sign = if x < 0.0 { "-" } else { "" }
+    "{sign}{written(kept.byte_slice(start: 0, end: last), power)}"
+}
+
+fn ends_in_zeros(all: Str, places: Int) -> Bool {
+    let next = all.byte_at(15)
+    all.byte_slice(start: 13, end: 15) == "00" && (next == '0' || next == '1' && places < 0)
+}
+
+/// The number with these digits, the first of them for 10 to the power of
+/// `power`.
+fn written(digits: Str, power: Int) -> Str {
+    let count = digits.byte_len()
+    if power < -4 || power > 16 {
+        let rest = if count > 1 { digits.byte_slice(start: 1, end: count) } else { "0" }
+        let size = if power.abs() < 10 { "0{power.abs()}" } else { "{power.abs()}" }
+        let direction = if power < 0 { "-" } else { "+" }
+        return "{digits.byte_slice(start: 0, end: 1)}.{rest}e{direction}{size}"
+    }
+    if power < 0 {
+        return "0.{zeros(-power - 1)}{digits}"
+    }
+    if count <= power + 1 {
+        return "{digits}{zeros(power + 1 - count)}.0"
+    }
+    "{digits.byte_slice(start: 0, end: power + 1)}.{digits.byte_slice(start: power + 1, end: count)}"
+}
+
+fn zeros(count: Int) -> Str {
+    "00000000000000000".byte_slice(start: 0, end: count)
+}
+
+/// `x` to `places` digits after the point, 0 to 30, and halves away from
+/// zero. It goes by the digits of `x`, so 1.4355, which is a little less than that, gives
+/// 1.436 to three places.
+pub fn round_to(x: Float, places: Int) -> Float {
+    // Floats this big have nothing after the point.
+    if x == 0.0 {
+        return 0.0
+    }
+    if x.abs() >= 4503599627370496.0 {
+        return x
+    }
+    let whole = decimal(x.abs())
+    if whole.places <= places {
+        return x
+    }
+    let digits = without_last(n: whole.digits, count: whole.places - places)
+    let rounded = float_of(u64(digits), -places)
+    if x < 0.0 && digits > 0 { -rounded } else { rounded }
+}
+
+/// With this or more there is no room for another digit in 64 bits.
+let FULL: U64 = 1844674407370955160
+
+/// The Float that `text` is: digits, maybe with a sign, a point and an
+/// exponent. Only as many digits count as fit in 64 bits.
+pub fn real_in(text: Str) -> Float {
+    var number: U64 = 0
+    var power = 0
+    var after_point = false
+    var at = 0
+    while at < text.byte_len() && text.byte_at(at) | 0x20 != 'e' {
+        let c = text.byte_at(at)
+        if c == '.' {
+            after_point = true
+        } else if c.is_ascii_digit() {
+            let full = number >= FULL
+            if !full {
+                number = number * 10 + u64(c - '0')
+            }
+            if full != after_point {
+                power += if full { 1 } else { -1 }
+            }
+        }
+        at += 1
+    }
+    if at < text.byte_len() {
+        let exponent = text.byte_slice(start: at + 1, end: text.byte_len())
+        // Past this no digits can bring it back to what a Float can have.
+        let far = 1_000_000_000
+        power += max(-far, min(whole_number(exponent).unwrap_or(if exponent.starts_with("-") { -far } else { far }), far))
+    }
+    let x = float_of(number, power)
+    if text.starts_with("-") { -x } else { x }
+}
+
+test "numbers with a point as text" {
+    for (number, text) in [
+        ("0", "0.0"),
+        ("-0.0", "0.0"),
+        ("100000", "100000.0"),
+        ("-2.5", "-2.5"),
+        ("1e16", "10000000000000000.0"),
+        ("1e17", "1.0e+17"),
+        ("-1.25e300", "-1.25e+300"),
+        ("0.0001", "0.0001"),
+        ("0.1", "0.1"),
+        ("0.3333333333333333", "0.33333333333333332"),
+        ("47.49", "47.49"),
+        ("0.30000000000000004", "0.30000000000000004"),
+        ("7.6065342773023", "7.6065342773023001"),
+        ("2.5872124578538e-38", "2.5872124578538e-38"),
+        ("9.3e223", "9.3e+223"),
+        ("9.946e-63", "9.946000000000001e-63"),
+        ("9.8673360836994e-7", "9.8673360836994e-07"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("0.00001234", "1.234e-05"),
+        ("5e-324", "4.9406564584124654e-324"),
+        ("123456789.125", "123456789.125"),
+        ("inf", "Inf"),
+    ] {
+        assert_eq(real_text(float(number)), text)
+    }
+}
+
+test "rounding goes by the digits" {
+    for (x, places, rounded) in [
+        ("2.5", 0, "3"),
+        ("-2.5", 0, "-3"),
+        ("1.005", 2, "1"),
+        ("1.4355", 3, "1.436"),
+        ("2.675", 2, "2.67"),
+        ("123.456", 1, "123.5"),
+        ("9.999", 2, "10"),
+        ("0.1", 20, "0.1"),
+        ("0.0000001", 7, "0.0000001"),
+        ("5e-324", 30, "0"),
+        ("1e300", 2, "1e300"),
+    ] {
+        assert_eq(round_to(float(x), places), float(rounded))
+    }
+}
+
+test "only the digits that fit in 64 bits count" {
+    for (text, x) in [
+        ("7.5178800215810862019e-218", "7.517880021581086e-218"),
+        ("-7.5178800215810862019e-218", "-7.517880021581086e-218"),
+        ("5.40145156848559969444378e-6", "5.401451568485599e-06"),
+        ("41058.6955879213019287000538", "41058.6955879213"),
+        ("100000000000000000000000", "1e23"),
+        ("0.00000000000000000000001", "1e-23"),
+        ("1.0000000000000000000000e99999999999999999999", "inf"),
+        ("1e-99999999999999999999", "0"),
+        ("0e99999999999999999999", "0"),
+        ("9007199254740992.5", "9007199254740992"),
+        ("9007199254740993", "9007199254740992"),
+        ("4503599627370497.5", "4503599627370498"),
+        ("1.7976931348623157e308", "1.7976931348623157e308"),
+        ("1.7976931348623159e308", "inf"),
+        ("2.2250738585072011e-308", "2.2250738585072011e-308"),
+        ("5e-324", "5e-324"),
+        ("2e-324", "0"),
+        // This one is a little off, as in SQLite.
+        ("16772978990977365527e-332", "1.67729789907e-313"),
+    ] {
+        assert_eq(real_in(text), float(x))
+    }
+}

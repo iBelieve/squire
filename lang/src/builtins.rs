@@ -7,6 +7,7 @@
 use crate::auto_traits::Auto;
 use crate::check::{Checker, Slot, Slots};
 use crate::compile::builtins as compiled;
+use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
 use crate::value::{Held, Value, float_plain, hash, quote};
@@ -39,9 +40,19 @@ pub struct Builtin {
 }
 
 /// Whether the built-in `name` takes its argument `i` for good, rather
-/// than being lent it: `push` its item.
+/// than being lent it: `push` and `insert` their item.
 pub fn owns(name: &str, i: usize) -> bool {
-    name == "push" && i == 1
+    item_of(name) == Some(i)
+}
+
+/// Which argument of the built-in `name` is the item it puts in the list
+/// that is its first, if it does.
+pub fn item_of(name: &str) -> Option<usize> {
+    match name {
+        "push" => Some(1),
+        "insert" => Some(2),
+        _ => None,
+    }
 }
 
 impl Builtin {
@@ -81,8 +92,14 @@ pub fn arity_as_value(name: &str) -> Option<usize> {
     match builtin.name {
         "min" | "max" => Some(2),
         "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        name if is_internal(name) => None,
         _ => Some(1),
     }
+}
+
+/// Whether the built-in `name` is one only the prelude calls.
+pub fn is_internal(name: &str) -> bool {
+    name.starts_with("__")
 }
 
 /// Built-in functions that change the place their first argument names
@@ -333,6 +350,37 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "insert",
+        // It charges for the items it moves: few near the end.
+        walks: false,
+        method: true,
+        compile: compiled::insert,
+        doc: "xs.insert(i, x)     put x in the list xs before item i (or at the end, if i is its length)",
+        check: |c, args| {
+            arity(args, 3)?;
+            c.want(&args[0], &Ty::list(args[2].clone()), "the list")?;
+            c.want(&args[1], &Ty::Int, "the index")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, mut args| {
+            let item = args.pop().expect("three arguments");
+            let (Value::List(items), Value::Int(i)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            items.changeable()?;
+            let mut items = items.borrow_mut();
+            let len = items.len();
+            let at = match usize::try_from(*i) {
+                Ok(at) if at <= len => at,
+                _ => return Err(format!("index {i} is out of range (the length is {len})")),
+            };
+            interp.charge_builtin(len - at)?;
+            Interp::check_len(len + 1)?;
+            items.insert(at, item);
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
         name: "push_str",
         // It charges for what it copies: not for the Bytes, which can be
         // long, so that building a string costs what is pushed.
@@ -466,7 +514,8 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
-            Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
+            // From -2^63 to the last Float before 2^63.
+            Value::Float(x) if (-TWO_TO_63..TWO_TO_63).contains(x) => Ok(Value::Int(*x as i64)),
             Value::Float(x) => Err(format!("{} does not fit in an Int", float_plain(*x))),
             Value::Str(s) => crate::text::parse_int(s.as_bytes())
                 .map(Value::Int)
@@ -750,6 +799,59 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Err("runs only in a task".into()),
     },
     Builtin {
+        name: "__written",
+        walks: false,
+        method: false,
+        compile: stream::written,
+        doc: "__written(w) -> Bool  run the Stream's writer w until it yields (true) or ends",
+        check: |c, args| {
+            of_writer(c, args)?;
+            c.suspends_here("a Stream")?;
+            Ok(Ty::Bool)
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__item",
+        walks: false,
+        method: false,
+        compile: stream::given,
+        doc: "__item(w) -> T      what the writer w yielded",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(c.fresh())
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__outcome",
+        walks: false,
+        method: false,
+        compile: stream::given,
+        doc: "__outcome(w) -> Result<Nil, E>  how the writer w, which ended, did",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(Ty::result(Ty::Nil, c.fresh()))
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__stop",
+        walks: false,
+        method: false,
+        compile: stream::stop,
+        doc: "__stop(w)           end the writer w at the yield where it waits",
+        check: |c, args| {
+            of_writer(c, args)?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter runs it (`interp::Interp::call_builtin`).
+        run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
         name: "u8",
         walks: false,
         method: false,
@@ -1013,8 +1115,8 @@ pub const BUILTINS: &[Builtin] = &[
                 return Err("bad argument".into());
             };
             Ok(match std::str::from_utf8(&bytes.borrow()) {
-                Ok(text) => Value::Case("Some".into(), Some(Held::new(Value::str(text)))),
-                Err(_) => Value::Case("None".into(), None),
+                Ok(text) => Value::Case("Option.Some".into(), Some(Held::new(Value::str(text)))),
+                Err(_) => Value::Case("Option.None".into(), None),
             })
         },
     },
@@ -1119,6 +1221,9 @@ pub const BUILTINS: &[Builtin] = &[
     },
 ];
 /// Why `s.len()` and `s.slice(...)` take no string: it has two units.
+/// The first Float above every Int.
+const TWO_TO_63: f64 = 9223372036854775808.0;
+
 const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
 
 /// `i` as an index into something `len` long, if it is one.
@@ -1330,6 +1435,16 @@ fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
         _ => true,
     };
     if less == smaller { a } else { b }
+}
+
+/// The type rule of the built-ins the prelude's Stream is made of: they
+/// take its writer, and only the prelude calls them.
+fn of_writer(c: &mut Checker, args: &[Ty]) -> Result<(), String> {
+    if !c.in_prelude() {
+        return Err("only the prelude's Stream uses this".into());
+    }
+    arity(args, 1)?;
+    c.want(&args[0], &Ty::Writer, "the writer")
 }
 
 #[cfg(test)]

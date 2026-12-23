@@ -1,0 +1,2 @@
+// What a disk is, and the partitions on it: see lib.sq.
+package: "squire:disk@0.1.0"
