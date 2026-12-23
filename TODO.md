@@ -77,7 +77,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Language
 
-- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
+- Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
+- Let a class's `var` field, a global `var`, and a `var` that a function in the code uses take a list without a copy if the code never changes it, as other `var`s do.
+- Say so when a loop changes a list that a name from before the loop is for, and the next round reads that name. It has the old one. Code after the change, in the loop or after it, is told.
+- Say so when a name got its list from an Iter or out of a pattern, as in `for (i, xs) in k.xss.iter().enumerate() { last = xs }`, and `k.xss[0]` then changes: `last` has the old one. A name given by a plain `for xs in k.xss` is told.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.

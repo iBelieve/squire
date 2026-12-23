@@ -415,6 +415,51 @@ print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
     );
 }
 
+/// A `let` name that only reads a list is done with after its last use, or as
+/// the code leaves its block: the list then changes without a copy. With one
+/// each time, this takes hundreds of times as long as without the names.
+#[test]
+fn a_name_that_only_reads_costs_no_copy() {
+    let time = |lets: &str, [xs, b, m]: [&str; 3]| {
+        let source = format!(
+            "class K {{ var xs: List<Int>, var b: Bytes, var m: Map<Int, Int> }}
+fn K.at(self, i: Int) -> Int {{
+    {lets}
+    for at in 0..3 {{ if {xs}[at] < 0 {{ return at }} }}
+    if {b}[i] == 1 {{ return {m}[i] }}
+    let (x, y) = ({xs}[i], {m}[i])
+    self.xs[i] = x + y
+    x
+}}
+{{
+    let k = K {{ xs: (0..100_000).iter().to_list(), b: bytes(100_000), m: Map() }}
+    for i in 0..100_000 {{ k.m[i] = 1 }}
+    var n = 0
+    for i in 0..10_000 {{
+        n += k.at(i)
+        k.xs[i] += 1
+        k.b[i] = 1
+        k.m[i] = 2
+        n += k.at(i)
+    }}
+    print(n, k.xs[2_999])
+}}"
+        );
+        let wasm = super::build(&source, false).unwrap();
+        let engine = engine();
+        let start = std::time::Instant::now();
+        let ran = run(&engine, &wasm);
+        (start.elapsed(), ran)
+    };
+    let (without, plain) = time("", ["self.xs", "self.b", "self.m"]);
+    let (with, named) = time(
+        "let xs = self.xs; let b = self.b; let m = self.m",
+        ["xs", "b", "m"],
+    );
+    assert_eq!((&named, &plain.1), (&plain, &None));
+    assert!(with < without * 10, "{with:?}, and {without:?} without the names");
+}
+
 #[test]
 fn globals_and_printing() {
     agree(

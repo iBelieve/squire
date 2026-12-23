@@ -8,6 +8,7 @@ use @/tree/{Expr, Function, Op, Pattern, Stmt, StmtKind, Type}
 use @/types/{INT, Ty}
 use @/lexer/Pos
 use @/places/last_value
+use @/vars_given/GIVEN
 use @/patterns/always_fits
 
 /// The type of what a block gives.
@@ -137,8 +138,11 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
     }
     // A function using a lent list may have a let name, which it cannot be kept through either.
     let uses_lent = if is_var { None } else { self.lent_to(value) }
-    if uses_lent == None {
-        self.consume_to(if is_var { .Change } else { .Let }, value, ty)?
+    var given = GIVEN
+    if is_var {
+        given = self.give_var(name, value, ty, is_own: self.scopes.len() > 0)?
+    } else if uses_lent == None {
+        self.consume_to(.Let, value, ty)?
     }
     if (self.resolve(ty) is .Iter { .. }) {
         if is_var {
@@ -154,16 +158,14 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
         self.note_looks(value)
         self.stays_old(name, ty)?
     }
-    self.not_shared(name, value, ty, changes: is_var)?
     let has = self.has_of(value, ty)
     // A let name for a list in a place that can change: but `old(x)` is meant to have the old one.
-    let of = if is_var || name.contains("(") || self.list_like(value, ty) is None { [] } else { self.changing_places(value)? }
+    let of = if is_var { given.places } else if name.contains("(") || self.list_like(value, ty) is None { [] } else { self.changing_places(value)? }
     self.define(name, ty, if is_var { .Var } else { .Let })?
     if let Some(local) = self.newest(name) {
         local.has = has
-        for place in of {
-            self.note_name(name, place)
-        }
+        self.note_name(self.scopes.len() - 1, name, of)
+        if is_var { self.var_given(local, given)? } else { self.reads_at(local, value, ty) }
     }
     if let (Some(_), Some((_, local))) = (uses_lent, self.local(name)) {
         local.uses_lent = uses_lent
@@ -272,6 +274,7 @@ fn Checker.leaves_round(self, is_break: Bool) -> Result<Ty, Str> {
         self.loop_can_end()
     } else if let Some(this) = self.loops.last() {
         self.not_moved_again(this)?
+        self.goes_round(this)
     }
     self.diverges = true
     Ok(self.unknowns.fresh())
@@ -316,20 +319,34 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
         Some(.Fn) => return Err("{name} is a function: redefine it with fn"),
         None => return Err("{name} is not defined: var {name} = ... defines it"),
     }
-    // Assigning a variable that was moved fills it again, also with what it moved into: f = step(f).
+    // Assigning a variable that was moved fills it again, but not before the value, which may use it, is there.
+    let key = (match self.local(name) { Some((at, _)) => at, None => 0 }, name)
+    let before = self.moved.all.get(key)
     self.filled_again(name, op)
     let ty = self.variable(name)?
+    if let Some(moved) = before {
+        self.moved.all.insert(key, moved)
+    }
     self.note_change(name)
     self.not_lent_place(target.place(), "changed")?
     self.note_type(target, ty)
     self.assign(ty, op, value, name)?
-    if op == None {
-        self.not_shared(name, value, ty, changes: true)?
+    let found = self.local(name)
+    if op is Some(_) {
+        // What that gives is a new list.
+        if let Some((depth, _)) = found {
+            self.no_name(depth, name)
+        }
+        return self.moves_in(op, value, ty)
     }
-    self.moves_in(op, value, ty)?
+    let is_own = match found { Some((depth, _)) => depth >= self.function_base(), None => false }
+    let given = self.give_var(name, value, ty, is_own)?
     self.filled_again(name, op)
-    if op == None {
-        self.new_in(target)
+    self.new_in(target)
+    if let Some((depth, local)) = found {
+        self.no_name(depth, name)
+        self.note_name(depth, name, given.places)
+        self.var_given(local, given)?
     }
     Ok(nil)
 }
@@ -399,7 +416,7 @@ fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Exp
     self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, "changed")?
     self.assign(ty, op, value, "the field {field}")?
     if op == None {
-        self.not_shared(field, value, ty, changes: true)?
+        self.not_shared(field, value, ty)?
     }
     self.moves_in(op, value, ty)?
     if let (None, Some(place)) = (op, base.place()) {

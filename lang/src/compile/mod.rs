@@ -1299,7 +1299,8 @@ impl<'a> Compiler<'a> {
                                 fields: vec![
                                     field(ValType::I32, true),
                                     field(reference(array), true),
-                                    // How many loops are walking it.
+                                    // How many loops are walking it, and what else
+                                    // has its items (`helpers::WALKERS`).
                                     field(ValType::I32, true),
                                 ]
                                 .into(),
