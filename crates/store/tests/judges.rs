@@ -12,6 +12,7 @@ mod common;
 
 use common::{DISK_MIB, Judges, bytes, judges, store_wasm, sum, write_sparse};
 use squire_store::{Disk, Program, SECTOR_SIZE, Store, Zone};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// What a crash test replays: every write and flush.
@@ -77,6 +78,11 @@ impl Disk for MemDisk {
     }
 }
 
+thread_local! {
+    /// The time that the stores of this thread's test see.
+    static NOW: Cell<u64> = const { Cell::new(0) };
+}
+
 fn open(data: &Arc<Mutex<Vec<u8>>>, log: &Arc<Mutex<Vec<Op>>>) -> Store {
     open_failing(data, log, &Arc::default())
 }
@@ -93,13 +99,14 @@ fn open_failing(
         log: log.clone(),
         fail_after: fail_after.clone(),
     };
-    let mut store = Store::on(program, Box::new(disk)).unwrap();
+    let mut store = Store::on(program, Box::new(disk), Box::new(|| NOW.get())).unwrap();
     // It opens the disk now, not at the first change.
     store.entries(Zone::User, "").unwrap();
     store
 }
 
-/// Everything in the store: each file and folder by path, a file with its
+/// Everything in the store: each file and folder by path and when it
+/// changed, a file with its
 /// contents (every version, checked against its hash) and labels; and the
 /// compile cache's entries.
 fn snapshot(store: &mut Store) -> Vec<String> {
@@ -122,12 +129,13 @@ fn walk(store: &mut Store, zone: Zone, folder: &str, out: &mut Vec<String>) {
             _ => format!("{folder}/{}", entry.name),
         };
         let Some(file) = entry.file else {
-            out.push(format!("{zone:?} {path}/"));
+            out.push(format!("{zone:?} {path}/, changed {:?}", entry.modified));
             walk(store, zone, &path, out);
             continue;
         };
         let mut line = format!(
-            "{zone:?} {path}: {} bytes, {} versions, labels {:?}",
+            "{zone:?} {path}: changed {:?}, {} bytes, {} versions, labels {:?}",
+            entry.modified,
             file.size,
             file.versions,
             store.labels(zone, &path).unwrap()
@@ -145,12 +153,13 @@ const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const KEY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// What the tests do with a store: every kind of change, with small and
-/// big files.
+/// big files, a minute apart.
 fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     use Zone::User;
     let mut done = |store: &mut Store, result: Result<u32, String>| {
         result.unwrap();
         after_each(store);
+        NOW.set(NOW.get() + 60);
     };
     macro_rules! step {
         ($call:ident($($arg:expr),*)) => {{
@@ -165,6 +174,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
             step!(write($zone, $path, $data));
         }};
     }
+    NOW.set(1_800_000_000);
     step!(create_folder(User, "Documents"));
     save!(User, "Documents/note.txt", b"first draft");
     step!(write(
@@ -178,7 +188,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(revert(User, "Documents/note.txt", 1));
     // The same contents again: the blob is there already.
     save!(User, "Documents/copy.txt", b"first draft");
-    step!(rename(User, "Documents/copy.txt", "moved.txt"));
+    step!(rename(User, "Documents/copy.txt", "moved.txt", false));
     step!(copy(User, "big.bin", "Documents/big.bin"));
     step!(copy(User, "moved.txt", "Documents/note.txt"));
     step!(create_folder(User, "Photos"));
@@ -191,6 +201,15 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     }
     step!(create_folder(User, "Empty"));
     step!(remove(User, "Empty"));
+    // A folder with files in it moves into another, and a file replaces one.
+    step!(create_folder(User, "Documents/Trips"));
+    step!(rename(User, "Photos", "Documents/Trips/2027", false));
+    step!(rename(
+        User,
+        "moved.txt",
+        "Documents/Trips/2027/photo-01.jpg",
+        true
+    ));
     save!(Zone::App("notes"), "settings", b"theme=dark");
     step!(cache_put(KEY_A, &bytes(2 << 20, 7)));
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
@@ -264,11 +283,10 @@ fn places_never_lead_out_of_their_zone() {
     fails(store.read(User, "folder/x", Some(2)).map(drop), "no version 2");
     fails(store.revert(User, "folder/x", 0).map(drop), "no version 0");
     fails(store.entries(User, "folder/x").map(drop), "is a file");
-    fails(store.rename(User, "folder", "other"), "folders cannot move yet");
-    fails(store.rename(User, "nothing", "other"), "no such file");
-    store.write(User, "y", b"y").unwrap();
-    fails(store.rename(User, "y", "folder/x"), "already");
-    store.remove(User, "y").unwrap();
+    fails(store.rename(User, "nothing", "other", false), "nothing");
+    fails(store.rename(User, "folder", "folder/x", false), "into itself");
+    fails(store.rename(User, "folder", "folder/x/y", false), "not a folder");
+    fails(store.rename(User, "folder/x", "folder", true), "already");
     // Compile cache entries come in order, and whole.
     fails(store.cache_put_part("abc", 0, b"x"), "64 lowercase hex digits");
     fails(store.cache_put_part(KEY_A, 1, b"x"), "not started");
@@ -537,6 +555,89 @@ fn large_files_and_long_lists_read_back() {
     assert_eq!(listed.len(), 3);
     drop(store);
     judges.check(&data.lock().unwrap(), false, "large files");
+}
+
+/// Folders move with all that is in them, and what moves replaces what was
+/// there, unless that would lose what is in a folder.
+#[test]
+fn folders_move_and_files_are_replaced() {
+    use Zone::User;
+    let Some(judges) = judges("moves") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    for folder in ["a", "a/b", "a/b/c", "d", "empty"] {
+        store.create_folder(User, folder).unwrap();
+    }
+    store.write(User, "a/b/c/deep", b"one").unwrap();
+    store.write(User, "a/b/c/deep", b"two").unwrap();
+    store.rename(User, "a/b", "d/e", false).unwrap();
+    assert_eq!(store.read(User, "d/e/c/deep", Some(1)).unwrap(), b"one");
+    assert!(store.entries(User, "a").unwrap().is_empty());
+    // It can go on to a folder that was above it, but not into itself.
+    store.rename(User, "d/e/c", "a/c", false).unwrap();
+    store.rename(User, "a", "d/e/a", false).unwrap();
+    let e = store.rename(User, "d", "d/e/a/c/d", false).unwrap_err();
+    assert!(e.contains("into itself"), "{e}");
+
+    // What is there stays, unless it is to be replaced.
+    store.write(User, "new", b"new").unwrap();
+    for (from, to) in [("new", "d/e/a/c/deep"), ("d/e/a", "empty")] {
+        let e = store.rename(User, from, to, false).unwrap_err();
+        assert!(e.contains("already"), "{e}");
+    }
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"two");
+    store.rename(User, "new", "d/e/a/c/deep", true).unwrap();
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"new");
+    assert_eq!(store.versions(User, "d/e/a/c/deep").unwrap().len(), 1);
+    store.rename(User, "d/e/a", "empty", true).unwrap();
+    assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
+    // Onto itself, nothing changes.
+    store.rename(User, "empty", "empty", false).unwrap();
+    store.write(User, "file", b"x").unwrap();
+    for (from, to) in [("d", "empty"), ("file", "d"), ("d", "file")] {
+        assert!(store.rename(User, from, to, true).is_err(), "{from} to {to}");
+    }
+    let before = snapshot(&mut store);
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after moving folders");
+    assert_eq!(snapshot(&mut open(&data, &Arc::default())), before);
+}
+
+/// Files and folders have the time they changed, by the clock.
+#[test]
+fn files_have_dates() {
+    use Zone::User;
+    let Some(judges) = judges("dates") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let dates = |store: &mut Store| {
+        let all = store.entries(User, "").unwrap();
+        all.into_iter().map(|e| (e.name, e.modified)).collect::<Vec<_>>()
+    };
+    let is = |name: &str, date: Option<u64>| (name.to_string(), date);
+    // The clock does not know the time yet.
+    store.write(User, "a", b"early").unwrap();
+    assert_eq!(dates(&mut store), [is("a", None)]);
+    // Past what 32 bits hold.
+    NOW.set(5_000_000_000);
+    store.create_folder(User, "folder").unwrap();
+    store.write(User, "b", b"one").unwrap();
+    NOW.set(5_000_000_100);
+    store.write(User, "a", b"later").unwrap();
+    store.write(User, "folder/c", b"new").unwrap();
+    NOW.set(5_000_000_200);
+    // Reading and moving a file do not change it.
+    store.read(User, "a", None).unwrap();
+    store.rename(User, "b", "d", false).unwrap();
+    let expected = [
+        is("a", Some(5_000_000_100)),
+        is("d", Some(5_000_000_000)),
+        is("folder", Some(5_000_000_100)),
+    ];
+    assert_eq!(dates(&mut store), expected);
+    drop(store);
+    assert_eq!(dates(&mut open(&data, &Arc::default())), expected);
+    judges.check(&data.lock().unwrap(), false, "dates");
 }
 
 /// A disk that cannot be written can still be read, if no crash left
