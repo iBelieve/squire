@@ -554,6 +554,45 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 
 // Option.
 
+// Streams: values that arrive over time, from another task or another
+// component. A function whose result is a Stream writes it with yield,
+// and runs as the Stream is read: each yield waits until the reader asks
+// for more. It ends when its code does, or with an error: Err(e)?, or any
+// other ? that returns one. Dropping a Stream early ends its writer at
+// the yield where it waits.
+//
+//     for await part in stream {
+//         show(part?)
+//     }
+
+resource Stream<T, E> {
+    writer: Writer
+    var ended: Bool
+}
+
+// The next item, once there is one, or the error the Stream ended with.
+// None once it ended.
+fn Stream<T, E>.next(self) -> Option<Result<T, E>> {
+    if self.ended {
+        return None
+    }
+    if await __written(self.writer) {
+        return Some(Ok(__item(self.writer)))
+    }
+    self.ended = true
+    match __outcome(self.writer) {
+        Ok(_) => None
+        Err(error) => Some(Err(error))
+    }
+}
+
+fn Stream<T, E>.drop(self) -> Nil {
+    if !self.ended {
+        self.ended = true
+        __stop(self.writer)
+    }
+}
+
 fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value

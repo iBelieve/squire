@@ -1040,6 +1040,43 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// Whether the function `full` passes a Stream: that goes on after it
+    /// returned, so WIT's function is async.
+    fn passes_stream(&self, full: &str) -> bool {
+        let Some(def) = self.fns.get(full) else {
+            return false;
+        };
+        let mut seen = BTreeSet::new();
+        let types = def.params.iter().filter_map(|p| p.ty.as_ref());
+        types.chain(&def.ret).any(|t| self.has_stream(t, &mut seen))
+    }
+
+    fn has_stream(&self, ty: &TypeExpr, seen: &mut BTreeSet<String>) -> bool {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                if &**name == crate::check::STREAM || args.iter().any(|a| self.has_stream(a, seen)) {
+                    return true;
+                }
+                let Some(def) = self.types.get(&**name) else {
+                    return false;
+                };
+                if !seen.insert(name.to_string()) {
+                    return false;
+                }
+                match &def.body {
+                    TypeBody::Record(fields) => fields.iter().any(|(_, t)| self.has_stream(t, seen)),
+                    TypeBody::Enum(cases) => cases
+                        .iter()
+                        .flat_map(|(_, holds)| holds.types())
+                        .any(|t| self.has_stream(t, seen)),
+                    TypeBody::Class(_) | TypeBody::Resource(_) => false,
+                }
+            }
+            TypeExpr::Fn(..) => false,
+            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.has_stream(p, seen)),
+        }
+    }
+
     /// The types each exported type's fields or cases hold.
     fn holds(&self, def: &TypeDef) -> Vec<String> {
         let mut out = Vec::new();
@@ -1102,6 +1139,21 @@ impl<'a> Contract<'a> {
                         (ok, "_") => format!("result<{ok}>"),
                         (ok, err) => format!("result<{ok}, {err}>"),
                     },
+                    ("Stream", 2) => {
+                        if !matches!(&args[0], TypeExpr::Named(n, a) if &**n == "Bytes" && a.is_empty()) {
+                            return wrong("only a Stream of Bytes can cross a component boundary yet");
+                        }
+                        match arg(1)?.as_str() {
+                            "_" => "tuple<stream<u8>, future<result>>".into(),
+                            "string" => "tuple<stream<u8>, future<result<_, string>>>".into(),
+                            // The kernel's links pass no others (crates/link).
+                            _ => {
+                                return wrong(
+                                    "a Stream that crosses a component boundary can end only with a Str error, or Nil, yet",
+                                );
+                            }
+                        }
+                    }
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
@@ -1356,10 +1408,16 @@ impl<'a> Contract<'a> {
                 (Some(handle), true) => handle,
                 (Some(handle), false) => format!("borrow<{handle}>"),
                 (None, own) => {
-                    if own != self.holds_resource(ty) {
+                    let stream = self.has_stream(ty, &mut BTreeSet::new());
+                    // What writes a Stream keeps all it is passed.
+                    let keeps = own && crate::ast::writes_stream(def).is_some();
+                    if !keeps && own != (stream || self.holds_resource(ty)) {
                         return Err(at(match own {
                             true => {
                                 format!("{name} is own, so it holds resources of this package's contracts")
+                            }
+                            false if stream => {
+                                format!("{name} is or holds a Stream, which a call gives away: mark it own")
                             }
                             false => format!(
                                 "{name} holds resources, which a call cannot lend inside another value: mark it own"
@@ -1634,18 +1692,19 @@ pub fn wit(
             );
             first = false;
         }
+        // Whether the function `f` waits, so that it is async in WIT.
+        let served = iface.served();
+        let suspending = |f: &str| {
+            let waits = match served {
+                true => suspends(f),
+                false => exports.waits.contains(f),
+            };
+            waits || contract.passes_stream(f)
+        };
         for ty in &own {
             if !first {
                 out.push('\n');
             }
-            let served = iface.served();
-            let suspending = |f: &str| {
-                if served {
-                    suspends(f)
-                } else {
-                    exports.waits.contains(f)
-                }
-            };
             contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
@@ -1674,12 +1733,7 @@ pub fn wit(
             }
             first = false;
             let full = format!("{}.{f}", iface.name);
-            let suspending = if iface.served() {
-                suspends(&full)
-            } else {
-                exports.waits.contains(&full)
-            };
-            contract.func(&mut out, &iface.name, f, *line, suspending)?;
+            contract.func(&mut out, &iface.name, f, *line, suspending(&full))?;
         }
         out.push_str("}\n");
     }

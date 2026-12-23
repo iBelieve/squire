@@ -61,10 +61,12 @@ mod module;
 pub mod plain;
 mod resolve;
 pub mod rt;
+pub(crate) mod stream;
 mod suspend;
 mod wit;
+mod wit_stream;
 
-use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, UnOp};
+use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::{parse, prelude};
 use crate::types::{Eff, Ty, Width};
@@ -189,7 +191,21 @@ pub fn world_module(
         });
         intrinsics.insert(resource.index, made);
     }
-    let glue = wit::Glue { desc, intrinsics };
+    let mut stream_imports = Vec::new();
+    let streams = names.streams.iter().enumerate().map(|(k, names)| {
+        let stream = desc.squire_type(&crate::abi::AbiType::Stream(k as u32));
+        wit_stream::Kind::new(&mut c, names, &stream, &mut stream_imports)
+    });
+    let streams = streams.collect();
+    for (name, stub) in stream_imports {
+        import_names.push(name);
+        intrinsic_stubs.push(stub);
+    }
+    let glue = wit::Glue {
+        desc,
+        intrinsics,
+        streams,
+    };
     let mut glue_fns = Vec::new();
     for func in &desc.imports {
         let (params, results) = glue.lowered_signature(func);
@@ -205,6 +221,18 @@ pub fn world_module(
     }
     for ((func, stub), index) in desc.imports.iter().zip(&stubs).zip(&glue_fns) {
         glue.import(&mut c, func, *stub, *index)?;
+    }
+    for k in 0..desc.streams.len() {
+        for call in crate::module::StreamCall::ALL {
+            let (params, ret) = glue.stream_call_type(k, call);
+            let params = params.iter().map(|t| c.val(t)).collect();
+            let ret = c.val(&ret);
+            let ty = c.m.func_type(params, vec![ret]);
+            let index = c.m.add_func(ty);
+            debug_assert_eq!(c.host_imports.len(), desc.stream_call(k, call));
+            c.host_imports.push(index);
+            glue.stream_call(&mut c, k, call, index)?;
+        }
     }
     let file = checked.blocks.last().expect("the file");
     let main = c.main(file, false)?;
@@ -222,8 +250,10 @@ pub fn world_module(
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
-        // An async export that can suspend runs as tasks.
-        let target = match checker.globals()[&fn_name].scheme.suspends() {
+        // An async export that can suspend runs as tasks, as one does that
+        // passes a stream: that is written after it returned.
+        let tasks = checker.globals()[&fn_name].scheme.suspends() || desc.passes_stream(func);
+        let target = match tasks {
             true => {
                 let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
                 let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
@@ -245,6 +275,9 @@ pub fn world_module(
     for resource in &names.resources {
         let dtor = glue.dtor(&mut c, resource.index)?;
         c.m.export_func(&resource.dtor, dtor);
+    }
+    for k in 0..desc.streams.len() {
+        glue.define_stream(&mut c, k)?;
     }
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
@@ -567,10 +600,17 @@ impl<'a> Compiler<'a> {
         all.sort_by_key(|d| *d as *const FnDef);
         all.dedup_by_key(|d| *d as *const FnDef);
         let boxed = resolve::boxed(all, blocks);
-        let resources = blocks
-            .iter()
-            .flat_map(|b| &b.stmts)
-            .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
+        // The prelude's is there only if a function takes or gives one.
+        let resources = blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
+            StmtKind::Type(def) => {
+                matches!(def.body, TypeBody::Resource(_)) && &*def.name != crate::check::STREAM
+            }
+            StmtKind::Fn(def) if !def.receiver.as_ref().is_some_and(names_stream) => {
+                let params = def.params.iter().filter_map(|p| p.ty.as_ref());
+                params.chain(&def.ret).any(names_stream)
+            }
+            _ => false,
+        });
         let prelude = blocks
             .first()
             .into_iter()
@@ -986,6 +1026,18 @@ impl<'a> Compiler<'a> {
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);
         let subst = self.body_types(&job.name, &job.args);
+        if crate::ast::writes_stream(&def).is_some() {
+            let body_name = format!("{name}.writer");
+            return stream::function(self, &name, job.index, &params, &ret, |c, index, vals, ret| {
+                let writer = vals.len() as u32 - 1;
+                let mut f = FnGen::new(subst.into(), vals, ret, false);
+                f.name = body_name;
+                f.effs = job.effs.into();
+                f.writer = Some(writer);
+                f.function_body(c, &def, &params, None)?;
+                f.define(c, index)
+            });
+        }
         let mut f = FnGen::new(
             subst.into(),
             params.iter().map(|p| self.val(p)).collect(),
@@ -1162,6 +1214,7 @@ impl<'a> Compiler<'a> {
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
+            Ty::Writer => reference(rt::ty::writer),
             // An Iter is no value: its code is compiled where it is used.
             Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
@@ -1438,6 +1491,15 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// Whether the type `te` names Stream.
+fn names_stream(te: &TypeExpr) -> bool {
+    match te {
+        TypeExpr::Named(name, args) => &**name == crate::check::STREAM || args.iter().any(names_stream),
+        TypeExpr::Fn(params, ret) => params.iter().chain(ret.as_deref()).any(names_stream),
+        TypeExpr::Tuple(parts) => parts.iter().any(names_stream),
+    }
+}
+
 /// A copy of the top-level function `name` for type arguments `args`, as
 /// the name section names it: `fib`, `List.map<Int, Str>`.
 fn instance_name(name: &str, args: &[Ty]) -> String {
@@ -1589,6 +1651,8 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
     }
 }
 
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 

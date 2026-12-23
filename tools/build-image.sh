@@ -19,6 +19,13 @@
 # adds a test graph that way). The default image is target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
 #
+# SQUIRE_SSH_KEYS names a file of the public keys that may log in over SSH:
+# an ed25519 key's .pub file, or lines of them, as in an authorized_keys
+# file. Without it, the image serves no SSH. The server's own key is made the
+# first time, and kept in SQUIRE_SSH_HOST_KEY (default:
+# ~/.config/squire/ssh-host-key), so that clients see the same machine after
+# every build. The image holds that key: keep it to yourself.
+#
 # Next to it, it makes a fresh disk (out-fresh-disk.img, ext4 with Squire's store
 # on it; needs e2fsprogs) holding the components in disk_files, for the
 # shell to run from storage. tools/qemu-run.sh copies it to a disk of its
@@ -48,9 +55,9 @@ mkdir -p "$(dirname "$out")"
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    init=system/init.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
+    ssh=services/ssh/ssh.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -106,6 +113,7 @@ files+=("services/language/lang.wasm=$lang")
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
+    system/init.wasm=system/init
     services/todo/todo.wasm=components/todo.sq
     services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
@@ -118,8 +126,9 @@ squire_files=(
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
     services/storage/store.wasm=system/store
-    services/shell/drivers/pl011.wasm=drivers/pl011.sq
+    services/terminal/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell
+    services/terminal/terminal.wasm=system/terminal.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
@@ -142,6 +151,31 @@ for app in "${js_apps[@]}"; do
     node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
     files+=("$path=$js_out")
 done
+
+# Who may log in over SSH, and the server's own key (components/ssh).
+if [[ -n "${SQUIRE_SSH_KEYS:-}" ]]; then
+    grep -q '^ssh-ed25519 ' "$SQUIRE_SSH_KEYS" || {
+        echo "SQUIRE_SSH_KEYS: $SQUIRE_SSH_KEYS has no line with an ed25519 public key (ssh-keygen -t ed25519 makes one)" >&2
+        exit 1
+    }
+    host_key="${SQUIRE_SSH_HOST_KEY:-${XDG_CONFIG_HOME:-$HOME/.config}/squire/ssh-host-key}"
+    ssh_conf="${out%.img}-ssh.conf"
+    (
+        umask 077
+        if [[ ! -s "$host_key" ]]; then
+            mkdir -p "$(dirname "$host_key")"
+            openssl rand -hex 32 >"$host_key"
+        fi
+        rm -f "$ssh_conf"
+        {
+            echo "host-key $(<"$host_key")"
+            cat "$SQUIRE_SSH_KEYS"
+        } >"$ssh_conf"
+    )
+    files+=("system/ssh.conf=$ssh_conf")
+    # The image has the key too.
+    umask 077
+fi
 
 # Init and the components system/boot.graph starts are precompiled on the
 # host, so that booting compiles nothing on the device. Apps and everything
