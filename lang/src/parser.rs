@@ -629,6 +629,8 @@ fn bin_op(op: u32) -> Option<BinOp> {
         13 => BinOp::BitXor,
         14 => BinOp::Shl,
         15 => BinOp::Shr,
+        20 => BinOp::Same,
+        21 => BinOp::NotSame,
         _ => return None,
     })
 }

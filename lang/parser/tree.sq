@@ -13,6 +13,9 @@ pub class Name {
 
 pub fn Name.of(text: Str) -> Name { Name { text, means: text } }
 
+/// Two names are equal if they are written the same.
+impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }
+
 /// A file.
 pub record File {
     header: Header,
@@ -288,6 +291,8 @@ pub enum Maker {
 pub enum Op {
     Add, Sub, Mul, Div, Rem,
     Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual,
+    /// `a === b` and `a !== b`: whether they are one object.
+    Same, NotSame,
     BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight,
     And, Or,
     /// `a..b`.

@@ -33,7 +33,7 @@
 //          | "return" [expr] | "yield" expr | "break" | "continue"
 //          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 // expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
-// cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range | "is" pattern]
+// cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
 //                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
 // product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
@@ -164,21 +164,6 @@ let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), (
 
 /// Whether `name` is one a type or a case can have.
 fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
-
-/// Whether two types are written the same.
-fn same_type(a: Option<Type>, b: Option<Type>) -> Bool symmetric(a, b) {
-    match (a, b) {
-        (None, None) => true,
-        (Some(.Named { name, args }), Some(.Named { name: other, args: others })) => name.text == other.text && same_types(args, others),
-        (Some(.Fn { params, ret }), Some(.Fn { params: others, ret: other })) => same_types(params, others) && same_type(ret, other),
-        (Some(.Tuple(items)), Some(.Tuple(others))) => same_types(items, others),
-        _ => false,
-    }
-}
-
-fn same_types(a: List<Type>, b: List<Type>) -> Bool symmetric(a, b) {
-    a.len() == b.len() && a.iter().zip(b).all(fn(pair) { same_type(Some(pair.0), Some(pair.1)) })
-}
 
 fn optional_name(text: Option<Str>) -> Option<Name> {
     match text { Some(name) => Some(Name.of(name)), None => None }
@@ -1592,7 +1577,7 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
             return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
         }
         if let Some(last) = names.last() {
-            if at == 0 || params[at - 1].name != last || !same_type(params[at - 1].ty, params[at].ty) {
+            if at == 0 || params[at - 1].name != last || params[at - 1].ty != params[at].ty {
                 return Err(self.error("symmetric is for parameters of one type side by side, in order: {last} and {name} are not"))
             }
         }
@@ -1780,6 +1765,8 @@ fn operator(tok: Tok) -> Option<Op> {
         .AndAnd => Some(.And),
         .Eq => Some(.Equal),
         .Ne => Some(.NotEqual),
+        .Same => Some(.Same),
+        .NotSame => Some(.NotSame),
         .Lt => Some(.Less),
         .Le => Some(.LessOrEqual),
         .Gt => Some(.Greater),
@@ -1810,7 +1797,7 @@ fn Op.level(self) -> Int {
     match self {
         .Or => 1,
         .And => 2,
-        .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
+        .Equal | .NotEqual | .Same | .NotSame | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
         .To | .Through => RANGES,
         .BitOr => 5,
         .BitXor => 6,

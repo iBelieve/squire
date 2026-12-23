@@ -1,13 +1,17 @@
 //! `Eq`, `Hash` and `Ord`: the traits a type has by what it is made of.
 //!
-//! Nothing implements them: a record, enum or tuple has `Eq` or `Hash` if
-//! everything it holds does, so `==` and `hash` always agree, and no type
-//! can get them wrong. What can change (a list, Bytes, a Map, a Set) has no
+//! Nothing implements them, but for a class's `Eq`: a record, enum or tuple
+//! has `Eq` or `Hash` if everything it holds does, so `==` and `hash` always
+//! agree, and no type can get them wrong. An object of a class can change
+//! and has an identity (`a === b`), so only the class can say when two are
+//! equal: `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`.
+//! It has no `Hash`. What can change (a list, Bytes, a Map, a Set) has no
 //! `Hash`: a Map could not find a key that changed. `==` needs `Eq`, `<` and `sort` need
 //! `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`.
 //! A type parameter has one if its bounds say so: `fn f<T: Hash>(x: T)`.
 
-use crate::check::{Checker, collection, replace_params};
+use crate::check::{Checker, Needs, collection, impl_tag, replace_params};
+use crate::package::own_name;
 use crate::types::{Bounds, Ty};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -22,6 +26,9 @@ pub enum Auto {
     /// `a < b` orders two of them. It has `Eq` too.
     Ord,
 }
+
+/// The method of an `impl Eq`.
+pub const EQ: &str = "eq";
 
 impl Auto {
     pub const ALL: [Auto; 3] = [Auto::Eq, Auto::Hash, Auto::Ord];
@@ -47,8 +54,9 @@ impl Auto {
 
     /// Fail unless `ty` (solved) has the trait, saying why it does not.
     /// `generics` and `bounds` are the type parameters in force. The
-    /// types it looks into go in `looked`: a change to one may take the
-    /// trait away. An unknown in it is not held against it.
+    /// types it looks into, and the impls it relies on, go in `looked`: a
+    /// change to one may take the trait away. An unknown in it is not held
+    /// against it.
     pub fn check(
         self,
         checker: &Checker,
@@ -60,6 +68,7 @@ impl Auto {
         let mut search = Search {
             which: self,
             checker,
+            generics,
             bounds,
             looked,
             seen: Vec::new(),
@@ -91,6 +100,7 @@ impl Auto {
 struct Search<'a> {
     which: Auto,
     checker: &'a Checker,
+    generics: &'a [Rc<str>],
     bounds: &'a Bounds,
     looked: &'a mut BTreeSet<Rc<str>>,
     /// The types it is looking into: one that holds itself has the trait
@@ -100,8 +110,8 @@ struct Search<'a> {
 
 impl Search<'_> {
     /// The part of `ty` (or all of it) that lacks the trait, and why.
-    fn lacking(&mut self, ty: &Ty) -> Option<(Ty, &'static str)> {
-        let no = |why| Some((ty.clone(), why));
+    fn lacking(&mut self, ty: &Ty) -> Option<(Ty, String)> {
+        let no = |why: &str| Some((ty.clone(), why.into()));
         if self.which == Auto::Ord {
             return match ty {
                 Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Char | Ty::Str | Ty::Var(_) => None,
@@ -145,9 +155,9 @@ impl Search<'_> {
                 if info.class {
                     return match self.which {
                         Auto::Hash => no(
-                            "an object of a class is equal only to itself, so it cannot be a key: use a field that names it, like an id",
+                            "an object of a class can change, so it cannot be a key: use a field that names it, like an id",
                         ),
-                        _ => None,
+                        _ => self.class_lacks_eq(ty, name, args),
                     };
                 }
                 self.seen.push(ty.clone());
@@ -156,6 +166,48 @@ impl Search<'_> {
                     .find_map(|held| self.lacking(&replace_params(held, args)))
             }
         }
+    }
+
+    /// The part of an object of the class `name` that lacks `Eq`, and why:
+    /// all of it, without an `impl Eq`, or what that asks of `args`.
+    fn class_lacks_eq(&mut self, ty: &Ty, name: &Rc<str>, args: &[Ty]) -> Option<(Ty, String)> {
+        let eq: Rc<str> = Auto::Eq.name().into();
+        let Some(info) = self.checker.impl_of(&eq, name) else {
+            let params = self.checker.type_info(name)?.generics.join(", ");
+            let own = own_name(name);
+            let (outer, of) = match args {
+                [] => (String::new(), own.to_string()),
+                _ => (
+                    format!("<{}: {eq}>", params.replace(", ", &format!(": {eq}, "))),
+                    format!("{own}<{params}>"),
+                ),
+            };
+            let why = format!(
+                "a class says when two are equal, with impl{outer} {eq} for {of} {{ fn {EQ}(self, other: {of}) -> Bool {{ ... }} }}, and === asks whether they are the same object"
+            );
+            return Some((ty.clone(), why));
+        };
+        self.looked.insert(impl_tag(&eq, name));
+        let needs = Needs {
+            generics: self.generics,
+            bounds: self.bounds,
+        };
+        for (arg, traits) in args.iter().zip(&info.arg_bounds) {
+            for needed in traits.iter() {
+                if *needed == eq {
+                    if let Some(lacking) = self.lacking(arg) {
+                        return Some(lacking);
+                    }
+                    continue;
+                }
+                let mut impls = Vec::new();
+                if let Err(why) = self.checker.satisfies(arg, needed, &needs, &mut impls) {
+                    return Some((ty.clone(), format!("{why} (impl {} needs it)", info.title)));
+                }
+                self.looked.extend(impls);
+            }
+        }
+        None
     }
 
     fn bound(&self, param: u32) -> bool {

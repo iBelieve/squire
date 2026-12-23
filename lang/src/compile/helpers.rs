@@ -6,6 +6,7 @@
 use super::func::FnGen;
 use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
 use crate::ast::Holds;
+use crate::auto_traits::EQ;
 use crate::check::{Collection, collection, map_types};
 use crate::types::{Ty, Width};
 use crate::value::hash_bytes;
@@ -431,12 +432,15 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::LocalGet(1));
                 f.emit(I::Call(same));
             }
-            // A Set is equal by its Map, as a record by its fields; other
-            // objects only to themselves.
-            Ty::Named(name, _)
+            // As its class's `impl Eq` says. A Set is equal by its Map, as a
+            // record by its fields.
+            Ty::Named(name, args)
                 if collection(ty).is_none() && c.checker.type_info(name).is_some_and(|info| info.class) =>
             {
-                f.emit(I::I32Const(0));
+                let eq = c.instance(&format!("{name}.{EQ}").into(), args.to_vec(), vec![])?;
+                f.emit(I::LocalGet(0));
+                f.emit(I::LocalGet(1));
+                f.emit(I::Call(eq));
             }
             Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
