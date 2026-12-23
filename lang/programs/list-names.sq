@@ -587,3 +587,19 @@ let second = shelf.add(6)
 var third = grown(list(first))
 third.push(9)
 print(first, second, third, shelf.items, shelf.rows)
+---
+// A method that takes an Option apart gives its list a second name.
+fn Option<T>.or_else_take(own self, other: T) -> T {
+    match self { Some(x) => x, None => other }
+}
+fn Option<T>.or_error<E>(own self, e: E) -> Result<T, E> {
+    match self { Some(x) => Ok(x), None => Err(e) }
+}
+let o = Some([1])
+var a = o.or_else_take([])
+a.push(2)
+var b = o.unwrap_or([])
+b.push(3)
+var c = match o.or_error("none") { Ok(xs) => xs, Err(_) => [] }
+c.push(4)
+print(o, a, b, c)
