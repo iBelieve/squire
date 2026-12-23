@@ -112,6 +112,7 @@ test "== and === on objects" {
         ("fn f<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) {{ a.eq(b) }}", "1:53: T has no method eq: require a trait that has it, like <T: Show>"),
         ("class A {{}}\nclass B {{}}\nA {{}} === B {{}}", "3:6: cannot use === on A and B"),
         ("resource R {{ x: Int }}\nfn f(a: R, b: R) -> Bool symmetric(a, b) {{ a === b }}", "2:46: resources cannot be compared (R)"),
-        ("class C {{}}\nimpl Eq for C {{ fn eq(self, _other: C) -> Int {{ 1 }} }}", "2:18: C.eq should be fn(C, C) -> Bool, as trait Eq says, not fn(C, C) -> Int"),
+        ("class C {{}}\nimpl Eq for C {{ fn eq(self, _other: C) -> Int {{ 1 }} }}", "2:17: C.eq should be fn(C, C) -> Bool, as trait Eq says, not fn(C, C) -> Int"),
+        ("trait Show {{ fn show(self) -> Str }}\nclass Cell<T> {{ value: T }}\nimpl<T: Eq> Show for List<T> {{ fn show(self) -> Str {{ \"\" }} }}\nimpl<T: Show> Eq for Cell<T> {{ fn eq(self, other: Cell<T>) -> Bool {{ self.value.show() == other.value.show() }} }}\nrecord R {{ c: Cell<List<R>> }}\nfn f(a: R, b: R) -> Bool symmetric(a, b) {{ a == b }}", "trait Show; class Cell<T>; impl Show for List<T>; impl Eq for Cell<T>; record R; f: fn(R, R) -> Bool"),
     ])
 }

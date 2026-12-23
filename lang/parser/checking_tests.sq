@@ -145,6 +145,10 @@ test "what a program's files ask of each other" {
     let late = "let a = go()\nfn go() -> Int {{ deep() }}\nfn deep() -> Int {{ deep_too(b) }}\nfn deep_too(n: Int) -> Int {{ if n > 0 {{ deep() }} else {{ n }} }}\nlet b = 1"
     assert_eq(wrong_with([("", ""), ("m", late)]), "101:1: m/a is set before m/b (line 105), which m/go reads: define m/b first")
     assert_eq(wrong_with([("", ""), ("m", "let b = 1\nlet a = go()\nfn go() -> Int {{ b }}")]), "nothing")
+    // What a call through a trait runs, by itself or in a function.
+    let shows = "trait Show {{ fn show(self) -> Int }}\nimpl Show for Int {{ fn show(self) -> Int {{ self % b }} }}\nfn shown<T: Show>(x: T) -> Int {{ x.show() }}"
+    assert_eq(wrong_with([("", ""), ("m", "{shows}\nlet a = shown(1)\nlet b = 10")]), "104:1: m/a is set before m/b (line 105), which Int.show reads: define m/b first")
+    assert_eq(wrong_with([("", ""), ("m", "{shows}\nlet a = go()\nfn go() -> Int {{ shown(1) }}\nlet b = 10")]), "104:1: m/a is set before m/b (line 106), which m/go reads: define m/b first")
 }
 
 /// A program that reads a T from a data file, which has these types.
