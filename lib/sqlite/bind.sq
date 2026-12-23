@@ -78,6 +78,8 @@ pub class Binder {
     /// one, which comes after them.
     sources: List<Named>,
     outer: Option<Binder>,
+    /// How many there are around this one.
+    level: Int,
     /// The tables of the WITHs around it.
     scope: Option<Scope>,
     given: Given,
@@ -211,6 +213,7 @@ pub fn Binder.empty(given: Given) -> Binder {
     Binder {
         sources: [],
         outer: None,
+        level: 0,
         scope: Scope.of(given.with, None, None),
         given: given,
         with_excluded: false,
@@ -369,7 +372,7 @@ pub fn Binder.decided(self, expr: Expr) -> Option<Bool> {
 }
 
 /// What `expr` is if it is just `true` or `false`.
-fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
+pub fn Binder.truth_in(self, expr: Expr) -> Option<Bool> {
     match expr {
         .Name { table: None, name, quotes: .None } => self.truth_named(name),
         _ => None,
@@ -553,9 +556,6 @@ fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool
         if !fitting {
             return wrong
         }
-        if !self.with_aggregates {
-            return misused(name)
-        }
         return self.aggregate(name, kind, arguments, distinct, filter, self.scope)
     }
     if filter is Some(_) {
@@ -589,7 +589,7 @@ fn Binder.call(self, name: Str, arguments: List<Expr>, distinct: Bool, all: Bool
     Ok(plain(.Call { function, arguments: codes, collation: collation.unwrap_or(.Binary) }, explicit))
 }
 
-fn misused<T>(name: Str) -> Result<T, Str> {
+pub fn misused<T>(name: Str) -> Result<T, Str> {
     Err("misuse of aggregate: {name}()")
 }
 
@@ -620,12 +620,16 @@ fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct
     }
     self.local = self.local || inside.local
     let collation = if bounds.len() > 0 { bounds[0].collation() } else { Collation.Binary }
-    self.aggregates.push(Aggregate {
+    let new = Aggregate {
         kind,
         arguments: bounds.iter().map(fn(b) { b.code }).to_list(),
         distinct,
         collation,
         filter: which,
-    })
-    Ok(plain(.Aggregate(self.aggregates.len() - 1), if bounds.len() > 0 { bounds[0].explicit } else { None }))
+    }
+    let known = list(0..self.aggregates.len()).iter().find(fn(i) { self.aggregates[i] == new })
+    if known is None {
+        self.aggregates.push(new)
+    }
+    Ok(plain(.Aggregate(known.unwrap_or(self.aggregates.len() - 1)), if bounds.len() > 0 { bounds[0].explicit } else { None }))
 }

@@ -214,6 +214,43 @@ fn queries_give_what_they_give_in_sqlite() {
 }
 
 #[test]
+fn plans_have_room_for_what_is_big() {
+    let Some(judge) = Judge::find("big") else {
+        return;
+    };
+    let database = judge.make(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, p); INSERT INTO t VALUES (1, 2), (2, 3), (3, 1);
+         CREATE TABLE w(k PRIMARY KEY, b) WITHOUT ROWID; INSERT INTO w VALUES (1, zeroblob(700000)), (2, 'b');",
+    );
+    let rows = |row: &str, count: usize| vec![row; count].join(", ");
+    let queries = [
+        format!(
+            "SELECT count(*), sum(column1) FROM (VALUES {})",
+            rows("(1)", 20_900)
+        ),
+        format!(
+            "SELECT p FROM t WHERE {}1{}",
+            "id = (SELECT p FROM t WHERE ".repeat(30) + "id = ",
+            ")".repeat(30)
+        ),
+        "SELECT t.id, k, length(b) FROM t RIGHT JOIN w ON t.id = w.k AND 0".to_string(),
+        "SELECT t.id, k, length(b) FROM t FULL JOIN w ON t.id = w.k + 1".to_string(),
+    ];
+    judge.compare(&database, &queries, "big queries");
+    // What is kept for a join stays counted when a sort leaves out rows.
+    let kept = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 11000),
+         big(i, s) AS (SELECT i, i || s FROM (SELECT i, hex(hex(hex('{}'))) AS s FROM n))
+         SELECT t.id FROM t CROSS JOIN big AS a CROSS JOIN big AS b ORDER BY a.s LIMIT 3",
+        "x".repeat(125)
+    );
+    let (lines, result) = ask(&database, false, &[kept], "two big queries");
+    assert_eq!(result, Ok(()));
+    let error = answers(lines.iter().map(String::as_str)).remove(0).unwrap_err();
+    assert!(error.contains("bytes in memory"), "{error}");
+}
+
+#[test]
 fn joins_give_what_they_give_in_sqlite() {
     let Some(judge) = Judge::find("joins") else {
         return;

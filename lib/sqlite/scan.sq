@@ -10,6 +10,8 @@ use @/run/{Feed, Run}
 use @/schema/Table
 use @/tree/{Order, Tree, Wanted}
 use @/value/Value
+use @/value/key_of
+use @/value/Collation
 
 /// Goes through a table, also if that changes meanwhile.
 class Scan<F: File> {
@@ -53,16 +55,19 @@ fn Scan<F>.find_again(self) -> Result<Nil, Str> {
     let Some(cell) = self.last else { return self.cursor.restart(table.root) }
     let wanted = match table.key() {
         None => Wanted.Rowid(cell.rowid),
-        Some(key) => {
-            let row = Record.parse(cell, most: key.columns.len())?
-            var values = []
-            for i in 0..key.columns.len() {
-                values.push(row.value(i)?)
-            }
-            Wanted.Key(values)
-        }
+        Some(key) => Wanted.Key(key_in(cell, key.columns.len())?),
     }
     Tree { pages: self.pages, root: table.root, order: order }.go_after(self.cursor, wanted)
+}
+
+/// The key of a row of a table without rowids, which has `count` columns.
+fn key_in(cell: Cell, count: Int) -> Result<List<Value>, Str> {
+    let row = Record.parse(cell, most: count)?
+    var values = []
+    for i in 0..count {
+        values.push(row.value(i)?)
+    }
+    Ok(values)
 }
 
 /// Fail if a table may be gone, which `pages` had when it was at `shape`.
@@ -92,7 +97,6 @@ pub class Level<F: File> {
     source: Source,
     run: Run<F>,
     around: Around,
-    shape: Int,
     var way: Way<F>,
     /// The rows of a query, if they are gone through more than once.
     var kept: Option<List<List<Value>>>,
@@ -112,7 +116,6 @@ pub fn Level<F>.new(source: Source, run: Run<F>, around: Around, once: Bool) -> 
         source: source,
         run: run,
         around: around,
-        shape: run.pages.shape,
         way: .End,
         kept: None,
         once: once,
@@ -142,19 +145,28 @@ pub fn Level<F>.restart(self) -> Result<Nil, Str> {
         // An empty file has a list of tables, with none in it.
         .Table if pages.count == 0 => .End,
         .Table => {
-            check_shape(pages, self.shape)?
+            check_shape(pages, self.run.shape)?
             .Scan(Scan.open(pages, self.source.named.table)?)
         }
         .Current(recursion) => .One(recursion.row),
-        .Query(query) if self.once => .Feed(Feed(query, self.run, self.around.outer)?),
+        .Query(query) if self.once => .Feed(Feed(query, self.run, self.outer())?),
         .Query(query) => {
             if self.kept is None {
-                self.kept = Some(Feed(query, self.run, self.around.outer)?.rest()?)
+                self.kept = Some(Feed(query, self.run, self.outer())?.rest()?)
             }
             .Kept(0)
         }
     }
     Ok(nil)
+}
+
+/// The row around its query, if that is about one.
+fn Level<F>.outer(self) -> Option<Row> {
+    var row = self.around.outer
+    for _ in 0..self.source.up {
+        row = row.and_then(fn(r) { r.around }).and_then(fn(a) { a.outer })
+    }
+    row
 }
 
 /// About how much memory `values` take.
@@ -180,7 +192,7 @@ pub fn Level<F>.next(self) -> Result<Option<Row>, Str> {
             None => Ok(None),
         },
         .Rowid(n) => {
-            check_shape(self.run.pages, self.shape)?
+            check_shape(self.run.pages, self.run.shape)?
             self.way = .End
             match find_row(self.run.pages, root: self.source.named.table.root, rowid: n)? {
                 Some(cell) => Ok(Some(self.row_of(cell)?)),
@@ -210,7 +222,13 @@ pub fn Level<F>.next(self) -> Result<Option<Row>, Str> {
 fn Level<F>.row_of(self, cell: Cell) -> Result<Row, Str> {
     let named = self.source.named
     if named.join.right {
-        self.id = if named.table.has_rowid { "{cell.rowid}" } else { cell.payload.hex() }
+        self.id = match named.table.key() {
+            None => "{cell.rowid}",
+            Some(key) => {
+                let values = key_in(cell, key.columns.len())?
+                key_of(values, values.iter().map(fn(_) { Collation.Binary }).to_list())?
+            }
+        }
     }
     Ok(Row(named.table, Record.parse(cell, most: named.most)?, around: Some(self.around)))
 }

@@ -25,6 +25,47 @@ pub const TABLES: &str = "
 
 /// Queries that show what is odd in SQLite, or was once wrong here.
 pub const BY_HAND: &[&str] = &[
+    // A WITH about the query around it, read further in.
+    "SELECT a, (WITH x AS (SELECT t.a AS n) SELECT (SELECT n FROM x)) FROM t",
+    "SELECT a, (WITH x AS (SELECT t.a AS n) SELECT (SELECT (SELECT n + 1 FROM x) FROM x)) FROM t",
+    "SELECT a, (WITH x AS (SELECT t.a AS n) SELECT sum((SELECT n FROM x)) FROM u) FROM t",
+    "SELECT a, (WITH x AS (SELECT t.a AS n) SELECT max(u.a + (SELECT n FROM x)) FROM u) FROM t",
+    "SELECT a, (WITH x AS (SELECT t.a AS n), y AS (SELECT (SELECT n FROM x) AS m) SELECT (SELECT m FROM y)) FROM t",
+    "SELECT a, (WITH x AS (SELECT t.a AS n) SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM x WHERE n = u.a)) FROM t",
+    "SELECT a, (WITH RECURSIVE x(n) AS (SELECT t.a UNION ALL SELECT n + 1 FROM x WHERE n < t.a + 3) SELECT (SELECT max(n) FROM x)) FROM t",
+    "SELECT a FROM t WHERE (WITH x AS (SELECT t.a AS n) SELECT 1 IN (SELECT n FROM x))",
+    // Aggregates of the query around.
+    "SELECT a, (SELECT count(*) FROM u WHERE u.a = max(t.a)) FROM t GROUP BY a",
+    "SELECT a, (SELECT sum(u.a) FROM u WHERE u.a <= count(t.b)) FROM t GROUP BY a",
+    "SELECT (SELECT count(*) FROM u WHERE max(u.a) > 1) FROM t",
+    "SELECT a FROM t WHERE max(a) > 1",
+    "SELECT max(max(a)) FROM t",
+    "SELECT count(*) FROM t UNION SELECT 1 ORDER BY count(*)",
+    "SELECT max(a) FROM t UNION SELECT 1 ORDER BY max(a) DESC",
+    "SELECT max(a), max(a), min(a) + max(a) FROM t HAVING max(a) > 0 ORDER BY max(a)",
+    // Many rows of VALUES.
+    "VALUES (1), ('a'), (a)",
+    "VALUES (1, 2), (3, count(*)), (4, 5)",
+    "VALUES (count(*)), (max(1)), (3)",
+    "VALUES (count(*)), (4), (max(1))",
+    "VALUES (count(*)), (4), (5), (6)",
+    "SELECT * FROM (VALUES (count(*)), (4), (5))",
+    "SELECT * FROM (VALUES (count(*)), (4), (5)) JOIN t",
+    "VALUES (count(*)), (a)",
+    "VALUES (count(*)), (abs(2)), (5)",
+    "VALUES (1+count(*)), (2)",
+    "SELECT 1 UNION ALL VALUES (count(*)), (2), (3)",
+    "SELECT 1 UNION ALL VALUES (count(*)), (2)",
+    "VALUES (count(*)), (2) UNION ALL SELECT 1",
+    "VALUES (count(*)), (2) UNION SELECT 1",
+    "SELECT 5 IN (VALUES (count(*)), (2))",
+    "VALUES (1), (abs(-2)), ((SELECT max(a) FROM t)), (NULL)",
+    "SELECT * FROM (VALUES (1), (2) UNION SELECT 7 ORDER BY 1)",
+    "SELECT column1 FROM (VALUES (1), (CAST(2 AS TEXT)), (3)) WHERE column1 = 2",
+    "SELECT a, (SELECT group_concat(column1) FROM (VALUES (1), (t.a), (3))) FROM t",
+    "VALUES (1), (column1)",
+    // The same for a rowid from both sides.
+    "SELECT * FROM v WHERE a = (SELECT 1)",
     // Joins, and the names in them.
     "SELECT * FROM t JOIN u USING (a)",
     "SELECT * FROM t LEFT JOIN u USING (a)",

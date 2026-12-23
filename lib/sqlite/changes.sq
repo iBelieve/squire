@@ -645,6 +645,22 @@ test "a key that has a column twice" {
     ])?
 }
 
+test "a table that goes while a query is read" {
+    let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    for sql in ["CREATE TABLE b(x)", "INSERT INTO b VALUES (1)", "CREATE TABLE t(a)", "INSERT INTO t VALUES (1), (2)"] {
+        let _ = db.execute(sql)?
+    }
+    let later = db.query("SELECT 1 UNION ALL SELECT x FROM b")?
+    let inside = db.query("SELECT (SELECT x FROM b WHERE v.column1 > 0) FROM (VALUES (1), (2)) AS v")?
+    assert(later.next()? is Some(_), "the first row")
+    assert(inside.next()? is Some(_), "the first row")
+    for sql in ["DROP TABLE b", "CREATE TABLE c(y)", "INSERT INTO c VALUES ('of another table')"] {
+        let _ = db.execute(sql)?
+    }
+    assert(later.next() is Err(_), "the table is gone")
+    assert(inside.next() is Err(_), "the table is gone")
+}
+
 test "queries in statements that change a table" {
     check([
         ("CREATE TABLE t(a, b)", "0"),

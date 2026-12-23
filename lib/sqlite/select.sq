@@ -107,13 +107,6 @@ pub fn Select.whole_table(self) -> Option<Str> {
     }
 }
 
-/// Whether what comes after it can be taken for a part of its FROM.
-pub fn Select.is_open(self) -> Bool {
-    let core = self.parts[self.parts.len() - 1].1
-    let ended = core.filter is Some(_) || core.group.len() > 0 || core.having is Some(_) || self.order.len() > 0 || self.limit is Some(_)
-    core.from.len() > 0 && !ended
-}
-
 /// The tables of a WITH, if one comes next.
 pub fn Parser.with(self) -> Result<List<Common>, Str> {
     var all: List<Common> = []

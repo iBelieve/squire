@@ -194,12 +194,7 @@ fn Parser.insert(self, conflict: Option<Conflict>) -> Result<Insert, Str> {
         } else {
             self.at = start
             self.parameters = parameters
-            let select = self.select()?
-            // SQLite takes this for a join.
-            if select.is_open() && self.peek() == .Word("ON") {
-                return self.wrong()
-            }
-            .Select(select)
+            .Select(self.select()?)
         }
     }
     var upserts: List<Upsert> = []

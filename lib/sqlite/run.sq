@@ -16,10 +16,12 @@ pub class Run<F: File> {
     pages: Pages<F>,
     /// The memory left for the rows that have to be kept.
     room: Room,
+    /// What `pages` had for this when it began.
+    shape: Int,
 }
 
 pub fn Run<F>.new(pages: Pages<F>) -> Run<F> {
-    Run { pages: pages, room: Room() }
+    Run { pages: pages, room: Room(), shape: pages.shape }
 }
 
 /// What is around the expressions of a query in the one with the row `outer`.
@@ -370,7 +372,7 @@ let NO_LIMIT = 1_000_000
 fn Lines<F>.sort(self, terms: List<Term>, needed: Int) -> Result<List<Entry>, Str> {
     let order = terms.iter().map(fn(term) { term.how }).to_list()
     let room = self.room
-    let all = room.left
+    var held = 0
     var entries = []
     while let Some((row, values)) = self.next()? {
         var keys = []
@@ -380,15 +382,17 @@ fn Lines<F>.sort(self, terms: List<Term>, needed: Int) -> Result<List<Entry>, St
         let size = size_of(values) + size_of(keys)
         // Leave out those that a limit does, if there are many or they are
         // big. Unless that makes much room, it would be too often.
-        if entries.len() > needed && (entries.len() >= needed * 2 + 1000 || size > room.left) {
+        let is_full = size > room.left
+        if entries.len() > needed && (entries.len() >= needed * 2 + 1000 || is_full) {
             entries = sorted(entries, order)[0..needed]
             let kept = entries.iter().map(fn(entry) { entry.size }).sum()
-            room.give_back(all - room.left - kept)
-            if kept > all / 2 {
-                room.take(all)?
+            if !is_full || kept < held / 2 {
+                room.give_back(held - kept)
+                held = kept
             }
         }
         room.take(size)?
+        held += size
         entries.push(Entry { row: values, keys: keys, size: size })
     }
     Ok(sorted(entries, order))

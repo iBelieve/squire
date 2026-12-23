@@ -43,6 +43,21 @@ pub const BY_HAND: &[&[&str]] = &[
         "CREATE TABLE d(a DEFAULT (SELECT 1))",
         "INSERT INTO d DEFAULT VALUES",
     ],
+    // An upsert after a join, and after VALUES in a query.
+    &[
+        "CREATE TABLE t(a UNIQUE, b)",
+        "CREATE TABLE u(a, b)",
+        "INSERT INTO u VALUES (1, 2), (3, 4)",
+        "INSERT INTO t SELECT u.a, u.b FROM u JOIN u AS x ON u.a = x.a ON CONFLICT DO NOTHING",
+        "INSERT INTO t SELECT u.a, u.b FROM u JOIN u AS x USING (a) ON CONFLICT DO UPDATE SET b = b + 1",
+        "INSERT INTO t VALUES (1, 2) UNION ALL VALUES (5, 6) ON CONFLICT DO NOTHING",
+        "INSERT INTO t SELECT * FROM u ON CONFLICT DO NOTHING",
+        "INSERT INTO t SELECT u.a, u.b FROM u CROSS JOIN u AS x ON CONFLICT DO NOTHING",
+        "SELECT * FROM t",
+        "UPDATE t SET b = (WITH x AS (SELECT t.a AS n) SELECT (SELECT n FROM x) + 1)",
+        "DELETE FROM t WHERE (WITH x AS (SELECT t.a AS n) SELECT (SELECT n FROM x)) = 3",
+        "SELECT * FROM t",
+    ],
     // A table that is called as the row that could not be added.
     &[
         "CREATE TABLE excluded(a INTEGER PRIMARY KEY, c)",

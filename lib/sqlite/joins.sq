@@ -111,6 +111,12 @@ test "joins in parentheses, with a name and without, part 1" {
             "1, 'x', 'X', 1, 'one'; 2, 'Y', 'Q', 7, 2; 2, 'Y', 'q', 7, 2; 2, 'y', 'Q', 7, 2; 2, 'y', 'q', 7, 2; '2', 'q', 'Q', 7, 2; '2', 'q', 'q', 7, 2",
         ),
         ("SELECT * FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: ambiguous column name: a"),
+        ("SELECT a, (WITH x AS (SELECT t.a AS n) SELECT (SELECT n FROM x)) FROM t WHERE a < 3", "1, 1; 2, 2; 2, 2; 2.5, 2.5"),
+        ("SELECT (SELECT count(*) FROM u WHERE u.a = max(t.a)) FROM t WHERE a < 3 GROUP BY a", "1; 2; 0"),
+        ("SELECT count(*) FROM t UNION SELECT 1 ORDER BY count(*)", "1; 7"),
+        ("SELECT * FROM (VALUES (1), (abs(-2)), ('x')) WHERE column1 <> 1", "2; 'x'"),
+        ("SELECT * FROM (VALUES (1), (count(*)))", "error: misuse of aggregate: count()"),
+        ("SELECT * FROM (VALUES (count(*)), (1))", "error: misuse of aggregate in VALUES"),
         ("SELECT x.a FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: no such column: x.a"),
         ("SELECT x.b FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: no such column: x.b"),
     ])?
