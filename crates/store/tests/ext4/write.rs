@@ -2,7 +2,7 @@
 //! reader has to find all of it, and a crash at any moment has to leave all
 //! changes of a commit, or none.
 
-use crate::common::{Judges, bytes, judges, sum};
+use crate::common::{Judges, bytes, judges, sum, write_sparse};
 use crate::machine::crashes;
 use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
@@ -581,6 +581,14 @@ impl Judges {
         Arc::new(fs::read(path).unwrap())
     }
 
+    /// `disk` as `e2fsck` repairs it.
+    pub fn repaired(&self, disk: &[u8]) -> Arc<Vec<u8>> {
+        let path = self.dir.join("repaired.img");
+        write_sparse(&path, disk);
+        tool(Command::new(&self.e2fsck).arg("-fy").arg(&path), &[0, 1]);
+        Arc::new(fs::read(&path).unwrap())
+    }
+
     /// What `check` checked, after its recovery.
     pub fn checked(&self) -> Arc<Vec<u8>> {
         Arc::new(fs::read(self.dir.join("check.img")).unwrap())
@@ -920,6 +928,80 @@ fn it_fills_a_disk_and_frees_it() {
             assert_eq!(walk(&machine.data, what), Vec::<String>::new(), "{what}");
         }
         assert_eq!(sizes[0], sizes[1], "{what}: some blocks were lost");
+    });
+}
+
+/// Files that were being cut when the power failed get no longer than they
+/// should be. (Linux does that too quickly to catch it, so `debugfs` makes
+/// these.)
+#[test]
+fn it_goes_on_to_cut_files() {
+    let kinds = kinds();
+    in_threads("ext4-cut", kinds.len(), |i, judges| {
+        let what = kinds[i].name;
+        let mut machine = Machine::on(&judges.empty(&kinds[i].args, 64));
+        let changes = [
+            "change",
+            "time|1800000000",
+            "file|/a",
+            "write|/a|0|300000|1",
+            "file|/b",
+            "scatter|/b|600|8192",
+            "file|/c",
+            "write|/c|0|10|2",
+            "commit",
+        ];
+        assert_eq!(run(&mut machine, &changes, what), Ok(()), "{what}");
+        let path = judges.dir.join("cut.img");
+        fs::write(&path, &*machine.data).unwrap();
+        let number = |name: &str| {
+            let said = judges.debugfs(&path, &format!("stat {name}"));
+            let words: Vec<&str> = said.split_whitespace().collect();
+            assert_eq!(words[0], "Inode:", "{said}");
+            words[1].to_string()
+        };
+        // Each has the next one where it would have the time of its removal.
+        let (a, b, c) = (number("/a"), number("/b"), number("/c"));
+        for command in [
+            "set_inode_field /a size 5000".to_string(),
+            format!("set_inode_field /a dtime @{b}"),
+            "set_inode_field /b size 2000000".into(),
+            format!("set_inode_field /b dtime @{c}"),
+            format!("set_super_value last_orphan {a}"),
+        ] {
+            judges.debugfs(&path, &command);
+        }
+        let disk = Arc::new(fs::read(&path).unwrap());
+        let mut machine = Machine::on(&disk);
+        assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+        judges.check(&machine.data, false, what);
+        let mut b = vec![0; 2_000_000];
+        for at in (0..600).map(|i| i * 8192).filter(|&at| at < 2_000_000) {
+            b[at] = b'!';
+        }
+        let line = |name: &str, data: &[u8]| {
+            format!(
+                "/{name} File 420 0:0 1 1800000000 {} {:016x}",
+                data.len(),
+                sum(data)
+            )
+        };
+        let wanted = [
+            line("a", &bytes(300_000, 1)[..5000]),
+            line("b", &b),
+            line("c", &bytes(10, 2)),
+        ];
+        same(&walk(&machine.data, what), &wanted, what);
+        same(&walk(&judges.repaired(&disk), what), &wanted, what);
+        // What was past the end does not come back.
+        let grow = ["change", "truncate|/a|300000", "commit"];
+        assert_eq!(run(&mut machine, &grow, what), Ok(()), "{what}");
+        let mut a = bytes(300_000, 1);
+        a[5000..].fill(0);
+        assert!(
+            walk(&machine.data, what)[0].ends_with(&format!(" 300000 {:016x}", sum(&a))),
+            "{what}"
+        );
     });
 }
 

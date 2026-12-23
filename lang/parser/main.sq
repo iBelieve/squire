@@ -1,23 +1,18 @@
 // The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq) and packages (package.sq). The rest (lang/src) calls it as a component:
-// see lang/src/front.rs, and tools/seed.sh for how it is compiled when there
-// is no compiler yet.
-use @/checking/Refusal as Refused
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq).
+// The rest (lang/src) calls it as a component: see lang/src/front.rs, and
+// tools/seed.sh for how it is compiled when there is no compiler yet.
 use @/checking/Session
-use @/checking/World as KnownWorld
-use @/fakes/Import as KnownImport
-use @/fakes/ImportParam as KnownParam
 use @/lexer/lex as lex_source
-use @/lexer/SyntaxError as Misread
-use @/package/Library as KnownLibrary
-use @/package/Package as KnownPackage
-use @/package/Problem as Wrong
-use @/package/Source as KnownFile
-use @/package/Sources as KnownSources
 use @/package/{code_only, parsed}
 use @/wire/Writer
 
 provide Syntax {
+    use @/checking/{Refusal, World}
+    use @/fakes/{Import, ImportParam}
+    use @/lexer/{Pos, SyntaxError}
+    use @/package/{Library, Package, Problem, Source, Sources}
+
     /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
     ///
     /// It is not types of its own because a compiler reads the parser's
@@ -32,21 +27,10 @@ provide Syntax {
         floats: List<Float>,
     }
 
-    /// Why source text is not a program, and where: a line and a column (in
-    /// characters), from 1.
-    record SyntaxError {
-        line: U32,
-        col: U32,
-        message: Str,
-        /// Whether the source just stopped too soon: more lines could finish
-        /// it.
-        incomplete: Bool,
-    }
-
     /// The tokens of `source`, whose first line is number `line`.
     fn lex(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
         let writer = Writer.new()
-        writer.tokens(lex_source(source, line).map_err(sent)?)
+        writer.tokens(lex_source(source, line)?)
         Ok(finished(writer))
     }
 
@@ -54,45 +38,14 @@ provide Syntax {
     /// whose first line is number `line`.
     fn parse(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
         let writer = Writer.new()
-        writer.stmts(code_only(source, line).map_err(sent)?)
+        writer.stmts(code_only(source, line)?)
         Ok(finished(writer))
     }
 
-    /// A file, or the files of a package and of the libraries it uses.
-    record Sources {
-        /// The root first.
-        files: List<Source>,
-        /// The program's own package first; none for a file on its own.
-        packages: List<Package>,
-        /// Whether the program's own package is a library.
-        library: Bool,
-    }
-
-    record Source {
-        /// Where it is, as the person knows it.
-        path: Str,
-        /// Which of the packages it is in.
-        package: U32,
-        /// Its path in the module tree, `commands/ls`; empty for the root.
-        module: Str,
-        /// The number of its first line in the whole program.
-        line: U32,
-        text: Str,
-    }
-
-    record Package { name: Str, libraries: List<Library> }
-
-    /// What a package calls a library, and which of the packages it is.
-    record Library { name: Str, package: U32 }
-
-    /// What is wrong with a program, and where: with its syntax, or what its
-    /// files ask of each other.
-    record Problem { line: U32, col: U32, message: Str, is_syntax: Bool }
-
     /// What a program is, apart from its code.
     fn outline(sources: Sources) -> Result<Encoded, Problem> {
-        let program = parsed(known(sources)).map_err(told)?
-        let (kind, uses) = program.kind().map_err(told)?
+        let program = parsed(sources)?
+        let (kind, uses) = program.kind()?
         let writer = Writer.new()
         writer.outline(program, kind, uses)
         Ok(finished(writer))
@@ -102,52 +55,10 @@ provide Syntax {
     /// tests, with its fakes, or without them. `world` names what its imports
     /// define, once that is known.
     fn program(sources: Sources, world: List<Str>, tests: Bool) -> Result<Encoded, List<Problem>> {
-        let all = fn(problems: List<Wrong>) { problems.iter().map(told).to_list() }
-        let files = parsed(known(sources)).map_err(fn(e) { all([e]) })?
+        let files = parsed(sources).map_err(fn(e) { [e] })?
         let writer = Writer.new()
-        writer.program(files.program(Set.from(world.iter()), tests).map_err(all)?)
+        writer.program(files.program(Set.from(world.iter()), tests)?)
         Ok(finished(writer))
-    }
-
-    /// Why code does not check.
-    record Refusal {
-        problems: List<Problem>,
-        /// Where it calls `todo()`, which marks code not written yet.
-        todos: List<Place>,
-        /// Whether the source just stopped too soon: more lines could finish it.
-        incomplete: Bool,
-    }
-
-    record Place { line: U32, col: U32 }
-
-    /// What a file that is a component imports.
-    record World {
-        /// The code made for its imports, if that is checked with the file's: they use
-        /// each other's types. And the number of its first line.
-        preamble: Str,
-        line: U32,
-        /// Whether each import waits.
-        waits: List<Bool>,
-        /// The functions of interfaces that may be missing.
-        optional: List<OptionalImport>,
-        imports: List<Import>,
-    }
-
-    /// A function of an interface that may be missing, and whether that has to be there
-    /// to call it, or to be missing.
-    record OptionalImport { name: Str, interface_name: Str, when_there: Bool }
-
-    /// A function that a world imports, as calls of it go.
-    record Import { name: Str, params: List<ImportParam>, is_async: Bool }
-
-    record ImportParam {
-        name: Str,
-        /// Whether a call has to name it.
-        is_named: Bool,
-        /// What it is if a call leaves it out, if one can: a constant, as code.
-        default: Option<Str>,
-        /// Whether a call can swap it with those beside it.
-        is_symmetric: Bool,
     }
 
     /// Checks one input after another, each with what those before it define: the
@@ -159,20 +70,18 @@ provide Syntax {
     /// Parse and check code that is no file, whose first line is number `line`. If it is
     /// the code made for a world's imports, `waits` says whether each of them waits.
     fn Checker.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> Result<Encoded, Refusal> {
-        Ok(finished(self.session.code(source, line, waits).map_err(refused)?))
+        Ok(finished(self.session.code(source, line, waits)?))
     }
 
     /// Read a program's files, to check them next. Gives what `program` does after its
     /// code. `reader` is lang/src/sqd.sq.
     fn Checker.read(self, sources: Sources, world: List<Str>, tests: Bool, reader: Str) -> Result<Encoded, List<Problem>> {
-        let read = self.session.read(known(sources), Set.from(world.iter()), tests, reader)
-        Ok(finished(read.map_err(fn(all) { all.iter().map(told).to_list() })?))
+        Ok(finished(self.session.read(sources, Set.from(world.iter()), tests, reader)?))
     }
 
     /// Check them, for all that is wrong with them or only the first thing found.
     fn Checker.files(self, world: Option<World>, wants_all: Bool) -> Result<Encoded, Refusal> {
-        let of = match world { Some(given) => Some(known_world(given)), None => None }
-        Ok(finished(self.session.files(of, wants_all).map_err(refused)?))
+        Ok(finished(self.session.files(world, wants_all)?))
     }
 
     /// Another that knows what this one does: what each is given from then on, only that
@@ -183,51 +92,7 @@ provide Syntax {
     fn Checker.undo(self) { self.session.undo() }
 
     /// The type of the expression `source`, without running it.
-    fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source).map_err(told) }
-}
-
-fn known_world(world: World) -> KnownWorld {
-    KnownWorld {
-        preamble: world.preamble,
-        line: world.line,
-        waits: world.waits,
-        optional: world.optional.iter().map(fn(one) { (one.name, one.interface_name, one.when_there) }).to_list(),
-        imports: world.imports.iter().map(fn(f) {
-            let params = f.params.iter().map(fn(p) {
-                KnownParam { name: p.name, is_named: p.is_named, default: p.default, is_symmetric: p.is_symmetric }
-            }).to_list()
-            KnownImport { name: f.name, params, is_async: f.is_async }
-        }).to_list(),
-    }
-}
-
-fn refused(e: Refused) -> Refusal {
-    Refusal {
-        problems: e.problems.iter().map(told).to_list(),
-        todos: e.todos.iter().map(fn(at) { Place { line: at.line, col: at.col } }).to_list(),
-        incomplete: e.incomplete,
-    }
-}
-
-fn known(sources: Sources) -> KnownSources {
-    KnownSources {
-        files: sources.files.iter().map(fn(f) {
-            KnownFile { path: f.path, package: int(f.package), module: f.module, line: f.line, text: f.text }
-        }).to_list(),
-        packages: sources.packages.iter().map(fn(p) {
-            let libraries = p.libraries.iter().map(fn(l) { KnownLibrary { name: l.name, package: int(l.package) } }).to_list()
-            KnownPackage { name: p.name, libraries }
-        }).to_list(),
-        library: sources.library,
-    }
-}
-
-fn told(e: Wrong) -> Problem {
-    Problem { line: e.at.line, col: e.at.col, message: e.message, is_syntax: e.is_syntax }
-}
-
-fn sent(e: Misread) -> SyntaxError {
-    SyntaxError { line: e.at.line, col: e.at.col, message: e.message, incomplete: e.incomplete }
+    fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
 }
 
 fn finished(writer: Writer) -> Encoded {
@@ -250,11 +115,11 @@ test "tokens and trees are sent as numbers" {
 test "what is wrong is sent with its place" {
     assert_eq(
         Syntax.lex("\"a", 1),
-        Err(SyntaxError { line: 1, col: 1, message: "this string has no closing quote", incomplete: false }),
+        Err(SyntaxError { at: Pos { line: 1, col: 1 }, message: "this string has no closing quote", incomplete: false }),
     )
     assert_eq(
         Syntax.parse("(", 7),
-        Err(SyntaxError { line: 7, col: 2, message: "expected an expression, found the end of the input", incomplete: true }),
+        Err(SyntaxError { at: Pos { line: 7, col: 2 }, message: "expected an expression, found the end of the input", incomplete: true }),
     )
 }
 
@@ -269,7 +134,7 @@ test "a program is sent as what it is, and then as its code" {
     let wrong = Sources { files: [Source { text: "use a:b/C\nuse @/x/y\n", ..file }], packages: [], library: false }
     match Syntax.outline(wrong) {
         Ok(_) => assert(false, "it is in no package"),
-        Err(e) => assert_eq((e.line, e.is_syntax), (2, false)),
+        Err(e) => assert_eq((e.at.line, e.is_syntax), (2, false)),
     }
 }
 
@@ -281,7 +146,7 @@ fn begun() -> Result<Checker, Str> {
     Ok(checker)
 }
 
-fn why(e: Refusal) -> Str { e.problems.iter().map(fn(p) { "{p.line}:{p.col}: {p.message}" }).to_list().join("; ") }
+fn why(e: Refusal) -> Str { e.problems.iter().map(fn(p) { "{p.at.line}:{p.at.col}: {p.message}" }).to_list().join("; ") }
 
 test "checked code is sent with what the checker found out" {
     let checker = begun()?
@@ -324,7 +189,7 @@ test "a program is read, and then checked with its world" {
         preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ await __host(0, 0, n) }}",
         line: 100,
         waits: [true],
-        optional: [OptionalImport { name: "C.g", interface_name: "C", when_there: true }],
+        optional: [("C.g", "C", true)],
         imports: [Import { name: "C.f", params: [param], is_async: true }],
     }
     let checked = checker.files(Some(world), true).map_err(why)?

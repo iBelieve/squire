@@ -393,8 +393,8 @@ macro_rules! from_wire {
             match given {
                 Ok(given) => Ok(encoded(given)),
                 Err(e) => Err(crate::lexer::SyntaxError {
-                    line: e.line,
-                    col: e.col,
+                    line: e.at.line,
+                    col: e.at.col,
                     message: e.message,
                     incomplete: e.incomplete,
                 }),
@@ -407,7 +407,7 @@ macro_rules! from_wire {
 
         fn problem(e: $wire::Problem) -> super::Problem {
             super::Problem {
-                pos: crate::lexer::Pos::new(e.line, e.col),
+                pos: crate::lexer::Pos::new(e.at.line, e.at.col),
                 message: e.message,
                 is_syntax: e.is_syntax,
             }
@@ -434,13 +434,7 @@ macro_rules! from_wire {
                 preamble: world.preamble.clone(),
                 line: world.line,
                 waits: world.waits.clone(),
-                optional: (world.optional.iter())
-                    .map(|(name, interface, there)| $wire::OptionalImport {
-                        name: name.clone(),
-                        interface_name: interface.clone(),
-                        when_there: *there,
-                    })
-                    .collect(),
+                optional: world.optional.clone(),
                 imports: (world.imports.iter())
                     .map(|f| $wire::Import {
                         name: f.name.clone(),
@@ -452,7 +446,7 @@ macro_rules! from_wire {
         }
 
         fn to_wire(sources: &super::Sources) -> $wire::Sources {
-            let number = |n: usize| u32::try_from(n).expect("far fewer packages than that");
+            let number = |n: usize| i64::try_from(n).expect("far fewer packages than that");
             $wire::Sources {
                 files: (sources.files.iter())
                     .map(|file| $wire::Source {
