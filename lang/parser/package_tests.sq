@@ -1,0 +1,280 @@
+// Tests of packages: what the names in their files mean (names.sq), and what
+// their files cannot ask of each other (package.sq). The files here are only
+// parsed, so their types need not fit.
+use @/package/{Kind, Package, Parsed, Problem, Program, Source, Sources, Library, code_only, parsed}
+use @/tree/Doc
+use @/wire/Writer
+
+/// The package `test:p` and its library `lib:x`, which it calls x, with these
+/// files: each the package it is in, its module and its text. The root is
+/// first, and each file's lines start at the next hundred.
+fn package_of(files: List<(Int, Str, Str)>, library: Bool = false) -> Result<Parsed, Problem> {
+    var line = u32(1)
+    var sources: List<Source> = []
+    for (package, module, text) in files {
+        sources.push(Source { path: if module == "" { "main.sq" } else { "{module}.sq" }, package, module, line, text })
+        line += 100
+    }
+    let packages = [
+        Package { name: "test:p", libraries: [Library { name: "x", package: 1 }] },
+        Package { name: "lib:x", libraries: [] },
+    ]
+    parsed(Sources { files: sources, packages, library })
+}
+
+/// A file in no package.
+fn alone(text: Str) -> Result<Parsed, Problem> {
+    parsed(Sources { files: [Source { path: "a.sq", package: 0, module: "", line: 1, text }], packages: [], library: false })
+}
+
+fn shown(e: Problem) -> Str { "{e.at.line}:{e.at.col}: {e.message}" }
+
+/// The program these files are, whose world has the type Conn; or what is
+/// wrong.
+fn program_of(files: List<(Int, Str, Str)>, library: Bool = false, tests: Bool = false) -> Result<Program, Str> {
+    package_of(files, library).map_err(shown)?.program(Set.from(["Conn"].iter()), tests).map_err(fn(all) { all.iter().map(shown).to_list().join("\n") })
+}
+
+/// What each statement of a program defines, in order, by its whole name.
+fn defined(program: Program) -> List<Str> {
+    program.stmts.iter().map(fn(one) { one.stmt.kind.defines().unwrap_or("-") }).to_list()
+}
+
+/// What these files have wrong, but for what is right.
+fn wrong_with(files: List<(Int, Str, Str)>, library: Bool = false, tests: Bool = false) -> Str {
+    match program_of(files, library, tests) { Ok(_) => "nothing", Err(why) => why }
+}
+
+/// What is wrong with a file in no package, or with what it is.
+fn wrong_alone(text: Str) -> Str {
+    match alone(text) { Ok(one) => match one.kind() { Ok(_) => "nothing", Err(e) => shown(e) }, Err(e) => shown(e) }
+}
+
+/// What a module's own code can name.
+let ITEMS = "let v = 1\nfn f() {{}}\npub record R {{ a: Int }}\npub enum E {{ A, B }}\npub trait T {{}}\n"
+
+/// The names in `code`, a module's after ITEMS, by what each means: one of the
+/// module's starts with m/. Each is there once.
+fn meanings(code: Str) -> Result<Str, Str> {
+    let writer = Writer.new()
+    let stmts = program_of([(0, "", ""), (0, "m", "{ITEMS}{code}")], tests: true)?.stmts
+    writer.stmts(stmts.iter().map(fn(one) { one.stmt }).filter(fn(stmt) { stmt.at.line > 105 }).to_list())
+    let (_, texts, _) = writer.finish()
+    Ok(texts.join(" "))
+}
+
+test "a module's lets come first, and its names say where they are from" {
+    let files = [
+        (0, "", "use @/a/b/{{Url, home}}\nuse x/get\nlet here = home\nfn go(u: Url) {{ get() }}\n"),
+        (0, "a/b", "pub record Url {{ path: Str }}\npub let home = Url {{ path: \"/\" }}\n"),
+        (1, "", "pub use @/c/get\n"),
+        (1, "c", "pub fn get() {{}}\nfn Url.own(self) {{}}\nrecord Url {{}}\n"),
+    ]
+    let program = program_of(files)?
+    assert_eq(defined(program).join(" "), "home Url get - Url here go")
+    let writer = Writer.new()
+    writer.stmts(program.stmts.iter().map(fn(one) { one.stmt }).to_list())
+    let (_, texts, _) = writer.finish()
+    for name in ["a/b/home", "a/b/Url", "lib:x/c/get", "lib:x/c/Url.own", "here", "go"] {
+        assert(texts.contains(name), "{name} is not in {texts}")
+    }
+    assert_eq(program.private.iter().map(fn(p) { (p.name, p.file) }).to_list(), [("lib:x/c/Url.own", 3)])
+}
+
+/// What is wrong with a block that starts with `uses`, in a package whose
+/// module a has these.
+fn wrong_block(uses: Str) -> Str {
+    let a = "pub record R {{ x: Int }}\npub enum E {{ A }}\npub class C {{ x: Int }}\npub fn f() {{}}\nrecord Own {{ x: Int }}\n"
+    wrong_with([(0, "", "provide P {{ {uses}; fn g() -> Int {{ 1 }} }}"), (0, "a", a), (1, "", "pub use @/b/R as S\n"), (1, "b", "pub record R {{ x: Int }}\n")])
+}
+
+test "a type that a block takes is the program's, with its comments" {
+    let files = [
+        (0, "", "provide P {{\n    use @/a/Url\n    use x/Host\n    fn go(u: Url) {{}}\n}}\n"),
+        (0, "a", "/// Where.\npub record Url {{\n    /// From the root.\n    path: Str }}\n/// Not in it.\npub fn Url.home() -> Url {{ Url {{ path: \"/\" }} }}\n/// Nor this.\npub record Other {{ x: Int }}\n"),
+        (0, "b", "record Url {{ port: Int }}\n"),
+        (1, "", "pub enum Host {{ Here, There }}\n"),
+    ]
+    let writer = Writer.new()
+    writer.stmts(program_of(files)?.stmts.iter().map(fn(one) { one.stmt }).to_list())
+    let (_, texts, _) = writer.finish()
+    for name in ["Url", "Url.home", "b/Url", "Host", "a/Other"] {
+        assert(texts.contains(name), "{name} is not in {texts}")
+    }
+    for name in ["a/Url", "a/Url.home", "lib:x/Host"] {
+        assert(!texts.contains(name), "{name} is in {texts}")
+    }
+    let docs = package_of(files).map_err(shown)?.docs()
+    assert_eq(docs, [Doc { of: "Url", text: "Where." }, Doc { of: "Url.path", text: "From the root." }])
+}
+
+test "what a block cannot take" {
+    assert_eq(wrong_block("use @/a/{{R, E}}"), "nothing")
+    for (uses, name) in [("use @/a/C", "C"), ("use @/a/f", "f")] {
+        assert_eq(wrong_block(uses), "1:13: a block takes only records and enums from other files, and {name} is neither: define a class or a resource in the block, and call the rest from its functions")
+    }
+    assert_eq(wrong_block("use x/S"), "1:13: S is another name of R, and a contract's types go by their own")
+    assert_eq(wrong_block("use @/a/Own"), "1:13: Own is private to a.sq: mark it pub there to use it here")
+    assert_eq(wrong_block("use @/a/R; use @/a/R"), "1:24: R is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
+    let files = [(0, "", "provide P {{ use @/a/R; fn g(r: R) {{}} }}"), (0, "a", "pub record R {{}}"), (0, "b", "fn h(r: R) {{}}")]
+    assert_eq(wrong_with(files), "201:1: R is in a.sq, and this file does not use it: add a use line for it at the top of this file")
+}
+
+test "an interface that two files use is one import" {
+    let (kind, uses) = package_of([(0, "", "use a:b/C\n"), (0, "m", "use a:b/{{C, D}}\n")]).map_err(shown)?.kind().map_err(shown)?
+    assert_eq(kind, .Uses)
+    assert_eq(uses.iter().map(fn(u) { u.path(u.names[0]) }).to_list(), ["a:b/C", "a:b/D"])
+}
+
+test "what a program is" {
+    let kind_of = fn(one: Result<Parsed, Problem>) { match one { Ok(program) => match program.kind() { Ok((kind, _)) => Some(kind), Err(_) => None }, Err(_) => None } }
+    let serves = "provide A {{ fn f() {{}} }}"
+    assert_eq(kind_of(alone("let x = 1")), Some(Kind.Program))
+    assert_eq(kind_of(alone("world s:c/w")), Some(Kind.World("s:c/w")))
+    assert_eq(kind_of(alone("use a:b/C")), Some(Kind.Uses))
+    assert_eq(kind_of(alone("package a:b@0.1.0\n{serves}")), Some(Kind.Serves))
+    assert_eq(kind_of(package_of([(0, "", "world s:c/w")])), Some(Kind.World("s:c/w")))
+    assert_eq(kind_of(package_of([(0, "", serves)])), Some(Kind.Serves))
+    assert_eq(kind_of(package_of([(0, "", "")], library: true)), Some(Kind.Program))
+}
+
+test "a program has its fakes only for its tests" {
+    let fake = "fake C {{\n var n = 0\n resource Conn {{ n: Int }}\n record Own {{}}\n fn available() -> Bool {{ true }}\n fn open() -> Conn {{ Conn {{ n }} }}\n}}"
+    let files = [
+        (0, "", "use a:b/C\nuse x/y\nlet a = 1\nfn go() {{ C.open(); y }}\ntest \"t\" {{ go() }}\n{fake}\n"),
+        (1, "", "pub let y = 1\n"),
+    ]
+    let program = program_of(files, tests: true)?
+    let fakes = program.fakes
+    assert_eq((fakes.len(), fakes[0].name, fakes[0].says_available, fakes[0].end), (1, "C", true, 12))
+    assert_eq(fakes[0].fns.iter().map(fn(f) { f.name }).to_list(), ["C.available", "C.open"])
+    assert_eq(fakes[0].types.iter().map(fn(t) { (t.name, t.is_resource) }).to_list(), [("Conn", true)])
+    // A library's lets, then a fake's, then the rest.
+    assert_eq(defined(program).iter().take(3).to_list(), ["y", "n", "a"])
+    let without = program_of(files)?
+    assert_eq((without.fakes.len(), without.has_fakes, defined(without).join(" ")), (0, true, "y a go"))
+}
+
+test "what names in types and definitions mean" {
+    for (code, expected) in [
+        ("pub record S {{ r: R, s: List<S> }}", "m/S r m/R s List"),
+        ("class C {{ r: R, e: fn(R) -> E }}", "m/C r m/R e m/E"),
+        ("resource D {{ p: (R, Int) }}", "m/D p m/R Int"),
+        ("enum K {{ None_, One(R), Two {{ e: E }} }}", "m/K None_ One m/R Two e m/E"),
+        ("record G<U: T> {{ u: U, r: R = f() }}", "m/G U m/T u r m/R m/f"),
+        ("trait W {{ fn w(self, r: R) -> E }}", "m/W m/W.w Self self r m/R m/E"),
+        ("impl T for R {{ fn t(self) -> R {{ self }} }}", "m/T m/R m/R.t self"),
+        ("fn R.g<U: T>(self, r: R, u: U = v) -> U {{ r }}", "m/R.g m/R U m/T self r u m/v"),
+        ("let w: R = f()", "m/w m/R m/f"),
+        ("let (x, R {{ a, .. }}) = f()", "m/x m/R a m/a m/f"),
+        ("let _ = v", "_ m/v"),
+        ("test \"t\" {{ f() }}", "t m/f"),
+    ] {
+        assert_eq(meanings(code), Ok(expected))
+    }
+}
+
+test "what names in code mean" {
+    for (code, expected) in [
+        ("fn g() {{ v; w }}", "m/g m/v w"),
+        ("fn g(v: Int) {{ v; f(v) }}", "m/g v Int m/f"),
+        ("fn g() {{ let v: R = v; v }}", "m/g v m/R m/v"),
+        ("fn g() {{ let (f, R {{ a: v, .. }}) = f(); f(v) }}", "m/g f m/R a v m/f"),
+        ("fn g() {{ let R {{ a, .. }} = v else {{ return v }}; a }}", "m/g m/R a m/v"),
+        ("fn g() {{ a(); fn a() {{ b() }}; fn b() {{ v }} }}", "m/g a b m/v"),
+        ("fn g() {{ var x = 1; x = v; x += f() }}", "m/g x m/v m/f"),
+        ("fn g() {{ yield v; return }}", "m/g m/v"),
+        ("fn g() {{ [v, -v, !v, f()?, f().await, v.v] }}", "m/g m/v m/f await v"),
+        ("fn g() {{ v + f()[v] }}", "m/g m/v m/f"),
+        ("fn g() {{ f(v: v).f(f) }}", "m/g m/f v m/v f"),
+        ("fn g() {{ if v {{ f() }} else {{ v }} }}", "m/g m/v m/f"),
+        ("fn g() {{ while v {{ break; continue }} }}", "m/g m/v"),
+        ("fn g() {{ while let R {{ a: v, .. }} = f() {{ v }} }}", "m/g m/R a v m/f"),
+        ("fn g() {{ for v in v {{ v }}; v }}", "m/g v m/v"),
+        ("fn g() {{ fn(v) {{ v }}; f(fn() {{ v }}) }}", "m/g v m/f m/v"),
+        ("fn g() {{ \"a{{v}}b\" }}", "m/g a m/v b"),
+        ("fn g() {{ R {{ a: v, ..f() }}; E.A; .B; E.B {{ a: v }} }}", "m/g m/R a m/v m/f A m/E E B"),
+        ("fn g() {{ match v {{ E.A(f) => f, E.B | 1 | 'a' | 1..=2 | \"s\" | true => v, (v, _) if v => v, v => v }} }}", "m/g m/v A m/E E f B s v"),
+        ("fn g() {{ ({{ let v = 1; v }}, v) }}", "m/g v m/v"),
+    ] {
+        assert_eq(meanings(code), Ok(expected))
+    }
+}
+
+test "what names in contracts mean" {
+    assert_eq(meanings("fn g(n: Int) -> Int requires n > v ensures result > old(f()) {{ n }}"), Ok("m/g n Int g requires n > v m/v v old(f()) m/f result g ensures result > old(f())"))
+    assert_eq(meanings("fn g() -> R ensures R {{ a: v }} => v > f() {{ v }}"), Ok("m/g m/R result m/v g ensures R {{ a: v }} => v > f() a v m/f"))
+}
+
+test "what a file cannot use" {
+    assert_eq(wrong_with([(0, "", "use @/a/{{hidden, missing}}\nuse @/b/x\nprint(hidden())"), (0, "a", "fn hidden() {{}}\npub fn shown() {{ hidden() }}")]), "1:10: hidden is private to a.sq: mark it pub there to use it here\n1:18: a.sq has no item missing; it offers shown\n2:1: there is no module @/b (a use line gives the whole path from the package's folder, then an item); there is @/a")
+    assert_eq(wrong_with([(0, "", "use @/a/x"), (0, "a", "fn y() {{}}")]), "1:1: a.sq has no item x: nothing in it is pub")
+    assert_eq(wrong_with([(0, "", "use @/a/A"), (0, "a", "pub enum E {{ A }}")]), "1:1: A is a case of E: use E, which brings its cases along, as E.A")
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "use @/a/x\nuse @/main/y")]), "101:1: this file is that module: its names need no use line\n102:1: no file can use main.sq: it is the root, which uses the others, so move what they share to a module")
+    assert_eq(wrong_with([(0, "", "use y/z")]), "1:1: there is no library y; the manifest names x, and the package's own modules start with @/")
+    assert_eq(wrong_with([(0, "", "use a/z"), (0, "a", "pub fn z() {{}}")]), "1:1: there is no library a; the package's own module is @/a, like `use @/a/z`")
+    assert_eq(wrong_with([(0, "", "use x/a/z"), (1, "", "")]), "1:1: x is a library, and only what its lib.sq offers can be used, like `use x/z`")
+    assert_eq(wrong_with([(0, "", "use x/z")]), "1:1: the library x has no lib.sq")
+    assert_eq(wrong_with([(0, "", "use x/z"), (1, "", "use y/z")]), "1:1: main.sq has no item z: nothing in it is pub\n101:1: there is no library y; the manifest names none, and the package's own modules start with @/")
+    assert_eq(wrong_with([(0, "", "use @/a/{{b as c}}\nfn c() {{}}\nc()"), (0, "a", "pub fn b() {{}}")]), "1:10: c is already a name in this file: give this one another, like `use @/a/b as other_c`")
+    assert_eq(wrong_with([(0, "", "use @/a/{{B as C}}\nfn go(c: C) {{}}\nrecord C {{}}"), (0, "a", "pub record B {{}}")]), "1:10: C is already a name in this file: give this one another, like `use @/a/B as OtherC`")
+    assert_eq(wrong_with([(0, "", "use @/a/b"), (0, "a", "pub fn b() {{}}")]), "1:1: the file takes b from @/a but never uses it: take it out of the use line")
+    assert_eq(wrong_with([(0, "", "fn go() {{}}"), (0, "a", "fn b() {{ go() }}")]), "101:10: go is in main.sq, the root, which no other file can use: move it to a module")
+    assert_eq(wrong_with([(0, "", "use a:b/C"), (0, "a", "fn b() {{ C.f() }}")]), "101:10: C is an interface this file does not use, though another one does: add `use a:b/C` at the top of this file")
+    assert_eq(wrong_with([(0, "", "use a:b/C\nuse x/z\nz()"), (1, "", "pub fn z(c: Conn) {{ C.f() }}")]), "101:1: Conn is the program's, not this library's: a library cannot name what its caller imports\n101:21: C is the program's, not this library's: a library cannot name what its caller imports")
+}
+
+test "what a module cannot define" {
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "print(1)")]), "101:1: a module's top level only defines things: nothing in it runs by itself, so put this in a function that main.sq calls")
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "record A {{}}\npub fn f(a: A, b: fn(A) -> A) -> (A, Int) {{ a }}")]), "102:1: f is pub, but A in it is private to this file: mark A pub too")
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "record A {{}}\ntrait T {{}}\npub let x: List<A> = []\npub fn A.g<U: T>(self) {{}}")]), "103:1: x is pub, but A in it is private to this file: mark A pub too\n104:1: A.g is pub, but A in it is private to this file: mark A pub too\n104:1: A.g is pub, but T in it is private to this file: mark T pub too")
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "record A {{}}\npub record B {{ a: A }}\npub enum C {{ D, E(A), F {{ a: A }} }}\npub class G {{ a: A }}\npub trait H {{ fn h(self, a: A) }}")]), "102:1: B is pub, but A in it is private to this file: mark A pub too\n103:1: C is pub, but A in it is private to this file: mark A pub too\n105:1: H.h is pub, but A in it is private to this file: mark A pub too")
+    assert_eq(wrong_with([(0, "", "use x/{{T, R}}\nimpl T for R {{}}\nimpl Show for R {{}}\nimpl T for Int {{}}\nimpl Show for Int {{}}\nrecord Own {{}}\nimpl T for Own {{}}\nfn R.f(self) {{}}\nfn Int.f(self) {{}}"), (1, "", "pub trait T {{}}\npub record R {{}}")]), "2:1: impl lib:x/T for lib:x/R: neither is this package's, so another package could do the same: define a type of your own that holds one\n3:1: impl Show for lib:x/R: neither is this package's, so another package could do the same: define a type of your own that holds one\n4:1: impl lib:x/T for Int: neither is this package's, so another package could do the same: define a type of your own that holds one\n8:1: lib:x/R is not this package's, so it cannot give it methods: write a function that takes one")
+    assert_eq(wrong_with([(0, "", "use x/z\nz()"), (1, "", "pub fn z() {{}}\nfn Int.f(self) {{}}\nimpl Show for Int {{}}")]), "102:1: Int is not this package's, so it cannot give it methods: write a function that takes one\n103:1: impl Show for Int: neither is this package's, so another package could do the same: define a type of your own that holds one")
+}
+
+test "what a package's first lines cannot say" {
+    assert_eq(wrong_with([(0, "", "package a:b@0.1.0")]), "1:1: the package's name is in its manifest, package.sqd: take this line out")
+    assert_eq(wrong_with([(0, "", ""), (0, "a", "world s:c/w")]), "101:1: only a package's main.sq names a world: this file is a part of whatever uses it")
+    assert_eq(wrong_with([(0, "", "world s:c/w\nuse a:b/C")]), "2:1: a file names a world or uses interfaces, not both: the world says what it imports")
+    assert_eq(wrong_with([(0, "", "use @/a/z\nz()"), (0, "a", "use a:b/C\npub fn z() {{ C.f() }}")]), "nothing")
+    assert_eq(wrong_with([(0, "", "world s:c/w"), (0, "a", "use a:b/C\npub fn z() {{ C.f() }}")]), "101:1: main.sq names a world, which says what the package imports: take this line out, and call the interface from main.sq")
+    assert_eq(wrong_with([(0, "", ""), (1, "", "use a:b/C")]), "101:1: a library uses no interfaces of its own: it works with what its caller passes it (a function that reads, say), so using it gives a program no new way out")
+    assert_eq(wrong_with([(0, "", "pub use @/a/z"), (0, "a", "pub fn z() {{}}")]), "1:1: only a library's lib.sq passes on names with pub use: use the module that defines it")
+    assert_eq(wrong_with([(0, "", "world s:c/w\nprovide A {{ fn f() {{}} }}")]), "2:1: a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`")
+    assert_eq(wrong_with([(0, "", "use a:b/C\nfake C {{}}\nfake C {{}}")]), "3:1: the file has two fakes of C: one is on line 2")
+    assert_eq(wrong_with([(0, "", "use a:b/C"), (0, "a", "use a:b/C\nfake C {{}}"), (0, "b", "use a:b/C\nfake C {{}}")]), "202:1: the package has two fakes of C: one is on line 102")
+    assert_eq(wrong_with([(0, "", "use a:b/C"), (1, "", "fake C {{}}")]), "101:1: a fake stands in for an interface the file uses, and this code uses none")
+    assert_eq(wrong_with([(0, "", "fake C {{}}")], library: true), "1:1: a fake stands in for an interface the file uses, and this code uses none")
+    assert_eq(wrong_with([(0, "", "use a:b/C\nuse optional a:b/C")]), "2:1: line 1 says otherwise about whether a:b/C is optional: a package can do without it, or not")
+    assert_eq(wrong_with([(0, "", "use a:b/C@1.0.0\nuse a:b/C@2.0.0")]), "2:1: line 1 uses another version of a:b/C: a package uses one")
+    assert_eq(wrong_with([(0, "", "use a:b/C"), (0, "a", "use a:b/C as D")]), "101:1: line 1 uses a:b/C by another name: a package calls an interface the same in every file")
+}
+
+test "what a file in no package cannot have" {
+    for (text, expected) in [
+        ("use @/a/b", "1:1: a use line names an item of a module only in a package, a folder with a package.sqd, and this file is not in one"),
+        ("provide A {{ fn f() {{}} }}", "1:1: a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"),
+        ("world s:c/w\nprovide A {{ fn f() {{}} }}", "2:1: a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"),
+        ("use a:b/C", "nothing"),
+        ("(", "1:2: expected an expression, found the end of the input"),
+    ] {
+        assert_eq(wrong_alone(text), expected)
+    }
+}
+
+test "what code that is no file cannot have" {
+    for (text, expected) in [
+        ("let x = 1", "nothing"),
+        ("world s:c/w", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("package a:b@0.1.0", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("use a:b/C", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("use @/a/b", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("use a:b/C\nuse @/a/b", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("use @/a/b\nuse a:b/C", "1: a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)"),
+        ("interface A {{ fn f() }}", "1: a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`"),
+        ("fake C {{}}", "1: a fake stands in for an interface the file uses, and this code uses none"),
+    ] {
+        assert_eq(match code_only(text, 1) { Ok(_) => "nothing", Err(e) => "{e.at.line}: {e.message}" }, expected)
+    }
+}

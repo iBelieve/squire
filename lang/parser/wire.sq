@@ -13,7 +13,7 @@
 use @/lexer/{Token, Piece, Pos}
 use @/package/{Faked, Kind, Parsed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
-use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Op, Package, Param, Pattern}
+use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
 /// How many numbers a part of them has: fewer than the most a list holds.
@@ -172,16 +172,7 @@ pub fn Writer.outline(self, program: Parsed, kind: Kind, uses: List<InterfaceUse
         }
     }
     self.interface_uses(uses)
-    self.count(root.contracts.len())
-    for contract in root.contracts {
-        self.contract(contract)
-    }
-    let docs = program.docs()
-    self.count(docs.len())
-    for Doc { of, text } in docs {
-        self.text(of)
-        self.text(text)
-    }
+    self.blocks(root, program.docs())
     self.flag(program.files.iter().any(fn(f) { f.prints }))
     self.count(program.files.len())
     for file in program.files {
@@ -200,13 +191,7 @@ fn Writer.asks(self, file: File) {
             self.text(one.alias.unwrap_or(one.name))
         }
     }
-    self.count(file.mentions.len())
-    for Mention { at, of, name, tested } in file.mentions {
-        self.pos(at)
-        self.text(of)
-        self.text(name)
-        self.flag(tested)
-    }
+    self.mentions(file.mentions)
     // Its fakes' too, though not for others.
     var defined: List<(Str, Bool, Bool)> = []
     for stmt in file.stmts {
@@ -243,9 +228,10 @@ pub fn Writer.program(self, program: Program) {
         self.count(method.file)
     }
     self.count(program.fakes.len())
-    for Faked { name, at, fns, types, says_available } in program.fakes {
+    for Faked { name, at, end, fns, types, says_available } in program.fakes {
         self.text(name)
         self.pos(at)
+        self.put(end)
         self.count(fns.len())
         for one in fns {
             self.named(one)
@@ -259,6 +245,30 @@ pub fn Writer.program(self, program: Program) {
         self.flag(says_available)
     }
     self.flag(program.has_fakes)
+}
+
+/// What the file's `provide` and `interface` blocks are, and the comments on
+/// what they have (`docs`).
+pub fn Writer.blocks(self, file: File, docs: List<Doc>) {
+    self.count(file.contracts.len())
+    for contract in file.contracts {
+        self.contract(contract)
+    }
+    self.count(docs.len())
+    for Doc { of, text } in docs {
+        self.text(of)
+        self.text(text)
+    }
+}
+
+pub fn Writer.mentions(self, mentions: List<Mention>) {
+    self.count(mentions.len())
+    for Mention { at, of, name, tested } in mentions {
+        self.pos(at)
+        self.text(of)
+        self.text(name)
+        self.flag(tested)
+    }
 }
 
 fn Writer.interface_uses(self, uses: List<InterfaceUse>) {
@@ -385,6 +395,13 @@ fn Writer.stmt(self, kind: StmtKind) {
             self.pos(at)
             self.stmts(body)
         }
+        .Contract(contract) => {
+            self.put(14)
+            self.flag(contract.ensures)
+            self.text(contract.title)
+            self.expr(contract.condition)
+            self.values(contract.shown)
+        }
     }
 }
 
@@ -508,7 +525,7 @@ fn Writer.function(self, def: Function) {
     self.names(def.symmetric)
     self.count(def.requires.len())
     for needed in def.requires {
-        self.named(needed)
+        self.needed(needed)
     }
     self.stmts(def.body)
 }
@@ -606,6 +623,11 @@ fn Writer.optional_name(self, name: Option<Named>) {
             self.named(given)
         }
     }
+}
+
+fn Writer.needed(self, given: Needed) {
+    self.pos(given.at)
+    self.name(given.name)
 }
 
 fn Writer.named(self, given: Named) {
@@ -751,6 +773,7 @@ fn Writer.expr(self, expr: Expr) {
                 .IfLet => 1,
                 .IfLetElse => 2,
                 .Is => 3,
+                .Ensures => 4,
             })
             self.expr(subject)
             self.count(arms.len())
@@ -775,7 +798,11 @@ fn Writer.expr(self, expr: Expr) {
         }
         .Available(asked) => {
             self.put(29)
-            self.named(asked)
+            self.needed(asked)
+        }
+        .Body(stmts) => {
+            self.put(30)
+            self.stmts(stmts)
         }
     }
 }

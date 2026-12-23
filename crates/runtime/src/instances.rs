@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(short_name("apps/hello.wasm"), "hello");
         assert_eq!(short_name("a/b/c.wasm"), "c");
         assert_eq!(short_name("pong.wasm"), "pong");
-        assert_eq!(short_name("system/boot.graph"), "boot.graph");
+        assert_eq!(short_name("system/boot.sqd"), "boot.sqd");
     }
 
     #[test]

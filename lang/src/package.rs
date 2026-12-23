@@ -73,7 +73,7 @@ use crate::lexer::Pos;
 use crate::module::{Header, Package};
 use crate::parser::{Asks, Outline, ProgramKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -235,6 +235,30 @@ impl Default for Source {
     }
 }
 
+/// The code of a file of the compiler's own that is added to programs, which
+/// starts at the line `first`. What it defines has names as if it were in a
+/// module `module`: `module/name`.
+pub(crate) fn added(module: &str, text: &str, first: u32) -> Block {
+    let sources = front::Sources {
+        files: vec![front::SourceFile {
+            path: module,
+            package: 0,
+            module,
+            line: first,
+            text,
+        }],
+        packages: vec![front::SourcePackage {
+            name: "",
+            libraries: Vec::new(),
+        }],
+        library: false,
+    };
+    match front::program(&sources, &[], false) {
+        Ok(given) => given.reader("").program(&[text]).block,
+        Err(problems) => panic!("{module}: {problems:?}"),
+    }
+}
+
 impl From<&str> for Source {
     /// A file on its own.
     fn from(text: &str) -> Source {
@@ -296,6 +320,8 @@ pub struct Faked {
     /// The interface, as the program calls it.
     pub name: Rc<str>,
     pub pos: Pos,
+    /// All of it.
+    pub lines: RangeInclusive<u32>,
     /// Its functions (`Egress.connect`), and where they are.
     pub fns: Vec<(Rc<str>, Pos)>,
     /// The types it defines, but for those of its own, which have the names
@@ -496,10 +522,16 @@ impl Source {
         };
         let exports = std::mem::take(&mut outline.exports);
         let header = self.header_of(outline);
+        let mut block = program.block;
+        let package = self.packages.first().map(|p| p.manifest.package.name.as_str());
+        crate::sqd::add(&mut block, package).map_err(|errors| {
+            let placed = |(pos, message)| Diagnostic::new(Kind::Type, pos, message);
+            Wrong(errors.into_iter().map(placed).collect())
+        })?;
         Ok(Read {
             exports: matches!(header, Header::Package(..)).then_some(exports),
             header,
-            block: program.block,
+            block,
             text,
             private: (program.private.into_iter())
                 .map(|(name, file)| (name, lines(file)))
@@ -518,10 +550,13 @@ impl Source {
         block
     }
 
-    /// Whether a line is in the program's own package, not a library's.
+    /// Whether a line is in the program's own package, not a library's, nor
+    /// in what [`crate::sqd`] adds.
     pub fn is_own(&self, line: u32) -> bool {
-        self.line(line)
-            .is_some_and(|(file, _)| self.files[file].package == 0)
+        line < crate::sqd::LINE
+            && self
+                .line(line)
+                .is_some_and(|(file, _)| self.files[file].package == 0)
     }
 
     /// Where a line is, as the person knows it: a file and a line of it.
@@ -1229,6 +1264,18 @@ mod tests {
             one("print(g())", a),
             "p/main.sq:1:7: no function named g; to use a module's, add `use @/a/g`"
         );
+        // Its own type is no interface, though another file's code may use one
+        // with that name.
+        for uses in [
+            "pub fn go() { if available Clock { print(1) } }",
+            "pub fn go() requires available Clock { print(1) }",
+        ] {
+            let found = one(
+                "use @/a/go\ngo()",
+                &format!("record Clock {{ n: Int }}\n{uses}\n"),
+            );
+            assert!(found.contains("a/Clock is not one"), "{found}");
+        }
         // A private method.
         let point = "pub record P { x: Int }\npub fn P.of(x: Int) -> P { P { x: x } }\nfn P.sq(self) -> Int { self.x * self.x }\npub fn P.norm(self) -> Int { self.sq() }\nfn P.zero() -> P { P { x: 0 } }\n";
         assert_eq!(

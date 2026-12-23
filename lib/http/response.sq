@@ -120,8 +120,9 @@ pub fn ResponseReader.has_head(self) -> Bool {
 }
 
 /// The response's status and headers, once `has_head`.
-pub fn ResponseReader.head(self) -> Head {
-    assert(self.has_head(), "the response's headers are not all there yet")
+pub fn ResponseReader.head(self) -> Head
+    requires self.has_head()
+{
     Head { status: self.status, reason: self.reason, headers: list(self.headers) }
 }
 
@@ -225,7 +226,9 @@ fn ResponseReader.read_line(self, line: Str) -> Result<Nil, Str> {
 }
 
 /// Move `n` pending bytes to the body: whether there were any.
-fn ResponseReader.keep(self, n: Int) -> Bool {
+fn ResponseReader.keep(self, n: Int) -> Bool
+    requires n >= 0 && n <= self.waiting()
+{
     // Added in place: a server picks how many parts the body comes in, so
     // a part must not cost a copy of all before it.
     for i in self.at..self.at + n {
@@ -367,7 +370,9 @@ fn parse_hex(text: Str) -> Result<Int, Str> {
     Ok(size)
 }
 
-fn digit(c: Char) -> Int {
+fn digit(c: Char) -> Int
+    requires c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
+{
     if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
 }
 

@@ -1,7 +1,7 @@
 // The pong service, written in Squire: the callee in cross-component calls.
 // It imports nothing, so all it can do is answer calls: `nop`, `echo` and a
 // `Counter` resource. The `ping` app (apps/ping.sq) calls it, through a
-// kernel link or a fused link, as init's graph (system/demos.graph) says.
+// kernel link or a fused link, as init's graph (system/demos.sqd) says.
 //
 // Its package line and `provide Pong` block define the interface, which
 // squire-mkimage generates the WIT of (wit/gen/squire-ping.wit).
@@ -34,6 +34,10 @@ provide Pong {
         self.total = self.total.wrapping_add(n)
         self.total
     }
+}
+
+test "nop does nothing" {
+    Pong.nop()
 }
 
 test "echo returns what it is given" {

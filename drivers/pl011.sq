@@ -91,3 +91,54 @@ fn received() -> Bytes {
     }
     out
 }
+
+// A UART whose line has bytes on it: `arrived` in its FIFO, and `later` once
+// the driver waits for an interrupt.
+fake Device {
+    var arrived: List<U32> = []
+    var later: List<U32> = []
+    var sent: List<U32> = []
+
+    resource Registers {}
+
+    resource Line {}
+
+    fn mmio() -> Registers { Registers {} }
+
+    fn interrupt() -> Line { Line {} }
+
+    fn Registers.read32(self, offset: U32) -> U32 {
+        if offset == FR {
+            return if arrived.len() == 0 { FR_RXFE } else { 0 }
+        }
+        assert_eq(offset, DR)
+        let data = arrived[0]
+        arrived = arrived[1..arrived.len()]
+        data
+    }
+
+    fn Registers.write32(self, _offset: U32, _value: U32) {}
+
+    fn Registers.write32_each(self, offset: U32, values: List<U32>) {
+        assert_eq(offset, DR)
+        sent = sent + values
+    }
+
+    fn Line.wait(self) { arrived = replace(later, []) }
+}
+
+test "a read gives what is there, without the bytes that came with an error" {
+    arrived = [u32('a'), u32(0x100) | u32('b'), u32('c')]
+    assert_eq(Port.read()?, bytes("ac"))
+}
+
+test "a read waits for something to be typed" {
+    later = [u32('x')]
+    assert_eq(Port.read()?, bytes("x"))
+}
+
+test "all that is written is sent" {
+    let text = bytes(MAX_EACH) + bytes("end")
+    Port.write(text)?
+    assert_eq(sent, text.iter().map(u32).to_list())
+}

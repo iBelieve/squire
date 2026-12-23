@@ -124,7 +124,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     }
     let prelude = prelude();
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
-    let mut checker = Checker::recording();
+    let mut checker = Checker::default();
     checker
         .check_program(&prelude)
         .map_err(|e| format!("the prelude: {e}"))?;
@@ -134,7 +134,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
     c.m.finish()
@@ -151,14 +151,14 @@ pub fn world_module(
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
     }
-    let mut checker = Checker::recording();
+    let mut checker = Checker::default();
     let checked = crate::module::check_world(desc, &mut checker)?;
     if crate::diag::in_ci()
         && let Some(error) = crate::diag::todo_error(&checker)
     {
         return Err(error);
     }
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);
     // The imports first: the file's top-level code may call them.
@@ -327,7 +327,7 @@ pub(crate) fn test_module(
     tests: &[&Stmt],
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
-    let rec = checker.recorded().expect("recording");
+    let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
     let mut c = Compiler::new(checker, rec, &all);
     c.missing_imports(imports);
