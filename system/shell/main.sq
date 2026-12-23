@@ -4,7 +4,7 @@
 // port's (system/terminal.sq), or the SSH server. Each of those gets an
 // instance of its own. What its `use` lines, and those of its other files,
 // name is what its commands reach, which the build links it to
-// (system/boot.graph). It echoes what is typed, edits the line
+// (system/boot.sqd). It echoes what is typed, edits the line
 // (lib/terminal), and runs the line as a command when Enter is pressed.
 //
 // The commands are in files of their own: storage (files.sq, with the
@@ -442,7 +442,9 @@ fn hours(ns: U64) -> Str {
     "{seconds / 3600}:{two_digits(seconds / 60 % 60)}:{two_digits(seconds % 60)}"
 }
 
-fn two_digits(n: Int) -> Str {
+fn two_digits(n: Int) -> Str
+    requires n >= 0 && n < 100
+{
     if n < 10 { "0{n}" } else { "{n}" }
 }
 

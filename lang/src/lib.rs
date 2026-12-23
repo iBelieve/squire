@@ -81,6 +81,7 @@ pub mod parser;
 pub mod purity;
 pub mod risk;
 pub mod session;
+pub mod sqd;
 pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.
 #[path = "../rt/text.rs"]

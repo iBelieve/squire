@@ -13,7 +13,9 @@ pub record Saved {
     size: Int,
 }
 
-pub fn Saved.of(data: Bytes) -> Saved {
+pub fn Saved.of(data: Bytes) -> Saved
+    ensures is_hash(result.hash)
+{
     Saved { hash: sha256(data).hex(), size: data.len() }
 }
 
