@@ -48,6 +48,14 @@ test "functions have the types they say" {
     assert_eq(names, [("named", false), ("by", true)])
 }
 
+test "methods are for the types that hold others" {
+    let checker = knows("fn List<Option<T>>.values(self) -> List<T> {{ [] }}\nfn List<Option<Int>>.total(self) -> Int {{ 0 }}\nfn List<(K, List<(V, K)>)>.pairs<U>(self, u: U) -> (K, V, U) {{ todo() }}")?
+    assert_eq(checker.type_of("List.values"), "fn<T>(List<Option<T>>) -> List<T>")
+    assert_eq(checker.type_of("List.total"), "fn(List<Option<Int>>) -> Int")
+    assert_eq(checker.type_of("List.pairs"), "fn<K, V, U>(List<(K, List<(V, K)>)>, U) -> (K, V, U)")
+    assert_eq(knows("fn List<(Int, Int)>.flipped(self) -> Int {{ 0 }}")?.type_of("List.flipped"), "fn(List<(Int, Int)>) -> Int")
+}
+
 test "arguments of one type beside each other have names" {
     let checker = knows("fn move(from: Str, to: Str, n: Int) {{}}\nfn both(a: List<fn(Int, U8) -> Int>, b: List<fn(Int, U8) -> Int>) symmetric(a, b) {{}}\nfn pair(a: (Int, Str), b: (Int, U8)) {{}}")?
     let twins = fn(name: Str) { match checker.slots_of(name) { Some(slots) => slots.iter().map(fn(s) { s.twin }).to_list(), None => [] } }

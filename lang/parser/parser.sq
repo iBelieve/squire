@@ -58,6 +58,9 @@
 //          | (NAME | case) "{" {NAME [":" pattern] ","} [".."] "}"
 // range    = [end] ".." [end] | [end] "..=" end;  end = ["-"] INT | CHAR   (of CHARs: only "..=")
 // tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
+// receiver = NAME ["<" held {"," held} ">"]
+// held     = NAME [":" NAME {"+" NAME}] | NAME "<" held {"," held} ">" | "(" held "," held {"," held} ")"
+//                                                    (a NAME that is no type's is a type parameter)
 // method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike] {contract}
 // params   = [param {"," param}];  param = ["own"] NAME [":" type ["=" expr]]
 // alike    = "symmetric" "(" NAME "," NAME {"," NAME} ")"
@@ -1654,22 +1657,27 @@ fn Parser.ty(self) -> Result<Type, SyntaxError> {
         self.expect(.RParen)?
         .Fn { params, ret: self.ret()?, is_sync }
     } else if self.eat(.LParen) {
-        var parts: List<Type> = []
-        let outer = self.open()?
-        while !self.at_close(.RParen) {
-            parts.push(self.ty()?)
-            self.separator(.RParen)?
-        }
-        self.close(outer)
-        if parts.len() < 2 {
-            return Err(self.wrong("a tuple type has two or more parts, like (Int, Str)"))
-        }
-        .Tuple(parts)
+        .Tuple(self.tuple_parts(fn() { self.ty() })?)
     } else {
         .Named { name: Name.of(self.name()?), args: self.type_args()? }
     }
     self.nesting -= 1
     Ok(ty)
+}
+
+/// The types in a tuple's, each read by `part`, after its `(`.
+fn Parser.tuple_parts(self, part: sync fn() -> Result<Type, SyntaxError>) -> Result<List<Type>, SyntaxError> {
+    var parts: List<Type> = []
+    let outer = self.open()?
+    while !self.at_close(.RParen) {
+        parts.push(part()?)
+        self.separator(.RParen)?
+    }
+    self.close(outer)
+    if parts.len() < 2 {
+        return Err(self.wrong("a tuple type has two or more parts, like (Int, Str)"))
+    }
+    Ok(parts)
 }
 
 /// `<A, B>` after a type's name, if there.
@@ -1697,29 +1705,71 @@ fn Parser.type_params(self, before: List<Generic>) -> Result<List<Generic>, Synt
         return Ok(generics)
     }
     while true {
-        let name = self.new_name()?
-        if generics.iter().any(fn(g) { g.name == name }) {
-            return Err(self.error("two type parameters named {name}"))
-        }
-        var traits: List<Name> = []
-        if self.eat(.Colon) {
-            while true {
-                let bound = self.name()?
-                if !traits.iter().any(fn(t) { t.text == bound }) {
-                    traits.push(Name.of(bound))
-                }
-                if !self.eat(.Plus) {
-                    break
-                }
-            }
-        }
-        generics.push(Generic { name, traits })
+        generics.push(self.type_param(self.new_name()?, generics)?)
         if !self.eat(.Comma) {
             break
         }
     }
     self.close_angle()?
     Ok(generics)
+}
+
+/// The type parameter `name`, whose traits are next, after those `before` it.
+fn Parser.type_param(self, name: Str, before: List<Generic>) -> Result<Generic, SyntaxError> {
+    if before.iter().any(fn(g) { g.name == name }) {
+        return Err(self.error("two type parameters named {name}"))
+    }
+    var traits: List<Name> = []
+    if self.eat(.Colon) {
+        while true {
+            let bound = self.name()?
+            if !traits.iter().any(fn(t) { t.text == bound }) {
+                traits.push(Name.of(bound))
+            }
+            if !self.eat(.Plus) {
+                break
+            }
+        }
+    }
+    Ok(Generic { name, traits })
+}
+
+/// The type parameters found so far in a method's type.
+class Params {
+    var found: List<Generic>
+}
+
+/// What the type that a method is for holds, as in `List<T>` or
+/// `Iter<Option<T>>`, if it says. The names in it are type parameters, but for
+/// those that are types: the checker knows which.
+fn Parser.receiver_args(self, params: Params) -> Result<List<Type>, SyntaxError> {
+    var args: List<Type> = []
+    if self.eat(.Lt) {
+        args.push(self.receiver_arg(params)?)
+        while self.eat(.Comma) {
+            args.push(self.receiver_arg(params)?)
+        }
+        self.close_angle()?
+    }
+    Ok(args)
+}
+
+fn Parser.receiver_arg(self, params: Params) -> Result<Type, SyntaxError> {
+    self.nest()?
+    let ty: Type = if self.eat(.LParen) {
+        .Tuple(self.tuple_parts(fn() { self.receiver_arg(params) })?)
+    } else {
+        let name = self.new_name()?
+        let args = self.receiver_args(params)?
+        // One can be there twice, as in `List<(T, T)>`.
+        let is_new = !params.found.iter().any(fn(g) { g.name == name })
+        if args.len() == 0 && (is_new || self.is(.Colon)) {
+            params.found.push(self.type_param(name, params.found)?)
+        }
+        .Named { name: Name.of(name), args }
+    }
+    self.nesting -= 1
+    Ok(ty)
 }
 
 /// The `>` that closes `<...>` in a type. In `List<List<U8>>` the lexer saw a
@@ -1760,10 +1810,17 @@ fn Parser.signature(self) -> Result<Function, SyntaxError> {
     var is_method = false
     if let Some(first) = name {
         is_named = true
-        generics = self.type_params([])?
+        var args: List<Type> = []
+        if is_capital(first) {
+            let params = Params { found: [] }
+            args = self.receiver_args(params)?
+            generics = list(params.found)
+        } else {
+            generics = self.type_params([])?
+        }
         if self.eat(.Dot) {
             is_method = true
-            receiver = Some(.Named { name: Name.of(first), args: generics.iter().map(fn(g) { named_type(g.name) }).to_list() })
+            receiver = Some(.Named { name: Name.of(first), args })
             name = Some("{first}.{self.function_name()?}")
             generics = self.type_params(generics)?
         } else {

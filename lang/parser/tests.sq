@@ -385,6 +385,12 @@ test "what is wrong with a function" {
         ("fn f(a, a) {{}}", "1:10: two parameters named a"),
         ("fn f(self) {{}}", "1:10: self is a method's first parameter: fn Point.norm(self) -> Int"),
         ("fn P.f(a, self) {{}}", "1:15: self is a method's first parameter: fn Point.norm(self) -> Int"),
+        ("fn List<(T, T: Eq)>.f(self) {{}}", "1:14: two type parameters named T"),
+        ("fn List<Option<T>>.f<T>(self) {{}}", "1:23: two type parameters named T"),
+        ("fn List<Option<5>>.f(self) {{}}", "1:16: expected a name, found 5"),
+        ("fn List<Option<T>.f(self) {{}}", "1:18: expected >, found ."),
+        ("fn List<(T)>.f(self) {{}}", "1:12: a tuple type has two or more parts, like (Int, Str)"),
+        ("fn List<fn() -> T>.f(self) {{}}", "1:9: expected a name, found fn"),
         ("fn P.F(self) {{}}", "1:7: function names start with a lowercase letter, like f"),
         ("fn f(x = 5) {{}}", "1:10: give x its type before its default, like x: Int = 0"),
         ("fn f(x: Int = 5, y: Int) {{}}", "1:24: y is required, so it goes before x, which has a default"),
@@ -619,6 +625,8 @@ test "what a program serves and needs" {
         ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Socket Kind File f"),
         ("provide A {{ fn Str.f(self) {{}} }}", "A Str.f Str self"),
         ("provide A {{ fn List<Int>.f(self) {{}} }}", "A List.f List Int self"),
+        ("provide A {{ fn Iter<Option<T>>.f(self) {{}} }}", "A Iter.f Iter Option T self"),
+        ("provide A {{ fn List<(K: Ord, List<(V, K)>)>.f<U>(self) {{}} }}", "A List.f List K V Ord U self"),
         ("interface A {{ resource B }}\ninterface C {{ fn f(b: B) }}", "A B C f C.f b Nil"),
     ], shared: false)
 }

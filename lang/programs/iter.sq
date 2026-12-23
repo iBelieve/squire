@@ -162,6 +162,64 @@ print([Some(1), None, Some(3)].iter().filter(fn(o) { o != None }).count())
 print([(1, "a"), (2, "b")].iter().map(fn(p) { p.1 }).reduce("", fn(a, s) { a + s }))
 print(["x", "yy", "zzz"].iter().map(fn(s) { s.byte_len() }).sum())
 ---
+// flatten keeps the values of Options, and more can go before and after it.
+let some = [Some(1), None, Some(3), None]
+print(some.iter().flatten().to_list(), some.iter().flatten().sum(), some.iter().flatten().count())
+let ages = Map.from([("ann", 31), ("bo", 4)].iter())
+print(["ann", "cy", "bo"].iter().map(fn(name) { ages.get(name) }).flatten().take(5).enumerate().to_list())
+for x in some.rev().flatten() {
+    print(x)
+    if x == 3 {
+        break
+    }
+}
+let none: List<Option<Str>> = [None, None]
+print(none.iter().flatten().to_list().len())
+// It takes one layer off.
+let deep = [Some(Some(1)), Some(None), None]
+print(deep.iter().flatten().to_list(), deep.iter().flatten().flatten().to_list())
+fn slow(n: Int) -> Option<Int> {
+    await yield_now()
+    if n % 2 == 0 { Some(n) } else { None }
+}
+print(await (0..7).iter().map(slow).flatten().to_list())
+---
+// It moves resources out of their Options.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files() -> Iter<Option<File>> {
+    yield Some(File { name: "a" })
+    yield None
+    yield Some(File { name: "b" })
+    yield Some(File { name: "c" })
+}
+for file in files().flatten() {
+    print(file.name)
+    if file.name == "b" {
+        break
+    }
+}
+---
+// Methods for one kind of list or Iter, however deep.
+fn List<(K, List<V>)>.pairs(self) -> List<(K, V)> {
+    var out = []
+    for (key, values) in self {
+        for value in values {
+            out.push((key, value))
+        }
+    }
+    out
+}
+fn Iter<Option<Int>>.total(self) -> Int {
+    await self.flatten().sum()
+}
+fn List<Option<T: Eq>>.holds(self, item: T) -> Bool {
+    self.iter().flatten().any(fn(x) { x == item })
+}
+print([("a", [1, 2]), ("b", []), ("c", [3])].pairs())
+print([Some(1), None, Some(3)].iter().total())
+print([Some("x"), None].holds("x"), [Some("x"), None].holds("y"))
+---
 // A generator's resources end when it ends, also when the loop stops early.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
