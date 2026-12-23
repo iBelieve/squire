@@ -109,7 +109,7 @@ pub fn add(block: &mut Block, package: Option<&str>) -> Result<(), Vec<(Pos, Str
 /// The names `from_sqd` is called on in `block`, its tests too, and where.
 fn calls(block: &Block) -> Vec<(Rc<str>, Pos)> {
     let mut calls = Vec::new();
-    let mut find = |node: Node<'_>| {
+    let mut find = |node: Node<'_>, _: Pos| {
         if let Node::Expr(Expr::Method(base, method, ..)) = node
             && &**method == FROM_SQD
             && let Expr::Var(name) = &base.node
@@ -644,6 +644,9 @@ mod tests {
     fn passes(code: &str) {
         let suite = Suite::of_program(&Source::from(code)).unwrap_or_else(|e| panic!("{code}: {e}"));
         assert_eq!(suite.interpret(0).failure, None, "{code}");
+        // What is added is not the program's to test.
+        let scored = suite.risks();
+        assert!(scored.iter().all(|risk| risk.pos.line < super::LINE), "{code}");
     }
 
     #[test]

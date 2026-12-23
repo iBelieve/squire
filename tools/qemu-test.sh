@@ -310,13 +310,13 @@ shell_typist() {
     printf 'fn fib(n: Int) -> Int {\r'
     printf '  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\r'
     printf '}\r'
-    wait_for_line "fib : fn(Int) -> Int" || return 0
+    wait_for_line "fib : fn(Int) -> Int, pure" || return 0
     printf '[1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()\r'
     wait_for_line "[89, 144, 233] : List<Int>" || return 0
     printf 'fib("x")\r'
     wait_for_line "type error: argument 1 of fib should be Int, not Str" || return 0
     printf 'fn deep(n: Int) -> Int { 1 + deep(n + 1) }\r'
-    wait_for_line "deep : fn(Int) -> Int" || return 0
+    wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
     # A small address book: a record, an Option instead of nil, a match.
@@ -331,7 +331,7 @@ shell_typist() {
     printf 'record Udp { src: U16, dst: U16, len: U16 }\r'
     wait_for_line "record Udp" || return 0
     printf 'fn udp(b: Bytes) -> Udp { Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4) } }\r'
-    wait_for_line "udp : fn(Bytes) -> Udp" || return 0
+    wait_for_line "udp : fn(Bytes) -> Udp, pure" || return 0
     printf 'udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08]))\r'
     wait_for_line "Udp { src: 12345, dst: 53, len: 8 } : Udp" || return 0
     printf 'u8(255) + 1\r'
@@ -342,20 +342,20 @@ shell_typist() {
     printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
     wait_for_line "impl Hi for P" || return 0
     printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.hi() }).to_list().join(", ") }\r'
-    wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are" || return 0
     printf 'his(ps)\r'
     wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf 'class C { var n: Int }\r'
     wait_for_line "class C" || return 0
     printf 'fn C.up(self) { self.n += 1 }\r'
-    wait_for_line "C.up : fn(C)" || return 0
+    wait_for_line "C.up : fn(C), not pure" || return 0
     printf 'let c = C { n: 1 }; c.up(); c.n\r'
     wait_for_line "2 : Int" || return 0
     # A resource: its drop method runs when its owner's block ends.
     printf 'resource R { n: Int }\r'
     wait_for_line "resource R" || return 0
     printf 'fn R.drop(self) { print("bye {self.n}") }\r'
-    wait_for_line "R.drop : fn(R)" || return 0
+    wait_for_line "R.drop : fn(R), not pure" || return 0
     printf '{ let r = R { n: 7 }; r.n + 1 }\r'
     wait_for_line "bye 7" || return 0
     wait_for_line "8 : Int" || return 0
@@ -672,21 +672,21 @@ expected_shell=(
     "todo: there is no item 7"
     # the Squire language's REPL
     "Squire language. :help for help, :quit to go back to the shell."
-    "fib : fn(Int) -> Int"
+    "fib : fn(Int) -> Int, pure"
     "[89, 144, 233] : List<Int>"
     "type error: argument 1 of fib should be Int, not Str"
-    "deep : fn(Int) -> Int"
+    "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
     "record Udp"
-    "udp : fn(Bytes) -> Udp"
+    "udp : fn(Bytes) -> Udp, pure"
     "Udp { src: 12345, dst: 53, len: 8 } : Udp"
     "error: U8 overflow in +"
     "trait Hi"
     "impl Hi for P"
-    "his : fn<T: Hi>(List<T>) -> Str"
+    "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are"
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on

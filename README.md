@@ -32,7 +32,7 @@ Components run as native code. What boot needs is compiled when the image is bui
 sq> fn fib(n: Int) -> Int {
 ..>   if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 ..> }
-fib : fn(Int) -> Int
+fib : fn(Int) -> Int, pure
 sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 [89, 144, 233] : List<Int>
 ```
