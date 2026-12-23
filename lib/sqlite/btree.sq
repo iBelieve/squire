@@ -1,0 +1,238 @@
+// The trees that tables and indexes are in. A table's rows are in its
+// leaves, in the order of their rowids; the nodes above have only rowids to
+// find them by. An index's entries are in all its nodes, in their order:
+// those of a node above the leaves are between those of its children.
+use @/file/{File, Pages, damaged}
+use @/value/MAX_SIZE
+
+/// A node of a tree.
+pub class Page {
+    raw: Bytes,
+    /// Where the places of its cells are.
+    cells: Int,
+    /// How many cells it has.
+    count: Int,
+    leaf: Bool,
+    /// Whether it is of a table's tree, and not of an index's.
+    table: Bool,
+    /// The child after the last cell, unless it is a leaf.
+    last: Int,
+}
+
+/// A row's or an index entry's record, and its rowid if it is a table's.
+pub record Cell {
+    rowid: Int,
+    payload: Bytes,
+}
+
+/// The number at byte `at` of `raw`, in one to nine bytes, and where it
+/// ends.
+pub fn varint(raw: Bytes, at: Int) -> Result<(Int, Int), Str> {
+    var number = 0
+    for i in 0..9 {
+        if at + i >= raw.len() {
+            return damaged("a number goes past the end of its page or row")
+        }
+        let b = int(raw[at + i])
+        if i == 8 {
+            return Ok((number << 8 | b, at + 9))
+        }
+        number = number << 7 | b & 0x7f
+        if b < 0x80 {
+            return Ok((number, at + i + 1))
+        }
+    }
+    damaged("a number has no end")
+}
+
+/// The page with the bytes `raw`, of which the first `usable` are its own.
+/// Its header is at `start`.
+pub fn Page.parse(own raw: Bytes, start: Int, usable: Int) -> Result<Page, Str> {
+    let (table, leaf) = match raw[start] {
+        2 => (false, false),
+        5 => (true, false),
+        10 => (false, true),
+        13 => (true, true),
+        other => { return damaged("a page of a table or an index is of the kind {other}") }
+    }
+    let count = int(raw.u16_be(start + 3))
+    let cells = start + if leaf { 8 } else { 12 }
+    if cells + count * 2 > usable {
+        return damaged("a page has more cells than fit in it")
+    }
+    let last = if leaf { 0 } else { int(raw.u32_be(start + 8)) }
+    Ok(Page { raw, cells, count, leaf, table, last })
+}
+
+/// Where cell `i` starts.
+fn Page.place(self, i: Int) -> Int {
+    int(self.raw.u16_be(self.cells + i * 2))
+}
+
+/// The child before cell `i`, or the last if there is no such cell.
+fn Page.child(self, i: Int) -> Result<Int, Str> {
+    if i == self.count {
+        return Ok(self.last)
+    }
+    let at = self.place(i)
+    if at + 4 > self.raw.len() {
+        return damaged("a cell is not on its page")
+    }
+    Ok(int(self.raw.u32_be(at)))
+}
+
+/// The rowid of cell `i`, in a table's tree.
+fn Page.rowid(self, i: Int) -> Result<Int, Str> {
+    // A leaf has the row's size first, and other nodes have the child.
+    let at = if self.leaf { varint(self.raw, self.place(i))?.1 } else { self.place(i) + 4 }
+    Ok(varint(self.raw, at)?.0)
+}
+
+/// The first cell with the rowid `wanted` or a later one, in a table's tree.
+fn Page.first_from(self, wanted: Int) -> Result<Int, Str> {
+    var low = 0
+    var high = self.count
+    while low < high {
+        let middle = (low + high) / 2
+        if self.rowid(middle)? < wanted {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    Ok(low)
+}
+
+/// Cell `i` of `page`, with the part of its record that is on other pages.
+fn read_cell<F: File>(pages: Pages<F>, page: Page, i: Int) -> Result<Cell, Str> {
+    let start = if page.leaf { page.place(i) } else { page.place(i) + 4 }
+    let (size, after) = varint(page.raw, start)?
+    let (rowid, at) = if page.table { varint(page.raw, after)? } else { (0, after) }
+    if size < 0 {
+        return damaged("a row's size makes no sense")
+    }
+    if size > MAX_SIZE {
+        return Err("a row has {size} bytes, more than the {MAX_SIZE} that this can read")
+    }
+    // How much of it is here: the documents' X, M and K.
+    let usable = pages.usable
+    let most = if page.table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    let least = (usable - 12) * 32 / 255 - 23
+    let here = if size <= most {
+        size
+    } else {
+        let fitting = least + (size - least) % (usable - 4)
+        if fitting <= most { fitting } else { least }
+    }
+    let end = at + here
+    if end + (if here < size { 4 } else { 0 }) > usable {
+        return damaged("a row goes past the end of its page")
+    }
+    var payload = page.raw[at..end]
+    if here == size {
+        return Ok(Cell { rowid, payload })
+    }
+    var next = int(page.raw.u32_be(end))
+    while payload.len() < size {
+        let more = pages.read(next)?
+        payload.push_bytes(more[4..4 + min(size - payload.len(), usable - 4)])
+        next = int(more.u32_be(0))
+    }
+    Ok(Cell { rowid, payload })
+}
+
+/// A page on the way from the root to where a cursor is.
+class Step {
+    page: Page,
+    /// What comes next of it: of a leaf, a cell; of any other node, child
+    /// n / 2 if it is even, and cell n / 2 if it is odd.
+    var next: Int,
+}
+
+/// No tree is this deep: a node has at least two children.
+let MAX_DEPTH = 64
+
+/// Goes through a tree from its first cell to its last.
+pub class Cursor<F: File> {
+    pages: Pages<F>,
+    table: Bool,
+    var path: List<Step>,
+    /// How many pages it went to. Each is in one tree, and there once, so
+    /// more than there are is a circle.
+    var seen: Int,
+}
+
+/// A cursor before the first cell of the tree with the root `root`, which is
+/// a table's if `table`, and else an index's.
+pub fn Cursor<F>.open(pages: Pages<F>, root: Int, table: Bool) -> Result<Cursor<F>, Str> {
+    let cursor = Cursor { pages: pages, table: table, path: [], seen: 0 }
+    cursor.enter(root)?
+    Ok(cursor)
+}
+
+fn Cursor<F>.enter(self, number: Int) -> Result<Nil, Str> {
+    self.seen += 1
+    if self.path.len() >= MAX_DEPTH || self.seen > self.pages.count {
+        return damaged("a table's or an index's pages go in a circle")
+    }
+    self.path.push(Step { page: tree_page(self.pages, number, self.table)?, next: 0 })
+    Ok(nil)
+}
+
+fn tree_page<F: File>(pages: Pages<F>, number: Int, table: Bool) -> Result<Page, Str> {
+    let page = pages.page(number)?
+    if page.table != table {
+        return damaged("a page of a table is in an index, or the other way around")
+    }
+    Ok(page)
+}
+
+/// The next cell, or None after the last.
+pub fn Cursor<F>.next(self) -> Result<Option<Cell>, Str> {
+    while let Some(step) = self.path.last() {
+        let page = step.page
+        let n = step.next
+        step.next += 1
+        if n >= (if page.leaf { page.count } else { page.count * 2 + 1 }) {
+            let _ = self.path.pop()
+        } else if page.leaf {
+            return Ok(Some(read_cell(self.pages, page, n)?))
+        } else if n % 2 == 0 {
+            self.enter(page.child(n / 2)?)?
+        } else if !page.table {
+            return Ok(Some(read_cell(self.pages, page, n / 2)?))
+        }
+    }
+    Ok(None)
+}
+
+/// The row with the rowid `rowid` of the table with the root `root`.
+pub fn find_row<F: File>(pages: Pages<F>, root: Int, rowid: Int) -> Result<Option<Cell>, Str> {
+    var number = root
+    for _ in 0..MAX_DEPTH {
+        let page = tree_page(pages, number, true)?
+        let i = page.first_from(rowid)?
+        if page.leaf {
+            if i == page.count || page.rowid(i)? != rowid {
+                return Ok(None)
+            }
+            return Ok(Some(read_cell(pages, page, i)?))
+        }
+        number = page.child(i)?
+    }
+    damaged("a table's pages go in a circle")
+}
+
+test "numbers of one to nine bytes" {
+    for (raw, number) in [
+        ([0], 0),
+        ([0x7f], 127),
+        ([0x81, 0], 128),
+        ([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], -1),
+        ([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 5], 5),
+    ] {
+        assert_eq(varint(bytes(raw), 0), Ok((number, raw.len())))
+    }
+    assert(varint(bytes([u8(0x81)]), 0) is Err(_), "it has no end")
+    assert(varint(bytes(0), 0) is Err(_), "there is none")
+}

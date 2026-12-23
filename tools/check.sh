@@ -43,8 +43,10 @@ step "clippy (host tools, $host)"
 cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
 
 step "unit tests ($host)"
-# The store's tests check its disks with e2fsprogs; they skip without it
-# unless SQUIRE_REQUIRE_JUDGES=1.
+# The tests of disks and file systems check them with e2fsprogs, fdisk,
+# mtools and dosfstools, and those of lib/sqlite with the SQLite in Python's
+# package apsw, version 3.55.0.0; they skip without them unless
+# SQUIRE_REQUIRE_JUDGES=1.
 (cd kernel && cargo test --lib --target "$host")
 cargo test --workspace --exclude squire-kernel
 

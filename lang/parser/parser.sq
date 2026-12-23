@@ -24,7 +24,8 @@
 //          | "return" [expr] | "yield" expr | "break" | "continue"
 //          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 // expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
-// cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
+// cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range | "is" pattern]
+//                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
 // product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
 // postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
@@ -52,10 +53,11 @@
 //
 // Commas between fields, cases and arms can be newlines instead. A
 // `Name {` after `if`, `while`, `for ... in` or `match` starts the block,
-// not a record (put the record in parentheses), as in Rust. Names of
-// types and cases start with a capital letter, and nothing else after a
-// dot does: `Kind.Folder` is a case, and `.Folder` on a line of its own
-// starts a match's arm, where `.len()` goes on with the line before.
+// not a record (put the record in parentheses), as in Rust. The same goes
+// for a pattern's fields after `is`. Names of types and cases start with a
+// capital letter, and nothing else after a dot does: `Kind.Folder` is a
+// case, and `.Folder` on a line of its own starts a match's arm, where
+// `.len()` goes on with the line before.
 //
 // The cases of the prelude's enums need no dot: `Some`, `None`, `Ok` and
 // `Err`. It is only that: the parser puts the case in the name's place.
@@ -526,13 +528,7 @@ fn Parser.test(self) -> Result<StmtKind, SyntaxError> {
 
 /// Whether a `fake Name {` starts here.
 fn Parser.at_fake(self) -> Bool {
-    match self.peek() {
-        .Name("fake") => match (self.ahead(1), self.ahead(2)) {
-            (.Name(_), .LBrace) => true,
-            _ => false,
-        },
-        _ => false,
-    }
+    self.peek() is .Name("fake") && self.ahead(1) is .Name(_) && self.ahead(2) is .LBrace
 }
 
 /// `fake Egress { ... }`, at the word `fake`: its functions come out as the
@@ -919,7 +915,7 @@ fn Parser.params(self, method: Bool, need_self: Bool, named: Bool) -> Result<Lis
             if !named && !need_self {
                 return Err(self.error("only a named function's parameters can be optional: a call of a function value gives them all, {name} too"))
             }
-            if let None = ty {
+            if ty is None {
                 return Err(self.error("give {name} its type before its default, like {name}: Int = 0"))
             }
             Some(self.expr()?)
@@ -958,7 +954,7 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
         if at == params.len() || name == "self" {
             return Err(self.error("symmetric names parameters, and {name} is not one"))
         }
-        if let Some(_) = params[at].default {
+        if params[at].default is Some(_) {
             return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
         }
         if let Some(last) = names.last() {
@@ -1187,10 +1183,22 @@ fn Op.level(self) -> Int {
 
 /// Values joined by the operators of `level` and up, left to right.
 fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
+    // Whether `left` is all of a `!x`, which `is` would test, not `x`.
+    var negated = self.is(.Bang)
     var left = self.unary()?
     // What can still join `left` binds no tighter than what did.
     var most = 10
-    while let Some(op) = operator(self.peek()) {
+    while true {
+        if level <= COMPARES && most >= COMPARES && self.is_word("is") {
+            if negated {
+                return Err(self.wrong("! comes before is here: write !(x is .Red), or (!x) is 1"))
+            }
+            left = self.fits(left)?
+            most = COMPARES - 1
+            self.compares_once()?
+            continue
+        }
+        let Some(op) = operator(self.peek()) else { break }
         let binds = op.level()
         if binds < level || binds > most {
             break
@@ -1200,15 +1208,40 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
         self.skip_newlines()
         let right = self.operation(binds + 1)?
         left = Expr { at, kind: .Binary { op, left, right } }
+        negated = false
         // `a < b < c` and `a..b..c` mean nothing.
         most = if binds == COMPARES || binds == RANGES { binds - 1 } else { binds }
         if binds == COMPARES {
-            if let Some(.Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual) = operator(self.peek()) {
-                return Err(self.error("comparisons do not chain: use && between them"))
-            }
+            self.compares_once()?
         }
     }
     Ok(left)
+}
+
+/// Fail if another comparison comes right after one.
+fn Parser.compares_once(self) -> Result<Nil, SyntaxError> {
+    let compares = match operator(self.peek()) { Some(op) => op.level() == COMPARES, None => self.is_word("is") }
+    if compares {
+        return Err(self.error("comparisons do not chain: use && between them"))
+    }
+    Ok(nil)
+}
+
+/// `value is pattern`, at `is`: whether the value fits. A match with an arm
+/// for the pattern and one for the rest.
+fn Parser.fits(self, subject: Expr) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    self.skip_newlines()
+    let start = self.pos()
+    let pattern = self.either_pattern()?
+    let names = pattern.names()
+    if names.len() > 0 {
+        return Err(wrong_at(start, "is only asks whether a value fits, so it cannot name {names[0]}: write _ for a part that can be anything, == to compare with a value, or if let to use the parts"))
+    }
+    let fits = Arm { at: start, pattern, guard: None, body: Expr { at, kind: .Bool(true) } }
+    let rest = Arm { at, pattern: .Any, guard: None, body: Expr { at, kind: .Bool(false) } }
+    Ok(Expr { at, kind: .Match { subject, arms: [fits, rest], form: .Is } })
 }
 
 fn Parser.unary(self) -> Result<Expr, SyntaxError> {
@@ -1419,7 +1452,7 @@ fn Parser.record(self, maker: Maker) -> Result<ExprKind, SyntaxError> {
     var base: Option<Expr> = None
     let outer = self.open()?
     while !self.at_close(.RBrace) {
-        if let Some(_) = base {
+        if base is Some(_) {
             return Err(self.error("..base comes last in a record"))
         }
         if self.eat(.DotDot) {
@@ -1619,6 +1652,15 @@ fn Parser.arm_body(self) -> Result<Expr, SyntaxError> {
 
 /// A pattern, or several between `|`s.
 fn Parser.pattern(self) -> Result<Pattern, SyntaxError> {
+    let no_record = replace(self.no_record, false)
+    let pattern = self.either_pattern()?
+    self.no_record = no_record
+    Ok(pattern)
+}
+
+/// A pattern where, if `no_record`, `Name {` starts a block, not a pattern's
+/// fields.
+fn Parser.either_pattern(self) -> Result<Pattern, SyntaxError> {
     let first = self.one_pattern()?
     if !self.is(.Pipe) {
         return Ok(first)
@@ -1646,7 +1688,12 @@ fn Parser.one_pattern(self) -> Result<Pattern, SyntaxError> {
 
 /// The pattern that starts with `case`.
 fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
-    if self.eat(.LBrace) {
+    if self.no_record {
+        // No block starts like this.
+        if (self.peek(), self.ahead(1), self.ahead(2)) is (.LBrace, .DotDot, _) | (.LBrace, .Name(_), .Colon | .Comma) {
+            return Err(self.starts_block(".{case.name}"))
+        }
+    } else if self.eat(.LBrace) {
         return self.fields_pattern(.Case(case))
     }
     if !self.eat(.LParen) {
@@ -1657,12 +1704,20 @@ fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
     Ok(.Case { case, inner: Some(inner) })
 }
 
+/// At a `{` after an `is`'s `name`, where a block starts.
+fn Parser.starts_block(self, name: Str) -> SyntaxError {
+    self.wrong("{{ starts the block here: put the test in parentheses, like (x is {name} {{ ... }})")
+}
+
 fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
     let tok = self.peek()
     self.at += 1
     Ok(match tok {
         .Name("_") => .Any,
         .Name(name) if is_capital(name) => {
+            if self.no_record && self.is(.LBrace) {
+                return Err(self.starts_block(name))
+            }
             if !self.eat(.LBrace) {
                 self.at -= 1
                 return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
@@ -1708,7 +1763,7 @@ fn Parser.is_range(self) -> Bool {
         .Int(_) | .Char(_) => self.ahead(1),
         tok => tok,
     }
-    match dots { .DotDot | .DotDotEq => true, _ => false }
+    dots is .DotDot | .DotDotEq
 }
 
 fn Parser.range_pattern(self) -> Result<Pattern, SyntaxError> {

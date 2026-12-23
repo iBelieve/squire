@@ -76,8 +76,8 @@ expect "stopping $name: it stops at the next timer tick it runs in" 0
 squire -T "$host" < <(printf 'write ssh.txt over SSH\ncat ssh.txt\nrm ssh.txt')
 expect $'saved ssh.txt version 1\nover SSH' 0
 
-# Files, both ways: a program that then runs, a folder, and one as big as
-# a file can be. Each copy is a new version.
+# Files, both ways: a program that then runs, a folder, and one that is too
+# large to be kept in memory. Each copy is a new version.
 copy() {
     scp -q "${options[@]}" -i "$key" "$@" >"$work/errors" 2>&1 || fail "scp $* failed"
 }
@@ -101,9 +101,21 @@ if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:missing/" 2>"$work
 fi
 squire "$host" ls </dev/null
 [[ "$output" != *missing* ]] || fail "a file took the name of a folder that is not there"
-head -c 1048577 /dev/zero >"$work/too-big"
-if scp -q "${options[@]}" -i "$key" "$work/too-big" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
-    fail "a file that is too big was saved"
+head -c 3000000 /dev/urandom >"$work/large"
+copy "$work/large" "$host:ssh-tree/inside/small"
+copy "$host:ssh-tree/inside/small" "$work/large-back"
+cmp "$work/large" "$work/large-back" || fail "the large file changed on the way"
+# The same with parts of 128 KiB and as many on their way as sftp can have,
+# which come faster than they are saved.
+printf 'put %s ssh-tree/large\nget ssh-tree/large %s\n' "$work/large" "$work/large-back" |
+    sftp -q -B 131072 -R 256 "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" ||
+    fail "sftp failed with large parts"
+cmp "$work/large" "$work/large-back" || fail "the large file changed on the way with large parts"
+# One that breaks off leaves the file as it was. At this speed (2 Mbit/s) it
+# takes 12 seconds, and is past the first 1 MiB when it stops.
+copy "$work/tree/inside/small" "$host:ssh-tree/inside/small"
+if timeout 6 scp -q -l 2000 "${options[@]}" -i "$key" "$work/large" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
+    fail "a copy did not break off"
 fi
 squire "$host" cat ssh-tree/inside/small </dev/null
 expect small 0
@@ -117,6 +129,7 @@ rename ssh-tree/inside/small ssh-tree/moved
 ls -1 ssh-tree
 rm ssh-tree/big
 rm ssh-tree/empty
+rm ssh-tree/large
 rm ssh-tree/moved
 rmdir ssh-tree/inside
 rmdir ssh-tree
@@ -127,7 +140,7 @@ rmdir tree
 rm apps/copied.wasm
 END
 listed=$(grep -v '^sftp>' "$work/output" | grep -v '^Removing')
-[[ "$listed" == $'ssh-tree/big\nssh-tree/empty\nssh-tree/inside\nssh-tree/moved' ]] ||
+[[ "$listed" == $'ssh-tree/big\nssh-tree/empty\nssh-tree/inside\nssh-tree/large\nssh-tree/moved' ]] ||
     fail "expected sftp to list ssh-tree, got \"$listed\""
 
 # Another key does not get in, and neither does a password.

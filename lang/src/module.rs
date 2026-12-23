@@ -600,6 +600,14 @@ fn interface_wit_name(name: &str) -> Option<String> {
     (type_name(&wit) == name).then_some(wit)
 }
 
+/// The names between the braces of a `use` line. A comma can follow the
+/// last one.
+fn listed(names: &str) -> Vec<&str> {
+    let names = names.trim();
+    let names = names.strip_suffix(',').unwrap_or(names);
+    names.split(',').map(str::trim).collect()
+}
+
 /// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
 /// WallClock}`, with any `as Name` and `for "id"` after it: what `use`
 /// lines and `provide squire:hw/Rng { ... }` blocks name. `bad` makes the
@@ -620,8 +628,7 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
             let Some((names, rest)) = list.split_once('}') else {
                 return Err(bad("no } after the interfaces"));
             };
-            let names: Vec<&str> = names.split(',').map(str::trim).collect();
-            (names, rest)
+            (listed(names), rest)
         }
         None => {
             let end = rest.find(['@', ' ']).unwrap_or(rest.len());
@@ -805,7 +812,7 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
     }
     let capital = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
     let mut named = Vec::new();
-    for item in items.split(',').map(str::trim) {
+    for item in listed(items) {
         let (name, alias) = match item.split_once(" as ") {
             Some((name, alias)) => (name.trim(), Some(alias.trim())),
             None => (item, None),
@@ -863,10 +870,19 @@ pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
     let mut header = Header::Program;
     let mut rest_at = source.len();
     let mut offset = 0;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let index = base + index;
-        let trimmed = line.trim();
-        let blank = |out: &mut String| out.push_str(&line[line.trim_end_matches('\n').len()..]);
+    let mut next = base;
+    while offset < source.len() {
+        let index = next;
+        let first = source[offset..].split_inclusive('\n').next().unwrap_or_default();
+        // A `use` line's list can go on over more lines.
+        let list = use_list(&source[offset..]);
+        let line = match &list {
+            Some((_, len)) => &source[offset..offset + len],
+            None => first,
+        };
+        next += line.split_inclusive('\n').count();
+        let trimmed = list.as_ref().map_or(line, |(joined, _)| joined).trim();
+        let blank = |out: &mut String| out.extend(line.chars().filter(|&c| c == '\n'));
         if trimmed.is_empty() || trimmed.starts_with("//") {
             out.push_str(line);
         } else if let Some(world) = trimmed
@@ -937,6 +953,38 @@ pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
         modules,
         code: out,
     })
+}
+
+/// The `use` line that `source` starts with, if its list goes on over more
+/// lines, up to the line with the `}`: as one line without its comments,
+/// and how many bytes of `source` it takes.
+fn use_list(source: &str) -> Option<(String, usize)> {
+    let mut lines = source.split_inclusive('\n');
+    let code = |line: &str| line.split("//").next().unwrap_or_default().trim().to_string();
+    let first = lines.next()?;
+    let mut joined = code(first);
+    let start = joined.strip_prefix("pub ").unwrap_or(&joined).trim_start();
+    let (path, names) = start.strip_prefix("use ")?.split_once('{')?;
+    // An ID in quotes (`for "a{b"`) is no list.
+    if path.contains('"') || names.contains('}') {
+        return None;
+    }
+    let mut len = first.len();
+    for line in lines {
+        len += line.len();
+        let line = code(line);
+        let names = line.split('}').next().unwrap_or_default();
+        // Not a list of names: the list has no end, and this is code.
+        if names.contains(['{', '(', '=', ':', '"']) {
+            return None;
+        }
+        joined.push(' ');
+        joined.push_str(&line);
+        if line.contains('}') {
+            return Some((joined, len));
+        }
+    }
+    None
 }
 
 /// The path of a `use` line that names items of a module, and whether it
@@ -2597,6 +2645,53 @@ fn all() -> List<Item> { swap(); list(items) }",
         let source = TODO.replace("    items.push(item)", "    items.push(1)");
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert!(err.starts_with("type error: line 9:"), "{err}");
+    }
+
+    #[test]
+    fn a_use_line_s_list_can_go_on_over_more_lines() {
+        let names = |source: &str| {
+            let file = file_header(source, 0).unwrap();
+            let uses = file.header.uses().iter();
+            let interfaces = uses.map(|u| {
+                let names: Vec<&str> = u.interfaces.iter().map(|(name, _)| &**name).collect();
+                format!("{} {:?} {}", names.join(" "), u.version, u.line)
+            });
+            let items = file.modules.iter().map(|m| {
+                let names: Vec<&str> = m.items.iter().map(|(name, _)| &**name).collect();
+                format!("{} {}", names.join(" "), m.line)
+            });
+            (interfaces.chain(items).collect::<Vec<_>>(), file.code)
+        };
+        // Its other lines are blanked too, so that code keeps its line.
+        assert_eq!(
+            names(
+                "use a:b/{ // two\n    Timer, // {one}\n\n    // and\n    WallClock,\n}@0.1\npub use @/x/{\n    f,\n    g as h, T }\nuse @/y/{A, b,}\nlet x = 1\n"
+            ),
+            (
+                vec![
+                    "timer wall-clock Some(\"0.1\") 1".to_string(),
+                    "f g T 7".to_string(),
+                    "A b 10".to_string()
+                ],
+                "\n\n\n\n\n\n\n\n\n\nlet x = 1\n".to_string()
+            )
+        );
+        for (source, want) in [
+            ("use @/x/{\n    f,\n    g\nfn h() { }\n", "no } after the items"),
+            ("use a:b/{\n    C,\nlet x = 1\n", "no } after the interfaces"),
+            ("use @/x/{\n    f", "no } after the items"),
+            ("use @/x/{\n    f\n    g\n}\n", "`f g` is not an item's name"),
+            ("use @/x/{\n    f,,\n}\n", "`` is not an item's name"),
+            ("use @/x/{\n}\n", "`` is not an item's name"),
+        ] {
+            let got = file_header(source, 4).err().unwrap();
+            assert!(
+                got.starts_with("syntax error: line 5: ") && got.contains(want),
+                "{source}: {got}"
+            );
+        }
+        // An ID is no list.
+        assert_eq!(names("use a:b/C for \"x{\"\n}\n").1, "\n}\n");
     }
 
     #[test]

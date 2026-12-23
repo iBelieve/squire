@@ -105,3 +105,42 @@ b.set_bytes(8, bytes("xyz"))
 ---
 var b = bytes(2)
 b.set_bytes(-1, bytes(1))
+---
+// Up to the end, and read back.
+var b = bytes(9)
+for at in 0..2 {
+    b.set_be(at, u64(0x8182_8384_8586_8788))
+    print(b.hex(), b.u64_be(at).hex(), b.u64_le(at).hex())
+}
+for at in 5..6 {
+    b.set_le(at, u32(0xfffe_fdfc))
+    print(b.hex(), b.u32_be(at).hex(), b.u32_le(at).hex(), b.u16_be(at + 2).hex(), b.u16_le(at + 2).hex())
+}
+for at in 3..3 {
+    print("none", at)
+}
+for at in 3..1 {
+    print("none", at)
+}
+---
+print(bytes(9).u64_be(2))
+---
+print(bytes(9).u16_le(9223372036854775807))
+---
+print(bytes(0).u64_le(-9223372036854775807))
+---
+bytes(9).set_be(-1, u32(1))
+---
+var b = bytes(2)
+b[2] = 1
+---
+var b = bytes(2)
+b[-1] += 1
+---
+print(bytes(2)[-9223372036854775807])
+---
+var xs = [1, 2]
+xs[2] += 1
+---
+var xs = [1, 2]
+xs[-1] = 1

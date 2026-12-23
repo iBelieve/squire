@@ -12,12 +12,21 @@ fn eval(inputs: &[&str]) -> Vec<String> {
                 for line in &lines {
                     has_a_code(line);
                 }
-                last = lines
+                last = lines.iter().map(|line| without_purity(line).into()).collect();
             }
             Outcome::Incomplete => panic!("{input:?} is incomplete"),
         }
     }
     last
+}
+
+/// `line`, without the end that says whether a function is pure: that has
+/// tests of its own, in `crate::purity`.
+fn without_purity(line: &str) -> &str {
+    [", not pure", ", pure", ", pure if its arguments are"]
+        .iter()
+        .find_map(|end| line.strip_suffix(end))
+        .unwrap_or(line)
 }
 
 /// Every type error has a code of its own (see `crate::diag`).
@@ -636,7 +645,7 @@ fn unfinished_input_asks_for_more() {
     );
     assert_eq!(
         session.eval("fn f(x: Int) -> Int {\n  x * 2\n}"),
-        Outcome::Done(vec!["f : fn(Int) -> Int".into()])
+        Outcome::Done(vec!["f : fn(Int) -> Int, pure".into()])
     );
     // An empty last line runs it anyway, for its error.
     let Outcome::Done(lines) = session.eval("[1, 2\n") else {
@@ -661,7 +670,7 @@ fn commands() {
     lines(&mut session, "fn sq(x: Int) -> Int {\n  x * x\n}\nlet n = 3");
     assert_eq!(
         lines(&mut session, ":defs")[..2],
-        ["n : Int", "sq : fn(Int) -> Int"]
+        ["n : Int", "sq : fn(Int) -> Int, pure"]
     );
     assert_eq!(
         lines(&mut session, ":show sq"),
@@ -2286,7 +2295,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2607,6 +2616,102 @@ fn static_functions() {
         ]),
         ["Point : Int"]
     );
+}
+
+#[test]
+fn is_asks_whether_a_value_fits() {
+    let red = "enum Color { Red, Blue(Int), Rgb { r: Int } }";
+    for (code, want) in [
+        (
+            "fn f(c: Color) -> Bool { c is .Red | .Blue(1) }",
+            "f : fn(Color) -> Bool",
+        ),
+        ("fn f(c: Color) { if c is .Red { print(1) } }", "f : fn(Color)"),
+        (
+            "fn f(c: Color) { if c is Color.Rgb { print(1) } }",
+            "type error: ",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is .Blue(n) }",
+            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+        ),
+        (
+            "fn f(a: Int, b: Int) -> Bool { a is b }",
+            "syntax error: is only asks whether a value fits, so it cannot name b",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is _ }",
+            "type error: this pattern fits every Color, so this is always true: leave it out",
+        ),
+        (
+            "fn f(c: Bool) -> Bool { c is true | false }",
+            "type error: this pattern fits every Bool, so this is always true",
+        ),
+        ("fn f(c: Int) -> Bool { c is .Red }", "type error: "),
+        (
+            "fn f(c: Int) -> Bool { 1 < c is 2 }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 is true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Int) -> Bool { c is 2 == true }",
+            "syntax error: comparisons do not chain: use && between them",
+        ),
+        (
+            "fn f(c: Color) -> Bool { !c is .Red }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n is 1 }",
+            "syntax error: ! comes before is here: write !(x is .Red), or (!x) is 1",
+        ),
+        (
+            "fn f(n: Int) -> Bool { !n & 1 is 0 && (!n) is 1 }",
+            "f : fn(Int) -> Bool",
+        ),
+        ("fn f(c: Color) -> Bool { !(c is .Red) }", "f : fn(Color) -> Bool"),
+        (
+            "record P { x: Int }; fn f(p: P) { if p is P { x: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is P { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { .. } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if c is .Rgb { r: 1 } { print(1) } }",
+            "syntax error: { starts the block here: put the test in parentheses, like (x is .Rgb { ... })",
+        ),
+        (
+            "fn f(c: Color) { if (c is .Rgb { r: 1 }) { print(1) } }",
+            "f : fn(Color)",
+        ),
+        (
+            "fn f(c: Color) -> Bool { c is }",
+            "syntax error: expected a pattern",
+        ),
+    ] {
+        let results = eval(&[red, code]);
+        let got = results.last().expect("a result");
+        assert!(got.starts_with(want), "{code}: {got}");
+    }
+    // It leaves a variable's resource there, and one that was moved is gone.
+    for (code, want) in [
+        (
+            "fn f(own a: Option<File>) -> Bool { let there = a is Some(_); drop(a); there }",
+            "f : fn(Option<File>) -> Bool",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Bool { drop(a); a is Some(_) }",
+            "type error: a was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let results = eval(&["resource File { name: Str }", code]);
+        assert_eq!(results.last().expect("a result"), want, "{code}");
+    }
 }
 
 #[test]
@@ -3690,6 +3795,10 @@ fn lists_and_records_hold_resources() {
         check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
         ["type error: f was moved on line 1, so it cannot be used after that"]
     );
+    assert_eq!(
+        check("{ var xs = files(); let f = File { name: \"f\" }; xs.insert(0, f); f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
     // A list literal moves each item as it comes.
     assert_eq!(
         check("{ let f = File { name: \"f\" }; let xs = [f, f] }"),
@@ -3707,6 +3816,7 @@ fn lists_and_records_hold_resources() {
     for f in [
         "fn h() { let x = g.pop() }",
         "fn h() { g.push(File { name: \"n\" }) }",
+        "fn h() { g.insert(0, File { name: \"n\" }) }",
         "fn h() { g[0] = File { name: \"n\" } }",
     ] {
         assert_eq!(with_file(&[FILES, "var g = files()", f]), [global], "{f}");
@@ -4366,6 +4476,21 @@ fn tuples_holding_resources_are_moved() {
 }
 
 #[test]
+fn rust_s_tests_of_an_option_point_to_is() {
+    for (value, name, pattern) in [
+        ("Some(1)", "is_some", "Some(_)"),
+        ("Some(1)", "is_none", "None"),
+        ("\"1\".parse_int()", "is_ok", "Ok(_)"),
+        ("\"1\".parse_int()", "is_err", "Err(_)"),
+    ] {
+        let got = one(&format!("{value}.{name}()"));
+        let want = format!(" has no method {name}: write x is {pattern}");
+        assert!(got.ends_with(&want), "{got}");
+    }
+    assert!(one("[1].is_some()").ends_with("fn List.is_some(self) defines one"));
+}
+
+#[test]
 fn a_list_cannot_change_while_a_loop_walks_it() {
     // What the loop's own code does to the list is a type error.
     assert_eq!(
@@ -4374,6 +4499,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
     );
     assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.insert(0, x) } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(

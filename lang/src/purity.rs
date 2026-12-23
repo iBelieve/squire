@@ -5,8 +5,8 @@
 //! does. It may read anything (a class's `var` field, a global `var`), may
 //! fail, and may change what it made itself: a function that builds a string
 //! with a `StrBuilder`, or fills a `Map`, is pure. Nobody writes any of this
-//! down; what needs a pure expression asks ([`Pass::must_be_pure`]), and `:pure f`
-//! tells about a function.
+//! down; what needs a pure expression asks ([`Pass::must_be_pure`]), and the REPL
+//! shows it after a function's type ([`Pass::function`]).
 //!
 //! One bit for each function would not do. `StrBuilder.push` changes the
 //! builder it is given, so whether its caller is pure depends on where that
@@ -153,6 +153,17 @@ pub enum Purity {
     /// It is if the functions it is passed are.
     IfPassed,
     Not(Why),
+}
+
+/// As the REPL shows it after a function's type.
+impl Purity {
+    pub fn brief(&self) -> &'static str {
+        match self {
+            Purity::Pure => "pure",
+            Purity::IfPassed => "pure if its arguments are",
+            Purity::Not(_) => "not pure",
+        }
+    }
 }
 
 /// Something of a function that its callers can see.
@@ -1639,12 +1650,13 @@ mod tests {
         session
     }
 
-    /// What `:pure` says of `name`.
+    /// What `:type` says of `name`, without its type.
     fn pure(session: &mut Session, name: &str) -> String {
-        match session.eval(&format!(":pure {name}")) {
-            Outcome::Done(lines) => lines.join("\n"),
-            Outcome::Incomplete => panic!("a command is complete"),
-        }
+        let Outcome::Done(lines) = session.eval(&format!(":type {name}")) else {
+            panic!("a command is complete");
+        };
+        let at = lines[0].find(", pure").or_else(|| lines[0].find(", not pure"));
+        format!("{name} is {}", &lines[0][at.expect("its purity") + 2..])
     }
 
     /// Check what is said of `f` in each `(source, ...)`: what comes after
@@ -1835,7 +1847,7 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
         says(&[
             (
                 "fn f(g: fn(Int) -> Int) -> Int { await g(1) }",
-                "pure if the functions it is passed are",
+                "pure if its arguments are",
             ),
             (
                 "fn a(g: fn(Int) -> Int) -> Int { await g(1) }\nfn f() -> Int { a(fn(x) { x + 1 }) }",
@@ -1874,7 +1886,7 @@ fn Counter.bump(self) -> Nil { self.n += 1 }
             ),
             (
                 "fn wrap(g: fn() -> Int) -> fn() -> Int { fn() { await g() } }\nfn f(h: fn() -> Int) -> Int { await wrap(h)() }",
-                "pure if the functions it is passed are",
+                "pure if its arguments are",
             ),
         ]);
     }
@@ -1921,12 +1933,38 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
         // An input that fails defines nothing.
         session.eval("fn a() -> Int { 1 }\n1 / 0");
         assert_eq!(pure(&mut session, "f"), "f is not pure: it calls a, which prints");
-        assert_eq!(pure(&mut session, "print"), "print is not pure: it prints");
-        assert_eq!(pure(&mut session, "g"), "g is not defined");
     }
 
     /// Which functions of the prelude are not pure: a change to it, or to
     /// this pass, shows here.
+    #[test]
+    fn the_repl_shows_it_after_the_type() {
+        let mut session = session("var n = 0");
+        let mut says = |input: &str| match session.eval(input) {
+            Outcome::Done(lines) => lines[0].clone(),
+            Outcome::Incomplete => panic!("incomplete: {input}"),
+        };
+        assert_eq!(
+            says("fn twice(x: Int) -> Int { x * 2 }"),
+            "twice : fn(Int) -> Int, pure"
+        );
+        assert_eq!(says("fn count() -> Nil { n += 1 }"), "count : fn(), not pure");
+        assert_eq!(
+            says("fn run(g: fn(Int) -> Int) -> Int { await g(n) }"),
+            "run : fn(fn(Int) -> Int) -> Int, pure if its arguments are"
+        );
+        assert_eq!(
+            says("fn wait() -> Nil { await yield_now() }"),
+            "wait : fn(), suspends, not pure"
+        );
+        assert_eq!(says("twice"), "fn twice(x) : fn(Int) -> Int, pure");
+        assert_eq!(says(":type twice"), "fn(Int) -> Int, pure");
+        assert_eq!(says(":type count"), "fn(), not pure: it changes n");
+        assert_eq!(says(":defs"), "count : fn(), not pure");
+        // Only a function defined with `fn` has it.
+        assert_eq!(says("let f = fn(x: Int) { x }"), "f : fn(Int) -> Int");
+    }
+
     #[test]
     fn the_prelude() {
         let mut session = session("1");
@@ -1941,12 +1979,12 @@ fn f<T: Shout>(x: T) -> Int { x.twice() }
             }
         }
         let want = "\
-Iter.map is pure if the functions it is passed are
-Iter.filter is pure if the functions it is passed are
-Iter.reduce is pure if the functions it is passed are
-Iter.find is pure if the functions it is passed are
-Iter.any is pure if the functions it is passed are
-Iter.all is pure if the functions it is passed are
+Iter.map is pure if its arguments are
+Iter.filter is pure if its arguments are
+Iter.reduce is pure if its arguments are
+Iter.find is pure if its arguments are
+Iter.any is pure if its arguments are
+Iter.all is pure if its arguments are
 Map.insert is not pure: it changes self
 Map.remove is not pure: it changes self
 Map.clear is not pure: it changes self
@@ -1957,7 +1995,7 @@ Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
-Result.map_err is pure if the functions it is passed are
+Result.map_err is pure if its arguments are
 StrBuilder.push is not pure: it changes self
 StrBuilder.push_char is not pure: it changes self";
         assert_eq!(found.join("\n"), want);

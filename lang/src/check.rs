@@ -5693,7 +5693,7 @@ impl Checker {
                 self.moved = moved;
                 self.pos = pattern.pos;
                 self.names_of(pattern, &ty, lends)?;
-                self.may_not_fit(pattern, &ty)?;
+                self.may_not_fit(pattern, &ty, NO_ELSE)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
@@ -6718,7 +6718,10 @@ impl Checker {
             }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms, form) => {
-                let (subject_ty, lends) = self.subject(subject)?;
+                let (subject_ty, lends) = match form {
+                    Form::Is => self.looked_at(subject)?,
+                    _ => self.subject(subject)?,
+                };
                 let result = self.fresh();
                 // What the guards so far moved: they ran before a later arm.
                 let mut guards = Moved::new();
@@ -6728,6 +6731,7 @@ impl Checker {
                     let what = match form {
                         Form::Match => "this match's arm",
                         Form::IfLet | Form::IfLetElse => "this if let",
+                        Form::Is => "this is",
                     };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         if let Some(guard) = &arm.guard {
@@ -6751,7 +6755,7 @@ impl Checker {
                     if !self.unify(&ty, &result) {
                         let (first, second) = (self.display(&result), self.display(&ty));
                         return Err(match form {
-                            Form::Match => format!(
+                            Form::Match | Form::Is => format!(
                                 "the arms of this match give different types, {first} and {second}: end them all with the same type"
                             ),
                             Form::IfLet | Form::IfLetElse => format!(
@@ -6760,9 +6764,14 @@ impl Checker {
                         });
                     }
                 }
-                if *form != Form::Match {
+                let otherwise = match form {
+                    Form::Match => None,
+                    Form::IfLet | Form::IfLetElse => Some(NO_ELSE),
+                    Form::Is => Some("this is always true: leave it out"),
+                };
+                if let Some(otherwise) = otherwise {
                     self.pos = arms[0].pos;
-                    self.may_not_fit(&arms[0].pattern, &subject_ty)?;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty, otherwise)?;
                 }
                 let patterns: Vec<&Pattern> = arms
                     .iter()
@@ -7276,13 +7285,13 @@ impl Checker {
         }
     }
 
-    /// Fail if `pattern`, an `if let`'s or a `let ... else`'s, fits every
-    /// value of `ty`.
-    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+    /// Fail if `pattern`, an `if let`'s, a `let ... else`'s or an `is`'s,
+    /// fits every value of `ty`, so `otherwise`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty, otherwise: &str) -> Checked<()> {
         match self.missing(&[pattern], ty) {
             Some(_) => Ok(()),
             None => Err(format!(
-                "this pattern fits every {}, so there is no else to go to: use a plain let",
+                "this pattern fits every {}, so {otherwise}",
                 self.display(ty)
             )),
         }
@@ -7582,6 +7591,14 @@ impl Checker {
         Ok((ty, lends))
     }
 
+    /// As [`Self::subject`], of an `is`, which only looks at a variable too.
+    fn looked_at(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        match is_place(&subject.node) {
+            true => Ok((self.expr(subject)?, true)),
+            false => self.subject(subject),
+        }
+    }
+
     /// Check `body` with the names of `pattern` (at `pos`), which matches
     /// `subject`, of type `ty`, lent to `what` if `lends`.
     #[allow(clippy::too_many_arguments)]
@@ -7790,12 +7807,13 @@ impl Checker {
                 Ty::List(item) => Some(item),
                 _ => None,
             };
-            for arg in args {
-                tys.push(self.expr_for(arg, item.as_deref())?);
+            for (i, arg) in args.iter().enumerate() {
+                let index = &**name == "insert" && i == 0;
+                tys.push(self.expr_for(arg, if index { Some(&Ty::Int) } else { item.as_deref() })?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
-            self.list_changes(name, receiver, &tys[0], args.first().map(|a| &a.node), tys.get(1))?;
+            self.list_changes(name, receiver, &args.iter().collect::<Vec<_>>(), &tys)?;
             return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
@@ -7823,6 +7841,8 @@ impl Checker {
                 {
                     let source = if key == "Str" { "s.chars()" } else { "xs.iter()" };
                     format!(": {name} is a method of Iter, so write {source}.{name}(...){then}")
+                } else if let Some(pattern) = tested_with_is(key, name) {
+                    format!(": write x is {pattern}")
                 } else if self.kind_of(name) == Some(Kind::Fn) {
                     format!(": {name}(x) calls the function {name}")
                 } else {
@@ -8096,9 +8116,6 @@ impl Checker {
             if &**name == "drop" {
                 self.consume(args[0], &tys[0])?;
             }
-            if let Some(list) = args.first() {
-                self.list_changes(name, list, &tys[0], args.get(1).map(|a| &a.node), tys.get(1))?;
-            }
             return Ok(ty);
         }
         let first = self.instances.len();
@@ -8116,8 +8133,8 @@ impl Checker {
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
-    /// it: only print, str and drop take one, and len, push and pop a list
-    /// of them.
+    /// it: only print, str and drop take one, and len, push, insert and pop a
+    /// list of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
         if tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(..))) {
             return Err(format!(
@@ -8127,7 +8144,7 @@ impl Checker {
         if matches!(name, "print" | "str" | "drop") {
             return Ok(());
         }
-        if matches!(name, "len" | "push" | "pop")
+        if matches!(name, "len" | "push" | "insert" | "pop")
             && tys
                 .first()
                 .is_some_and(|ty| matches!(self.resolve(ty), Ty::List(_) | Ty::Var(_)))
@@ -8140,34 +8157,27 @@ impl Checker {
         }
     }
 
-    /// `push` and `pop` change the list of resources at `list`, which so
-    /// cannot be lent to a match arm; `push` moves its item in.
-    fn list_changes(
-        &mut self,
-        name: &str,
-        list: &Expr,
-        list_ty: &Ty,
-        item: Option<&Expr>,
-        item_ty: Option<&Ty>,
-    ) -> Checked<()> {
+    /// `push`, `insert` and `pop` change the list of resources at `list`,
+    /// which so cannot be lent to a match arm; the first two move their
+    /// item in. `args` are all the arguments but the list, and `tys` the
+    /// types of all, the list's first.
+    fn list_changes(&mut self, name: &str, list: &Expr, args: &[&At<Expr>], tys: &[Ty]) -> Checked<()> {
         if matches!(
             name,
-            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+            "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
         ) {
             self.list_may_change(list)?;
         }
-        if !matches!(name, "push" | "pop") {
+        if !matches!(name, "push" | "insert" | "pop") {
             return Ok(());
         }
-        if self.affine(list_ty) {
+        if self.affine(&tys[0]) {
             self.not_global_list(list)?;
         }
         self.not_lent_place(place_path(list), "changed")?;
         self.not_walked(list)?;
-        if name == "push"
-            && let (Some(item), Some(ty)) = (item, item_ty)
-        {
-            self.consume(item, ty)?;
+        if let Some(i) = builtins::item_of(name) {
+            self.consume(args[i - 1], &tys[i])?;
             self.not_into_itself(list)?;
         }
         Ok(())
@@ -8380,6 +8390,18 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     }
 }
 
+/// The pattern to test for with `is`, for a method that Rust's `Option` or
+/// `Result` has for that.
+fn tested_with_is(key: &str, method: &str) -> Option<&'static str> {
+    match (key, method) {
+        ("Option", "is_some") => Some("Some(_)"),
+        ("Option", "is_none") => Some("None"),
+        ("Result", "is_ok") => Some("Ok(_)"),
+        ("Result", "is_err") => Some("Err(_)"),
+        _ => None,
+    }
+}
+
 /// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
 /// functions, unknowns and type parameters have none.
 /// Fail if the method `key.method` would hide a built-in method: a
@@ -8538,6 +8560,10 @@ fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
         _ => Vec::new(),
     }
 }
+
+/// Why an `if let` or a `let ... else` may not have a pattern that always
+/// fits.
+const NO_ELSE: &str = "there is no else to go to: use a plain let";
 
 /// What is known of interfaces: that one is there, or (false) that it is
 /// missing.

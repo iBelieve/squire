@@ -1,0 +1,63 @@
+// Runs queries on the database that the disk is, as the tests in ../main.rs
+// tell it to:
+//
+//     program JOURNAL QUERY...    JOURNAL is `journal` if the file is to
+//                                 have one next to it
+//
+// A query is SQL, with the values of its parameters after it, and `|?` before
+// each. It prints a line for each query's columns, and one for each row: as
+// ../judge.py does.
+use squire:block/BlockDevice
+use sqlite/{Database, File, Value}
+
+let SECTOR = 512
+
+record Device { journal: Bool }
+
+impl File for Device {
+    fn size(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.sectors()?) * SECTOR)
+    }
+
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> {
+        let first = at / SECTOR
+        let end = (at + count + SECTOR - 1) / SECTOR
+        let data = BlockDevice.read(u64(first), u32(end - first))?
+        let skipped = at - first * SECTOR
+        Ok(data[skipped..skipped + count])
+    }
+
+    fn has_journal(self) -> Result<Bool, Str> { Ok(self.journal) }
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let db = Database.open(Device { journal: args[1] == "journal" })?
+    for query in args.iter().skip(2) {
+        print("query")
+        if let Err(why) = show(db, query) {
+            print("error {why}")
+        }
+    }
+    Ok(nil)
+}
+
+fn show(db: Database<Device>, query: Str) -> Result<Nil, Str> {
+    let parts = query.split("|?")
+    let parameters = parts.iter().skip(1).map(fn(s) -> Value { .Text(s) }).to_list()
+    let rows = db.query(parts[0], parameters)?
+    print("columns {rows.columns.join("|").replace(from: "\n", to: " ")}")
+    while let Some(row) = rows.next()? {
+        print("row {row.iter().map(shown).to_list().join(" ")}")
+    }
+    Ok(nil)
+}
+
+fn shown(value: Value) -> Str {
+    match value {
+        .Null => "N",
+        .Integer(n) => "I{n}",
+        .Real(x) => "R{x}",
+        .Text(s) => "T{bytes(s).hex()}",
+        .Blob(b) => "B{b.hex()}",
+    }
+}
