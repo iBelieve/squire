@@ -1,0 +1,113 @@
+// What the branches of an if or a match tell each other: a case written `.Red` in one can
+// get its enum from another, before or after it.
+//
+// The types of branches meet only once all of them are checked. So those that need to be
+// told are checked last, and what the others give is wanted of them.
+use @/checker/Checker
+use @/places/last_value
+use @/tree/{CaseName, Expr, Stmt}
+use @/types/{INT, Ty, option, result}
+
+/// Whether an expression has to be told the type wanted of it. The branches with the least
+/// need are checked first.
+///
+/// It has no `.Red` in what it gives.
+pub let NO_NEED = 0
+/// It has one, but may know its type without help: `Box.Of(.Red)`, or an if with a branch
+/// that says it.
+pub let SOME_NEED = 1
+/// All that it gives are cases like `.Red`, or hold one: `Some(.Red)`.
+pub let ALL_NEED = 2
+
+pub fn Expr.need(self) -> Int {
+    match self.kind {
+        .Case(case) => case.need(0),
+        .Call { callee: Expr { kind: .Case(case), .. }, args } => case.need(most(args.iter().map(fn(arg) { arg.value }).to_list())),
+        .Record { maker: .Case(case), fields, .. } => case.need(most(fields.iter().map(fn(f) { f.value }).to_list())),
+        .Record { maker: .Record(_), fields, .. } => lesser(most(fields.iter().map(fn(f) { f.value }).to_list()), SOME_NEED),
+        .List(items) | .Tuple(items) => most(items),
+        .Block(body) => block_need(body).unwrap_or(NO_NEED),
+        .If { then, otherwise: Some(other), .. } => need_of_all([block_need(then), other.branch_need()]),
+        .Match { arms, .. } => need_of_all(arms.iter().map(fn(arm) { arm.body.branch_need() }).to_list()),
+        _ => NO_NEED,
+    }
+}
+
+/// `need` for a case that holds something with the need `held`.
+fn CaseName.need(self, held: Int) -> Int {
+    if self.is_implied() {
+        ALL_NEED
+    } else if self.bare {
+        held
+    } else {
+        lesser(held, SOME_NEED)
+    }
+}
+
+fn lesser(a: Int, b: Int) -> Int symmetric(a, b) { if a < b { a } else { b } }
+
+/// The most need of any of them.
+fn most(exprs: List<Expr>) -> Int {
+    var need = NO_NEED
+    for expr in exprs {
+        let more = expr.need()
+        if more > need {
+            need = more
+        }
+    }
+    need
+}
+
+/// The need of a block, if it gives a value.
+pub fn block_need(body: List<Stmt>) -> Option<Int> { Some(last_value(body)?.need()) }
+
+fn Expr.branch_need(self) -> Option<Int> { match self.kind { .Block(body) => block_need(body), _ => Some(self.need()) } }
+
+/// The need of an if or a match whose branches have these. One that gives nothing, as it
+/// leaves, says no type.
+fn need_of_all(branches: List<Option<Int>>) -> Int {
+    var need = NO_NEED
+    var says = false
+    for branch in branches {
+        if let Some(one) = branch {
+            says = says || one < ALL_NEED
+            if one > need {
+                need = one
+            }
+        }
+    }
+    if says { lesser(need, SOME_NEED) } else { need }
+}
+
+/// Whether branches where a `wanted` goes can learn more of their type from each other.
+pub fn Checker.is_open(self, wanted: Option<Ty>) -> Bool {
+    match wanted { Some(ty) => self.unknowns.resolve_deep(ty).has_vars(), None => true }
+}
+
+/// What is `wanted` of the next branch, after one that gives `ty`.
+pub fn Checker.learned(self, wanted: Option<Ty>, ty: Ty) -> Option<Ty> {
+    let more = self.unknowns.resolve_deep(ty)
+    Some(match wanted { Some(known) => self.unknowns.resolve_deep(known).filled(more), None => more })
+}
+
+/// The type, with what it does not know taken from `other`.
+fn Ty.filled(self, other: Ty) -> Ty {
+    match (self, other) {
+        (.Var(_), _) => other,
+        (.List(item), .List(more)) => .List(item.filled(more)),
+        (.Tuple(parts), .Tuple(more)) if parts.len() == more.len() => .Tuple(all_filled(parts.iter().zip(more).to_list())),
+        (.Named { name, args }, .Named { name: of, args: more }) if name == of => .Named { name, args: all_filled(args.iter().zip(more).to_list()) },
+        _ => self,
+    }
+}
+
+fn all_filled(pairs: List<(Ty, Ty)>) -> List<Ty> { pairs.iter().map(fn(pair) { pair.0.filled(pair.1) }).to_list() }
+
+test "branches fill in each other's types" {
+    let (some, ok) = (option(.Tuple([INT, .Var(0)])), result(ok: .Var(1), err: .Str))
+    assert_eq(option(.Var(2)).filled(some), some)
+    assert_eq(some.filled(option(.Tuple([.Var(3), .Bool]))), option(.Tuple([INT, .Bool])))
+    assert_eq(ok.filled(result(ok: .List(INT), err: .Var(4))), result(ok: .List(INT), err: .Str))
+    assert_eq(Ty.List(.Var(5)).filled(.List(.Char)), .List(.Char))
+    assert_eq(some.filled(ok), some)
+}

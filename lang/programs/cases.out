@@ -15,3 +15,12 @@ None Some("a") Some("a") true
 ---
 true Sat sat sat sun
 [Sun]
+---
+Edge Pair { a: Edge, b: In(0) } Edge None
+Edge In(1) In(7) Some(Edge)
+In(2) Pair { a: Edge, b: In(2) } In(3) Some(In(2))
+In(3) Pair { a: Edge, b: In(3) } In(4) Some(In(3))
+In(4) Pair { a: Edge, b: In(4) } In(5) Some(In(9))
+closing a
+closing b
+0 1 2

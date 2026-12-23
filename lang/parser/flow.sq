@@ -2,6 +2,7 @@
 // what they move and know of interfaces.
 use @/checker/{Checker, LOOP_ITER}
 use @/define/STREAM
+use @/hints/{ALL_NEED, NO_NEED, SOME_NEED, block_need}
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
 use @/notes/Note
 use @/own/{LoopMoves, collection}
@@ -111,18 +112,29 @@ pub fn Checker.end_branches(self, all: Branches) {
 pub fn Checker.if_type(self, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
     let known = self.condition(cond)?
     let all = self.branches()
+    let then_need = block_need(then).unwrap_or(NO_NEED)
+    let else_need = match otherwise { Some(other) => other.need(), None => then_need }
+    // Whether one can tell the other its type.
+    let tells = then_need != else_need && self.is_open(wanted)
+    var then_wants = wanted
+    var early: Option<(Ty, Bool)> = None
+    if tells && then_need > else_need {
+        let first = self.else_branch(all, known, otherwise, wanted)?
+        then_wants = self.learned(wanted, first.0)
+        early = Some(first)
+    }
     self.start_branch(all)
     let _ = self.know(known.holds)
-    let then_type = self.block_for(then, wanted)?
+    let then_type = self.block_for(then, then_wants)?
     if otherwise is None {
         // Nothing takes the value.
         self.value_unused(then, then_type)?
     }
     let then_leaves = self.end_branch(all)
-    self.start_branch(all)
-    let _ = self.know(known.fails)
-    let else_type = match otherwise { Some(other) => self.expr_for(other, wanted)?, None => Ty.Nil }
-    let else_leaves = self.end_branch(all)
+    let (else_type, else_leaves) = match early {
+        Some(first) => first,
+        None => self.else_branch(all, known, otherwise, if tells { self.learned(wanted, then_type) } else { wanted })?,
+    }
     self.end_branches(all)
     // `if !available Clock { return }`: what follows ran the other branch.
     if then_leaves {
@@ -139,6 +151,14 @@ pub fn Checker.if_type(self, cond: Expr, then: List<Stmt>, otherwise: Option<Exp
         return Err("the branches of this if give different types, {self.shown(both[0])} and {self.shown(both[1])}: end both with the same type")
     }
     Ok(both[0])
+}
+
+/// Check the else of an if: its type, and whether it leaves.
+fn Checker.else_branch(self, all: Branches, known: KnownAfter, otherwise: Option<Expr>, wanted: Option<Ty>) -> Result<(Ty, Bool), Str> {
+    self.start_branch(all)
+    let _ = self.know(known.fails)
+    let ty = match otherwise { Some(other) => self.expr_for(other, wanted)?, None => Ty.Nil }
+    Ok((ty, self.end_branch(all)))
 }
 
 /// `left && right`, or `||`. The right may not run: if it leaves, what follows ran only
@@ -179,8 +199,13 @@ pub fn Checker.match_type(self, subject: Expr, arms: List<Arm>, form: Form, want
     let all = self.branches()
     // What the guards so far moved: they ran before a later arm.
     var guards = Moves.new()
-    var types: List<Ty> = []
-    for arm in arms {
+    let needs = arms.iter().map(fn(arm) { arm.body.need() }).to_list()
+    // Whether some have to wait until the others are checked, to be told their type.
+    let tells = form != .IfLet && needs.iter().any(fn(need) { need != NO_NEED }) && self.is_open(wanted)
+    var types = arms.iter().map(fn(_) { Ty.Nil }).to_list()
+    var wants = wanted
+    var waiting: List<Waiting> = []
+    for (i, arm) in arms.iter().enumerate() {
         self.start_branch(all)
         for ((depth, name), moved) in guards.all.iter() {
             self.moved.add(depth, name, moved)
@@ -191,14 +216,66 @@ pub fn Checker.match_type(self, subject: Expr, arms: List<Arm>, form: Form, want
             let _ = self.know(known_after(guard).holds)
             guards = self.moved.copy()
         }
-        types.push(self.arm_type(arm.body, form, wanted)?)
+        if tells && needs[i] != NO_NEED {
+            waiting.push(self.set_aside(i, lent))
+            continue
+        }
+        types[i] = self.arm_type(arm.body, form, wanted)?
         self.end_match(lent)
         let _ = self.end_branch(all)
+        if tells {
+            wants = self.learned(wants, types[i])
+        }
+    }
+    for need in [SOME_NEED, ALL_NEED] {
+        for one in waiting.iter().filter(fn(w) { needs[w.arm] == need }) {
+            self.go_on(one)
+            types[one.arm] = self.arm_type(arms[one.arm].body, form, wants)?
+            self.end_match(one.lent is Some(_))
+            let _ = self.end_branch(all)
+            wants = self.learned(wants, types[one.arm])
+        }
     }
     self.end_branches(all)
     let result = self.same_arms(arms, types, form)?
     self.fits_all(arms, looked.ty, form)?
     Ok(result)
+}
+
+/// An arm whose pattern and guard are checked, and whose body waits for what the others say
+/// of its type; and what is known where that starts.
+class Waiting {
+    arm: Int,
+    scope: Map<Str, Local>,
+    /// The place lent to it, if one is, and what errors call the arm.
+    lent: Option<(Place, Str)>,
+    moved: Moves,
+    names: Snapshots,
+    available: Interfaces,
+}
+
+/// Leave the arm number `arm`, whose body is next, for later.
+fn Checker.set_aside(self, arm: Int, is_lent: Bool) -> Waiting {
+    Waiting {
+        arm,
+        scope: self.scopes.pop(),
+        lent: if is_lent { Some(self.lent_places.pop()) } else { None },
+        moved: self.moved,
+        names: self.snapshots,
+        available: self.available,
+    }
+}
+
+/// Go on with it.
+fn Checker.go_on(self, waiting: Waiting) {
+    self.scopes.push(waiting.scope)
+    if let Some(lent) = waiting.lent {
+        self.lent_places.push(lent)
+    }
+    self.moved = waiting.moved
+    self.snapshots = waiting.names
+    self.available = waiting.available
+    self.diverges = false
 }
 
 fn Checker.arm_type(self, body: Expr, form: Form, wanted: Option<Ty>) -> Result<Ty, Str> {

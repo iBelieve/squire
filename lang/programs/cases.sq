@@ -87,3 +87,31 @@ fn Day.first() -> Day { .Sat }
 fn all<T: Name>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.name() }).to_list().join(" ") }
 print(Day.Sun.rest(), Day.first(), Day.Sat.name(), all([Day.Sat, .Sun]))
 print([Day.Sat, .Sun, .Sat].iter().filter(fn(d) { d != .Sat }).to_list())
+---
+// A case gets its enum from the other branches, before it or after it.
+enum Side { Edge, In(Int), Pair { a: Side, b: Side } }
+fn side_of(n: Int) -> Side { if n == 0 { .Edge } else { .In(n) } }
+for n in 0..5 {
+    let first = if n == 1 { .Edge } else { side_of(n) }
+    let last = if n == 1 { side_of(n) } else { .Pair { a: .Edge, b: .In(n) } }
+    let chain = if n == 0 { .Edge } else if n == 1 { .In(7) } else { side_of(n + 1) }
+    let arm = match n {
+        0 => None,
+        1 if first == .Edge => Some(.Edge),
+        m if m < 4 => Some(.In(m)),
+        _ => Some(side_of(9)),
+    }
+    print(first, last, chain, arm)
+}
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.is(self, name: Str) -> Bool { self.name == name }
+fn ends(own file: Option<File>) -> Int {
+    let side = match file {
+        None => .Edge,
+        Some(f) if f.is("a") => .In(f.name.byte_len()),
+        Some(f) => { drop(f); side_of(2) }
+    }
+    match side { .In(n) => n, .Edge | .Pair { .. } => 0 }
+}
+print(ends(None), ends(Some(File { name: "a" })), ends(Some(File { name: "b" })))

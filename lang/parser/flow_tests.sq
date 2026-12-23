@@ -213,3 +213,37 @@ test "matches, conditions and loops, one input after another" {
         ],
     ])
 }
+
+test "a case gets its enum from the other branches" {
+    all_follow([
+        [
+            ("enum Side {{ Edge, In(Int), Pair {{ a: Side, b: Side }} }}; enum Box<T> {{ Of(T) }}; resource File {{ n: Int }}; fn side() -> Side {{ .Edge }}; fn eat(own f: File) -> Bool {{ f.n == 1 }}", "enum Side; enum Box<T>; resource File; side: fn() -> Side; eat: fn(File) -> Bool"),
+            ("let s = if true {{ side() }} else {{ .Edge }}", "s: Side"),
+            ("let s = if true {{ .Edge }} else {{ side() }}", "s: Side"),
+            ("let s = if true {{ .Edge }} else if false {{ .In(1) }} else {{ side() }}", "s: Side"),
+            ("let s = if true {{ if false {{ .Edge }} else {{ side() }} }} else {{ .Edge }}", "s: Side"),
+            ("fn f(b: Bool) {{ let s = if b {{ .Edge }} else if !b {{ return }} else {{ side() }}; print(\"{{s}}\") }}", "f: fn(Bool)"),
+            ("let s = match 3 {{ 1 => .Edge, 2 => .In(4), 3 => {{ print(1); .Pair {{ a: .Edge, b: .In(2) }} }}, _ => side() }}", "s: Side"),
+            ("let s = match 3 {{ 1 => None, 2 => Some(.Edge), _ => Some(side()) }}", "s: Option<Side>"),
+            ("let s = match 3 {{ 1 => Err(.Edge), 2 => Ok(3), _ => Err(side()) }}", "s: Result<Int, Side>"),
+            ("let s = if true {{ (.Edge, [.In(1)]) }} else {{ (side(), [side()]) }}", "s: (Side, List<Side>)"),
+            ("let s = if true {{ .Of(.Edge) }} else {{ Box.Of(side()) }}", "s: Box<Side>"),
+            ("let s = if true {{ .Of(1) }} else {{ Box.Of(2) }}", "s: Box<Int>"),
+            ("let s = if true {{ .Edge }} else {{ Side.Pair {{ a: .Edge, b: .Edge }} }}", "s: Side"),
+            ("let s = if let Some(n) = Some(1) {{ .In(n) }} else {{ side() }}", "s: Side"),
+            ("let s = [if true {{ .Edge }} else {{ side() }}]", "s: List<Side>"),
+            ("fn f(n: Int, own a: File) -> Str {{ let s = match n {{ 1 if eat(a) => .Edge, 2 => .In(1), _ => side() }}; \"{{s}}\" }}", "f: fn(Int, File) -> Str"),
+            ("fn f(n: Int, own a: File) -> Str {{ let s = match n {{ 1 if eat(a) => .Edge, 2 => .In(a.n), _ => side() }}; \"{{s}}\" }}", "1:85: a was moved on line 1, so it cannot be used after that"),
+            ("fn f(n: Int, own a: File) -> Str {{ let s = match n {{ 1 => .In(a.n), 2 if eat(a) => side(), _ => .Edge }}; \"{{s}}\" }}", "f: fn(Int, File) -> Str"),
+            ("fn f(own a: File) -> Str {{ let s = if eat(a) {{ .Edge }} else {{ side() }}; \"{{s}}{{a.n}}\" }}", "1:78: a was moved on line 1, so it cannot be used after that"),
+            ("fn f(b: Bool, own a: File) -> Str {{ let s = if b {{ .In(if eat(a) {{ 1 }} else {{ 2 }}) }} else {{ side() }}; \"{{s}}{{a.n}}\" }}", "1:108: a was moved on line 1, so it cannot be used after that"),
+            ("let s = if true {{ .Edge }} else {{ .In(1) }}", "1:19: nothing here says which enum .Edge is a case of: write Side.Edge"),
+            ("let s = if true {{ .Edgy }} else {{ side() }}", "1:19: Side has no case Edgy (its cases: Edge, In, Pair)"),
+            ("let s = if true {{ .Edge }} else {{ 1 }}", "1:19: nothing here says which enum .Edge is a case of: write Side.Edge"),
+            ("let s = match 1 {{ 1 => .Edge, n => side() }}", "1:31: n is never used: use it, delete it, or name it _n"),
+            ("let s = match 1 {{ 1 => .In(true), _ => side() }}", "1:28: the value in .In should be Int, not Bool"),
+            ("if true {{ .Edge }}", "1:11: nothing here says which enum .Edge is a case of: write Side.Edge"),
+            ("if let Some(_) = Some(1) {{ .Edge }}", "1:28: nothing here says which enum .Edge is a case of: write Side.Edge"),
+        ],
+    ])
+}
