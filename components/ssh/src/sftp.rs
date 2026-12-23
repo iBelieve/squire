@@ -14,6 +14,9 @@
 //! The same goes for reading: a larger file comes from the store as it is
 //! read. So clients can go back and forth in small files, but have to take
 //! and give large ones in order, as `scp` and `sftp` do.
+//!
+//! Clients see when the store's files and folders last changed. A file with
+//! changes that are not saved yet has no date: it gets one from the store.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -44,6 +47,8 @@ pub trait Files {
     type Reading: Reading;
     type Saving: Saving;
 
+    /// The time, in seconds since 1970.
+    fn now(&self) -> u64;
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String>;
     async fn read(&self, path: &[String]) -> Result<Self::Reading, String>;
     /// Start to save the file `path`.
@@ -71,6 +76,19 @@ pub struct Entry {
     pub name: String,
     /// A file's size, or None for a folder.
     pub size: Option<u64>,
+    /// When it last changed, in seconds since 1970, if that is known.
+    pub modified: Option<u64>,
+}
+
+impl Entry {
+    /// `/`, or a zone: the store has no dates for them.
+    fn top(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            size: None,
+            modified: None,
+        }
+    }
 }
 
 const ZONES: [&str; 2] = ["system", "user"];
@@ -91,6 +109,7 @@ const STATUS_UNSUPPORTED: u32 = 8;
 
 const ATTRIBUTE_SIZE: u32 = 1;
 const ATTRIBUTE_PERMISSIONS: u32 = 4;
+const ATTRIBUTE_TIMES: u32 = 8;
 
 /// What went wrong with a request: a status, and a message for people.
 type Failure = (u32, String);
@@ -111,6 +130,7 @@ enum Handle<F: Files> {
     File(File<F::Saving>),
     Large(Large<F::Reading>),
     Folder {
+        modified: Option<u64>,
         entries: Vec<Entry>,
         /// How many were answered with.
         given: usize,
@@ -133,6 +153,8 @@ struct File<S> {
     /// The size of what was there, if that was too large to keep. The new
     /// contents have to take the place of all of it.
     old_size: u64,
+    /// When what was there last changed.
+    modified: Option<u64>,
     /// Whether it has to be saved.
     is_changed: bool,
     /// Whether some of what was written is missing: then the file stays as it
@@ -148,6 +170,11 @@ impl<S> File<S> {
 
     fn size(&self) -> u64 {
         self.end().max(self.old_size)
+    }
+
+    /// When it last changed: nobody knows before it is saved.
+    fn modified(&self) -> Option<u64> {
+        self.modified.filter(|_| !self.is_changed)
     }
 
     /// Whether some of what was there, and was not kept, is still in it.
@@ -166,6 +193,7 @@ impl<S> File<S> {
 /// A file too large to keep, which is open to be read.
 struct Large<R> {
     size: u64,
+    modified: Option<u64>,
     parts: R,
     /// What came last, from byte `start` of the file on.
     data: Vec<u8>,
@@ -360,16 +388,17 @@ impl<F: Files> Sftp<F> {
             }
             STAT | LSTAT => {
                 let entry = self.entry(&message.path()?)?;
-                Ok(reply(ATTRIBUTES, id).attributes(entry.size))
+                Ok(reply(ATTRIBUTES, id).attributes(entry.size, entry.modified))
             }
             FSTAT => {
                 let number = self.number(&mut message)?;
-                let size = match &self.handles[number] {
-                    Some(Handle::File(file)) => Some(file.size()),
-                    Some(Handle::Large(file)) => Some(file.size),
-                    _ => None,
+                let (size, modified) = match &self.handles[number] {
+                    Some(Handle::File(file)) => (Some(file.size()), file.modified()),
+                    Some(Handle::Large(file)) => (Some(file.size), file.modified),
+                    Some(Handle::Folder { modified, .. }) => (None, *modified),
+                    None => (None, None),
                 };
-                Ok(reply(ATTRIBUTES, id).attributes(size))
+                Ok(reply(ATTRIBUTES, id).attributes(size, modified))
             }
             // Squire's files have no owners, permissions or times to set.
             SETSTAT => match message.path().and_then(|path| self.entry(&path))? {
@@ -390,12 +419,16 @@ impl<F: Files> Sftp<F> {
             }
             OPENDIR => {
                 let path = message.path()?;
-                let entries = self.entries(&path)?;
-                Ok(self.add(id, Handle::Folder { entries, given: 0 }))
+                let folder = Handle::Folder {
+                    modified: self.entry(&path)?.modified,
+                    entries: self.entries(&path)?,
+                    given: 0,
+                };
+                Ok(self.add(id, folder))
             }
             READDIR => {
                 let number = self.number(&mut message)?;
-                let Some(Handle::Folder { entries, given }) = &mut self.handles[number] else {
+                let Some(Handle::Folder { entries, given, .. }) = &mut self.handles[number] else {
                     return Err(failure("this is a file"));
                 };
                 let next = &entries[*given..entries.len().min(*given + MAX_ENTRIES)];
@@ -403,12 +436,13 @@ impl<F: Files> Sftp<F> {
                     return Err((STATUS_END, "End of folder".into()));
                 }
                 *given += next.len();
+                let now = self.files.now();
                 let answer = reply(NAME, id).u32(next.len() as u32);
                 Ok(next.iter().fold(answer, |answer, entry| {
                     answer
                         .string(entry.name.as_bytes())
-                        .string(long_name(entry).as_bytes())
-                        .attributes(entry.size)
+                        .string(long_name(entry, now).as_bytes())
+                        .attributes(entry.size, entry.modified)
                 }))
             }
             REMOVE | RMDIR => {
@@ -478,6 +512,7 @@ impl<F: Files> Sftp<F> {
             Err((STATUS_NO_FILE, _)) if writes && flags & OPEN_CREATE != 0 => None,
             Err(e) => return Err(e),
         };
+        let modified = entry.as_ref().and_then(|entry| entry.modified);
         let size = match entry {
             Some(Entry { size: None, .. }) => return Err(failure("this is a folder")),
             Some(_) if flags & OPEN_EXCLUSIVE != 0 => return Err(failure("the file is there already")),
@@ -511,6 +546,7 @@ impl<F: Files> Sftp<F> {
                     if !writes {
                         return Ok(Handle::Large(Large {
                             size,
+                            modified,
                             parts: self.files.read(&path).await.map_err(failure)?,
                             data: Vec::new(),
                             start: 0,
@@ -537,6 +573,7 @@ impl<F: Files> Sftp<F> {
             writes,
             appends: flags & OPEN_APPEND != 0,
             old_size,
+            modified,
             is_changed: is_new,
             is_broken: false,
         }))
@@ -720,11 +757,7 @@ impl<F: Files> Sftp<F> {
 
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, Failure> {
         if path.is_empty() {
-            let zones = ZONES.iter().map(|&zone| Entry {
-                name: zone.into(),
-                size: None,
-            });
-            return Ok(zones.collect());
+            return Ok(ZONES.map(Entry::top).into());
         }
         match self.entry(path)?.size {
             None => self.files.entries(path).map_err(failure),
@@ -739,6 +772,7 @@ impl<F: Files> Sftp<F> {
             (Some(file), Some(name)) => Ok(Entry {
                 name: name.clone(),
                 size: Some(file.size()),
+                modified: file.modified(),
             }),
             _ => self.stored(path),
         }
@@ -747,17 +781,11 @@ impl<F: Files> Sftp<F> {
     /// What the store has at `path`.
     fn stored(&self, path: &[String]) -> Result<Entry, Failure> {
         let Some((name, folder)) = path.split_last() else {
-            return Ok(Entry {
-                name: "/".into(),
-                size: None,
-            });
+            return Ok(Entry::top("/"));
         };
         if folder.is_empty() {
             return match ZONES.contains(&name.as_str()) {
-                true => Ok(Entry {
-                    name: name.clone(),
-                    size: None,
-                }),
+                true => Ok(Entry::top(name)),
                 false => Err(no_file()),
             };
         }
@@ -824,15 +852,67 @@ fn resolve(path: &str) -> Vec<String> {
     names
 }
 
-/// An entry's line for people, as `ls -l` shows it.
-fn long_name(entry: &Entry) -> String {
+/// An entry's line for people, as `ls -l` shows it at the time `now`.
+fn long_name(entry: &Entry, now: u64) -> String {
     let kind = if entry.size.is_some() {
         "-rw-------"
     } else {
         "drwx------"
     };
     let size = entry.size.unwrap_or(0);
-    format!("{kind} 1 squire squire {size:>10} {}", entry.name)
+    let date = entry
+        .modified
+        .map(|modified| date(modified, now))
+        .unwrap_or_default();
+    format!("{kind} 1 squire squire {size:>10} {date:12} {}", entry.name)
+}
+
+/// The date `seconds` after the start of 1970, in UTC, as `ls -l` shows it at
+/// the time `now`: with the time of day (`Dec 23 09:46`), or with the year
+/// (`Dec 23  2025`) if it is over half a year ago or still to come.
+fn date(seconds: u64, now: u64) -> String {
+    const DAY: u64 = 24 * 60 * 60;
+    const HALF_YEAR: u64 = 365 * DAY / 2;
+    // The calendar repeats every 400 years.
+    const CYCLE: u64 = 400 * 365 + 97;
+    let is_recent = now.checked_sub(seconds).is_some_and(|age| age < HALF_YEAR);
+    let mut left = seconds / DAY;
+    let mut year = 1970 + left / CYCLE * 400;
+    left %= CYCLE;
+    let is_leap =
+        |year: u64| year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    while left >= 365 + u64::from(is_leap(year)) {
+        left -= 365 + u64::from(is_leap(year));
+        year += 1;
+    }
+    let months = [
+        ("Jan", 31),
+        ("Feb", 28 + u64::from(is_leap(year))),
+        ("Mar", 31),
+        ("Apr", 30),
+        ("May", 31),
+        ("Jun", 30),
+        ("Jul", 31),
+        ("Aug", 31),
+        ("Sep", 30),
+        ("Oct", 31),
+        ("Nov", 30),
+        ("Dec", 31),
+    ];
+    let mut name = "";
+    for (month, days) in months {
+        name = month;
+        if left < days {
+            break;
+        }
+        left -= days;
+    }
+    let day = left + 1;
+    let minutes = seconds % DAY / 60;
+    match is_recent {
+        true => format!("{name} {day:>2} {:02}:{:02}", minutes / 60, minutes % 60),
+        false => format!("{name} {day:>2}  {year}"),
+    }
 }
 
 /// A message's fields, in order.
@@ -914,15 +994,24 @@ impl Writer {
         message
     }
 
-    /// Those of a file of `size` bytes, or of a folder.
-    fn attributes(self, size: Option<u64>) -> Writer {
-        match size {
+    /// Those of a file of `size` bytes, or of a folder, that last changed at
+    /// `modified`. Dates past 2106 do not fit, and are left out.
+    fn attributes(self, size: Option<u64>, modified: Option<u64>) -> Writer {
+        let modified = modified.and_then(|seconds| u32::try_from(seconds).ok());
+        let times = modified.map_or(0, |_| ATTRIBUTE_TIMES);
+        let message = match size {
             Some(size) => {
-                let mut message = self.u32(ATTRIBUTE_SIZE | ATTRIBUTE_PERMISSIONS);
+                let mut message = self.u32(ATTRIBUTE_SIZE | ATTRIBUTE_PERMISSIONS | times);
                 message.0.extend(size.to_be_bytes());
                 message.u32(0o100600)
             }
-            None => self.u32(ATTRIBUTE_PERMISSIONS).u32(0o040700),
+            None => self.u32(ATTRIBUTE_PERMISSIONS | times).u32(0o040700),
+        };
+        match modified {
+            // When it was last read, which the store does not keep, comes
+            // first.
+            Some(seconds) => message.u32(seconds).u32(seconds),
+            None => message,
         }
     }
 }

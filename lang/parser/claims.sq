@@ -23,6 +23,7 @@
 // ```
 use @/lexer/Pos
 use @/tree/{Expr, FieldValue, Name, Needed, Stmt}
+use @/tree/ExprKind
 
 /// The name that an `ensures` has for what the function gives.
 pub let RESULT = "result"
@@ -41,9 +42,9 @@ pub fn Claims.around(self, own body: List<Stmt>, at: Pos, end: U32) -> List<Stmt
     if self.ensures.len() == 0 {
         return joined([self.requires, body])
     }
-    let value = Expr { at, kind: .Body(body) }
+    let value = Expr.of(at, .Body(body))
     let run = Stmt { at, end, public: false, kind: .Let { name: Name.of(RESULT), ty: None, value, mutable: false } }
-    let gives = Stmt { at, end: at.line, public: false, kind: .Expr(Expr { at, kind: .Var(Name.of(RESULT)) }) }
+    let gives = Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Var(Name.of(RESULT)))) }
     joined([self.requires, self.olds, [run], self.ensures, [gives]])
 }
 
@@ -101,9 +102,9 @@ class Shown {
 }
 
 fn Shown.look(self, expr: Expr) {
-    if let Some(name) = path(expr) {
+    if let Some((name, value)) = path(expr) {
         if !self.own_names.contains(name.split(".")[0]) && !self.values.iter().any(fn(v) { v.name == name }) {
-            self.values.push(FieldValue { name, value: expr })
+            self.values.push(FieldValue { name, value })
         }
         return
     }
@@ -143,14 +144,22 @@ fn Shown.look(self, expr: Expr) {
 }
 
 /// How `expr` is written, if it is a name, a field of one, or the length of
-/// either.
-fn path(expr: Expr) -> Option<Str> {
-    match expr.kind {
-        .Var(name) => if is_type(expr) { None } else { Some(name.text) },
-        .Field { base, name } => Some("{path(base)?}.{name}"),
-        .Method { base, name: "len", args } if args.len() == 0 => Some("{path(base)?}.len()"),
-        _ => None,
+/// either; with an expression like it, which the checker notes other things of: to show
+/// a value is not to use it.
+fn path(expr: Expr) -> Option<(Str, Expr)> {
+    let (text, kind) = match expr.kind {
+        .Var(name) if !is_type(expr) => (name.text, expr.kind),
+        .Field { base, name } => {
+            let (of, held) = path(base)?
+            ("{of}.{name}", ExprKind.Field { base: held, name })
+        }
+        .Method { base, name: "len", args } if args.len() == 0 => {
+            let (of, held) = path(base)?
+            ("{of}.len()", ExprKind.Method { base: held, name: "len", args: [] })
+        }
+        _ => return None,
     }
+    Some((text, Expr.of(expr.at, kind)))
 }
 
 /// Whether it is a type's name, as in `Point.new()`.

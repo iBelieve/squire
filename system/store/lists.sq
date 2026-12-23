@@ -1,0 +1,139 @@
+// The list of versions that a file in a zone is (versions.sq), on the disk.
+use @/blobs/{keep, load_all, release}
+use @/history/{NEWEST, sorted_out}
+use @/store/{Store, TMP}
+use @/unversioned/{is_unversioned, mark}
+use @/versions/{Saved, Version, no_versions, parse}
+use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
+
+/// The versions that `file` lists.
+pub fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Version>, Str> {
+    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
+}
+
+/// The newest version of `file`, if it has one.
+pub fn newest<D: Disk>(store: Store<D>, file: Inode) -> Result<Option<Version>, Str> {
+    Ok(listed(store, file)?.last())
+}
+
+/// Make `saved`, whose use is counted, the newest version of `file`, and drop
+/// the old ones that need not stay. Gives the new version's number.
+pub fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
+    var versions = listed(store, file)?
+    let number = match versions.last() {
+        Some(last) => last.number + 1,
+        None => 1,
+    }
+    let new = Version { number: number, saved: saved, time: store.now() }
+    versions.push(new)
+    let (kept, dropped) = sorted_out(versions)
+    if dropped.len() == 0 {
+        let _ = store.volume.write(file, file.size, bytes(new.line()))?
+    } else {
+        drop_versions(store, file, dropped, kept)?
+    }
+    Ok(number)
+}
+
+/// Drop the versions `dropped` of `file`, so that it has those in `kept`.
+fn drop_versions<D: Disk>(store: Store<D>, file: Inode, dropped: List<Version>, kept: List<Version>) -> Result<Nil, Str> {
+    for version in dropped {
+        release(store, version.saved)?
+    }
+    // The list can be longer than Bytes can hold.
+    var at = 0
+    var part = bytes(no_versions())
+    for version in kept {
+        part.push_bytes(bytes(version.line()))
+        if part.len() > MAX_READ / 4 {
+            let _ = store.volume.write(file, at, part)?
+            at += part.len()
+            part = bytes(0)
+        }
+    }
+    let _ = store.volume.write(file, at, part)?
+    let _ = store.volume.truncate(file, at + part.len())?
+    Ok(nil)
+}
+
+/// The versions that `file` has. An unversioned one has none.
+fn had<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Version>, Str> {
+    if is_unversioned(store, file)? { Ok([]) } else { listed(store, file) }
+}
+
+/// Remove the file `name` in `folder`, and what none but its versions use. One
+/// change drops at most `at_once` versions.
+pub fn erase<D: Disk>(store: Store<D>, folder: Str, name: Str, at_once: Int) -> Result<Nil, Str> {
+    let path = "{folder}/{name}"
+    while true {
+        let versions = had(store, store.inode(path)?)?
+        if versions.len() <= at_once {
+            break
+        }
+        store.change(fn() {
+            drop_versions(store, store.inode(path)?, dropped: versions[0..at_once], kept: versions[at_once..versions.len()])
+        })?
+    }
+    store.change(fn() {
+        let file = store.inode(path)?
+        for version in had(store, file)? {
+            release(store, version.saved)?
+        }
+        store.volume.remove(store.inode(folder)?, name)
+    })
+}
+
+/// The path of the file these tests have.
+let LIST = "{TMP}/list"
+
+/// Save `text` as its newest version.
+fn save(store: Store<Memory>, text: Str) -> Result<Int, Str> {
+    let saved = Saved.of(bytes(text))
+    store.change(fn() {
+        keep(store, saved, bytes(text))?
+        add_version(store, store.inode(LIST)?, saved)
+    })
+}
+
+/// A store with that file, which has no versions.
+fn with_list() -> Result<Store<Memory>, Str> {
+    let store = Store.open(formatted(.Plain)?)?
+    let _ = store.change(fn() { store.make_file(LIST, bytes(no_versions())) })?
+    Ok(store)
+}
+
+test "old versions go, with what only they had" {
+    let store = with_list()?
+    assert_eq(newest(store, store.inode(LIST)?)?, None)
+    // The clock stands still, so all of them are of one day.
+    for i in 0..NEWEST + 2 {
+        assert_eq(save(store, "{i}")?, i + 1)
+    }
+    let versions = listed(store, store.inode(LIST)?)?
+    assert_eq((versions.len(), versions[0].number), (NEWEST, 3))
+    assert_eq(newest(store, store.inode(LIST)?)?.map(fn(v) { v.number }), Some(NEWEST + 2))
+    assert(load_all(store, Saved.of(bytes("1"))) is Err(_), "what a dropped version had is still there")
+    assert_eq(load_all(store, versions[0].saved)?, bytes("2"))
+}
+
+test "a file with many versions is erased in parts" {
+    let store = with_list()?
+    for text in ["a", "b", "a", "b", "c"] {
+        let _ = save(store, text)?
+    }
+    erase(store, folder: TMP, name: "list", at_once: 2)?
+    assert_eq(store.find(LIST)?, None)
+    for text in ["a", "b", "c"] {
+        assert(load_all(store, Saved.of(bytes(text))) is Err(_), "what it had is still there")
+    }
+}
+
+test "an unversioned file is erased" {
+    let store = with_list()?
+    store.change(fn() {
+        let _ = store.volume.write(store.inode(LIST)?, 0, bytes("not a list of versions"))?
+        mark(store, store.inode(LIST)?)
+    })?
+    erase(store, folder: TMP, name: "list", at_once: 2)?
+    assert_eq(store.find(LIST)?, None)
+}

@@ -627,10 +627,10 @@ impl Items<'_> {
         match expr {
             Expr::Nil => self.label("nil"),
             Expr::Bool(b) => self.literal("Bool", b.to_string()),
-            Expr::Int(n, width) => self.literal(format!("{:?}", width.get()), n.to_string()),
+            Expr::Int(n, width) => self.literal(format!("{:?}", width), n.to_string()),
             Expr::Float(x) => self.literal("Float", format!("{x:?}")),
             Expr::Char(c, byte) => {
-                let ty = if byte.get() { "U8" } else { "Char" };
+                let ty = if *byte { "U8" } else { "Char" };
                 self.literal(ty, format!("{c:?}"))
             }
             Expr::Str(s) => self.literal("Str", format!("{s:?}")),
@@ -680,7 +680,7 @@ impl Items<'_> {
                 self.expr(b);
             }
             Expr::Call(callee, args, new) => {
-                match &*new.borrow() {
+                match new {
                     // `Counter(args)`: its static function `new`.
                     Some(f) => self.label(format!("call {f}")),
                     None => {
@@ -691,7 +691,7 @@ impl Items<'_> {
                 self.args(args);
             }
             Expr::Method(base, name, args, callee) => {
-                self.label(format!("method {name} {:?}", callee.borrow()));
+                self.label(format!("method {name} {:?}", callee));
                 self.expr(base);
                 self.args(args);
             }
@@ -1105,10 +1105,7 @@ print(a([1]) + b([2]) + c([3]))
 
     #[test]
     fn the_prelude_has_no_repeats() {
-        let prelude = crate::parser::prelude();
-        Checker::default()
-            .check_program(&prelude)
-            .expect("the prelude checks");
-        assert_eq!(diagnostics(PRELUDE, &prelude), []);
+        let (_, prelude) = Checker::new();
+        assert_eq!(diagnostics(PRELUDE, &prelude.block), []);
     }
 }

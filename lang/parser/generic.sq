@@ -1,0 +1,205 @@
+// Generic functions, and which of their type parameters can stand for a resource.
+//
+// Nothing in a function's signature says so, as nothing says whether it suspends: its code does. A type parameter can if the
+// code is right with that type a resource: it moves each value once, say. So each function is checked again for each of its type
+// parameters.
+use @/checker/{Checker, User}
+use @/exprs/holds_iter
+use @/known/{Ask, TypeParam}
+use @/lexer/Pos
+use @/own/{collection, lent_error, lent_list_error}
+use @/records/copied_resource
+use @/tree/{Function, Stmt}
+use @/types/Ty
+
+/// How code uses a generic function.
+pub enum Use {
+    /// It calls it, or makes a resource whose `drop` it is.
+    Call,
+    /// It passes it on, or stores it.
+    Value,
+    /// It calls it as a trait's method: which function runs depends on a type parameter.
+    Trait,
+}
+
+/// A type argument chosen for a generic function.
+pub record Instance {
+    /// The function, and which of its type parameters.
+    of: TypeParam,
+    ty: Ty,
+    at: Pos,
+    how: Use,
+    /// Whose code it is in.
+    user: User,
+}
+
+/// Only so many type parameters of a function can stand for resources.
+let MAX_RESOURCE_PARAMS = 64
+
+/// Note that the generic function `name` is used, as `how`, with the type arguments `args`.
+pub fn Checker.note_instances(self, name: Str, args: List<Ty>, how: Use) {
+    for (param, ty) in args.iter().enumerate() {
+        // A trait's method is lent what its first is the type of.
+        if param > 0 || how != .Trait {
+            self.instances.push(Instance { of: TypeParam { function: name, param }, ty, at: self.at, how, user: self.user_now() })
+        }
+    }
+}
+
+/// Check what the statement just checked did with values whose types were not known yet, now that they are; and note which generic
+/// functions it gave a resource for a type parameter.
+pub fn Checker.check_instances(self) -> Result<Nil, Str> {
+    self.moves_were_fine()?
+    for (ty, name, at) in replace(self.copies, []) {
+        if self.is_affine(ty) {
+            self.at = at
+            return Err(copied_resource(name))
+        }
+    }
+    for ty in replace(self.class_args, []) {
+        if self.is_affine(ty) {
+            return Err("a class cannot hold a resource ({self.shown(ty)}): make {ty.key().unwrap_or("it")} a resource to hold one")
+        }
+    }
+    for one in replace(self.instances, []) {
+        if holds_iter(self.unknowns.resolve_deep(one.ty)) {
+            return Err("generic functions cannot take an Iter ({self.shown(one.ty)}): an Iter is used where it is made")
+        }
+        if self.is_affine(one.ty) {
+            self.given.push(one)
+        }
+    }
+    Ok(nil)
+}
+
+/// Fail if a variable that moved, or was used after it may have, turns out to be one that cannot.
+fn Checker.moves_were_fine(self) -> Result<Nil, Str> {
+    for moved in replace(self.lent_moves, []) {
+        self.at = moved.at
+        if self.is_affine(moved.ty) {
+            return Err(lent_error(moved.name))
+        }
+        if let (Some(lender), Some(kind)) = (moved.lender, collection(self.resolve(moved.ty))) {
+            return Err(lent_list_error(shown: moved.name, root: moved.name, lender, kind, copy: moved.name))
+        }
+    }
+    for one in replace(self.unsure_uses, []) {
+        if self.is_affine(one.ty) {
+            self.at = one.at
+            return Err(one.problem)
+        }
+    }
+    Ok(nil)
+}
+
+fn not_called(f: Str, how: Use) -> Str {
+    if how == .Trait {
+        "it is a trait's method, and those cannot (not yet)"
+    } else {
+        "only a call gives it one, so call it in a function: fn(x) {{ {f}(x) }}"
+    }
+}
+
+/// Work out which type parameters of the generic functions of `program` can stand for a resource, and fail if one that cannot was
+/// given one.
+pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
+    let trial = self.trial()
+    for stmt in program {
+        let .Fn(def) = stmt.kind else { continue }
+        let Some(global) = self.known.globals.get(def.title()) else { continue }
+        global.moves = (0..global.scheme.params.len()).iter().map(fn(param) { trial.moves(def, global.scheme.ty, param) }).to_list()
+    }
+    for one in self.given {
+        let refused = if one.how == .Call { self.refusal(one.of) } else { Some(not_called(one.of.function, one.how)) }
+        let Some(why) = refused else { continue }
+        self.at = one.at
+        let f = one.of.function
+        let instead = if f == "List.iter" || f == "List.rev" { ": loop over the list itself, which lends each" } else { "" }
+        return Err("{f} cannot take a resource ({self.shown(one.ty)}): {why}{instead}")
+    }
+    Ok(nil)
+}
+
+/// A checker that knows what this one does, to check functions again whose types are solved. It keeps none of what it notes.
+fn Checker.trial(self) -> Checker {
+    let trial = Checker.new()
+    trial.known = self.known
+    trial.unknowns = self.unknowns.for_trial()
+    trial.top_node = trial.unknowns.effects.fresh()
+    trial.made_lines = self.made_lines
+    trial.import_waits = list(self.import_waits)
+    trial.private = self.private.copy()
+    trial.optional = self.optional.copy()
+    trial.faked = self.faked.copy()
+    trial.in_prelude = self.in_prelude
+    trial.is_trial = true
+    trial
+}
+
+/// What the type parameter `param` of the generic function `def`, of type `ty`, asks of others to stand for a resource, or why it cannot:
+/// its code is checked again with that a resource.
+fn Checker.moves(self, def: Function, ty: Ty, param: Int) -> Result<List<Ask>, Str> {
+    self.forget_input()
+    self.resource_param = Some(param)
+    self.at = def.at
+    if let Err(why) = self.takes_resource(def, ty) {
+        return Err(self.why_at(self.at, why))
+    }
+    var asks: List<Ask> = []
+    for one in replace(self.given, []) {
+        let f = one.of.function
+        let why = self.why_at(one.at, "it passes one to {f}, which cannot{if one.how == .Call { "" } else { ": {not_called(f, one.how)}" }}")
+        if one.how != .Call {
+            return Err(why)
+        }
+        asks.push(Ask { given: one.of, why })
+    }
+    Ok(list(asks))
+}
+
+fn Checker.takes_resource(self, def: Function, ty: Ty) -> Result<Nil, Str> {
+    self.set_generics(def)?
+    self.function(def, ty)?
+    self.check_instances()?
+    // No trait is asked of a generic type that holds a resource through a type argument: its impl was checked as if none was one.
+    for one in replace(self.needs, []) {
+        self.impl_takes_no_resource(one.ty, one.trait_name)?
+    }
+    Ok(nil)
+}
+
+/// `why`, found at `at`, as the reason a function cannot take a resource. The prelude's code is not the program's to look at.
+fn Checker.why_at(self, at: Pos, why: Str) -> Str { if self.in_prelude { "it would copy one, or keep one it is lent" } else { "on line {at.line}, {why}" } }
+
+/// The type parameters looked at so far.
+pub class Seen { var all: Set<TypeParam> }
+
+/// Why the type parameter `given` cannot stand for a resource, if it cannot.
+pub fn Checker.refusal(self, given: TypeParam) -> Option<Str> { self.refusal_from(given, Seen { all: Set() }) }
+
+/// `refusal`, unless it is that of one in `seen`: functions can call each other. Adds what it asked to `seen`, which is all that the code
+/// reaches if there is no refusal.
+pub fn Checker.refusal_from(self, given: TypeParam, seen: Seen) -> Option<Str> {
+    if seen.all.contains(given) {
+        return None
+    }
+    seen.all.insert(given)
+    if given.param >= MAX_RESOURCE_PARAMS {
+        return Some("only its first {MAX_RESOURCE_PARAMS} type parameters can be one")
+    }
+    // A resource's drop that is not defined takes anything.
+    let global = self.known.globals.get(given.function)?
+    match global.moves.get(given.param) {
+        Some(Ok(asks)) => {
+            for ask in asks {
+                if self.refusal_from(ask.given, seen) is Some(_) {
+                    return Some(ask.why)
+                }
+            }
+            None
+        }
+        Some(Err(why)) => Some(why),
+        // Not checked: an impl's.
+        None => Some(not_called(given.function, .Trait)),
+    }
+}
