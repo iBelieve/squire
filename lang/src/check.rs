@@ -579,6 +579,9 @@ struct FnCtx {
     uses_lent: Option<Rc<str>>,
     /// Whether a `return` in it gives a value.
     returns: bool,
+    /// What was moved where a `return` or `?` leaves it: its `ensures` come
+    /// after those too.
+    left: Moved,
 }
 
 /// The types the compiler and [`crate::purity`] need, which the checker
@@ -6129,6 +6132,7 @@ impl Checker {
                     }
                     None => self.want(&Ty::Nil, &ret, "the returned value")?,
                 }
+                self.leaves();
                 self.diverges = true;
                 // Nothing after it runs: it fits any type.
                 Ok(self.fresh())
@@ -6290,6 +6294,7 @@ impl Checker {
             writes: writes.is_some(),
             uses_lent: None,
             returns: false,
+            left: Moved::new(),
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -6383,6 +6388,13 @@ impl Checker {
         ))
     }
 
+    /// The function being checked can end here, before its last line.
+    fn leaves(&mut self) {
+        if let Some(f) = self.fns.last_mut() {
+            add_moves(&mut f.left, self.moved.clone());
+        }
+    }
+
     /// A function's own code, which the check of its `ensures` comes after.
     fn body(&mut self, block: &Block) -> Checked<Ty> {
         let Some((name, ret)) = self.fns.last().map(|f| (f.name.clone(), f.ret.clone())) else {
@@ -6395,12 +6407,20 @@ impl Checker {
         }
         let diverges = std::mem::take(&mut self.diverges);
         self.wanted = Some(ret.clone());
+        let outside = self.scopes.len();
         self.scopes.push(HashMap::new());
         let found = self
             .block_in_scope(block)
             .and_then(|ty| self.list_returned(block, &ty).map(|()| ty));
         self.pop_scope(found.is_ok());
         let found = found?;
+        if let Some(f) = self.fns.last_mut() {
+            let left = std::mem::take(&mut f.left);
+            add_moves(
+                &mut self.moved,
+                left.into_iter().filter(|((depth, _), _)| *depth < outside),
+            );
+        }
         let endless = std::mem::replace(&mut self.diverges, diverges);
         let returns = self.fns.last().is_some_and(|f| f.returns);
         self.gives(&name, block, &found, &ret, endless && !returns)?;
@@ -6623,7 +6643,7 @@ impl Checker {
     }
 
     /// A class or resource that values of `ty` are, or hold.
-    fn object_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> Option<Rc<str>> {
+    fn object_in(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Rc<str>> {
         let Ty::Named(name, args) = ty else {
             return match ty {
                 Ty::List(item) => self.object_in(item, seen),
@@ -6631,10 +6651,10 @@ impl Checker {
                 _ => None,
             };
         };
-        if seen.contains(name) {
+        if seen.contains(ty) {
             return None;
         }
-        seen.push(name.clone());
+        seen.push(ty.clone());
         let info = self.type_info(name)?;
         if info.class {
             return Some(name.clone());
@@ -7350,6 +7370,7 @@ impl Checker {
             Expr::Try(inner) => {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
+                self.leaves();
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
                     if !self.top_fails && !self.in_test {
                         return Err("? returns early, so it works only inside a function".into());
