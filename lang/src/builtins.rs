@@ -63,7 +63,15 @@ pub fn owns(name: &str, i: usize) -> bool {
 pub fn changes(name: &str) -> bool {
     matches!(
         name,
-        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+        "push"
+            | "insert"
+            | "pop"
+            | "pop_first"
+            | "push_str"
+            | "push_bytes"
+            | "set_be"
+            | "set_le"
+            | "set_bytes"
     )
 }
 
@@ -392,6 +400,34 @@ pub const BUILTINS: &[Builtin] = &[
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),
             },
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "pop_first",
+        // As insert, it charges for the items it moves.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        compile: compiled::pop_first,
+        doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
+        run: |interp, args| match &args[0] {
+            Value::List(items) => {
+                items.changeable()?;
+                if items.borrow().is_empty() {
+                    return Err("the list is empty".into());
+                }
+                interp.charge_builtin(items.borrow().len())?;
+                Ok(items.change().remove(0))
+            }
+            Value::Bytes(bytes) => {
+                if bytes.borrow().is_empty() {
+                    return Err("the Bytes are empty".into());
+                }
+                interp.charge_builtin(bytes.borrow().len())?;
+                let byte = Rc::make_mut(&mut bytes.borrow_mut()).remove(0);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
             _ => Err("bad argument".into()),
         },
     },

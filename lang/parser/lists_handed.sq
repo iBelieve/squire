@@ -534,7 +534,7 @@ pub fn Checker.not_lost(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
 pub fn Expr.takes_out(self) -> Bool {
     match self.kind {
         .Call { callee: Expr { kind: .Var(name), .. }, args } => is_place_form(name.means, args.len()),
-        .Method { name: "pop" | "remove", .. } => true,
+        .Method { name: "pop" | "pop_first" | "remove", .. } => true,
         _ => false,
     }
 }

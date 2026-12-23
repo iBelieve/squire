@@ -74,7 +74,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 17] = [
+const NEVER_RETURN: [u32; 18] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -86,6 +86,7 @@ const NEVER_RETURN: [u32; 17] = [
     rt::func::fail_walked,
     rt::func::fail_walked_in,
     rt::func::fail_pop,
+    rt::func::fail_empty_in,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
     rt::func::fail_slice,

@@ -44,6 +44,7 @@ let BUILTINS = [
     Builtin { name: "push_str", is_method: true, usage: "b.push_str(s)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the string", .Str)], gives: .Nil } },
     Builtin { name: "push_bytes", is_method: true, usage: "b.push_bytes(more)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the Bytes to add", .Bytes)], gives: .Nil } },
     Builtin { name: "pop", is_method: true, usage: "xs.pop()", rule: .By(pops) },
+    Builtin { name: "pop_first", is_method: true, usage: "xs.pop_first()", rule: .By(pops) },
     Builtin { name: "list", is_method: false, usage: "list(x)", rule: .By(to_list_of) },
     Builtin { name: "int", is_method: false, usage: "int(x)", rule: .By(to_int) },
     Builtin { name: "float", is_method: false, usage: "float(x)", rule: .By(to_float) },
@@ -477,7 +478,7 @@ test "built-in functions of lists and Bytes" {
     assert_eq(given("len", [INT]), "takes a list, Bytes or range, not Int")
     assert_eq((given("push", [ints, INT]), given("push", [.Bytes, .Integer(.U8)])), ("Nil", "Nil"))
     assert_eq(given("push", [ints, .Str]), "the list should be List<Str>, not List<Int>")
-    assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop", [.Bytes])), ("Nil", "Int", "U8"))
+    assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop_first", [.Bytes])), ("Nil", "Int", "U8"))
     let lists = [Ty.Range, .Bytes, .Str, ints, INT].iter().map(fn(ty) { given("list", [ty]) }).to_list()
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])
     assert_eq((given("slice", [ints, INT, INT]), given("slice", [.Str, INT, INT]) == STR_UNITS), ("List<Int>", true))
