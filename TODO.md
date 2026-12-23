@@ -48,7 +48,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
+- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give Bytes `insert`. Only lists have it.
+- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
+- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.

@@ -152,6 +152,73 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
+/// `xs.insert(i, x)`: in place, moving the items from `i` on along.
+pub fn list_insert(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, item) = list_parts(c, ty);
+    let push = list_push(c, ty);
+    let params = vec![reference(list), ValType::I64, item];
+    helper(c, "insert", ty, params, None, |c, f| {
+        let n = f.local(ValType::I32);
+        let at = f.local(ValType::I32);
+        f.emit(I::LocalGet(0));
+        f.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: WALKERS,
+        });
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_walked_in));
+        f.close();
+        len(f, list, 0);
+        f.emit(I::LocalSet(n));
+        // As unsigned, a negative index is past every length.
+        f.emit(I::LocalGet(1));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I64ExtendI32U);
+        f.emit(I::I64GtU);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(1));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I64ExtendI32U);
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_index_in));
+        f.close();
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32Const(MAX_LEN));
+        f.emit(I::I32GeU);
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "insert");
+        f.emit(I::Call(rt::func::fail_too_long_in));
+        f.close();
+        f.emit(I::LocalGet(1));
+        f.emit(I::I32WrapI64);
+        f.emit(I::LocalSet(at));
+        // One longer, then everything from `at` on moves up by one.
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(2));
+        f.emit(I::Call(push));
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::LocalGet(n));
+        f.emit(I::LocalGet(at));
+        f.emit(I::I32Sub);
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        items(f, list, 0);
+        f.emit(I::LocalGet(at));
+        f.emit(I::LocalGet(2));
+        f.array_set(array, item_of(ty));
+        Ok(())
+    })
+    .expect("list helpers do not fail")
+}
+
 /// `xs.pop()`.
 pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);

@@ -234,6 +234,13 @@ pub fn push(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn insert(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let insert = helpers::list_insert(c, &tys[0]);
+    f.emit(I::Call(insert));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.emit(I::Call(rt::func::bytes_push_str));
     f.emit(I::I32Const(0));

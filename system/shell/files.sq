@@ -88,7 +88,7 @@ pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     match place.rename(from, to, replace) {
         Ok(_) => Ok([]),
         Err(why) => {
-            let files = place.open_file(from, false).is_ok() && place.open_file(to, false).is_ok()
+            let files = place.open_file(from, false) is Ok(_) && place.open_file(to, false) is Ok(_)
             Err(if files && !replace { "{why}: mv --replace {from} {to} replaces it" } else { why })
         }
     }

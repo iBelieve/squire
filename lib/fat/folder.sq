@@ -158,10 +158,10 @@ pub fn contents(slots: Slots, wide: Bool) -> Result<Contents, Str> {
             continue
         }
         let name = long.name(checksum(slot.name))
-        let from = if name == None { i } else { long.first }
+        let from = if name is None { i } else { long.first }
         long.forget()
         if slot.marks & LABEL != 0 {
-            if slot.marks & FOLDER == 0 && label == None {
+            if slot.marks & FOLDER == 0 && label is None {
                 label = Some(slot.name)
             }
             continue
@@ -179,7 +179,7 @@ fn entry(slot: Slot, long: Option<Str>, first: Int, last: Int, wide: Bool) -> Re
     if short[0] == NOT_REMOVED {
         short[0] = REMOVED
     }
-    let Some(name) = if long == None { from_short(short, slot.small) } else { long } else {
+    let Some(name) = if long is None { from_short(short, slot.small) } else { long } else {
         return Err("the file system is damaged: a folder has a name that cannot be one")
     }
     let is_folder = slot.marks & FOLDER != 0

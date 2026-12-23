@@ -365,7 +365,7 @@ fn taken<T>(name: Str) -> Result<T, Str> {
 /// Put the name `name` for inode `number` in `folder`.
 fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
     check_name(name)?
-    if self.lookup(folder, name)? != None {
+    if self.lookup(folder, name)? is Some(_) {
         return taken(name)
     }
     let wanted = bytes(name)
