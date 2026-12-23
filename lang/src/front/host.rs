@@ -37,7 +37,8 @@ const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name.
 const FILES: &[(&str, &str)] = &[
-    ("contracts.sq", include_str!("../../parser/contracts.sq")),
+    ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("header.sq", include_str!("../../parser/header.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
@@ -252,15 +253,14 @@ fn run(call: impl FnOnce(&wire::Guest, &mut Store<()>) -> wasmtime::Result<Given
     })
 }
 
-pub fn lex(source: &str, line: u32) -> Result<Encoded<'_>, SyntaxError> {
-    from_wire(source, run(|syntax, store| syntax.call_lex(store, source, line)))
+pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
+    from_wire(run(|syntax, store| syntax.call_lex(store, source, line)))
 }
 
-pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded<'_>, SyntaxError> {
-    from_wire(
-        source,
-        run(|syntax, store| syntax.call_parse(store, source, line, shared)),
-    )
+pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded, SyntaxError> {
+    from_wire(run(|syntax, store| {
+        syntax.call_parse(store, source, line, shared)
+    }))
 }
 
 #[cfg(test)]

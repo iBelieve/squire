@@ -2701,11 +2701,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide points {\n    fn f() -> Int { 1 }\n}\n",
-            "a provide block is named as a type, so Capitalized",
+            "provide and interface blocks are named as types, so Capitalized",
         ),
         (
             "fn f() {\n    provide P {}\n}\n",
-            "a provide block goes at the top level",
+            "provide and interface blocks go at the top level",
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",

@@ -103,7 +103,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`), which squire-mkimage compiles.
     // Here, a program is its top-level code.
-    match crate::module::header(source)?.0 {
+    match crate::package::Source::from(source).header()? {
         crate::module::Header::Program => {}
         crate::module::Header::World(world) => {
             return Err(format!(

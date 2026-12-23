@@ -4319,7 +4319,7 @@ fn cases_can_have_named_fields() {
     }
     assert_eq!(
         one("enum B { C { x: Int, x: Str } }"),
-        "syntax error: C has two fields named x"
+        "syntax error: B.C has two fields named x"
     );
     assert_eq!(
         one("enum B { C { } }"),

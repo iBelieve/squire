@@ -11,7 +11,7 @@
 // }
 // ```
 //
-// has the body (`Contract`s are the two conditions, and `Body` the code, whose
+// has the body (`Claim`s are the two conditions, and `Body` the code, whose
 // `return` gives `result` its value)
 //
 // ```text
@@ -27,7 +27,7 @@ use @/tree/{Expr, FieldValue, Named, Stmt}
 /// The name that an `ensures` has for what the function gives.
 pub let RESULT = "result"
 
-pub record Contracts {
+pub record Claims {
     /// The interfaces it requires.
     needs: List<Named>,
     requires: List<Stmt>,
@@ -37,7 +37,7 @@ pub record Contracts {
 }
 
 /// The function's statements: its own are `body`, which starts at `at`.
-pub fn Contracts.around(self, own body: List<Stmt>, at: Pos, end: U32) -> List<Stmt> {
+pub fn Claims.around(self, own body: List<Stmt>, at: Pos, end: U32) -> List<Stmt> {
     if self.ensures.len() == 0 {
         return joined([self.requires, body])
     }

@@ -30,14 +30,47 @@ use std::rc::Rc;
 /// nor does a list (of tokens).
 const LONGEST: usize = (1 << 20) - 1;
 
-/// What it gave for `source`, to read from the start: `lang/parser/wire.sq`
-/// says how it is written.
-pub struct Encoded<'a> {
-    source: &'a str,
+/// What it gave for some source: `lang/parser/wire.sq` says how it is
+/// written.
+#[derive(Debug)]
+pub struct Encoded {
     /// One list, in parts.
-    numbers: std::iter::Flatten<std::vec::IntoIter<Vec<u32>>>,
-    texts: Vec<Rc<str>>,
+    numbers: Vec<Vec<u32>>,
+    texts: Vec<String>,
     floats: Vec<f64>,
+}
+
+impl Encoded {
+    fn new(numbers: Vec<Vec<u32>>, texts: Vec<String>, floats: Vec<f64>) -> Encoded {
+        Encoded {
+            numbers,
+            texts,
+            floats,
+        }
+    }
+
+    /// It, to read from the start. `source` is what it was given for.
+    pub fn reader<'a>(&'a self, source: &'a str) -> Reader<'a> {
+        Reader {
+            source,
+            numbers: self.numbers.iter().flatten(),
+            texts: &self.texts,
+            read: vec![None; self.texts.len()],
+            floats: &self.floats,
+            made: Vec::new(),
+            failed: None,
+        }
+    }
+}
+
+/// An [`Encoded`] being read.
+pub struct Reader<'a> {
+    source: &'a str,
+    numbers: std::iter::Flatten<std::slice::Iter<'a, Vec<u32>>>,
+    texts: &'a [String],
+    /// Those already read, which share their text.
+    read: Vec<Option<Rc<str>>>,
+    floats: &'a [f64],
     /// The functions of the byte layout just read, to go after its record.
     pub made: Vec<Rc<FnDef>>,
     /// Why some of them could not be made.
@@ -45,14 +78,14 @@ pub struct Encoded<'a> {
 }
 
 /// The tokens of `source`, whose first line is number `line`.
-pub fn lex(source: &str, line: u32) -> Result<Encoded<'_>, SyntaxError> {
+pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
     fits(source, line)?;
     part::lex(source, line)
 }
 
 /// The syntax tree of the file `source`, whose first line is number `line`.
 /// If others can use what it defines (`shared`), it marks that `pub`.
-pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded<'_>, SyntaxError> {
+pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded, SyntaxError> {
     fits(source, line)?;
     part::parse(source, line, shared)
 }
@@ -69,20 +102,9 @@ fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
     }
 }
 
-impl<'a> Encoded<'a> {
-    fn new(source: &'a str, numbers: Vec<Vec<u32>>, texts: Vec<String>, floats: Vec<f64>) -> Encoded<'a> {
-        Encoded {
-            source,
-            numbers: numbers.into_iter().flatten(),
-            texts: texts.into_iter().map(Rc::from).collect(),
-            floats,
-            made: Vec::new(),
-            failed: None,
-        }
-    }
-
+impl<'a> Reader<'a> {
     pub fn number(&mut self) -> u32 {
-        self.numbers.next().expect("all that was written is there")
+        *self.numbers.next().expect("all that was written is there")
     }
 
     pub fn flag(&mut self) -> bool {
@@ -111,8 +133,10 @@ impl<'a> Encoded<'a> {
     }
 
     pub fn text(&mut self) -> Rc<str> {
-        let n = self.number();
-        self.texts[n as usize].clone()
+        let n = self.number() as usize;
+        self.read[n]
+            .get_or_insert_with(|| self.texts[n].as_str().into())
+            .clone()
     }
 
     pub fn pos(&mut self) -> Pos {
@@ -141,15 +165,14 @@ impl<'a> Encoded<'a> {
 macro_rules! from_wire {
     ($wire:ident) => {
         fn from_wire(
-            source: &str,
             given: Result<$wire::Encoded, $wire::SyntaxError>,
-        ) -> Result<super::Encoded<'_>, crate::lexer::SyntaxError> {
+        ) -> Result<super::Encoded, crate::lexer::SyntaxError> {
             match given {
                 Ok($wire::Encoded {
                     numbers,
                     texts,
                     floats,
-                }) => Ok(super::Encoded::new(source, numbers, texts, floats)),
+                }) => Ok(super::Encoded::new(numbers, texts, floats)),
                 Err(e) => Err(crate::lexer::SyntaxError {
                     line: e.line,
                     col: e.col,

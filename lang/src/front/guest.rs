@@ -7,10 +7,10 @@ use crate::squire::parser::syntax as wire;
 
 super::from_wire!(wire);
 
-pub fn lex(source: &str, line: u32) -> Result<Encoded<'_>, SyntaxError> {
-    from_wire(source, wire::lex(source, line))
+pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
+    from_wire(wire::lex(source, line))
 }
 
-pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded<'_>, SyntaxError> {
-    from_wire(source, wire::parse(source, line, shared))
+pub fn parse(source: &str, line: u32, shared: bool) -> Result<Encoded, SyntaxError> {
+    from_wire(wire::parse(source, line, shared))
 }
