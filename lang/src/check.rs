@@ -7074,10 +7074,26 @@ impl Checker {
             // The whole of self is all of its fields, but for where it is
             // only what one field is of.
             let mut whole = 0;
+            // How long a list is stays so, whatever happens to its items.
+            let mut lengths: HashSet<*const Expr> = HashSet::new();
             crate::ast::walk_expr(&rule.condition, true, &mut |node, _| match node {
-                Node::Expr(Expr::Field(base, field)) if is_self(base) => {
+                Node::Expr(Expr::Method(list, name, ..)) if &**name == "len" => {
+                    let is_list = |(_, ty): &&(Rc<str>, Ty)| matches!(self.resolve(ty), Ty::List(_));
+                    if let Expr::Field(base, field) = &list.node
+                        && is_self(base)
+                        && fields
+                            .iter()
+                            .find(|(f, _)| f == field)
+                            .is_some_and(|f| is_list(&f))
+                    {
+                        lengths.insert(&raw const list.node);
+                    }
+                }
+                Node::Expr(e @ Expr::Field(base, field)) if is_self(base) => {
                     whole -= 1;
-                    read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                    if !lengths.contains(&(&raw const *e)) {
+                        read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
+                    }
                 }
                 Node::Expr(expr) if is_self(expr) => whole += 1,
                 _ => {}

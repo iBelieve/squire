@@ -4,14 +4,16 @@
 //! It prints a line for each contract, record or object whose rules are
 //! checked: `proved` if compiled code leaves the check out, `checked` if it
 //! is made as the program runs, and `not called` for what a function that
-//! nothing calls asks of its caller, as in a library on its own. Only the
+//! nothing calls asks of its caller, as in a library on its own. Code that
+//! only tests use is left out, as when the program is built. Only the
 //! file's or package's own are listed, not those of the libraries it uses.
 //! With `--json`, one JSON object a line for each. A check that is not
 //! proved is no error: it exits with 1 only if a file has errors.
 
 use crate::Options;
-use crate::test::{STACK, suite};
+use crate::test::STACK;
 use lang::diag::json_str;
+use lang::module::Header;
 use lang::package::Source;
 use lang::prove::Outcome;
 use std::path::Path;
@@ -34,8 +36,10 @@ pub fn run(options: Options) -> ExitCode {
 
 fn prove_file(file: &str, options: &Options) -> Result<(), String> {
     let source = Source::load(Path::new(file))?;
-    let suite = suite(&source, &options.wit)?;
-    let proofs = suite.proofs();
+    let proofs = match source.header()? {
+        Header::Program => lang::testing::proofs(&source)?,
+        _ => lang::wit::proofs(&source, &options.wit)?,
+    };
     let own = proofs.all().iter().filter(|shown| source.is_own(shown.at.line));
     let (mut proved, mut all) = (0, 0);
     for shown in own {

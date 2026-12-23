@@ -33,7 +33,9 @@ pub struct Changes {
     pub reads: bool,
     /// The classes with `invariant`s whose objects it uses.
     pub uses: BTreeSet<Rc<str>>,
-    /// Whether a resource may end in it, whose `drop` changes what it can.
+    /// Whether a resource may end in it, whose `drop` changes what it can. A
+    /// value of a type parameter does not count: the code that knows it is
+    /// one has it too.
     pub ends: bool,
 }
 
@@ -63,6 +65,9 @@ pub struct Doing {
     /// Whether it calls a function that is a value, or runs the code of an
     /// Iter: which one, nothing here says.
     pub values: bool,
+    /// Whether it calls what it was passed. What that changes is counted
+    /// where it is passed ([`Program::passes`]).
+    pub passed: bool,
     /// The variables it assigns, or whose list it changes: a function's own,
     /// or a global.
     pub assigned: BTreeSet<Rc<str>>,
@@ -76,8 +81,39 @@ impl Doing {
         self.own.add(&other.own);
         self.calls.extend(other.calls.iter().cloned());
         self.values |= other.values;
+        self.passed |= other.passed;
         self.drops.extend(other.drops.iter().cloned());
     }
+}
+
+/// Note the parts of `expr`, which a function gives, that are made for that:
+/// `R {}` in `Ok(R {})`.
+fn note_given(expr: &Expr, given: &mut HashSet<*const Expr>) {
+    match expr {
+        Expr::Block(block) => {
+            if let Some(StmtKind::Expr(last)) = block.stmts.last().map(|stmt| &stmt.kind) {
+                note_given(&last.node, given);
+            }
+        }
+        Expr::If(_, then, otherwise) => {
+            if let Some(StmtKind::Expr(last)) = then.stmts.last().map(|stmt| &stmt.kind) {
+                note_given(&last.node, given);
+            }
+            if let Some(otherwise) = otherwise {
+                note_given(&otherwise.node, given);
+            }
+        }
+        Expr::Call(callee, args, _) if matches!(callee.node, Expr::Case(_)) => {
+            // Nothing after it can fail.
+            if let [one] = &args.given[..] {
+                note_given(&one.node, given);
+                given.insert(&raw const callee.node);
+            }
+        }
+        Expr::Record(..) | Expr::Case(_) => {}
+        _ => return,
+    }
+    given.insert(&raw const *expr);
 }
 
 /// The name that stands for every function that is a value.
@@ -92,6 +128,8 @@ pub struct Program<'a> {
     /// The names of parameters and variables anywhere in the prelude, and in
     /// the program: a call of one may be of the function in it.
     locals: [HashSet<Rc<str>>; 2],
+    /// Those of them that are not only parameters.
+    bound: [HashSet<Rc<str>>; 2],
     by_name: HashMap<Rc<str>, Changes>,
     /// What can change at any time: a resource's `drop` runs wherever it
     /// ends.
@@ -128,6 +166,7 @@ impl<'a> Program<'a> {
             fns,
             prelude,
             locals: Default::default(),
+            bound: Default::default(),
             by_name: HashMap::default(),
             any_time: Changes::default(),
             nothing: Changes::default(),
@@ -181,10 +220,93 @@ impl<'a> Program<'a> {
     pub fn of_code(&self, does: &Doing) -> Changes {
         let mut all = does.own.clone();
         does.calls.iter().for_each(|name| all.add(self.of(name)));
-        if does.values {
+        if does.values || does.passed {
             all.add(self.of_values());
         }
         all
+    }
+
+    /// What a call can change that passes `args`: what the functions and
+    /// Iters among them do.
+    pub fn of_passed(&self, args: &[&At<Expr>], inside: bool) -> Changes {
+        let mut does = Doing::default();
+        for arg in args {
+            if matches!(self.ty(arg), None | Some(Ty::Fn(..) | Ty::Iter(..))) {
+                // What made it gave it what it was passed.
+                self.scan_expr(arg, inside, &mut does);
+                self.passes(arg, inside, &mut does);
+            }
+        }
+        self.of_code(&does)
+    }
+
+    /// If `arg` is a function or an Iter, what it does counts here, where it is
+    /// passed to a function or gone through.
+    pub fn passes(&self, arg: &Expr, inside: bool, does: &mut Doing) {
+        if !matches!(self.ty(arg), None | Some(Ty::Fn(..) | Ty::Iter(..))) {
+            return;
+        }
+        match arg {
+            Expr::Await(inner) => self.passes(inner, inside, does),
+            Expr::Fn(def) => {
+                walk(&def.body, false, &mut |node, _| {
+                    self.scan_node(&node, inside, does)
+                });
+                let ty = self.rec.fns.get(&Rc::as_ptr(def)).or(self.ty(arg));
+                if ty.is_none_or(gives_code) {
+                    self.gives(def, inside, does);
+                }
+                does.own.all |= !matches!(ty, Some(Ty::Fn(_, _, Eff::Params(_))));
+                does.own.ends |= ty.is_none_or(|ty| self.takes_resource(ty));
+            }
+            Expr::Var(name) if self.is_local(name, inside) => {
+                match self.bound[usize::from(!inside)].contains(name) {
+                    true => does.values = true,
+                    false => does.passed = true,
+                }
+                if self.function(name, inside).is_some() {
+                    does.calls.insert(name.clone());
+                }
+            }
+            Expr::Var(name) if self.function(name, inside).is_some() => {
+                does.calls.insert(name.clone());
+            }
+            // The call counts by itself, with what is passed to it. But it
+            // may give code that a value passed to it holds.
+            Expr::Call(_, args, _) => {
+                does.values |= args.all().iter().any(|arg| self.holds_code(arg));
+            }
+            Expr::Method(base, _, args, _) => {
+                does.values |= self.holds_code(base) || args.all().iter().any(|arg| self.holds_code(arg));
+            }
+            _ => does.values = true,
+        }
+    }
+
+    /// What the function or Iter that `def` gives does counts too: it runs
+    /// where that is passed on, or gone through.
+    fn gives(&self, def: &FnDef, inside: bool, does: &mut Doing) {
+        walk(&def.body, false, &mut |node, _| {
+            if let Node::Expr(e) = node
+                && matches!(self.ty(e), Some(Ty::Fn(..) | Ty::Iter(..)))
+            {
+                self.passes(e, inside, does);
+            }
+        });
+    }
+
+    /// Whether `e` is a value with functions or Iters in it.
+    fn holds_code(&self, e: &Expr) -> bool {
+        fn within(ty: &Ty) -> bool {
+            match ty {
+                Ty::Fn(..) | Ty::Iter(..) => true,
+                Ty::List(item) => within(item),
+                Ty::Tuple(tys) | Ty::Named(_, tys) => tys.iter().any(within),
+                _ => false,
+            }
+        }
+        self.ty(e)
+            .is_some_and(|ty| !matches!(ty, Ty::Fn(..) | Ty::Iter(..)) && within(ty))
     }
 
     /// Whether `name` may be a variable, `inside` the prelude or not.
@@ -194,11 +316,15 @@ impl<'a> Program<'a> {
 
     /// Note the names of the parameters and variables in `stmts`.
     fn note_locals(&mut self, stmts: &[Stmt], inside: bool) {
-        let locals = &mut self.locals[usize::from(!inside)];
+        let locals = &mut self.bound[usize::from(!inside)];
+        let params = &mut self.locals[usize::from(!inside)];
         let mut visit = |node: Node<'_>, _| match node {
             Node::Stmt(StmtKind::Fn(def)) | Node::Expr(Expr::Fn(def)) => {
-                locals.extend(def.params.iter().map(|param| param.name.clone()));
+                params.extend(def.params.iter().map(|param| param.name.clone()));
                 locals.extend(def.name.clone());
+            }
+            Node::Stmt(StmtKind::Assign(Target::Var(name), ..)) => {
+                locals.insert(name.clone());
             }
             Node::Stmt(StmtKind::Let(name, ..)) | Node::Expr(Expr::For(name, ..)) => {
                 locals.insert(name.clone());
@@ -214,6 +340,7 @@ impl<'a> Program<'a> {
             _ => {}
         };
         stmts.iter().for_each(|stmt| walk_stmt(stmt, true, &mut visit));
+        params.extend(locals.iter().cloned());
     }
 
     fn work_out(&mut self, blocks: &[&'a Block]) {
@@ -240,6 +367,9 @@ impl<'a> Program<'a> {
             let mut does = self.scan(&def.body, inside);
             if let Some(global) = self.checker.globals().get(name) {
                 does.own.ends |= self.takes_resource(&global.scheme.ty);
+                if gives_code(&global.scheme.ty) {
+                    self.gives(def, inside, &mut does);
+                }
             }
             let of = made.entry(name.clone()).or_default();
             self.values_in(&def.body.stmts, inside, of);
@@ -261,7 +391,14 @@ impl<'a> Program<'a> {
             each.insert(name.clone(), does);
         }
         for (i, block) in blocks.iter().enumerate() {
-            self.values_in(&block.stmts, i == 0, &mut values);
+            // The functions there are above.
+            for stmt in block
+                .stmts
+                .iter()
+                .filter(|stmt| !matches!(stmt.kind, StmtKind::Fn(_)))
+            {
+                self.values_in(std::slice::from_ref(stmt), i == 0, &mut values);
+            }
         }
         each.insert(VALUES.into(), values);
         let mut now: HashMap<Rc<str>, Changes> = each
@@ -428,23 +565,30 @@ impl<'a> Program<'a> {
 
     /// Whether a `ty` is dropped when its owner is done with it. A type
     /// parameter may be.
-    fn is_ended(&self, ty: &Ty) -> bool {
+    pub fn is_ended(&self, ty: &Ty) -> bool {
         generic(ty) || self.checker.affine(ty)
     }
 
     /// Whether functions of the type `ty` take something that is.
     fn takes_resource(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Fn(params, ..) if params.iter().any(|ty| self.is_ended(ty)))
+        matches!(ty, Ty::Fn(params, ..) if params.iter().any(|ty| self.checker.affine(ty)))
     }
 
     /// Whether a resource may end in the code of `def` or what that makes,
-    /// not counting what it calls: `ty` is its type.
-    pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>) -> bool {
-        let mut ends = ty.is_some_and(|ty| self.takes_resource(ty));
-        walk(&def.body, true, &mut |node, _| {
-            if let Node::Expr(e) = node {
-                ends |= self.ty(e).is_some_and(|ty| self.is_ended(ty));
-            }
+    /// not counting what it calls: `ty` is its type. If `any`, a value of a
+    /// type parameter may be one.
+    pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>, any: bool) -> bool {
+        let ended = |ty: &Ty| self.checker.affine(ty) || any && generic(ty);
+        let mut ends = matches!(ty, Some(Ty::Fn(params, ..)) if params.iter().any(ended));
+        // What it makes only to give it to its caller does not end here.
+        let mut given: HashSet<*const Expr> = HashSet::default();
+        if let Some(StmtKind::Expr(last)) = def.body.stmts.last().map(|stmt| &stmt.kind) {
+            note_given(&last.node, &mut given);
+        }
+        walk(&def.body, true, &mut |node, _| match node {
+            Node::Stmt(StmtKind::Return(Some(value))) => note_given(&value.node, &mut given),
+            Node::Expr(e) => ends |= !given.contains(&(&raw const *e)) && self.ty(e).is_some_and(ended),
+            _ => {}
         });
         ends
     }
@@ -503,7 +647,7 @@ impl<'a> Program<'a> {
             },
             Node::Expr(e) => {
                 does.own.reads |= matches!(e, Expr::Var(name) if self.is_var(name));
-                does.own.ends |= self.ty(e).is_some_and(|ty| self.is_ended(ty));
+                does.own.ends |= self.ty(e).is_some_and(|ty| self.checker.affine(ty));
                 if let Some(Ty::Named(name, _)) = self.ty(e) {
                     if self
                         .checker
@@ -569,6 +713,9 @@ impl<'a> Program<'a> {
     fn scan_call(&self, e: &Expr, inside: bool, does: &mut Doing) {
         match e {
             // It runs the code that makes the items.
+            Expr::For(_, iter, ..) if matches!(self.ty(iter), Some(Ty::Iter(..))) => {
+                self.passes(iter, inside, does);
+            }
             Expr::For(_, iter, ..)
                 if !self
                     .ty(iter)
@@ -578,8 +725,13 @@ impl<'a> Program<'a> {
             }
             // Whether it waits is in the type of the function it is in. If
             // that depends on what it calls, that is a value.
-            Expr::Await(_) => does.values = true,
+            Expr::Await(_) => does.passed = true,
+            Expr::Call(callee, ..) if matches!(&callee.node, Expr::Var(name) if &**name == crate::module::HOST) =>
+            {
+                does.own.outside = true;
+            }
             Expr::Call(callee, args, made) => {
+                args.all().iter().for_each(|arg| self.passes(arg, inside, does));
                 if let Some(name) = &*made.borrow() {
                     does.calls.insert(name.clone());
                     self.sets_lent(name, args, does);
@@ -588,7 +740,10 @@ impl<'a> Program<'a> {
                 match &callee.node {
                     Expr::Case(_) => {}
                     Expr::Var(name) if self.is_local(name, inside) => {
-                        does.values = true;
+                        match self.bound[usize::from(!inside)].contains(name) {
+                            true => does.values = true,
+                            false => does.passed = true,
+                        }
                         // Or it is not, where that has no such variable.
                         if self.function(name, inside).is_some() {
                             does.calls.insert(name.clone());
@@ -602,7 +757,6 @@ impl<'a> Program<'a> {
                     Expr::Var(name) if builtins::is_place_form(name, args.given.len()) => {
                         self.sets(&args.given[0], does);
                     }
-                    Expr::Var(name) if &**name == crate::module::HOST => does.own.outside = true,
                     Expr::Var(name) => match builtins::find(name) {
                         Some(builtin) => {
                             self.scan_builtin(builtin.effect, args.given.first().map(|a| &a.node), does)
@@ -612,23 +766,27 @@ impl<'a> Program<'a> {
                     _ => does.values = true,
                 }
             }
-            Expr::Method(base, name, args, callee) => match &*callee.borrow() {
-                Callee::Builtin => match builtins::find(name) {
-                    Some(builtin) => self.scan_builtin(builtin.effect, Some(base), does),
-                    None => does.values = true,
-                },
-                Callee::Method(f) | Callee::Static(f) => {
-                    does.calls.insert(f.clone());
-                    if COLLECTION_CHANGES.contains(&&**f) {
-                        self.sets(base, does);
+            Expr::Method(base, name, args, callee) => {
+                self.passes(base, inside, does);
+                args.all().iter().for_each(|arg| self.passes(arg, inside, does));
+                match &*callee.borrow() {
+                    Callee::Builtin => match builtins::find(name) {
+                        Some(builtin) => self.scan_builtin(builtin.effect, Some(base), does),
+                        None => does.values = true,
+                    },
+                    Callee::Method(f) | Callee::Static(f) => {
+                        does.calls.insert(f.clone());
+                        if COLLECTION_CHANGES.contains(&&**f) {
+                            self.sets(base, does);
+                        }
+                        self.sets_lent(f, args, does);
                     }
-                    self.sets_lent(f, args, does);
+                    Callee::Trait(f) => {
+                        let method = f.rsplit_once('.').map_or(&**f, |(_, m)| m);
+                        does.calls.extend(self.checker.trait_methods_named(method));
+                    }
                 }
-                Callee::Trait(f) => {
-                    let method = f.rsplit_once('.').map_or(&**f, |(_, m)| m);
-                    does.calls.extend(self.checker.trait_methods_named(method));
-                }
-            },
+            }
             _ => {}
         }
     }
@@ -735,4 +893,9 @@ pub fn is_list(ty: &Ty) -> bool {
 /// or a Set.
 pub fn is_counted(ty: &Ty) -> bool {
     collection(ty).is_some()
+}
+
+/// Whether a function of type `ty` gives a function or an Iter.
+fn gives_code(ty: &Ty) -> bool {
+    matches!(ty, Ty::Fn(_, ret, _) if matches!(**ret, Ty::Fn(..) | Ty::Iter(..)))
 }

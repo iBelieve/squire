@@ -53,8 +53,8 @@ let places = Places { taken: 0 }
 
 provide squire:net/Http {
     fn stream(request: Request) -> Result<Incoming, Str> {
-        let exchange = await begin(sent(request)?, after(MAX_SECONDS))?
-        Ok(Incoming { head: exchange.head(), body: body_of(exchange) })
+        let (head, exchange) = await begin(sent(request)?, after(MAX_SECONDS))?
+        Ok(Incoming { head: head, body: body_of(exchange) })
     }
 
     fn send(request: Request) -> Result<Response, Str> {
@@ -103,11 +103,6 @@ fn body_of(own exchange: Exchange) -> Stream<Bytes, Str> {
     }
 }
 
-fn Exchange.head(self) -> Head {
-    let head = self.reader.head()
-    Head { status: u16(head.status), reason: head.reason, headers: head.headers }
-}
-
 fn sent(request: Request) -> Result<Sent, Str> {
     Ok(Sent {
         method: method_name(request.method),
@@ -141,6 +136,7 @@ record Kept {
 /// The connections kept, the latest last.
 resource Pool {
     var kept: List<Kept>,
+    invariant kept.len() <= MAX_KEPT
 }
 
 /// The connection of a response that comes in, and its place among those the
@@ -180,8 +176,7 @@ fn Place.drop(self) {
 /// Send `request` and read the whole response, or as much as `MAX_BODY`.
 fn whole(request: Sent) -> Result<Response, Str> {
     let end = after(MAX_SECONDS)
-    let exchange = await begin(request, end)?
-    let head = exchange.head()
+    let (head, exchange) = await begin(request, end)?
     var body = bytes(0)
     var truncated = false
     while let Some(part) = await exchange.next(end)? {
@@ -201,15 +196,15 @@ fn whole(request: Sent) -> Result<Response, Str> {
 
 /// Send `request`, on a connection kept from before if there is one, and
 /// read the response's head, by `end`.
-fn begin(request: Sent, end: U64) -> Result<Exchange, Str> {
+fn begin(request: Sent, end: U64) -> Result<(Head, Exchange), Str> {
     // First, so that a bad request goes nowhere.
-    let head = request.head()?
+    let asked = request.head()?
     let url = request.url
     await places.wait()
     if let Some(connection) = pool.take(url) {
         let exchange = Exchange(request.method, url, Line { connection: connection, place: places.take()? })
-        match await exchange.start(head, body: request.body, end) {
-            Ok(_) => return Ok(exchange)
+        match await exchange.start(head: asked, body: request.body, end) {
+            Ok(head) => return Ok((head, exchange))
             // The server may have closed the connection just as the
             // request went out. It is sent again if no answer came, and
             // only if twice does what once does. If the connection is
@@ -223,8 +218,8 @@ fn begin(request: Sent, end: U64) -> Result<Exchange, Str> {
     let place = places.take()?
     let line = Line { connection: await Egress.connect(url.host, url.port)?, place: place }
     let exchange = Exchange(request.method, url, line)
-    await exchange.start(head, body: request.body, end)?
-    Ok(exchange)
+    let head = await exchange.start(head: asked, body: request.body, end)?
+    Ok((head, exchange))
 }
 
 /// The time in `seconds`.
@@ -238,15 +233,15 @@ fn Exchange.new(method: Str, url: Url, own line: Line) -> Exchange {
     Exchange { url: url, reader: ResponseReader(method), line: [line], is_sent: false, is_slow: false }
 }
 
-/// Send the request's `head` and `body`, and read until the response's head
-/// is there, all by the time `end`.
-fn Exchange.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
+/// Send the request's `head` and `body`, and read the response's head, all by
+/// the time `end`.
+fn Exchange.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Head, Str> {
     let sent = await write(self.line[0].connection, head, body, end)
     self.is_sent = sent == Ok(nil)
     // A server may refuse a request before it has all of it, and stop
     // reading: its answer says more than the write that failed.
     match await self.read_head(end) {
-        Ok(_) => Ok(nil),
+        Ok(answer) => Ok(answer),
         Err(e) => {
             sent?
             Err(e)
@@ -254,13 +249,15 @@ fn Exchange.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> 
     }
 }
 
-fn Exchange.read_head(self, end: U64) -> Result<Nil, Str> {
+fn Exchange.read_head(self, end: U64) -> Result<Head, Str> {
     await self.receive()?
-    while !self.reader.has_head() {
+    while true {
+        if let Some(head) = self.reader.head() {
+            return Ok(Head { status: u16(head.status), reason: head.reason, headers: head.headers })
+        }
         in_time(end)?
         await self.receive()?
     }
-    Ok(nil)
 }
 
 /// The next part of the body, or None at its end, by the time `end`.
@@ -340,9 +337,7 @@ fn Pool.take(self, url: Url) -> Option<Connection> {
 }
 
 /// Keep a connection, and drop the oldest if that is one too many.
-fn Pool.keep(self, own kept: Kept)
-    ensures self.kept.len() <= MAX_KEPT
-{
+fn Pool.keep(self, own kept: Kept) {
     var all = reversed(take(self.kept))
     if all.len() == MAX_KEPT {
         let _ = all.pop()
@@ -352,7 +347,9 @@ fn Pool.keep(self, own kept: Kept)
     self.kept = latest_last
 }
 
-fn reversed(own kept: List<Kept>) -> List<Kept> {
+fn reversed(own kept: List<Kept>) -> List<Kept>
+    ensures result.len() == old(kept.len())
+{
     var from = kept
     var to: List<Kept> = []
     while from.len() > 0 {

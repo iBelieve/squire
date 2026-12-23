@@ -40,7 +40,9 @@ mod linear;
 mod tests;
 mod walk;
 
-use crate::ast::{Block, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit};
+use crate::ast::{
+    Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit, walk_expr, walk_stmt,
+};
 use crate::check::{Checker, Recorded};
 use crate::package::own_name;
 use crate::types::Ty;
@@ -67,6 +69,8 @@ pub struct Proofs {
     proved: HashSet<Check>,
     /// Each check there is.
     all: Vec<Shown>,
+    /// The functions looked at: none if there is nothing to prove.
+    seen: Option<HashSet<*const FnDef>>,
 }
 
 /// A check, to show.
@@ -94,6 +98,14 @@ pub enum Outcome {
 impl Proofs {
     pub fn proved(&self, check: Check) -> bool {
         self.proved.contains(&check)
+    }
+
+    /// Whether `def` was looked at. If not, its calls may be wrong for what
+    /// was proved, so it must not run.
+    pub fn covers(&self, def: &FnDef) -> bool {
+        self.seen
+            .as_ref()
+            .is_none_or(|seen| seen.contains(&(&raw const *def)))
     }
 
     /// Every check, in the order of the code.
@@ -155,8 +167,10 @@ impl Found {
 }
 
 /// Find the checks in a program that are not needed: `fns` are its functions
-/// (`prelude` those of the prelude) and `blocks` its code, checked by `checker`, and `tests` those of its
-/// tests that run too.
+/// (`prelude` those of the prelude) and `blocks` its code, checked by
+/// `checker`, and `tests` those of its tests that run too. `roots` are the
+/// functions that something else calls: those that nothing uses are left
+/// out, such as what only its tests call.
 pub fn prove(
     checker: &Checker,
     rec: &Recorded,
@@ -164,19 +178,21 @@ pub fn prove(
     prelude: &HashSet<*const FnDef>,
     blocks: &[&Block],
     tests: &[&Stmt],
+    roots: &[Rc<str>],
 ) -> Proofs {
     let mut proofs = Proofs::default();
     let rules = checker.types().values().any(|info| info.rules.is_some());
     if !rules && !fns.values().any(|def| has_contracts(&def.body)) {
         return proofs;
     }
+    let every = fns;
+    let fns = &used(fns, prelude, blocks, tests, roots);
+    proofs.seen = Some(fns.values().map(Rc::as_ptr).collect());
     let program = Program::new(checker, rec, fns, prelude, blocks, !tests.is_empty());
     // In order, so that a program compiles the same each time.
     let mut defs: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
     defs.sort_by_key(|(name, _)| *name);
-    // Nothing says where a `drop` runs.
-    let mut broken = program.any_time.uses.clone();
-    broken.extend(program.unsteady.iter().cloned());
+    let mut broken = program.unsteady.clone();
     let found = loop {
         let mut found = Found::default();
         for (name, def) in &defs {
@@ -199,22 +215,42 @@ pub fn prove(
     // right, and nothing may call it in another way.
     let mut calls: HashMap<*const FnDef, Vec<*const Expr>> = HashMap::new();
     let mut unknown: HashSet<*const FnDef> = HashSet::new();
-    let mut note = |block: &Block, inside: bool| calls_in(&program, block, inside, &mut calls, &mut unknown);
+    let mut note =
+        |nodes: &[Node<'_>], inside: bool| calls_in(&program, nodes, inside, &mut calls, &mut unknown);
     for (_, def) in &defs {
-        note(&def.body, program.is_prelude(def));
+        let mut nodes = Vec::new();
+        visit(&def.body, true, &mut |node, _| nodes.push(node));
+        note(&nodes, program.is_prelude(def));
     }
-    // The prelude is the first.
-    blocks
-        .iter()
-        .enumerate()
-        .for_each(|(i, block)| note(block, i == 0));
+    // The prelude is the first. The functions there are above.
+    for (i, block) in blocks.iter().enumerate() {
+        for stmt in block
+            .stmts
+            .iter()
+            .filter(|stmt| !matches!(stmt.kind, StmtKind::Fn(_)))
+        {
+            let mut nodes = Vec::new();
+            walk_stmt(stmt, true, &mut |node, _| nodes.push(node));
+            note(&nodes, i == 0);
+        }
+    }
     for test in tests {
         if let StmtKind::Test(_, body) = &test.kind {
-            crate::ast::walk_expr(body, true, &mut |node, _| {
-                if let Node::Expr(Expr::Block(block)) = node {
-                    note(block, false);
-                }
-            });
+            let mut nodes = Vec::new();
+            walk_expr(body, true, &mut |node, _| nodes.push(node));
+            note(&nodes, false);
+        }
+    }
+    // Nothing calls what is left out.
+    for def in every.values() {
+        for contract in asked(def).filter(|_| !fns.values().any(|kept| Rc::ptr_eq(kept, def))) {
+            let title = contract.title.to_string();
+            proofs.note(
+                Check::Contract(contract),
+                contract.condition.pos,
+                title,
+                Outcome::NotCalled,
+            );
         }
     }
     let mut seen: HashSet<*const FnDef> = HashSet::new();
@@ -263,6 +299,73 @@ pub fn prove(
     proofs
 }
 
+/// Those of `fns` that `blocks`, `tests` or `roots` may use, by the names in
+/// their code. A trait's methods can be called by none, and a method by any
+/// type's name, so one goes only if no code has its name.
+fn used(
+    fns: &HashMap<Rc<str>, Rc<FnDef>>,
+    prelude: &HashSet<*const FnDef>,
+    blocks: &[&Block],
+    tests: &[&Stmt],
+    roots: &[Rc<str>],
+) -> HashMap<Rc<str>, Rc<FnDef>> {
+    let stmts = || blocks.iter().flat_map(|block| &block.stmts);
+    let named: HashSet<*const FnDef> = stmts()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
+            _ => None,
+        })
+        .collect();
+    let mut names: HashSet<Rc<str>> = roots.iter().cloned().collect();
+    // What the language itself calls.
+    names.extend(["drop", "new", crate::rules::KEEPER].map(Rc::from));
+    for stmt in stmts().chain(tests.iter().copied()) {
+        if !matches!(stmt.kind, StmtKind::Fn(_) | StmtKind::Test(..)) {
+            walk_stmt(stmt, true, &mut |node, _| note_used(&node, &mut names));
+        }
+    }
+    for test in tests {
+        if let StmtKind::Test(_, body) = &test.kind {
+            walk_expr(body, true, &mut |node, _| note_used(&node, &mut names));
+        }
+    }
+    let mut left: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
+    let mut out = HashMap::new();
+    loop {
+        let (now, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(name, def)| {
+            let ptr = Rc::as_ptr(def);
+            let method = name.rsplit_once('.').map(|(_, method)| method);
+            prelude.contains(&ptr)
+                || !named.contains(&ptr)
+                || names.contains(*name)
+                || method.is_some_and(|method| names.contains(method))
+        });
+        if now.is_empty() {
+            return out;
+        }
+        for (name, def) in now {
+            visit(&def.body, true, &mut |node, _| note_used(&node, &mut names));
+            out.insert(name.clone(), def.clone());
+        }
+        left = rest;
+    }
+}
+
+/// Note the names of the functions that `node` may use.
+fn note_used(node: &Node<'_>, names: &mut HashSet<Rc<str>>) {
+    match node {
+        Node::Expr(Expr::Var(name)) => drop(names.insert(name.clone())),
+        Node::Expr(Expr::Call(_, _, made)) => names.extend(made.borrow().clone()),
+        Node::Expr(Expr::Method(_, name, _, callee)) => {
+            names.insert(name.clone());
+            if let Callee::Method(name) | Callee::Static(name) | Callee::Trait(name) = &*callee.borrow() {
+                names.insert(name.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn has_contracts(block: &Block) -> bool {
     let mut found = false;
     visit(block, true, &mut |node, _| {
@@ -292,11 +395,11 @@ fn before_code(def: &FnDef) -> &[Stmt] {
     &stmts[..end]
 }
 
-/// Add the calls in `block`, and the functions it uses in any other way.
+/// Add the calls in `nodes`, and the functions they use in any other way.
 /// `inside` the prelude, a name is only for a function of its own.
 fn calls_in(
     program: &Program<'_>,
-    block: &Block,
+    nodes: &[Node<'_>],
     inside: bool,
     calls: &mut HashMap<*const FnDef, Vec<*const Expr>>,
     unknown: &mut HashSet<*const FnDef>,
@@ -308,8 +411,8 @@ fn calls_in(
             calls.entry(Rc::as_ptr(def)).or_default().push(e);
         }
     };
-    visit(block, true, &mut |node, _| {
-        let Node::Expr(e) = node else { return };
+    for node in nodes {
+        let Node::Expr(e) = node else { continue };
         match e {
             Expr::Call(callee, _, made) => match (&*made.borrow(), &callee.node) {
                 (Some(name), _) => call(e, name),
@@ -320,17 +423,17 @@ fn calls_in(
                 _ => {}
             },
             Expr::Method(_, _, _, callee) => match &*callee.borrow() {
-                crate::ast::Callee::Method(name) | crate::ast::Callee::Static(name) => call(e, name),
+                Callee::Method(name) | Callee::Static(name) => call(e, name),
                 _ => {}
             },
             Expr::Var(name) => {
                 if let Some(def) = program.function(name, inside) {
-                    values.push((e, Rc::as_ptr(def)));
+                    values.push((*e, Rc::as_ptr(def)));
                 }
             }
             _ => {}
         }
-    });
+    }
     let used = values.into_iter().filter(|(at, _)| !callees.contains(at));
     unknown.extend(used.map(|(_, def)| def));
 }

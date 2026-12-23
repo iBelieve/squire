@@ -2511,6 +2511,7 @@ impl FnGen {
         if !c.fns.contains_key(name) {
             return Err(format!("{name} is not a function the compiler knows"));
         }
+        c.expected(name)?;
         if iter::inlined(&c.fns[name]) {
             return self.inline_call(c, e, name, receiver, args);
         }

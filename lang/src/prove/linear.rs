@@ -323,6 +323,11 @@ const CROWD: usize = 600;
 const MANY_FACTS: usize = 160;
 
 impl Unknowns {
+    /// How many there are.
+    pub fn count(&self) -> Unknown {
+        self.all.len() as Unknown
+    }
+
     /// One more, between `least` and `most`.
     pub fn new_between(&mut self, least: Option<i128>, most: Option<i128>) -> Unknown {
         self.all.push(About {

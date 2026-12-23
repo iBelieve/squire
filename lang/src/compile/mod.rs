@@ -136,7 +136,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
         return Err(error);
     }
     let rec = checker.recorded();
-    let mut c = Compiler::new(&checker, rec, &[&prelude, &program], &[]);
+    let mut c = Compiler::new(&checker, rec, &[&prelude, &program], &[], &[]);
     c.program(&program)?;
     c.m.finish()
 }
@@ -161,7 +161,8 @@ pub fn world_module(
     }
     let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let mut c = Compiler::new(&checker, rec, &blocks, &[]);
+    let exports: Vec<Rc<str>> = desc.exports.iter().map(|f| desc.export_name(f).into()).collect();
+    let mut c = Compiler::new(&checker, rec, &blocks, &[], &exports);
     // The imports first: the file's top-level code may call them.
     let mut stubs = Vec::new();
     // Each exported resource's intrinsics, imported after the world's
@@ -314,10 +315,11 @@ pub fn world_module(
 }
 
 /// The contracts of the last of `blocks` (all checked by `checker`, which
-/// recorded them), and those that compiled code does not check.
-pub(crate) fn proofs(checker: &Checker, blocks: &[Block]) -> Proofs {
+/// recorded them), and those that compiled code does not check. `roots` are
+/// the functions that other code calls.
+pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
     let all: Vec<&Block> = blocks.iter().collect();
-    Compiler::new(checker, checker.recorded(), &all, &[]).proofs
+    Compiler::new(checker, checker.recorded(), &all, &[], roots).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -337,7 +339,7 @@ pub(crate) fn test_module(
 ) -> Result<Vec<u8>, String> {
     let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, rec, &all, tests);
+    let mut c = Compiler::new(checker, rec, &all, tests, &[]);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -572,7 +574,13 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(checker: &'a Checker, rec: &'a Recorded, blocks: &[&'a Block], tests: &[&Stmt]) -> Compiler<'a> {
+    fn new(
+        checker: &'a Checker,
+        rec: &'a Recorded,
+        blocks: &[&'a Block],
+        tests: &[&Stmt],
+        roots: &[Rc<str>],
+    ) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -631,7 +639,7 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
-        let proofs = prove(checker, rec, &fns, &prelude, blocks, tests);
+        let proofs = prove(checker, rec, &fns, &prelude, blocks, tests, roots);
         Compiler {
             checker,
             rec,
@@ -1040,7 +1048,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Fail if the prover left the function `name` out, taking it for one that
+    /// nothing calls.
+    pub fn expected(&self, name: &str) -> Result<(), String> {
+        match self.proofs.covers(&self.fns[name]) {
+            true => Ok(()),
+            false => Err(format!("the prover did not expect a call of {name}")),
+        }
+    }
+
     fn generate(&mut self, job: Job) -> Result<(), String> {
+        self.expected(&job.name)?;
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);

@@ -122,6 +122,13 @@ pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, S
     crate::testing::Suite::of_world(desc)
 }
 
+/// The contracts of a component's file `source`, and which of them compiled
+/// code does not check.
+pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::world_proofs(&desc)
+}
+
 /// Every error in a component's file `source` (one with a `world`, `use`
 /// or `package` line), with the WIT files in `wit_dir`, for `squire
 /// check`: every type error in its code, or else the one error there is

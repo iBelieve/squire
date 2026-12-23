@@ -154,22 +154,51 @@ fn why_unset(unset: &[(Rc<str>, String)], message: &str) -> Option<String> {
     Some(why.clone())
 }
 
+/// A program or a library, checked: the prelude and its code.
+fn program(source: &Source) -> Result<(Checker, Vec<Block>), String> {
+    let read = source
+        .read(&HashSet::new())
+        .map_err(|wrong| source.locate(Wrong::message(wrong)))?;
+    let mut checker = Checker::default();
+    let prelude = prelude();
+    checker
+        .check_program(&prelude)
+        .map_err(|e| format!("the prelude: {e}"))?;
+    checker.private = read.private;
+    checker
+        .check_program(&read.block)
+        .map_err(|e| source.locate(format!("type error: {e}")))?;
+    Ok((checker, vec![prelude, read.block]))
+}
+
+/// The contracts of a program or a library, and which of them compiled code
+/// does not check. A program that uses a library calls what it has marked
+/// `pub`; tests are left out.
+pub fn proofs(source: &Source) -> Result<Proofs, String> {
+    let (checker, blocks) = program(source)?;
+    let public = blocks[1].stmts.iter().filter(|stmt| stmt.public);
+    let roots: Vec<Rc<str>> = public
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => def.name.clone(),
+            _ => None,
+        })
+        .collect();
+    Ok(crate::compile::proofs(&checker, &blocks, &roots))
+}
+
+/// The same of a world's file.
+pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
+    let mut checker = Checker::default();
+    let checked = crate::module::check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
+    let roots: Vec<Rc<str>> = desc.exports.iter().map(|f| desc.export_name(f).into()).collect();
+    Ok(crate::compile::proofs(&checker, &checked.blocks, &roots))
+}
+
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
-        let read = source
-            .read(&HashSet::new())
-            .map_err(|wrong| source.locate(Wrong::message(wrong)))?;
-        let mut checker = Checker::default();
-        let prelude = prelude();
-        checker
-            .check_program(&prelude)
-            .map_err(|e| format!("the prelude: {e}"))?;
-        checker.private = read.private;
-        checker
-            .check_program(&read.block)
-            .map_err(|e| source.locate(format!("type error: {e}")))?;
-        Ok(Suite::new(source, checker, vec![prelude, read.block]))
+        let (checker, blocks) = program(source)?;
+        Ok(Suite::new(source, checker, blocks))
     }
 
     /// The tests of a world's file.
@@ -238,12 +267,6 @@ impl Suite {
 
     pub fn file(&self) -> &Block {
         self.blocks.last().expect("the file")
-    }
-
-    /// Its contracts, and which of them compiled code does not check (its
-    /// tests left out, as from the component itself).
-    pub fn proofs(&self) -> Proofs {
-        crate::compile::proofs(&self.checker, &self.blocks)
     }
 
     /// Its tests, in order: each one's name, and its line in the source

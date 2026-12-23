@@ -249,7 +249,7 @@ pub fn show(source: &Source, errors: &[Diagnostic], json: bool) {
     }
 }
 
-pub(crate) fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
+fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
     match source.header()? {
         lang::module::Header::Program => Suite::of_program(source),
         _ => lang::wit::suite(source, wit),

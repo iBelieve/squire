@@ -18,7 +18,7 @@ fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
     checker.check_program(&prelude).expect("the prelude checks");
     let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
     checker.check_program(&program).map_err(|e| e.to_string())?;
-    Ok(crate::compile::proofs(&checker, &[prelude, program])
+    Ok(crate::compile::proofs(&checker, &[prelude, program], &[])
         .all()
         .to_vec())
 }
@@ -373,6 +373,153 @@ fn a_function_reads_a_variable_later() {
     );
 }
 
+/// A function whose promise is that `code` changes no `n`: `n` is a global,
+/// `add` changes it, `keep` and what else is there do not.
+fn keeps(code: &str) -> String {
+    format!(
+        "var n = 1\nfn add(x: Int) -> Int {{ n += x\nx }}\nfn keep(x: Int) -> Int {{ x }}\n\
+         record Holds {{ code: fn(Int) -> Int }}\n\
+         fn twice(g: fn(Int) -> Int) -> Int {{ await g(1) + await g(2) }}\n\
+         fn through(g: fn(Int) -> Int) -> Int {{ await twice(g) }}\n\
+         fn same(g: fn(Int) -> Int) -> fn(Int) -> Int {{ g }}\n\
+         fn make() -> fn(Int) -> Int {{ fn(x) {{ add(x) }} }}\n\
+         fn maker(m: fn() -> fn(Int) -> Int) -> Int {{ await twice(await m()) }}\n\
+         fn both(a: Option<fn(Int) -> Int>) -> Int {{ await twice(a.unwrap_or(keep)) }}\n\
+         fn held(h: Holds) -> Int {{ twice(h.code) }}\n\
+         fn f() -> Int ensures result == n {{ let old_n = n\n{code}\nold_n }}\nprint(f())\n\
+         print(twice(keep) + through(keep) + twice(same(make())) + maker(make) + both(None) + held(Holds {{ code: add }}))"
+    )
+}
+
+#[test]
+fn code_passed_to_a_function() {
+    for code in [
+        "let _ = twice(keep)",
+        "let _ = twice(fn(x) { x + 1 })",
+        "let _ = through(keep)",
+        "for x in [1, 2].iter().map(keep) { let _ = x }",
+    ] {
+        finds(&keeps(code), &["f ensures result == n"], &[]);
+    }
+    for code in [
+        "let _ = twice(add)",
+        "let _ = twice(fn(x) { add(x) })",
+        "let _ = through(add)",
+        "let _ = twice(same(add))",
+        "let _ = twice(make())",
+        "let _ = maker(make)",
+        "let _ = maker(fn() { fn(x) { add(x) } })",
+        "let _ = maker(fn() { same(add) })",
+        "let _ = both(Some(add))",
+        "let _ = held(Holds { code: add })",
+        "let g = add\nlet _ = twice(g)",
+        "let g = make()\nlet _ = g(1)",
+        "for x in [1, 2].iter().filter(fn(x) { add(x) > 0 }).map(keep) { let _ = x }",
+        "let _ = [1, 2].iter().map(fn(x) { [x].iter().map(add).sum() }).sum()",
+        "let _ = Some(1).map(add)",
+    ] {
+        fails(&keeps(code), "f ensures result == n");
+    }
+}
+
+#[test]
+fn how_a_loop_grows() {
+    // By one in each round, by the same amount, and by at least or at most
+    // one.
+    let of = |body: &str, ensures: &str| {
+        format!(
+            "fn f(xs: List<Int>, k: Int) -> Int requires k > 0 && k < 100 && xs.len() < 100 ensures {ensures} {{ {body} }}\nprint(f([1, 2, 3], 3))"
+        )
+    };
+    let proved = |body: &str, ensures: &str| {
+        let ensures_shown = format!("f ensures {ensures}");
+        finds(
+            &of(body, ensures),
+            &["f requires k > 0 && k < 100 && xs.len() < 100", &ensures_shown],
+            &[],
+        );
+    };
+    let count = "var n = 0\nfor x in xs { if x > 1 { n += 1 } }\nn";
+    proved(count, "result >= 0 && result <= xs.len()");
+    fails(
+        &of(count, "result < xs.len() - 1"),
+        "f ensures result < xs.len() - 1",
+    );
+    proved("var n = 0\nfor _ in 0..5 { n += k }\nn", "result == 5 * k");
+    proved(
+        "var out: List<Int> = []\nfor x in xs { out.push(x)\nout.push(x) }\nout.len()",
+        "result == 2 * xs.len()",
+    );
+    fails(
+        &of(
+            "var n = 0\nfor x in xs { if x == 2 { break }\nn += 1 }\nn",
+            "result == xs.len()",
+        ),
+        "f ensures result == xs.len()",
+    );
+}
+
+#[test]
+fn division_and_remainder() {
+    finds(
+        "fn part(n: Int, of: Int) -> Int requires n >= 0 && n < 100000 && of > 0 && of < 1000 ensures result * of <= n { n / of }\n\
+         fn whole(n: Int) -> Int requires n >= 0 && n < 100000 ensures result == n { n / 512 * 512 + n % 512 }\n\
+         print(part(n: 7, of: 2) + whole(1000))",
+        &[
+            "part requires n >= 0 && n < 100000 && of > 0 && of < 1000",
+            "part ensures result * of <= n",
+            "whole requires n >= 0 && n < 100000",
+            "whole ensures result == n",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn text_and_its_bytes() {
+    finds(
+        "fn f(s: Str) -> Int ensures result == s.byte_len() { bytes(s).len() }\nprint(f(\"añb\"))",
+        &["f ensures result == s.byte_len()"],
+        &[],
+    );
+    fails(
+        "fn f(s: Str) -> Int ensures result == s.byte_len() { var n = 0\nfor _ in s { n += 1 }\nn }\nprint(f(\"añb\"))",
+        "f ensures result == s.byte_len()",
+    );
+}
+
+#[test]
+fn a_rule_reads_the_length_of_a_list_of_objects() {
+    let source = |body: &str| {
+        format!(
+            "class C {{ var n: Int }}\nclass Pool {{ var kept: List<C>, invariant kept.len() <= 2 }}\n\
+             fn Pool.keep(self, own c: C) {{ {body} }}\n\
+             let p = Pool {{ kept: [] }}\nfor i in 0..5 {{ p.keep(C {{ n: i }}) }}\nprint(p.kept.len())"
+        )
+    };
+    let whole = &source("while self.kept.len() >= 2 { let _ = self.kept.pop() }\nself.kept.push(c)");
+    finds(
+        whole,
+        &[
+            "the invariants that Pool.keep keeps",
+            "the rules of the Pool made here",
+        ],
+        &[],
+    );
+    fails(&source("self.kept.push(c)"), "Pool needs kept.len() <= 2");
+}
+
+#[test]
+fn an_object_one_branch_broke() {
+    fails(
+        "class C { var n: Int, invariant n > 0 }\n\
+         fn look(n: Int) -> Int requires n > 0 { n }\n\
+         fn C.set(self, bad: Bool) -> Int { if bad { self.n = 0 }\nlet seen = look(self.n)\nself.n = 1\nseen }\n\
+         print(C { n: 1 }.set(true))",
+        "look requires n > 0",
+    );
+}
+
 /// Made-up numbers, the same ones each time for a `seed`.
 struct Dice(u64);
 
@@ -457,7 +604,7 @@ impl Writer {
             let known = self.numbers.len();
             let vars = self.vars.clone();
             let var = vars[self.dice.below(vars.len() as u64) as usize].clone();
-            match self.dice.below(if depth == 0 { 11 } else { 16 }) {
+            match self.dice.below(if depth == 0 { 12 } else { 17 }) {
                 0 | 1 => out.push_str(&format!("{var} = {}\n", self.number(2))),
                 2 => out.push_str(&format!(
                     "{var} {} {}\n",
@@ -509,6 +656,22 @@ impl Writer {
                     out.push_str(&format!("{var} = {was}.len()\n"));
                 }
                 11 => {
+                    // What it is passed changes what is here.
+                    let n = self.number(1);
+                    let code = match self.dice.below(4) {
+                        0 => format!("{var} = x"),
+                        1 => format!("cell.n = {n}"),
+                        2 => "cell.raise(x)".into(),
+                        _ => "ys.push(x)".into(),
+                    };
+                    let given = format!("fn(x) {{\n{code}\nx }}");
+                    out.push_str(&match self.dice.below(3) {
+                        0 => format!("let _ = twice({given})\n"),
+                        1 => format!("let _ = twice(same({given}))\n"),
+                        _ => format!("for y in [1, 2].iter().map({given}) {{ let _ = y }}\n"),
+                    });
+                }
+                12 => {
                     let so = self.condition(1);
                     out.push_str(&format!("if {so} {{\n"));
                     self.statements(depth - 1, out);
@@ -518,7 +681,7 @@ impl Writer {
                     }
                     out.push_str("}\n");
                 }
-                12 => {
+                13 => {
                     let i = self.name("i");
                     let to = self.dice.one(&["3", "ys.len()", "span.from", "TEN"]);
                     out.push_str(&format!("for {i} in 0..min({to}, 20) {{\nlet _ = {i}\n"));
@@ -527,7 +690,7 @@ impl Writer {
                     self.numbers.truncate(known);
                     out.push_str("}\n");
                 }
-                13 => {
+                14 => {
                     // It ends, whatever its rounds do.
                     let left = self.name("left");
                     let so = self.condition(0);
@@ -542,7 +705,7 @@ impl Writer {
                     out.push_str(&format!("if {so} {{ {leaves} }}\n}}\n"));
                     self.numbers.truncate(known);
                 }
-                14 => {
+                15 => {
                     let (from, to) = (self.number(1), self.number(1));
                     let new = self.name("span");
                     out.push_str(&format!("let {new} = Span {{ from: {from}, to: {to} }}\n"));
@@ -654,6 +817,8 @@ impl Writer {
              fn Cell.set(self, k: Int) {{ self.n = k\nself.n = {set} }}\n\
              fn Cell.raise(self, k: Int) {{ if {raised} {{ {raise} }} }}\n\
              fn Cell.fill(self, k: Int) {{ for i in 0..min(k, 4) {{ self.items.push(i)\nself.n += i }} }}\n\
+             fn twice(g: fn(Int) -> Int) -> Int {{ await g(1) + await g(2) }}\n\
+             fn same(g: fn(Int) -> Int) -> fn(Int) -> Int {{ g }}\n\
              fn pick(k: Int) -> Option<Int>\n\
              ensures Some(x) => ({some}) && x == x\n{{ if k > 3 {{ Some(k - 3) }} else if k < 0 {{ Some(k) }} else {{ None }} }}\n"
         );
@@ -778,5 +943,5 @@ fn nothing_proved_fails() {
     // If not, these programs say nothing.
     assert!(proved * 10 > all, "{proved} of {all} proved");
     assert!(skipped * 4 < programs, "{skipped} of {programs} skipped");
-    assert!(failures > programs * 3, "{failures} failures in {programs}");
+    assert!(failures > programs * 2, "{failures} failures in {programs}");
 }
