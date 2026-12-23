@@ -13,7 +13,6 @@ use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::rc::Rc;
 use wit_parser::{
     FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
 };
@@ -627,7 +626,7 @@ fn package_file_in(
             },
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
-        desc.defined = exports.type_names();
+        desc.defined = exports.types().map(|(ty, _)| ty.to_string()).collect();
         let contracts = exports.interfaces.iter().filter(|b| b.generated());
         desc.contracts = contracts.map(|b| b.name.clone()).collect();
         // A provide block for another package's interface has its functions
@@ -657,16 +656,16 @@ fn package_file_in(
                 .map(|r| desc.types[r.index as usize].name())
                 .collect();
             for resource in &resources {
-                if !exports.types_of(&block.name).any(|(ty, _)| ty == *resource) {
+                if !block.types.iter().any(|(ty, _)| ty == resource) {
                     return Err(format!(
                         "line {}: {} hands out a {resource}, so its provide block has to say what one is: class {resource} {{ ... }}, or resource {resource} {{ ... }}",
                         block.line, block.name
                     ));
                 }
             }
-            for (ty, line) in exports.types_of(&block.name) {
-                if !resources.contains(&ty) {
-                    return unknown(line, format!("resource {ty}"));
+            for (ty, line) in &block.types {
+                if !resources.contains(&ty.as_str()) {
+                    return unknown(*line, format!("resource {ty}"));
                 }
             }
             for (ty, f, line) in &block.methods {
@@ -729,34 +728,8 @@ fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
 }
 
 fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
-    use crate::lexer::Tok;
-    // A file that does not lex fails to check, with a better message.
-    let Some(tokens) = crate::export::code_tokens(&file.code) else {
-        return Ok(());
-    };
     // What only a test calls, the component does not need.
-    let program = crate::export::program_tokens(&file.code).unwrap_or_default();
-    // `Clock.now()`, `available Clock`, or `requires Clock, Rng`: each with
-    // its line.
-    fn named(tokens: &[crate::lexer::Token]) -> Vec<(&Rc<str>, u32)> {
-        let mut names = Vec::new();
-        let mut requires = false;
-        for w in tokens.windows(2) {
-            match (&w[0].tok, &w[1].tok) {
-                (Tok::Ident(ty), Tok::Dot) => names.push((ty, w[0].line)),
-                (Tok::Ident(word), Tok::Ident(ty)) if matches!(&**word, "available" | "requires") => {
-                    names.push((ty, w[1].line));
-                    requires = &**word == "requires";
-                }
-                (Tok::Comma | Tok::Newline, Tok::Ident(ty)) if requires => names.push((ty, w[1].line)),
-                (Tok::Ident(_), Tok::Comma) | (Tok::Comma, Tok::Newline) => {}
-                _ => requires = false,
-            }
-        }
-        names
-    }
-    let called = named(&program);
-    let called = |ty: &str| called.iter().any(|(name, _)| ***name == *ty);
+    let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
@@ -778,16 +751,8 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         .chain(desc.types.iter().map(|t| t.name().to_string()))
         .chain(file.names.iter().cloned())
         .collect();
-    let defined = |ty: &str| {
-        tokens.windows(2).any(|w| {
-            matches!(
-                w[0].tok,
-                Tok::Record | Tok::Class | Tok::Resource | Tok::Enum | Tok::Trait
-            ) && matches!(&w[1].tok, Tok::Ident(name) if **name == *ty)
-        })
-    };
-    for (ty, line) in named(&tokens) {
-        if imported.iter().any(|i| **i == **ty) || defined(ty) {
+    for crate::parser::Mention { of: ty, line, .. } in &file.mentions {
+        if imported.iter().any(|i| **i == **ty) || file.defined.contains(ty) {
             continue;
         }
         let mut could: Vec<String> = resolve
@@ -953,20 +918,12 @@ pub fn describe(
 /// The interfaces that the program in `source` asks why they are missing,
 /// `Clock.why_missing()`.
 fn asks_why(source: &Source) -> Result<HashSet<String>, String> {
-    use crate::lexer::Tok;
-    let mut asked = HashSet::new();
-    for file in source.calls()? {
-        // A file that does not lex fails to check, with a better message.
-        let tokens = crate::export::program_tokens(&file.code).unwrap_or_default();
-        for w in tokens.windows(3) {
-            if let (Tok::Ident(of), Tok::Dot, Tok::Ident(name)) = (&w[0].tok, &w[1].tok, &w[2].tok)
-                && &**name == WHY_MISSING
-            {
-                asked.insert(of.to_string());
-            }
-        }
-    }
-    Ok(asked)
+    let files = source.calls()?;
+    let mentions = files.iter().flat_map(|file| &file.mentions);
+    Ok(mentions
+        .filter(|m| !m.tested && &*m.name == WHY_MISSING)
+        .map(|m| m.of.to_string())
+        .collect())
 }
 
 /// The world in Squire's terms, each interface in `aliases` going by the
