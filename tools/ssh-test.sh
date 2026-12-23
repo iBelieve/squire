@@ -105,10 +105,10 @@ head -c 3000000 /dev/urandom >"$work/large"
 copy "$work/large" "$host:ssh-tree/inside/small"
 copy "$host:ssh-tree/inside/small" "$work/large-back"
 cmp "$work/large" "$work/large-back" || fail "the large file changed on the way"
-# One that breaks off leaves the file as it was. At this speed it takes at
-# least 6 seconds.
+# One that breaks off leaves the file as it was. At this speed (2 Mbit/s) it
+# takes 12 seconds, and is past the first 1 MiB when it stops.
 copy "$work/tree/inside/small" "$host:ssh-tree/inside/small"
-if timeout 6 scp -q -l 4000 "${options[@]}" -i "$key" "$work/large" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
+if timeout 6 scp -q -l 2000 "${options[@]}" -i "$key" "$work/large" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
     fail "a copy did not break off"
 fi
 squire "$host" cat ssh-tree/inside/small </dev/null
