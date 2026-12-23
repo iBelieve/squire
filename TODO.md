@@ -145,5 +145,4 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
-- Require the four unit test jobs in master's ruleset, and drop the job that stands for them. When all 20 runners are busy, it waits minutes for one.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

@@ -56,7 +56,8 @@ jobs:
         run: tools/prune-target.sh prune
 
   # The tests of the host tools and of the apps' crates, split over a few
-  # runners: each builds all of them and runs its share.
+  # runners: each builds all of them and runs its share. Master's ruleset
+  # requires each part by its name.
   test:
     name: unit tests (${{ matrix.part }} of 3)
     runs-on: ubuntu-latest
@@ -134,23 +135,6 @@ jobs:
       - name: Prune old builds from the cache
         if: github.ref == 'refs/heads/master'
         run: tools/prune-target.sh prune
-
-  # The one check that master's ruleset requires for the jobs above, whatever
-  # they are split into.
-  unit-tests:
-    name: unit tests
-    needs: [test, test-squire]
-    # Skipped, which a failed job above would make it, it would count as
-    # passed.
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: All of them passed
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "$RESULTS"
-          [[ "$RESULTS" == "success success" ]]
 
   miri:
     name: unit tests under Miri
