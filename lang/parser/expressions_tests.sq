@@ -53,8 +53,8 @@ test "sixteen bytes at once" {
         ("fn f(v: U8x16) {{ !v }}", "1:18: ! takes a Bool or an integer, not a U8x16"),
         ("fn f(v: U8x16) {{ v.equals('é') }}", "1:27: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one"),
         ("fn f(v: U8x16) -> Bool {{ v < v }}", "1:28: U8x16 does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
-        ("fn f(m: Mask16) -> Int {{ m.hash() }}", "1:27: hash: Mask16 does not implement Hash: a key is not made of bytes that code works on at once: use a tuple, or a Str"),
-        ("fn U8x16.len(self) -> Int {{ 16 }}", ""),
+        ("fn f(m: Mask16) -> Int {{ m.hash() }}", "1:28: hash: Mask16 does not implement Hash: a key is not made of bytes that code works on at once: use a tuple, or a Str"),
+        ("fn U8x16.len(self) -> Int {{ 16 }}", "1:1: len is a built-in method (xs.len()): U8x16 cannot have one of its own, so pick another name"),
     ])
 }
 
