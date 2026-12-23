@@ -97,7 +97,7 @@ fn Place.write(self, order: Str, of: Str) -> Str {
 
 test "a layout's functions read and write each field at its place" {
     let place = Place { name: "x", holds: .Number { bits: 16, is_signed: true }, start: 2, end: 4 }
-    let code = functions("P", [place], big_endian: true).unwrap_or("")
+    let code = functions("P", [place], big_endian: true).ok_or("no functions")?
     for part in ["fn P.size() -> Int {{ 4 }}", "fn P.from_bytes(", "fn P.write_to(", "fn P.to_bytes("] {
         assert(code.contains(part), "{part} is not in {code}")
     }

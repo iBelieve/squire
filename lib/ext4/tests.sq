@@ -4,7 +4,7 @@
 use @/checksum/{NOTHING, crc32c, sum_without}
 use @/inode/{Inode, sealed}
 use @/memory/{BLOCK, BLOCKS, Format, INODE, INODES, JOURNAL_AT, JOURNAL_SIZE, Memory, formatted, inode_at}
-use @/superblock/START
+use @/superblock/{START, recovering}
 use @/volume/Volume
 
 /// Bytes that are not all alike.
@@ -563,6 +563,35 @@ test "a journal that Linux left is replayed" {
     let _ = volume.create(volume.root()?, "file")?
     volume.commit()?
     assert_eq(left.disk.data.u32_le(START + 0x60) & 0x4, 0)
+}
+
+test "after a crash, what is free is counted again" {
+    let left = left_by_linux()?
+    let before = free_on(left.disk)
+    // Linux leaves the superblock's counts as they were when it began.
+    left.disk.data.set_le(START + 0xc, u32(BLOCKS))
+    left.disk.data.set_le(START + 0x10, u32(1))
+    let _ = Volume.open_to_write(left.disk)?
+    assert_eq(free_on(left.disk), before)
+    assert_eq(left.disk.data.u32_le(START + 0x60) & 0x4, 0)
+}
+
+test "a disk that cannot be written to after a crash can still be read" {
+    // It has errors, or a group whose descriptor is damaged.
+    for (at, bit, why) in [
+        (START + 0x3a, 2, "the file system has errors to repair, with e2fsck, before it can be written to"),
+        (2 * BLOCK + 64 + 0xc, 1, "the file system is damaged: block group 1's descriptor is not as it was written"),
+    ] {
+        let disk = formatted(.Checked)?
+        disk.data[at] ^= u8(bit)
+        disk.data = recovering(take(disk.data), START, true)
+        assert(Volume.open(disk) is Err(_), "it has to be recovered first")
+        match Volume.open_to_write(disk) {
+            Ok(_) => assert(false, "it was opened"),
+            Err(refused) => assert_eq(refused, why),
+        }
+        assert_eq(Volume.open(disk)?.root()?.links, 2)
+    }
 }
 
 test "a journal whose checksums are wrong is not replayed" {
