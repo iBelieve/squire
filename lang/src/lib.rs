@@ -53,6 +53,10 @@
 //! also tries functions that have contracts with made-up arguments: see
 //! [`property`].
 //!
+//! A contract that is sure to be true is checked only by the interpreter:
+//! compiled code leaves it out, and `squire prove` lists which. See
+//! [`prove`].
+//!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:
 //! see [`data`].
@@ -76,6 +80,7 @@ pub mod module;
 pub mod package;
 pub mod parser;
 pub mod property;
+pub mod prove;
 pub mod purity;
 pub mod rules;
 pub mod session;

@@ -537,7 +537,7 @@ impl FnGen {
             }),
         });
         let memo = self.begin_inlined();
-        let generated = match def.keeps.get() {
+        let generated = match Self::keeps(c, &def) {
             true => self.keeping(c, &def.body, &self_ty),
             false => self.block(c, &def.body),
         };

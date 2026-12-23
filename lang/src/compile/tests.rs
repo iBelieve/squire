@@ -95,17 +95,20 @@ fn run(engine: &Engine, wasm: &[u8]) -> Run {
     (lines, error)
 }
 
+/// [`interpret`], with a large stack: the interpreter recurses deeply in debug
+/// builds.
+pub(crate) fn interpret_deep(source: &str) -> Run {
+    let owned = source.to_string();
+    let run = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || interpret(&owned));
+    run.unwrap().join().unwrap()
+}
+
 /// Run `source` both ways: they must agree.
 #[track_caller]
-fn agree(source: &str) -> Run {
-    // The interpreter recurses deeply in debug builds.
-    let owned = source.to_string();
-    let expected = std::thread::Builder::new()
-        .stack_size(256 << 20)
-        .spawn(move || interpret(&owned))
-        .unwrap()
-        .join()
-        .unwrap();
+pub(crate) fn agree(source: &str) -> Run {
+    let expected = interpret_deep(source);
     let got = compiled(source);
     assert_eq!(
         got, expected,

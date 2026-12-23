@@ -1186,7 +1186,8 @@ pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a
     }
 }
 
-fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+/// [`walk`] of one statement.
+pub fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     visit(Node::Stmt(kind));
     match kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {

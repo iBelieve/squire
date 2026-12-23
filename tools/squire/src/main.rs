@@ -4,6 +4,7 @@
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
+//! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -38,17 +39,21 @@
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
 //! FILE can also be any folder, for every program in it.
+//!
+//! `prove` lists the contracts of each file or package, and which of them
+//! compiled code does not check, as they cannot fail: see [`prove`].
 
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
 use lang::package::{MANIFEST, Manifest, Source};
+mod prove;
 mod test;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,6 +61,7 @@ fn main() -> ExitCode {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
+        Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -64,7 +70,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `health` and `test` are asked.
+/// What `check`, `health`, `test` and `prove` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,

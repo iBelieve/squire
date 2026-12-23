@@ -78,6 +78,7 @@ use crate::interp::{self, Frame, Host, Interp};
 use crate::module::{Descriptor, IMPORTS_LINE, type_name};
 use crate::package::{Source, Wrong, own_name};
 use crate::parser::prelude;
+use crate::prove::Proofs;
 use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
@@ -208,6 +209,12 @@ impl Suite {
 
     pub fn file(&self) -> &Block {
         self.blocks.last().expect("the file")
+    }
+
+    /// Its contracts, and which of them compiled code does not check (its
+    /// tests left out, as from the component itself).
+    pub fn proofs(&self) -> Proofs {
+        crate::compile::proofs(&self.checker, &self.blocks)
     }
 
     /// Its tests, in order: each one's name, and its line in the source

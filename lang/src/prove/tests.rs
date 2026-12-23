@@ -1,0 +1,657 @@
+//! What the prover finds, and that it finds nothing that is not so: what it
+//! proves of made-up programs, whose contracts are often wrong, never fails
+//! in the interpreter, which checks every contract.
+
+use super::Outcome;
+use crate::check::Checker;
+use crate::parser::{parse, prelude};
+
+/// The checks of `source`, each as `squire prove` shows it, or its error.
+fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
+    let mut checker = Checker::default();
+    let prelude = prelude();
+    checker.check_program(&prelude).expect("the prelude checks");
+    let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    checker.check_program(&program).map_err(|e| e.to_string())?;
+    let proofs = crate::compile::proofs(&checker, &[prelude, program]);
+    let all = proofs.all().iter();
+    Ok(all.map(|shown| (shown.what.clone(), shown.outcome)).collect())
+}
+
+/// Fail unless the checks of `source` are `proved` and `checked`.
+#[track_caller]
+fn finds(source: &str, proved: &[&str], checked: &[&str]) {
+    let found = try_checks(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let of = |outcome: Outcome| -> Vec<&str> {
+        let those = found.iter().filter(|(_, o)| *o == outcome);
+        those.map(|(what, _)| what.as_str()).collect()
+    };
+    assert_eq!(of(Outcome::Proved), proved, "proved, of\n{source}");
+    assert_eq!(of(Outcome::Checked), checked, "checked, of\n{source}");
+}
+
+/// Fail unless `source` stops at the contract `what`, compiled too, which is
+/// so checked still.
+#[track_caller]
+fn fails(source: &str, what: &str) {
+    let found = try_checks(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let (_, error) = crate::compile::tests::agree(source);
+    let error = error.unwrap_or_else(|| panic!("it does not fail:\n{source}"));
+    assert!(error.contains(what), "{error}");
+    let proved = |(shown, outcome): &(String, Outcome)| shown == what && *outcome == Outcome::Proved;
+    assert!(!found.iter().any(proved), "{what} is proved, of\n{source}");
+}
+
+#[test]
+fn what_the_caller_knows() {
+    let half = "fn half(n: Int) -> Int requires n > 0 { n / 2 }\n";
+    let main = |code: &str| format!("{half}{code}");
+    finds(&main("print(half(3))"), &["half requires n > 0"], &[]);
+    finds(
+        &main("fn f(n: Int) -> Int { if n < 1 { return 0 }\nhalf(n) }\nprint(f(3))"),
+        &["half requires n > 0"],
+        &[],
+    );
+    // One call that may be wrong is enough.
+    finds(
+        &main("fn f(n: Int) -> Int { half(n) + half(1) }\nprint(f(3))"),
+        &[],
+        &["half requires n > 0"],
+    );
+    // A function that is a value can be called with anything.
+    finds(
+        &main("let f = half\nprint(f(3) + half(1))"),
+        &[],
+        &["half requires n > 0"],
+    );
+    assert_eq!(
+        try_checks(half).unwrap(),
+        [("half requires n > 0".to_string(), Outcome::NotCalled)]
+    );
+}
+
+#[test]
+fn what_a_function_gives() {
+    finds(
+        "fn size(n: Int) -> Int ensures result >= 0 { if n > 0 { n } else { 0 } }\n\
+         fn f(n: Int) -> Int ensures result > 0 { size(n) + 1 }\nprint(f(3))",
+        // `size(n) + 1` may overflow, but then f gives nothing.
+        &["size ensures result >= 0", "f ensures result > 0"],
+        &[],
+    );
+}
+
+#[test]
+fn loops_and_lists() {
+    finds(
+        "fn at(xs: List<Int>, i: Int) -> Int requires i >= 0 && i < xs.len() { xs[i] }\n\
+         fn sum(xs: List<Int>) -> Int { var all = 0\nfor i in 0..xs.len() { all += at(xs, i) }\nall }\n\
+         fn last(xs: List<Int>) -> Int { if xs.len() == 0 { return 0 }\nvar i = 0\nwhile i < xs.len() - 1 { i += 1 }\nat(xs, i) }\n\
+         fn upto(n: Int) -> List<Int> requires n >= 0 ensures result.len() == n { var out: List<Int> = []\nfor i in 0..n { out.push(i) }\nout }\n\
+         print(sum(upto(3)) + last([1, 2]))",
+        &[
+            "at requires i >= 0 && i < xs.len()",
+            "upto requires n >= 0",
+            "upto ensures result.len() == n",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn records_objects_and_types() {
+    finds(
+        "record Span { from: Int, to: Int } where from <= to\n\
+         fn Span.len(self) -> Int ensures result >= 0 { self.to - self.from }\n\
+         fn grow(span: Span, by: Int) -> Span { Span { from: span.from, to: span.to + max(by, 0) } }\n\
+         print(grow(Span { from: 1, to: 3 }, 2).len())",
+        &[
+            "Span.len ensures result >= 0",
+            "the rules of the Span made here",
+            "the rules of the Span made here",
+        ],
+        &[],
+    );
+    finds(
+        "class Buffer { var items: List<Int>, var at: Int, invariant 0 <= at && at <= items.len() }\n\
+         fn Buffer.next(self) -> Option<Int> { if self.at == self.items.len() { return None }\nself.at += 1\nSome(self.items[self.at - 1]) }\n\
+         fn Buffer.skip(self, n: Int) { self.at += n }\n\
+         let b = Buffer { items: [1, 2], at: 0 }\nb.skip(1)\nprint(b.next())",
+        &[
+            "the invariants that Buffer.next keeps",
+            "the rules of the Buffer made here",
+        ],
+        &["the invariants that Buffer.skip keeps"],
+    );
+    finds(
+        "type Port = U16 where self > 0\nfn next(p: Port) -> Port { if u16(p) < 9 { Port(u16(p) + 1) } else { p } }\nprint(next(Port(3)))",
+        &["Port needs self > 0"],
+        &[],
+    );
+}
+
+#[test]
+fn an_overflow_is_no_proof() {
+    // Both are true of whole numbers, but fail to be worked out.
+    fails(
+        "fn f(n: Int) -> Int ensures n + 1 > n { 0 }\nprint(f(9223372036854775807))",
+        "",
+    );
+    finds(
+        "fn f(n: U8) -> Int ensures n + 1 > n { 0 }\nprint(f(3))",
+        &[],
+        &["f ensures n + 1 > n"],
+    );
+}
+
+#[test]
+fn what_others_change() {
+    // Two names for one object.
+    fails(
+        "class C { var n: Int }\n\
+         fn f(a: C, b: C) -> Int ensures result == a.n { let n = a.n\nb.n = n + 1\nn }\n\
+         let c = C { n: 1 }\nprint(f(a: c, b: c))",
+        "f ensures result == a.n",
+    );
+    // A global, by a call.
+    fails(
+        "var n = 1\nfn more() { n += 1 }\n\
+         fn f() -> Int ensures result == n { let old_n = n\nmore()\nold_n }\nprint(f())",
+        "f ensures result == n",
+    );
+    // A variable, by a function made here.
+    fails(
+        "fn one(n: Int) -> Int requires n == 1 { n }\n\
+         fn f() -> Int { var n = 1\nlet more = fn() { n += 1 }\nmore()\none(n) }\nprint(f())",
+        "one requires n == 1",
+    );
+    // A list, by a method of the object it is in.
+    fails(
+        "class C { var xs: List<Int> }\nfn C.pop(self) { let _ = self.xs.pop() }\n\
+         fn at(xs: List<Int>, i: Int) -> Int requires i < xs.len() { xs[i] }\n\
+         fn f(c: C) -> Int { if c.xs.len() == 0 { return 0 }\nc.pop()\nat(c.xs, 0) }\n\
+         print(f(C { xs: [1] }))",
+        "at requires i < xs.len()",
+    );
+    // A resource that ends.
+    fails(
+        "var n = 1\nresource R {}\nfn R.drop(self) { n += 1 }\nfn end(own _r: R) {}\n\
+         fn f() -> Int ensures result == n { let r = R {}\nlet old_n = n\nend(r)\nold_n }\nprint(f())",
+        "f ensures result == n",
+    );
+    fails(
+        "var n = 1\nresource R {}\nfn R.drop(self) { n += 1 }\n\
+         fn f() -> Int ensures result == n { let old_n = n\nif old_n > 0 { let _r = R {} }\nold_n }\nprint(f())",
+        "f ensures result == n",
+    );
+    // Any type's method.
+    fails(
+        "var n = 1\ntrait T { fn go(self) }\nrecord A {}\nrecord B {}\n\
+         impl T for A { fn go(self) {} }\nimpl T for B { fn go(self) { n += 1 } }\n\
+         fn f<X: T>(x: X) -> Int ensures result == n { let old_n = n\nx.go()\nold_n }\nprint(f(A {}) + f(B {}))",
+        "f ensures result == n",
+    );
+    // A function in a variable, which has the name of another function.
+    fails(
+        "var n = 1\nfn f() {}\nfn run(f: fn()) { await f() }\n\
+         fn g() -> Int ensures result == n { let old_n = n\nrun(fn() { n += 1 })\nold_n }\nprint(g())\nf()",
+        "g ensures result == n",
+    );
+    fails(
+        "var n = 1\nfn f(x: Int) -> Int { x }\n\
+         fn g(xs: List<Int>) -> Int ensures result == n { let old_n = n\n\
+         print(xs.iter().map(fn(x) { n += x\nx }).to_list())\nold_n }\nprint(g([f(1)]))",
+        "g ensures result == n",
+    );
+    // What an Iter's code does, as its items are asked for.
+    fails(
+        "var n = 1\nfn next(x: Int) -> Int { n += x\nx }\n\
+         fn f(xs: List<Int>) -> Int ensures result == n { let old_n = n\nfor x in xs.iter().map(next) { let _ = x }\nold_n }\n\
+         print(f([1, 2]))",
+        "f ensures result == n",
+    );
+}
+
+#[test]
+fn what_other_tasks_change() {
+    fails(
+        "var n = 1\nfn f() -> Int ensures result == n { let old_n = n\nawait yield_now()\nold_n }\n\
+         print(await at_once([fn() { await f() }, fn() { n += 1\n0 }]))",
+        "f ensures result == n",
+    );
+}
+
+#[test]
+fn an_object_seen_while_it_is_broken() {
+    // `look` is right to believe the invariant only if nobody calls it
+    // before the method that broke it is done.
+    fails(
+        "class C { var n: Int, invariant n > 0 }\n\
+         fn look(c: C) -> Int ensures result > 0 { c.n }\n\
+         fn C.set(self, n: Int) -> Int { self.n = n\nlet seen = look(self)\nself.n = 1\nseen }\n\
+         print(C { n: 1 }.set(0))",
+        "look ensures result > 0",
+    );
+}
+
+#[test]
+fn a_rule_that_reads_a_variable() {
+    fails(
+        "var most = 9\nrecord P { n: Int } where n <= most\n\
+         fn f(p: P) -> Int ensures result <= most { p.n }\n\
+         let p = P { n: 5 }\nmost = 1\nprint(f(p))",
+        "f ensures result <= most",
+    );
+}
+
+#[test]
+fn a_value_that_is_not_there_yet() {
+    // Its contract fails to be worked out: MOST has no value yet.
+    fails(
+        "let FIRST = g()\nlet MOST = 3\n\
+         fn g() -> Int ensures result <= MOST || result > MOST { 1 }\nprint(FIRST)",
+        "MOST has no value yet",
+    );
+}
+
+#[test]
+fn bits_and_widths() {
+    finds(
+        "fn small(n: Int) -> Int requires n >= 0 && n < 256 { n }\n\
+         fn f(a: U8, b: U32) -> Int { small(int(a)) + small(int(b & 0xff)) + small(int(b >> 24)) }\n\
+         print(f(1, 2))",
+        &["small requires n >= 0 && n < 256"],
+        &[],
+    );
+    fails(
+        "fn f(a: U8) -> U8 ensures result > a { a.wrapping_add(1) }\nprint(f(255))",
+        "f ensures result > a",
+    );
+    fails(
+        "fn small(n: Int) -> Int requires n < 256 { n }\n\
+         fn f(b: U32) -> Int { small(int(b << 4)) }\nprint(f(16))",
+        "small requires n < 256",
+    );
+    fails(
+        "fn f(n: Int) -> Int ensures result >= 0 { n % 4 }\nprint(f(-3))",
+        "f ensures result >= 0",
+    );
+    fails(
+        "fn f(n: Int) -> Int ensures result * 4 <= n { n / 4 }\nprint(f(-3))",
+        "f ensures result * 4 <= n",
+    );
+}
+
+#[test]
+fn a_function_that_calls_itself() {
+    fails(
+        "fn f(n: Int) -> Int ensures result > 0 { if n > 0 { f(n - 1) } else { 0 } }\nprint(f(2))",
+        "f ensures result > 0",
+    );
+    finds(
+        "fn f(n: Int) -> Int ensures result > 0 { if n > 0 { f(n - 1) } else { 1 } }\nprint(f(2))",
+        &["f ensures result > 0"],
+        &[],
+    );
+}
+
+/// Made-up numbers, the same ones each time for a `seed`.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: u64) -> u64 {
+        // Knuth's MMIX generator; its high bits are the better ones.
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+
+    fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len() as u64) as usize]
+    }
+}
+
+/// Writes a made-up program: functions with contracts on numbers, lists, a
+/// record, an object and a type with a rule, that call each other.
+struct Writer {
+    dice: Dice,
+    /// The numbers that can be read where the code is being written.
+    numbers: Vec<String>,
+    /// The variables that can be changed there.
+    vars: Vec<String>,
+    /// The functions so far, by their number.
+    functions: usize,
+    names: usize,
+}
+
+impl Writer {
+    fn number(&mut self, depth: u32) -> String {
+        if depth == 0 || self.dice.below(3) == 0 {
+            if self.numbers.is_empty() || self.dice.below(3) == 0 {
+                return self.dice.one(&["0", "1", "2", "3", "5", "8", "TEN"]).into();
+            }
+            let i = self.dice.below(self.numbers.len() as u64) as usize;
+            return self.numbers[i].clone();
+        }
+        let a = self.number(depth - 1);
+        match self.dice.below(10) {
+            0..=2 => format!("({a} + {})", self.number(depth - 1)),
+            3 | 4 => format!("({a} - {})", self.number(depth - 1)),
+            5 => format!("({a} * {})", self.dice.one(&["2", "3", "-1"])),
+            6 => format!("({a} / {})", self.dice.one(&["2", "3", "4"])),
+            7 => format!("({a} % {})", self.dice.one(&["2", "3", "4"])),
+            8 => format!(
+                "{}({a}, {})",
+                self.dice.one(&["min", "max"]),
+                self.number(depth - 1)
+            ),
+            _ => {
+                let so = self.condition(0);
+                format!("(if {so} {{ {a} }} else {{ {} }})", self.number(depth - 1))
+            }
+        }
+    }
+
+    fn condition(&mut self, depth: u32) -> String {
+        if depth == 0 || self.dice.below(3) > 0 {
+            let compare = self.dice.one(&["<", "<=", ">=", ">", "==", "!=", ">=", "<="]);
+            let (a, b) = (self.number(1), self.number(1));
+            return format!("{a} {compare} {b}");
+        }
+        let (a, b) = (self.condition(depth - 1), self.condition(depth - 1));
+        match self.dice.below(3) {
+            0 => format!("({a}) && ({b})"),
+            1 => format!("({a}) || ({b})"),
+            _ => format!("!({a})"),
+        }
+    }
+
+    fn name(&mut self, of: &str) -> String {
+        self.names += 1;
+        format!("{of}{}", self.names)
+    }
+
+    /// Statements, in a function that has `span`, `cell` and `xs`.
+    fn statements(&mut self, depth: u32, out: &mut String) {
+        for _ in 0..=self.dice.below(3) {
+            let known = self.numbers.len();
+            let vars = self.vars.clone();
+            let var = vars[self.dice.below(vars.len() as u64) as usize].clone();
+            match self.dice.below(if depth == 0 { 8 } else { 13 }) {
+                0 | 1 => out.push_str(&format!("{var} = {}\n", self.number(2))),
+                2 => out.push_str(&format!(
+                    "{var} {} {}\n",
+                    self.dice.one(&["+=", "-="]),
+                    self.number(1)
+                )),
+                3 => out.push_str(&format!("ys.push({})\n", self.number(1))),
+                4 => {
+                    let i = self.number(1);
+                    out.push_str(&format!("if {i} >= 0 && {i} < ys.len() {{ {var} = ys[{i}] }}\n"));
+                }
+                5 => {
+                    let n = self.number(1);
+                    let call = self.dice.one(&["cell.set", "cell.raise", "cell.fill"]);
+                    out.push_str(&format!("{call}({n})\n"));
+                }
+                6 => out.push_str(&format!("cell.n = {}\n", self.number(1))),
+                7 => {
+                    let call = self.call();
+                    out.push_str(&format!("{var} = {call}\n"));
+                }
+                8 => {
+                    let so = self.condition(1);
+                    out.push_str(&format!("if {so} {{\n"));
+                    self.statements(depth - 1, out);
+                    if self.dice.below(2) == 0 {
+                        out.push_str("} else {\n");
+                        self.statements(depth - 1, out);
+                    }
+                    out.push_str("}\n");
+                }
+                9 => {
+                    let i = self.name("i");
+                    let to = self.dice.one(&["3", "ys.len()", "span.from", "TEN"]);
+                    out.push_str(&format!("for {i} in 0..min({to}, 20) {{\nlet _ = {i}\n"));
+                    self.numbers.push(i);
+                    self.statements(depth - 1, out);
+                    self.numbers.truncate(known);
+                    out.push_str("}\n");
+                }
+                10 => {
+                    // It ends, whatever its rounds do.
+                    let left = self.name("left");
+                    let so = self.condition(0);
+                    out.push_str(&format!(
+                        "var {left} = {}\nwhile {left} > 0 && ({so}) {{\n{left} -= 1\n",
+                        self.dice.one(&["2", "5", "9"])
+                    ));
+                    self.numbers.push(left);
+                    self.statements(depth - 1, out);
+                    let so = self.condition(0);
+                    let leaves = self.dice.one(&["break", "continue", "return 0", "ys.push(1)"]);
+                    out.push_str(&format!("if {so} {{ {leaves} }}\n}}\n"));
+                    self.numbers.truncate(known);
+                }
+                11 => {
+                    let (from, to) = (self.number(1), self.number(1));
+                    let new = self.name("span");
+                    out.push_str(&format!("let {new} = Span {{ from: {from}, to: {to} }}\n"));
+                    out.push_str(&format!("{var} = {new}.to - {new}.from\n"));
+                    self.numbers.extend([format!("{new}.from"), format!("{new}.to")]);
+                    self.statements(depth - 1, out);
+                    self.numbers.truncate(known);
+                }
+                _ => {
+                    let x = self.name("x");
+                    out.push_str(&format!(
+                        "match pick({}) {{\nSome({x}) => {{\n{var} = {x}\n",
+                        self.number(1)
+                    ));
+                    self.numbers.push(x);
+                    self.statements(depth - 1, out);
+                    self.numbers.truncate(known);
+                    out.push_str("}\nNone => {}\n}\n");
+                }
+            }
+        }
+    }
+
+    /// A call of one of the functions.
+    fn call(&mut self) -> String {
+        if self.functions == 0 || self.dice.below(4) == 0 {
+            return format!("int(Small({}))", self.number(1));
+        }
+        let f = self.dice.below(self.functions as u64);
+        let (n, m) = (self.number(1), self.number(1));
+        format!("f{f}(n: {n}, m: {m}, xs: ys, span: span, cell: cell)")
+    }
+
+    fn function(&mut self) -> String {
+        let given = ["n", "m", "xs.len()", "span.from", "span.to", "cell.n"];
+        let mut out = format!(
+            "fn f{}(n: Int, m: Int, xs: List<Int>, span: Span, cell: Cell) -> Int\n",
+            self.functions
+        );
+        self.numbers = given.map(String::from).to_vec();
+        for _ in 0..self.dice.below(3) {
+            out.push_str(&format!("requires {}\n", self.condition(1)));
+        }
+        self.numbers
+            .extend(["result", "result", "result"].map(String::from));
+        for _ in 0..=self.dice.below(2) {
+            out.push_str(&format!("ensures {}\n", self.condition(1)));
+        }
+        self.numbers.truncate(given.len());
+        out.push_str(&format!(
+            "{{\nvar a = {}\nvar b = {}\na += n - n\nb += m - m\n",
+            self.number(1),
+            self.number(1)
+        ));
+        out.push_str("var ys = list(xs)\nys.push(span.from + cell.n)\n");
+        self.numbers
+            .extend(["a", "b", "ys.len()", "a", "b"].map(String::from));
+        self.vars = vec!["a".into(), "b".into()];
+        self.statements(2, &mut out);
+        out.push_str(&format!("let _ = (a, b)\n{}\n}}\n", self.number(1)));
+        self.functions += 1;
+        out
+    }
+
+    fn program(seed: u64) -> String {
+        let mut writer = Writer {
+            dice: Dice(seed),
+            numbers: Vec::new(),
+            vars: Vec::new(),
+            functions: 0,
+            names: 0,
+        };
+        let on = |writer: &mut Writer, names: &[&str]| {
+            writer.numbers = names.iter().map(|name| name.to_string()).collect();
+            writer.condition(1)
+        };
+        let small = on(&mut writer, &["self", "self"]);
+        let span = on(&mut writer, &["from", "to"]);
+        let cell = on(&mut writer, &["n", "n", "items.len()"]);
+        writer.numbers = vec!["self.n".into(), "k".into()];
+        let (set, raised) = (writer.number(2), writer.condition(1));
+        let raise = writer
+            .dice
+            .one(&["self.n += k", "self.n = max(self.n, k)", "self.n -= k"]);
+        let some = on(&mut writer, &["x", "x", "k"]);
+        let mut out = format!(
+            "let TEN = 10\n\
+             type Small = Int where {small}\n\
+             record Span {{ from: Int, to: Int }} where {span}\n\
+             class Cell {{ var n: Int, var items: List<Int>, invariant {cell} }}\n\
+             fn Cell.set(self, k: Int) {{ self.n = k\nself.n = {set} }}\n\
+             fn Cell.raise(self, k: Int) {{ if {raised} {{ {raise} }} }}\n\
+             fn Cell.fill(self, k: Int) {{ for i in 0..min(k, 4) {{ self.items.push(i)\nself.n += i }} }}\n\
+             fn pick(k: Int) -> Option<Int>\n\
+             ensures Some(x) => ({some}) && x == x\n{{ if k > 3 {{ Some(k - 3) }} else if k < 0 {{ Some(k) }} else {{ None }} }}\n"
+        );
+        for _ in 0..3 {
+            out.push_str(&writer.function());
+        }
+        let one = |writer: &mut Writer| {
+            writer
+                .dice
+                .one(&["-7", "-1", "0", "1", "2", "4", "9", "30", "9223372036854775807"])
+        };
+        for i in 0..3 {
+            let (n, m, from, to, held) = (
+                one(&mut writer),
+                one(&mut writer),
+                one(&mut writer),
+                one(&mut writer),
+                one(&mut writer),
+            );
+            out.push_str(&format!(
+                "print(f{i}(n: {n}, m: {m}, xs: [4, 5, 6], span: Span {{ from: {from}, to: {to} }}, cell: Cell {{ n: {held}, items: [] }}))\n"
+            ));
+        }
+        out
+    }
+}
+
+/// A contract that failed.
+enum Failed {
+    /// `f1 requires n > 0`.
+    Contract(String),
+    /// The type whose rule was broken.
+    Rule(String),
+}
+
+impl Failed {
+    /// The one that `error` is of.
+    fn read(error: &str) -> Option<Failed> {
+        let what = error.split_once(": ").map_or(error, |(_, what)| what);
+        let what = what.split(", but ").next()?;
+        let (name, rest) = what.split_once(' ')?;
+        match rest.split_once(' ')?.0 {
+            "requires" | "ensures" => Some(Failed::Contract(what.into())),
+            "needs" => Some(Failed::Rule(name.into())),
+            _ => None,
+        }
+    }
+
+    /// `source`, with a condition in its place that is true.
+    fn without(&self, source: &str) -> String {
+        let mut out = String::new();
+        for line in source.lines() {
+            let line = match self {
+                Failed::Contract(what) if *line == what[what.find(' ').unwrap() + 1..] => {
+                    format!("{} 1 == 1", line.split(' ').next().unwrap())
+                }
+                Failed::Rule(name) if line.split(' ').nth(1) == Some(name) => {
+                    match line.split_once(" where ") {
+                        Some((start, _)) if name == "Small" => format!("{start} where self == self"),
+                        Some((start, _)) => format!("{start} where from <= max(from, to)"),
+                        None => "class Cell { var n: Int, var items: List<Int>, invariant n == n }".into(),
+                    }
+                }
+                _ => line.into(),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// How many made-up programs are tried: more with `SQUIRE_PROGRAMS`.
+const PROGRAMS: u64 = 12;
+
+#[test]
+fn nothing_proved_fails() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let programs = number("SQUIRE_PROGRAMS").unwrap_or(PROGRAMS);
+    let first = number("SQUIRE_FIRST").unwrap_or(0);
+    let (mut proved, mut all) = (0, 0);
+    let (mut failures, mut others, mut skipped) = (0, 0, 0);
+    for seed in first..first + programs {
+        let mut source = Writer::program(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut round = 0;
+        // The checks that fail are taken out one by one, to get further.
+        while round < 16 {
+            // One may have a mistake of another kind: a name it never uses.
+            let Ok(found) = try_checks(&source) else {
+                skipped += u64::from(round == 0);
+                break;
+            };
+            if round == 0 {
+                proved += found
+                    .iter()
+                    .filter(|(_, outcome)| *outcome == Outcome::Proved)
+                    .count();
+                all += found.len();
+            }
+            round += 1;
+            let (_, error) = crate::compile::tests::interpret_deep(&source);
+            let Some(error) = error else { break };
+            let Some(failed) = Failed::read(&error) else {
+                others += 1;
+                break;
+            };
+            failures += 1;
+            match &failed {
+                Failed::Contract(what) => {
+                    let known = found.iter().find(|(shown, _)| shown == what);
+                    let (_, outcome) = known.unwrap_or_else(|| panic!("no {what} for {error}\n{source}"));
+                    assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}");
+                }
+                // Which of the places that check it failed, the error does
+                // not say, but the compiled program does the same.
+                Failed::Rule(_) => drop(crate::compile::tests::agree(&source)),
+            }
+            source = failed.without(&source);
+        }
+    }
+    println!("{proved} of {all} proved, {failures} failures, {others} of other kinds, {skipped} skipped");
+    // If not, these programs say nothing.
+    assert!(proved * 10 > all, "{proved} of {all} proved");
+    assert!(skipped * 4 < programs, "{skipped} of {programs} skipped");
+    assert!(failures > programs * 3, "{failures} failures in {programs}");
+}

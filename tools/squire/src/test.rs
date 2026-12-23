@@ -31,7 +31,7 @@ const FUEL: u64 = 50_000_000_000;
 const MAX_PRINTED: usize = 16 << 20;
 
 /// The stack tests run on: the interpreter recurses deeply.
-const STACK: usize = 256 << 20;
+pub(crate) const STACK: usize = 256 << 20;
 
 pub fn run(options: Options, only: Option<String>) -> ExitCode {
     let tests = move || {
@@ -206,7 +206,7 @@ fn places(suite: &Suite, within: &[(String, Option<u32>)]) -> Vec<String> {
     within.iter().map(place).collect()
 }
 
-fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
+pub(crate) fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
     match source.header()? {
         lang::module::Header::Program => Suite::of_program(source),
         _ => lang::wit::suite(source, wit),

@@ -63,7 +63,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
-- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
+- Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
+- Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
+- Let the prover follow more: Floats, what is in a list, how long a `Map` is, and which fields hold different lists. A change to one list makes it forget the length of every other of the same type.
+- Say when a contract is sure to fail. `squire prove` only says that it is not proved.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.

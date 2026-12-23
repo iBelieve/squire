@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::ast::Filled;
+use crate::prove::Proofs;
 
 /// The biggest function compiled in place, by [`Size`]. What it calls is
 /// too, as long as they fit in this together. This much takes in a check of
@@ -79,7 +80,7 @@ impl FnGen {
         let small = c
             .small
             .entry(Rc::as_ptr(def))
-            .or_insert_with(|| Size::of(def).map(Rc::new))
+            .or_insert_with(|| Size::of(def, &c.proofs).map(Rc::new))
             .clone()?;
         if small.size > self.inlining.left.unwrap_or(LIMIT) || self.inlining.names.contains(name) {
             return None;
@@ -189,20 +190,25 @@ impl FnGen {
 }
 
 /// Adds up how much code a function is.
-#[derive(Default)]
-struct Size {
+struct Size<'c> {
+    proofs: &'c Proofs,
     size: u32,
     leaves: bool,
     exprs: Vec<*const Expr>,
 }
 
-impl Size {
+impl Size<'_> {
     /// `def`, if it is small and holds nothing that keeps it a call.
-    fn of(def: &FnDef) -> Option<Small> {
-        if def.keeps.get() {
+    fn of(def: &FnDef, proofs: &Proofs) -> Option<Small> {
+        if def.keeps.get() && !proofs.proved(Check::Kept(def)) {
             return None;
         }
-        let mut s = Size::default();
+        let mut s = Size {
+            proofs,
+            size: 0,
+            leaves: false,
+            exprs: Vec::new(),
+        };
         s.block(&def.body)?;
         Some(Small {
             size: s.size,
@@ -247,6 +253,11 @@ impl Size {
                 self.add(1)?;
                 value.iter().try_for_each(|value| self.expr(value))
             }
+            // One that cannot fail is no code.
+            StmtKind::Contract(contract) => self
+                .proofs
+                .proved(Check::Contract(&raw const **contract))
+                .then_some(()),
             StmtKind::Fn(_)
             | StmtKind::Type(_)
             | StmtKind::Trait(_)
@@ -254,7 +265,6 @@ impl Size {
             | StmtKind::Yield(_)
             | StmtKind::Break
             | StmtKind::Continue
-            | StmtKind::Contract(_)
             | StmtKind::Test(..) => None,
         })
     }
@@ -328,7 +338,8 @@ impl Size {
                 self.all(fields.iter().map(|(_, value)| value))?;
                 self.all(base.as_deref())
             }
-            Expr::Block(block) => self.block(block),
+            // A `return` in a Body only ends that.
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.add(1)?;
                 self.expr(cond)?;
@@ -343,12 +354,7 @@ impl Size {
                     self.expr(&arm.body)
                 })
             }
-            Expr::Body(_)
-            | Expr::While(..)
-            | Expr::WhileLet(..)
-            | Expr::For(..)
-            | Expr::Fn(_)
-            | Expr::Interp(_) => None,
+            Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) | Expr::Fn(_) | Expr::Interp(_) => None,
         }
     }
 
