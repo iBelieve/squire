@@ -38,11 +38,12 @@ fn as_root(name: &str, work: impl Fn()) {
         return;
     };
     let required = std::env::var("SQUIRE_REQUIRE_JUDGES").as_deref() == Ok("1");
+    let sudo = required && !rustix::process::geteuid().is_root();
     let command = || {
         // Nobody is asked for a password, or finds that the tests used sudo
         // without being told to.
-        let mut command = Command::new(if required { "sudo" } else { "env" });
-        if required {
+        let mut command = Command::new(if sudo { "sudo" } else { "env" });
+        if sudo {
             command.args(["-n", "env"]);
         }
         command.arg(format!("{IS_ROOT}=1"));
@@ -76,13 +77,7 @@ fn as_root(name: &str, work: impl Fn()) {
         .args(["--exact", &test, "--nocapture"])
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout);
-    assert!(
-        ran.status.success() && said.contains("1 passed"),
-        "{said}{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
-    // What root made only root can remove.
+    // What root made only root can remove, also after a failure.
     let parent = dir.parent().unwrap();
     for entry in fs::read_dir(parent).unwrap() {
         let path = entry.unwrap().path();
@@ -95,6 +90,12 @@ fn as_root(name: &str, work: impl Fn()) {
             tool(command().args(["rm", "-rf"]).arg(&path), &[0]);
         }
     }
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
 }
 
 impl Judges {

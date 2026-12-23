@@ -17,7 +17,7 @@ lang = { path = "../../lang", default-features = false }
 
 # Those of lib/ext4 use disks with Linux's own driver, too.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"
