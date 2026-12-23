@@ -6,17 +6,19 @@
 //! is the one in the Python package apsw (`judge.py`). Without it the tests
 //! are skipped, unless SQUIRE_REQUIRE_JUDGES is 1.
 
-#[path = "../common/mod.rs"]
-mod common;
+#[path = "../common/machine.rs"]
+mod machine;
 mod queries;
 
-use common::machine::{Machine, Program};
-use common::rng::Rng;
+use machine::{Rng, read};
 use squire_store::SECTOR_SIZE;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+/// The app that uses the library.
+const PROGRAM: &str = "tests/sqlite/program";
 
 /// The real SQLite, and a folder for a test's databases.
 struct Judge {
@@ -156,13 +158,9 @@ fn ask(
     queries: &[String],
     what: &str,
 ) -> (Vec<String>, Result<(), String>) {
-    static PROGRAM: OnceLock<Program> = OnceLock::new();
-    let program = PROGRAM.get_or_init(|| Program::load("tests/sqlite/program"));
-    let mut machine = Machine::on(database);
     let mut args = vec![if journal { "journal" } else { "none" }];
     args.extend(queries.iter().map(String::as_str));
-    let result = program.run(&mut machine, &args, what);
-    (machine.printed(), result)
+    read(database, &args, what)
 }
 
 fn strings(queries: &[&str]) -> Vec<String> {

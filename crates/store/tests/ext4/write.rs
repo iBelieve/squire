@@ -2,9 +2,8 @@
 //! reader has to find all of it, and a crash at any moment has to leave all
 //! changes of a commit, or none.
 
-use crate::common::machine::Op;
 use crate::common::{Judges, bytes, judges, sum};
-use crate::{Machine, Rng, damage, run, tool, walk};
+use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs;

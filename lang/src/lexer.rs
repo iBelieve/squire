@@ -1,26 +1,9 @@
 //! Source text to tokens. The lexer itself is written in Squire
-//! (`lang/lexer/lexer.sq`): this is what the rest of the compiler, in Rust,
-//! knows of tokens, and how it calls it.
-//!
-//! The lexer is a component. On a computer Wasmtime runs it in this process
-//! (`lexer/host.rs`); in the language's own component (`services/language/lang.wasm`
-//! and the web REPL) it is an import that the build joins it to (`lexer/guest.rs`).
-//!
-//! What compiles the lexer, which the compiler needs to read any source? A
-//! copy compiled earlier and checked in: the seed (see `lexer/host.rs`).
+//! (`lang/parser/lexer.sq`): this is what the rest of the compiler, in Rust,
+//! knows of tokens, which it needs where it reads what is no program yet (a
+//! package's `provide` blocks, a data file). The parser has them inside.
 
-#[cfg(target_arch = "wasm32")]
-mod guest;
-#[cfg(not(target_arch = "wasm32"))]
-mod host;
-#[cfg(target_arch = "wasm32")]
-use guest as part;
-#[cfg(not(target_arch = "wasm32"))]
-use host as part;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub use host::{component, component_for_browsers};
-
+use crate::front::{self, Encoded};
 use std::fmt;
 use std::rc::Rc;
 
@@ -310,10 +293,6 @@ impl fmt::Display for SyntaxError {
     }
 }
 
-/// The most source text the lexer takes, in bytes: a Squire string holds no
-/// more, nor does a list (of tokens).
-const LONGEST: usize = (1 << 20) - 1;
-
 /// Whether `word`, spelled like a name, is a keyword.
 pub fn is_keyword(word: &str) -> bool {
     word.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -327,75 +306,40 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
 
 /// [`lex`], with `source`'s first line being number `line`.
 pub fn lex_from(source: &str, line: u32) -> Result<Vec<Token>, SyntaxError> {
-    if source.len() > LONGEST {
-        return Err(SyntaxError {
-            line,
-            col: 1,
-            message: format!("source text can be at most {LONGEST} bytes: split it into files"),
-            incomplete: false,
-        });
-    }
-    part::lex(source, line)
+    let mut given = front::lex(source, line)?;
+    given.list(|given| token(given, source)).into_iter().collect()
 }
 
-/// The function making what the lexer gave for `source` (`squire:lexer/tokens`, whose
-/// generated types the module `$wire` holds) into this module's types: the
-/// host and the guest generate those types each for itself.
-macro_rules! from_wire {
-    ($wire:ident) => {
-        fn from_wire(
-            source: &str,
-            lexed: Result<Vec<$wire::Token>, $wire::SyntaxError>,
-        ) -> Result<Vec<super::Token>, super::SyntaxError> {
-            use super::{Piece, Pos, SyntaxError, Tok, Token};
-            let error = |line, col, message| SyntaxError {
-                line,
-                col,
-                message,
-                incomplete: false,
-            };
-            let tokens = lexed.map_err(|e| error(e.line, e.col, e.message))?;
-            tokens
-                .into_iter()
-                .map(|token| {
-                    let text = &source[token.pos as usize..token.end as usize];
-                    let tok = match token.tok {
-                        $wire::Tok::IntLit(n) => Tok::Int(n),
-                        $wire::Tok::FloatLit(x) => Tok::Float(x),
-                        $wire::Tok::CharLit(c) => Tok::Char(c),
-                        $wire::Tok::StrLit(s) => Tok::Str(s.into()),
-                        $wire::Tok::Name => Tok::Ident(text.into()),
-                        $wire::Tok::Interp(pieces) => Tok::Interp(
-                            pieces
-                                .into_iter()
-                                .map(|piece| match piece {
-                                    $wire::Piece::Text(s) => Piece::Text(s.into()),
-                                    $wire::Piece::Code(c) => {
-                                        Piece::Code(c.text.into(), Pos::new(c.line, c.col))
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        // Only a lexer newer than this compiler has others.
-                        $wire::Tok::Word => super::word(text).ok_or_else(|| {
-                            error(
-                                token.line,
-                                token.col,
-                                format!("this compiler does not know `{text}`"),
-                            )
-                        })?,
-                        $wire::Tok::Newline => Tok::Newline,
-                        $wire::Tok::Eof => Tok::Eof,
-                    };
-                    Ok(Token {
-                        tok,
-                        pos: token.pos as usize,
-                        line: token.line,
-                        col: token.col,
-                    })
-                })
-                .collect()
-        }
+/// The next token of those `given` for `source`.
+fn token(given: &mut Encoded, source: &str) -> Result<Token, SyntaxError> {
+    let Pos { line, col } = given.pos();
+    let (pos, end) = (given.number() as usize, given.number() as usize);
+    let tok = match given.number() {
+        1 => Tok::Int(given.u64()),
+        2 => Tok::Float(given.float()),
+        3 => Tok::Char(given.char()),
+        4 => Tok::Str(given.text()),
+        5 => Tok::Interp(given.list(piece).into()),
+        6 => Tok::Ident(given.text()),
+        7 => Tok::Newline,
+        8 => Tok::Eof,
+        // Only a lexer newer than this compiler has others.
+        _ => word(&source[pos..end]).ok_or_else(|| SyntaxError {
+            line,
+            col,
+            message: format!("this compiler does not know `{}`", &source[pos..end]),
+            incomplete: false,
+        })?,
     };
+    Ok(Token { tok, pos, line, col })
 }
-use from_wire;
+
+fn piece(given: &mut Encoded) -> Piece {
+    match given.flag() {
+        false => Piece::Text(given.text()),
+        true => {
+            let at = given.pos();
+            Piece::Code(given.span().into(), at)
+        }
+    }
+}

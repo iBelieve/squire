@@ -1,6 +1,6 @@
 //! The queries that the library and SQLite have to agree on.
 
-use crate::common::rng::Rng;
+use crate::machine::Rng;
 
 /// Columns of every affinity and collation, with values of every kind.
 pub const TABLES: &str = "

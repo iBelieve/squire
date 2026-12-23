@@ -449,13 +449,13 @@ impl Files for Store {
 
     fn read(&self, path: &[String]) -> Result<Vec<u8>, String> {
         let (folder, name) = self.place(path)?;
-        folder.open_file(name, false)?.read()
+        folder.open_file(name, false)?.read_all()
     }
 
     fn write(&self, path: &[String], data: &[u8]) -> Result<(), String> {
         let (folder, name) = self.place(path)?;
         let file = folder.open_file(name, true)?;
-        let saved = file.write(data);
+        let saved = file.write_all(data);
         if saved.is_err() && file.versions().is_ok_and(|versions| versions.is_empty()) {
             // It was made just now, for nothing.
             folder.remove(name)?;
