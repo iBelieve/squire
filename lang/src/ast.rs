@@ -1122,7 +1122,7 @@ pub fn writes_stream(def: &FnDef) -> Option<(&TypeExpr, &TypeExpr)> {
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
     let mut found = false;
-    walk(block, false, &mut |node| {
+    walk(block, false, &mut |node, _| {
         if let Node::Stmt(StmtKind::Yield(_)) = node {
             found = true;
         }
@@ -1134,7 +1134,7 @@ pub fn yields(block: &Block) -> bool {
 /// too, as the checker chose them (a name may also be a local's).
 pub fn calls(block: &Block) -> Vec<Rc<str>> {
     let mut out = Vec::new();
-    walk(block, true, &mut |node| match node {
+    walk(block, true, &mut |node, _| match node {
         Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, &*new.borrow()) {
             (_, Some(f)) => out.push(f.clone()),
             (Expr::Var(name), None) => out.push(name.clone()),
@@ -1156,18 +1156,18 @@ pub enum Node<'a> {
     Expr(&'a Expr),
 }
 
-/// Visit every statement and expression in `block`, and (if `into_fns`)
+/// Visit every statement and expression in `block`, with where it is, and (if `into_fns`)
 /// in the functions defined in it. A test's code is not the program's: it
 /// is left out.
-pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
     for stmt in &block.stmts {
-        walk_stmt(&stmt.kind, into_fns, visit);
+        walk_stmt(stmt, into_fns, visit);
     }
 }
 
-fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Stmt(kind));
-    match kind {
+fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Stmt(&stmt.kind), stmt.pos);
+    match &stmt.kind {
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
         }
@@ -1205,10 +1205,10 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
 }
 
 /// Visit `expr` and all in it, as [`walk`] does a block.
-pub fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(Node::Expr(expr));
-    let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
-    match expr {
+pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Pos)) {
+    visit(Node::Expr(expr), expr.pos);
+    let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);
+    match &expr.node {
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Int(..)

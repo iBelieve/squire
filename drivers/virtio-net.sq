@@ -191,3 +191,131 @@ fn frame_in(own used: Used) -> List<Bytes> {
 fn give_for_receiving(own buffer: Buffer) {
     let _ = receiving.submit([Part { buffer: buffer, len: BUFFER, device_writes: true }])
 }
+
+// A card that sends each frame at once, if it `works`, and receives those in
+// `incoming`, each with its header.
+fake Device {
+    var offers = u64(1) << 5
+    var works = true
+    var incoming: List<Bytes> = []
+    var sent: List<Bytes> = []
+    var longest_wait = u64(0)
+
+    resource Queue { var chains: List<List<Part>> }
+
+    fn features() -> U64 { offers }
+
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+        assert_eq(queue_sizes.len(), 2)
+        Ok([Queue { chains: [] }, Queue { chains: [] }])
+    }
+
+    fn read_config(offset: U32, _width: U8) -> U32 { offset + 0x10 }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chains.push(chain)
+        u32(1)
+    }
+
+    fn Queue.poll(self) -> Option<Used> {
+        if self.chains.len() == 0 {
+            return None
+        }
+        let writes = self.chains[0][0].device_writes
+        if (writes && incoming.len() == 0) || (!writes && !works) {
+            return None
+        }
+        var chain = self.chains.pop()
+        let part = chain.pop()
+        var written = 0
+        if writes {
+            let frame = bytes(incoming[0])
+            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            part.buffer.bytes.set_bytes(0, frame)
+            written = frame.len()
+        } else {
+            sent.push(part.buffer.bytes[0..int(part.len)])
+        }
+        Some(Used { token: u32(1), written: u32(written), buffers: [part.buffer] })
+    }
+
+    fn Queue.wait_up_to(self, timeout_ns: U64) -> Option<Used> {
+        longest_wait = max(longest_wait, timeout_ns)
+        await yield_now()
+        self.poll()
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+
+    fn Buffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+}
+
+/// What the card writes for a frame of `size` bytes, each of them `byte`.
+fn with_header(byte: Int, size: Int) -> Bytes {
+    bytes(HEADER) + bytes(list(bytes(size)).iter().map(fn(_) { u8(byte) }).to_list())
+}
+
+fn give_buffers(count: Int) -> Result<Nil, Str> {
+    for _ in 0..count {
+        give_for_receiving(Dma.allocate(BUFFER)?)
+    }
+    Ok(nil)
+}
+
+test "the card's address is in its configuration" {
+    assert_eq(Link.mac()?.hex(), "101112131415")
+    assert_eq(mac_text(), "10:11:12:13:14:15")
+    offers = 0
+    match start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the network card has no MAC address"),
+    }
+}
+
+test "a frame is sent behind an empty header" {
+    let frame = with_header(byte: 7, size: 60)[HEADER..HEADER + 60]
+    assert(Link.send(frame)?, "there was no room")
+    assert(Link.send(frame)?, "there was no room")
+    // The card has the first by now.
+    assert_eq(sent, [bytes(HEADER) + frame])
+    for size in [13, 1515] {
+        assert_eq(Link.send(bytes(size)), Err("a frame is 14 to 1514 bytes, not {size}"))
+    }
+}
+
+test "a card that is behind takes no more than its queue" {
+    works = false
+    for _ in 0..QUEUE_SIZE {
+        assert(Link.send(bytes(60))?, "there was no room")
+    }
+    assert(!Link.send(bytes(60))?, "there was room")
+    works = true
+    assert(Link.send(bytes(60))?, "there was no room")
+}
+
+test "frames are received in order, but for those that are none" {
+    give_buffers(3)?
+    incoming = [with_header(byte: 1, size: 60), with_header(byte: 2, size: 5), with_header(byte: 3, size: 1514), with_header(byte: 4, size: 14)]
+    let frames = Link.receive()?
+    assert_eq(frames.iter().map(fn(f) { (f[0], f.len()) }).to_list(), [(u8(1), 60), (u8(3), 1514), (u8(4), 14)])
+    assert_eq(Link.receive()?, [])
+}
+
+test "arrival waits for a frame, and keeps it for receive" {
+    give_buffers(2)?
+    await Link.arrival(5)?
+    assert_eq(Link.receive()?, [])
+    incoming = [with_header(byte: 1, size: 60)]
+    // Only one of them waits, and not for as long as it was asked to.
+    let _ = await at_once([fn() { await Link.arrival(1_000_000_000) }, fn() { await Link.arrival(6) }])
+    assert_eq(longest_wait, MAX_WAIT_NS)
+    // There is one for `receive` already.
+    await Link.arrival(1)?
+    assert_eq(Link.receive()?.len(), 1)
+}

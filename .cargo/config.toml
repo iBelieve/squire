@@ -22,3 +22,9 @@ clippy-wasm = [
 # one only by a flag.
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", 'getrandom_backend="custom"']
+
+# Tests run on threads, whose stacks are 2 MiB if nothing says otherwise. In a
+# debug build that is as much as the Squire interpreter takes for 20 calls
+# within each other.
+[env]
+RUST_MIN_STACK = "8388608"

@@ -425,6 +425,30 @@ static CODES: &[Code] = &[
         patterns: &["code lines; a repeat may have at most"],
     },
     Code {
+        name: "risky-code",
+        title: "a complex function with too few tests",
+        explain: "squire test gives each function a CRAP score, from how complex it is and how much of it the\n\
+                  tests reach: complexity² × (1 − coverage)³ + complexity. 30 or more is an error. The\n\
+                  complexity is 1, and 1 more for each if, while, for, if let and let ... else, each arm and\n\
+                  guard of a match, and each &&, || and ?. The coverage is the part of the ways these can go\n\
+                  that some test takes. So with no tests a function may have a complexity of 4, and with\n\
+                  every way tested, 29. Test the ways the message names, or split the function. The limit\n\
+                  is fixed: squire health shows the scores below it.\n\n\
+                  test \"a sign is no digit\" { assert_eq(parse(\"-\"), Err(\"no digits\")) }",
+        patterns: &["has a CRAP score of"],
+    },
+    Code {
+        name: "untested-export",
+        title: "a function other components can call, but no test does",
+        explain: "Every function that a component offers others, in a provide block or for its world (run), has\n\
+                  to be called by a test of the file or package, itself or through another function: its\n\
+                  callers cannot see its code, so what it promises them must be checked. If it calls other\n\
+                  components, a fake stands in for them.\n\n\
+                  provide Todos { fn all() -> Result<List<Item>, Str> { Ok(list(items)) } }\n\
+                  test \"there is nothing to do at first\" { assert_eq(Todos.all()?, []) }",
+        patterns: &["which other components can call: write a test"],
+    },
+    Code {
         name: "private-item",
         title: "a name another file keeps to itself",
         explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
@@ -1087,6 +1111,14 @@ mod tests {
             (
                 "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
                 "duplicate-code",
+            ),
+            (
+                "parse has a CRAP score of 42.0, and it must be below 30: its complexity is 6, and tests take 0 of the 10 ways it can go: test more of it",
+                "risky-code",
+            ),
+            (
+                "no test calls Todos.add, which other components can call: write a test that does",
+                "untested-export",
             ),
             (
                 "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function with requires available Clock",
