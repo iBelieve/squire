@@ -119,9 +119,9 @@ fn Regex.groups_at(self, text: Str, found: Match) -> Groups {
     }
     let program = self.walker.program
     let none = [-1].repeat(program.slots)
-    // The one that fits, once there is one.
-    var best = Thread { step: program.start, slots: none }
-    var threads = [best]
+    // Those of the one that fits, once there is one.
+    var best = none
+    var threads = [Thread { step: program.start, slots: none }]
     var before = side_of(byte_or_end(text, start - 1))
     var at = start
     while threads.len() > 0 {
@@ -140,7 +140,7 @@ fn Regex.groups_at(self, text: Str, found: Match) -> Groups {
                 }
                 .Found => {
                     // What comes later counts less.
-                    best = thread
+                    best = thread.slots
                     break
                 }
                 .Both { .. } | .At { .. } | .Note { .. } => {}
@@ -149,7 +149,7 @@ fn Regex.groups_at(self, text: Str, found: Match) -> Groups {
         before = after
         at += 1
     }
-    Groups { text, slots: best.slots, names: self.names }
+    Groups { text, slots: best, names: self.names }
 }
 
 /// What group `number` found, or None if it is not in what was found, as

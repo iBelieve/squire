@@ -11,6 +11,9 @@ let DEAD = 1
 /// starts again.
 let MAX_TABLE = 100_000
 
+/// How many bytes are looked for at once: with more, one is soon there.
+let MAX_NEEDLES = 6
+
 /// The steps to go on from, in the order in which they count, and what the
 /// byte before was. Which places are here depends on the next byte too.
 record State { steps: List<Int>, before: Side } where steps.iter().all(fn(step) { step >= 0 && step < 0xd800 })
@@ -36,6 +39,10 @@ pub class Dfa {
     var firsts: List<Int>,
     /// How many entries the table can have, as MAX_TABLE.
     limit: Int,
+    /// A row that most bytes lead back to: only `needles`, and those that are
+    /// not ASCII, do not. It is the one after DEAD, or DEAD if there is none.
+    var home: Int,
+    var needles: List<U8>,
 }
 
 pub fn Dfa.new(program: Program) -> Dfa { dfa_with(program, MAX_TABLE) }
@@ -67,19 +74,60 @@ fn dfa_with(program: Program, limit: Int) -> Dfa {
         }
         classes.push(u8(examples.len() - 1))
     }
-    let dfa = Dfa { walker: Walker(program), classes, examples, width: examples.len() + 1, table: [], states: [], rows: Map(), firsts: [], limit }
+    let dfa = Dfa { walker: Walker(program), classes, examples, width: examples.len() + 1, table: [], states: [], rows: Map(), firsts: [], limit, home: DEAD, needles: [] }
     dfa.clear()
+    if !program.backwards {
+        dfa.find_home()
+    }
     dfa
 }
 
-/// Forget all states but the dead one.
+/// Find out what can start a text that fits, if that is only a few bytes.
+fn Dfa.find_home(self) {
+    // The table can start again on the way, and then the row is another one.
+    let leads_away = (0..self.examples.len()).iter().map(fn(column) {
+        self.entry(row: self.first(.Other), column) != self.first(.Other)
+    }).to_list()
+    let needles = (0..128).iter().map(fn(b) { u8(b) }).filter(fn(b) { leads_away[int(self.classes[int(b)])] }).to_list()
+    if needles.len() <= MAX_NEEDLES {
+        self.needles = list(needles)
+        self.home = DEAD + self.width
+        self.clear()
+    }
+}
+
+/// The last byte of `text`, from byte `last` on, before the next one that leads
+/// away from `home`. Near the end, it can be an earlier one.
+fn Dfa.skip(self, text: Str, last: Int) -> Int
+    requires last >= 0 && last < text.byte_len()
+{
+    var at = last + 1
+    while at + 16 <= text.byte_len() {
+        let part = text.u8x16_at(at)
+        var leading_away = !part.less_than(0x80)
+        for needle in self.needles {
+            leading_away = leading_away | part.equals(needle)
+        }
+        let skipped = leading_away.before_first()
+        at += skipped
+        if skipped < 16 {
+            break
+        }
+    }
+    at - 1
+}
+
+/// Forget all states but the dead one and, if there is one, that of `home`.
 fn Dfa.clear(self) {
     // Rows start at 1, so that each is more than 0.
     self.table = [0]
     self.states = []
     self.rows = Map()
-    self.firsts = [0, 0, 0, 0]
+    self.firsts = [0].repeat(Side.cases().len())
     let _ = self.row_of(State { steps: [], before: .Other })
+    if self.home != DEAD {
+        let _ = self.first(.Other)
+    }
 }
 
 /// The row of `state`, which is new if there was none.
@@ -111,12 +159,7 @@ fn Dfa.row_of(self, state: State) -> Int {
 /// The row to start at, after `before`. Backwards, the text has to fit from
 /// there.
 fn Dfa.first(self, before: Side) -> Int {
-    let i = match before {
-        .Edge => 0,
-        .Newline => 1,
-        .Word => 2,
-        .Other => 3,
-    }
+    let i = before.index()
     if self.firsts[i] == 0 {
         let program = self.walker.program
         let step = if program.backwards { program.start } else { program.search }
@@ -194,20 +237,29 @@ pub fn Dfa.end_of(self, text: Str, from: Int, any: Bool) -> Option<Int>
     var row = self.first(side_of(byte_or_end(text, from - 1)))
     var found = None
     let classes = self.classes
-    for at in from..text.byte_len() {
+    let home = self.home
+    var at = from
+    while at < text.byte_len() {
         let column = int(classes[int(text.byte_at(at))])
         var next = self.table[row + column]
         // Mostly it is not: this loop is where the time goes.
-        if next <= DEAD {
-            next = self.entry(row, column)
+        if next <= home {
+            if next == 0 {
+                next = self.fill(row, column)
+            }
             if next < 0 {
                 found = Some(at)
             }
             if next.abs() == DEAD || any && next < 0 {
                 return found
             }
+            // Before a character that is not ASCII there is nothing to skip.
+            if next == home && at + 1 < text.byte_len() && text.byte_at(at + 1) < 0x80 {
+                at = self.skip(text, at)
+            }
         }
         row = next.abs()
+        at += 1
     }
     if self.entry(row, column: self.width - 1) < 0 { Some(text.byte_len()) } else { found }
 }

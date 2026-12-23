@@ -78,8 +78,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## Regular expressions (`lib/regex`)
 
 - Use it: nothing in the system does yet. The shell could search files with it.
-- Find groups faster. Finding a match takes about 11 ns for each byte of text, but its groups about 500 ns for each byte of the match.
-- Look for a pattern's fixed text first, many bytes at a time. Rust's crate does, and is up to 200 times as fast where it can.
+- Find groups faster. Finding a match takes at most about 7 ns for each byte of text, but its groups about 300 ns for each byte of the match.
+- Look for more of a pattern at once than its first byte, or for its rarest byte. A text such as `retry` is slower to find where `r` is common.
 - Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
 - Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
 - Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.

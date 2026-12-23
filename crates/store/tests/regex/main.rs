@@ -99,7 +99,14 @@ fn text(rng: &mut Rng) -> String {
     let parts = [
         "a", "a", "b", "b", "ab", "A", "B", "1", "_", "-", " ", "\n", "é", "日", "😀",
     ];
-    (0..rng.below(16)).map(|_| pick(rng, &parts)).collect()
+    // Some are long, with parts that are all alike: those are skipped 16 bytes
+    // at a time.
+    let mut text = String::new();
+    for _ in 0..rng.below(16) {
+        let times = if rng.below(8) == 0 { rng.below(40) } else { 1 };
+        text.push_str(&pick(rng, &parts).repeat(times));
+    }
+    text
 }
 
 /// A pattern with up to `depth` levels.
