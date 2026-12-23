@@ -724,10 +724,12 @@ static CODES: &[Code] = &[
                   result, a record's field. One that can change it (a var, a push, an own argument, a\n\
                   class's var field) would change a list of its own, not the one where it is. So write the\n\
                   copy, change the list in place, or take it, which leaves an empty one. A list in a let\n\
-                  never changes, so it can be pushed without one, but a var or a field needs the copy.\n\n\
+                  never changes, so it can be pushed without one. A var that the code never changes the\n\
+                  list of needs no copy either: assigning it another list is no change.\n\n\
                   let row = grid[0]           // reads it\n\
                   grid[0].push(1)             // changes it in grid\n\
                   var row = list(grid[0])     // a copy, to change on its own\n\
+                  var best = grid[0]          // no copy, with only best = grid[i] after it\n\
                   var items = take(self.items)",
         patterns: &[
             "so what it holds stays in it",

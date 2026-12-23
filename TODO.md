@@ -77,10 +77,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Language
 
-- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
+- Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
+- Let a class's `var` field, a global `var`, and a `var` that a function in the code uses take a list without a copy if the code never changes it, as other `var`s do.
+- Say so when a loop changes a list that a name from before the loop is for, and the next round reads that name. It has the old one. Code after the change, in the loop or after it, is told.
+- Say so when a name got its list from an Iter or out of a pattern, as in `for (i, xs) in k.xss.iter().enumerate() { last = xs }`, and `k.xss[0]` then changes: `last` has the old one. A name given by a plain `for xs in k.xss` is told.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
+- Add text to a StrBuilder with no string made first in more cases: `out.push(if a { "x" } else { s.byte_slice(start: 0, end: n) })` and `out.push(x.hex())` still make one.
+- Write Floats that take 16 or 17 digits faster, such as `0.1 + 0.2`. Each takes about 1 µs; one of up to 15 digits takes a tenth of that.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
@@ -149,6 +155,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
+- Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
+- Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 
 ## System
 

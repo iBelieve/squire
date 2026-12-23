@@ -462,7 +462,7 @@ impl Source {
         let taken = outline.files.iter().flat_map(|file| &file.taken);
         match taken
             .into_iter()
-            .find(|(_, name)| crate::builtins::find(name).is_some())
+            .find(|(_, name)| crate::builtins::is_taken(name))
         {
             Some((pos, name)) => Err(Problem {
                 pos: *pos,

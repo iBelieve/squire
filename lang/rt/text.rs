@@ -154,11 +154,45 @@ pub fn float_plain(x: f64, out: &mut Out) {
     }
 }
 
+/// `x` (positive and finite) as `m / 10^places`, if it is a decimal of at
+/// most 15 digits: most Floats that people write are, and this takes a
+/// fraction of the time.
+///
+/// Up to 15 digits, no two decimals are the same Float, so if one reads back
+/// as `x` it is the only one, and that with the fewest places has the fewest
+/// digits. `x * 10^places` is off by less than a quarter then, so rounding
+/// it finds `m`; and dividing `m` by the power, both of which a Float holds
+/// exactly, is how it reads back.
+fn decimal(x: f64) -> Option<(u64, i32)> {
+    let mut power = 1.0;
+    for places in 0..=22 {
+        let m = x * power + 0.5;
+        if m >= 1e15 {
+            return None;
+        }
+        let m = m as u64;
+        if m != 0 && m as f64 / power == x {
+            return Some((m, places));
+        }
+        power *= 10.0;
+    }
+    None
+}
+
 /// The fewest digits that read back as `x` (positive and finite), the
 /// closest to it of those, as Rust's `flt2dec` picks them (its Dragon
 /// algorithm, which its faster Grisu agrees with): `0.d1d2... * 10^k`.
 /// Returns how many digits, and `k`.
 fn shortest(x: f64, digits: &mut [u8; 18]) -> (usize, i32) {
+    if let Some((mut m, mut places)) = decimal(x) {
+        while m % 10 == 0 {
+            m /= 10;
+            places -= 1;
+        }
+        let mut out = Out::new(digits);
+        uint(m, &mut out);
+        return (out.len, out.len as i32 - places);
+    }
     let bits = x.to_bits();
     let frac = bits & ((1 << 52) - 1);
     let biased = (bits >> 52) as i32;

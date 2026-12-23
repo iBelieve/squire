@@ -194,6 +194,7 @@ fn unhashed(ty: Ty) -> Option<Str> {
     match ty {
         .Float => Some("Floats cannot be keys: NaN is not even equal to itself"),
         .List(_) | .Bytes => Some("a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"),
+        .U8x16 | .Mask16 => Some("a key is not made of bytes that code works on at once: use a tuple, or a Str"),
         _ => uncompared(ty),
     }
 }
