@@ -151,7 +151,7 @@ fn NewFile<D>.put(self, data: Bytes) -> Result<Nil, Str> {
 fn NewFile<D>.send(self) -> Result<Nil, Str> {
     let volume = self.volume
     let size = volume.layout.cluster_size()
-    var data = replace(self.rest, bytes(0))
+    var data = take(self.rest)
     // Zeros, as what was in the last sector before is none of this file.
     data.push_bytes(bytes((SECTOR - data.len() % SECTOR) % SECTOR))
     var clusters = []
