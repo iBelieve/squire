@@ -2781,6 +2781,19 @@ fn a_package_file_is_checked() {
             "it cannot print: not every component has a console",
         ),
         (
+            // No function of the contract passes it.
+            "fn twice(x: Int) -> Int { x * 2 }\ninterface P {\n    record R { x: Int }\n    fn R.f(self) -> Int { twice(self.x) }\n}\n",
+            "line 5: a function of R runs in whoever calls it",
+        ),
+        (
+            "fn Str.trim(self) -> Str { \"mine\" }\ninterface P {\n    record R { x: Str }\n    fn R.f(self) -> Str { self.x.trim() }\n    fn g() -> R\n}\n",
+            "line 2: the code of the file's contracts calls the prelude's Str.trim",
+        ),
+        (
+            "interface P {\n    resource C\n    fn C.get(self) -> Int\n    record R { c: C }\n    fn R.f(self) -> U32 { self.c.__handle }\n    fn g() -> R\n}\n",
+            "__handle",
+        ),
+        (
             "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
             "C(...) makes a C, so C.new returns one",
         ),
@@ -2868,6 +2881,11 @@ fn a_package_file_is_checked() {
             .unwrap_or_else(|| panic!("{body:?} is refused"));
         assert!(err.contains(want), "{body:?}: {err}");
     }
+    // The functions of a record that holds a resource see the resource too.
+    let source = format!(
+        "{head}interface P {{\n    resource C\n    fn C.new() -> C\n    record R {{ c: C, n: Int }}\n    fn R.f(self) -> Int {{ self.n + 1 }}\n    fn g() -> R\n}}\n"
+    );
+    crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
     // A package file may name a used interface its own way, call it only in a
     // string, and have a contract function with no result; a comment
     // above a one-line type documents the type alone.

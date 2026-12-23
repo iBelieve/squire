@@ -2095,6 +2095,8 @@ pub fn check_carried(desc: &Descriptor, types: &[u32]) -> Result<(), WrongCode> 
     }
     let mut text = String::new();
     alone.define_types(&mut text, &|i| there.contains(&(i as u32)));
+    // Only these may name a resource's handle, and not the code.
+    let made = 1..text.lines().count() as u32 + 1;
     for (ty, code) in alone.code.iter().filter(|(ty, _)| there.contains(ty)) {
         let ty = desc.types[*ty as usize].name();
         let wrong = |message: String| WrongCode {
@@ -2138,60 +2140,79 @@ pub fn check_carried(desc: &Descriptor, types: &[u32]) -> Result<(), WrongCode> 
     let mut checker = Checker::default();
     checker
         .check_program(&crate::parser::prelude())
-        .and_then(|_| checker.check_program(&block))
+        .and_then(|_| {
+            checker.host_lines = made;
+            checker.check_program(&block)
+        })
         .map_err(|e| wrong(e.line, e.message.clone()))?;
     Ok(())
 }
 
-/// The functions of `file` that a type of a contract has already
-/// ([`Descriptor::code`]), or that its code calls and would get instead of
-/// the prelude's, as errors.
-fn defined_again(desc: &Descriptor, file: &Block) -> Result<Vec<(Pos, String)>, String> {
-    let names = |block: &Block| -> HashSet<Rc<str>> {
-        let fns = block.stmts.iter().filter_map(|stmt| match &stmt.kind {
-            StmtKind::Fn(def) => def.name.clone(),
-            _ => None,
-        });
-        fns.collect()
-    };
-    let (mut theirs, mut called) = (HashSet::new(), HashSet::new());
-    for (ty, code) in &desc.code {
-        let ty = desc.types[*ty as usize].name();
-        if desc.defined.iter().any(|d| d == ty) {
-            continue;
-        }
-        let block = parse(code).map_err(|e| format!("syntax error in the functions of {ty}: {e}\n{code}"))?;
-        theirs.extend(names(&block));
+/// The names in the functions of contracts' types, `code`.
+pub fn names_in<'a>(code: impl IntoIterator<Item = &'a str>) -> HashSet<Rc<str>> {
+    let mut names = HashSet::new();
+    for code in code {
         for token in crate::export::code_tokens(code).unwrap_or_default() {
             if let crate::lexer::Tok::Ident(name) = token.tok {
-                called.insert(name);
+                names.insert(name);
             }
         }
     }
-    if theirs.is_empty() {
+    names
+}
+
+/// The functions `block` defines, with their places.
+fn functions(block: &Block) -> impl Iterator<Item = (Pos, &Rc<str>)> {
+    block.stmts.iter().filter_map(|stmt| match &stmt.kind {
+        StmtKind::Fn(def) => def.name.as_ref().map(|name| (stmt.pos, name)),
+        _ => None,
+    })
+}
+
+/// The functions of the prelude that `file` defines again, and that code
+/// with the names `called` in it would then get.
+pub fn redefined<'a>(called: &HashSet<Rc<str>>, file: &'a Block) -> Vec<(Pos, &'a Rc<str>)> {
+    let prelude = crate::parser::prelude();
+    let prelude: HashSet<&Rc<str>> = functions(&prelude).map(|(_, name)| name).collect();
+    functions(file)
+        .filter(|(_, name)| {
+            let last = name.rsplit('.').next().unwrap_or(name);
+            called.contains(last) && (prelude.contains(name) || crate::builtins::find(name).is_some())
+        })
+        .collect()
+}
+
+/// The functions of `file` that a type of a contract it uses has already
+/// ([`Descriptor::code`]), or that its code calls and would get instead of
+/// the prelude's, as errors.
+fn defined_again(desc: &Descriptor, file: &Block) -> Result<Vec<(Pos, String)>, String> {
+    let used: Vec<(&str, &String)> = desc
+        .code
+        .iter()
+        .map(|(ty, code)| (desc.types[*ty as usize].name(), code))
+        .filter(|(ty, _)| !desc.defined.iter().any(|d| d == ty))
+        .collect();
+    if used.is_empty() {
         return Ok(Vec::new());
     }
-    let prelude = names(&crate::parser::prelude());
-    let mut found = Vec::new();
-    for stmt in &file.stmts {
-        let StmtKind::Fn(def) = &stmt.kind else { continue };
-        let Some(name) = &def.name else { continue };
-        let last = name.rsplit('.').next().unwrap_or(name);
-        if theirs.contains(name) {
-            found.push((
-                stmt.pos,
-                format!("{name} comes with the contract of its type: name this one otherwise"),
-            ));
-        } else if called.contains(last) && (prelude.contains(name) || crate::builtins::find(name).is_some()) {
-            found.push((
-                stmt.pos,
-                format!(
-                    "the code of a contract the file uses calls the prelude's {name}: name this one otherwise"
-                ),
-            ));
-        }
+    let mut theirs = HashSet::new();
+    for (ty, code) in &used {
+        let block = parse(code).map_err(|e| format!("syntax error in the functions of {ty}: {e}\n{code}"))?;
+        theirs.extend(functions(&block).map(|(_, name)| name.clone()));
     }
-    Ok(found)
+    let twice = functions(file).filter(|(_, name)| theirs.contains(*name));
+    let twice = twice.map(|(pos, name)| {
+        let message = format!("{name} comes with the contract of its type: name this one otherwise");
+        (pos, message)
+    });
+    let called = names_in(used.iter().map(|(_, code)| code.as_str()));
+    let changed = redefined(&called, file).into_iter().map(|(pos, name)| {
+        let message = format!(
+            "the code of a contract the file uses calls the prelude's {name}: name this one otherwise"
+        );
+        (pos, message)
+    });
+    Ok(twice.chain(changed).collect())
 }
 
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before

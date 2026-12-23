@@ -559,33 +559,58 @@ impl PackageFile {
 fn carried(
     package: &crate::module::Package,
     exports: &crate::export::Exports,
+    program: &crate::ast::Block,
     mut resolve: Resolve,
 ) -> Result<(), String> {
     use crate::export::wit_name;
-    let blocks = exports.interfaces.iter().filter(|b| !b.code.is_empty());
-    let mut imports = String::new();
-    for block in blocks.clone() {
-        let name = wit_name(&block.name)?;
-        imports += &format!("  import {}/{name}@{};\n", package.name, package.version);
+    // Each type has a world of its own, which passes it, as another package
+    // could though no function of the contract does.
+    let mut worlds = String::new();
+    let mut types: Vec<(&crate::export::Interface, &String)> = Vec::new();
+    for block in &exports.interfaces {
+        for code in &block.code {
+            if types
+                .iter()
+                .any(|(b, ty)| std::ptr::eq(*b, block) && *ty == &code.ty)
+            {
+                continue;
+            }
+            worlds += &format!(
+                "world w{} {{\n  use {}/{}@{}.{{{} as x}};\n  import f: func(x: x);\n}}\n",
+                types.len(),
+                package.name,
+                wit_name(&block.name)?,
+                package.version,
+                wit_name(&code.ty)?,
+            );
+            types.push((block, &code.ty));
+        }
     }
-    if imports.is_empty() {
+    if types.is_empty() {
         return Ok(());
     }
-    let text = format!("package squire-build:contracts;\nworld contracts {{\n{imports}}}\n");
+    let code = || exports.interfaces.iter().flat_map(|b| &b.code);
+    let called = crate::module::names_in(code().map(|c| c.source.as_str()));
+    if let Some((pos, name)) = crate::module::redefined(&called, program).first() {
+        return Err(format!(
+            "line {}: the code of the file's contracts calls the prelude's {name}, and so do those who use them: name this one otherwise",
+            pos.line
+        ));
+    }
+    let text = format!("package squire-build:contracts;\n{worlds}");
     let id = resolve
-        .push_str("the contracts' world", &text)
+        .push_str("the contracts' worlds", &text)
         .map_err(|e| format!("{e:#}\n{text}"))?;
-    let world = resolve.packages[id].worlds["contracts"];
-    let (desc, _) = describe(&resolve, world, Source::from(String::new()))?;
-    for (ty, _) in &desc.code {
-        crate::module::check_carried(&desc, &[*ty]).map_err(|wrong| {
-            let name = desc.types[*ty as usize].name();
-            let code = blocks.clone().flat_map(|b| &b.code);
-            let line = code
-                .filter(|c| format!("{}.{}", c.ty, c.name) == wrong.function)
-                .map(|c| c.line + wrong.line)
-                .next();
-            let line = line.map_or(String::new(), |line| format!("line {line}: "));
+    for (i, (block, name)) in types.into_iter().enumerate() {
+        let world = resolve.packages[id].worlds[&format!("w{i}")];
+        let (desc, _) = describe(&resolve, world, Source::from(String::new()))?;
+        let all: Vec<u32> = desc.code.iter().map(|(ty, _)| *ty).collect();
+        crate::module::check_carried(&desc, &all).map_err(|wrong| {
+            let line = block
+                .code
+                .iter()
+                .find(|c| format!("{}.{}", c.ty, c.name) == wrong.function)
+                .map_or(String::new(), |c| format!("line {}: ", c.line + wrong.line));
             format!(
                 "{line}a function of {name} runs in whoever calls it, with only the types {name} is made of, as WIT has them, and the prelude: {}",
                 wrong.message
@@ -766,7 +791,7 @@ fn package_file_in(
     };
     unused(source, &file.resolve, &file.desc)?;
     if check {
-        file.wrong = carried(package, &exports, file.resolve.clone()).err();
+        file.wrong = carried(package, &exports, &program, file.resolve.clone()).err();
     }
     Ok(file)
 }
