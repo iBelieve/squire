@@ -228,6 +228,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
     step!(cache_put(KEY_B, b"small"));
     save!(Zone::System, "grants", b"none yet");
+    step!(restore(User, "Photos/photo-03.jpg"));
     // The oldest version goes, and in a month what was deleted, which each
     // take some blobs with them.
     step!(write(User, "drafts.txt", b"one draft too many"));
@@ -948,6 +949,61 @@ fn shared_contents_stay_for_the_last_file() {
         let blobs = judges.names_in(&disk, &format!("/squire/blobs/{}", &hash[..2]));
         assert!(!blobs.contains(&hash), "the contents are still there");
     }
+}
+
+/// Deleted files come back as they were, to where they were.
+#[test]
+fn deleted_files_come_back() {
+    use Zone::User;
+    let Some(judges) = judges("restore") else { return };
+    let data = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&data, &Arc::default());
+    let deleted = |store: &mut Store, zone| {
+        let all = store.deleted(zone).unwrap();
+        all.into_iter().map(|d| (d.path, d.time)).collect::<Vec<_>>()
+    };
+    let is = |path: &str, time: u64| (path.to_string(), Some(time));
+    let start = 1_800_000_000;
+    let note = "a/b/note";
+    NOW.set(start);
+    store.create_folder(User, "a").unwrap();
+    store.create_folder(User, "a/b").unwrap();
+    store.write(User, note, b"one").unwrap();
+    store.write(User, note, b"two").unwrap();
+    store.remove(User, note).unwrap();
+    NOW.set(start + 10);
+    store.write(User, note, b"another").unwrap();
+    // A file that is replaced is deleted too.
+    store.write(User, "new", b"new").unwrap();
+    store.rename(User, "new", note, true).unwrap();
+    assert_eq!(deleted(&mut store, User), [is(note, start + 10), is(note, start)]);
+    // An app sees only what was deleted from its own folder.
+    store.write(Zone::App("notes"), "a", b"x").unwrap();
+    store.remove(Zone::App("notes"), "a").unwrap();
+    assert_eq!(deleted(&mut store, Zone::App("notes")), [is("a", start + 10)]);
+    assert_eq!(deleted(&mut store, Zone::App("note")), []);
+
+    let e = store.restore(User, note).unwrap_err();
+    assert!(e.contains("already"), "{e}");
+    let e = store.restore(User, "a/b/other").unwrap_err();
+    assert!(e.contains("no file was deleted there"), "{e}");
+    // The folders it was in come back too.
+    store.rename(User, note, "third", false).unwrap();
+    store.remove(User, "a/b").unwrap();
+    store.remove(User, "a").unwrap();
+    store.restore(User, note).unwrap();
+    assert_eq!(store.read(User, note, None).unwrap(), b"another");
+    // With that one out of the way, the one deleted before it.
+    store.rename(User, note, "second", false).unwrap();
+    store.restore(User, note).unwrap();
+    assert_eq!(store.read(User, note, None).unwrap(), b"two");
+    assert_eq!(store.read(User, note, Some(1)).unwrap(), b"one");
+    assert_eq!(store.labels(User, note).unwrap(), ["private"]);
+    assert_eq!(store.write(User, note, b"three").unwrap(), 3);
+    assert_eq!(deleted(&mut store, User), []);
+    drop(store);
+    judges.check(&data.lock().unwrap(), false, "after restoring");
+    judges.check_blobs(&data.lock().unwrap(), "after restoring");
 }
 
 /// The unversioned files, with what they hold.

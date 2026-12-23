@@ -38,7 +38,7 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
     }
 }
 
-fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
+pub fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(.Folder)
     }

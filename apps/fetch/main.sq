@@ -225,13 +225,13 @@ test "a response is printed while it comes" {
 }
 
 test "its words say what to ask for" {
-    let read = read_args(["fetch", "--stream", "--post", "{{}}", "--header", "Accept: text/html", "https://a.test/"])?
+    let read = read_args(["fetch", "--stream", "--post", r"{}", "--header", "Accept: text/html", "https://a.test/"])?
     assert(read.stream, "it should stream")
     let request = read.requests[0]
     assert_eq(request.method, .Post)
     assert_eq(request.url, "https://a.test/")
     assert_eq(request.headers, [("Accept", "text/html")])
-    assert_eq(request.body, bytes("{{}}"))
+    assert_eq(request.body, bytes(r"{}"))
     for bad in [["fetch"], ["fetch", "--post"], ["fetch", "--header", "none", "url"], ["fetch", "--what", "x", "url"]] {
         assert(read_args(bad) is Err(_), "{bad} should be refused")
     }
