@@ -71,7 +71,7 @@ List<Str> == false true true
 List<record> == true false true
 record == true false true
 enum == false true true
-class == false true true
+class === false true true
 Option == true false true
 Result == false true true
 Float 3.5 -0.5 3.0 0.75 1.5 true true false false -1.5
