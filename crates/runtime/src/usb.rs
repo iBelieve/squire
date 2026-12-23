@@ -21,9 +21,12 @@ struct Waiter {
 }
 
 impl squire_usb::Wait for Waiter {
-    async fn interrupt(&self, timeout_ns: u64) -> u64 {
+    async fn interrupt(&self, timeout_ns: u64) {
         let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
         self.device.interrupted_by(&self.scheduler, deadline).await;
+    }
+
+    fn now(&self) -> u64 {
         self.scheduler.now_ns()
     }
 

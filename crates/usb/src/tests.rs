@@ -397,9 +397,12 @@ impl Registers for Hardware {
 struct Time(AtomicU64);
 
 impl Wait for Time {
-    async fn interrupt(&self, timeout_ns: u64) -> u64 {
-        let step = timeout_ns.min(100 * MS);
-        self.0.fetch_add(step, Ordering::Relaxed) + step
+    async fn interrupt(&self, timeout_ns: u64) {
+        self.0.fetch_add(timeout_ns.min(100 * MS), Ordering::Relaxed);
+    }
+
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 
     async fn sleep(&self, ns: u64) {
@@ -448,7 +451,9 @@ fn reads_a_keyboard() {
         assert_eq!((usb.connected(1), usb.connected(2)), (Ok(false), Ok(true)));
         assert_eq!(usb.reset_port(&wait, 2).await, Ok(Speed::Full));
         // Nothing was plugged in or pulled out.
-        assert_eq!(usb.next_event(&wait, 0).await, Ok(None));
+        let start = wait.now();
+        assert_eq!(usb.next_event(&wait, 250 * MS).await, Ok(None));
+        assert_eq!(wait.now() - start, 250 * MS);
 
         let keyboard = usb.attach(&wait, None, 2, Speed::Full).await.unwrap();
         assert_eq!(keyboard, 1);
@@ -541,6 +546,11 @@ fn a_refused_request_leaves_the_device_working() {
         assert_eq!(error, "the device does not answer");
         hardware.state.lock().unwrap().deaf = false;
         assert_eq!(usb.request_in(&wait, device, request, 8).await.unwrap().len(), 8);
+        // The kernel gives out addresses, whichever way the driver asks.
+        request.request = 5;
+        let error = Err("the kernel sends this request itself".to_string());
+        assert_eq!(usb.request_in(&wait, device, request, 0).await.map(|_| ()), error);
+        assert_eq!(usb.request_out(&wait, device, request, &[]).await, error);
     });
 }
 

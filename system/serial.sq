@@ -7,10 +7,9 @@ package squire:serial@0.1.0
 /// the driver traps, and calls after that reach the driver the kernel
 /// restarted (if the graph says to restart it).
 interface Port {
-    /// The bytes that came from the other end since the last call, or if
-    /// none has, those that come within `timeout_ns` nanoseconds: none if
-    /// nothing came by then.
-    fn read(timeout_ns: U64) -> Result<Bytes, Str>
+    /// Wait for bytes from the other end, and return them: at least one. The
+    /// driver takes other calls meanwhile, but only one of these at a time.
+    async fn read() -> Result<Bytes, Str>
 
     /// Send `bytes`.
     fn write(bytes: Bytes) -> Result<Nil, Str>

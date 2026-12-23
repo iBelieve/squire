@@ -52,8 +52,11 @@ pub trait Registers: Sync {
 pub trait Wait: Sync {
     /// Wait for the controller's interrupt, but for `timeout_ns` at most.
     /// Returning early is fine: the caller looks at the controller and
-    /// waits again. Returns the time in nanoseconds, from any fixed point.
-    fn interrupt(&self, timeout_ns: u64) -> impl Future<Output = u64> + Send;
+    /// waits again.
+    fn interrupt(&self, timeout_ns: u64) -> impl Future<Output = ()> + Send;
+
+    /// The time in nanoseconds, from any fixed point.
+    fn now(&self) -> u64;
 
     /// Wait for `ns` nanoseconds.
     fn sleep(&self, ns: u64) -> impl Future<Output = ()> + Send;

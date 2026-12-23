@@ -27,7 +27,7 @@ use core::task::Poll;
 use squire_sched::{Handle, Signal};
 use squire_usb::Controller;
 use squire_virtio::{Dma, Mmio, Session};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// Access to a device's registers, which only the platform can do.
@@ -412,17 +412,26 @@ impl mmio::HostRegisters for Guest {
 impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
-    /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal, or for the time to pass. If the driver is gone
-    /// meanwhile, the claim masks the line again.
-    async fn wait_up_to(&mut self, line: Resource<Line>, timeout_ns: u64) -> Result<bool> {
-        let device = self.device(Slot(line.rep()))?;
-        let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
-        Ok(device.interrupted_by(&self.scheduler, deadline).await)
-    }
-
     fn drop(&mut self, _: Resource<Line>) -> Result<()> {
         Ok(())
+    }
+}
+
+impl<T> irq::HostLineWithStore<T> for HasSelf<Guest> {
+    /// Unmask the line and wait for the platform's interrupt handler to
+    /// raise its signal, or for the time to pass. The driver runs meanwhile,
+    /// so it holds none of the driver's state while it waits.
+    async fn wait_up_to(accessor: &Accessor<T, Self>, line: Resource<Line>, timeout_ns: u64) -> Result<bool> {
+        let slot = Slot(line.rep());
+        let (device, scheduler, waiting) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let device = guest.device(slot)?;
+            let waiting = guest.devices[slot.0 as usize].waiting.clone();
+            Ok((device, guest.scheduler.clone(), waiting))
+        })?;
+        let _waiting = Waiting::start(device, waiting)?;
+        let deadline = scheduler.now_ns().saturating_add(timeout_ns);
+        Ok(device.interrupted_by(&scheduler, deadline).await)
     }
 }
 

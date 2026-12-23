@@ -46,6 +46,9 @@ let MAX_EACH = 4096
 // makes a Unix program quit with a core dump.
 let CRASH = u8(0x1c)
 
+// How long one wait for the interrupt is: an hour, for no reason.
+let WAIT_NS = u64(3_600_000_000_000)
+
 // The UART, with its receive interrupts turned on.
 let registers = Device.mmio()
 let interrupt = Device.interrupt()
@@ -54,12 +57,11 @@ registers.write32(offset: IMSC, value: RXIM | RTIM)
 print("PL011 driver ready")
 
 provide squire:serial/Port {
-    /// The bytes typed since the last call, or if there are none, those
-    /// that come within `timeout_ns`.
-    fn read(timeout_ns: U64) -> Result<Bytes, Str> {
+    /// Wait for bytes, and return them.
+    fn read() -> Result<Bytes, Str> {
         var typed = received()
-        // An interrupt can come with nothing but a byte that had an error.
-        while typed.len() == 0 && interrupt.wait_up_to(timeout_ns) {
+        while typed.len() == 0 {
+            let _ = await interrupt.wait_up_to(WAIT_NS)
             typed = received()
         }
         Ok(typed)
@@ -126,6 +128,7 @@ fake Device {
     }
 
     fn Line.wait_up_to(self, _timeout_ns: U64) -> Bool {
+        await yield_now()
         arrived = take(later)
         arrived.len() > 0
     }
@@ -133,14 +136,14 @@ fake Device {
 
 test "a read gives what is there, without the bytes that came with an error" {
     arrived = [u32('a'), u32(0x100) | u32('b'), u32('c')]
-    assert_eq(Port.read(0)?, bytes("ac"))
+    assert_eq(await Port.read()?, bytes("ac"))
 }
 
 test "a read waits for something to be typed" {
     later = [u32('x')]
-    assert_eq(Port.read(5)?, bytes("x"))
-    // But not for longer than it is asked to.
-    assert_eq(Port.read(5)?, bytes(""))
+    // Not for this one, which came with an error.
+    arrived = [u32(0x100) | u32('b')]
+    assert_eq(await Port.read()?, bytes("x"))
 }
 
 test "all that is written is sent" {

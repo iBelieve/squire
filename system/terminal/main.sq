@@ -3,68 +3,133 @@
 // shell does. The kernel shows what goes to the serial port on the screen
 // too.
 //
-// When the port's driver traps (Ctrl-\ makes it), the read in progress fails
-// with an error rather than a trap: the terminal says so on the console and
-// carries on, and its next calls reach the driver the kernel restarted. If
-// the port keeps failing, the terminal gives up. When the shell traps, it
-// opens another.
+// A task waits for each of the two. When the serial port's driver traps
+// (Ctrl-\ makes it), the read in progress fails with an error rather than a
+// trap: the terminal says so on the console and carries on, and its next
+// calls reach the driver the kernel restarted. What keeps failing, it gives
+// up. When the shell traps, it opens another.
 use optional squire:input/Keyboard
 use squire:serial/Port
 use squire:shells/Shells
 use terminal/Keys
 
-// How many reads in a row may fail before the terminal gives up.
+// How many reads in a row may fail before the terminal gives up on the port
+// or the keyboard.
 let MAX_FAILURES = 3
+
+// How long one wait for the keyboard is: an hour, for no reason.
+let WAIT_NS = u64(3_600_000_000_000)
+
+// How many bytes typed while the shell works it keeps. A paste could bring
+// more than there is memory for.
+let MAX_WAITING = 4096
 
 let CTRL_C = u8(0x03)
 
-// How long it waits for the serial port between looks at the keyboard: one
-// call waits for one of them, and nobody notices this delay as they type.
-// The serial port is the one to wait for, as its driver has to be there to
-// take a byte before too many others come. A keyboard waits.
-let LOOK_EVERY_NS = u64(10_000_000)
-
-// How long it waits without a keyboard: an hour, for no reason.
-let WAIT_NS = u64(3_600_000_000_000)
-
-// How many reads of the keyboard in a row may fail before it is given up.
-let MAX_KEYBOARD_FAILURES = 3
+// None if it could not be opened: what is typed next tries again.
+var shell: Option<Shell> = None
+// What was typed while the shell worked.
+var waiting = bytes(0)
+var is_busy = false
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
-    var shell = await Shells.open(true)?
-    let _ = await show(shell, await shell.typed(bytes(0)))?
-    let typing = Typing()
+    await pass_on(bytes(0))
+    let _ = await at_once([
+        fn() { await read_port() },
+        fn() { await read_keyboard() }
+    ])
+    Err("there is nothing left to type on")
+}
+
+fn read_port() {
     var failures = 0
     while failures < MAX_FAILURES {
-        let typed = match await typing.read() {
+        match await Port.read() {
             Ok(typed) => {
                 failures = 0
-                typed
+                await type_in(typed)
             }
             Err(e) => {
                 failures += 1
                 print("lost the serial port, trying again: {e}")
                 // For a new prompt: the console's line put the cursor on a
                 // line of its own.
-                bytes([CTRL_C])
+                await type_in(bytes([CTRL_C]))
             }
         }
-        if typed.len() == 0 {
-            continue
+    }
+    print("gave up the serial port")
+}
+
+// The keyboard's driver is there only with a USB controller. The keyboard
+// itself can be plugged in later.
+fn read_keyboard() {
+    if !available Keyboard {
+        return nil
+    }
+    var keys = Keys()
+    var failures = 0
+    while failures < MAX_FAILURES {
+        match await Keyboard.read(WAIT_NS) {
+            Ok(events) => {
+                failures = 0
+                let sent = events.iter().map(fn(e) { keys.key(code: int(e.code), value: int(e.value)) }).to_list()
+                await type_in(bytes(sent.join("")))
+            }
+            Err(e) => {
+                failures += 1
+                print("lost the keyboard, trying again: {e}")
+                keys = Keys()
+            }
         }
-        let is_open = match await show(shell, await shell.typed(typed)) {
+    }
+    print("gave up the keyboard")
+}
+
+// Pass on what was typed. The shell takes one call at a time, so if it is
+// busy with what the other task passed on, that task does this too.
+fn type_in(typed: Bytes) {
+    if waiting.len() + typed.len() <= MAX_WAITING {
+        waiting = waiting + typed
+    }
+    if is_busy {
+        return nil
+    }
+    is_busy = true
+    while waiting.len() > 0 {
+        await pass_on(replace(waiting, bytes(0)))
+    }
+    is_busy = false
+}
+
+// Pass `typed` on to the shell, and show what it does. If there is none, or
+// it is over, open another.
+fn pass_on(typed: Bytes) {
+    let is_open = match shell {
+        Some(open) => match await show(open, await open.typed(typed)) {
             Ok(is_open) => is_open,
             Err(e) => {
                 print("lost the shell, starting another: {e}")
                 false
             }
-        }
-        if !is_open {
-            shell = await Shells.open(true)?
-            let _ = await show(shell, await shell.typed(bytes(0)))?
-        }
+        },
+        None => false,
     }
-    Err("the serial port failed {failures} times in a row")
+    if is_open {
+        return nil
+    }
+    shell = None
+    match await greeted() {
+        Ok(new) => { shell = Some(new) }
+        Err(e) => print("cannot open a shell: {e}"),
+    }
+}
+
+// A new shell, which has greeted.
+fn greeted() -> Result<Shell, Str> {
+    let shell = await Shells.open(true)?
+    let _ = await show(shell, await shell.typed(bytes(0)))?
+    Ok(shell)
 }
 
 // Show what `shell` does until it waits for a line. Gives false once it is
@@ -91,58 +156,13 @@ fn write(text: Str) {
     }
 }
 
-// What is typed, on the serial port and the keyboard.
-class Typing {
-    // None without a keyboard's driver, or once it was given up.
-    var keys: Option<Keys>,
-    var failures: Int,
-}
-
-// The keyboard's driver is there only with a USB controller. The keyboard
-// itself can be plugged in later.
-fn Typing.new() -> Typing {
-    Typing { keys: if available Keyboard { Some(Keys()) } else { None }, failures: 0 }
-}
-
-// Wait for what is typed next, as a terminal sends it: nothing, now and
-// then. An error is the serial port's.
-fn Typing.read(self) -> Result<Bytes, Str> {
-    match self.keys {
-        Some(keys) => {
-            let typed = Port.read(LOOK_EVERY_NS)?
-            Ok(typed + bytes(await self.pressed(keys)))
-        }
-        None => Port.read(WAIT_NS),
-    }
-}
-
-// What the keys that were pressed since the last time send.
-fn Typing.pressed(self, keys: Keys) -> Str {
-    if !available Keyboard {
-        return ""
-    }
-    match await Keyboard.read(u64(0)) {
-        Ok(events) => {
-            self.failures = 0
-            events.iter().map(fn(e) { keys.key(code: int(e.code), value: int(e.value)) }).to_list().join("")
-        }
-        Err(e) => {
-            print("lost the keyboard, trying again: {e}")
-            self.failures += 1
-            self.keys = if self.failures < MAX_KEYBOARD_FAILURES { Some(Keys()) } else { None }
-            ""
-        }
-    }
-}
-
 // A port that gives `typed`, last first, and then fails.
 fake Port {
     var typed: List<Result<Str, Str>> = []
-    var waited: List<U64> = []
     let shown = StrBuilder()
 
-    fn read(timeout_ns: U64) -> Result<Bytes, Str> {
-        waited.push(timeout_ns)
+    fn read() -> Result<Bytes, Str> {
+        await yield_now()
         if typed.len() == 0 {
             return Err("no port")
         }
@@ -160,18 +180,20 @@ fake Port {
     }
 }
 
+// A keyboard that has each of `keys` pressed, last first, and then fails.
 fake Keyboard {
-    var pressed: List<Int> = []
-    var fails = false
-    var is_there = true
+    var keys: List<Result<Int, Str>> = []
+    var is_there = false
 
     fn available() -> Bool { is_there }
 
     fn read(_timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
-        if fails {
+        await yield_now()
+        if keys.len() == 0 {
             return Err("no keyboard")
         }
-        Ok(replace(pressed, []).iter().map(fn(code) { KeyEvent { code: u16(code), value: u8(1) } }).to_list())
+        let code = keys.pop()?
+        Ok([KeyEvent { code: u16(code), value: u8(1) }])
     }
 }
 
@@ -208,38 +230,31 @@ fake Shells {
 }
 
 test "what is typed goes to the shell, and what it shows to the port" {
-    typed = [Ok("c"), Ok(""), Ok("trap"), Ok("b"), Ok("exit"), Err("restarted"), Ok("run"), Ok("a")]
-    assert_eq(await run([]), Err("the serial port failed 3 times in a row"))
+    typed = [Ok("c"), Ok("trap"), Ok("b"), Ok("exit"), Err("restarted"), Ok("run"), Ok("a")]
+    assert_eq(await run([]), Err("there is nothing left to type on"))
     // The third shell gets a Ctrl-C for each time the port failed.
     assert_eq(shown.to_str().split("\u{3}").join("^C"), "1 1a 1run 1^C 1exit 2 2b 3 3c 3^C 3^C 3^C ")
 }
 
-test "it reads both the serial port and the keyboard" {
-    typed = [Ok(""), Ok(""), Ok("ls")]
-    let typing = Typing()
-    assert_eq(await typing.read()?, bytes("ls"))
-    pressed = [42, 30, 28]
-    assert_eq(await typing.read()?, bytes("A\r"))
-    assert_eq(await typing.read()?, bytes(""))
-    assert_eq(waited, [LOOK_EVERY_NS, LOOK_EVERY_NS, LOOK_EVERY_NS])
+test "a keyboard types too, and Shift goes when its driver does" {
+    is_there = true
+    // Shift, A, then A again after the driver was lost.
+    keys = [Ok(30), Err("restarted"), Ok(30), Ok(42)]
+    assert_eq(await run([]), Err("there is nothing left to type on"))
+    let sent = shown.to_str()
+    assert(sent.contains("A "), sent)
+    assert(sent.contains("a "), sent)
 }
 
-test "without a keyboard it waits for the serial port alone" {
-    is_there = false
-    typed = [Ok("ls")]
-    assert_eq(await Typing().read()?, bytes("ls"))
-    assert_eq(waited, [WAIT_NS])
-}
-
-test "a keyboard's driver that fails can come back, or not" {
-    for _ in 0..MAX_KEYBOARD_FAILURES + 3 { typed.push(Ok("")) }
-    let typing = Typing()
-    fails = true
-    assert_eq(await typing.read()?, bytes(""))
-    fails = false
-    pressed = [30]
-    assert_eq(await typing.read()?, bytes("a"))
-    fails = true
-    for _ in 0..MAX_KEYBOARD_FAILURES + 1 { assert_eq(await typing.read()?, bytes("")) }
-    assert_eq(waited[waited.len() - 1], WAIT_NS)
+test "what is typed while the shell works waits for it" {
+    is_busy = true
+    await type_in(bytes("a"))
+    await type_in(bytes(MAX_WAITING))
+    assert_eq(shown.to_str(), "")
+    is_busy = false
+    await type_in(bytes("b"))
+    // The first of it opens a shell, as there is none.
+    assert_eq(shown.to_str(), "1 ")
+    await type_in(bytes("c"))
+    assert_eq(shown.to_str(), "1 1c ")
 }

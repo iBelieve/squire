@@ -546,8 +546,7 @@ impl Controller {
         timeout: u64,
         mut done: impl FnMut(&mut Self) -> Option<T> + Send,
     ) -> Result<Option<T>, String> {
-        let mut deadline = None;
-        let mut left = timeout;
+        let deadline = wait.now().saturating_add(timeout);
         loop {
             self.process();
             if self.broken {
@@ -556,14 +555,11 @@ impl Controller {
             if let Some(result) = done(self) {
                 return Ok(Some(result));
             }
+            let left = deadline.saturating_sub(wait.now());
             if left == 0 {
                 return Ok(None);
             }
-            // The clock starts with the first wait: at worst that one is
-            // not counted.
-            let now = wait.interrupt(left).await;
-            let deadline = *deadline.get_or_insert(now.saturating_add(timeout));
-            left = deadline.saturating_sub(now);
+            wait.interrupt(left).await;
         }
     }
 
@@ -766,6 +762,8 @@ impl Controller {
         len: u16,
     ) -> Result<Vec<u8>, String> {
         check_len(len as usize)?;
+        // With no data, a device does not look at the direction.
+        check_request(request)?;
         let left = self.request(wait, number, request, len, true).await?;
         let mut bytes = alloc::vec![0; (len as usize).saturating_sub(left as usize)];
         self.device(number)?.control.data.read(&mut bytes);
@@ -781,9 +779,7 @@ impl Controller {
         data: &[u8],
     ) -> Result<(), String> {
         check_len(data.len())?;
-        if request.kind & 0x7f == 0 && matches!(request.request, SET_ADDRESS | SET_CONFIGURATION) {
-            return Err("the kernel sends this request itself".to_string());
-        }
+        check_request(request)?;
         self.device(number)?.control.data.write(data);
         self.request(wait, number, request, data.len() as u16, false)
             .await?;
@@ -984,6 +980,14 @@ impl Drop for Controller {
         .chain(devices)
         .for_each(Page::leak);
     }
+}
+
+/// Fail for the requests that change what the controller has to know.
+fn check_request(request: Request) -> Result<(), String> {
+    if request.kind & 0x7f == 0 && matches!(request.request, SET_ADDRESS | SET_CONFIGURATION) {
+        return Err("the kernel sends this request itself".to_string());
+    }
+    Ok(())
 }
 
 fn check_len(len: usize) -> Result<(), String> {
