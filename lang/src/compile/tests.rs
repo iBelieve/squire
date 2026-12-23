@@ -664,13 +664,13 @@ print(counts, counts.len())
 // A binary tree.
 enum Tree { Leaf, Node(Branch) }
 record Branch { left: Tree, value: Int, right: Tree }
-fn insert(t: Tree, v: Int) -> Tree {
+fn with(t: Tree, v: Int) -> Tree {
     match t {
         .Leaf => .Node(Branch { left: .Leaf, value: v, right: .Leaf })
         .Node(b) => if v < b.value {
-            .Node(Branch { left: insert(b.left, v), ..b })
+            .Node(Branch { left: with(b.left, v), ..b })
         } else {
-            .Node(Branch { right: insert(b.right, v), ..b })
+            .Node(Branch { right: with(b.right, v), ..b })
         }
     }
 }
@@ -681,9 +681,9 @@ fn walk(t: Tree) -> List<Int> {
     }
 }
 var tree = Tree.Leaf
-for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = insert(tree, v) }
+for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = with(tree, v) }
 print(walk(tree))
-print(insert(.Leaf, 1))
+print(with(.Leaf, 1))
 
 // Floats.
 var x = 1.0

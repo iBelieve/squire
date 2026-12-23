@@ -28,7 +28,7 @@ pub fn put_part<D: Disk>(store: Store<D>, key: Str, offset: Int, part: Bytes) ->
     store.change(fn() {
         let begun = store.find(path)?
         if offset == 0 {
-            if begun != None {
+            if begun is Some(_) {
                 store.volume.remove(store.inode(TMP)?, key)?
             }
             let _ = store.make_file(path, part)?

@@ -128,7 +128,7 @@ print(doubling().take(4).to_list(), doubling().sum())
 ---
 // What asks a Result or a List about itself.
 fn half(n: Int) -> Result<Int, Str> { if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") } }
-print(half(4).is_ok(), half(4).is_err(), half(5).is_ok(), half(5).is_err())
+print(half(4) is Ok(_), half(4) is Err(_), half(5) is Ok(_), half(5) is Err(_))
 print(half(4).map_err(fn(e) { e.byte_len() }), half(5).map_err(fn(e) { e.byte_len() }))
 fn quarter(n: Int) -> Result<Int, Str> {
     let h = half(n)?
