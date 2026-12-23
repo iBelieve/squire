@@ -13,6 +13,15 @@
 //!     fn Box.add(self, item: Item) -> Result<Nil, Str>
 //! }
 //!
+//! /// Code can go with a record or an enum, in either kind of block that
+//! /// defines one: it runs in the component that calls it.
+//! interface Pages {
+//!     record Page { title: Str, text: Str }
+//!     fn Page.lines(self) -> List<Str> { self.text.lines() }
+//!
+//!     fn get(name: Str) -> Page
+//! }
+//!
 //! /// A contract the file defines and serves: its types and its code.
 //! provide Todos {
 //!     /// One thing to do.
@@ -53,6 +62,12 @@
 //! a resource's own `drop` is not the contract's. A signature in an
 //! `interface` gets a body that is never run, so the checker reads its
 //! types, and a resource there gets no fields: whoever serves it has them.
+//!
+//! WIT gives records and enums no functions, so those of a contract's are
+//! no part of what crosses: the generated WIT has their Squire code, in the
+//! type's documentation ([`FUNCTIONS`]), and a Squire file that uses the
+//! contract gets it with the type. So they can use what is in the contract's
+//! types and the prelude, and nothing else of the file ([`stands_alone`]).
 //! Line numbers stay the same.
 
 use crate::ast::{
@@ -153,7 +168,33 @@ pub struct Interface {
     /// constructor, a function with `self` a method, any other a static
     /// function, and a resource's `drop` its own, not the contract's.
     pub methods: Vec<(String, String, u32)>,
+    /// The functions of its records and enums, in the file's order.
+    pub code: Vec<Carried>,
     pub line: u32,
+}
+
+/// A function of a contract's record or enum, whose code goes to whoever
+/// uses the contract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Carried {
+    /// The type and the function's name: `Page`, `lines`.
+    pub ty: String,
+    pub name: String,
+    /// Its source, with its indentation taken off.
+    pub source: String,
+}
+
+/// The line, in the WIT documentation of a record or variant, after which
+/// all is the Squire code of its functions.
+pub const FUNCTIONS: &str = "@functions";
+
+/// The Squire code of its functions in `docs`, a WIT type's.
+pub fn functions_in(docs: &str) -> Option<&str> {
+    let (_, code) = docs
+        .strip_prefix(FUNCTIONS)
+        .map(|code| ("", code))
+        .or_else(|| docs.split_once(&format!("\n{FUNCTIONS}\n")))?;
+    Some(code)
 }
 
 impl Interface {
@@ -183,6 +224,17 @@ fn doc_above(lines: &[&str], line: u32) -> Option<String> {
     }
     doc.reverse();
     (!doc.is_empty()).then(|| doc.join("\n"))
+}
+
+/// `code`, which starts at the column after `indent`, with that much
+/// indentation taken off its other lines.
+fn unindented(code: &str, indent: usize) -> String {
+    let lines = code.lines().map(|line| {
+        let blank = line.len() - line.trim_start_matches(' ').len();
+        &line[blank.min(indent)..]
+    });
+    // (The first line has none.)
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// The tokens of `body`, with the code in each interpolated string's
@@ -484,6 +536,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             kind,
             fns: Vec::new(),
             methods: Vec::new(),
+            code: Vec::new(),
             line,
         };
         let mut j = open + 1;
@@ -511,6 +564,18 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     } else {
                         full = format!("{name}.{full}");
                     }
+                    let plain = |t: &[Token]| {
+                        matches!(t[0].tok, Tok::Record | Tok::Enum)
+                            && full.split_once('.').is_some_and(|(ty, _)| named(&t[1]) == ty)
+                    };
+                    if tokens[open..close].windows(2).any(plain) {
+                        return err(
+                            token.line,
+                            &format!(
+                                "whether {full} can wait follows from its code: write fn, without async"
+                            ),
+                        );
+                    }
                     exports.waits.insert(full);
                     // As long, so that columns stay.
                     edits.push((token.pos, token.pos + word.len(), " ".repeat(word.len())));
@@ -533,8 +598,38 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
                         unreachable!("matched above")
                     };
-                    if block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f) {
+                    let twice = block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f)
+                        || block.code.iter().any(|c| c.ty == **ty && c.name == **f);
+                    if twice {
                         return err(token.line, &format!("{name} has two functions named {ty}.{f}"));
+                    }
+                    let is_plain = tokens[open..close].windows(2).any(|w| {
+                        matches!(w[0].tok, Tok::Record | Tok::Enum)
+                            && matches!(&w[1].tok, Tok::Ident(name) if name == ty)
+                    });
+                    if is_plain {
+                        doc(&mut exports, format!("{ty}.{f}"), token.line);
+                        let brace = (j + 4..close)
+                            .find(|&k| tokens[k].tok == Tok::LParen)
+                            .and_then(|k| closing(&tokens, k))
+                            .map(|k| signature_end(&tokens, k, close))
+                            .filter(|&k| k < close && tokens[k].tok == Tok::LBrace);
+                        let Some(brace) = brace else {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "{ty}.{f} has no body: {ty} is no resource, so its functions run in whoever calls them, and their code is part of the contract"
+                                ),
+                            );
+                        };
+                        let end = closing(&tokens, brace).unwrap_or(close);
+                        block.code.push(Carried {
+                            ty: ty.to_string(),
+                            name: f.to_string(),
+                            source: unindented(&body[token.pos..=tokens[end].pos], token.col as usize - 1),
+                        });
+                        j = end + 1;
+                        continue;
                     }
                     block.methods.push((ty.to_string(), f.to_string(), token.line));
                     doc(&mut exports, format!("{ty}.{f}"), token.line);
@@ -1100,6 +1195,33 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The code of the functions of the record or enum `ty`, as more of its
+    /// documentation.
+    fn functions(&self, out: &mut String, ty: &str, indent: &str) {
+        let blocks = self.exports.interfaces.iter();
+        let mut code = blocks.flat_map(|b| &b.code).filter(|c| c.ty == ty).peekable();
+        if code.peek().is_none() {
+            return;
+        }
+        if self.exports.docs.contains_key(ty) {
+            _ = writeln!(out, "{indent}///");
+        }
+        _ = writeln!(out, "{indent}/// {FUNCTIONS}");
+        for (i, one) in code.enumerate() {
+            let docs = self.exports.docs.get(&format!("{ty}.{}", one.name));
+            let docs = docs.into_iter().flat_map(|d| d.lines());
+            let docs = docs.map(|line| format!("// {line}").trim_end().to_string());
+            let blank = (i > 0).then(String::new);
+            for line in blank
+                .into_iter()
+                .chain(docs)
+                .chain(one.source.lines().map(String::from))
+            {
+                _ = writeln!(out, "{}", format!("{indent}/// {line}").trim_end());
+            }
+        }
+    }
+
     /// The `fields` of `of` (a record, or a case with named fields) in WIT.
     fn fields(
         &self,
@@ -1137,6 +1259,7 @@ impl<'a> Contract<'a> {
             ));
         }
         self.doc(out, name, indent);
+        self.functions(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
         // The records of an enum's cases with named fields, after it.
@@ -1475,6 +1598,53 @@ impl<'a> Contract<'a> {
     }
 }
 
+/// Fail unless the functions of the contracts' records and enums can do with
+/// what every component that calls them has: the prelude, and the types that
+/// theirs is made of, with their functions. `program` is the file, parsed
+/// after [`rewrite`], and `read` parses it again.
+pub fn stands_alone(
+    exports: &Exports,
+    program: &Block,
+    read: &dyn Fn() -> Result<Block, String>,
+) -> Result<(), String> {
+    let contract = Contract::new(exports, program);
+    let code = || exports.interfaces.iter().flat_map(|b| &b.code);
+    let types: BTreeSet<&str> = code().map(|c| c.ty.as_str()).collect();
+    for ty in types {
+        let there = contract.reaches(&TypeExpr::Named(ty.into(), Vec::new()));
+        let is_theirs = |name: &str| {
+            code().any(|c| {
+                there.contains(&c.ty)
+                    && name.strip_prefix(&c.ty).and_then(|rest| rest.strip_prefix('.')) == Some(&*c.name)
+            })
+        };
+        let mut alone = read()?;
+        alone.stmts.retain_mut(|stmt| match &mut stmt.kind {
+            StmtKind::Type(def) => {
+                if let TypeBody::Class(_) | TypeBody::Resource(_) = def.body {
+                    // Another component's: only a handle.
+                    let def = Rc::get_mut(def).expect("just parsed");
+                    def.body = TypeBody::Resource(Vec::new());
+                }
+                there.contains(&*def.name)
+            }
+            StmtKind::Fn(def) => def.name.as_deref().is_some_and(is_theirs),
+            _ => false,
+        });
+        let mut checker = crate::check::Checker::default();
+        checker
+            .check_program(&crate::parser::prelude())
+            .map_err(|e| format!("type error in the prelude: {e}"))?;
+        checker.check_program(&alone).map_err(|e| {
+            format!(
+                "line {}: a function of {ty} runs in whoever calls it, with only the contract's types and the prelude: {}",
+                e.line, e.message
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// The WIT package of a package file's `interface` and `provide Name`
 /// blocks, if it has any: `package` is its line, `program` the file
 /// parsed after [`rewrite`], `suspends` whether the function of this
@@ -1525,14 +1695,9 @@ pub fn wit(
                     .is_some();
             if !ours {
                 return Err(format!(
-                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own {} (a WIT resource)",
+                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own types",
                     if iface.served() { "provide" } else { "interface" },
                     iface.name,
-                    if iface.served() {
-                        "classes or resources"
-                    } else {
-                        "resources"
-                    },
                 ));
             }
         }

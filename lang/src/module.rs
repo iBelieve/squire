@@ -154,6 +154,9 @@ pub struct Descriptor {
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
+    /// The Squire code of the functions of [`Descriptor::types`], each type's
+    /// with its index ([`crate::export::FUNCTIONS`]).
+    pub code: Vec<(u32, String)>,
     /// The streams its imports and exports pass ([`AbiType::Stream`]), by
     /// the type of error each can end with.
     pub streams: Vec<Option<AbiType>>,
@@ -1473,6 +1476,12 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 TypeDef::Resource { imported: false, .. } => {}
             }
         }
+        for (ty, code) in &self.code {
+            let ty = self.types[*ty as usize].name();
+            if !faked_type(fakes, ty) && !self.defined.iter().any(|d| d == ty) {
+                _ = writeln!(out, "{code}");
+            }
+        }
         let mut interfaces = BTreeSet::new();
         // Whether the type of why one is missing has its method.
         let mut explained = false;
@@ -2022,6 +2031,39 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
 }
 
+/// The functions of `file` that a type of a contract has already
+/// ([`Descriptor::code`]), as errors.
+fn defined_again(desc: &Descriptor, file: &Block) -> Result<Vec<(Pos, String)>, String> {
+    let mut theirs = HashSet::new();
+    for (ty, code) in &desc.code {
+        let ty = desc.types[*ty as usize].name();
+        if desc.defined.iter().any(|d| d == ty) {
+            continue;
+        }
+        let block = parse(code).map_err(|e| format!("syntax error in the functions of {ty}: {e}\n{code}"))?;
+        theirs.extend(block.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) => def.name.clone(),
+            _ => None,
+        }));
+    }
+    let ours = file.stmts.iter().filter_map(|stmt| match &stmt.kind {
+        StmtKind::Fn(def) => def
+            .name
+            .as_ref()
+            .filter(|name| theirs.contains(*name))
+            .map(|name| (stmt.pos, name)),
+        _ => None,
+    });
+    Ok(ours
+        .map(|(pos, name)| {
+            (
+                pos,
+                format!("{name} comes with the contract of its type: name this one otherwise"),
+            )
+        })
+        .collect())
+}
+
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before
 /// their code is checked: every reason, with its place.
 fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
@@ -2259,6 +2301,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         }
     };
     errors(wrong_fakes(desc, &fakes))?;
+    errors(defined_again(desc, &file).map_err(Found::Message)?)?;
     let mut preamble = desc.preamble(&fakes).map_err(Found::Message)?;
     let mut blocks = Vec::new();
     let generated = |text: &str, what: &'static str| match parse(text) {

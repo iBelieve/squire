@@ -161,7 +161,11 @@ fn descriptor(source: &Source, wit_dir: &Path) -> Result<Result<Descriptor, Stri
         // with no export taken to suspend.
         Ok(Header::Package(..)) => match package_file_in(source, "the file", resolve.clone(), true) {
             Ok(file) => Ok(file.desc),
-            Err(_) => package_file_in(source, "the file", resolve, false).map(|s| s.desc),
+            Err(e) => match package_file_in(source, "the file", resolve, false) {
+                // Its code has none: it is about the contracts.
+                Ok(file) if crate::module::checked_file(&file.desc).is_ok() => Err(e),
+                file => file.map(|s| s.desc),
+            },
         },
         _ => world_of(source, resolve, &packages).map(|(_, _, desc, _)| desc),
     };
@@ -706,6 +710,12 @@ fn package_file_in(
         false => first,
         true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
     };
+    if check {
+        crate::export::stands_alone(&exports, &program, &|| {
+            let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+            Ok(read.block)
+        })?;
+    }
     unused(source, &file.resolve, &file.desc)?;
     Ok(file)
 }
@@ -993,6 +1003,7 @@ pub fn describe_as(
         defs: Vec::new(),
         ids: HashMap::new(),
         exported_interfaces: exported_interfaces.clone(),
+        code: Vec::new(),
         streams: Vec::new(),
         stream_ids: Vec::new(),
     };
@@ -1214,6 +1225,7 @@ pub fn describe_as(
         }
     }
     desc.types = types.defs;
+    desc.code = types.code;
     desc.streams = types.streams;
     note_case_fields(&mut desc.types);
     Ok((desc, names))
@@ -1227,6 +1239,8 @@ struct Types<'a> {
     /// The interfaces the world exports: a resource defined in one is
     /// the file's.
     exported_interfaces: Vec<InterfaceId>,
+    /// The code of the types' functions ([`Descriptor::code`]).
+    code: Vec<(u32, String)>,
     /// The kinds of streams ([`Descriptor::streams`]), and the types of the
     /// stream and the future of those found since it was last emptied.
     streams: Vec<Option<AbiType>>,
@@ -1398,6 +1412,10 @@ impl Types<'_> {
                     }
                 };
                 let index = self.defs.len() as u32;
+                let docs = self.resolve.types[*id].docs.contents.as_deref();
+                if let Some(code) = docs.and_then(crate::export::functions_in) {
+                    self.code.push((index, code.to_string()));
+                }
                 self.defs.push(new);
                 self.ids.insert(*id, index);
                 AbiType::Named(index)

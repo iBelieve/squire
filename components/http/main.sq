@@ -740,3 +740,13 @@ test "requests overlap, each on a connection of its own" {
     assert_eq(more, ["/d", "/e"])
     assert_eq((called.len(), open), (3, 2))
 }
+
+test "a response's text is its whole body, in UTF-8" {
+    let page = Response { status: u16(200), reason: "OK", headers: [], body: bytes("h\u{e9}"), truncated: false }
+    assert_eq(page.text(), Ok("h\u{e9}"))
+    assert_eq((Response { body: bytes(3), ..page }).text(), Ok("\u{0}\u{0}\u{0}"))
+    var half = bytes("h\u{e9}")
+    let _ = half.pop()
+    assert_eq((Response { body: half, ..page }).text(), Err("the body is not text in UTF-8"))
+    assert_eq((Response { truncated: true, ..page }).text(), Err("the body is too long: only its first 3 bytes came"))
+}

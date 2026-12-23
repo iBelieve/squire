@@ -2725,7 +2725,7 @@ fn a_package_file_is_checked() {
         ),
         (
             "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int\n}\n",
-            "line 4: R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
+            "line 4: R.f has no body: R is no resource, so its functions run in whoever calls them",
         ),
         (
             "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: R) {}\n}\n",
@@ -2748,8 +2748,20 @@ fn a_package_file_is_checked() {
             "line 3: Swapper has no resource R",
         ),
         (
-            "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
-            "line 4: R.f: a function of a type in provide P is one of its own classes or resources",
+            "record R { x: Int }\nprovide P {\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
+            "line 4: R.f: a function of a type in provide P is one of its own types",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    async fn R.f(self) -> Int { 1 }\n}\n",
+            "line 4: whether R.f can wait follows from its code",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn R.f(self) -> Int { 2 }\n}\n",
+            "line 5: P has two functions named R.f",
+        ),
+        (
+            "fn twice(x: Int) -> Int { x * 2 }\nprovide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { twice(self.x) }\n    fn g(r: R) -> Int { r.f() }\n}\n",
+            "line 5: a function of R runs in whoever calls it, with only the contract's types and the prelude",
         ),
         (
             "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
@@ -4625,4 +4637,66 @@ fn tests_are_left_out_of_builds() {
     let uses = "use squire:console/Console\nfn run(_args: List<Str>) -> Result<Nil, Str> { Console.print(\"a\"); Ok(nil) }\n";
     let fakes = "fake Console {\n    var lines: List<Str> = []\n    fn print(line: Str) { lines.push(line) }\n}\ntest \"b\" { run([])?; assert_eq(lines, [\"a\"]) }\n";
     assert_eq!(built(uses), built(&format!("{uses}{fakes}")));
+}
+
+/// The code of a contract's records and enums goes to whoever uses it, in
+/// the WIT's documentation.
+#[test]
+fn a_contract_s_records_have_functions() {
+    let source = r#"package test:pages@0.1.0
+
+interface Pages {
+    enum Kind { Plain, Marked(Mark) }
+
+    record Mark { level: U32 }
+    fn Mark.stars(self) -> Str {
+        // As many as its level.
+        var stars = ""
+        for _ in 0..int(self.level) { stars = stars + "*" }
+
+        stars
+    }
+
+    /// A page.
+    record Page { title: Str, kind: Kind }
+
+    /// Its title,
+    /// with its stars.
+    fn Page.shown(self) -> Str { "{self.title}{self.kind.stars()}" }
+    fn Page.named(title: Str) -> Page { Page { title: title, kind: .Plain } }
+
+    fn Kind.stars(self) -> Str {
+        match self {
+            .Plain => "",
+            .Marked(mark) => mark.stars(),
+        }
+    }
+
+    fn get() -> Page
+}
+"#;
+    let made = crate::wit::package_file(source, "pages.sq", world_wit().0).unwrap();
+    let wit = made.wit.unwrap();
+    let page = "  /// A page.\n  ///\n  /// @functions\n  /// // Its title,\n  /// // with its stars.\n  /// fn Page.shown(self) -> Str { \"{self.title}{self.kind.stars()}\" }\n  ///\n  /// fn Page.named(title: Str) -> Page { Page { title: title, kind: .Plain } }\n  record page {";
+    assert!(wit.contains(page), "{wit}");
+    let build = |body: &str| {
+        let source = format!(
+            "use test:pages/Pages\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n{body}\n    Ok(nil)\n}}\n"
+        );
+        let (mut resolve, packages) = world_wit();
+        resolve.push_str("pages.wit", &wit).unwrap();
+        crate::wit::component_in(source, resolve, &packages)
+    };
+    let shown = "    print(Pages.get().shown() + Page.named(\"x\").kind.stars())";
+    build(shown).unwrap();
+    let own = build(&format!(
+        "{shown}\n    Ok(nil)\n}}\nfn Page.shown(self) -> Str {{ \"mine\" }}\nfn other() -> Result<Nil, Str> {{"
+    ))
+    .unwrap_err();
+    assert!(
+        own.contains("line 6: Page.shown comes with the contract of its type"),
+        "{own}"
+    );
+    let twice = build(&format!("{shown}\n    print(Pages.get().stars())")).unwrap_err();
+    assert!(twice.contains("line 4"), "{twice}");
 }
