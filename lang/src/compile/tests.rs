@@ -1613,8 +1613,14 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             })
             .unwrap();
     }
-    // The names twice.sq imports it by too.
-    for import in ["test:abi/host@0.1.0", "left-side", "right"] {
+    // The names twice.sq imports it by too, and an interface with one of its
+    // functions.
+    for import in [
+        "test:abi/host@0.1.0",
+        "test:abi/relay@0.1.0",
+        "left-side",
+        "right",
+    ] {
         let mut host = linker.instance(import).unwrap();
         for name in [
             "echo-all",
@@ -1738,7 +1744,10 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             "test:abi/tasks" => "test:abi/tasker@0.1.0",
             other => panic!("no harness for {other}"),
         }),
-        crate::module::Header::Package(..) => Some("test:pkg/points@0.1.0"),
+        crate::module::Header::Package(package, _) => Some(match package.name.as_str() {
+            "test:between" => "test:abi/relay@0.1.0",
+            _ => "test:pkg/points@0.1.0",
+        }),
         _ => None,
     };
     let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
@@ -2269,6 +2278,37 @@ fn uses_of_an_optional_interface_are_checked() {
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// A file can stand between who serves an interface and who uses it: it uses
+/// it under another name, and serves it itself.
+#[test]
+fn an_interface_can_be_used_and_served() {
+    let source = r#"package test:between@0.1.0
+use test:abi/Relay as LeftSide
+provide test:abi/Relay {
+    fn echo_char(c: Char) -> Char {
+        print("asked for {c}, got {LeftSide.echo_char(c)}")
+        c
+    }
+}
+"#;
+    let steps = ['q', 'z'].map(|c| ("echo-char", vec![Arg::Char(c)]));
+    assert_eq!(
+        worlds_agree(source, &steps),
+        ["asked for q, got q", "asked for z, got z"]
+    );
+
+    // Under its own name, it would be both.
+    for own in ["", " as Relay"] {
+        let source = source.replace(" as LeftSide", own).replace("LeftSide", "Relay");
+        let (resolve, packages) = world_wit();
+        let error = crate::wit::component_in(&source, resolve, &packages).unwrap_err();
+        assert!(
+            error.contains("the world imports and exports Relay: give the one it uses another name"),
+            "{error}"
+        );
+    }
 }
 
 /// An interface used under two names is two imports, each with what its

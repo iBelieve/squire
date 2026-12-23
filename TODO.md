@@ -16,7 +16,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## FAT in Squire (`lib/fat`)
 
-- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The driver of the disk has to let a program have that partition.
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.
@@ -32,6 +32,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
 - Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
 - Use disks with sectors other than 512 bytes.
+
+## Disks (`system/disks`)
+
+- Use more than one disk. The machine can have only one driver for them now.
+- Choose between two partitions for Squire's files. With two, neither is used.
+- Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
 
 ## The store (`system/store`)
 
