@@ -4147,10 +4147,15 @@ impl Checker {
                 return Err(format!("{name} is a trait: pick another name"));
             }
             for param in &def.generics {
+                // A module or a library does not see the program's own types
+                // (the root's, the world's, and those a block takes), so its
+                // type parameters can have their names.
+                let sees_them = !name.contains('/');
                 let a_type = BUILT_IN_TYPES.contains(&&**param)
-                    || &**param == "Self"
-                    || defs.iter().any(|(_, d)| d.name == *param)
-                    || self.types.contains_key(param);
+                    || COLLECTIONS.contains(&&**param)
+                    || matches!(&**param, "Self" | STREAM)
+                    || sees_them
+                        && (defs.iter().any(|(_, d)| d.name == *param) || self.types.contains_key(param));
                 if a_type {
                     return Err(format!(
                         "{param} is a type: name {name}'s type parameter something else, like {name}<T>"
