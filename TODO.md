@@ -68,6 +68,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
 - Let the prover follow more: Floats, what is in a list, how long a `Map` is, and which fields hold different lists. A change to one list makes it forget the length of every other of the same type.
 - Say when a contract is sure to fail. `squire prove` only says that it is not proved.
+- Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
