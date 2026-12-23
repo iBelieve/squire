@@ -66,7 +66,7 @@ fn is_new(all: List<Thing>, name: Str, table: Bool, unless_exists: Bool, refused
 
 /// Make the table `read`, which `sql` makes. `refused` is why it can't be, if
 /// there is no such table yet.
-pub fn create_table<F: File>(pages: Pages<F>, read: Table, unless_exists: Bool, sql: Str, refused: Option<Str>, now: Int) -> Result<Nil, Str> {
+pub fn create_table<F: File>(pages: Pages<F>, read: Table, unless_exists: Bool, sql: Str, refused: Option<Str>, now: Result<Int, Str>) -> Result<Nil, Str> {
     let all = things(pages)?
     if !is_new(all, read.name, table: true, unless_exists, refused)? {
         return Ok(nil)
@@ -93,7 +93,7 @@ pub fn create_table<F: File>(pages: Pages<F>, read: Table, unless_exists: Bool, 
 pub let SEQUENCE = "sqlite_sequence"
 
 /// Fail if a new table cannot be as `table` says.
-fn check_table(table: Table, now: Int) -> Result<Nil, Str> {
+fn check_table(table: Table, now: Result<Int, Str>) -> Result<Nil, Str> {
     if table.columns.len() > MAX_COLUMNS {
         return Err("too many columns on {table.name}")
     }
@@ -206,6 +206,9 @@ fn to_drop(all: List<Thing>, table: Bool, name: Str, if_exists: Bool) -> Result<
     }
     if table && lower(name).starts_with("sqlite_") && !lower(name).starts_with("sqlite_stat") {
         return Err("table {name} may not be dropped")
+    }
+    if lower(found.sql.unwrap_or("")).starts_with("create virtual") {
+        return Err("{found.name} is a virtual table, which only SQLite can remove")
     }
     if !table && found.sql is None {
         return Err("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")

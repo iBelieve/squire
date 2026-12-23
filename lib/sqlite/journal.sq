@@ -143,14 +143,19 @@ pub fn Journal<F>.forget(self) -> Nil {
     self.end = 0
 }
 
+/// Whether `journal` has no transaction that did not end. SQLite can also end
+/// one with zeros at the start.
+pub fn is_over<F: File>(journal: F) -> Result<Bool, Str> {
+    Ok(journal.size()? == 0 || read_all(journal, at: 0, count: 1)?[0] == 0)
+}
+
 /// Take back what a transaction that did not end changed in `file`, if
 /// `journal` has one.
 pub fn recover<F: File>(file: F, journal: F) -> Result<Nil, Str> {
-    let size = journal.size()?
-    // SQLite can also end a transaction with zeros at the start.
-    if size == 0 || read_all(journal, at: 0, count: 1)?[0] == 0 {
+    if is_over(journal)? {
         return Ok(nil)
     }
+    let size = journal.size()?
     // Then it is of another database, which was in the same place.
     if file.size()? == 0 {
         journal.set_size(0)?

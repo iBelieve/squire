@@ -195,8 +195,15 @@ pub class Cursor<F: File> {
 /// a table's if `table`, and else an index's.
 pub fn Cursor<F>.open(pages: Pages<F>, root: Int, table: Bool) -> Result<Cursor<F>, Str> {
     let cursor = Cursor { pages: pages, table: table, path: [], seen: 0 }
-    cursor.enter(root)?
+    cursor.restart(root)?
     Ok(cursor)
+}
+
+/// Go to before the first cell of the tree, which has the root `root`.
+pub fn Cursor<F>.restart(self, root: Int) -> Result<Nil, Str> {
+    self.path = []
+    self.seen = 0
+    self.enter(root)
 }
 
 /// Go to after a cell that was found, or to before the one that would come

@@ -2,7 +2,7 @@
 
 /// What a database, or its journal, is in: bytes that only the library
 /// changes while it has them. A program that only reads can leave out all
-/// but `size` and `read`.
+/// but `size`, `read` and `has_log`.
 pub trait File {
     /// Its size in bytes. An empty file is a database with nothing in it.
     fn size(self) -> Result<Int, Str>
@@ -23,7 +23,7 @@ pub trait File {
 
     /// Whether a file next to the database, with the same name and `-wal`
     /// after it, has anything in it: changes that only SQLite can read.
-    fn has_log(self) -> Result<Bool, Str> { Ok(false) }
+    fn has_log(self) -> Result<Bool, Str>
 
     /// The seconds since 1970, for CURRENT_TIMESTAMP and the like.
     fn now(self) -> Result<Int, Str> {
@@ -98,18 +98,29 @@ pub class Memory {
     var data: Bytes,
     /// How often it was flushed.
     var flushes: Int,
-    /// How many more writes it takes, if not all.
+    /// How many more writes it takes, if not all, and reads.
     var writes: Option<Int>,
+    var reads: Option<Int>,
+    /// Whether it has a clock.
+    var timed: Bool,
 }
 
 pub fn Memory.new(data: Bytes) -> Memory {
-    Memory { data: bytes(data), flushes: 0, writes: None }
+    Memory { data: bytes(data), flushes: 0, writes: None, reads: None, timed: true }
 }
 
 impl File for Memory {
     fn size(self) -> Result<Int, Str> { Ok(self.data.len()) }
 
-    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> { Ok(self.data[at..at + count]) }
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> {
+        if let Some(left) = self.reads {
+            if left == 0 {
+                return Err("the disk failed")
+            }
+            self.reads = Some(left - 1)
+        }
+        Ok(self.data[at..at + count])
+    }
 
     fn write(self, at: Int, data: Bytes) -> Result<Nil, Str> {
         if let Some(left) = self.writes {
@@ -136,7 +147,9 @@ impl File for Memory {
         Ok(nil)
     }
 
-    fn now(self) -> Result<Int, Str> { Ok(951827696) }
+    fn has_log(self) -> Result<Bool, Str> { Ok(false) }
+
+    fn now(self) -> Result<Int, Str> { if self.timed { Ok(951827696) } else { Err("there is no clock") } }
 }
 
 test "writes next to each other are one" {

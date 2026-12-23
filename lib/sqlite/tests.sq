@@ -616,4 +616,6 @@ test "what is not there yet, or makes no sense, is an error" {
         ("SELECT * FROM swapped", "the database is damaged: a page of a table is in an index, or the other way around"),
         ("SELECT * FROM none", "the database is damaged: the table none makes no sense"),
     ])?
+    let db = Database.open(file: Memory(sample()), journal: Memory(bytes(0)))?
+    assert_eq(db.run("DROP TABLE search"), Err("search is a virtual table, which only SQLite can remove"))
 }

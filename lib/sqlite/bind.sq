@@ -91,7 +91,8 @@ pub class Binder {
 /// What a statement is given: the values of its parameters, and the time.
 pub class Given {
     values: List<Value>,
-    now: Int,
+    /// Or why it is not known, for what needs it.
+    now: Result<Int, Str>,
 }
 
 /// To bind expressions about a row of `table`, without aggregates.
@@ -125,7 +126,7 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
             None => Err("there can be no parameters here"),
         },
         .Now(_) if !self.with_time => Err("non-deterministic functions prohibited in index expressions"),
-        .Now(moment) => Ok(plain(.Constant(.Text(moment.text(self.given.now))), None)),
+        .Now(moment) => Ok(plain(.Constant(.Text(moment.text(self.given.now?))), None)),
         .Name { table, name, quotes } => self.column(table, name, quotes),
         .Unary { op, of } => {
             let bound = self.bind(of)?

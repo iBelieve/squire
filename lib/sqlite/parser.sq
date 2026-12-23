@@ -307,6 +307,15 @@ pub fn Expr.without_collation(self) -> Result<(Expr, Option<Collation>), Str> {
     Ok((expr, collation))
 }
 
+/// The expression without the COLLATE after it, whatever that says.
+pub fn Expr.collated(self) -> Expr {
+    var expr = self
+    while let .Collate { of, .. } = expr {
+        expr = of
+    }
+    expr
+}
+
 fn Parser.order(self) -> Result<Order, Str> {
     let by = self.expr()?
     let descending = self.descending()

@@ -396,6 +396,7 @@ fn Rows<F>.record(self) -> Result<Option<Record>, Str> {
             return Ok(Some(no_record()))
         }
         .Rowid(n) => {
+            self.check_shape()?
             self.source = .Nothing
             find_row(self.pages, root: self.query.table.root, rowid: n)?
         }
@@ -413,21 +414,25 @@ fn Rows<F>.record(self) -> Result<Option<Record>, Str> {
     }
 }
 
+/// Fail if the table may be gone.
+fn Rows<F>.check_shape(self) -> Result<Nil, Str> {
+    if self.shape == self.pages.shape {
+        Ok(nil)
+    } else {
+        Err("the tables changed, or a transaction was taken back, before all rows were read")
+    }
+}
+
 /// The table changed since the last row: find where `cursor` was in it.
 fn Rows<F>.find_again(self, cursor: Cursor<F>) -> Result<Nil, Str> {
-    if self.shape != self.pages.shape {
-        return Err("the tables changed, or a transaction was taken back, before all rows were read")
-    }
+    self.check_shape()?
     self.version = self.pages.version
     let table = self.query.table
     let order = match table.key() {
         Some(key) => Some(Order { collations: list(key.collations), descending: list(key.descending) }),
         None => None,
     }
-    let Some(cell) = self.last else {
-        let _ = replace(self.source, .All(Cursor.open(self.pages, table.root, table.has_rowid)?))
-        return Ok(nil)
-    }
+    let Some(cell) = self.last else { return cursor.restart(table.root) }
     let wanted = match table.key() {
         None => Wanted.Rowid(cell.rowid),
         Some(key) => {

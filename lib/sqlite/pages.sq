@@ -6,7 +6,7 @@
 // which say how to take back what changed since them.
 use @/btree/Page
 use @/file/{File, Memory, Queue, damaged, read_all}
-use @/journal/{Journal, recover}
+use @/journal/{Journal, is_over, recover}
 use @/value/same_name
 
 /// The first 100 bytes of a database.
@@ -53,7 +53,7 @@ let NEW_SIZE = 4096
 let KEPT = 256
 let KEPT_BYTES = 4194304
 
-/// The most bytes of changed pages in memory.
+/// The most bytes of changed pages in memory, unless a test wants less.
 let CHANGED_BYTES = 4194304
 
 /// The most bytes that savepoints keep to go back to.
@@ -87,7 +87,8 @@ pub class Pages<F: File> {
     var count: Int,
     /// Why nothing can change, if so.
     fixed: Option<Str>,
-    /// Whether a write-ahead log can go with it.
+    /// Whether a write-ahead log can go with it. Then the file can change and
+    /// count no change.
     logged: Bool,
     /// What the file's header has for its count of changes.
     var changes: U32,
@@ -98,6 +99,8 @@ pub class Pages<F: File> {
     /// Those that changed since the transaction began, or since they last
     /// went to the file.
     var changed: Map<Int, Page>,
+    /// The most bytes of those.
+    var most: Int,
     /// How many there were when the transaction began.
     var before: Int,
     var saves: List<Save>,
@@ -166,6 +169,7 @@ fn Pages<F>.with(file: F, journal: F, header: Header, count: Int, bytes: Int) ->
         bytes: bytes,
         kept: Map(),
         changed: Map(),
+        most: CHANGED_BYTES,
         before: count,
         saves: [],
         room: SAVED_BYTES,
@@ -208,11 +212,11 @@ fn read_header<F: File>(file: F, size: Int) -> Result<Option<Header>, Str> {
     Ok(if header.magic == bytes("SQLite format 3\0") { Some(header) } else { None })
 }
 
-/// Whether the file is sure to be what this left it as, or found. With a
-/// write-ahead log it can change and count no change.
+/// Whether the file is what this left it as, or found, as far as it says.
+/// See `logged`.
 pub fn Pages<F>.is_current(self) -> Result<Bool, Str> {
     let size = self.file.size()?
-    if self.broken || self.logged || size != self.bytes || self.journal.file.size()? != 0 || self.file.has_log()? {
+    if self.broken || size != self.bytes || !is_over(self.journal.file)? || self.file.has_log()? {
         return Ok(false)
     }
     if size == 0 {
@@ -348,7 +352,7 @@ pub fn Pages<F>.make_first(self) -> Result<Nil, Str> {
 /// Write changes to the file now, if there are too many to keep. No page may
 /// be in use that is to change.
 pub fn Pages<F>.settle(self) -> Result<Nil, Str> {
-    if self.changed.len() * self.size <= CHANGED_BYTES {
+    if self.changed.len() * self.size <= self.most {
         return Ok(nil)
     }
     self.write_out()?
@@ -356,10 +360,19 @@ pub fn Pages<F>.settle(self) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// Fail if another changed the file since the transaction began, or took it
+/// back. SQLite has locks, so that no other can.
+fn Pages<F>.check_alone(self) -> Result<Nil, Str> {
+    let alone = if self.journal.end == 0 { self.is_current()? } else { self.journal.file.size()? == self.journal.end }
+    if alone { Ok(nil) } else { Err("another changed the database during the transaction, which was taken back") }
+}
+
 /// Write what changed to the file, after what it had to the journal.
 fn Pages<F>.write_out(self) -> Result<Nil, Str> {
+    let alone = self.check_alone()
     // Until this is done, only the journal knows.
     self.broken = true
+    alone?
     let numbers = self.changed.keys().to_list().sort()
     let old = numbers.iter().filter(fn(n) { n <= self.before && !self.journal.has(n) }).to_list()
     // Even with no page in it, it says how many pages there were.
@@ -398,6 +411,10 @@ pub fn Pages<F>.commit(self) -> Result<Nil, Str> {
     self.forget_saves(0)
     if self.changed.len() == 0 && self.journal.end == 0 {
         return Ok(nil)
+    }
+    if self.count == 0 {
+        // There was nothing, and all that came was taken back.
+        return self.rollback()
     }
     let changes = self.changes.wrapping_add(1)
     self.set_header(Header {
@@ -449,6 +466,8 @@ pub fn Pages<F>.save(self, name: Option<Str>) -> Nil {
 /// go.
 pub fn Pages<F>.go_back(self, i: Int) -> Result<Nil, Str> {
     self.version += 1
+    // Until this is done, some of it is back and some not.
+    self.broken = true
     let count = self.saves[i].count
     while self.saves.len() > i {
         let save = self.saves.pop()
@@ -471,6 +490,7 @@ pub fn Pages<F>.go_back(self, i: Int) -> Result<Nil, Str> {
             let _ = self.kept.remove(number)
         }
     }
+    self.broken = false
     Ok(nil)
 }
 
@@ -537,11 +557,12 @@ pub fn header_of(count: Int) -> Header {
 }
 
 test "a file with a write-ahead log may have changed" {
-    for (version, sure) in [(u8(1), true), (u8(2), false)] {
+    for (version, logged) in [(u8(1), false), (u8(2), true)] {
         var data = bytes(512)
         let header = Header { read_version: version, ..header_of(1) }
         header.write_to(data, 0)
-        assert_eq(Pages.open(file: Memory(data), journal: Memory(bytes(0)))?.is_current()?, sure)
+        let pages = Pages.open(file: Memory(data), journal: Memory(bytes(0)))?
+        assert_eq((pages.logged, pages.is_current()), (logged, Ok(true)))
     }
 }
 

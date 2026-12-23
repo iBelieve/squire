@@ -202,7 +202,11 @@ fn index_of(table: Table, thing: Thing, format: Int) -> Result<Index, Str> {
             let unique = parser.word("UNIQUE")
             parser.expect_word("INDEX")?
             let _ = parser.name()?
-            read_index(parser, name: thing.name, thing.root, unique)?.1
+            let index = read_index(parser, name: thing.name, thing.root, unique)?.1
+            if let Some(why) = parser.refused {
+                return Err(why)
+            }
+            index
         }
         None => {
             let start = "sqlite_autoindex_{thing.table}_"
@@ -249,11 +253,12 @@ pub fn read_index(parser: Parser, name: Str, root: Int, unique: Bool) -> Result<
 pub fn Parser.parts(self, text_names: Bool) -> Result<List<Part>, Str> {
     var parts = []
     while true {
-        let (part, collation) = match self.expr()?.without_collation() {
+        let expr = self.expr()?
+        let (part, collation) = match expr.without_collation() {
             Ok(both) => both,
             Err(why) => {
                 self.refuse(why)
-                (Expr.Constant(.Null), None)
+                (expr.collated(), None)
             }
         }
         let of = match part {
@@ -296,8 +301,8 @@ fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> symmetric(s
 }
 
 /// Read a CREATE TABLE statement after the table's name. In one that is not
-/// `new`, expressions that this does not know only mean that the table
-/// cannot change. What `parser.refused` has is wrong with it, if anything.
+/// `new`, expressions and collations of keys that this does not know only
+/// mean that the table cannot change. What `parser.refused` has is wrong with it, if anything.
 pub fn read_table(parser: Parser, name: Str, root: Int, new: Bool) -> Result<Table, Str> {
     parser.expect_sign("(")?
     let reader = Reader {
@@ -311,6 +316,7 @@ pub fn read_table(parser: Parser, name: Str, root: Int, new: Bool) -> Result<Tab
         counted: false,
         title: None,
         fixed: None,
+        unordered: None,
     }
     reader.column()?
     var in_columns = true
@@ -343,6 +349,9 @@ pub fn read_table(parser: Parser, name: Str, root: Int, new: Bool) -> Result<Tab
             return Err("unknown table option: only WITHOUT ROWID and STRICT are")
         }
         more = parser.sign(",")
+    }
+    if let (false, Some(why)) = (has_rowid, reader.unordered) {
+        return Err(why)
     }
     reader.table(root, has_rowid, strict)
 }
@@ -379,6 +388,8 @@ class Reader {
     /// too if they are of the same column.
     var title: Option<Str>,
     var fixed: Option<Str>,
+    /// Why the order of the primary key is not known, if so.
+    var unordered: Option<Str>,
 }
 
 /// The table, once all of it was read.
@@ -745,7 +756,7 @@ fn Reader.constraint(self) -> Result<Nil, Str> {
     if parser.word("PRIMARY") {
         parser.expect_word("KEY")?
         parser.expect_sign("(")?
-        let parts = self.columns_of(parser.parts(text_names: true)?)
+        let parts = self.key_parts(primary: true)?
         if parts.len() == 1 && same_name(self.columns[parts[0].0].kind, "INTEGER") {
             self.rowid_column = Some(parts[0].0)
         }
@@ -758,7 +769,7 @@ fn Reader.constraint(self) -> Result<Nil, Str> {
         Ok(nil)
     } else if parser.word("UNIQUE") {
         parser.expect_sign("(")?
-        let parts = self.columns_of(parser.parts(text_names: true)?)
+        let parts = self.key_parts(primary: false)?
         self.keys.push(DeclaredKey { parts, conflict: parser.on_conflict()?, primary: false })
         Ok(nil)
     } else if parser.word("CHECK") {
@@ -777,6 +788,23 @@ fn Reader.constraint(self) -> Result<Nil, Str> {
         self.reference(names.len())?
         parser.deferrable()
     }
+}
+
+/// Read the columns of a key, after the parenthesis before them.
+fn Reader.key_parts(self, primary: Bool) -> Result<List<(Int, Option<Collation>, Bool)>, Str> {
+    let parser = self.parser
+    let before = parser.refused
+    let parts = parser.parts(text_names: true)?
+    if let (false, None, Some(why)) = (self.new, before, parser.refused) {
+        // It has a collation of the program that made it. It does not matter
+        // to read the rows, unless that is the order they are in.
+        parser.refused = None
+        self.fixed = Some("the table {self.table} has a key that this does not know: {why}")
+        if primary {
+            self.unordered = Some(why)
+        }
+    }
+    Ok(self.columns_of(parts))
 }
 
 /// The columns that `parts` are.
