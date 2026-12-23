@@ -32,7 +32,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The store (`system/store`)
 
-- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again.
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
@@ -79,7 +79,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
-- Copy files larger than 1 MiB with `scp` and `sftp`. They hold a file whole, instead of passing it on to the store as a stream.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Show when files changed over `sftp`, which the store knows.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
