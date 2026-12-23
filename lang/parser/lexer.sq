@@ -6,6 +6,10 @@
 //
 // A string with `{expr}` in it is interpolated: the lexer finds each piece of
 // code, and the parser lexes it when it gets there.
+//
+// In a raw string everything stands for itself, `\` and `{` too: `r"\d{4}"`.
+// One that has a quote in it goes between `r#"` and `"#`, or with as many `#`
+// as it takes for what ends it not to be in it.
 
 /// What a token is.
 pub enum Tok {
@@ -202,12 +206,14 @@ fn Lexer.push(self, start: Int, tok: Tok) {
     self.tokens.push(Token { tok, start: u32(start), end: u32(self.i), at: self.place() })
 }
 
+fn is_word_byte(b: U8) -> Bool { b.is_ascii_alphanumeric() || b == '_' }
+
 /// The first byte from `i` on that is not a word's: a letter, a digit or `_`.
 fn Lexer.word_end(self, i: Int) -> Int {
     var at = i
     while at < self.end {
         let b = self.source.byte_at(at)
-        if !b.is_ascii_alphanumeric() && b != '_' {
+        if !is_word_byte(b) {
             return at
         }
         at += 1
@@ -263,6 +269,10 @@ fn Lexer.next(self) -> Result<Nil, SyntaxError> {
         }
         '"' => {
             let tok = self.string()?
+            self.push(start, tok)
+        }
+        'r' if starts_raw(self.source, start, end: self.end) => {
+            let tok = self.raw_string()?
             self.push(start, tok)
         }
         '\'' => {
@@ -549,10 +559,62 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
                 text.push_char(c)
             }
             '}' => return Err(self.error("a }} on its own in a string: write }}}} for one")),
-            '\\' => text.push_char(self.escaped()?),
+            '\\' => match self.escaped() {
+                Ok(escaped) => text.push_char(escaped),
+                Err(e) => return Err(SyntaxError { message: "{e.message}. In a raw string, r\"...\", a \\ stands for itself", ..e }),
+            }
             _ => text.push_char(c),
         }
     }
+}
+
+/// A raw string, which starts here.
+fn Lexer.raw_string(self) -> Result<Tok, SyntaxError> {
+    let start = self.i
+    let closing = raw_closing(self.source, start, end: self.end)
+    let Some(end) = raw_end(self.source, start, end: self.end) else {
+        return Err(self.error("this string has no closing {closing} on its line"))
+    }
+    self.i = end
+    let length = closing.byte_len()
+    Ok(.Str(self.source.byte_slice(start: start + 1 + length, end: end - length)))
+}
+
+/// Where the opening quote of a raw string that starts at `start` has to be:
+/// after its `r` and any `#`.
+fn raw_quote(source: Str, start: Int, end: Int) -> Int {
+    var i = start + 1
+    while i < end && source.byte_at(i) == '#' {
+        i += 1
+    }
+    i
+}
+
+/// Whether the `r` at `start` starts a raw string.
+fn starts_raw(source: Str, start: Int, end: Int) -> Bool {
+    let quote = raw_quote(source, start, end)
+    quote < end && source.byte_at(quote) == '"'
+}
+
+/// What ends the raw string that starts at `start`: a quote, and as many `#`
+/// as come before its first one.
+fn raw_closing(source: Str, start: Int, end: Int) -> Str {
+    "\"{source.byte_slice(start: start + 1, end: raw_quote(source, start, end))}"
+}
+
+/// Where the raw string that starts at `start` ends: after what closes it.
+fn raw_end(source: Str, start: Int, end: Int) -> Option<Int> {
+    let closing = raw_closing(source, start, end)
+    let length = closing.byte_len()
+    for i in start + 1 + length..end - length + 1 {
+        if source.byte_at(i) == '\n' {
+            return None
+        }
+        if source.holds_at_byte(i, closing) {
+            return Some(i + length)
+        }
+    }
+    None
 }
 
 /// The code inside a string's braces, after the first; the string began at
@@ -601,6 +663,9 @@ fn code_end(source: Str, start: Int, end: Int) -> Option<Int> {
                 } else if i + 1 < end {
                     i += source.char_at_byte(i + 1).len_utf8() + 1
                 }
+            }
+            'r' if !(i > start && is_word_byte(source.byte_at(i - 1))) && starts_raw(source, start: i, end) => {
+                i = raw_end(source, start: i, end)? - 1
             }
             '"' => {
                 i += 1
@@ -717,6 +782,34 @@ test "strings with code in them" {
     for bad in ["\"a }} b\"", "\"a {{x\"", "\"a {{}}\""] {
         assert(is_refused(bad), "{bad} should not lex")
     }
+}
+
+test "raw strings" {
+    assert_eq(toks("r\"\\d{{4}}\" r\"\"")?, ["str \\d{{4}}", "str ", "eof"])
+    // A backslash before the closing quote is only a backslash.
+    assert_eq(toks("r\"\\\" x")?, ["str \\", "name x", "eof"])
+    assert_eq(toks("r#\"say \"é\"\"# r##\"\"#\"##")?, ["str say \"é\"", "str \"#", "eof"])
+    // Only an r on its own starts one.
+    assert_eq(toks("r \"a\" for\"a\" r")?, ["name r", "str a", "for", "str a", "name r", "eof"])
+    for (bad, why) in [
+        ("r\"a", "this string has no closing \" on its line"),
+        ("r\"a\n\"", "this string has no closing \" on its line"),
+        ("r#\"a\"", "this string has no closing \"# on its line"),
+        ("r#", "unexpected character '#'"),
+    ] {
+        assert_eq(toks(bad), Err(why))
+    }
+}
+
+test "raw strings in the code in a string" {
+    assert_eq(toks("\"{{f(r\"\\\")}} {{f(r#\"\"}}\"#)}} {{for\"\\\"}}\"}}\"")?, [
+        "1:3[f(r\"\\\")] [ ] 1:13[f(r#\"\"}}\"#)] [ ] 1:26[for\"\\\"}}\"]", "eof",
+    ])
+    assert(is_refused("\"{{r\"a}}"), "the raw string has no end")
+}
+
+test "an unknown escape in a string says how to do without" {
+    assert_eq(toks("\"\\d\""), Err("{UNKNOWN_ESCAPE}. In a raw string, r\"...\", a \\ stands for itself"))
 }
 
 test "keywords and operators are shown as they are written" {

@@ -383,7 +383,7 @@ shell_typist() {
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
     printf 'ls\r'
-    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  readme\\.txt +562 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  readme\\.txt +624 bytes  v1\$" || return 0
     printf 'cat readme.txt\r'
     wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
     printf 'write note.txt first\r'
@@ -421,6 +421,14 @@ shell_typist() {
     wait_for_match "^($today|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}  moved\\.txt " || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
+    printf 'rm crate/box\r'
+    printf 'rm crate\r'
+    # A deleted file comes back, and its folders with it.
+    printf 'deleted\r'
+    wait_for_match "^20[0-9: -]{14}  crate/box/moved\\.txt +13 bytes  v1\$" || return 0
+    printf 'restore crate/box/moved.txt\r'
+    wait_for_line "restored moved.txt" || return 0
+    printf 'rm crate/box/moved.txt\r'
     printf 'rm crate/box\r'
     printf 'rm crate\r'
     printf 'cd crate\r'

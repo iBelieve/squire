@@ -14,7 +14,7 @@
 use squire:clock/Clock
 use @/args/one
 use @/components/{Program, build, ps, run as run_component, spawn, stop}
-use @/files/{cat, cp, ls, mkdir, mv, revert, rm, versions, write as write_file}
+use @/files/{cat, cp, deleted, ls, mkdir, mv, restore, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
 use @/repl/Conversation
@@ -31,7 +31,8 @@ let CR = u8(0x0d)
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
 let STORAGE_COMMANDS = [
-    "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
+    "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "deleted", "restore", "versions", "revert", "run", "spawn",
+    "zone", "squire",
 ]
 
 let HELP = [
@@ -57,6 +58,8 @@ let HELP = [
     "  mkdir PATH        make a folder",
     "  rm PATH           remove a file or empty folder",
     "  mv PATH NEWPATH   move a file or folder; mv --replace replaces a file there",
+    "  deleted           files deleted from this folder in the last 30 days (UTC)",
+    "  restore PATH      bring back the file deleted from PATH last",
     "  versions FILE     a file's versions and labels",
     "  revert FILE N     make version N the newest again",
     "components:",
@@ -66,7 +69,7 @@ let HELP = [
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
     "Over SSH, Ctrl-C stops what you run.",
-    "Ctrl-\\ makes the serial driver trap, to see it restarted.",
+    r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 
 provide squire:shells/Shells {
@@ -407,6 +410,8 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "mkdir" => mkdir(self.place, args),
         "rm" => rm(self.place, args),
         "mv" => mv(self.place, args),
+        "deleted" => deleted(self.place, args),
+        "restore" => restore(self.place, args),
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
         "run" => {
