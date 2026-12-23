@@ -5,10 +5,11 @@ use @/code/Code
 use @/number/LEAST
 use @/parser/Expr
 use @/schema/{Column, Table, View, no_table}
-use @/scope/{Named, Origin}
+use @/scope/{Found, Named, Origin}
 use @/select/{Common, Compound, Core, From, Order, Output, Select}
 use @/value/{Collation, Value, same_name}
 use @/value/Affinity
+use @/bind/QUERY
 
 /// How something to sort by compares.
 pub record Direction {
@@ -155,7 +156,10 @@ let MAX_TABLES = 64
 
 /// The query `select`, in the query `around` and the WITHs of `scope`.
 pub fn Query.new(select: Select, given: Given, around: Option<Binder>, scope: Option<Scope>, needs: Needs) -> Result<Query, Str> {
-    let query = Query.plan(select, given, around, scope)?
+    given.reads.enter(QUERY)?
+    let planned = Query.plan(select, given, around, scope)
+    given.reads.leave(QUERY)
+    let query = planned?
     if needs == .First && query.limit is None {
         query.limit = Some(.Constant(.Integer(1)))
     }
@@ -369,7 +373,9 @@ fn compound_order(order: List<Order>, parts: List<(Compound, Planned)>) -> Resul
 /// The rows of `table`, which the statement calls `name`, that `filter` is
 /// true for, with all their values.
 pub fn Single.of_table(table: Table, name: Str, filter: Option<Expr>, given: Given) -> Result<Single, Str> {
-    let source = given.table(Named { most: table.columns.len(), ..Named(table, name) })
+    // Without a rowid, a row can have the columns of its key twice.
+    let most = table.columns.iter().reduce(0, fn(most, column) { max(most, column.place + 1) })
+    let source = given.table(Named { most, ..Named(table, name) })
     let binder = Binder { sources: [source.named], ..Binder.empty(given) }
     let from = From { of: .Table { name: table.name, main: true }, alias: None, join: source.named.join, on: None, using: None }
     let joining = Joining { sources: [source], binder: binder, from: [from], reaches: false }
@@ -558,15 +564,33 @@ fn Binder.all_of(self, of: Option<Str>) -> Result<List<Item>, Str> {
                 continue
             }
             let named = Expr.Name { table: Some(source.name), name: column.name, quotes: .Other }
-            let bound = if of is None && self.is_joined_right(i, column.name) {
-                self.find(None, column.name)?.map(fn(found) { found.bound }).unwrap_or(self.field(i, j).bound)
-            } else {
-                self.field(i, j).bound
+            var found = self.shown(i, j: j)?
+            if of is None && self.is_joined_right(i, column.name) {
+                found = self.find(None, column.name)?
             }
+            let bound = found.expect("a column that is there").bound
             items.push(Item { name: column.name, column: column.name, alias: None, expr: named, bound })
         }
     }
     Ok(items)
+}
+
+/// Column `j` of table `i`, for `*`. SQLite looks it up by name, and fails if
+/// two have that.
+fn Binder.shown(self, i: Int, j: Int) -> Result<Option<Found>, Str> {
+    let source = self.sources[i]
+    let column = source.table.columns[j].name
+    let (table, name, merged) = match source.origins {
+        Some(origins) => (origins[j].table, origins[j].name, origins[j].merged),
+        None => (source.name, column, false),
+    }
+    if self.sources.len() > 1 && table != "" && !merged {
+        return self.find(Some(table), name)
+    }
+    if self.sources.len() == 1 && source.origins is Some(_) && source.name != "" {
+        let _ = self.find(None, column)?
+    }
+    Ok(Some(self.field(i, j)))
 }
 
 /// Whether table `i` is before a RIGHT or a FULL JOIN, and one after it is
@@ -655,7 +679,7 @@ fn Place.source(self, from: From) -> Result<Source, Str> {
         .Select(select) => Ok(source_of(Query(select, self.given, self.around, self.scope, .Source)?, from.alias.unwrap_or(""), from, None)),
         .Group(inside) => {
             let (query, origins) = self.group(inside)?
-            Ok(source_of(query, from.alias.unwrap_or(""), from, if from.alias is None { Some(origins) } else { None }))
+            Ok(source_of(query, from.alias.unwrap_or(""), from, Some(origins)))
         }
     }
 }
@@ -800,7 +824,8 @@ fn Place.group(self, from: List<From>) -> Result<(Query, List<Origin>), Str> {
                 Some(inner) => inner[j],
                 None => Origin { table: source.name, name: column.name, merged: false, rowid: false },
             }
-            items.push(add(column.name, binder.field(i, j).bound))
+            let found = if origin.rowid { Some(binder.field(i, j)) } else { binder.shown(i, j)? }
+            items.push(add(column.name, found.expect("a column that is there").bound))
             origins.push(origin)
         }
         if source.table.has_rowid {

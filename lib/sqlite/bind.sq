@@ -141,9 +141,30 @@ pub class Reads {
     var roots: Set<Int>,
     /// About how much memory the plan of the statement takes.
     var planned: Int,
+    /// How deep the part being planned is in it: how many expressions and
+    /// queries it is in.
+    var depth: Int,
 }
 
-/// The most memory for that. A SELECT in WITH can use the one before it more
+/// The most of that, with `QUERY` for each query. Planning and running what
+/// is in something else takes some of the stack.
+let MAX_DEPTH = 1000
+pub let QUERY = 8
+
+/// Go into `levels` more of them, until `Reads.leave`.
+pub fn Reads.enter(self, levels: Int) -> Result<Nil, Str> {
+    if self.depth + levels > MAX_DEPTH {
+        return Err("too many queries in each other, with those of views and WITH")
+    }
+    self.depth += levels
+    Ok(nil)
+}
+
+pub fn Reads.leave(self, levels: Int) -> Nil {
+    self.depth -= levels
+}
+
+/// The most memory for `planned`. A SELECT in WITH can use the one before it more
 /// than once, and so on: that soon takes all there is.
 let MOST_PLANNED = 8388608
 
@@ -157,7 +178,7 @@ pub fn Reads.plan(self, size: Int) -> Result<Nil, Str> {
 }
 
 pub fn Reads.new() -> Reads {
-    Reads { roots: Set(), planned: 0 }
+    Reads { roots: Set(), planned: 0, depth: 0 }
 }
 
 /// The time, which stays the same for all of a statement.
@@ -217,6 +238,13 @@ pub fn Binder.bind(self, expr: Expr) -> Result<Bound, Str> {
     if !(expr is .Constant(_) | .Parameter(_)) {
         self.given.reads.plan(80)?
     }
+    self.given.reads.enter(1)?
+    let bound = self.bind_inside(expr)
+    self.given.reads.leave(1)
+    bound
+}
+
+fn Binder.bind_inside(self, expr: Expr) -> Result<Bound, Str> {
     match expr {
         .Constant(value) => Ok(plain(.Constant(value), None)),
         .Parameter(n) => match self.given.values.get(n - 1) {
@@ -377,9 +405,6 @@ fn Binder.truth_named(self, name: Str) -> Option<Bool> {
 }
 
 fn Binder.column(self, table: Option<Str>, name: Str, quotes: Quotes) -> Result<Bound, Str> {
-    if let (true, "excluded") = (self.with_excluded, lower(table.unwrap_or(""))) {
-        return self.excluded(name)
-    }
     if table is Some(_) && !self.with_rowid {
         return Err("the \".\" operator prohibited in index expressions")
     }
@@ -405,6 +430,9 @@ fn Binder.look(self, table: Option<Str>, name: Str) -> Result<Option<Bound>, Str
     if let Some(found) = self.find(table, name)? {
         return Ok(Some(found.bound))
     }
+    if let (true, "excluded") = (self.with_excluded, lower(table.unwrap_or(""))) {
+        return Ok(Some(self.excluded(name)?))
+    }
     if self.with_aliases && table is None {
         if let Some(expr) = self.meant_by(name) {
             return Ok(Some(self.of_alias(expr)?))
@@ -420,6 +448,7 @@ fn Binder.look(self, table: Option<Str>, name: Str) -> Result<Option<Bound>, Str
 fn Binder.excluded(self, name: Str) -> Result<Bound, Str> {
     let table = self.sources[0].table
     let columns = table.columns
+    self.local = true
     match table.column(name) {
         Some(i) => Ok(Bound {
             code: .Other(i),

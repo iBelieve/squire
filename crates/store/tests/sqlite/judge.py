@@ -54,7 +54,7 @@ def show(db, query):
         print(f"error {error}")
         return
     if not info.description:
-        changes = db.changes() if sql[:6].upper() in ("INSERT", "UPDATE", "DELETE", "REPLAC", "WITH R", "WITH N") else 0
+        changes = db.changes() if sql.upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "WITH")) else 0
         print(f"changes {changes} {db.last_insert_rowid()}")
         return
     names = "|".join(column[0] for column in info.description)

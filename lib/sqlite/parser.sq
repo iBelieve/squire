@@ -370,6 +370,25 @@ pub fn too_deep<T>() -> Result<T, Str> {
     Err("an expression has more than {MAX_HEIGHT} levels")
 }
 
+/// Whether `of` is in what comes after IN; None if that is `()`.
+fn Parser.in_what(self, of: Expr) -> Result<Option<Expr>, Str> {
+    let height = self.height
+    let test: Option<Expr> = if !self.sign("(") {
+        Some(.InQuery { of, select: Select.of_table(self.table()?) })
+    } else if self.is_select() {
+        Some(.InQuery { of, select: self.inner_select()? })
+    } else {
+        let items = self.list()?
+        match items.first() {
+            None => None,
+            Some(.Query(select)) if items.len() == 1 => Some(.InQuery { of, select }),
+            Some(_) => Some(.In { of, items }),
+        }
+    }
+    self.height = max(self.height, height)
+    Ok(test)
+}
+
 /// What is asked about `of` with words, such as `IN (..)`; None if nothing
 /// is.
 fn Parser.test(self, of: Expr) -> Result<Option<Expr>, Str> {
@@ -413,23 +432,7 @@ fn Parser.test(self, of: Expr) -> Result<Option<Expr>, Str> {
             .Between { of, low, high }
         }
         .Word("IN") => {
-            let height = self.height
-            let test: Expr = if !self.sign("(") {
-                .InQuery { of, select: Select.of_table(self.table()?) }
-            } else if self.is_select() {
-                .InQuery { of, select: self.inner_select()? }
-            } else {
-                let items = self.list()?
-                if items.len() == 0 {
-                    self.height = max(self.height, height)
-                    return Ok(Some(in_nothing(of, negated)))
-                }
-                match items[0] {
-                    .Query(select) if items.len() == 1 => .InQuery { of, select },
-                    _ => .In { of, items },
-                }
-            }
-            self.height = max(self.height, height)
+            let Some(test) = self.in_what(of)? else { return Ok(Some(in_nothing(of, negated))) }
             test
         }
         _ => {
@@ -639,6 +642,8 @@ fn Parser.call(self) -> Result<Expr, Str> {
     self.expect_sign("(")?
     let all = self.sign("*")
     let distinct = !all && self.word("DISTINCT")
+    // To count each value is what happens without it, too.
+    let _ = !all && !distinct && self.word("ALL")
     let arguments = if all { [] } else { self.list()? }
     if all {
         self.expect_sign(")")?

@@ -290,6 +290,8 @@ fn Parser.from(self) -> Result<List<From>, Str> {
         match of {
             // These parentheses mean nothing.
             .Group(inside) if first && alias is None => { all = list(inside) }
+            // Of a single table, the name inside is lost.
+            .Group(inside) if inside.len() == 1 => all.push(From { of: inside[0].of, alias, join: how, on, using }),
             _ => all.push(From { of, alias, join: how, on, using }),
         }
         let Some(next) = self.join()? else { break }

@@ -251,6 +251,19 @@ pub fn answer(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
     Ok(all.join("; "))
 }
 
+/// What `sql` does to `db`, as text.
+pub fn outcome(db: Database<Memory>, sql: Str) -> Str {
+    let result = if sql.starts_with("SELECT") || sql.starts_with("WITH") && !sql.contains("INTO") && !sql.contains("DELETE") { answer(db, sql) } else { count(db, sql) }
+    match result {
+        Ok(text) => text,
+        Err(why) => "error: {why}",
+    }
+}
+
+fn count(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
+    Ok("{db.execute(sql)?}")
+}
+
 fn check(queries: List<(Str, Str)>) -> Result<Nil, Str> {
     let db = Database.open(file: Memory(sample()), journal: Memory(bytes(0)))?
     for (sql, want) in queries {
@@ -542,7 +555,7 @@ test "what SQL does not have is an error" {
         ("SELECT [zz] FROM m", "no such column: zz"),
         ("SELECT m.id FROM m u", "no such column: m.id"),
         ("SELECT m.id", "no such column: m.id"),
-        ("SELECT *", "there is no table for * to be the columns of"),
+        ("SELECT *", "no tables specified"),
         ("SELECT zilch.* FROM m", "no such table: zilch"),
         ("SELECT * FROM other.m", "no such database: other"),
         ("SELECT a.b.c FROM m", "no such database: a"),
@@ -593,27 +606,29 @@ test "what SQL does not have is an error" {
     ])?
 }
 
+test "queries of more than one table" {
+    check([
+        ("SELECT 1 UNION SELECT 2", "1; 2"),
+        ("SELECT (SELECT 1), EXISTS (SELECT 1 WHERE 0)", "1, 0"),
+        ("SELECT * FROM (SELECT 1 AS a, 2) AS x JOIN (VALUES (1), (3)) AS y ON a = column1", "1, 2, 1"),
+        ("SELECT a.id, b.id FROM m AS a LEFT JOIN m AS b ON b.id = a.id + 6", "1, 7; 2, 8; 3, NULL; 4, NULL; 5, NULL; 6, NULL; 7, NULL; 8, NULL"),
+        ("SELECT column1 % 2, sum(column1) FROM (VALUES (1), (2), (3)) GROUP BY 1 HAVING count(*) > 1", "1, 4"),
+        ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4) SELECT i FROM n", "1; 2; 3; 4"),
+    ])?
+}
+
 test "what is not there yet, or makes no sense, is an error" {
     check_errors([
-        ("SELECT 1 UNION SELECT 2", "UNION is not supported yet"),
-        ("SELECT (SELECT 1)", "a SELECT in another is not supported yet"),
-        ("SELECT EXISTS (SELECT 1)", "a SELECT in another is not supported yet"),
-        ("SELECT * FROM (SELECT 1)", "FROM only takes the name of a table yet"),
-        ("SELECT * FROM m, bag", "a query of more than one table is not supported yet"),
-        ("SELECT count(*) FROM m GROUP BY id", "GROUP is not supported yet"),
-        ("SELECT 1 IN m", "IN only takes a list in parentheses yet"),
         ("SELECT NOT z FROM m", "no such column: z"),
         ("SELECT z BETWEEN 1 AND 2 FROM m", "no such column: z"),
         ("SELECT 1 BETWEEN z AND 2 FROM m", "no such column: z"),
         ("SELECT z IN (1) FROM m", "no such column: z"),
         ("SELECT (1, 2) = (1, 2)", "a list of values is only supported after IN"),
         ("SELECT 1 REGEXP 2", "REGEXP is not supported"),
-        ("SELECT sum(id) OVER () FROM m", "OVER and FILTER are not supported yet"),
-        ("SELECT count(*) FILTER (WHERE id) FROM m", "OVER and FILTER are not supported yet"),
+        ("SELECT sum(id) OVER () FROM m", "OVER is not supported yet"),
         ("SELECT char(55296)", "55296 is half of a character, which text here cannot have"),
         ("DELETE FROM m", "only a SELECT gives rows: use execute"),
         ("SELECT -0x8000000000000000", "hex literal too big: -0x8000000000000000"),
-        ("SELECT * FROM seen", "seen is a view: queries of views are not supported yet"),
         ("SELECT * FROM search", "search is a virtual table, which only SQLite can read"),
         ("SELECT * FROM made", "a table with generated columns is not supported yet"),
         ("SELECT * FROM lost", "the database is damaged: it points to page 900, which it does not have"),

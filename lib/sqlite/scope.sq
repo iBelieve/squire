@@ -69,6 +69,8 @@ class Finding {
     var count: Int,
     /// The table of the last one.
     var source: Int,
+    /// The rowids it could be, if it is no column.
+    var rowids: List<Found>,
 }
 
 /// Add `found`, the column `name` of `source`, which is number `i`.
@@ -92,29 +94,10 @@ fn Finding.add(self, source: Named, i: Int, name: Str, found: Found) -> Nil {
 /// The column of this query's tables that `name` is, or None. `table` is the
 /// name of a table, if that was before it.
 pub fn Binder.find(self, table: Option<Str>, name: Str) -> Result<Option<Found>, Str> {
-    let finding = Finding { all: [], count: 0, source: -1 }
-    var rowids: List<Found> = []
+    let finding = Finding { all: [], count: 0, source: -1, rowids: [] }
     for (i, source) in self.sources.iter().enumerate() {
         if let Some(origins) = source.origins {
-            for (j, origin) in origins.iter().enumerate() {
-                let is_it = match table {
-                    Some(t) => !origin.merged && same_name(t, origin.table),
-                    None => true,
-                }
-                if !is_it {
-                    continue
-                }
-                if origin.rowid {
-                    if finding.count == 0 && is_rowid_name(name) {
-                        rowids.push(self.field(i, j))
-                    }
-                } else if same_name(origin.name, name) {
-                    finding.add(source, i, name, self.field(i, j))
-                    if origin.merged {
-                        break
-                    }
-                }
-            }
+            self.find_joined(source, i: i, origins: origins, table: table, name: name, finding: finding)
             continue
         }
         if let Some(t) = table {
@@ -125,11 +108,11 @@ pub fn Binder.find(self, table: Option<Str>, name: Str) -> Result<Option<Found>,
         if let Some(j) = source.table.column(name) {
             finding.add(source, i, name, self.field(i, j))
         } else if finding.count == 0 && self.with_rowid && source.table.is_rowid(name) {
-            rowids.push(self.rowid_field(i))
+            finding.rowids.push(self.rowid_field(i))
         }
     }
-    let all = if finding.count == 0 { rowids } else { finding.all }
-    let count = if finding.count == 0 { rowids.len() } else { finding.count }
+    let all = if finding.count == 0 { finding.rowids } else { finding.all }
+    let count = if finding.count == 0 { finding.rowids.len() } else { finding.count }
     if count == 0 {
         return Ok(None)
     }
@@ -145,6 +128,38 @@ pub fn Binder.find(self, table: Option<Str>, name: Str) -> Result<Option<Found>,
         return Ok(Some(all[0]))
     }
     Ok(Some(Found { bound: merged(all.iter().map(fn(f) { f.bound }).to_list()), name: None }))
+}
+
+/// Add to `finding` what a name could be in table `i`, a join in parentheses
+/// whose columns are of `origins`.
+fn Binder.find_joined(self, source: Named, i: Int, origins: List<Origin>, table: Option<Str>, name: Str, finding: Finding) -> Nil {
+    let before = finding.count + finding.rowids.len()
+    for (j, origin) in origins.iter().enumerate() {
+        let is_it = match table {
+            Some(t) => !origin.merged && same_name(t, origin.table),
+            None => true,
+        }
+        if !is_it {
+            continue
+        }
+        if origin.rowid {
+            if finding.count == 0 && is_rowid_name(name) {
+                finding.rowids.push(self.field(i, j))
+            }
+        } else if same_name(origin.name, name) {
+            finding.add(source, i, name, self.field(i, j))
+            if origin.merged {
+                break
+            }
+        }
+    }
+    // By the name of the join itself, only one of its columns is found.
+    let is_called = source.name != "" && table.map(fn(t) { same_name(t, source.name) }).unwrap_or(false)
+    if is_called && finding.count + finding.rowids.len() == before {
+        if let Some(j) = source.table.column(name) {
+            finding.add(source, i, name, self.field(i, j: j))
+        }
+    }
 }
 
 fn is_rowid_name(name: Str) -> Bool {
