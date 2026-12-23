@@ -14,18 +14,18 @@ use @/wire/Writer
 let HAS_TYPE = u32(1)
 let HAS_CALLEE_TYPE = u32(2)
 let IS_ENDLESS = u32(4)
-let HAS_LOOKS = u32(8)
-let ITEM_CHANGES = u32(16)
-let IF_HELD = u32(32)
-let SHARES = u32(64)
+let ITEM_CHANGES = u32(8)
+let IF_HELD = u32(16)
+let SHARES = u32(32)
 
 fn bit(is_set: Bool, of: U32) -> U32 { if is_set { of } else { 0 } }
 
-/// Write the note of an expression of a checked tree. Gives what the expression is, or
+/// Write the note of an expression of a checked tree, whose types it keeps as they are now
+/// that all is known (purity.sq asks for them later). Gives what the expression is, or
 /// what it is short for.
 pub fn Writer.noted(self, expr: Expr) -> ExprKind {
     let note = expr.note
-    if self.solved is None {
+    if self.checker is None {
         return expr.kind
     }
     let share = match note.share { .No => u32(0), .IfHeld => IF_HELD, .Yes => SHARES }
@@ -33,22 +33,17 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
         bit(note.ty is Some(_), HAS_TYPE)
             | bit(note.callee_type is Some(_), HAS_CALLEE_TYPE)
             | bit(note.is_endless, IS_ENDLESS)
-            | bit(note.looks is Some(_), HAS_LOOKS)
             | bit(note.item_changes, ITEM_CHANGES)
             | share,
     )
     if let Some(ty) = note.ty {
-        self.solved_type(ty)
+        note.ty = Some(self.solved_type(ty))
     }
     if let Some(ty) = note.callee_type {
-        self.solved_type(ty)
+        let _ = self.solved_type(ty)
     }
     if let Some(names) = note.looks {
-        self.count(names.len())
-        for (name, ty) in names {
-            self.text(name)
-            self.solved_type(ty)
-        }
+        note.looks = Some(names.iter().map(fn(one) { (one.0, self.solved(one.1)) }).to_list())
     }
     match (note.means, expr.kind) {
         // The loop over a Stream's own is there too (`stream_loop`).
@@ -64,7 +59,7 @@ pub fn Writer.noted_function(self, def: Function) {
         None => self.put(0),
         Some(ty) => {
             self.put(1)
-            self.solved_type(ty)
+            def.note.ty = Some(self.solved_type(ty))
         }
     }
     self.optional_text(def.builtin)
@@ -72,7 +67,7 @@ pub fn Writer.noted_function(self, def: Function) {
 
 /// What a call in a checked tree runs, and what it leaves out.
 pub fn Writer.called(self, note: Note) {
-    if self.solved is None {
+    if self.checker is None {
         return nil
     }
     match note.callee {
@@ -97,7 +92,7 @@ pub fn Writer.called(self, note: Note) {
 /// The defaults of what a call or a record in a checked tree leaves out, each with its
 /// place, and the type arguments.
 pub fn Writer.filled(self, note: Note) {
-    if self.solved is None {
+    if self.checker is None {
         return nil
     }
     let Some(filled) = note.filled else {
@@ -111,14 +106,14 @@ pub fn Writer.filled(self, note: Note) {
     }
     self.count(filled.type_args.len())
     for ty in filled.type_args {
-        self.solved_type(ty)
+        let _ = self.solved_type(ty)
     }
 }
 
 /// The `while let` that a loop over a Stream is short for, but for its body, which is
 /// the loop's.
 pub fn Writer.stream_loop(self, note: Note) {
-    if self.solved is None {
+    if self.checker is None {
         return nil
     }
     let Some(longer) = note.means else { return self.put(0) }
@@ -133,9 +128,15 @@ pub fn Writer.stream_loop(self, note: Note) {
 
 /// A type in which unknowns may be solved since, as the code runs with it: a Port, anywhere
 /// in it, is a U16.
-fn Writer.solved_type(self, ty: Ty) {
-    let Some(checker) = self.solved else { return self.known_type(ty) }
-    self.known_type(checker.known.plain(checker.unknowns.settled(ty)))
+fn Writer.solved(self, ty: Ty) -> Ty {
+    match self.checker { Some(checker) => checker.known.plain(checker.unknowns.settled(ty)), None => ty }
+}
+
+/// Write what `solved` gives, and give it.
+fn Writer.solved_type(self, ty: Ty) -> Ty {
+    let known = self.solved(ty)
+    self.known_type(known)
+    known
 }
 
 fn Writer.known_type(self, ty: Ty) {

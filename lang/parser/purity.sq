@@ -1,0 +1,375 @@
+// Which functions are pure, worked out from what they do.
+//
+// A pure function changes nothing that was there before it was called, does not
+// print, wait or call another component, and calls nothing that does. It may read
+// anything (a class's `var` field, a global `var`), may fail, and may change what it
+// made itself: a function that builds a string with a `StrBuilder`, or fills a `Map`,
+// is pure. Nobody writes any of this down; what needs a pure expression asks
+// (`Purity.must_be_pure`), and the REPL shows it after a function's type.
+//
+// One bit for each function would not do. `StrBuilder.push` changes the builder it is
+// given, so whether its caller is pure depends on where that builder came from. So
+// each function gets a `Summary`: what it does outside, which of its arguments it
+// changes, keeps or calls, and what its result shares with them. A call applies the
+// callee's summary to what the arguments are (does.sq).
+//
+// It runs only when asked, over the functions the question reaches, on code that has
+// checked, with the types that the checker noted and that are solved by then.
+use @/checker/Checker
+use @/does/Walk
+use @/known/{Known, TypeInfo}
+use @/lexer/Pos
+use @/own/collection
+use @/scope/own_name
+use @/tree/{Expr, Function}
+use @/types/Ty
+
+/// Why something is not pure: where, the functions it calls to get there, and what the
+/// last of them does.
+pub record Why { at: Pos, calls: List<Str>, does: Str }
+
+pub fn Why.new(at: Pos, does: Str) -> Why { Why { at, calls: [], does } }
+
+/// Why a call of `name` at `at` does what this says `name` does.
+pub fn Why.through(self, at: Pos, name: Str) -> Why {
+    // A long way there is shown by its two ends.
+    let rest = if self.calls.len() < 3 { self.calls } else { [self.calls[0], self.calls[self.calls.len() - 1]] }
+    Why { at, calls: [own_name(name)] + rest, does: self.does }
+}
+
+/// `prints`, or `calls save, which calls log, which prints`.
+pub fn Why.text(self) -> Str { self.calls.iter().map(fn(name) { "calls {name}, which " }).to_list().join("") + self.does }
+
+/// What is known of a function.
+pub enum Pure {
+    Yes,
+    /// It is if the functions and Iters it is passed are, and the `drop` of what it is
+    /// given for good.
+    IfPassed,
+    /// It is not, and why: what comes after "it".
+    No(Str),
+}
+
+/// Something of a function that its callers can see.
+pub enum Seen {
+    /// What the argument is.
+    Param(Int),
+    /// Anything in it.
+    Within(Int),
+    /// Something that was there already.
+    Outside,
+    /// The global function of this name.
+    Function(Str),
+    /// A closure that is not pure, or changes what only it can reach.
+    Closure(Str),
+    /// Something the call made.
+    New,
+}
+
+/// What a call of a function does, to its caller. It only grows, and keeps the first
+/// reason found for each thing.
+pub class Summary {
+    /// What it does outside its arguments, if anything.
+    var does: Option<Why>,
+    /// The arguments it changes, or changes something in.
+    var changes: Map<Seen, Why>,
+    /// The functions it was passed that it calls.
+    var calls: Map<Seen, Why>,
+    /// The Iters it was passed that it asks for items, which runs their code.
+    var pulls: Map<Seen, Why>,
+    /// Whether it ends something of a type parameter's type, which can have a `drop`.
+    /// Not its callers' concern: what made or took that counted its `drop`.
+    var ends_any: Bool,
+    /// What its result may be.
+    var result: Set<Seen>,
+    /// What the things it makes may hold, and may have as a part.
+    var new_holds: Set<Seen>,
+    var new_parts: Set<Seen>,
+    /// What it puts in its arguments: into which, whether as a part, and what.
+    var puts: Set<(Seen, Bool, Seen)>,
+}
+
+pub fn Summary.new() -> Summary {
+    Summary { does: None, changes: Map(), calls: Map(), pulls: Map(), ends_any: false, result: Set(), new_holds: Set(), new_parts: Set(), puts: Set() }
+}
+
+/// The reasons in `known`, and those in `more` for what it has none for.
+fn with_more(known: Map<Seen, Why>, more: Map<Seen, Why>) -> Map<Seen, Why> {
+    var all = known.copy()
+    for (seen, why) in more.iter() {
+        if !known.contains_key(seen) {
+            all.insert(seen, why)
+        }
+    }
+    all
+}
+
+/// How much it says.
+fn Summary.size(self) -> Int {
+    let reasons = self.changes.len() + self.calls.len() + self.pulls.len()
+    let values = self.result.len() + self.new_holds.len() + self.new_parts.len() + self.puts.len()
+    reasons + values + if self.does is Some(_) { 1 } else { 0 } + if self.ends_any { 1 } else { 0 }
+}
+
+/// Add what `other` says that this does not, and tell whether there was any.
+fn Summary.add(self, other: Summary) -> Bool {
+    let before = self.size()
+    if self.does is None {
+        self.does = other.does
+    }
+    self.changes = with_more(known: self.changes, more: other.changes)
+    self.calls = with_more(known: self.calls, more: other.calls)
+    self.pulls = with_more(known: self.pulls, more: other.pulls)
+    self.ends_any = self.ends_any || other.ends_any
+    self.result = self.result.union(other.result)
+    self.new_holds = self.new_holds.union(other.new_holds)
+    self.new_parts = self.new_parts.union(other.new_parts)
+    self.puts = self.puts.union(other.puts)
+    self.size() > before
+}
+
+/// The first of `reasons`: those for an argument come before those for what is in one.
+fn first_of(reasons: Map<Seen, Why>) -> Option<Why> {
+    match in_order(reasons).first() { Some((_, why)) => Some(why), None => None }
+}
+
+/// They, by the arguments they are about.
+pub fn in_order(reasons: Map<Seen, Why>) -> List<(Seen, Why)> {
+    reasons.iter().to_list().sort_by(fn(one) { match one.0 { .Param(i) => (0, i), .Within(i) => (1, i), _ => (2, 0) } })
+}
+
+/// Why code that runs it does more than work out a value, if it does.
+pub fn Summary.why_not(self) -> Option<Why> {
+    match self.does { Some(why) => Some(why), None => first_of(self.changes) }
+}
+
+/// Why code that runs it, whatever it is passed, may do more.
+pub fn Summary.why_ever(self) -> Option<Why> {
+    match self.why_not() {
+        Some(why) => Some(why),
+        None => match first_of(self.calls) { Some(why) => Some(why), None => first_of(self.pulls) },
+    }
+}
+
+/// What a type can hold, itself included.
+pub record Holds {
+    /// Nothing in it ever changes, and there are no functions in it.
+    is_fixed: Bool,
+    /// It can hold a function, and that anything.
+    has_functions: Bool,
+    /// It can hold a type parameter's type.
+    has_any: Bool,
+    /// The types, as text.
+    types: Set<Str>,
+    /// The resources in it.
+    resources: List<Str>,
+}
+
+/// How many types a type can hold before it counts as holding anything.
+let MANY_TYPES = 300
+
+/// What values of `ty` can hold.
+fn Known.held_in(self, ty: Ty) -> Holds {
+    var is_fixed = true
+    var has_functions = false
+    var has_any = false
+    var types: Set<Str> = Set()
+    var resources: Set<Str> = Set()
+    var next = [ty]
+    while next.len() > 0 {
+        let one = next.pop()
+        let text = one.shown()
+        if types.contains(text) {
+            continue
+        }
+        types.insert(text)
+        match one {
+            .Bytes => {
+                is_fixed = false
+            }
+            .Param(_) => {
+                is_fixed = false
+                has_functions = true
+                has_any = true
+            }
+            .List(item) => {
+                is_fixed = false
+                next.push(item)
+            }
+            .Iter { .. } | .Fn { .. } | .Writer | .Var(_) => {
+                is_fixed = false
+                has_functions = true
+            }
+            .Tuple(parts) => {
+                next = next + parts
+            }
+            .Named { name, args } => match self.types.get(name) {
+                Some(info) => {
+                    if info.is_resource || info.vars.len() > 0 {
+                        is_fixed = false
+                    }
+                    if info.is_resource {
+                        resources.insert(name)
+                    }
+                    next = next + info.body.types().iter().map(fn(held) { held.with_params(args) }).to_list()
+                }
+                None => {
+                    is_fixed = false
+                    has_functions = true
+                }
+            },
+            _ => {}
+        }
+        if types.len() > MANY_TYPES {
+            is_fixed = false
+            has_functions = true
+            break
+        }
+    }
+    Holds { is_fixed, has_functions, has_any, types, resources: resources.iter().to_list().sort() }
+}
+
+/// Answers which functions and expressions are pure, in code that has checked. It keeps
+/// what it works out, so one is for all that is asked until the checker checks another
+/// input.
+pub class Purity {
+    checker: Checker,
+    /// What types can hold, by their texts.
+    var held: Map<Str, Holds>,
+    /// What is known so far.
+    var summaries: Map<Str, Summary>,
+    /// Who asked for each one, to look again when it grows.
+    var users: Map<Str, Set<Str>>,
+    /// The functions to look at, the last one first.
+    var next: List<Str>,
+    /// Those whose code, by what is known of the ones it calls, says no more.
+    var done: Set<Str>,
+}
+
+pub fn Purity.new(checker: Checker) -> Purity { Purity { checker, held: Map(), summaries: Map(), users: Map(), next: [], done: Set() } }
+
+pub fn Purity.holds(self, ty: Ty) -> Holds {
+    let text = ty.shown()
+    if let Some(known) = self.held.get(text) {
+        return known
+    }
+    let holds = self.checker.known.held_in(ty)
+    self.held.insert(text, holds)
+    holds
+}
+
+/// Whether the field `field` of a record, class or resource is part of it: a list,
+/// Bytes, a Map or a Set, which has no other owner.
+pub fn Purity.is_part(self, ty: Str, field: Str) -> Bool {
+    match self.checker.known.types.get(ty) {
+        Some(TypeInfo { body: .Record(fields), .. }) => fields.iter().any(fn(one) { one.0 == field && collection(one.1) is Some(_) }),
+        _ => false,
+    }
+}
+
+/// Whether the field in the place `i` of the record `ty` is part of it.
+pub fn Purity.has_part(self, ty: Str, i: Int) -> Bool {
+    match self.checker.known.types.get(ty) { Some(TypeInfo { body: .Record(fields), .. }) => self.is_part(ty, field: fields[i].0), _ => false }
+}
+
+/// Every type's method `method` that a trait gives it, by global name.
+pub fn Purity.of_traits(self, method: Str) -> List<Str> {
+    self.checker.known.owners.keys().filter(fn(name) { name.ends_with(".{method}") }).to_list().sort()
+}
+
+/// What the global function `name` does.
+fn Purity.settled(self, name: Str) -> Summary {
+    let summary = self.ask(name, None)
+    self.settle()
+    summary
+}
+
+/// Whether the global function `name` is pure.
+pub fn Purity.function(self, name: Str) -> Pure {
+    let summary = self.settled(name)
+    if let Some(why) = summary.why_not() {
+        return .No(why.text())
+    }
+    if summary.calls.len() == 0 && summary.pulls.len() == 0 && !summary.ends_any { .Yes } else { .IfPassed }
+}
+
+/// Whether the global function `name` does nothing outside its arguments, which it can
+/// change, and calls no function they hold.
+pub fn Purity.stays_inside(self, name: Str) -> Bool {
+    let summary = self.settled(name)
+    summary.does is None && summary.calls.len() == 0
+}
+
+/// Whether the method `name` can change its object, or something in it.
+pub fn Purity.changes_self(self, name: Str) -> Bool {
+    let changes = self.settled(name).changes
+    changes.contains_key(.Param(0)) || changes.contains_key(.Within(0))
+}
+
+/// Why `expr` is not pure, if it is not. `names` are the names it can use besides the
+/// globals, with their types: a function's parameters, say. A call of a function in one
+/// of them is refused, as nothing says that one is pure.
+///
+/// The reason reads after "it": `calls save, which prints`.
+pub fn Purity.why_not(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> {
+    // First which functions it needs to know of, then with what they do.
+    while true {
+        let found = Walk.new(self, None, names.iter().map(fn(one) { one.1 }).to_list()).of_expr(names, expr)
+        if self.next.len() == 0 {
+            return found
+        }
+        self.settle()
+    }
+}
+
+/// Look at the functions asked about: at each after those that it calls, and again if one
+/// of them turns out to do more, as those that call each other can.
+fn Purity.settle(self) {
+    while self.next.len() > 0 {
+        let name = self.next.pop()
+        let others = self.next.len()
+        let found = self.look(name)
+        if self.next.len() > others {
+            // It calls some that were not looked at yet.
+            self.next.insert(others, name)
+            continue
+        }
+        self.done.insert(name)
+        if self.summaries[name].add(found) {
+            for user in self.users.get(name).unwrap_or(Set()).iter().to_list().sort() {
+                if self.done.remove(user) {
+                    self.next.push(user)
+                }
+            }
+        }
+    }
+}
+
+/// What the function `name` does, by what is known so far.
+fn Purity.look(self, name: Str) -> Summary {
+    let Some(def) = self.checker.known.code_of(name) else {
+        let summary = Summary.new()
+        summary.does = Some(Why.new(Pos { line: 1, col: 1 }, "has no code to look at"))
+        return summary
+    }
+    Walk.new(self, Some(name), def.taken()).of_function(def)
+}
+
+/// The types of the parameters of a checked function.
+pub fn Function.taken(self) -> List<Ty> {
+    match self.note.ty { Some(.Fn { params, .. }) => params, _ => self.params.iter().map(fn(_) { Ty.Var(0) }).to_list() }
+}
+
+/// The summary of `name`, for the code of `user`.
+pub fn Purity.ask(self, name: Str, user: Option<Str>) -> Summary {
+    if let Some(of) = user {
+        self.users.insert(name, self.users.get(name).unwrap_or(Set()).union(Set.from([of].iter())))
+    }
+    if let Some(known) = self.summaries.get(name) {
+        return known
+    }
+    let summary = Summary.new()
+    self.summaries.insert(name, summary)
+    self.next.push(name)
+    summary
+}

@@ -1,8 +1,9 @@
 // What a program defines, as the checker knows it: its globals, its types, its
 // traits, and which types have them. It lasts from one input of a REPL session
 // to the next.
-use @/tree/{Claim, Expr, FieldValue}
+use @/tree/{Claim, Expr, FieldValue, Function, Stmt}
 use @/types/{Scheme, Ty}
+use @/scope/method_parts
 
 /// How a name was defined.
 pub enum Kind {
@@ -199,15 +200,67 @@ pub class Known {
     /// The trait each impl's method comes from, by the method's name:
     /// `Point.show` is `Show`'s.
     var owners: Map<Str, Str>,
+    /// The code of the functions and the methods, by global name, and that of traits'
+    /// default methods, by trait and method: `Show.show`.
+    var code: Map<Str, Function>,
+    var defaults: Map<Str, Function>,
 }
 
-pub fn Known.new() -> Known { Known { globals: Map(), types: Map(), hold_resources: Map(), hold_lists: Map(), traits: Map(), impls: Map(), owners: Map() } }
+pub fn Known.new() -> Known { Known { globals: Map(), types: Map(), hold_resources: Map(), hold_lists: Map(), traits: Map(), impls: Map(), owners: Map(), code: Map(), defaults: Map() } }
 
 /// The type `name` is `info` now.
 pub fn Known.define_type(self, name: Str, info: TypeInfo) {
     self.types.insert(name, info)
     self.hold_resources.clear()
     self.hold_lists.clear()
+}
+
+/// Add the code of the functions that `program` defines.
+pub fn Known.add_code(self, program: List<Stmt>) {
+    // Traits first: an impl can come before its trait.
+    for stmt in program {
+        if let .Trait(def) = stmt.kind {
+            for name in self.defaults.keys().to_list() {
+                if name.starts_with("{def.name.means}.") {
+                    let _ = self.defaults.remove(name)
+                }
+            }
+            for method in def.methods {
+                if method.has_body {
+                    self.defaults.insert(method.def.title(), method.def)
+                }
+            }
+        }
+    }
+    for stmt in program {
+        match stmt.kind {
+            .Fn(def) => self.code.insert(def.title(), def),
+            .Impl(def) => {
+                // Those it leaves to the trait may have had code of their own.
+                for name in self.defaults.keys().to_list() {
+                    if let Some((of, method)) = method_parts(name) {
+                        if of == def.trait_name.means {
+                            let _ = self.code.remove("{def.target.means}.{method}")
+                        }
+                    }
+                }
+                for method in def.methods {
+                    self.code.insert(method.title(), method)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The code of the global function `name`: its own, or the default that its type's impl of
+/// a trait left it.
+pub fn Known.code_of(self, name: Str) -> Option<Function> {
+    if let Some(code) = self.code.get(name) {
+        return Some(code)
+    }
+    let (_, method) = method_parts(name)?
+    self.defaults.get("{self.owners.get(name)?}.{method}")
 }
 
 test "what a type holds" {

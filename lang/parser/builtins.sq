@@ -121,6 +121,26 @@ pub fn Builtin.arity_as_value(self) -> Option<Int> {
     }
 }
 
+/// What a call of a built-in function does, besides giving a result or failing.
+pub enum Does {
+    Nothing,
+    /// It changes its first argument, and puts the others in it.
+    Changes,
+    /// It calls the functions in its first argument.
+    Runs,
+    /// More: it prints, or lets other code run.
+    More,
+}
+
+pub fn Builtin.does(self) -> Does {
+    match self.name {
+        "push" | "insert" | "push_str" | "push_bytes" | "pop" | "set_be" | "set_le" | "set_bytes" => .Changes,
+        "at_once" => .Runs,
+        "print" | "yield_now" | "__written" | "__stop" => .More,
+        _ => .Nothing,
+    }
+}
+
 /// Whether only the prelude calls it.
 pub fn Builtin.is_internal(self) -> Bool { self.name.starts_with("__") }
 

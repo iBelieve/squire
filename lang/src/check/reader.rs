@@ -12,10 +12,9 @@ use std::rc::Rc;
 const HAS_TYPE: u32 = 1;
 const HAS_CALLEE_TYPE: u32 = 2;
 const IS_ENDLESS: u32 = 4;
-const HAS_LOOKS: u32 = 8;
-const ITEM_CHANGES: u32 = 16;
-const IF_HELD: u32 = 32;
-const SHARES: u32 = 64;
+const ITEM_CHANGES: u32 = 8;
+const IF_HELD: u32 = 16;
+const SHARES: u32 = 32;
 
 /// What an input defines.
 pub struct Defined {
@@ -100,7 +99,6 @@ impl Reader<'_> {
             callee: (has & HAS_CALLEE_TYPE != 0).then(|| self.known_type()),
             target: None,
             endless: has & IS_ENDLESS != 0,
-            looks: (has & HAS_LOOKS != 0).then(|| self.list(|p| (p.text(), p.known_type()))),
             share: match has {
                 _ if has & IF_HELD != 0 => Share::IfHeld,
                 _ if has & SHARES != 0 => Share::Yes,

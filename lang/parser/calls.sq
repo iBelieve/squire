@@ -19,7 +19,7 @@ let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert",
 let COLLECTION_OWN = ["Map.at", "Map.entry_of", "Map.place", "Map.rebuild"]
 
 /// What the code made for a world's imports calls: `__host(import, owns, args...)`.
-let HOST = "__host"
+pub let HOST = "__host"
 
 /// A function that code calls: its name, its type here, its parameters, and which of those take what they are
 /// given for good.

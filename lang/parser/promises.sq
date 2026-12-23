@@ -1,0 +1,248 @@
+// The checks that need to know which functions are pure (purity.sq): that a contract
+// only looks at values, and a class's `eq` too, and which methods can change an object
+// that has `invariant`s. They come last, once an input is right in every other way and
+// the types in its notes are solved.
+use @/known/{Known, TypeInfo}
+use @/lexer/Pos
+use @/package/Problem
+use @/purity/{Purity, Why}
+use @/scope/method_parts
+use @/tree/{Claim, Expr, Function, Stmt}
+use @/types/Ty
+use @/walk/{any_in, any_node, yields}
+
+/// An expression of a contract, with what to call it in an error.
+record Look { of: Str, expr: Expr }
+
+/// The conditions and the `old(...)`s of the contracts in `body`.
+fn looks_in(body: List<Stmt>) -> List<Look> {
+    var looks: List<Look> = []
+    let _ = any_node(body, into_functions: true, fn(node) {
+        match node {
+            .Stmt(Stmt { kind: .Contract(claim), .. }) => {
+                let of = claim.title.split(" ")[0]
+                looks.push(Look { of: "that of {of}", expr: claim.condition })
+            }
+            // No name in the source is like it.
+            .Stmt(Stmt { kind: .Let { name, value, .. }, .. }) if name.means.contains("(") => looks.push(Look { of: name.means, expr: value }),
+            _ => {}
+        }
+        false
+    })
+    looks
+}
+
+/// The functions that `program` defines, with those of its impls.
+fn functions_of(program: List<Stmt>) -> List<Function> {
+    var all: List<Function> = []
+    for stmt in program {
+        match stmt.kind {
+            .Fn(def) => all.push(def),
+            .Impl(def) => {
+                all = all + def.methods
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The contracts that `program` has.
+fn looks_of(program: List<Stmt>) -> List<Look> {
+    var looks = looks_in(program)
+    for stmt in program {
+        match stmt.kind {
+            .Impl(def) => for method in def.methods {
+                looks = looks + looks_in(method.body)
+            },
+            .Trait(def) => for method in def.methods {
+                looks = looks + looks_in(method.def.body)
+            },
+            _ => {}
+        }
+    }
+    looks
+}
+
+/// Those of the functions defined so far, in the order of their names.
+fn Known.looks(self) -> List<Look> {
+    var looks: List<Look> = []
+    for name in self.code.keys().to_list().sort() {
+        looks = looks + looks_in(self.code[name].body)
+    }
+    for name in self.defaults.keys().to_list().sort() {
+        looks = looks + looks_in(self.defaults[name].body)
+    }
+    looks
+}
+
+fn wrong(at: Pos, message: Str) -> Problem { Problem { at, message, is_syntax: false } }
+
+/// Where `program` ends, for what is wrong with code from before it.
+fn end_of(program: List<Stmt>, otherwise: Pos) -> Pos { match program.last() { Some(stmt) => stmt.at, None => otherwise } }
+
+/// Add the code of `program`, which has checked, and check that what others may rely on
+/// is so. Gives the methods in it that can change an object that has `invariant`s: they
+/// check those when they return.
+pub fn Purity.keepers(self, program: List<Stmt>) -> Result<List<Str>, Problem> {
+    let known = self.checker.known
+    // Its functions can change what those from before do.
+    let changes = known.is_changed_by(program)
+    known.add_code(program)
+    self.contracts_are_pure(program, changes)?
+    self.eqs_are_pure(program)?
+    for stmt in program {
+        if let .Type(def) = stmt.kind {
+            known.rules_stay_true(known.types[def.name.means])?
+        }
+    }
+    var keepers: List<Str> = []
+    for def in functions_of(program) {
+        if self.is_keeper(def) {
+            self.checks_at_once(def)?
+            keepers.push(def.title())
+        }
+    }
+    Ok(keepers)
+}
+
+/// Whether adding `program` can change what the functions here do: it defines one of
+/// them again, or gives a type a trait's methods.
+fn Known.is_changed_by(self, program: List<Stmt>) -> Bool {
+    program.iter().any(fn(stmt) { match stmt.kind { .Fn(def) => self.code.contains_key(def.title()), .Impl(_) => true, _ => false } })
+}
+
+/// Fail if a contract in `program` is not pure, or, if `with_known`, one from before is
+/// not any more.
+fn Purity.contracts_are_pure(self, program: List<Stmt>, with_known: Bool) -> Result<Nil, Problem> {
+    for look in looks_of(program) {
+        if let Some(why) = self.why_not_look(look) {
+            return Err(wrong(why.at, "a contract only looks at values, but {look.of} {why.text()}"))
+        }
+    }
+    if !with_known {
+        return Ok(nil)
+    }
+    for look in self.checker.known.looks() {
+        if let Some(why) = self.why_not_look(look) {
+            return Err(wrong(end_of(program, why.at), "a contract only looks at values, but {look.of} {why.text()}"))
+        }
+    }
+    Ok(nil)
+}
+
+fn Purity.why_not_look(self, look: Look) -> Option<Why> { self.why_not(look.expr.note.looks?, look.expr) }
+
+/// Fail if a class's `eq` is not pure, or one from before is not any more, now that
+/// `program` is defined: `==` looks at its values, however often it calls `eq` for that.
+fn Purity.eqs_are_pure(self, program: List<Stmt>) -> Result<Nil, Problem> {
+    let classes = self.checker.known.impls.keys().filter(fn(of) { of.0 == "Eq" }).map(fn(of) { of.1 }).to_list().sort()
+    for name in classes {
+        let does = match self.function("{name}.eq") {
+            .Yes => continue,
+            .IfPassed => "calls a function that a value holds",
+            .No(why) => why,
+        }
+        // The code of one from before is not this input's.
+        var at = end_of(program, Pos { line: 1, col: 1 })
+        for stmt in program {
+            if let .Impl(def) = stmt.kind {
+                if def.trait_name.means == "Eq" && def.target.means == name {
+                    at = def.methods[0].at
+                }
+            }
+        }
+        return Err(wrong(at, "{name}.eq says whether two values are equal, so it can only look at them, but it {does}"))
+    }
+    Ok(nil)
+}
+
+/// Whether the function can change an object that has `invariant`s, and that is there
+/// afterwards.
+fn Purity.is_keeper(self, def: Function) -> Bool {
+    let Some((of, _)) = method_parts(def.title()) else { return false }
+    let Some(TypeInfo { is_class: true, rules, .. }) = self.checker.known.types.get(of) else { return false }
+    let Some(first) = def.params.first() else { return false }
+    // One that takes a resource for good leaves none to check.
+    let is_taken = first.owned && self.checker.is_affine(def.taken()[0])
+    rules.len() > 0 && first.name == "self" && !is_taken && self.changes_self(def.title())
+}
+
+/// Fail if the method, which has to check an object's `invariant`s when it returns, goes
+/// on after that.
+fn Purity.checks_at_once(self, def: Function) -> Result<Nil, Problem> {
+    let Some(.Fn { ret, .. }) = def.note.ty else { return Ok(nil) }
+    let later = match ret {
+        .Iter { .. } => "makes an Iter",
+        .Named { name: "Stream", .. } if yields(def.body) => "writes a Stream",
+        _ => return Ok(nil),
+    }
+    Err(wrong(def.at, "{def.title()} {later}, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"))
+}
+
+/// Fail if a rule of a type reads an object in it: that can change without its rules being
+/// checked.
+fn Known.rules_stay_true(self, info: TypeInfo) -> Result<Nil, Problem> {
+    let .Record(fields) = info.body else { return Ok(nil) }
+    var changing: List<(Str, Str)> = []
+    for (name, ty) in fields {
+        if let Some(found) = self.changing_in(ty) {
+            changing.push((name, found))
+        }
+    }
+    for rule in info.rules {
+        if let Some((field, class_name)) = read_in(rule, changing) {
+            return Err(wrong(rule.condition.at, "{rule.title} cannot be kept: {field} holds an object ({class_name}) that can change with nothing to check this"))
+        }
+    }
+    Ok(nil)
+}
+
+/// The first of the fields `changing` that the rule reads.
+fn read_in(rule: Claim, changing: List<(Str, Str)>) -> Option<(Str, Str)> {
+    var read: Option<(Str, Str)> = None
+    // The whole of self is all of its fields, but for where it is only what one field is of.
+    var whole = 0
+    let _ = any_in(rule.condition, into_functions: true, fn(node) {
+        match node {
+            .Expr(Expr { kind: .Field { base, name }, .. }) if base.is_self() => {
+                whole -= 1
+                if read is None {
+                    read = changing.iter().find(fn(one) { one.0 == name })
+                }
+            }
+            .Expr(expr) if expr.is_self() => {
+                whole += 1
+            }
+            _ => {}
+        }
+        false
+    })
+    if read is None && whole > 0 { changing.first() } else { read }
+}
+
+/// Whether it is the object that the method it is in is called on.
+fn Expr.is_self(self) -> Bool { match self.kind { .Var(name) => name.means == "self", _ => false } }
+
+/// A class with a field that can change that values of `ty` are, or hold.
+fn Known.changing_in(self, ty: Ty) -> Option<Str> {
+    var seen: Set<Str> = Set()
+    var next = [ty]
+    while next.len() > 0 {
+        let parts = match next.pop() {
+            .List(item) => [item],
+            .Tuple(parts) => parts,
+            .Named { name, args } if !seen.contains(Ty.Named { name, args }.shown()) => {
+                seen.insert(Ty.Named { name, args }.shown())
+                match self.types.get(name) {
+                    Some(info) if info.is_class && info.vars.len() > 0 => return Some(name),
+                    Some(info) => args + info.body.types(),
+                    None => [],
+                }
+            }
+            _ => [],
+        }
+        next = next + parts.reverse()
+    }
+    None
+}

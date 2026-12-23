@@ -38,7 +38,7 @@ pub fn Checker.fork(self) -> Checker {
 }
 
 fn Known.copy(self) -> Known {
-    Known { globals: self.globals.copy(), types: self.types.copy(), hold_resources: Map(), hold_lists: Map(), traits: self.traits.copy(), impls: self.impls.copy(), owners: self.owners.copy() }
+    Known { globals: self.globals.copy(), types: self.types.copy(), hold_resources: Map(), hold_lists: Map(), traits: self.traits.copy(), impls: self.impls.copy(), owners: self.owners.copy(), code: self.code.copy(), defaults: self.defaults.copy() }
 }
 
 pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
