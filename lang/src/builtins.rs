@@ -91,6 +91,13 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// Whether nothing else can be called `name`: it is a built-in's, and not a
+/// method that only a `U8x16` or a `Mask16` has (`only_on` in
+/// `lang/parser/builtins.sq`).
+pub fn is_taken(name: &str) -> bool {
+    find(name).is_some() && !["equals", "less_than", "any_set", "before_first"].contains(&name)
+}
+
 /// Whether the built-in `name` is one only the prelude calls.
 pub fn is_internal(name: &str) -> bool {
     name.starts_with("__")

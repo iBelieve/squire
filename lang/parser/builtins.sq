@@ -126,6 +126,15 @@ pub fn Builtin.arity_as_value(self) -> Option<Int> {
     }
 }
 
+/// The type that it is a method of, where that is only sixteen bytes or a mask of them: anything else can have
+/// a method of its name, and be called that.
+pub fn Builtin.only_on(self) -> Option<Str> {
+    match self.rule {
+        .Fixed { takes, .. } if self.is_method && takes[0].1 is .U8x16 | .Mask16 => takes[0].1.key(),
+        _ => None,
+    }
+}
+
 /// Whether only the prelude calls it.
 pub fn Builtin.is_internal(self) -> Bool { self.name.starts_with("__") }
 
