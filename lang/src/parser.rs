@@ -184,19 +184,23 @@ impl<'a> Reader<'a> {
                 }),
             },
             private: self.list(|p| (p.text(), p.count())),
-            fakes: self.list(|p| Faked {
-                name: p.text(),
-                pos: p.pos(),
-                fns: p.list(|p| {
-                    let pos = p.pos();
-                    (p.text(), pos)
-                }),
-                types: p.list(|p| FakedType {
-                    name: p.text(),
-                    pos: p.pos(),
-                    is_resource: p.flag(),
-                }),
-                says_available: p.flag(),
+            fakes: self.list(|p| {
+                let (name, pos) = (p.text(), p.pos());
+                Faked {
+                    name,
+                    pos,
+                    lines: pos.line..=p.number(),
+                    fns: p.list(|p| {
+                        let pos = p.pos();
+                        (p.text(), pos)
+                    }),
+                    types: p.list(|p| FakedType {
+                        name: p.text(),
+                        pos: p.pos(),
+                        is_resource: p.flag(),
+                    }),
+                    says_available: p.flag(),
+                }
             }),
             has_fakes: self.flag(),
         }

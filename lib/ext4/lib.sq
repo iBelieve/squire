@@ -24,8 +24,11 @@
 // (superblock.sq). On disks with checksums, it checks those of all it reads,
 // but files' contents, which have none (checksum.sq). What is on a disk is
 // not trusted: a damaged one gives errors, and never stops the program.
+//
+// A program's own tests can have a small disk in memory: `formatted(.Plain)`.
 pub use disk/Disk
 pub use @/volume/{Volume, MAX_READ}
 pub use @/inode/{Inode, Kind}
 pub use @/directory/Entry
 pub use @/attributes/Attribute
+pub use @/memory/{Format, Memory, formatted}

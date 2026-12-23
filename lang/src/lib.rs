@@ -45,8 +45,12 @@
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
 //!
+//! The checker also works out which functions are pure, when something asks,
+//! as the REPL does to show it with a function's type ([`purity`]).
+//!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
-//! `squire test` runs both ways and builds leave out: see [`testing`].
+//! `squire test` runs both ways and builds leave out: see [`testing`]. It
+//! also says which code they leave too risky: see [`risk`].
 //!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:
@@ -69,6 +73,8 @@ pub mod lexer;
 pub mod module;
 pub mod package;
 pub mod parser;
+pub mod purity;
+pub mod risk;
 pub mod session;
 pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.

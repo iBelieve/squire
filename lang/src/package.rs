@@ -68,7 +68,7 @@ use crate::lexer::Pos;
 use crate::module::{Header, Package};
 use crate::parser::{Asks, Outline, ProgramKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -291,6 +291,8 @@ pub struct Faked {
     /// The interface, as the program calls it.
     pub name: Rc<str>,
     pub pos: Pos,
+    /// All of it.
+    pub lines: RangeInclusive<u32>,
     /// Its functions (`Egress.connect`), and where they are.
     pub fns: Vec<(Rc<str>, Pos)>,
     /// The types it defines, but for those of its own, which have the names
@@ -1226,10 +1228,16 @@ mod tests {
         );
         // Its own type is no interface, though another file's code may use one
         // with that name.
-        let clock = "record Clock { n: Int }\npub fn go() { if available Clock { print(1) } }\npub fn tick() requires Clock { print(1) }\n";
-        let refused = errors(&[("p/main.sq", "use @/a/go\ngo()\n"), ("p/a.sq", clock)]);
-        assert!(refused[0].contains("a/Clock is not one"), "{refused:?}");
-        assert!(refused[1].contains("a/Clock is not one"), "{refused:?}");
+        for uses in [
+            "pub fn go() { if available Clock { print(1) } }",
+            "pub fn go() requires Clock { print(1) }",
+        ] {
+            let found = one(
+                "use @/a/go\ngo()",
+                &format!("record Clock {{ n: Int }}\n{uses}\n"),
+            );
+            assert!(found.contains("a/Clock is not one"), "{found}");
+        }
         // A private method.
         let point = "pub record P { x: Int }\npub fn P.of(x: Int) -> P { P { x: x } }\nfn P.sq(self) -> Int { self.x * self.x }\npub fn P.norm(self) -> Int { self.sq() }\nfn P.zero() -> P { P { x: 0 } }\n";
         assert_eq!(

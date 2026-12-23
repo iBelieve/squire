@@ -1207,50 +1207,57 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
         self.at += 1
     }
     self.expect(.LBrace)?
-    var defaults: List<FieldValue> = []
-    var places: List<Place> = []
-    let body: TypeBody = if keyword == .Enum {
-        .Enum(self.cases(name)?)
-    } else {
-        var fields: List<FieldDef> = []
-        let outer = self.open()?
-        while !self.at_close(.RBrace) {
-            if keyword == .Record && self.is(.Var) {
-                return Err(self.error("a record's fields do not change: make {name} a class to give it var fields"))
-            }
-            // A class's fields can be `var`, or say `let` to be plain.
-            let mutable = keyword != .Record && self.eat(.Var)
-            if keyword != .Record && !mutable {
-                let _ = self.eat(.Let)
-            }
-            let field = self.field_name(name, fields, shared: keyword == .Record)?
-            let ty = self.ty()?
-            if ordered {
-                places.push(self.place(field, ty, places)?)
-            } else if self.is_word("at") {
-                return Err(self.wrong("say the order of the numbers' bytes, for its fields to have places: record {name} le {{ ... }}, or be"))
-            }
-            fields.push(FieldDef { name: field, ty, mutable })
-            if self.eat(.Assign) {
-                defaults.push(FieldValue { name: field, value: self.expr()? })
-            }
-            self.separator(.RBrace)?
-        }
-        self.close(outer)
-        if ordered && fields.len() == 0 {
-            return Err(self.wrong("{name} has no fields, so it has no byte layout"))
-        }
-        match keyword {
-            .Class => .Class(fields),
-            .Resource => .Resource(fields),
-            _ => .Record(fields),
-        }
+    if keyword == .Enum {
+        let body = TypeBody.Enum(self.cases(name)?)
+        return Ok(TypeDef { name: Name.of(name), generics, body, defaults: [], at, start, end: self.end() })
+    }
+    let (fields, places, defaults) = self.fields(name, keyword, ordered)?
+    let body: TypeBody = match keyword {
+        .Class => .Class(fields),
+        .Resource => .Resource(fields),
+        _ => .Record(fields),
     }
     let def = TypeDef { name: Name.of(name), generics, body, defaults, at, start, end: self.end() }
     if ordered {
         self.layout(def, places, big_endian)?
     }
     Ok(def)
+}
+
+/// The fields of the type `name`, after its `{`, and their places if it is
+/// `ordered`, and their defaults.
+fn Parser.fields(self, name: Str, keyword: Tok, ordered: Bool) -> Result<(List<FieldDef>, List<Place>, List<FieldValue>), SyntaxError> {
+    var defaults: List<FieldValue> = []
+    var fields: List<FieldDef> = []
+    var places: List<Place> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        if keyword == .Record && self.is(.Var) {
+            return Err(self.error("a record's fields do not change: make {name} a class to give it var fields"))
+        }
+        // A class's fields can be `var`, or say `let` to be plain.
+        let mutable = keyword != .Record && self.eat(.Var)
+        if keyword != .Record && !mutable {
+            let _ = self.eat(.Let)
+        }
+        let field = self.field_name(name, fields, shared: keyword == .Record)?
+        let ty = self.ty()?
+        if ordered {
+            places.push(self.place(field, ty, places)?)
+        } else if self.is_word("at") {
+            return Err(self.wrong("say the order of the numbers' bytes, for its fields to have places: record {name} le {{ ... }}, or be"))
+        }
+        fields.push(FieldDef { name: field, ty, mutable })
+        if self.eat(.Assign) {
+            defaults.push(FieldValue { name: field, value: self.expr()? })
+        }
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    if ordered && fields.len() == 0 {
+        return Err(self.wrong("{name} has no fields, so it has no byte layout"))
+    }
+    Ok((fields, places, defaults))
 }
 
 /// The name of a field of `owner`, which has `fields` so far, and the colon
@@ -1402,19 +1409,23 @@ fn Parser.ty(self) -> Result<Type, SyntaxError> {
         }
         .Tuple(parts)
     } else {
-        let name = self.name()?
-        var args: List<Type> = []
-        if self.eat(.Lt) {
-            args.push(self.ty()?)
-            while self.eat(.Comma) {
-                args.push(self.ty()?)
-            }
-            self.close_angle()?
-        }
-        .Named { name: Name.of(name), args }
+        .Named { name: Name.of(self.name()?), args: self.type_args()? }
     }
     self.nesting -= 1
     Ok(ty)
+}
+
+/// `<A, B>` after a type's name, if there.
+fn Parser.type_args(self) -> Result<List<Type>, SyntaxError> {
+    var args: List<Type> = []
+    if self.eat(.Lt) {
+        args.push(self.ty()?)
+        while self.eat(.Comma) {
+            args.push(self.ty()?)
+        }
+        self.close_angle()?
+    }
+    Ok(args)
 }
 
 /// `-> type`, if there.

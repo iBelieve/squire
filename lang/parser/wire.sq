@@ -172,15 +172,7 @@ pub fn Writer.outline(self, program: Parsed, kind: Kind, uses: List<InterfaceUse
         }
     }
     self.interface_uses(uses)
-    self.count(root.contracts.len())
-    for contract in root.contracts {
-        self.contract(contract)
-    }
-    self.count(root.docs.len())
-    for Doc { of, text } in root.docs {
-        self.text(of)
-        self.text(text)
-    }
+    self.blocks(root)
     self.flag(program.files.iter().any(fn(f) { f.prints }))
     self.count(program.files.len())
     for file in program.files {
@@ -199,13 +191,7 @@ fn Writer.asks(self, file: File) {
             self.text(one.alias.unwrap_or(one.name))
         }
     }
-    self.count(file.mentions.len())
-    for Mention { at, of, name, tested } in file.mentions {
-        self.pos(at)
-        self.text(of)
-        self.text(name)
-        self.flag(tested)
-    }
+    self.mentions(file.mentions)
     // Its fakes' too, though not for others.
     var defined: List<(Str, Bool, Bool)> = []
     for stmt in file.stmts {
@@ -242,9 +228,10 @@ pub fn Writer.program(self, program: Program) {
         self.count(method.file)
     }
     self.count(program.fakes.len())
-    for Faked { name, at, fns, types, says_available } in program.fakes {
+    for Faked { name, at, end, fns, types, says_available } in program.fakes {
         self.text(name)
         self.pos(at)
+        self.put(end)
         self.count(fns.len())
         for one in fns {
             self.named(one)
@@ -258,6 +245,29 @@ pub fn Writer.program(self, program: Program) {
         self.flag(says_available)
     }
     self.flag(program.has_fakes)
+}
+
+/// What the file's `provide` and `interface` blocks are.
+pub fn Writer.blocks(self, file: File) {
+    self.count(file.contracts.len())
+    for contract in file.contracts {
+        self.contract(contract)
+    }
+    self.count(file.docs.len())
+    for Doc { of, text } in file.docs {
+        self.text(of)
+        self.text(text)
+    }
+}
+
+pub fn Writer.mentions(self, mentions: List<Mention>) {
+    self.count(mentions.len())
+    for Mention { at, of, name, tested } in mentions {
+        self.pos(at)
+        self.text(of)
+        self.text(name)
+        self.flag(tested)
+    }
 }
 
 fn Writer.interface_uses(self, uses: List<InterfaceUse>) {

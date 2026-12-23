@@ -36,6 +36,10 @@ provide Pong {
     }
 }
 
+test "nop does nothing" {
+    Pong.nop()
+}
+
 test "echo returns what it is given" {
     for s in ["", "hello from ping", "café 👋"] {
         assert_eq(Pong.echo(s), s)

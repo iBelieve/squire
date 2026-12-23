@@ -9,12 +9,20 @@
 //! It prints a line for each test, and for one that failed the error, the
 //! line it is on and what the test printed; with `--json`, one JSON object
 //! a line for each test. A file with errors shows them, as `check` does,
-//! and none of its tests run. It exits with 1 if a test failed, a file has
+//! and none of its tests run.
+//!
+//! Once all of a file's tests pass, it shows what they leave out, as errors
+//! too: a function that is complex and too little tested (`risky-code`:
+//! [`lang::risk`]), and one that other components can call but no test does
+//! (`untested-export`). Not with `--only`, which leaves tests out.
+//!
+//! It exits with 1 if a test failed, a file has
 //! errors or there was no test to run.
 
 use crate::{Options, checked_source, is_data};
-use lang::diag::json_str;
+use lang::diag::{Diagnostic, json_str};
 use lang::package::{MANIFEST, Source, sources};
+use lang::risk::Risk;
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,12 +45,35 @@ pub fn run(options: Options, only: Option<String>) -> ExitCode {
         }
         Ok(totals.finish(options.json))
     };
-    let thread = std::thread::Builder::new().stack_size(STACK).spawn(tests);
-    let result: Result<ExitCode, String> = thread.expect("a thread").join().expect("no panic");
-    result.unwrap_or_else(|e| {
+    on_large_stack(tests).unwrap_or_else(|e: String| {
         eprintln!("{e}");
         ExitCode::from(2)
     })
+}
+
+/// Run `f` where the interpreter can.
+fn on_large_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(f);
+    thread.expect("a thread").join().expect("no panic")
+}
+
+/// How risky each function of `source`, which has no errors, is after its
+/// tests: the riskiest first. Or if a test fails, its name: what the others
+/// leave out then says little.
+pub fn risks(source: &Source, wit: &Path) -> Result<Result<Vec<Risk>, String>, String> {
+    let (source, wit) = (source.clone(), wit.to_path_buf());
+    let tests = move || {
+        let suite = suite(&source, &wit)?;
+        for (i, (name, _)) in suite.tests().enumerate() {
+            if suite.interpret(i).failure.is_some() {
+                return Ok(Err(name.to_string()));
+            }
+        }
+        let mut risks = suite.risks();
+        risks.sort_by(|a, b| b.score().total_cmp(&a.score()));
+        Ok(Ok(risks))
+    };
+    on_large_stack(tests)
 }
 
 /// The programs `files` name: a folder that is no package stands for those
@@ -66,7 +97,7 @@ fn programs(files: &[String]) -> Result<Vec<PathBuf>, String> {
 struct Totals {
     passed: usize,
     failed: usize,
-    /// Files whose tests could not run.
+    /// Files with errors: their tests could not run, or leave too much out.
     broken: usize,
 }
 
@@ -94,28 +125,23 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
     let in_file = |e: String| format!("{}: {e}", path.display());
     if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
         totals.broken += 1;
-        for error in &errors {
-            let (path, error) = source.place(error);
-            match options.json {
-                true => println!("{}", error.json(path)),
-                false => println!("{}", error.show(path)),
-            }
-        }
+        show(&source, &errors, options.json);
         return Ok(());
     }
     let suite = suite(&source, &options.wit).map_err(in_file)?;
+    let failed_before = totals.failed;
     let chosen: Vec<usize> = suite
         .tests()
         .enumerate()
         .filter(|(_, (name, _))| only.is_none_or(|text| name.contains(text)))
         .map(|(i, _)| i)
         .collect();
-    if chosen.is_empty() {
-        return Ok(());
-    }
-    let compiled = Compiled::new(&suite).map_err(in_file)?;
+    let compiled = match chosen.is_empty() {
+        true => None,
+        false => Some(Compiled::new(&suite).map_err(in_file)?),
+    };
     for i in chosen {
-        let result = run_test(&suite, &compiled, i);
+        let result = run_test(&suite, compiled.as_ref().expect("compiled"), i);
         match result.why.is_empty() {
             true => totals.passed += 1,
             false => totals.failed += 1,
@@ -125,7 +151,24 @@ fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut To
             false => println!("{}", result.text()),
         }
     }
+    // What the tests leave out says nothing if some did not run to the end.
+    if only.is_none() && totals.failed == failed_before {
+        let untested = suite.untested();
+        totals.broken += usize::from(!untested.is_empty());
+        show(&source, &untested, options.json);
+    }
     Ok(())
+}
+
+/// Print `errors`, in `source`, a line each.
+fn show(source: &Source, errors: &[Diagnostic], json: bool) {
+    for error in errors {
+        let (path, error) = source.place(error);
+        match json {
+            true => println!("{}", error.json(path)),
+            false => println!("{}", error.show(path)),
+        }
+    }
 }
 
 fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
@@ -698,6 +741,37 @@ mod tests {
         );
     }
 
+    /// What a fake holds can be made with a library, whose own lets are set
+    /// before it, and the program's after it.
+    #[test]
+    fn a_fake_can_use_a_library() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-library-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("dice/package.sqd", "package: \"test:dice@0.1.0\"\n");
+        write(
+            "dice/lib.sq",
+            "let sides = 6\npub fn highest() -> Int { sides }\n",
+        );
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary dice { path: \"../dice\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use squire:clock/Clock\nuse dice/highest\nlet start = Clock.now()\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(start)\n    Ok(nil)\n}\nfake Clock {\n    let time = highest()\n    fn now() -> U64 { u64(time) }\n}\ntest \"t\" { assert_eq(start, 6) }\n",
+        );
+        let shown = Source::load(&dir.join("p")).map(run);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            shown.unwrap(),
+            [format!("ok    {}: t", dir.join("p/main.sq").display())]
+        );
+    }
+
     /// A `let` that needs one that is unset for want of an import is
     /// unset too, and fails no test beside it; one that fails for another
     /// reason does.
@@ -728,6 +802,205 @@ mod tests {
             assert!(shown.contains("index 3 is out of range"), "{shown}");
             assert!(!shown.contains("differ"), "{shown}");
         }
+    }
+
+    /// What the tests of `source` leave out, once they passed.
+    fn untested(source: &str) -> Vec<(u32, &'static str, String)> {
+        let source = Source::from(source);
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        on_large_stack(move || {
+            let suite = suite(&source, &wit).unwrap();
+            for i in 0..suite.tests().count() {
+                assert_eq!(suite.interpret(i).failure, None);
+            }
+            let found = suite.untested().into_iter();
+            found.map(|d| (d.line, d.code, d.message)).collect()
+        })
+    }
+
+    #[test]
+    fn complex_code_needs_tests() {
+        let code = "fn sort_of(n: Int, big: Bool) -> Str {\n    if n < 0 { return \"less\" }\n    if n == 0 || n == 1 { return \"few\" }\n    if big && n > 9 { \"many\" } else { \"some\" }\n}\n";
+        let (complexity, ways) = (6, 10);
+        let found = untested(code);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (line, code_name, message) = &found[0];
+        assert_eq!((*line, *code_name), (1, "risky-code"));
+        assert!(
+            message.starts_with("sort_of has a CRAP score of 42.0"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("its complexity is {complexity}")),
+            "{message}"
+        );
+        assert!(message.contains(&format!("0 of the {ways} ways")), "{message}");
+        assert!(
+            message.ends_with("the || being true on its left on line 3 and 4 more"),
+            "{message}"
+        );
+        // 36 * 0.6^3 + 6: under the limit.
+        let test = "test \"t\" {\n    assert_eq(sort_of(-1, big: false), \"less\")\n    assert_eq(sort_of(0, big: false), \"few\")\n}\n";
+        assert_eq!(untested(&format!("{code}{test}")), []);
+        // The code of a test is no function.
+        let test = "test \"t\" { for n in 0..3 { if n == 1 || n == 2 { print(n) } else { if n == 0 && n < 1 { print(0) } } } }\n";
+        assert_eq!(untested(test), []);
+    }
+
+    /// Each way that code can go counts once a test takes it, and only then.
+    #[test]
+    fn each_way_is_noted() {
+        let missed = |code: &str, calls: &str| -> Vec<(u32, &'static str)> {
+            let source = Source::from(format!("{code}\ntest \"t\" {{\n{calls}\n}}\n").as_str());
+            let risks = risks(&source, Path::new("wit")).unwrap().unwrap();
+            let f = risks.into_iter().find(|r| r.name == "f").expect("f");
+            assert_eq!(f.ways, f.taken + f.missed.len());
+            f.missed
+        };
+        let one = "a value that fits";
+        let none = "a value that does not fit";
+        for (code, calls, want) in [
+            ("fn f() { }", "", vec![(1, "a call")]),
+            ("fn f() { }", "f()", vec![]),
+            (
+                "fn f(x: Bool) { if x { print(1) } }",
+                "f(true)",
+                vec![(1, "the if being false")],
+            ),
+            (
+                "fn f(x: Bool) { if x { print(1) } }",
+                "f(false)",
+                vec![(1, "the if being true")],
+            ),
+            (
+                "fn f(x: Bool) -> Bool { x && x }",
+                "print(f(false))",
+                vec![(1, "the && being true on its left")],
+            ),
+            (
+                "fn f(x: Bool) -> Bool { x || x }",
+                "print(f(false))",
+                vec![(1, "the || being true on its left")],
+            ),
+            (
+                "fn f(n: Int) { for _i in 0..n { print(1) } }",
+                "f(0)",
+                vec![(1, "a round")],
+            ),
+            (
+                "fn f(n: Int) { for _i in 0..n { return } }",
+                "f(1)",
+                vec![(1, "the loop's end")],
+            ),
+            (
+                "fn f(n: Int) { for _i in (0..n).iter() { break } }",
+                "f(1)",
+                vec![(1, "the loop's end")],
+            ),
+            (
+                "fn f(n: Int) { for _i in (0..n).iter() { print(1) } }",
+                "f(1)",
+                vec![],
+            ),
+            (
+                "fn f(n: Int) {\n    var i = n\n    while i > 0 { i -= 1 }\n}",
+                "f(0)",
+                vec![(3, "a round")],
+            ),
+            ("fn f() {\n    while true { break }\n}", "f()", vec![]),
+            (
+                "fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }",
+                "print(f(None))",
+                vec![(1, "the ? going on")],
+            ),
+            (
+                "fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }",
+                "print(f(Some(1)))",
+                vec![(1, "the ? returning")],
+            ),
+            (
+                "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
+                "f(None)",
+                vec![(1, one)],
+            ),
+            (
+                "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
+                "f(Some(1))",
+                vec![(1, none)],
+            ),
+            (
+                "fn f(x: Option<Int>) {\n    let Some(n) = x else { return }\n    print(n)\n}",
+                "f(None)",
+                vec![(2, one)],
+            ),
+            (
+                "fn f(x: Option<Int>) {\n    let Some(n) = x else { return }\n    print(n)\n}",
+                "f(Some(1))",
+                vec![(2, "the else")],
+            ),
+            (
+                "fn f(n: Int) -> Int {\n    match n {\n        0 => 1,\n        1 if n > 5 => 2,\n        _ => 3,\n    }\n}",
+                "print(f(1))",
+                vec![(3, "the arm"), (4, "the arm")],
+            ),
+            (
+                "fn f(xs: List<Int>) -> List<Bool> { xs.iter().map(fn(x) { x > 1 && x < 3 }).to_list() }",
+                "print(f([1]))",
+                vec![(1, "the && being true on its left")],
+            ),
+            (
+                "fn f(n: Int) {\n    var i = Some(n)\n    while let Some(k) = i { i = if k > 0 { Some(k - 1) } else { None } }\n}",
+                "f(1)",
+                vec![],
+            ),
+        ] {
+            assert_eq!(missed(code, calls), want, "{code}\n{calls}");
+        }
+    }
+
+    /// The code of fakes, and what the compiler adds to pass streams on, is
+    /// not the program's to test.
+    #[test]
+    fn only_the_program_s_own_code_counts() {
+        let branches = "if n > 0 { return 1 }\n if n > 1 { return 2 }\n if n > 2 { return 3 }\n if n > 3 { return 4 }\n if n > 4 { return 5 }\n 6";
+        let found = untested(&format!(
+            "package test:box@0.1.0\nuse squire:clock/Clock\ntrait Shape {{ fn area(self, n: Int) -> Int }}\nprovide Box {{\n    fn all() -> Stream<Bytes, Str> {{\n        print(Clock.now())\n        yield bytes(1)\n    }}\n}}\nfake Clock {{\n    record R {{ a: Int }}\n    impl Shape for R {{ fn area(self, n: Int) -> Int {{ {branches} }} }}\n    fn now() -> U64 {{ u64(0) }}\n}}\ntest \"t\" {{ for await part? in Box.all() {{ assert_eq(part.len(), 1) }} }}\n"
+        ));
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn health_takes_tests_that_pass() {
+        let source = Source::from("test \"good\" {}\ntest \"bad\" { assert(false, \"no\") }\n");
+        let risks = risks(&source, Path::new("wit")).unwrap();
+        assert_eq!(risks.err().as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn exports_need_tests() {
+        let package = |tests: &str| {
+            untested(&format!(
+                "package test:box@0.1.0\nuse squire:clock/Clock\nprovide Box {{\n    fn one() -> Int {{ 1 }}\n    resource Thing {{ n: Int }}\n    fn Thing.new() -> Thing {{ Thing {{ n: helper() }} }}\n    fn Thing.drop(self) {{ print(self.n) }}\n    fn Thing.get(self) -> Int {{ self.n + int(Clock.now()) }}\n}}\nfn helper() -> Int {{ 2 }}\nfake Clock {{ fn now() -> U64 {{ u64(0) }} }}\n{tests}"
+            ))
+        };
+        let names = |found: Vec<(u32, &'static str, String)>| -> Vec<(u32, String)> {
+            assert!(found.iter().all(|f| f.1 == "untested-export"), "{found:?}");
+            let name = |m: String| m.split([' ', ',']).nth(3).unwrap().to_string();
+            found.into_iter().map(|(line, _, m)| (line, name(m))).collect()
+        };
+        let all = [(4, "Box.one"), (6, "Thing.new"), (8, "Thing.get")].map(|(l, n)| (l, n.to_string()));
+        assert_eq!(names(package("")), all);
+        let one = "fn through() -> Int { Box.one() }\ntest \"one\" { assert_eq(through(), 1) }\n";
+        assert_eq!(names(package(one)), all[1..]);
+        let rest = "test \"thing\" { assert_eq(Thing().get(), 2) }\n";
+        assert_eq!(names(package(&format!("{one}{rest}"))), []);
+        // A world's own.
+        let app = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
+        assert_eq!(names(untested(app)), [(2, "run".to_string())]);
+        assert_eq!(
+            names(untested(&format!("{app}test \"it runs\" {{ run([])? }}\n"))),
+            []
+        );
     }
 
     #[test]
