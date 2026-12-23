@@ -2,6 +2,93 @@
 // its own (lang/src/ast.rs), made from this one: see wire.sq.
 use @/lexer/Pos
 
+/// A file.
+pub record File {
+    header: Header,
+    /// Its `provide` and `interface` blocks. What they define is among
+    /// `stmts` too.
+    contracts: List<Contract>,
+    /// The `///` comments in them.
+    docs: List<Doc>,
+    mentions: List<Mention>,
+    /// Whether its code, and not only that of its tests, calls `print`.
+    prints: Bool,
+    stmts: List<Stmt>,
+    fakes: List<Fake>,
+}
+
+/// What a file's first lines say.
+pub record Header {
+    /// `world squire:console/app`: the WIT world it implements.
+    world: Option<Named>,
+    /// `package squire:todo@0.1.0`.
+    package: Option<Package>,
+    interfaces: List<InterfaceUse>,
+    items: List<ItemUse>,
+}
+
+pub record Package { at: Pos, name: Str, version: Str }
+
+/// `use squire:clock/{Timer, WallClock}@0.1`: interfaces of other components.
+pub record InterfaceUse {
+    at: Pos,
+    /// Whether the file can do without them.
+    optional: Bool,
+    package: Str,
+    version: Option<Str>,
+    /// As Squire writes them.
+    names: List<Used>,
+    /// What its one interface is for: `for "virtio:rng"`.
+    id: Option<Str>,
+}
+
+/// `use @/url/{Url, get as fetch}`: what a module or a library defines.
+pub record ItemUse {
+    at: Pos,
+    /// Whether others can use them from here: `pub use`.
+    public: Bool,
+    /// Whether it is a module of the same package (`@/url`), not a library.
+    inside: Bool,
+    path: List<Str>,
+    names: List<Used>,
+}
+
+/// A name in a `use` line, and the one it goes by in the file if another.
+pub record Used { at: Pos, name: Str, alias: Option<Str> }
+
+/// A `provide` or `interface` block.
+pub record Contract {
+    at: Pos,
+    name: Str,
+    kind: ContractKind,
+    fns: List<Named>,
+    /// The functions of its classes and resources.
+    methods: List<Named>,
+    types: List<Named>,
+    /// Which functions can wait, if the file does not have their code:
+    /// `Todos.add`, or a method's name.
+    waits: List<Str>,
+}
+
+pub enum ContractKind {
+    /// `interface Todos { ... }`: others serve it.
+    Interface,
+    /// `provide Todos { ... }`: the file serves it.
+    Provide,
+    /// `provide squire:hw/Rng { ... }`: the file serves what another package
+    /// defines.
+    Serve(InterfaceUse),
+}
+
+/// The comment on a block (`Todos`), a function (`Todos.add`), a type
+/// (`Item`), a field or a case (`Item.id`) or a case's field
+/// (`Shape.Rect.width`).
+pub record Doc { of: Str, text: Str }
+
+/// `Clock.now`, `available Clock` or `requires Clock` in the code, `Clock`
+/// being an interface or a type, and whether it is a test's or a fake's.
+pub record Mention { at: Pos, of: Str, name: Str, tested: Bool }
+
 /// Statements in braces are a list of these.
 pub record Stmt {
     at: Pos,
