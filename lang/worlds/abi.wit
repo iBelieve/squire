@@ -153,9 +153,9 @@ interface relay {
   echo-char: func(c: char) -> char;
 }
 
-/// One that cannot have several providers (`use every`), as each has a name.
+/// One that cannot have several providers (`use every`), as each has a `provider-name`.
 interface named {
-  name: func() -> string;
+  provider-name: func() -> string;
 }
 
 /// Another, unless they go by another name than its type.

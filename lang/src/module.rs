@@ -50,8 +50,8 @@
 //!
 //! `use every` is for an interface that several components may provide, such
 //! as a disk. The interface's name is then a type whose values are its
-//! providers: `BlockDevice.all()` gives those that run now (none is no error),
-//! the interface's functions are methods, and `name()` is what the system
+//! providers: `BlockDevice.providers()` gives those that run now (none is no error),
+//! the interface's functions are methods, and `provider_name()` is what the system
 //! calls the provider. Types that the interface hands out are the same type
 //! whichever provider they come from, and a call of a resource's method goes to
 //! the provider that has the resource.
@@ -60,8 +60,8 @@
 //! use every squire:block/BlockDevice as Disk
 //!
 //! fn run(_args: List<Str>) -> Result<Nil, Str> {
-//!     for disk in Disk.all() {
-//!         print("{disk.name()}: {disk.sectors()?} sectors")
+//!     for disk in Disk.providers() {
+//!         print("{disk.provider_name()}: {disk.sectors()?} sectors")
 //!     }
 //!     Ok(nil)
 //! }

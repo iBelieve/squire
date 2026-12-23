@@ -4,13 +4,13 @@
 use every squire:drive/Drives as Drive
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
-    var drives = Drive.all()
+    var drives = Drive.providers()
     if drives.len() == 2 {
         let blue = drives.pop()
         use_both(red: drives.pop(), blue)?
     }
     var left = []
-    for drive in Drive.all() { left.push(drive.name()) }
+    for drive in Drive.providers() { left.push(drive.provider_name()) }
     print("left: {if left.len() == 0 { "nothing" } else { left.join(" ") }}")
     Ok(nil)
 }
@@ -24,8 +24,8 @@ fn use_both(red: Drive, blue: Drive) -> Result<Nil, Str> {
     // The folders are of one type, and each is in its own drive.
     photos.save("a")?
     music.save("b")?
-    print("photos holds {photos.files()?} from {red.name()}")
-    print("music holds {music.files()?} from {blue.name()}")
+    print("photos holds {photos.files()?} from {red.provider_name()}")
+    print("music holds {music.files()?} from {blue.provider_name()}")
     report("mixed", blue.has(photos).map(fn(_) { nil }))
     report("smash failed", red.smash())
     Ok(nil)
@@ -38,7 +38,7 @@ fn report(what: Str, result: Result<Nil, Str>) {
 
 fn show(drive: Drive) -> Result<Nil, Str> {
     let names = drive.names()?
-    print("{drive.name()} has {names.len()} folder{if names.len() == 1 { "" } else { "s" }}: {names.join(" ")}")
+    print("{drive.provider_name()} has {names.len()} folder{if names.len() == 1 { "" } else { "s" }}: {names.join(" ")}")
     Ok(nil)
 }
 
@@ -50,7 +50,7 @@ fake Drive {
     resource Drive { name: Str }
     resource Folder { name: Str, drive: Str, var files: List<Str> }
 
-    fn Drive.all() -> List<Drive> {
+    fn Drive.providers() -> List<Drive> {
         var drives = []
         for name in there {
             if !smashed.contains(name) { drives.push(Drive { name }) }
@@ -58,7 +58,7 @@ fake Drive {
         drives
     }
 
-    fn Drive.name(self) -> Str { self.name }
+    fn Drive.provider_name(self) -> Str { self.name }
 
     fn Drive.create(self, name: Str) -> Result<Folder, Str> {
         made.push("{self.name}/{name}")

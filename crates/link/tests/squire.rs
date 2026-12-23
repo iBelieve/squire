@@ -205,14 +205,14 @@ use every test:files/Volumes as Volume
 provide Reader {
     fn names() -> Str {
         var names = []
-        for volume in Volume.all() { names.push(volume.name()) }
+        for volume in Volume.providers() { names.push(volume.provider_name()) }
         names.join(" ")
     }
 
     /// A line for each provider, of what it says.
     fn look(path: Str) -> Result<Str, Str> {
         var lines = []
-        for volume in Volume.all() {
+        for volume in Volume.providers() {
             let folder = volume.open(path)?
             var text = ""
             for await part? in await folder.read(path) {
@@ -229,7 +229,7 @@ provide Reader {
 
     /// Give a folder of number `from` to one of number `to`.
     fn give(from: U32, to: U32) -> Result<U32, Str> {
-        let volumes = Volume.all()
+        let volumes = Volume.providers()
         let given = volumes[int(from)].open("a")?
         volumes[int(to)].open("b")?.take(given)
     }

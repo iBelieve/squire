@@ -3030,7 +3030,7 @@ fn use_lines_are_checked() {
         ),
         (
             "use every test:abi/Named\n",
-            "line 1: use every test:abi/Named: its function name would hide the name that each provider has",
+            "line 1: use every test:abi/Named: its function provider-name would hide the one that each provider has",
         ),
         (
             "use every test:abi/Typed\n",

@@ -843,8 +843,8 @@ impl<U: Send + 'static> Links<U> {
     /// each of `providers` as a value. The import is a WIT interface made
     /// from `interface`, with a resource for its providers, say `disk`:
     ///
-    /// - `disk.all`, static, gives a `disk` for each that runs now;
-    /// - `disk.name` is the name that `providers` gives it;
+    /// - `disk.providers`, static, gives a `disk` for each that runs now;
+    /// - `disk.provider-name` is the name that `providers` gives it;
     /// - each function of `interface` is a method of `disk`, which calls it
     ///   in that provider.
     ///
@@ -873,9 +873,9 @@ impl<U: Send + 'static> Links<U> {
             .collect();
         let Some(value) = items
             .iter()
-            .find_map(|(name, _)| name.strip_prefix("[static]")?.strip_suffix(".all"))
+            .find_map(|(name, _)| name.strip_prefix("[static]")?.strip_suffix(".providers"))
         else {
-            bail!("{name} has no resource for each provider of {interface}, with a static all");
+            bail!("{name} has no resource for each provider of {interface}, with a static providers");
         };
         let method = format!("[method]{value}.");
         let ids: Vec<ProviderId> = providers.iter().map(|&(_, id)| id).collect();
@@ -915,7 +915,7 @@ impl<U: Send + 'static> Links<U> {
             let Some(function) = name.strip_prefix(&method) else {
                 bail!("{name} is no function of a provider of {interface}");
             };
-            if function == "name" {
+            if function == "provider-name" {
                 let providers = providers.to_vec();
                 linker.func_new(name, move |mut store, _, params, results| {
                     let provider = take_value(&mut store, &params[0], get)?;

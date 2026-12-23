@@ -571,7 +571,7 @@ fn every(resolve: &Resolve, iface: InterfaceId, path: &str, name: &str) -> Resul
         text.push_str(&format!("    use {path}.{{{}}};\n", types.join(", ")));
     }
     text.push_str(&format!(
-        "    resource %{name} {{\n      all: static func() -> list<%{name}>;\n      name: func() -> string;\n"
+        "    resource %{name} {{\n      providers: static func() -> list<%{name}>;\n      provider-name: func() -> string;\n"
     ));
     for f in iface.functions.values() {
         let start = match f.kind {
@@ -585,9 +585,9 @@ fn every(resolve: &Resolve, iface: InterfaceId, path: &str, name: &str) -> Resul
                 ));
             }
         };
-        if ["all", "name", "drop"].contains(&f.name.as_str()) {
+        if ["providers", "provider-name", "drop"].contains(&f.name.as_str()) {
             return Err(format!(
-                "its function {0} would hide the {0} that each provider has",
+                "its function {0} would hide the one that each provider has",
                 f.name
             ));
         }
