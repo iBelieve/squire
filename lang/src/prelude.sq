@@ -356,7 +356,7 @@ fn Map<K, V>.entry_of(self, key: K) -> Int {
 fn Map<K, V>.search(self, key: K, code: Int) -> Int {
     if self.table.len() == 0 {
         for i in 0..self.hashes.len() {
-            if self.hashes[i] >= 0 && self.keys[i] == key {
+            if self.keys[i] == key && self.hashes[i] >= 0 {
                 return i
             }
         }

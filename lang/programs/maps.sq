@@ -302,6 +302,6 @@ check("Range", same(several.iter().map(fn(i) { i / 10..i }).to_list()))
 check("Nil and Bool", same(several.iter().map(fn(i) { (nil, i % 2 == 0, i) }).to_list()))
 check("Option", same(several.iter().map(fn(i) { if i == 0 { None } else { Some(i) } }).to_list()))
 check("record", same(several.iter().map(fn(i) { Point { x: i % 9, y: i } }).to_list()))
-check("enum", same([Nothing] + several.iter().map(fn(i) {
-    if i % 2 == 0 { Dot(Point { x: i % 9, y: i }) } else { Named("{i}") }
+check("enum", same([Shape.Nothing] + several.iter().map(fn(i) {
+    if i % 2 == 0 { Shape.Dot(Point { x: i % 9, y: i }) } else { Shape.Named("{i}") }
 }).to_list()))
