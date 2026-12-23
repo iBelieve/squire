@@ -1,6 +1,6 @@
 // Regular expressions:
 //
-//     let date = Regex.parse("(?<year>\\d{{4}})-(\\d\\d)")?
+//     let date = Regex.parse(r"(?<year>\d{4})-(\d\d)")?
 //     if let Some(found) = date.groups("on 2026-12-23") {
 //         print("month {found.text_of(2)} of {found.text_of(1)}")
 //     }

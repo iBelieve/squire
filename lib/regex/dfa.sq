@@ -243,7 +243,7 @@ test "where texts start and end" {
         ("b+?", "abbbc", Some((1, 2))),
         ("a|ab", "xab", Some((1, 2))),
         ("ab|a", "xab", Some((1, 3))),
-        ("\\bé", "aé é", Some((1, 3))),
+        (r"\bé", "aé é", Some((1, 3))),
         ("^", "", Some((0, 0))),
         ("x", "abc", None),
     ] {
@@ -260,7 +260,7 @@ test "any text that fits is enough" {
 
 test "a table that is full starts again" {
     // Which of the last 8 characters were an a makes 256 states.
-    let dfa = dfa_with(compile(parse("a[ab]{{7}}c")?.node, backwards: false)?, limit: 200)
+    let dfa = dfa_with(compile(parse(r"a[ab]{7}c")?.node, backwards: false)?, limit: 200)
     let text = StrBuilder()
     var number = 1
     for _ in 0..2000 {

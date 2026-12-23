@@ -16,10 +16,10 @@ test "what is found" {
         ("[^a]", "a日b", [(1, "日"), (4, "b")]),
         ("(?m)^.+$", "one\ntwo\n", [(0, "one"), (4, "two")]),
         ("^.", "ab", [(0, "a")]),
-        ("\\bis\\b", "this is", [(5, "is")]),
-        ("\\w+@\\w+\\.com", "to me@a.com, you@b.com", [(3, "me@a.com"), (13, "you@b.com")]),
-        ("a{{2}}", "aaaaa", [(0, "aa"), (2, "aa")]),
-        ("a{{2,3}}?", "aaaaa", [(0, "aa"), (2, "aa")]),
+        (r"\bis\b", "this is", [(5, "is")]),
+        (r"\w+@\w+\.com", "to me@a.com, you@b.com", [(3, "me@a.com"), (13, "you@b.com")]),
+        (r"a{2}", "aaaaa", [(0, "aa"), (2, "aa")]),
+        (r"a{2,3}?", "aaaaa", [(0, "aa"), (2, "aa")]),
         ("(?s)a.c", "a\nc", [(0, "a\nc")]),
         ("a$|^b", "ba", [(0, "b"), (1, "a")]),
     ] {
@@ -28,7 +28,7 @@ test "what is found" {
 }
 
 test "whether and where a pattern is in a text" {
-    let word = Regex.parse("\\b[a-z]+")?
+    let word = Regex.parse(r"\b[a-z]+")?
     assert(word.is_in("12 ab"), "it has a word")
     assert(!word.is_in("12ab"), "no word starts there")
     assert_eq(word.find("12 ab").map(fn(found) { (found.start, found.end) }), Some((3, 5)))
@@ -37,7 +37,7 @@ test "whether and where a pattern is in a text" {
 }
 
 test "groups" {
-    let date = Regex.parse("(?<year>\\d+)-(?P<month>\\d+)(-(\\d+))?")?
+    let date = Regex.parse(r"(?<year>\d+)-(?P<month>\d+)(-(\d+))?")?
     let found = date.groups("on 2026-12.").ok_or("no date")?
     assert_eq(found.text_of(0), "2026-12")
     assert_eq(found.named("month").ok_or("no month")?.start, 8)
@@ -45,7 +45,7 @@ test "groups" {
     assert_eq(found.text_of(4), "")
     assert(date.groups("on a day") is None, "it has no date")
     // One that is never there still counts.
-    let odd = Regex.parse("(a){{0}}(b)")?.groups("ab").ok_or("no b")?
+    let odd = Regex.parse(r"(a){0}(b)")?.groups("ab").ok_or("no b")?
     assert_eq((odd.text_of(1), odd.text_of(2)), ("", "b"))
     // The last time that a group fits counts.
     let pairs = Regex.parse("(?:(a)|(b))+")?
@@ -53,19 +53,19 @@ test "groups" {
 }
 
 test "replacing and splitting" {
-    let pair = Regex.parse("(\\w+)=(\\w+)")?
+    let pair = Regex.parse(r"(\w+)=(\w+)")?
     assert_eq(pair.replace("a=1, b=2.", fn(g) { "{g.text_of(2)}={g.text_of(1)}" }), "1=a, 2=b.")
-    assert_eq(Regex.parse(",\\s*")?.split("a, b,c,"), ["a", "b", "c", ""])
+    assert_eq(Regex.parse(r",\s*")?.split("a, b,c,"), ["a", "b", "c", ""])
 }
 
 test "an escaped text finds itself" {
-    let text = "a.b*c \\ (d) [e] {{f}} ^$|?+-&&~~"
+    let text = r"a.b*c \ (d) [e] {f} ^$|?+-&&~~"
     assert_eq(all(pattern: escape(text), text: "xx{text}")?, [(2, text)])
 }
 
 test "patterns that are slow elsewhere" {
     let text = (0..2000).iter().map(fn(_) { "a" }).to_list().join("")
-    for pattern in ["(a*)*b", "(a|aa)+$b", "(?:a?){{50}}a{{50}}b"] {
+    for pattern in ["(a*)*b", "(a|aa)+$b", r"(?:a?){50}a{50}b"] {
         assert_eq(all(pattern, text)?, [])
     }
 }

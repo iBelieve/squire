@@ -51,7 +51,7 @@ pub fn Regex.parse(pattern: Str) -> Result<Regex, Str> {
 pub fn escape(text: Str) -> Str {
     let out = StrBuilder()
     for c in text {
-        if "\\.+*?()|[]{{}}^$&~-".contains(str(c)) {
+        if r"\.+*?()|[]{}^$&~-".contains(str(c)) {
             out.push_char('\\')
         }
         out.push_char(c)

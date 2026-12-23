@@ -321,8 +321,8 @@ pub fn Walker.walk(self, threads: List<Thread>, before: Side, after: Side, at: I
 
 test "how large a pattern can be" {
     // This one adds no steps.
-    assert_eq(compile(parse("(?:(?:){{9999}}){{9999}}")?.node, backwards: false), Err("the pattern is too large"))
-    assert(compile(parse("a{{1000}}")?.node, backwards: true) is Ok(_), "a thousand is fine")
+    assert_eq(compile(parse(r"(?:(?:){9999}){9999}")?.node, backwards: false), Err("the pattern is too large"))
+    assert(compile(parse(r"a{1000}")?.node, backwards: true) is Ok(_), "a thousand is fine")
 }
 
 test "steps that can be shared are" {
