@@ -575,7 +575,7 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
     let file = self.now_of(inode)?
     var all = self.attributes(file)?.iter().filter(fn(one) { one.name != name }).to_list()
     match value {
-        Some(new) => all.push(Attribute { name: name, value: bytes(new) }),
+        Some(new) => all.push(Attribute { name: name, value: new }),
         None => {}
     }
     let layout = self.superblock

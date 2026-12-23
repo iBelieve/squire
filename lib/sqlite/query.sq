@@ -60,7 +60,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
     let binder = Binder {
         table: table,
         name: name.unwrap_or(""),
-        parameters: list(given),
+        parameters: given,
         aliases: outputs.aliases,
         with_aliases: false,
         with_aggregates: true,
@@ -103,7 +103,7 @@ pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Resul
         },
         order: order,
         of_all: of_all,
-        aggregates: replace(binder.aggregates, []),
+        aggregates: binder.aggregates,
         limit: match limit {
             // Less than 0 is no limit.
             Some(n) if n < 0 => None,
@@ -218,7 +218,7 @@ fn count_of(expr: Expr, parameters: List<Value>) -> Result<Int, Str> {
     let binder = Binder {
         table: no_table(),
         name: "",
-        parameters: list(parameters),
+        parameters: parameters,
         aliases: [],
         with_aliases: false,
         with_aggregates: false,
@@ -328,7 +328,7 @@ pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
         }
     }
     Ok(Rows {
-        columns: list(query.names),
+        columns: query.names,
         query: query,
         pages: pages,
         source: source,

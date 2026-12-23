@@ -10,7 +10,9 @@ use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value, float_plain, hash, quote};
+use crate::value::{Floats, Held, Value, compare, copied, float_plain, hash, quote};
+use std::cmp::Ordering;
+use std::rc::Rc;
 
 /// A built-in function.
 ///
@@ -59,6 +61,14 @@ pub enum Does {
 /// than being lent it: `push` and `insert` their item.
 pub fn owns(name: &str, i: usize) -> bool {
     item_of(name) == Some(i)
+}
+
+/// Whether the method `name` changes the list or Bytes it is called on.
+pub fn changes(name: &str) -> bool {
+    matches!(
+        name,
+        "push" | "insert" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
+    )
 }
 
 /// Which argument of the built-in `name` is the item it puts in the list
@@ -120,7 +130,8 @@ pub fn is_internal(name: &str) -> bool {
 
 /// Built-in functions that change the place their first argument names
 /// (a `var`, or a `var` field), with how many arguments each takes:
-/// `take(x.f)` gives back an Option's value and leaves None, and
+/// `take(x.f)` gives back what is there and leaves None or an empty list
+/// (Bytes, Map or Set), and
 /// `replace(x.f, v)` gives back the old value and puts `v` there. They
 /// are not in [`BUILTINS`], so a program may define its own.
 pub const PLACE_FORMS: &[(&str, usize)] = &[("take", 1), ("replace", 2)];
@@ -363,6 +374,7 @@ pub const BUILTINS: &[Builtin] = &[
                     return Err("bad argument".into());
                 };
                 let mut bytes = bytes.borrow_mut();
+                let bytes = Rc::make_mut(&mut bytes);
                 Interp::check_len(bytes.len() + 1)?;
                 bytes.push(byte as u8);
                 return Ok(Value::Nil);
@@ -371,7 +383,7 @@ pub const BUILTINS: &[Builtin] = &[
                 return Err("bad argument".into());
             };
             items.changeable()?;
-            let mut items = items.borrow_mut();
+            let mut items = items.change();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
             Ok(Value::Nil)
@@ -397,15 +409,14 @@ pub const BUILTINS: &[Builtin] = &[
                 return Err("bad arguments".into());
             };
             items.changeable()?;
-            let mut items = items.borrow_mut();
-            let len = items.len();
+            let len = items.borrow().len();
             let at = match usize::try_from(*i) {
                 Ok(at) if at <= len => at,
                 _ => return Err(format!("index {i} is out of range (the length is {len})")),
             };
             interp.charge_builtin(len - at)?;
             Interp::check_len(len + 1)?;
-            items.insert(at, item);
+            items.change().insert(at, item);
             Ok(Value::Nil)
         },
     },
@@ -430,6 +441,7 @@ pub const BUILTINS: &[Builtin] = &[
             };
             interp.charge_builtin(s.len())?;
             let mut bytes = bytes.borrow_mut();
+            let bytes = Rc::make_mut(&mut bytes);
             Interp::check_len(bytes.len() + s.len())?;
             bytes.extend_from_slice(s.as_bytes());
             Ok(Value::Nil)
@@ -457,6 +469,7 @@ pub const BUILTINS: &[Builtin] = &[
             // A copy first: they can be the same Bytes.
             let more = more.borrow().clone();
             let mut bytes = bytes.borrow_mut();
+            let bytes = Rc::make_mut(&mut bytes);
             Interp::check_len(bytes.len() + more.len())?;
             bytes.extend_from_slice(&more);
             Ok(Value::Nil)
@@ -481,9 +494,9 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match &args[0] {
             Value::List(items) => {
                 items.changeable()?;
-                items.borrow_mut().pop().ok_or_else(|| "the list is empty".into())
+                items.change().pop().ok_or_else(|| "the list is empty".into())
             }
-            Value::Bytes(bytes) => match bytes.borrow_mut().pop() {
+            Value::Bytes(bytes) => match Rc::make_mut(&mut bytes.borrow_mut()).pop() {
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),
             },
@@ -516,7 +529,7 @@ pub const BUILTINS: &[Builtin] = &[
                     (*start..*end).map(Value::Int).collect()
                 }
                 Value::Str(s) => s.chars().map(Value::Char).collect(),
-                Value::List(items) => items.borrow().clone(),
+                Value::List(items) => copied(&items.borrow()),
                 Value::Bytes(bytes) => bytes
                     .borrow()
                     .iter()
@@ -659,7 +672,7 @@ pub const BUILTINS: &[Builtin] = &[
         method: false,
         effect: Does::Nothing,
         compile: compiled::min,
-        doc: "min(a, b)           the smaller of two integers, Floats, Chars or Strs",
+        doc: "min(a, b)           the smaller of two ordered values, like integers, Strs or tuples of them",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
@@ -669,7 +682,7 @@ pub const BUILTINS: &[Builtin] = &[
         method: false,
         effect: Does::Nothing,
         compile: compiled::max,
-        doc: "max(a, b)           the larger of two integers, Floats, Chars or Strs",
+        doc: "max(a, b)           the larger of two ordered values, like integers, Strs or tuples of them",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
@@ -696,32 +709,22 @@ pub const BUILTINS: &[Builtin] = &[
         method: true,
         effect: Does::Nothing,
         compile: compiled::sort,
-        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats, Chars or Strs",
+        doc: "xs.sort() -> List   a sorted copy of a list of ordered values, like integers, Strs or tuples of them",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
-            match c.resolve(&item) {
-                _ if c.is_integer(&item) => Ok(args[0].clone()),
-                ty if c.is_ordered(&ty) => Ok(args[0].clone()),
-                ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| args[0].clone()),
-                Ty::Var(_) => Err("cannot tell what the list holds: add a type".into()),
-                ty => Err(format!("cannot sort {}s", c.display(&ty))),
-            }
+            c.require_order(&item, "what the list holds")?;
+            Ok(args[0].clone())
         },
-        run: |_, args| {
+        run: |interp, args| {
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
-            let mut items = items.borrow().clone();
-            items.sort_by(|a, b| match (a, b) {
-                (Value::Int(a), Value::Int(b)) => a.cmp(b),
-                (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1).cmp(&b.int().map(|i| i.1)),
-                (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
-                (Value::Str(a), Value::Str(b)) => a.cmp(b),
-                (Value::Char(a), Value::Char(b)) => a.cmp(b),
-                _ => std::cmp::Ordering::Equal,
-            });
+            let mut items = items.borrow().to_vec();
+            let mut work = 0;
+            items.sort_by(|a, b| compare(a, b, Floats::Placed, &mut work).unwrap_or(Ordering::Equal));
+            interp.charge_builtin(work)?;
             Ok(Value::list(items))
         },
     },
@@ -756,7 +759,7 @@ pub const BUILTINS: &[Builtin] = &[
                 Value::List(items) => {
                     let items = items.borrow();
                     let (start, end) = bounds(items.len())?;
-                    Ok(Value::list(items[start..end].to_vec()))
+                    Ok(Value::list(copied(&items[start..end])))
                 }
                 Value::Bytes(bytes) => {
                     let bytes = bytes.borrow();
@@ -1161,7 +1164,7 @@ pub const BUILTINS: &[Builtin] = &[
                     })
                     .collect::<Result<_, _>>()?,
                 Value::Str(s) => s.as_bytes().to_vec(),
-                Value::Bytes(bytes) => bytes.borrow().clone(),
+                Value::Bytes(bytes) => bytes.borrow().to_vec(),
                 _ => return Err("bad argument".into()),
             }))
         },
@@ -1291,7 +1294,8 @@ pub const BUILTINS: &[Builtin] = &[
             // A copy first: they can be the same Bytes.
             let from = from.borrow().clone();
             let mut bytes = bytes.borrow_mut();
-            let at = place(&bytes, &args[1], from.len())?;
+            let bytes = Rc::make_mut(&mut bytes);
+            let at = place(bytes, &args[1], from.len())?;
             bytes[at].copy_from_slice(&from);
             Ok(Value::Nil)
         },
@@ -1475,8 +1479,9 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
         return Err("bad arguments".into());
     };
     let mut bytes = bytes.borrow_mut();
+    let bytes = Rc::make_mut(&mut bytes);
     let size = width.bits() as usize / 8;
-    let at = place(&bytes, &args[1], size)?;
+    let at = place(bytes, &args[1], size)?;
     if big {
         bytes[at].copy_from_slice(&bits.to_be_bytes()[8 - size..]);
     } else {
@@ -1488,29 +1493,15 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
 fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
     arity(args, 2)?;
     c.want(&args[1], &args[0], "the second argument")?;
-    match c.resolve(&args[0]) {
-        _ if c.is_integer(&args[0]) => Ok(args[0].clone()),
-        ty if c.is_ordered(&ty) => Ok(ty),
-        ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| ty),
-        ty => Err(format!(
-            "takes integers, Floats, Chars or Strs, not {}",
-            c.display(&ty)
-        )),
-    }
+    c.require_order(&args[0], "the type of the arguments")?;
+    Ok(args[0].clone())
 }
 
 /// The smaller (or larger) of two values of one ordered type.
 fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
     let b = args.pop().expect("two arguments");
     let a = args.pop().expect("two arguments");
-    let less = match (&a, &b) {
-        (Value::Int(x), Value::Int(y)) => x <= y,
-        (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1) <= b.int().map(|i| i.1),
-        (Value::Float(x), Value::Float(y)) => x <= y,
-        (Value::Str(x), Value::Str(y)) => x <= y,
-        (Value::Char(x), Value::Char(y)) => x <= y,
-        _ => true,
-    };
+    let less = compare(&a, &b, Floats::Numbers, &mut 0).is_some_and(Ordering::is_le);
     if less == smaller { a } else { b }
 }
 

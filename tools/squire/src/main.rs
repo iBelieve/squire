@@ -689,7 +689,7 @@ mod tests {
         // A todo() in a package file: an error of its own, and the others
         // still show.
         let unfinished = todo.replace(
-            "    fn all() -> Result<List<Item>, Str> {\n        Ok(list(items))\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
             "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
         );
         assert_ne!(unfinished, todo);

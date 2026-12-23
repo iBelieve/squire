@@ -611,6 +611,7 @@ impl Reader<'_> {
                 Some(At {
                     pos,
                     node: Raw::Name(text),
+                    ..
                 }),
                 TypeExpr::Named(ty, _),
             ) if &**ty == "Str" => Some(At::new(*pos, Value::Str(text.clone()))),
