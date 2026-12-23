@@ -1,0 +1,390 @@
+// What the checker found out, as numbers (wire.sq): what an input defines, and
+// what its tree says once it is checked. An expression is there as its place, its note,
+// and then what it is: for one that is short for something else, what that is.
+use @/changes/Input
+use @/known/{Global, Held, Known, TypeInfo}
+use @/lexer/Pos
+use @/notes/Note
+use @/program/Shown
+use @/tree/{Expr, ExprKind, Function}
+use @/types/{Eff, Scheme, Ty, WIDTHS, Width}
+use @/wire/Writer
+
+/// The parts of a note, each of which is there if its bit is.
+let HAS_TYPE = u32(1)
+let HAS_CALLEE_TYPE = u32(2)
+let IS_ENDLESS = u32(4)
+let HAS_LOOKS = u32(8)
+let ITEM_CHANGES = u32(16)
+let IF_HELD = u32(32)
+let SHARES = u32(64)
+
+fn bit(is_set: Bool, of: U32) -> U32 { if is_set { of } else { 0 } }
+
+/// Write the note of an expression of a checked tree. Gives what the expression is, or
+/// what it is short for.
+pub fn Writer.noted(self, expr: Expr) -> ExprKind {
+    let note = expr.note
+    if self.solved is None {
+        return expr.kind
+    }
+    let share = match note.share { .No => u32(0), .IfHeld => IF_HELD, .Yes => SHARES }
+    self.put(
+        bit(note.ty is Some(_), HAS_TYPE)
+            | bit(note.callee_type is Some(_), HAS_CALLEE_TYPE)
+            | bit(note.is_endless, IS_ENDLESS)
+            | bit(note.looks is Some(_), HAS_LOOKS)
+            | bit(note.item_changes, ITEM_CHANGES)
+            | share,
+    )
+    if let Some(ty) = note.ty {
+        self.solved_type(ty)
+    }
+    if let Some(ty) = note.callee_type {
+        self.solved_type(ty)
+    }
+    if let Some(names) = note.looks {
+        self.count(names.len())
+        for (name, ty) in names {
+            self.text(name)
+            self.solved_type(ty)
+        }
+    }
+    match (note.means, expr.kind) {
+        // The loop over a Stream's own is there too (`stream_loop`).
+        (_, .For { .. }) | (None, _) => expr.kind,
+        (Some(longer), _) => longer.kind,
+    }
+}
+
+/// The type of a checked function, and the built-in function that it stands for, if it
+/// does.
+pub fn Writer.noted_function(self, def: Function) {
+    match def.note.ty {
+        None => self.put(0),
+        Some(ty) => {
+            self.put(1)
+            self.solved_type(ty)
+        }
+    }
+    self.optional_text(def.builtin)
+}
+
+/// What a call in a checked tree runs, and what it leaves out.
+pub fn Writer.called(self, note: Note) {
+    if self.solved is None {
+        return nil
+    }
+    match note.callee {
+        None => self.put(0),
+        Some(.Builtin) => self.put(1),
+        Some(.Method(name)) => {
+            self.put(2)
+            self.text(name)
+        }
+        Some(.Static(name)) => {
+            self.put(3)
+            self.text(name)
+        }
+        Some(.Trait(name)) => {
+            self.put(4)
+            self.text(name)
+        }
+    }
+    self.filled(note)
+}
+
+/// The defaults of what a call or a record in a checked tree leaves out, each with its
+/// place, and the type arguments.
+pub fn Writer.filled(self, note: Note) {
+    if self.solved is None {
+        return nil
+    }
+    let Some(filled) = note.filled else {
+        self.put(0)
+        return self.put(0)
+    }
+    self.count(filled.defaults.len())
+    for (place, value) in filled.defaults {
+        self.count(place)
+        self.expr(value)
+    }
+    self.count(filled.type_args.len())
+    for ty in filled.type_args {
+        self.solved_type(ty)
+    }
+}
+
+/// The `while let` that a loop over a Stream is short for, but for its body, which is
+/// the loop's.
+pub fn Writer.stream_loop(self, note: Note) {
+    if self.solved is None {
+        return nil
+    }
+    let Some(longer) = note.means else { return self.put(0) }
+    let .WhileLet { at, pattern, value, .. } = longer.kind else { return self.put(0) }
+    self.put(1)
+    self.pos(longer.at)
+    let _ = self.noted(longer)
+    self.pos(at)
+    self.pattern(pattern)
+    self.expr(value)
+}
+
+/// A type in which unknowns may be solved since, as the code runs with it: a Port, anywhere
+/// in it, is a U16.
+fn Writer.solved_type(self, ty: Ty) {
+    let Some(checker) = self.solved else { return self.known_type(ty) }
+    self.known_type(checker.known.plain(checker.unknowns.settled(ty)))
+}
+
+fn Writer.known_type(self, ty: Ty) {
+    match ty {
+        .Nil => self.put(0),
+        .Bool => self.put(1),
+        .Integer(width) => {
+            self.put(2)
+            self.put(width.number())
+        }
+        .Float => self.put(3),
+        .Char => self.put(4),
+        .Str => self.put(5),
+        .Bytes => self.put(6),
+        .Range => self.put(7),
+        .Writer => self.put(8),
+        .List(item) => {
+            self.put(9)
+            self.known_type(item)
+        }
+        .Iter { item, eff } => {
+            self.put(10)
+            self.known_type(item)
+            self.effect(eff)
+        }
+        .Tuple(parts) => {
+            self.put(11)
+            self.known_types(parts)
+        }
+        .Fn { params, ret, eff } => {
+            self.put(12)
+            self.known_types(params)
+            self.known_type(ret)
+            self.effect(eff)
+        }
+        .Named { name, args } => {
+            self.put(13)
+            self.text(name)
+            self.known_types(args)
+        }
+        .Var(n) => {
+            self.put(14)
+            self.count(n)
+        }
+        .Param(n) => {
+            self.put(15)
+            self.count(n)
+        }
+    }
+}
+
+fn Writer.known_types(self, types: List<Ty>) {
+    self.count(types.len())
+    for ty in types {
+        self.known_type(ty)
+    }
+}
+
+fn Writer.effect(self, eff: Eff) {
+    match eff {
+        .Suspends => self.put(0),
+        .Params(numbers) => {
+            self.put(1)
+            self.count(numbers.len())
+            for n in numbers {
+                self.count(n)
+            }
+        }
+        .Node(n) => {
+            self.put(2)
+            self.count(n)
+        }
+    }
+}
+
+/// Its number, in the order of `WIDTHS`.
+fn Width.number(self) -> U32 {
+    match self { .U8 => 0, .U16 => 1, .U32 => 2, .U64 => 3, .S8 => 4, .S16 => 5, .S32 => 6, .S64 => 7 }
+}
+
+/// What the input defines, and the methods it took away.
+pub fn Writer.defined(self, input: Input, known: Known, removed: Set<Str>) {
+    self.names(removed.iter().to_list())
+    let globals = input.defined.iter().to_list()
+    self.count(globals.len())
+    for name in globals {
+        self.text(name)
+        self.global(known.globals[name])
+        self.optional_text(known.owners.get(name))
+    }
+    var types: List<Str> = []
+    for stmt in input.program {
+        if let .Type(def) = stmt.kind {
+            types.push(def.name.means)
+        }
+    }
+    self.count(types.len())
+    for name in types {
+        self.text(name)
+        self.type_info(known.types[name])
+    }
+    self.count(input.impls.len())
+    for of in input.impls.iter() {
+        self.text(of.0)
+        self.text(of.1)
+        self.text(known.impls[of].title)
+    }
+}
+
+fn Writer.global(self, of: Global) {
+    self.scheme(of.scheme)
+    self.put(match of.kind { .Let => 0, .Var => 1, .Fn => 2 })
+    self.flag(of.is_static)
+}
+
+fn Writer.scheme(self, scheme: Scheme) {
+    self.names(scheme.params)
+    self.count(scheme.bounds.len())
+    for traits in scheme.bounds {
+        self.names(traits)
+    }
+    self.known_type(scheme.ty)
+    self.count(scheme.effects)
+}
+
+fn Writer.type_info(self, info: TypeInfo) {
+    self.names(info.generics)
+    match info.body {
+        .Record(fields) => {
+            self.put(0)
+            self.held_fields(fields)
+        }
+        .Refined(base) => {
+            self.put(2)
+            self.known_type(base)
+        }
+        .Enum(cases) => {
+            self.put(1)
+            self.count(cases.len())
+            for (name, held) in cases {
+                self.text(name)
+                self.held(held)
+            }
+        }
+    }
+    self.flag(info.is_class)
+    self.flag(info.is_resource)
+    self.names(info.vars)
+}
+
+fn Writer.held(self, held: Held) {
+    match held {
+        .Nothing => self.put(0),
+        .One(ty) => {
+            self.put(1)
+            self.known_type(ty)
+        }
+        .Fields(fields) => {
+            self.put(2)
+            self.held_fields(fields)
+        }
+    }
+}
+
+fn Writer.held_fields(self, fields: List<(Str, Ty)>) {
+    self.count(fields.len())
+    for (name, ty) in fields {
+        self.text(name)
+        self.known_type(ty)
+    }
+}
+
+pub fn Writer.places(self, all: List<Pos>) {
+    self.count(all.len())
+    for at in all {
+        self.pos(at)
+    }
+}
+
+/// What each statement gave, to show at a prompt.
+pub fn Writer.shown(self, all: List<Shown>) {
+    self.count(all.len())
+    for one in all {
+        match one {
+            .Nothing => self.put(0),
+            .Value(ty) => {
+                self.put(1)
+                self.text(ty)
+            }
+            .Defined(globals) => {
+                self.put(2)
+                self.count(globals.len())
+                for (name, ty) in globals {
+                    self.text(name)
+                    self.text(ty)
+                }
+            }
+            .Note(text) => {
+                self.put(3)
+                self.text(text)
+            }
+            .Test(name) => {
+                self.put(4)
+                self.text(name)
+            }
+        }
+    }
+}
+
+/// The numbers and texts that `write` makes.
+fn sent(write: fn(Writer)) -> (List<U32>, List<Str>) {
+    let writer = Writer.new()
+    await write(writer)
+    let (numbers, texts, _) = writer.finish()
+    (numbers[0], texts)
+}
+
+test "types are sent as numbers" {
+    let big = Ty.Integer(.S64)
+    let cases: List<(Ty, List<U32>)> = [
+        (.Nil, [0]),
+        (.Bool, [1]),
+        (.Float, [3]),
+        (.Char, [4]),
+        (.Str, [5]),
+        (.Bytes, [6]),
+        (.Range, [7]),
+        (.Writer, [8]),
+        (.List(.Bool), [9, 1]),
+        (.Iter { item: big, eff: .Suspends }, [10, 2, 7, 0]),
+        (.Tuple([.Str, .Nil]), [11, 2, 5, 0]),
+        (.Fn { params: [.Str], ret: .Nil, eff: .Params([1, 2]) }, [12, 1, 5, 0, 1, 2, 1, 2]),
+        (.Fn { params: [], ret: .Nil, eff: .Node(6) }, [12, 0, 0, 2, 6]),
+        (.Named { name: "Box", args: [big] }, [13, 0, 1, 2, 7]),
+        (.Var(4), [14, 4]),
+        (.Param(1), [15, 1]),
+    ]
+    for (ty, numbers) in cases {
+        assert_eq(sent(fn(writer) { writer.known_type(ty) }).0, numbers)
+    }
+    let widths = sent(fn(writer) {
+        for width in WIDTHS {
+            writer.known_type(.Integer(width))
+        }
+    })
+    assert_eq(widths.0, [2, 0, 2, 1, 2, 2, 2, 3, 2, 4, 2, 5, 2, 6, 2, 7])
+}
+
+test "what statements show is sent as numbers" {
+    let all: List<Shown> = [.Nothing, .Value("Int"), .Defined([("x", "Int"), ("y", "Str")]), .Note("record P"), .Test("adds")]
+    assert_eq(sent(fn(writer) { writer.shown(all) }), ([5, 0, 1, 0, 2, 2, 1, 0, 2, 3, 3, 4, 4, 5], ["Int", "x", "y", "Str", "record P", "adds"]))
+}

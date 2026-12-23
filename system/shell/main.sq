@@ -621,7 +621,7 @@ test "each command does its own work" {
         ("write x hi", ["saved x version 1"]),
         ("mv x y", []),
         ("cat y", ["hi"]),
-        ("versions y", ["labels: private, yours", "v1            2 bytes  0123456789abcdef"]),
+        ("versions y", ["labels: private, yours", "v1    -                        2 bytes  0123456789abcdef"]),
         ("revert y 1", ["y version 2 is version 1 again"]),
         ("rm y", []),
         ("ls", []),

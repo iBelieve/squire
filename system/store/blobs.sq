@@ -1,12 +1,16 @@
-// Blobs: the contents of files, each in a file named by its hash.
+// Blobs: the contents of files, each in a file named by its hash. A blob has
+// a count of the versions that use it, of any file, and goes with the last.
 use @/store/{PART, Store, TMP}
 use @/versions/{Hash, Saved}
-use ext4/{Disk, Inode, MAX_READ}
+use ext4/{Disk, Inode, MAX_READ, formatted, inode_at}
 use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
 let BLOBS = "/squire/blobs"
+
+/// The extended attribute with how many versions use a blob.
+let USES = "user.squire.uses"
 
 fn folder_of(saved: Saved) -> Str {
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
@@ -16,23 +20,75 @@ fn path_of(saved: Saved) -> Str {
     "{folder_of(saved)}/{saved.hash}"
 }
 
-/// Make sure the blob `saved`, which is of `data`, is there: a change.
+/// Count one more use of the blob `saved`, which is of `data`, and make it if
+/// it is not there: a change.
 pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str>
     requires saved.size == data.len()
 {
     if store.find(path_of(saved))? is Some(_) {
-        return Ok(nil)
+        return keep_again(store, saved)
     }
     store.make_folders(folder_of(saved))?
-    let _ = store.make_file(path_of(saved), data)?
-    Ok(nil)
+    set_uses(store, store.make_file(path_of(saved), data)?, 1)
+}
+
+/// Count one more use of the blob `saved`, which a version has: a change.
+pub fn keep_again<D: Disk>(store: Store<D>, saved: Saved) -> Result<Nil, Str> {
+    let Some(blob) = store.find(path_of(saved))? else { return missing() }
+    match uses(store, blob)? {
+        Some(count) => set_uses(store, blob, count + 1),
+        None => Ok(nil),
+    }
+}
+
+/// Count one use less of the blob `saved`, and remove it if that was the
+/// last: a change. A version can go even if its contents are missing or
+/// damaged: else its file could not be saved any more.
+pub fn release<D: Disk>(store: Store<D>, saved: Saved) -> Result<Nil, Str> {
+    match counted(store, saved) {
+        Ok(Some((_, 1))) => store.volume.remove(store.inode(folder_of(saved))?, saved.hash),
+        Ok(Some((blob, count))) => set_uses(store, blob, count - 1),
+        Ok(None) => Ok(nil),
+        Err(why) => {
+            print("the contents {saved.hash} stay on the disk: {why}")
+            Ok(nil)
+        }
+    }
+}
+
+/// The blob `saved` and how many versions use it, if it is there and says.
+fn counted<D: Disk>(store: Store<D>, saved: Saved) -> Result<Option<(Inode, Int)>, Str> {
+    let Some(blob) = store.find(path_of(saved))? else { return Ok(None) }
+    Ok(uses(store, blob)?.map(fn(count) { (blob, count) }))
+}
+
+/// How many versions use `blob`. None if the disk does not say: it is
+/// damaged, and the blob stays for good.
+fn uses<D: Disk>(store: Store<D>, blob: Inode) -> Result<Option<Int>, Str> {
+    for attribute in store.volume.attributes(blob)? {
+        if attribute.name == USES {
+            return Ok(match attribute.value.utf8().unwrap_or("").parse_int() {
+                Ok(count) => if count > 0 { Some(count) } else { None },
+                Err(_) => None,
+            })
+        }
+    }
+    Ok(None)
+}
+
+fn set_uses<D: Disk>(store: Store<D>, blob: Inode, count: Int) -> Result<Nil, Str> {
+    store.volume.set_attribute(blob, USES, bytes(str(count)))
+}
+
+fn missing<T>() -> Result<T, Str> {
+    Err("a version of the file is missing its contents")
 }
 
 /// The file with the blob `saved`.
 fn find<D: Disk>(store: Store<D>, saved: Saved) -> Result<Inode, Str> {
     match store.find(path_of(saved))? {
         Some(file) => if file.size == saved.size { Ok(file) } else { corrupt() },
-        None => Err("a version of the file is missing its contents"),
+        None => missing(),
     }
 }
 
@@ -114,15 +170,17 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
     Ok(nil)
 }
 
-/// Make it, of which there is some, a blob, unless that is there already: a
-/// change.
+/// Make it, of which there is some, a blob, unless that is there already, and
+/// count one more use of that: a change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
     let saved = Saved { hash: Hash(self.hasher.finish().hex()), size: self.size }
     if store.find(path_of(saved))? is Some(_) {
         store.volume.remove(store.inode(TMP)?, self.name)?
+        keep_again(store, saved)?
     } else {
         store.make_folders(folder_of(saved))?
         store.volume.rename(store.inode(TMP)?, self.name, store.inode(folder_of(saved))?, saved.hash)?
+        set_uses(store, store.inode(path_of(saved))?, 1)?
     }
     Ok(saved)
 }
@@ -153,4 +211,49 @@ fn remove_draft<D: Disk>(store: Store<D>, name: Str) -> Nil {
     if removed is Err(_) {
         store.leftovers.push(name)
     }
+}
+
+test "a blob goes with its last use" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    let there = fn() { Ok(store.find(path_of(saved))? is Some(_)) }
+    assert_eq(store.change(fn() { keep_again(store, saved) }), Err("a version of the file is missing its contents"))
+    store.change(fn() { keep(store, saved, data) })?
+    store.change(fn() { keep(store, saved, data) })?
+    store.change(fn() { keep_again(store, saved) })?
+    assert_eq(uses(store, store.inode(path_of(saved))?)?, Some(3))
+    for left in [2, 1] {
+        store.change(fn() { release(store, saved) })?
+        assert_eq(uses(store, store.inode(path_of(saved))?)?, Some(left))
+    }
+    store.change(fn() { release(store, saved) })?
+    assert(!there()?, "it is still there")
+    // A version whose contents are missing can still go.
+    store.change(fn() { release(store, saved) })?
+}
+
+test "a blob that does not say how many use it stays" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    store.change(fn() { keep(store, saved, data) })?
+    for count in ["", "0", "many"] {
+        store.change(fn() { store.volume.set_attribute(store.inode(path_of(saved))?, USES, bytes(count)) })?
+        store.change(fn() { keep_again(store, saved) })?
+        store.change(fn() { release(store, saved) })?
+        assert_eq(load_all(store, saved)?, data)
+    }
+}
+
+test "a version goes even if its blob is damaged" {
+    let disk = formatted(.Checked)?
+    let store = Store.open(disk)?
+    let saved = Saved.of(bytes("text"))
+    store.change(fn() { keep(store, saved, bytes("text")) })?
+    let at = inode_at(store.inode(path_of(saved))?.number)
+    disk.data[at + 4] = disk.data[at + 4] ^ 1
+    let again = Store.open(disk)?
+    assert(again.find(path_of(saved)) is Err(_), "the damage was not noticed")
+    again.change(fn() { release(again, saved) })?
 }

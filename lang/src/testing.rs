@@ -84,8 +84,7 @@ use crate::diag::{Diagnostic, Kind};
 use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
-use crate::package::{Source, Wrong, own_name};
-use crate::parser::prelude;
+use crate::package::{Source, own_name};
 use crate::prove::Proofs;
 use crate::risk::{Risk, Taken};
 use crate::types::Ty;
@@ -156,19 +155,14 @@ fn why_unset(unset: &[(Rc<str>, String)], message: &str) -> Option<String> {
 
 /// A program or a library, checked: the prelude and its code.
 fn program(source: &Source) -> Result<(Checker, Vec<Block>), String> {
-    let read = source
-        .read(&HashSet::new())
-        .map_err(|wrong| source.locate(Wrong::message(wrong)))?;
-    let mut checker = Checker::default();
-    let prelude = prelude();
-    checker
-        .check_program(&prelude)
-        .map_err(|e| format!("the prelude: {e}"))?;
-    checker.private = read.private;
-    checker
-        .check_program(&read.block)
-        .map_err(|e| source.locate(format!("type error: {e}")))?;
-    Ok((checker, vec![prelude, read.block]))
+    let (mut checker, prelude) = Checker::new();
+    source
+        .read_for(&mut checker, &HashSet::new())
+        .map_err(|wrong| source.locate(wrong.message()))?;
+    let checked = source
+        .check(&mut checker, None, false)
+        .map_err(|refusal| source.locate(refusal.message()))?;
+    Ok((checker, vec![prelude.block, checked.block]))
 }
 
 /// The contracts of a program or a library, and which of them compiled code
@@ -185,10 +179,9 @@ pub fn proofs(source: &Source) -> Result<Proofs, String> {
 
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
-    let mut checker = Checker::default();
-    let checked = crate::module::check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
+    let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
     Ok(crate::compile::proofs(
-        &checker,
+        &checked.checker,
         &checked.blocks,
         &desc.called_by_glue(),
     ))
@@ -204,16 +197,15 @@ impl Suite {
     /// The tests of a world's file.
     pub fn of_world(mut desc: Descriptor) -> Result<Suite, String> {
         desc.source = desc.source.for_tests();
-        let mut checker = Checker::default();
-        let checked = crate::module::check_world(&desc, &mut checker).map_err(|e| desc.source.locate(e))?;
-        let read = desc.source.read(&desc.world_names()).map_err(Wrong::message)?;
+        let checked = crate::module::check_world(&desc).map_err(|e| desc.source.locate(e))?;
+        let fakes = &checked.read.faked.fakes;
         let imports = desc
             .imports
             .iter()
             .map(|func| {
                 let name = desc.import_name(func);
                 let why = match &func.interface {
-                    _ if desc.has_fake(func, &read.fakes) => "its fake does not have it".into(),
+                    _ if desc.has_fake(func, fakes) => "its fake does not have it".into(),
                     Some(interface) => {
                         let ty = type_name(interface);
                         format!("it is another component's (fake {ty} {{ ... }} can stand in for it)")
@@ -235,8 +227,8 @@ impl Suite {
         Ok(Suite {
             imports,
             exports: exports.map(|f| desc.export_name(f)).collect(),
-            faked: read.fakes.iter().map(|f| f.lines.clone()).collect(),
-            ..Suite::new(&desc.source, checker, checked.blocks)
+            faked: fakes.iter().map(|f| f.lines.clone()).collect(),
+            ..Suite::new(&desc.source, checked.checker, checked.blocks)
         })
     }
 

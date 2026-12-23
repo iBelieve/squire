@@ -12,7 +12,7 @@ use crate::ast::{
     yields,
 };
 use crate::builtins::{self, Does};
-use crate::check::{COLLECTION_CHANGES, Checker, Kind, Recorded, collection, is_self};
+use crate::check::{Checker, Kind, collection, is_self};
 use crate::types::{Eff, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -116,12 +116,21 @@ fn note_given(expr: &Expr, given: &mut HashSet<*const Expr>) {
     given.insert(&raw const *expr);
 }
 
+/// The methods of a Map and a Set that change it.
+const COLLECTION_CHANGES: &[&str] = &[
+    "Map.insert",
+    "Map.remove",
+    "Map.clear",
+    "Set.insert",
+    "Set.remove",
+    "Set.clear",
+];
+
 /// The name that stands for every function that is a value.
 const VALUES: &str = "(values)";
 
 pub struct Program<'a> {
     pub checker: &'a Checker,
-    pub rec: &'a Recorded,
     pub fns: &'a std::collections::HashMap<Rc<str>, Rc<FnDef>>,
     /// Those of the prelude, whose code comes first.
     prelude: &'a std::collections::HashSet<*const FnDef>,
@@ -152,14 +161,12 @@ pub struct Program<'a> {
 impl<'a> Program<'a> {
     pub fn new(
         checker: &'a Checker,
-        rec: &'a Recorded,
         fns: &'a std::collections::HashMap<Rc<str>, Rc<FnDef>>,
         prelude: &'a std::collections::HashSet<*const FnDef>,
         blocks: &[&'a Block],
     ) -> Program<'a> {
         let mut program = Program {
             checker,
-            rec,
             fns,
             prelude,
             locals: Default::default(),
@@ -227,7 +234,7 @@ impl<'a> Program<'a> {
     pub fn of_passed(&self, args: &[&At<Expr>], inside: bool) -> Changes {
         let mut does = Doing::default();
         for arg in args {
-            if matches!(self.ty(arg), None | Some(Ty::Fn(..) | Ty::Iter(..))) {
+            if matches!(arg.known_ty(), None | Some(Ty::Fn(..) | Ty::Iter(..))) {
                 // What made it gave it what it was passed.
                 self.scan_expr(arg, inside, &mut does);
                 self.passes(arg, inside, &mut does);
@@ -238,17 +245,21 @@ impl<'a> Program<'a> {
 
     /// If `arg` is a function or an Iter, what it does counts here, where it is
     /// passed to a function or gone through.
-    pub fn passes(&self, arg: &Expr, inside: bool, does: &mut Doing) {
-        if !matches!(self.ty(arg), None | Some(Ty::Fn(..) | Ty::Iter(..))) {
+    pub fn passes(&self, arg: &At<Expr>, inside: bool, does: &mut Doing) {
+        self.passes_as(arg, arg.known_ty(), inside, does);
+    }
+
+    fn passes_as(&self, arg: &Expr, ty: Option<&Ty>, inside: bool, does: &mut Doing) {
+        if !matches!(ty, None | Some(Ty::Fn(..) | Ty::Iter(..))) {
             return;
         }
         match arg {
             Expr::Await(inner) => self.passes(inner, inside, does),
             Expr::Fn(def) => {
-                walk(&def.body, false, &mut |node, _| {
-                    self.scan_node(&node, inside, does)
+                walk(&def.body, false, &mut |node, at| {
+                    self.scan_node(&node, at.ty, inside, does)
                 });
-                let ty = self.rec.fns.get(&Rc::as_ptr(def)).or(self.ty(arg));
+                let ty = def.ty.as_ref().or(ty);
                 if ty.is_none_or(gives_code) {
                     self.gives(def, inside, does);
                 }
@@ -282,17 +293,17 @@ impl<'a> Program<'a> {
     /// What the function or Iter that `def` gives does counts too: it runs
     /// where that is passed on, or gone through.
     fn gives(&self, def: &FnDef, inside: bool, does: &mut Doing) {
-        walk(&def.body, false, &mut |node, _| {
+        walk(&def.body, false, &mut |node, at| {
             if let Node::Expr(e) = node
-                && matches!(self.ty(e), Some(Ty::Fn(..) | Ty::Iter(..)))
+                && matches!(at.ty, Some(Ty::Fn(..) | Ty::Iter(..)))
             {
-                self.passes(e, inside, does);
+                self.passes_as(e, at.ty, inside, does);
             }
         });
     }
 
     /// Whether `e` is a value with functions or Iters in it.
-    fn holds_code(&self, e: &Expr) -> bool {
+    fn holds_code(&self, e: &At<Expr>) -> bool {
         fn within(ty: &Ty) -> bool {
             match ty {
                 Ty::Fn(..) | Ty::Iter(..) => true,
@@ -301,7 +312,7 @@ impl<'a> Program<'a> {
                 _ => false,
             }
         }
-        self.ty(e)
+        e.known_ty()
             .is_some_and(|ty| !matches!(ty, Ty::Fn(..) | Ty::Iter(..)) && within(ty))
     }
 
@@ -475,8 +486,8 @@ impl<'a> Program<'a> {
                         let names = pattern.names().into_iter().cloned();
                         self.defined.extend(names.map(|name| (name, i)));
                     }
-                    walk_stmt(stmt, false, &mut |node, _| {
-                        self.scan_node(&node, false, &mut does)
+                    walk_stmt(stmt, false, &mut |node, at| {
+                        self.scan_node(&node, at.ty, false, &mut does)
                     });
                 }
             }
@@ -543,7 +554,7 @@ impl<'a> Program<'a> {
         stmts.iter().for_each(|stmt| walk_stmt(stmt, true, &mut visit));
         for def in inner {
             let does = self.scan(&def.body, inside);
-            if let Some(ty) = self.rec.fns.get(&(def as *const FnDef)) {
+            if let Some(ty) = &def.ty {
                 values.own.all |= matches!(ty, Ty::Fn(_, _, Eff::Suspends));
                 values.own.ends |= self.takes_resource(ty);
             }
@@ -581,9 +592,9 @@ impl<'a> Program<'a> {
         if let Some(StmtKind::Expr(last)) = def.body.stmts.last().map(|stmt| &stmt.kind) {
             note_given(&last.node, &mut given);
         }
-        walk(&def.body, true, &mut |node, _| match node {
+        walk(&def.body, true, &mut |node, at| match node {
             Node::Stmt(StmtKind::Return(Some(value))) => note_given(&value.node, &mut given),
-            Node::Expr(e) => ends |= !given.contains(&(&raw const *e)) && self.ty(e).is_some_and(ended),
+            Node::Expr(e) => ends |= !given.contains(&(&raw const *e)) && at.ty.is_some_and(ended),
             _ => {}
         });
         ends
@@ -599,8 +610,8 @@ impl<'a> Program<'a> {
     /// whether it is the prelude's.
     pub fn scan(&self, block: &Block, inside: bool) -> Doing {
         let mut does = Doing::default();
-        walk(block, false, &mut |node, _| {
-            self.scan_node(&node, inside, &mut does)
+        walk(block, false, &mut |node, at| {
+            self.scan_node(&node, at.ty, inside, &mut does)
         });
         does
     }
@@ -609,29 +620,27 @@ impl<'a> Program<'a> {
     /// in it.
     pub fn assigned(&self, block: &Block, inside: bool) -> BTreeSet<Rc<str>> {
         let mut does = Doing::default();
-        walk(block, true, &mut |node, _| {
-            self.scan_node(&node, inside, &mut does)
+        walk(block, true, &mut |node, at| {
+            self.scan_node(&node, at.ty, inside, &mut does)
         });
         does.assigned
     }
 
     pub fn scan_expr(&self, expr: &At<Expr>, inside: bool, does: &mut Doing) {
-        walk_expr(expr, false, &mut |node, _| self.scan_node(&node, inside, does));
+        walk_expr(expr, false, &mut |node, at| {
+            self.scan_node(&node, at.ty, inside, does)
+        });
     }
 
-    fn ty(&self, expr: &Expr) -> Option<&Ty> {
-        self.rec.exprs.get(&(expr as *const Expr))
-    }
-
-    fn scan_node(&self, node: &Node<'_>, inside: bool, does: &mut Doing) {
+    fn scan_node(&self, node: &Node<'_>, ty: Option<&Ty>, inside: bool, does: &mut Doing) {
         match node {
             Node::Stmt(StmtKind::Assign(target, op, _)) => match target {
                 Target::Var(name) => self.sets_var(name, does),
                 Target::Field(base, field) => self.sets_field(base, field, does),
                 Target::Index(list, _) => {
                     self.sets(list, does);
-                    if self
-                        .ty(list)
+                    if list
+                        .known_ty()
                         .is_none_or(|ty| collection(ty).is_some_and(|_| !is_list(ty)))
                     {
                         does.calls.insert("Map.insert".into());
@@ -643,8 +652,8 @@ impl<'a> Program<'a> {
             },
             Node::Expr(e) => {
                 does.own.reads |= matches!(e, Expr::Var(name) if self.is_var(name));
-                does.own.ends |= self.ty(e).is_some_and(|ty| self.checker.affine(ty));
-                if let Some(Ty::Named(name, _)) = self.ty(e) {
+                does.own.ends |= ty.is_some_and(|ty| self.checker.affine(ty));
+                if let Some(Ty::Named(name, _)) = ty {
                     if self
                         .checker
                         .types()
@@ -680,10 +689,10 @@ impl<'a> Program<'a> {
 
     /// The list at `place` changes there. One that a call gives is in no
     /// place.
-    fn sets(&self, place: &Expr, does: &mut Doing) {
-        match place {
+    fn sets(&self, place: &At<Expr>, does: &mut Doing) {
+        match &place.node {
             Expr::Var(name) => self.sets_var(name, does),
-            Expr::Field(base, field) => match self.ty(base) {
+            Expr::Field(base, field) => match base.known_ty() {
                 Some(Ty::Named(name, _)) if !self.is_class(name) => self.sets(base, does),
                 Some(Ty::Tuple(_)) => self.sets(base, does),
                 _ => self.sets_field(base, field, does),
@@ -697,8 +706,8 @@ impl<'a> Program<'a> {
         self.checker.types().get(name).is_some_and(|info| info.class)
     }
 
-    fn sets_field(&self, base: &Expr, field: &Rc<str>, does: &mut Doing) {
-        match self.ty(base) {
+    fn sets_field(&self, base: &At<Expr>, field: &Rc<str>, does: &mut Doing) {
+        match base.known_ty() {
             Some(Ty::Named(class, _)) => {
                 does.own.fields.insert((class.clone(), field.clone()));
             }
@@ -709,12 +718,12 @@ impl<'a> Program<'a> {
     fn scan_call(&self, e: &Expr, inside: bool, does: &mut Doing) {
         match e {
             // It runs the code that makes the items.
-            Expr::For(_, iter, ..) if matches!(self.ty(iter), Some(Ty::Iter(..))) => {
+            Expr::For(_, iter, ..) if matches!(iter.known_ty(), Some(Ty::Iter(..))) => {
                 self.passes(iter, inside, does);
             }
             Expr::For(_, iter, ..)
-                if !self
-                    .ty(iter)
+                if !iter
+                    .known_ty()
                     .is_some_and(|ty| is_list(ty) || matches!(ty, Ty::Str | Ty::Range)) =>
             {
                 does.values = true;
@@ -728,7 +737,7 @@ impl<'a> Program<'a> {
             }
             Expr::Call(callee, args, made) => {
                 args.all().iter().for_each(|arg| self.passes(arg, inside, does));
-                if let Some(name) = &*made.borrow() {
+                if let Some(name) = made {
                     does.calls.insert(name.clone());
                     self.sets_lent(name, args, does);
                     return;
@@ -744,7 +753,7 @@ impl<'a> Program<'a> {
                         if self.function(name, inside).is_some() {
                             does.calls.insert(name.clone());
                         } else if let Some(builtin) = builtins::find(name) {
-                            self.scan_builtin(builtin.effect, args.given.first().map(|a| &a.node), does);
+                            self.scan_builtin(builtin.effect, args.given.first(), does);
                         }
                     }
                     Expr::Var(name) if self.function(name, inside).is_some() => {
@@ -754,9 +763,7 @@ impl<'a> Program<'a> {
                         self.sets(&args.given[0], does);
                     }
                     Expr::Var(name) => match builtins::find(name) {
-                        Some(builtin) => {
-                            self.scan_builtin(builtin.effect, args.given.first().map(|a| &a.node), does)
-                        }
+                        Some(builtin) => self.scan_builtin(builtin.effect, args.given.first(), does),
                         None => does.values = true,
                     },
                     _ => does.values = true,
@@ -765,7 +772,7 @@ impl<'a> Program<'a> {
             Expr::Method(base, name, args, callee) => {
                 self.passes(base, inside, does);
                 args.all().iter().for_each(|arg| self.passes(arg, inside, does));
-                match &*callee.borrow() {
+                match callee {
                     Callee::Builtin => match builtins::find(name) {
                         Some(builtin) => self.scan_builtin(builtin.effect, Some(base), does),
                         None => does.values = true,
@@ -787,7 +794,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn scan_builtin(&self, effect: Does, first: Option<&Expr>, does: &mut Doing) {
+    fn scan_builtin(&self, effect: Does, first: Option<&At<Expr>>, does: &mut Doing) {
         match effect {
             Does::Nothing | Does::Prints => {}
             Does::Runs => does.values = true,
@@ -826,18 +833,18 @@ impl<'a> Program<'a> {
         walk(block, true, &mut |node, _| match node {
             Node::Stmt(StmtKind::Contract(_)) => more = true,
             Node::Stmt(StmtKind::Assign(Target::Field(base, _), ..)) => {
-                more |= matches!(self.ty(base).cloned().unwrap_or(Ty::Nil), Ty::Named(name, _) if self.has_rules(&name));
+                more |= matches!(base.known_ty().cloned().unwrap_or(Ty::Nil), Ty::Named(name, _) if self.has_rules(&name));
             }
             Node::Expr(Expr::Record(Maker::Record(name), ..)) => more |= self.has_rules(name),
-            Node::Expr(Expr::Call(callee, _, made)) => match (&*made.borrow(), &callee.node) {
+            Node::Expr(Expr::Call(callee, _, made)) => match (made, &callee.node) {
                 (Some(name), _) | (None, Expr::Var(name)) => asks(name),
                 _ => {}
             },
             Node::Expr(Expr::Method(base, _, _, callee)) => {
                 // It may change an object it is in a method of.
-                more |= matches!(self.ty(base).cloned().unwrap_or(Ty::Nil), Ty::Named(name, _)
+                more |= matches!(base.known_ty().cloned().unwrap_or(Ty::Nil), Ty::Named(name, _)
                     if self.has_rules(&name) && self.checker.types()[&name].class);
-                if let Callee::Method(name) | Callee::Static(name) = &*callee.borrow() {
+                if let Callee::Method(name) | Callee::Static(name) = callee {
                     asks(name);
                 }
             }

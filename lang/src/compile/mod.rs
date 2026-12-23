@@ -67,8 +67,7 @@ mod wit;
 mod wit_stream;
 
 use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
-use crate::check::{Body, Checker, Recorded, replace_params};
-use crate::parser::{parse, prelude};
+use crate::check::{Body, Checker, replace_params};
 use crate::prove::Proofs;
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
@@ -135,20 +134,15 @@ pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> R
             ));
         }
     }
-    let prelude = prelude();
-    let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
-    let mut checker = Checker::default();
-    checker
-        .check_program(&prelude)
-        .map_err(|e| format!("the prelude: {e}"))?;
-    checker
-        .check_program(&program)
-        .map_err(|e| format!("type error: {e}"))?;
+    let (mut checker, prelude) = Checker::new();
+    let program = checker
+        .code(source, 1, None)
+        .map_err(|refusal| refusal.message())?
+        .block;
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let rec = checker.recorded();
-    let mut c = Compiler::new(&checker, rec, &[&prelude, &program], Some(&[]));
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some(&[]));
     if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -168,18 +162,17 @@ pub fn world_module(
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
     }
-    let mut checker = Checker::default();
-    let checked = crate::module::check_world(desc, &mut checker)?;
+    let checked = crate::module::check_world(desc)?;
+    let checker = &checked.checker;
     if crate::diag::in_ci()
-        && let Some(error) = crate::diag::todo_error(&checker)
+        && let Some(error) = crate::diag::todo_error(checker)
     {
         return Err(error);
     }
-    let rec = checker.recorded();
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let roots = desc.called_by_glue();
     let prove = (profile == Profile::Release).then_some(&roots[..]);
-    let mut c = Compiler::new(&checker, rec, &blocks, prove);
+    let mut c = Compiler::new(checker, &blocks, prove);
     if let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -339,7 +332,7 @@ pub fn world_module(
 /// the functions that other code calls.
 pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
     let all: Vec<&Block> = blocks.iter().collect();
-    Compiler::new(checker, checker.recorded(), &all, Some(roots)).proofs
+    Compiler::new(checker, &all, Some(roots)).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -357,9 +350,8 @@ pub(crate) fn test_module(
     tests: &[&Stmt],
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
-    let rec = checker.recorded();
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, rec, &all, None);
+    let mut c = Compiler::new(checker, &all, None);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -524,7 +516,6 @@ type Inst = (Rc<str>, Vec<Ty>, Vec<bool>);
 
 pub struct Compiler<'a> {
     pub checker: &'a Checker,
-    pub rec: &'a Recorded,
     pub m: ModuleBuilder,
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
@@ -596,12 +587,7 @@ pub struct Compiler<'a> {
 impl<'a> Compiler<'a> {
     /// With `prove`, the functions that other code calls, compiled code does
     /// not check the contracts that are proved.
-    fn new(
-        checker: &'a Checker,
-        rec: &'a Recorded,
-        blocks: &[&'a Block],
-        prove: Option<&[Rc<str>]>,
-    ) -> Compiler<'a> {
+    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<&[Rc<str>]>) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -624,9 +610,10 @@ impl<'a> Compiler<'a> {
                 for method in &def.methods {
                     fns.insert(method.name.clone().expect("named"), method.clone());
                 }
-                let (Some(t), Ok(target)) = (traits.get(&def.trait_name), checker.impl_target(def)) else {
+                let Some(t) = traits.get(&def.trait_name) else {
                     continue;
                 };
+                let target = checker.impl_target(def);
                 for m in &t.methods {
                     let name: Rc<str> = format!("{}.{}", def.target, m.def.method_name()).into();
                     if m.default && !fns.contains_key(&name) {
@@ -661,11 +648,10 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         let proofs = prove.map_or_else(Proofs::default, |roots| {
-            crate::prove::prove(checker, rec, &fns, &prelude, blocks, roots)
+            crate::prove::prove(checker, &fns, &prelude, blocks, roots)
         });
         Compiler {
             checker,
-            rec,
             proofs,
             m: ModuleBuilder::default(),
             fns,

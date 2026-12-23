@@ -402,13 +402,8 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
     }
 
-    fn ty(&self, e: &Expr) -> Ty {
-        self.program
-            .rec
-            .exprs
-            .get(&(e as *const Expr))
-            .cloned()
-            .unwrap_or(Ty::Nil)
+    fn ty(&self, e: &At<Expr>) -> Ty {
+        e.known_ty().cloned().unwrap_or(Ty::Nil)
     }
 
     fn info(&self, name: &str) -> Option<&'p TypeInfo>
@@ -817,8 +812,8 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// The code changes something in `place`: if that is in the method's own
     /// object, its invariants may be broken until it returns.
-    fn breaks(&mut self, s: &mut State, place: &Expr) {
-        match place {
+    fn breaks(&mut self, s: &mut State, place: &At<Expr>) {
+        match &place.node {
             Expr::Field(base, field) if is_self(base) => self.breaks_own(s, base, field),
             Expr::Field(base, _) | Expr::Index(base, _) => self.breaks(s, base),
             _ => {}
@@ -827,7 +822,7 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// The method being followed changes the field `field` of its own object,
     /// which is `base`.
-    fn breaks_own(&mut self, s: &mut State, base: &Expr, field: &str) {
+    fn breaks_own(&mut self, s: &mut State, base: &At<Expr>, field: &str) {
         if let Ty::Named(class, _) = self.ty(base)
             && self.program.is_ruled(&class, field)
             && let Some(object) = s.vars.get("self").map(|var| var.val.clone())
@@ -1497,13 +1492,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..) => {}
             StmtKind::Fn(def) => {
-                let ty = self
-                    .program
-                    .rec
-                    .fns
-                    .get(&Rc::as_ptr(def))
-                    .cloned()
-                    .unwrap_or(Ty::Nil);
+                let ty = def.ty.clone().unwrap_or(Ty::Nil);
                 let val = self.closure(s, def, &ty)?;
                 if let Some(name) = &def.name {
                     self.bind(s, name, val, ty);
@@ -1775,7 +1764,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         };
         match target {
             Target::Var(name) => {
-                let ty = match self.program.rec.targets.get(&(&raw const value.node)) {
+                let ty = match value.note.as_ref().and_then(|note| note.target.as_ref()) {
                     Some(ty) => ty.clone(),
                     None => self.ty(value),
                 };
@@ -1885,12 +1874,12 @@ impl<'p, 'a> Walk<'p, 'a> {
 
 // Expressions.
 impl Walk<'_, '_> {
-    fn expr(&mut self, s: &mut State, e: &Expr) -> Go<Val> {
+    fn expr(&mut self, s: &mut State, e: &At<Expr>) -> Go<Val> {
         if s.dead {
             return Ok(Val::Nil);
         }
         self.fuel = self.fuel.checked_sub(1).ok_or(GaveUp)?;
-        Ok(match e {
+        Ok(match &e.node {
             Expr::Nil => Val::Nil,
             Expr::Bool(b) => Val::Bool(Rc::new(Fact::is(*b))),
             Expr::Int(n, _) => Val::Int(Sum::number(*n)),
@@ -1958,10 +1947,8 @@ impl Walk<'_, '_> {
                 let end = self.expr(s, b)?;
                 Val::Range(self.number(&start, &Ty::Int), self.number(&end, &Ty::Int))
             }
-            Expr::Call(callee, args, made) => self.call(s, e, callee, args, made.borrow().as_ref())?,
-            Expr::Method(base, name, args, callee) => {
-                self.method(s, e, base, name, args, &callee.borrow())?
-            }
+            Expr::Call(callee, args, made) => self.call(s, e, callee, args, made.as_ref())?,
+            Expr::Method(base, name, args, callee) => self.method(s, e, base, name, args, callee)?,
             Expr::Index(base, index) => self.index(s, base, index)?,
             Expr::Block(block) => self.block(s, block)?,
             Expr::Body(block) => {
@@ -2007,7 +1994,7 @@ impl Walk<'_, '_> {
                 Val::Nil
             }
             Expr::Fn(def) => {
-                let ty = match self.program.rec.fns.get(&Rc::as_ptr(def)) {
+                let ty = match &def.ty {
                     Some(ty) => ty.clone(),
                     None => self.ty(e),
                 };
@@ -2182,7 +2169,7 @@ impl Walk<'_, '_> {
     }
 
     /// The value of `e`, of a top-level `let`, if the code says it.
-    fn constant(&mut self, e: &Expr, depth: u32) -> Option<Val> {
+    fn constant(&mut self, e: &At<Expr>, depth: u32) -> Option<Val> {
         if depth > 8 {
             return None;
         }
@@ -2190,11 +2177,11 @@ impl Walk<'_, '_> {
             let fits = (width.min()..=width.max()).contains(&n);
             fits.then(|| Val::Int(Sum::number(n)))
         };
-        let number = |walk: &mut Self, e: &Expr| match walk.constant(e, depth + 1)? {
+        let number = |walk: &mut Self, e: &At<Expr>| match walk.constant(e, depth + 1)? {
             Val::Int(sum) => sum.known(),
             _ => None,
         };
-        Some(match e {
+        Some(match &e.node {
             Expr::Int(n, _) => Val::Int(Sum::number(*n)),
             Expr::Char(c, _) => Val::Int(Sum::number(u32::from(*c).into())),
             Expr::Str(text) => self.literal(text),
@@ -2225,7 +2212,7 @@ impl Walk<'_, '_> {
                 if **name != *width.name().to_lowercase() {
                     return None;
                 }
-                fits(number(self, &arg.node)?, width)?
+                fits(number(self, arg)?, width)?
             }
             Expr::List(items, _) => self.new_list(&self.ty(e), Some(Sum::number(items.len() as i128))),
             _ => return None,
@@ -2292,11 +2279,11 @@ impl Walk<'_, '_> {
     fn make(
         &mut self,
         s: &mut State,
-        e: &Expr,
+        e: &At<Expr>,
         maker: &Maker,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
-        filled: &std::cell::OnceCell<Box<Filled>>,
+        filled: &Option<Box<Filled>>,
     ) -> Go<Val> {
         let ty = self.ty(e);
         let mut given: BTreeMap<Rc<str>, Val> = BTreeMap::new();
@@ -2363,7 +2350,7 @@ impl Walk<'_, '_> {
         };
         if let Some((_, rules)) = self.rules(name) {
             let right = self.rules_hold(s, &made, &ty)?;
-            self.note(Check::Made(e), right, name);
+            self.note(Check::Made(&raw const e.node), right, name);
             if self.fails.is_some() && !right {
                 self.may_fail();
             }
@@ -2938,7 +2925,7 @@ impl Walk<'_, '_> {
     fn call(
         &mut self,
         s: &mut State,
-        e: &Expr,
+        e: &At<Expr>,
         callee: &At<Expr>,
         args: &Args,
         made: Option<&Rc<str>>,
@@ -3002,7 +2989,7 @@ impl Walk<'_, '_> {
     fn method(
         &mut self,
         s: &mut State,
-        e: &Expr,
+        e: &At<Expr>,
         base: &At<Expr>,
         name: &Rc<str>,
         args: &Args,
@@ -3064,7 +3051,7 @@ impl Walk<'_, '_> {
     fn call_function(
         &mut self,
         s: &mut State,
-        e: &Expr,
+        e: &At<Expr>,
         name: &Rc<str>,
         args: &[&At<Expr>],
         ty: &Ty,
@@ -3139,7 +3126,7 @@ impl Walk<'_, '_> {
     fn gives(
         &mut self,
         s: &mut State,
-        e: &Expr,
+        e: &At<Expr>,
         name: &Rc<str>,
         def: &Rc<FnDef>,
         (key, changes): (&str, &Changes),
@@ -3154,10 +3141,10 @@ impl Walk<'_, '_> {
             };
             let right = self.holds_here(s, &contract.condition)?;
             if self.counts {
-                let call = (std::ptr::from_ref(e), &raw const **contract);
+                let call = (&raw const e.node, &raw const **contract);
                 *self.found.calls.entry(call).or_insert(true) &= right;
                 if self.never {
-                    let place = Spot::Expr(std::ptr::from_ref(e));
+                    let place = Spot::Expr(&raw const e.node);
                     self.found.never.push((place, contract.title.clone()));
                 }
             }
@@ -3780,7 +3767,7 @@ impl Walk<'_, '_> {
             }
             Node::Stmt(StmtKind::Assign(Target::Index(list, _), ..)) => self.breaks(&mut head, list),
             Node::Expr(Expr::Method(base, name, _, callee)) => {
-                if *callee.borrow() == Callee::Builtin
+                if *callee == Callee::Builtin
                     && builtins::find(name).is_some_and(|b| b.effect == Does::Changes)
                 {
                     self.breaks(&mut head, base);

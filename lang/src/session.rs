@@ -2,9 +2,9 @@
 
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
-use crate::check::{Body, Checker, Kind, Shown};
+use crate::check::{Body, Checked, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
-use crate::parser::{parse, prelude};
+use crate::parser::parse;
 use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
@@ -33,14 +33,14 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Session {
+        let (checker, checked) = Checker::new();
         let mut session = Session {
-            checker: Checker::default(),
+            checker,
             interp: Interp::default(),
             prelude: BTreeSet::new(),
             last_error: None,
         };
-        let block = prelude();
-        let out = session.run(&block, true);
+        let out = session.run(checked, true);
         assert!(
             out.iter().all(|line| !line.contains("error")),
             "the prelude failed: {out:?}"
@@ -165,29 +165,29 @@ impl Session {
 
     fn eval_code(&mut self, source: &str, trimmed: &str) -> Outcome {
         let multiline = trimmed.contains('\n');
-        match parse(source) {
-            Err(e) if e.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
-            Err(e) if multiline => Outcome::Done(vec![format!("syntax error: {e}")]),
-            Err(e) => Outcome::Done(vec![format!("syntax error: {}", e.message)]),
-            Ok(block) => Outcome::Done(self.run(&block, multiline)),
+        match self.checker.code(source, 1, None) {
+            Err(refusal) if refusal.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
+            Err(refusal) if multiline => Outcome::Done(vec![refusal.message()]),
+            Err(refusal) => {
+                let first = &refusal.problems[0];
+                let kind = if first.is_syntax { "syntax" } else { "type" };
+                Outcome::Done(vec![format!("{kind} error: {}", first.message)])
+            }
+            Ok(checked) => Outcome::Done(self.run(checked, multiline)),
         }
     }
 
-    /// Check and run a program, for the lines to show. A program that
+    /// Run a program just checked, for the lines to show. A program that
     /// stops with an error defines nothing: its globals' types and values
     /// go back to what they were (what it printed, and changes it made
     /// inside lists, stay).
-    fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
-        let saved_types = self.checker.save();
+    fn run(&mut self, checked: Checked, multiline: bool) -> Vec<String> {
+        let Checked { block, mut shown } = checked;
+        let program = &block;
         let saved_values = (
             self.interp.globals.borrow().clone(),
             self.interp.types.borrow().clone(),
         );
-        let mut shown = match self.checker.check_program(program) {
-            Ok(shown) => shown,
-            Err(e) if multiline => return vec![format!("type error: {e}")],
-            Err(e) => return vec![format!("type error: {}", e.message)],
-        };
         // Nobody sees the prelude defined.
         if !self.prelude.is_empty() {
             self.add_purity(program, &mut shown);
@@ -210,8 +210,7 @@ impl Session {
                     let dropped = self.interp.finish_value(made.then_some(value));
                     printed.and(dropped)
                 }
-                (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
-                (Ok(_), Shown::DefinedAll(defined)) => {
+                (Ok(_), Shown::Defined(defined)) => {
                     let lines: Vec<String> = defined
                         .iter()
                         .map(|(name, ty)| format!("{name} : {ty}"))
@@ -237,7 +236,7 @@ impl Session {
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
-                self.checker.restore(saved_types);
+                self.checker.undo();
                 let (globals, types) = saved_values;
                 self.interp.globals.replace(globals);
                 self.interp.types.replace(types);
@@ -314,7 +313,7 @@ impl Session {
                         .filter(|name| !self.prelude.contains(*name))
                         .map(|name| format!("trait {name}")),
                 );
-                lines.extend(self.checker.impls().map(|info| format!("impl {}", info.title)));
+                lines.extend(self.checker.impls().map(|title| format!("impl {title}")));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
@@ -326,8 +325,8 @@ impl Session {
                 if let Some(b) = BUILTINS.iter().find(|b| b.name == arg) {
                     return vec![format!("{} (built in)", b.doc)];
                 }
-                if let Some(info) = self.checker.traits().get(arg) {
-                    return info.source.lines().map(String::from).collect();
+                if let Some(source) = self.checker.traits().get(arg) {
+                    return source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
                     return info.source.lines().map(String::from).collect();
@@ -359,7 +358,7 @@ impl Session {
             "type" if !arg.is_empty() => match parse(arg) {
                 Ok(block) => match &block.stmts[..] {
                     [stmt] => match &stmt.kind {
-                        StmtKind::Expr(expr) => match self.checker.type_of(expr) {
+                        StmtKind::Expr(_) => match self.checker.type_of(arg) {
                             Ok(ty) => vec![ty],
                             Err(e) => vec![format!("type error: {}", e.message)],
                         },
@@ -412,7 +411,10 @@ impl Session {
         let mut pass = Pass::new(&self.checker);
         for (stmt, shown) in program.stmts.iter().zip(shown) {
             let (name, ty) = match (&stmt.kind, shown) {
-                (StmtKind::Fn(_), Shown::Defined(name, ty)) => (&*name, ty),
+                (StmtKind::Fn(_), Shown::Defined(defined)) => {
+                    let (name, ty) = &mut defined[0];
+                    (&*name, ty)
+                }
                 (StmtKind::Expr(expr), Shown::Value(ty)) => match &expr.node {
                     Expr::Var(name) if self.is_fn(name) => (name, ty),
                     _ => continue,

@@ -4,7 +4,6 @@
 
 use super::{Outcome, Shown};
 use crate::check::Checker;
-use crate::parser::{parse, prelude};
 
 /// The checks of `source`, each as `squire prove` shows it, or its error.
 fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
@@ -13,12 +12,12 @@ fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
 }
 
 fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
-    let mut checker = Checker::default();
-    let prelude = prelude();
-    checker.check_program(&prelude).expect("the prelude checks");
-    let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-    checker.check_program(&program).map_err(|e| e.to_string())?;
-    Ok(crate::compile::proofs(&checker, &[prelude, program], &[])
+    let (mut checker, prelude) = Checker::new();
+    let program = checker
+        .code(source, 1, None)
+        .map_err(|refusal| refusal.message())?
+        .block;
+    Ok(crate::compile::proofs(&checker, &[prelude.block, program], &[])
         .all()
         .to_vec())
 }

@@ -42,7 +42,7 @@ mod tests;
 mod walk;
 
 use crate::ast::{Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit, walk_stmt};
-use crate::check::{Checker, Recorded};
+use crate::check::Checker;
 use crate::package::own_name;
 use crate::types::Ty;
 use changes::Program;
@@ -190,7 +190,6 @@ impl Found {
 /// nothing uses are left out, such as what only its tests call.
 pub fn prove(
     checker: &Checker,
-    rec: &Recorded,
     fns: &HashMap<Rc<str>, Rc<FnDef>>,
     prelude: &HashSet<*const FnDef>,
     blocks: &[&Block],
@@ -204,7 +203,7 @@ pub fn prove(
     let every = fns;
     let fns = &used(fns, prelude, blocks, roots);
     proofs.seen = Some(fns.values().map(Rc::as_ptr).collect());
-    let program = Program::new(checker, rec, fns, prelude, blocks);
+    let program = Program::new(checker, fns, prelude, blocks);
     // In order, so that a program compiles the same each time.
     let mut defs: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
     defs.sort_by_key(|(name, _)| *name);
@@ -242,7 +241,7 @@ pub fn prove(
     for (_, def) in &defs {
         let mut nodes = Vec::new();
         visit(&def.body, true, &mut |node, at| {
-            see(&node, at);
+            see(&node, at.pos);
             nodes.push(node);
         });
         note(&nodes, program.is_prelude(def));
@@ -256,7 +255,7 @@ pub fn prove(
         {
             let mut nodes = Vec::new();
             walk_stmt(stmt, true, &mut |node, at| {
-                see(&node, at);
+                see(&node, at.pos);
                 nodes.push(node);
             });
             note(&nodes, i == 0);
@@ -394,10 +393,10 @@ fn used(
 fn note_used(node: &Node<'_>, names: &mut HashSet<Rc<str>>) {
     match node {
         Node::Expr(Expr::Var(name)) => drop(names.insert(name.clone())),
-        Node::Expr(Expr::Call(_, _, made)) => names.extend(made.borrow().clone()),
+        Node::Expr(Expr::Call(_, _, made)) => names.extend(made.clone()),
         Node::Expr(Expr::Method(_, name, _, callee)) => {
             names.insert(name.clone());
-            if let Callee::Method(name) | Callee::Static(name) | Callee::Trait(name) = &*callee.borrow() {
+            if let Callee::Method(name) | Callee::Static(name) | Callee::Trait(name) = callee {
                 names.insert(name.clone());
             }
         }
@@ -453,7 +452,7 @@ fn calls_in(
     for node in nodes {
         let Node::Expr(e) = node else { continue };
         match e {
-            Expr::Call(callee, _, made) => match (&*made.borrow(), &callee.node) {
+            Expr::Call(callee, _, made) => match (made, &callee.node) {
                 (Some(name), _) => call(e, name),
                 (None, Expr::Var(name)) => {
                     callees.insert(&raw const callee.node);
@@ -461,10 +460,7 @@ fn calls_in(
                 }
                 _ => {}
             },
-            Expr::Method(_, _, _, callee) => match &*callee.borrow() {
-                Callee::Method(name) | Callee::Static(name) => call(e, name),
-                _ => {}
-            },
+            Expr::Method(_, _, _, Callee::Method(name) | Callee::Static(name)) => call(e, name),
             Expr::Var(name) => {
                 if let Some(def) = program.function(name, inside) {
                     values.push((*e, Rc::as_ptr(def)));
