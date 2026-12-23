@@ -34,3 +34,11 @@ start ssh {
     allow "wikipedia.org"
     allow "*.wikipedia.org"
 }
+
+// Setting the clock of a machine that has none, from the time servers in
+// system/time.sqd.
+start network {
+    config: "system/time.sqd"
+
+    give SetClock
+}

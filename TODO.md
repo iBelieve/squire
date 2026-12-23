@@ -126,7 +126,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
-- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
+- Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
+- Correct a real-time clock that is wrong. A machine that has one never asks a time server.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.

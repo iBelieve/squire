@@ -1,0 +1,143 @@
+// The messages of NTP, as a client that only wants the time uses them (SNTP,
+// RFC 4330 and 5905): one request, and one answer.
+//
+// Nothing proves that an answer is the server's. But the request has a random
+// number where a client may put its own time, and the server sends it back, so
+// only someone who sees the request can make up an answer.
+
+/// A request or an answer. Times are seconds since 1900 in the upper half, and
+/// parts of a second in the lower.
+record Message be {
+    /// From the top: 2 bits that warn of a leap second, 3 with the version,
+    /// and 3 that say who sent it.
+    mode: U8 at 0
+    /// How far the server is from an exact clock: 1 has one, 2 asks one of
+    /// those, and so on.
+    stratum: U8 at 1
+    /// How often to ask, and how exact the clock is.
+    rest: U16 at 2 = 0
+    /// How long the server's own answers took, and how wrong its clock can be
+    /// by that, in 65536ths of a second.
+    delay: U32 at 4 = 0
+    spread: U32 at 8 = 0
+    /// Where the server's time is from. With stratum 0, why it does not tell.
+    source: U32 at 12 = 0
+    last_set: U64 at 16 = 0
+    /// What the request had in `sent`.
+    asked: U64 at 24 = 0
+    /// When the request came.
+    came: U64 at 32 = 0
+    /// When this was sent.
+    sent: U64 at 40
+}
+
+/// Version 4, from a client.
+let REQUEST = u8(0x23)
+let SENDER = u8(0x07)
+let SERVER = u8(0x04)
+/// The bits for leap seconds, if the server's clock was never set.
+let NOT_SET = u8(0xc0)
+
+let MAX_STRATUM = 15
+
+/// The most that the server's clock may be off by, in 65536ths of a second.
+let MAX_OFF = u32(65536)
+
+let SECOND = 1_000_000_000
+
+/// From 1900 to 1970, in seconds.
+let TO_1970 = 2_208_988_800
+
+/// 2026-12-01, in seconds since 1970. It is later than that.
+let EARLIEST = 1_796_083_200
+
+/// The request with this random number.
+pub fn request(number: U64) -> Bytes {
+    Message { mode: REQUEST, stratum: 0, sent: number }.to_bytes()
+}
+
+/// The time now, in nanoseconds since 1970, by the `answer` that came `waited`
+/// nanoseconds after the request with this `number`. None if it is not an
+/// answer to that request; an error if the server does not know the time.
+pub fn time_in(answer: Bytes, number: U64, waited: Int) -> Result<Option<Int>, Str>
+    requires waited >= 0
+{
+    let Ok(message) = Message.from_bytes(answer, 0) else { return Ok(None) }
+    if message.mode & SENDER != SERVER || message.asked != number {
+        return Ok(None)
+    }
+    if message.stratum == 0 {
+        return Err("it refuses to answer")
+    }
+    let is_unsure = int(message.stratum) > MAX_STRATUM || message.delay > MAX_OFF || message.spread > MAX_OFF
+    if message.mode & NOT_SET == NOT_SET || is_unsure {
+        return Err("it does not know the time")
+    }
+    let sent = since_1970(message.sent)
+    if sent < EARLIEST * SECOND {
+        return Err("it gives a time in the past")
+    }
+    // The answer was on its way for about half of the time that the server did
+    // not have the request.
+    let on_the_way = waited - (sent - since_1970(message.came))
+    Ok(Some(sent + max(0, min(on_the_way, waited)) / 2))
+}
+
+/// A time as NTP has it, in nanoseconds since 1970. Its seconds start again at
+/// 0 in 2036, so the lower half of them is after that.
+fn since_1970(time: U64) -> Int {
+    let seconds = int(time >> 32)
+    let part = int(time & 0xffff_ffff)
+    let since_1900 = if seconds < 0x8000_0000 { seconds + 0x1_0000_0000 } else { seconds }
+    (since_1900 - TO_1970) * SECOND + (part * SECOND >> 32)
+}
+
+/// `seconds` since 1970 and `quarters` of a second as NTP has them.
+fn as_ntp(seconds: Int, quarters: Int) -> U64 {
+    (u64((seconds + TO_1970) % 0x1_0000_0000) << 32) + (u64(quarters) << 30)
+}
+
+let THEN = 1_800_000_000
+let NUMBER = u64(0x1234_5678_9abc_def0)
+
+/// A good answer to the request with `NUMBER`, but for what is given: it was
+/// there for a quarter of a second.
+fn answer(seconds: Int, mode: U8 = 0x24, stratum: U8 = 2, delay: U32 = 0, spread: U32 = 0) -> Bytes {
+    Message { mode, stratum, delay, spread, asked: NUMBER, came: as_ntp(seconds, quarters: 1), sent: as_ntp(seconds, quarters: 2) }.to_bytes()
+}
+
+test "a request says what it is, and has the number at its end" {
+    let made = request(NUMBER)
+    assert_eq(made.len(), 48)
+    assert_eq((made[0], made.u64_be(40)), (u8(0x23), NUMBER))
+}
+
+test "an answer gives the time, and half of the way is added" {
+    // The second time is after 2036.
+    for seconds in [THEN, 2_200_000_000] {
+        let good = answer(seconds)
+        assert_eq(time_in(good, NUMBER, 750_000_000), Ok(Some(seconds * SECOND + 750_000_000)))
+        // It cannot have been there for longer than all of it took.
+        assert_eq(time_in(good, NUMBER, 0), Ok(Some(seconds * SECOND + 500_000_000)))
+    }
+}
+
+test "an answer to something else does not count" {
+    let good = answer(THEN)
+    assert_eq(time_in(good, NUMBER + 1, 0), Ok(None))
+    assert_eq(time_in(good[0..47], NUMBER, 0), Ok(None))
+    assert_eq(time_in(answer(THEN, mode: REQUEST), NUMBER, 0), Ok(None))
+}
+
+test "a server that does not know the time is not believed" {
+    for (bad, why) in [
+        (answer(THEN, stratum: 0), "it refuses to answer"),
+        (answer(THEN, stratum: 16), "it does not know the time"),
+        (answer(THEN, mode: 0xe4), "it does not know the time"),
+        (answer(THEN, delay: 65537), "it does not know the time"),
+        (answer(THEN, spread: 65537), "it does not know the time"),
+        (answer(1_700_000_000), "it gives a time in the past"),
+    ] {
+        assert_eq(time_in(bad, NUMBER, 0), Err(why))
+    }
+}
