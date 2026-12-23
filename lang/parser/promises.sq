@@ -4,6 +4,7 @@
 // the types in its notes are solved.
 use @/known/{Known, TypeInfo}
 use @/lexer/Pos
+use @/own/collection
 use @/package/Problem
 use @/purity/{Purity, Why}
 use @/scope/{method_parts, own_name}
@@ -212,27 +213,45 @@ fn Known.rules_stay_true(self, info: TypeInfo) -> Result<Nil, Problem> {
         }
     }
     for rule in info.rules {
-        if let Some((field, class_name)) = read_in(rule, changing) {
+        if let Some((field, class_name)) = self.read_in(rule, fields, changing) {
             return Err(wrong(rule.condition.at, "{rule.title} cannot be kept: {field} holds an object ({class_name}) that can change with nothing to check this"))
         }
     }
     Ok(nil)
 }
 
-/// The first of the fields `changing` that the rule reads.
-fn read_in(rule: Claim, changing: List<(Str, Str)>) -> Option<(Str, Str)> {
+/// The first of the fields `changing` that the rule reads. What stays so whatever happens
+/// to a field is not read: how many items it has, and a field of its object that no code
+/// can set.
+fn Known.read_in(self, rule: Claim, fields: List<(Str, Ty)>, changing: List<(Str, Str)>) -> Option<(Str, Str)> {
+    let type_of = fn(place: Expr) {
+        match place.kind {
+            .Field { base, name } if base.is_self() => fields.iter().find(fn(one) { one.0 == name }).map(fn(one) { one.1 }),
+            _ => None,
+        }
+    }
     var read: Option<(Str, Str)> = None
     // The whole of self is all of its fields, but for where it is only what one field is of.
     var whole = 0
+    // Whether the next expression is a field that such a thing is of.
+    var is_steady = false
     let _ = any_in(rule.condition, into_functions: true, fn(node) {
-        match node {
-            .Expr(Expr { kind: .Field { base, name }, .. }) if base.is_self() => {
+        let .Expr(expr) = node else { return false }
+        match expr.kind {
+            .Field { base, name } if base.is_self() => {
                 whole -= 1
-                if read is None {
+                if read is None && !is_steady {
                     read = changing.iter().find(fn(one) { one.0 == name })
                 }
+                is_steady = false
             }
-            .Expr(expr) if expr.is_self() => {
+            .Field { base, name } => {
+                is_steady = match type_of(base) { Some(ty) => self.is_fixed(ty, name), None => false }
+            }
+            .Method { base, name: "len", .. } => {
+                is_steady = match type_of(base) { Some(ty) => collection(ty) is Some(_), None => false }
+            }
+            _ if expr.is_self() => {
                 whole += 1
             }
             _ => {}
@@ -242,10 +261,21 @@ fn read_in(rule: Claim, changing: List<(Str, Str)>) -> Option<(Str, Str)> {
     if read is None && whole > 0 { changing.first() } else { read }
 }
 
+/// Whether the field `name` of an object of type `ty` stays what it is made with, as does
+/// all in it.
+fn Known.is_fixed(self, ty: Ty, name: Str) -> Bool {
+    let .Named { name: type_name, .. } = ty else { return false }
+    let Some(info) = self.types.get(type_name) else { return false }
+    let .Record(fields) = info.body else { return false }
+    let Some((_, held)) = fields.iter().find(fn(one) { one.0 == name }) else { return false }
+    info.is_class && !info.vars.contains(name) && self.changing_in(held) is None
+}
+
 /// Whether it is the object that the method it is in is called on.
 fn Expr.is_self(self) -> Bool { match self.kind { .Var(name) => name.means == "self", _ => false } }
 
-/// A class with a field that can change that values of `ty` are, or hold.
+/// A class with a field that can change that values of `ty` are, or hold. A Map is a value,
+/// for all that the prelude has a class for it.
 fn Known.changing_in(self, ty: Ty) -> Option<Str> {
     var seen: Set<Str> = Set()
     var next = [ty]
@@ -256,7 +286,15 @@ fn Known.changing_in(self, ty: Ty) -> Option<Str> {
             .Named { name, args } if !seen.contains(Ty.Named { name, args }.unique()) => {
                 seen.insert(Ty.Named { name, args }.unique())
                 match self.types.get(name) {
-                    Some(info) if info.is_class && info.vars.len() > 0 => return Some(name),
+                    Some(_) if collection(Ty.Named { name, args }) is Some(_) => args,
+                    Some(info) if info.is_class && info.vars.len() > 0 => {
+                        for arg in args {
+                            if let Some(found) = self.changing_in(arg) {
+                                return Some(found)
+                            }
+                        }
+                        return Some(name)
+                    }
                     Some(info) => args + info.body.types(),
                     None => [],
                 }

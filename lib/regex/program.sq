@@ -1,0 +1,371 @@
+// A pattern as a graph of steps, which go through text a byte at a time. The
+// text can take many ways through it at once, so no text takes long.
+use @/spans/{ByteSpan, in_utf8, all_but}
+use @/syntax/{Node, Place, parse}
+
+pub enum Step {
+    /// Go past a byte, to where the first span that has it leads. None has
+    /// it if no text fits. A byte can be in more than one.
+    Byte(List<Way>),
+    /// Go on at both. What the first one finds counts before the second.
+    Both { first: Int, second: Int },
+    /// Go on only at such a place.
+    At { place: Place, next: Int },
+    /// Note where a group starts or ends.
+    Note { slot: Int, next: Int },
+    /// All of the pattern fits.
+    Found,
+}
+
+/// Bytes that lead to step `next`.
+pub record Way { bytes: ByteSpan, next: Int }
+
+pub record Program {
+    steps: List<Step>,
+    /// The first step for a text that has to fit from its start.
+    start: Int,
+    /// The first step to find the first place that fits.
+    search: Int,
+    /// Whether any step is At.
+    has_places: Bool,
+    /// How many places it notes: two for each group.
+    slots: Int,
+    /// For text that is read from its end to its start.
+    backwards: Bool,
+} where steps.len() <= 2 * MAX_STEPS && is_step(steps, start) && is_step(steps, search) && steps.iter().all(fn(step) { fits(steps, slots, step) })
+
+/// Whether `steps` has a step with this number.
+pub fn is_step(steps: List<Step>, number: Int) -> Bool { number >= 0 && number < steps.len() }
+
+/// Whether what `step` leads to is all in `steps`, and its slot is one of
+/// `slots`.
+fn fits(steps: List<Step>, slots: Int, step: Step) -> Bool {
+    match step {
+        .Byte(ways) => ways.iter().all(fn(way) { is_step(steps, way.next) }),
+        .Both { first, second } => is_step(steps, first) && is_step(steps, second),
+        .At { next, .. } => is_step(steps, next),
+        .Note { slot, next } => slot >= 0 && slot < slots && is_step(steps, next),
+        .Found => true,
+    }
+}
+
+/// The most steps a program can have, and the most work it can be to make
+/// it. Twice as many are all numbers of characters, which dfa.sq needs.
+const MAX_STEPS = 20_000
+
+/// The most numbers that the places of the groups can take, if a text is at
+/// all the steps at once.
+const MAX_PLACES = 1_000_000
+
+class Builder {
+    var steps: List<Step>,
+    /// Steps to go past one byte that are there already.
+    var known: Map<Way, Int>,
+    var work: Int,
+    backwards: Bool,
+}
+
+/// The program for `node`. One that goes backwards notes no groups.
+pub fn compile(node: Node, backwards: Bool) -> Result<Program, Str> {
+    let builder = Builder { steps: [.Found], known: Map(), work: 0, backwards }
+    // From the last step to the first, so that each knows the next one.
+    let start = builder.add(.Group { number: 0, of: node }, 0)?
+    // To find the first place, skip as few characters as it takes.
+    let search = if only_at_start(node) { start } else {
+        builder.add(.Repeat { of: .Set(all_but([])), least: 0, most: None, greedy: false }, start)?
+    }
+    let steps = list(builder.steps)
+    let slots = 2 * last_group(node) + 2
+    if !backwards && steps.len() * slots > MAX_PLACES {
+        return Err("the pattern is too large: it has too many groups")
+    }
+    let has_places = steps.iter().any(fn(step) { step is .At { .. } })
+    Ok(Program { steps, start, search, has_places, slots, backwards })
+}
+
+/// Whether `node` can only fit at the start of the text.
+fn only_at_start(node: Node) -> Bool {
+    match node {
+        .Place(place) => place == .Start,
+        .Group { of, .. } => only_at_start(of),
+        .Sequence(parts) => parts.len() > 0 && only_at_start(parts[0]),
+        .Either(ways) => ways.iter().all(only_at_start),
+        .Set(_) | .Repeat { .. } => false,
+    }
+}
+
+/// The largest number of a group in `node`, also in one that `{0}` leaves
+/// out.
+fn last_group(node: Node) -> Int {
+    match node {
+        .Group { number, of } => max(number, last_group(of)),
+        .Repeat { of, .. } => last_group(of),
+        .Sequence(parts) | .Either(parts) => parts.iter().map(last_group).reduce(0, max),
+        .Set(_) | .Place(_) => 0,
+    }
+}
+
+/// Whether `node` can fit no text at all.
+fn can_be_empty(node: Node) -> Bool {
+    match node {
+        .Set(_) => false,
+        .Place(_) => true,
+        .Group { of, .. } => can_be_empty(of),
+        .Repeat { of, least, .. } => least == 0 || can_be_empty(of),
+        .Sequence(parts) => parts.iter().all(can_be_empty),
+        .Either(ways) => ways.iter().any(can_be_empty),
+    }
+}
+
+/// Add a step, and give its number.
+fn Builder.step(self, step: Step) -> Int {
+    self.steps.push(step)
+    self.steps.len() - 1
+}
+
+/// Add the steps for `node`, which go on at step `next`. Gives the first.
+fn Builder.add(self, node: Node, next: Int) -> Result<Int, Str> {
+    // Repeating the empty text adds no steps, but takes time.
+    self.work += 1
+    if self.steps.len() > MAX_STEPS || self.work > MAX_STEPS {
+        return Err("the pattern is too large")
+    }
+    Ok(match node {
+        .Set(spans) => {
+            var ways = []
+            for span in spans {
+                for sequence in in_utf8(span) {
+                    ways.push(self.way(sequence, next))
+                }
+            }
+            // They are one step, but take room too.
+            self.work += ways.len()
+            self.step(.Byte(ways))
+        }
+        .Place(place) => self.step(.At { place, next }),
+        .Group { of, .. } if self.backwards => self.add(of, next)?,
+        .Group { number, of } => {
+            let end = self.step(.Note { slot: 2 * number + 1, next })
+            let start = self.add(of, end)?
+            self.step(.Note { slot: 2 * number, next: start })
+        }
+        .Sequence(parts) => {
+            var after = next
+            for i in 0..parts.len() {
+                after = self.add(parts[if self.backwards { i } else { parts.len() - 1 - i }], after)?
+            }
+            after
+        }
+        .Either(ways) => {
+            let Some(last) = ways.last() else { return Ok(self.step(.Byte([]))) }
+            var rest = self.add(last, next)?
+            for way in ways.rev().skip(1) {
+                rest = self.both(first: self.add(way, next)?, second: rest)
+            }
+            rest
+        }
+        .Repeat { of, least, most, greedy } => self.repeat(of, least, most, greedy, next)?,
+    })
+}
+
+/// The way past the bytes of one character, to `next`.
+fn Builder.way(self, sequence: List<ByteSpan>, next: Int) -> Way {
+    var after = next
+    let last = sequence.len() - 1
+    // The byte that is read last comes first.
+    for i in 0..last {
+        let way = Way { bytes: sequence[if self.backwards { i } else { last - i }], next: after }
+        after = match self.known.get(way) {
+            Some(step) => step,
+            None => {
+                let step = self.step(.Byte([way]))
+                self.known[way] = step
+                step
+            }
+        }
+    }
+    Way { bytes: sequence[if self.backwards { last } else { 0 }], next: after }
+}
+
+fn Builder.both(self, first: Int, second: Int) -> Int { self.step(.Both { first, second }) }
+
+/// Try `more` before `next`, or after it.
+fn Builder.maybe(self, more: Int, next: Int, greedy: Bool) -> Int {
+    if greedy { self.both(first: more, second: next) } else { self.both(first: next, second: more) }
+}
+
+fn Builder.repeat(self, of: Node, least: Int, most: Option<Int>, greedy: Bool, next: Int) -> Result<Int, Str> {
+    var after = next
+    var copies = least
+    match most {
+        Some(limit) => {
+            // `a{0,2}` is `(a(a)?)?`.
+            for _ in least..limit {
+                after = self.maybe(more: self.add(of, after)?, next, greedy)
+            }
+        }
+        None => {
+            // The loop comes back to this step, once it has a next one.
+            let again = self.step(.Found)
+            let start = self.add(of, again)?
+            self.steps[again] = if greedy { .Both { first: start, second: next } } else { .Both { first: next, second: start } }
+            // Without anything in it, it has to go through once before it
+            // can stop: then it finds the groups in it.
+            after = if least > 0 {
+                copies -= 1
+                start
+            } else if can_be_empty(of) {
+                self.maybe(more: start, next, greedy)
+            } else {
+                again
+            }
+        }
+    }
+    for _ in 0..copies {
+        after = self.add(of, after)?
+    }
+    Ok(after)
+}
+
+/// What is next to a place in the text, on one side.
+pub enum Side { Edge, Newline, Word, Other }
+
+/// What a byte is, or the end of the text, which is -1.
+pub fn side_of(byte: Int) -> Side {
+    if byte < 0 {
+        return .Edge
+    }
+    let b = u8(byte)
+    if b.is_ascii_alphanumeric() || b == '_' { .Word } else if b == '\n' { .Newline } else { .Other }
+}
+
+/// Byte `at` of `text`, or -1 if that is outside of it.
+pub fn byte_or_end(text: Str, at: Int) -> Int {
+    if at >= 0 && at < text.byte_len() { int(text.byte_at(at)) } else { -1 }
+}
+
+fn holds(place: Place, left: Side, right: Side) -> Bool {
+    match place {
+        .Start => left == .Edge,
+        .End => right == .Edge,
+        .LineStart => left == .Edge || left == .Newline,
+        .LineEnd => right == .Edge || right == .Newline,
+        .WordEdge => (left == .Word) != (right == .Word),
+        .NotWordEdge => (left == .Word) == (right == .Word),
+    }
+}
+
+/// Where a text is in the program, and where it found the groups on its way
+/// there: their starts and ends, or -1.
+pub record Thread { step: Int, slots: List<Int> }
+
+/// Whether `thread` is one of this program. Some keep no slots.
+fn Program.has(self, thread: Thread) -> Bool {
+    is_step(self.steps, thread.step) && (thread.slots.len() == 0 || thread.slots.len() == self.slots)
+}
+
+/// Follows a program's steps up to the next byte.
+pub class Walker {
+    program: Program,
+    /// The last round each step was in.
+    var seen: List<Int>,
+    var round: Int,
+}
+
+pub fn Walker.new(program: Program) -> Walker {
+    Walker { program, seen: [0].repeat(program.steps.len()), round: 0 }
+}
+
+/// From now on, no step has been seen.
+pub fn Walker.start_round(self) { self.round += 1 }
+
+/// Whether `step` is seen for the first time in this round.
+pub fn Walker.is_new(self, step: Int) -> Bool
+    requires is_step(self.program.steps, step)
+{
+    let new = self.seen[step] != self.round
+    self.seen[step] = self.round
+    new
+}
+
+/// Go from `threads` to steps that go past a byte, or Found, in the order in
+/// which they count. `before` is what was read last, `after` what comes next,
+/// and `at` the place between them.
+pub fn Walker.walk(self, threads: List<Thread>, before: Side, after: Side, at: Int) -> List<Thread>
+    requires threads.iter().all(fn(thread) { self.program.has(thread) })
+{
+    self.start_round()
+    let backwards = self.program.backwards
+    var out = []
+    // The next one is the last.
+    var stack = threads.reverse()
+    while stack.len() > 0 {
+        let thread = stack.pop()
+        if !self.is_new(thread.step) {
+            continue
+        }
+        match self.program.steps[thread.step] {
+            .Byte(_) | .Found => out.push(thread),
+            .Both { first, second } => {
+                stack.push(Thread { step: second, ..thread })
+                stack.push(Thread { step: first, ..thread })
+            }
+            .At { place, next } => {
+                if if backwards { holds(place, left: after, right: before) } else { holds(place, left: before, right: after) } {
+                    stack.push(Thread { step: next, ..thread })
+                }
+            }
+            .Note { slot, next } => {
+                if thread.slots.len() == 0 {
+                    stack.push(Thread { step: next, ..thread })
+                } else {
+                    var slots = list(thread.slots)
+                    slots[slot] = at
+                    stack.push(Thread { step: next, slots })
+                }
+            }
+        }
+    }
+    out
+}
+
+test "how large a pattern can be" {
+    // This one adds no steps.
+    assert_eq(compile(parse(r"(?:(?:){9999}){9999}")?.node, backwards: false), Err("the pattern is too large"))
+    // This one has few steps, but each is large.
+    let wide = (0..200).iter().map(fn(n) { str(char(0x80 + 2 * n)) }).to_list().join("")
+    assert_eq(compile(parse("[{wide}]{{200}}")?.node, backwards: false), Err("the pattern is too large"))
+    let groups = ["(a?)"].repeat(500).join("")
+    assert_eq(compile(parse(groups)?.node, backwards: false), Err("the pattern is too large: it has too many groups"))
+    assert(compile(parse(r"a{1000}")?.node, backwards: true) is Ok(_), "a thousand is fine")
+}
+
+test "steps that can be shared are" {
+    let program = compile(parse("^[^a]")?.node, backwards: false)?
+    // Found, two for group 0, one for the place, one for the set, and seven for
+    // the bytes after a character's first.
+    assert_eq(program.steps.len(), 12)
+    assert_eq(program.search, program.start)
+    assert(program.has_places, "it has a ^")
+}
+
+test "places" {
+    let sides = [Side.Edge, .Newline, .Word, .Other]
+    // For each side on the left, and in it for each on the right.
+    for (place, held) in [
+        (Place.Start, "yyyy------------"),
+        (.End, "y---y---y---y---"),
+        (.LineStart, "yyyyyyyy--------"),
+        (.LineEnd, "yy--yy--yy--yy--"),
+        (.WordEdge, "--y---y-yy-y--y-"),
+        (.NotWordEdge, "yy-yyy-y--y-yy-y"),
+    ] {
+        var got = ""
+        for left in sides {
+            for right in sides {
+                got += if holds(place, left, right) { "y" } else { "-" }
+            }
+        }
+        assert_eq(got, held)
+    }
+}

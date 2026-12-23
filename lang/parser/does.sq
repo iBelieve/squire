@@ -1152,7 +1152,7 @@ fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: Lis
     match name {
         // A copy: new, with the same items.
         "list" | "bytes" | "slice" | "sort" => self.made(node, which: VALUE, self.held(on)),
-        "pop" => self.held(on),
+        "pop" | "pop_first" => self.held(on),
         // Whatever its type lets it be.
         _ => self.all_in(any_of(args)),
     }

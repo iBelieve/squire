@@ -1,0 +1,28 @@
+// A loop that reads whole blocks and takes a part of them: products of what
+// it is passed, and a remainder.
+fn get(count: Int, size: Int) -> Result<Bytes, Str>
+    requires size >= 1024 && size <= 32768 && count >= 0
+    ensures Ok(r) => r.len() == count * size
+{ if count > 1000 / size { return Err("many") }
+  Ok(bytes(count * size)) }
+fn read2(size: Int, count: Int, k: Int) -> Result<Bytes, Str>
+    requires count >= 0 && k >= 1 && k < 100000 && size >= 1024 && size <= 32768
+    ensures Ok(r) => r.len() <= count
+{
+    let length = min(count, 1000)
+    var data = bytes(0)
+    while data.len() < length {
+        let missing = length - data.len()
+        let skipped = data.len() % size
+        let taken = min(missing, k - skipped)
+        data.push_bytes(match k {
+           3 => bytes(taken),
+           _ => {
+             let r = get(count: (skipped + taken + size - 1) / size, size)?
+             if skipped == 0 && r.len() == taken { r } else { r[skipped..skipped + taken] }
+           }
+        })
+    }
+    Ok(data)
+}
+print(read2(size: 1024, count: 3, k: 3), read2(size: 1024, count: 5, k: 2000))

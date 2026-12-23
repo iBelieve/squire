@@ -5,6 +5,7 @@
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
+use crate::compile::Profile;
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
     field_name, param_name, type_name, value_name,
@@ -122,13 +123,20 @@ pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, S
     crate::testing::Suite::of_world(desc)
 }
 
+/// The contracts of a component's file `source`, and which of them compiled
+/// code does not check.
+pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::world_proofs(&desc)
+}
+
 /// Every error in a component's file `source` (one with a `world`, `use`
 /// or `package` line), with the WIT files in `wit_dir`, for `squire
 /// check`: every type error in its code, or else the one error there is
 /// (in its header lines, or with the world). An error only if the WIT
 /// files cannot be read.
 pub fn diagnostics(source: &Source, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
-    Ok(match checked_file(source, wit_dir)? {
+    Ok(match checked_file(source, wit_dir, true)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -139,13 +147,14 @@ pub fn diagnostics(source: &Source, wit_dir: &Path) -> Result<Vec<crate::diag::D
 pub fn checked_file(
     source: &Source,
     wit_dir: &Path,
+    prove: bool,
 ) -> Result<Result<crate::diag::Checked, Vec<crate::diag::Diagnostic>>, String> {
     // Every error there is before the world matters.
     if let Err(wrong) = source.read(&HashSet::new()) {
         return Ok(Err(wrong.diagnostics()));
     }
     Ok(match descriptor(source, wit_dir)? {
-        Ok(desc) => crate::module::checked_file(&desc),
+        Ok(desc) => crate::module::checked_file(&desc, prove),
         Err(message) => Err(vec![crate::diag::Diagnostic::from_message(&message)]),
     })
 }
@@ -785,22 +794,36 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), St
 }
 
 /// Compile the Squire file `source` to a component of the world it names
-/// (from the WIT files in `wit_dir`).
+/// (from the WIT files in `wit_dir`), as a release build.
 pub fn component(source: impl Into<Source>, wit_dir: &Path) -> Result<Vec<u8>, String> {
+    component_as(source, wit_dir, Profile::Release)
+}
+
+/// [`component`], as the build that `profile` says.
+pub fn component_as(source: impl Into<Source>, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>, String> {
     let source = source.into();
     let (resolve, packages) = load_wits_for(&[wit_dir], own_package(&source)?.as_deref())?;
-    component_in(source, resolve, &packages)
+    compiled_in(source, resolve, &packages, profile)
 }
 
 /// Compile the Squire file `source` to a component of its world, from
-/// the WIT `resolve` holds (see [`world_in`]).
+/// the WIT `resolve` holds (see [`world_in`]), as a release build.
 pub fn component_in(
     source: impl Into<Source>,
     resolve: Resolve,
     packages: &[PackageId],
 ) -> Result<Vec<u8>, String> {
+    compiled_in(source, resolve, packages, Profile::Release)
+}
+
+fn compiled_in(
+    source: impl Into<Source>,
+    resolve: Resolve,
+    packages: &[PackageId],
+    profile: Profile,
+) -> Result<Vec<u8>, String> {
     let (resolve, world, desc, names) = world_in(source, resolve, packages)?;
-    let core = crate::compile::world_module(&desc, &names).map_err(|e| desc.source.locate(e))?;
+    let core = crate::compile::world_module(&desc, &names, profile).map_err(|e| desc.source.locate(e))?;
     componentize(core, &resolve, world)
 }
 

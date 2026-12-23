@@ -67,7 +67,7 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
     let first = values[0]
     Ok(match self {
         .Abs => match first {
-            .Integer(n) if n == LEAST => { return Err("integer overflow") }
+            .Integer(LEAST) => { return Err("integer overflow") }
             .Integer(n) => .Integer(n.abs()),
             _ => .Real(first.as_float().abs()),
         },

@@ -691,7 +691,7 @@ mod tests {
     use std::path::Path;
 
     fn text(source: &Source, module: Option<&str>) -> String {
-        let checked = checked_program(source).unwrap_or_else(|e| panic!("{e:?}"));
+        let checked = checked_program(source, false).unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(source, module, Some(&checked.checker));
         api.unwrap_or_else(|e| panic!("{}", e.message())).text()
     }
@@ -975,7 +975,7 @@ interface Archive {
 "#;
         let source = Source::from(source);
         let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
-        let checked = crate::wit::checked_file(&source, &wit).unwrap();
+        let checked = crate::wit::checked_file(&source, &wit, false).unwrap();
         let checked = checked.unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(&source, None, Some(&checked.checker)).unwrap_or_else(|e| panic!("{}", e.message()));
         let want = "package acme:notes@0.1.0\n\ninterface Archive {\n    fn keep(text: Str)\n\n    async fn wait(text: Str)\n}\n";
@@ -1020,7 +1020,7 @@ interface Archive {
     #[test]
     fn it_prints_as_json() {
         let source = Source::from("/// One \"more\".\nfn f(n: Int) -> Int { n + 1 }\n");
-        let checked = checked_program(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        let checked = checked_program(&source, false).unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(&source, None, Some(&checked.checker)).unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(
             api.json("a.sq", 0),

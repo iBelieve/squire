@@ -942,6 +942,14 @@ pub fn Writer.pattern(self, pattern: Pattern) {
             self.put(5)
             self.flag(b)
         }
+        // Code that is checked has its value.
+        .Const(name) => match self.checker {
+            Some(checker) => self.pattern(checker.with_values(pattern)),
+            None => {
+                self.put(11)
+                self.name(name)
+            }
+        },
         .Range { chars, start, end, included } => {
             self.put(6)
             self.flag(chars)

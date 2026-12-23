@@ -175,6 +175,12 @@ impl Facts {
         self.owners.get(name)
     }
 
+    /// Every type's method `method` that a trait gives it, by global name.
+    pub fn trait_methods_named(&self, method: &str) -> Vec<Rc<str>> {
+        let named = |name: &&Rc<str>| name.split_once('.').is_some_and(|(_, m)| m == method);
+        self.owners.keys().filter(named).cloned().collect()
+    }
+
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
         &self.globals
     }

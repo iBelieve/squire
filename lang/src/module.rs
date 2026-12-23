@@ -661,6 +661,14 @@ impl Descriptor {
         }
     }
 
+    /// The names of the functions that the glue around the file's code
+    /// calls: its exports, and what passes streams in and out.
+    pub fn called_by_glue(&self) -> Vec<Rc<str>> {
+        let exports = self.exports.iter().map(|f| self.export_name(f).into());
+        let streams = (0..self.streams.len()).flat_map(|k| [stream_in(k), stream_out(k)]);
+        exports.chain(streams).collect()
+    }
+
     /// Whether the file's function for the export `func` is a static
     /// function (`fn Counter.new`, or in a package file, `fn Todos.add`).
     pub fn export_is_static(&self, func: &Func) -> bool {
@@ -1490,7 +1498,7 @@ fn check_file(desc: &Descriptor) -> Result<Checked, String> {
 /// Then, once it has no other errors, every repeat of
 /// [`crate::dupes::LIMIT`] code lines or more.
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
-    match checked_file(desc) {
+    match checked_file(desc, true) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
@@ -1501,22 +1509,24 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 ///
 /// A file with fakes is checked twice: as it builds, and if that has no
-/// errors, as its tests run.
-pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
+/// errors, as its tests run. `prove` is as for
+/// [`crate::diag::checked_program`].
+pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
     // What is known has no errors, whether or not all of them were asked for.
     let (checker, checked) = match desc.known.take(&desc.source) {
         Some(Checked {
             checker,
-            mut blocks,
+            blocks,
             read,
         }) => {
             let exports = check_exports(desc, &checker);
-            (checker, exports.map(|()| (blocks.split_off(1), read)))
+            (checker, exports.map(|()| (blocks, read)))
         }
         None => {
             let (mut checker, prelude) = Checker::new();
-            let checked = check_world_in(desc, &mut checker, true).and_then(|(blocks, read)| {
+            let checked = check_world_in(desc, &mut checker, true).and_then(|(mut blocks, read)| {
                 build(desc, &mut checker, &prelude.block, &blocks, true)?;
+                blocks.insert(0, prelude.block);
                 Ok((blocks, read))
             });
             (checker, checked)
@@ -1525,6 +1535,13 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
         Ok((mut blocks, read)) => {
+            let mistakes = match prove {
+                true => {
+                    let proofs = crate::compile::proofs(&checker, &blocks, &desc.called_by_glue());
+                    crate::diag::mistakes(&proofs)
+                }
+                false => Vec::new(),
+            };
             let program = blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
             let mut todos = todos();
@@ -1535,12 +1552,13 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                todos = checked_file(&tests)?.todos;
+                todos = checked_file(&tests, false)?.todos;
             }
             return Ok(crate::diag::Checked {
                 source: read.text,
                 program,
                 todos,
+                mistakes,
                 checker,
             });
         }

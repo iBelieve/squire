@@ -22,6 +22,7 @@ use crate::ast::{
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
+use crate::prove::Check;
 use crate::types::{Ty, Width};
 use crate::value::Floats;
 use std::collections::BTreeMap;
@@ -60,6 +61,9 @@ pub(super) enum Binding {
     /// A function literal passed to code compiled into its caller: its
     /// value is in a local, and a call of it is its code (see [`iter`]).
     Closure(Rc<iter::ClosureArg>),
+    /// The function of this name passed to code compiled into its caller:
+    /// its value is in the local, and a call of it is one of the function.
+    Function(Rc<str>, u32),
     /// Always this number.
     Constant(I<'static>),
     /// Code that makes the value, once it is needed (see [`small`]).
@@ -74,7 +78,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 17] = [
+const NEVER_RETURN: [u32; 18] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -86,6 +90,7 @@ const NEVER_RETURN: [u32; 17] = [
     rt::func::fail_walked,
     rt::func::fail_walked_in,
     rt::func::fail_pop,
+    rt::func::fail_empty_in,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
     rt::func::fail_slice,
@@ -490,6 +495,7 @@ impl FnGen {
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+            Binding::Function(_, value) => self.emit(I::LocalGet(value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
             Binding::Text(_) => unreachable!("only a name's value makes the string"),
@@ -542,7 +548,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
-            Binding::Iter(_) | Binding::Closure(_) => {}
+            Binding::Iter(_) | Binding::Closure(_) | Binding::Function(..) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -807,7 +813,7 @@ impl FnGen {
                 None => Ok(()),
             }
         })?;
-        match def.keeps.get() {
+        match Self::keeps(c, def) {
             true => self.keeping(c, &def.body, &params[0])?,
             false => self.block_in_scope(c, &def.body)?,
         }
@@ -885,6 +891,7 @@ impl FnGen {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
+                Binding::Function(_, value) => self.local_type(*value),
                 Binding::Iter(_) => ValType::I32,
                 Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                     unreachable!("code compiled in place makes no function")
@@ -916,13 +923,15 @@ impl FnGen {
             bindings.push((
                 name.clone(),
                 match binding {
-                    Binding::Local(_) | Binding::Iter(_) | Binding::Closure(_) | Binding::Captured { .. } => {
-                        Binding::Captured {
-                            local: env_local,
-                            env,
-                            field,
-                        }
-                    }
+                    Binding::Local(_)
+                    | Binding::Iter(_)
+                    | Binding::Closure(_)
+                    | Binding::Function(..)
+                    | Binding::Captured { .. } => Binding::Captured {
+                        local: env_local,
+                        env,
+                        field,
+                    },
                     Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
                         unreachable!("code compiled in place makes no function")
                     }
@@ -952,6 +961,7 @@ impl FnGen {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+                Binding::Function(_, value) => self.emit(I::LocalGet(value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
                 | Binding::CapturedBox {
@@ -1077,6 +1087,12 @@ impl FnGen {
         self.keep_rules(c, ty)?;
         self.emit(I::Drop);
         Ok(())
+    }
+
+    /// Whether the method `def`, as it returns, checks the invariants of its
+    /// object.
+    pub(super) fn keeps(c: &Compiler, def: &FnDef) -> bool {
+        def.keeps.get() && !c.proofs.proved(Check::Kept(def))
     }
 
     /// Fail if the value on the stack, a `ty`, breaks one of its rules. It
@@ -1712,7 +1728,7 @@ impl FnGen {
                     field_index: index,
                 });
                 // A method's own object is checked when it returns.
-                if !is_self(object) {
+                if !is_self(object) && !c.proofs.proved(Check::Set(&raw const value.node)) {
                     self.emit(I::LocalGet(o));
                     self.keep_rules(c, &ty)?;
                     self.emit(I::Drop);
@@ -1857,6 +1873,9 @@ impl FnGen {
                     None => self.emit(I::I32Const(0)),
                 }
                 self.leave(c)?;
+            }
+            StmtKind::Contract(contract) if c.proofs.proved(Check::Contract(&raw const **contract)) => {
+                self.emit(I::I32Const(0));
             }
             StmtKind::Contract(contract) => {
                 self.expr(c, &contract.condition)?;
@@ -2302,7 +2321,9 @@ impl FnGen {
                     }
                 }
                 self.emit(I::StructNew(st));
-                if let Maker::Record(_) = name {
+                if let Maker::Record(_) = name
+                    && !c.proofs.proved(Check::Made(&raw const e.node))
+                {
                     self.keep_rules(c, &ty)?;
                 }
             }
@@ -2699,6 +2720,7 @@ impl FnGen {
         if !c.fns.contains_key(name) {
             return Err(format!("{name} is not a function the compiler knows"));
         }
+        c.expected(name)?;
         if iter::inlined(&c.fns[name]) {
             return self.inline_call(c, e, name, receiver, args);
         }
@@ -2802,6 +2824,11 @@ impl FnGen {
         {
             note(|| "call fn literal in place".into());
             return self.inline_closure(c, e, &f, args);
+        }
+        if let Expr::Var(name) = &callee.node
+            && let Some(Binding::Function(f, _)) = self.lookup(name)
+        {
+            return self.call_global(c, e, &f, None, args);
         }
         if let Expr::Var(name) = &callee.node {
             let is_local = self.lookup(name).is_some();
@@ -3109,6 +3136,7 @@ impl FnGen {
                 self.emit(I::I32Ne);
                 self.br_if(fail);
             }
+            Pattern::Const(name) => unreachable!("checked code has the value of {name}"),
             Pattern::Str(text) => {
                 // Most texts differ in length, or in their first byte: no
                 // call for those.
@@ -3722,7 +3750,6 @@ impl FnGen {
         Ok(())
     }
 
-    /// Whether the two values of type `ty` on the stack are equal, as an i32.
     /// Mix the value of `ty` on the stack into the hash under it.
     pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
@@ -3740,10 +3767,12 @@ impl FnGen {
         Ok(())
     }
 
-    /// Compare the two values of type `ty`, which has `Ord`, on the stack,
+    /// Compare the two values of type `ty`, which has `Ord` or is a Map's
+    /// key, on the stack,
     /// as `value::compare` does: -1, 0 or 1 as the first comes before, with
     /// or after the second, or 2 if a NaN has no place.
     pub(super) fn compare(&mut self, c: &mut Compiler, ty: &Ty, floats: Floats) -> Gen {
+        note(|| format!("compare {}", kind(c.checker, ty)));
         let val = c.val(ty);
         let (val, less, more) = match ty {
             Ty::Str => {
@@ -3752,7 +3781,7 @@ impl FnGen {
             }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
             Ty::Int | Ty::Sized(_) => (val, I::I64LtS, I::I64GtS),
-            Ty::Char => (val, I::I32LtU, I::I32GtU),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => (val, I::I32LtU, I::I32GtU),
             Ty::Float if floats == Floats::Numbers => (val, I::F64Lt, I::F64Gt),
             Ty::Float => (ValType::I64, I::I64LtS, I::I64GtS),
             ty => {
@@ -4064,7 +4093,8 @@ fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<P
         | Pattern::Char(_)
         | Pattern::Range(_)
         | Pattern::Str(_)
-        | Pattern::Bool(_) => return Ok(Vec::new()),
+        | Pattern::Bool(_)
+        | Pattern::Const(_) => return Ok(Vec::new()),
     }
     let fields = match (c.lower(ty), pattern) {
         (Lowered::Record { fields, .. }, _) => fields,

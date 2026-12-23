@@ -260,20 +260,22 @@ test "a damaged file in the trash does not keep the others there" {
     assert_eq(inside, ["{old}-1"])
 }
 
+/// Delete a file at `place` that has `text`, for the tests.
+fn aside(store: Store<Memory>, place: Place, text: Str) -> Result<Nil, Str> {
+    store.change(fn() { set_aside(store, place, store.make_file(place.path(), bytes(text))?) })
+}
+
 test "the file deleted last comes back first" {
     let disk = formatted(.Checked)?
     let store = Store.open(disk)?
     let place = Place.of(.User)?.join("file")?
-    let aside = fn(to: Store<Memory>, text: Str) {
-        to.change(fn() { set_aside(to, place, to.make_file(place.path(), bytes(text))?) })
-    }
     // Enough for numbers of one and two digits, all in one second.
     for i in 1..11 {
-        aside(store, "{i}")?
+        aside(store, place, "{i}")?
     }
     // The numbers go on when the disk is opened again.
     let again = Store.open(disk)?
-    aside(again, "11")?
+    aside(again, place, "11")?
     // One that the clock did not know the time of is not older for that.
     let last = deleted(again)?[0]
     again.change(fn() { again.volume.rename(again.inode(TRASH)?, last.name, again.inode(TRASH)?, "0-11") })?
@@ -283,13 +285,20 @@ test "the file deleted last comes back first" {
         assert_eq(again.contents(again.inode(place.path())?)?, bytes(text))
         again.change(fn() { again.volume.remove(again.inode(place.folder)?, place.entry) })?
     }
+}
 
-    // A damaged one does not hide the others.
-    let damaged = deleted(again)?[0]
+test "a damaged file does not hide the other deleted ones" {
+    let disk = formatted(.Checked)?
+    let store = Store.open(disk)?
+    let place = Place.of(.User)?.join("file")?
+    for i in 1..4 {
+        aside(store, place, "{i}")?
+    }
+    let damaged = deleted(store)?[0]
     let at = inode_at(damaged.file.number) + 4
     disk.data[at] = disk.data[at] ^ 1
     let after = Store.open(disk)?
-    assert_eq(deleted(after)?.len(), 8)
+    assert_eq(deleted(after)?.len(), 2)
     restore(after, place)?
-    assert_eq(after.contents(after.inode(place.path())?)?, bytes("8"))
+    assert_eq(after.contents(after.inode(place.path())?)?, bytes("2"))
 }
