@@ -96,7 +96,7 @@ class Counts {
     var of: List<Int>,
 }
 fn Counts.add(self, side: Side) { self.of[side.index()] += 1 }
-let counts = Counts { of: Side.cases().iter().map(fn(_) { 0 }).to_list() }
+let counts = Counts { of: [0].repeat(Side.cases().len()) }
 for side in [Side.Word, .Other, .Word] {
     counts.add(side)
 }

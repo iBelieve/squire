@@ -66,7 +66,7 @@ mod suspend;
 mod wit;
 mod wit_stream;
 
-use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
+use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
@@ -696,7 +696,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.consts = constants(stmts);
+        self.consts = constants(self.checker, stmts);
         self.consts
             .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
     }
@@ -1655,10 +1655,32 @@ mod stream_tests;
 #[cfg(test)]
 mod tests;
 
+/// What `Side.cases().len()` or `Side.Word.index()` gives, if `e` is one: the
+/// definition of the enum says it.
+fn case_number(checker: &Checker, e: &Expr) -> Option<i64> {
+    let cases = |of: &str| match &checker.type_info(of)?.body {
+        Body::Enum(cases) => Some(cases),
+        _ => None,
+    };
+    let Expr::Method(on, name, _, callee) = e else {
+        return None;
+    };
+    let number = match (&on.node, callee) {
+        (Expr::Method(_, _, _, Callee::Cases(of)), Callee::Builtin) if &**name == "len" => cases(of)?.len(),
+        (Expr::Case(case), Callee::CaseIndex) => {
+            let full = case.full();
+            let (of, name) = full.rsplit_once('.')?;
+            cases(of)?.iter().position(|(case, _)| **case == *name)?
+        }
+        _ => return None,
+    };
+    i64::try_from(number).ok()
+}
+
 /// The top-level `let`s of a program (`stmts`) that are integer constants: an
-/// integer literal, defined once, with only definitions before it, so no
+/// integer literal or what [`case_number`] knows, defined once, with only definitions before it, so no
 /// code can read it before it has its value.
-fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
+fn constants(checker: &Checker, stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
     let mut defined: HashMap<&str, usize> = HashMap::new();
     for stmt in stmts {
         let names = match &stmt.kind {
@@ -1681,7 +1703,10 @@ fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
                         Expr::Int(n, _) => -*n,
                         _ => break,
                     },
-                    _ => break,
+                    value => match case_number(checker, value) {
+                        Some(n) => n.into(),
+                        None => break,
+                    },
                 };
                 consts.insert(name.clone(), ints::repr(n));
             }

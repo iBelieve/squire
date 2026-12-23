@@ -3313,6 +3313,40 @@ fn small_functions_are_compiled_in_place() {
 }
 
 #[test]
+fn lists_of_equal_items_are_filled_at_once() {
+    let has = |source: &str, name: &str| {
+        let names = names(&super::module(source).unwrap());
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.contains(&format!(" {name}<")))
+    };
+    // With a number that the compiler knows, there is no function at all.
+    for code in ["[0].repeat(9)", "[\"a\"].repeat(N)", "[N + 1].repeat(N)"] {
+        let source = format!("let N = 40\nprint({code}.len())\n");
+        assert!(!has(&source, "List.repeat"), "{code}");
+        assert!(!has(&source, "filled"), "{code}");
+    }
+    // It knows how many cases an enum has, too, and never makes the list of them.
+    for code in [
+        "print([0].repeat(Side.cases().len()))",
+        "let N = Side.cases().len()\nprint([0].repeat(N))",
+        "print([0].repeat(Side.Right.index()))",
+    ] {
+        let source = format!("enum Side {{ Left, Right }}\n{code}\n");
+        for name in ["List.repeat", "filled"] {
+            assert!(!has(&source, name), "{code}");
+        }
+        let names = names(&super::module(&source).unwrap());
+        assert!(!names.iter().any(|n| n.contains(" case.")), "{code}: {names:?}");
+    }
+    assert!(has("for n in 0..3 { print([0].repeat(n).len()) }", "filled"));
+    // A program's own is a function like any other.
+    let own = "fn List<T>.repeat(self, n: Int) -> List<T> { var out = []\nfor _ in 0..n { out.push(self[0]) }\nout }\n\
+        print([5].repeat(2))";
+    assert!(has(own, "List.repeat"));
+}
+
+#[test]
 fn a_message_is_made_only_where_it_is_used() {
     // Making this one fails, so that it was made shows.
     let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\

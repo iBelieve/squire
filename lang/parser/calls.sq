@@ -82,6 +82,7 @@ fn Checker.cases_call(self, note: Note, of: Str, args: List<Arg>) -> Result<Ty, 
     if !self.known.is_plain_enum(ty) {
         return Err("{of}.cases() lists the cases of an enum that all hold nothing, and some of {of}'s hold values")
     }
+    self.use_type(of)
     note.callee = Some(.Cases(of))
     Ok(.List(ty))
 }
@@ -94,6 +95,9 @@ fn Checker.index_call(self, note: Note, of: Ty, args: List<Arg>) -> Result<Ty, S
     }
     if !self.known.is_plain_enum(of) {
         return Err("index() is for an enum whose cases all hold nothing, and some of {shown}'s hold values")
+    }
+    if let Some(name) = of.key() {
+        self.use_type(name)
     }
     note.callee = Some(.CaseIndex)
     Ok(INT)

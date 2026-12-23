@@ -62,7 +62,7 @@ pub fn run_insert<F: File>(target: Target<F>, what: Insert, source: Table, given
 /// Which value of a row goes where.
 fn Adder<F>.new(target: Target<F>, what: Insert) -> Result<Adder<F>, Str> {
     let table = target.table
-    var places: List<Option<Int>> = table.columns.iter().map(fn(_) -> Option<Int> { None }).to_list()
+    var places: List<Option<Int>> = [None].repeat(table.columns.len())
     var rowid = None
     var count = 0
     if what.rows != .Default || what.columns is Some(_) {

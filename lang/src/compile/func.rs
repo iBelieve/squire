@@ -30,6 +30,7 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod filled;
 mod iter;
 mod small;
 
@@ -1867,16 +1868,7 @@ impl FnGen {
                 }
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
-                let known = match &right.node {
-                    // As the i64 it is held as (a U64's bits).
-                    Expr::Int(n, _) => Some(*n as i64),
-                    Expr::Var(name) => match self.lookup(name) {
-                        Some(Binding::Constant(I::I64Const(n))) => Some(n),
-                        Some(_) => None,
-                        None => c.consts.get(name).copied(),
-                    },
-                    _ => None,
-                };
+                let known = self.known_int(c, right);
                 self.binary_known(c, *op, &lty, &rty, known)?;
             }
             Expr::And(left, right) => {
@@ -1911,7 +1903,12 @@ impl FnGen {
             Expr::Method(receiver, name, args, chosen) => {
                 coverage::args(args);
                 note(|| coverage::callee(chosen).into());
+                if let Some(n) = super::case_number(c.checker, &e.node) {
+                    self.emit(I::I64Const(n));
+                    return Ok(());
+                }
                 match chosen {
+                    Callee::Method(method) if self.filled(c, method, receiver, &args.all())? => {}
                     Callee::Method(method) => self.call_global(c, e, method, Some(receiver), &args.all())?,
                     Callee::Static(f) => self.call_global(c, e, f, None, &args.all())?,
                     // With the program's types known, a trait's method is
@@ -2518,6 +2515,20 @@ impl FnGen {
         self.emit(I::I32Const(0));
         self.emit(I::StructNew(list));
         Ok(())
+    }
+
+    /// The integer that `e` always is, if the compiler knows it: as the i64
+    /// it is held as (a U64's bits).
+    fn known_int(&self, c: &Compiler, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::Int(n, _) => Some(*n as i64),
+            Expr::Var(name) => match self.lookup(name) {
+                Some(Binding::Constant(I::I64Const(n))) => Some(n),
+                Some(_) => None,
+                None => c.consts.get(name).copied(),
+            },
+            _ => super::case_number(c.checker, e),
+        }
     }
 
     /// A call `e` of the top-level function `name` (perhaps a method or a
@@ -3246,7 +3257,7 @@ impl FnGen {
     }
 
     /// The `item` on the stack as a list's array takes it.
-    fn stored(&mut self, item: &Ty) {
+    pub(super) fn stored(&mut self, item: &Ty) {
         if let Ty::Sized(width) = item
             && width.bits() < 64
         {

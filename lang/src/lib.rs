@@ -40,7 +40,7 @@
 //! The cases of an enum are numbered from 0, in the order it defines them.
 //! If they all hold nothing, `side.index()` is a case's number, and
 //! `Side.cases()` a list of them all. So a list with an item for each case
-//! is `Side.cases().iter().map(...).to_list()`, and `xs[side.index()]` is the
+//! is `[0].repeat(Side.cases().len())`, and `xs[side.index()]` is the
 //! item for one.
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
