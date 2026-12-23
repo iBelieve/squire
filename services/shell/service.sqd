@@ -1,0 +1,6 @@
+description: "The shell: the commands behind a prompt"
+
+// It can start programs and reach every file, so whoever can type in one can
+// too. Each user gets an instance of its own, and what the shell uses is
+// given to that user in system/init.sqd.
+provide Shells { per_app: true, restricted: true }

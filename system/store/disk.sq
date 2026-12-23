@@ -1,0 +1,38 @@
+// The disk: Squire's partition of it, which the disks component serves. It is
+// missing on a machine without a disk.
+use optional squire:block/BlockDevice
+use ext4/{Disk, formatted}
+
+pub record Device {}
+
+impl Disk for Device {
+    fn sectors(self) -> Result<Int, Str> {
+        if available BlockDevice { Ok(int(BlockDevice.sectors()?)) } else { no_disk(BlockDevice.why_missing().message()) }
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        if available BlockDevice { BlockDevice.read(u64(sector), u32(count)) } else { no_disk(BlockDevice.why_missing().message()) }
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        if available BlockDevice { BlockDevice.write(u64(sector), data) } else { no_disk(BlockDevice.why_missing().message()) }
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        if available BlockDevice { BlockDevice.flush() } else { no_disk(BlockDevice.why_missing().message()) }
+    }
+}
+
+fn no_disk<T>(why: Str) -> Result<T, Str> {
+    Err("no disk: {why}")
+}
+
+// A small disk in memory, for each test. It is there from the first use on.
+fake BlockDevice {
+    let disk = formatted(.Plain)
+
+    fn sectors() -> Result<U64, Str> { Ok(u64(disk?.sectors()?)) }
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> { disk?.read(sector: int(sector), count: int(count)) }
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> { disk?.write(int(sector), data) }
+    fn flush() -> Result<Nil, Str> { disk?.flush() }
+}

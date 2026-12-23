@@ -12,10 +12,10 @@
 use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
+use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::parser::parse;
-use crate::session::PRELUDE;
+use crate::parser::prelude;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -71,6 +71,17 @@ impl Diagnostic {
         }
     }
 
+    /// An error whose code does not come from its message.
+    pub fn coded(kind: Kind, code: &Code, pos: Pos, message: String) -> Diagnostic {
+        Diagnostic {
+            kind,
+            code: code.name,
+            line: pos.line,
+            col: pos.col,
+            message,
+        }
+    }
+
     /// An error that came as text: `type error: line 3: ...`, `syntax
     /// error: ...` or any other (a type error on line 1, where a
     /// component's file names what it is).
@@ -114,10 +125,33 @@ impl Diagnostic {
         )
     }
 
-    /// As one JSON object, for tools.
-    pub fn json(&self, file: &str) -> String {
+    /// As one JSON object, for tools, with the edits of its fix if it has
+    /// one: each says what to write instead of the text from `line` and `col`
+    /// to `end_line` and `end_col`.
+    pub fn json(&self, file: &str, fix: Option<&Fix>) -> String {
+        let fix = fix.map_or(String::new(), |fix| {
+            let edits: Vec<String> = fix
+                .edits
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"text\":{}}}",
+                        e.start.line,
+                        e.start.col,
+                        e.end.line,
+                        e.end.col,
+                        json_str(&e.text)
+                    )
+                })
+                .collect();
+            format!(
+                ",\"fix\":{{\"title\":{},\"edits\":[{}]}}",
+                json_str(&fix.title),
+                edits.join(",")
+            )
+        });
         format!(
-            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}}}",
+            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}{fix}}}",
             json_str(file),
             self.line,
             self.col,
@@ -165,7 +199,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
     let source = source.into();
     let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
     let program = read.block;
-    let prelude = parse(PRELUDE).expect("the prelude parses");
+    let prelude = prelude();
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
     checker.private = read.private;
@@ -181,6 +215,7 @@ pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnos
         source: read.text,
         program: source.own_code(program),
         todos: found,
+        checker,
     })
 }
 
@@ -192,6 +227,8 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
+    /// What checked it, which knows its types.
+    pub checker: Checker,
 }
 
 impl Checked {
@@ -264,6 +301,7 @@ fn contains_words(message: &str, pattern: &str) -> bool {
 pub fn find(name: &str) -> Option<&'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
         .find(|code| code.name == name)
 }
@@ -272,6 +310,7 @@ pub fn find(name: &str) -> Option<&'static Code> {
 pub fn all() -> impl Iterator<Item = &'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
 }
 
@@ -297,9 +336,132 @@ pub static OTHER: Code = Code {
     patterns: &[],
 };
 
+/// The code of the errors in data files, which [`crate::data`] finds.
+pub static DATA_FILE: Code = Code {
+    name: "data-file",
+    title: "a data file (.sqd) that is not what its schema says",
+    explain: "A data file holds one record, its schema: each line sets a field, as `field: value`, or\n\
+              adds an item to one that is a List, as `field value`. If the items are records, that value is\n\
+              the field called name, and the others go in braces. A field without a default must be set,\n\
+              once, to a value of its type.\n\n\
+              description: \"Files on the disk\"\n\
+              provide Files\n\
+              provide Zones { restricted: true }",
+    patterns: &[],
+};
+
 /// The codes of type errors, most specific first: the first whose pattern
 /// a message contains is its code.
 static CODES: &[Code] = &[
+    Code {
+        name: "default-value",
+        title: "a default that cannot be one",
+        explain: "The default of a field or a parameter is a constant of its type: a literal, an enum's case, or\n\
+                  a list, tuple or record of them. Each record made without the field, and each call without\n\
+                  the argument, gets one of its own.\n\n\
+                  record Style { size: Int = 12, tags: List<Str> = [] }\n\
+                  Style {}   // Style { size: 12, tags: [] }",
+        patterns: &[
+            "the default of",
+            "is made with that default again",
+            "has no default",
+        ],
+    },
+    Code {
+        name: "optional-interface",
+        title: "an interface that may be missing, used where nothing says it is there",
+        explain: "What a use optional line names may be missing where the program runs, so the code asks\n\
+                  before it calls it. It is there in an if available, after an if !available that leaves,\n\
+                  and in a function that requires it, which only such code can call. The answer stays the\n\
+                  same while the program runs. What another component calls (run, an export) cannot have\n\
+                  requires, nor can a trait's methods: ask inside those.\n\n\
+                  use optional squire:clock/Clock\n\
+                  fn stamp() -> Str requires available Clock { \"at {Clock.now()}\" }\n\
+                  fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
+        patterns: &[
+            "which may be missing",
+            "which it requires and which may be missing",
+            "a use optional line names",
+            "cannot have requires: ask inside",
+            "have requires:",
+            "but nothing in it needs that: leave requires available",
+            "so it is for where that is known",
+        ],
+    },
+    Code {
+        name: "contract",
+        title: "a requires or an ensures that cannot be checked",
+        explain: "requires says what is true whenever a function is called, and ensures what is true\n\
+                  whenever it returns: result is what it gives, and old(x) is what x was when it was\n\
+                  called. Both are checked each time it runs. Their conditions only look at values: what\n\
+                  they call changes nothing, prints nothing and does not wait (the REPL shows whether\n\
+                  a function is pure: type its name). An\n\
+                  ensures can be of one kind of result: ensures Some(i) => i < xs.len() says nothing of None. An\n\
+                  old value is a plain one, not an object, which is the same one at the end. What anyone\n\
+                  can call (an export, a trait's method) and what runs by itself (drop) cannot have\n\
+                  requires: those check what they get, and give an Err or a None.\n\n\
+                  fn Account.take(self, n: Int) -> Int\n    \
+                  requires n > 0 && n <= self.balance\n    \
+                  ensures self.balance == old(self.balance) - n\n\
+                  { ... }",
+        patterns: &[
+            "a contract only looks at values",
+            "at the end, with its changes: take the old value",
+            "so it cannot use",
+            "cannot have ensures",
+            "cannot have requires: check inside",
+            "cannot have requires: no call",
+            "a contract's condition",
+        ],
+    },
+    Code {
+        name: "where",
+        title: "a type's where or invariant that is not kept, or cannot be checked",
+        explain: "A type can say what is true of every value of it, which is checked when one is made:\n\n\
+                  type Port = U16 where self != 0\n\
+                  record Span { lo: Int, hi: Int } where lo <= hi\n\
+                  class Account { var balance: Int, invariant balance >= 0 }\n\n\
+                  A Port goes wherever a U16 does. A literal is checked before the program runs, and any\n\
+                  other U16 with Port(x), which fails if it is not one, or Port.from(x), which gives an\n\
+                  Option<Port>. A sum of Ports is a U16. A class's invariants are checked again whenever\n\
+                  one of its methods that changes the object returns, and when other code sets a field: so\n\
+                  only its methods change a list in it. None can be about an object the value holds, such as a\n\
+                  Map: that can change by itself.",
+        patterns: &[
+            " is not a value of ",
+            "is known only when the program runs",
+            "has an invariant, so only its own methods",
+            "has an invariant, which its methods check",
+            "that can change with nothing to check this",
+            "a type with a where is made of",
+            "has the traits that",
+            "and the invariant could not be checked after them",
+        ],
+    },
+    Code {
+        name: "argument-names",
+        title: "an argument that has to have a name, or has a wrong one",
+        explain: "Two required parameters side by side of one type could be swapped and nothing would tell, so\n\
+                  a call names them. It names an optional one (which has a default) too, and may name any\n\
+                  other. Arguments go in the order of the parameters. A variable with the parameter's own\n\
+                  name is name enough. If swapping them changes nothing, say so where the function is defined,\n\
+                  with symmetric. Function values, and most built-ins, have no names for their arguments.\n\n\
+                  fn copy(from: Str, to: Str, retries: Int = 3) { ... }\n\
+                  copy(from: \"a\", to: \"b\")\n\
+                  copy(from, to, retries: 5)   // with variables from and to\n\
+                  fn gcd(a: Int, b: Int) -> Int symmetric(a, b) { ... }\n\
+                  gcd(12, 18)",
+        patterns: &[
+            "name this argument of",
+            "has no names for its arguments",
+            "so name it:",
+            "arguments are in the order of",
+            "has no parameter",
+            "gets its argument",
+            "needs its argument",
+            "calls go by the",
+        ],
+    },
     Code {
         name: "duplicate-code",
         title: "the same code in two places",
@@ -314,6 +476,30 @@ static CODES: &[Code] = &[
         patterns: &["code lines; a repeat may have at most"],
     },
     Code {
+        name: "risky-code",
+        title: "a complex function with too few tests",
+        explain: "squire test gives each function a CRAP score, from how complex it is and how much of it the\n\
+                  tests reach: complexity² × (1 − coverage)³ + complexity. 30 or more is an error. The\n\
+                  complexity is 1, and 1 more for each if, while, for, if let and let ... else, each arm and\n\
+                  guard of a match, and each &&, || and ?. The coverage is the part of the ways these can go\n\
+                  that some test takes. So with no tests a function may have a complexity of 4, and with\n\
+                  every way tested, 29. Test the ways the message names, or split the function. The limit\n\
+                  is fixed: squire health shows the scores below it.\n\n\
+                  test \"a sign is no digit\" { assert_eq(parse(\"-\"), Err(\"no digits\")) }",
+        patterns: &["has a CRAP score of"],
+    },
+    Code {
+        name: "untested-export",
+        title: "a function other components can call, but no test does",
+        explain: "Every function that a component offers others, in a provide block or for its world (run), has\n\
+                  to be called by a test of the file or package, itself or through another function: its\n\
+                  callers cannot see its code, so what it promises them must be checked. If it calls other\n\
+                  components, a fake stands in for them.\n\n\
+                  provide Todos { fn all() -> Result<List<Item>, Str> { Ok(list(items)) } }\n\
+                  test \"there is nothing to do at first\" { assert_eq(Todos.all()?, []) }",
+        patterns: &["which other components can call: write a test"],
+    },
+    Code {
         name: "private-item",
         title: "a name another file keeps to itself",
         explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
@@ -326,7 +512,7 @@ static CODES: &[Code] = &[
     Code {
         name: "module-use",
         title: "a use line that names nothing usable, or a name no use line brings",
-        explain: "In a package (a folder with a file named package), a file names what it takes from another:\n\
+        explain: "In a package (a folder with a package.sqd), a file names what it takes from another:\n\
                   use @/commands/ls/run takes the item run of commands/ls.sq: @ is the package's folder. use http/Url\n\
                   takes what a library offers, by the name the manifest gives it. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
                   uses it. A line naming something the file never uses is an error.",
@@ -347,6 +533,24 @@ static CODES: &[Code] = &[
             "a package uses one",
             "only a library's lib.sq passes on",
             "and only what its lib.sq offers",
+        ],
+    },
+    Code {
+        name: "contract-types",
+        title: "a type that a provide or interface block does not have",
+        explain: "What others can call says all of its types, so each one is in a provide or interface block.\n\
+                  In a package, a block can take a record or an enum from a module or a library, with a use\n\
+                  line at its top; the rest of the file then knows the type too. What the type holds is in a\n\
+                  block as well. A class or a resource is defined in its block.\n\n\
+                  provide Syntax {\n\
+                  \u{20}   use @/package/{Problem, Sources}\n\
+                  \u{20}   fn check(sources: Sources) -> List<Problem> { ... }\n\
+                  }",
+        patterns: &[
+            "a contract's types",
+            "a type a contract uses",
+            "a block takes only records and enums",
+            "types come with its contract",
         ],
     },
     Code {
@@ -387,9 +591,29 @@ static CODES: &[Code] = &[
     Code {
         name: "world-export",
         title: "a world's export missing, or of the wrong type",
-        explain: "A file that names a world (world squire:demo/spinner) defines each function the world\n\
+        explain: "A file that names a world (world squire:console/app) defines each function the world\n\
                   exports, with the WIT type the world gives it; only an async func export can suspend.",
         patterns: &["the world exports", "the world gives", "the world lends"],
+    },
+    Code {
+        name: "fake",
+        title: "a fake that is not what it stands in for",
+        explain: "fake Clock { fn now() -> U64 { u64(0) } } stands in for an interface of a use line in the\n\
+                  file's tests. Its functions have the types the interface gives them (it can leave some out,\n\
+                  and add helpers of its own for the tests), and it defines a resource for each one it hands\n\
+                  out: resource Connection { ... }, with the fields it wants. The interface's records and\n\
+                  enums are there already.",
+        patterns: &[
+            "a fake stands in for",
+            "two fakes of",
+            "is a resource of the interface",
+            "and its fake uses that",
+            "so it also needs the resource",
+            "the interface has",
+            "the interface gives",
+            "the interface lends",
+            "but the interface has it as",
+        ],
     },
     Code {
         name: "unused-name",
@@ -447,51 +671,72 @@ static CODES: &[Code] = &[
         patterns: &["in it cannot change", "so neither does the"],
     },
     Code {
-        name: "shared-list",
-        title: "a frozen list given a name that could change it",
-        explain: "A list is one object: two names for it see each other's changes. A list held by let never\n\
-                  changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
-                  let xs = [1]\n\
-                  var ys = list(xs)   // not: var ys = xs",
-        patterns: &["so changing one would change both"],
-    },
-    Code {
         name: "list-moved",
-        title: "a list used after it moved to a new name",
-        explain: "A list (or Bytes) that can change has one name at a time. Giving the list in a var or an\n\
-                  own parameter a second name (let, a field, a push, an own argument, a return) moves it:\n\
-                  the old name cannot be used until it is assigned again. Move a copy to keep using it.\n\n\
-                  out.push(Chunk { items: row })\n\
-                  row = []            // a new list for row\n\
-                  let r = Foo { items: list(out) }   // out stays usable",
+        title: "a list used after it moved to a name that can change it",
+        explain: "Any number of names can read a list (or Bytes, a Map, a Set), but only one can change it.\n\
+                  Giving the list in a var or an own parameter to another name that can change it (a var, a\n\
+                  push, an own argument, a class's var field) moves it: the old name cannot be used until\n\
+                  it is assigned again. Move a copy to keep using it.\n\n\
+                  out.push(row)\n\
+                  row = []                 // a new list for row\n\
+                  out.push(list(row))      // row stays usable",
         patterns: &["move a copy there"],
     },
     Code {
         name: "list-stays",
-        title: "a list moved out of a place that keeps it",
-        explain: "A list (or Bytes) in a global var, a class's var field, an item of a list that can change,\n\
-                  or a var a function uses can still change there, so it cannot get a second name: keep a\n\
-                  copy.\n\n\
-                  fn all() -> List<Item> { list(items) }   // items is a global var",
+        title: "a list given a second name that could change it",
+        explain: "A second name for a list (or Bytes, a Map, a Set) that only reads it is free: a let, a\n\
+                  result, a record's field. One that can change it (a var, a push, an own argument, a\n\
+                  class's var field) would change a list of its own, not the one where it is. So write the\n\
+                  copy, change the list in place, or take it, which leaves an empty one. A list in a let\n\
+                  never changes, so it can be pushed without one, but a var or a field needs the copy.\n\n\
+                  let row = grid[0]           // reads it\n\
+                  grid[0].push(1)             // changes it in grid\n\
+                  var row = list(grid[0])     // a copy, to change on its own\n\
+                  var items = take(self.items)",
         patterns: &[
             "so what it holds stays in it",
             "so it stays there: keep a copy",
+            "stays in it: keep a copy",
+            "stays in its object: keep a copy",
             "which could still change it, so the",
+            "never changes: give it a copy",
         ],
     },
     Code {
         name: "list-lent",
-        title: "a lent list kept or given a second name",
-        explain: "A plain parameter's list (or Bytes) is lent for the call: the caller may change it after.\n\
-                  So is an item of a list of lists that can change, in a loop over it. The function can\n\
-                  read it and lend it on, but not keep it: take it with own, or keep a copy.\n\n\
-                  fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
-                  fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
+        title: "a lent list given to something that could change it",
+        explain: "A plain parameter's list (or Bytes, a Map, a Set) is lent for the call, and so is an item\n\
+                  in a loop over a list of lists. The code can read it, keep it (in a record, say) and give\n\
+                  it back, but not hand it to a name that could change it (a var, a push, an own argument):\n\
+                  take it with own, or give a copy.\n\n\
+                  fn wrap(xs: List<Int>) -> Foo { Foo { items: xs } }\n\
+                  fn add(own xs: List<Int>) -> List<Int> { xs.push(1); xs }\n\
+                  fn add(xs: List<Int>) -> List<Int> { var out = list(xs); out.push(1); out }",
         patterns: &[
-            "or give it a second name",
-            "so it cannot be kept or given a second name",
+            "cannot go where it could change",
             "a list lent to the function around it",
         ],
+    },
+    Code {
+        name: "list-outdated",
+        title: "a second name for a list that changed since",
+        explain: "A second name that reads a list (or Bytes, a Map, a Set) has it as it was then: it does not\n\
+                  follow later changes. Code that changes the list and then expects the second name to\n\
+                  follow is an error. Use the list where it is, or write a copy if the old one is wanted.\n\n\
+                  let old = list(k.items)     // not: let old = k.items\n\
+                  k.items.push(1)\n\
+                  print(old, k.items)",
+        patterns: &["has the old one: use", "would not change with it"],
+    },
+    Code {
+        name: "change-lost",
+        title: "a change to a list that nothing reads",
+        explain: "This changes a list (or Bytes, a Map, a Set) that only this code has, and that it never\n\
+                  reads, so the change does nothing. A function gives back a list of its own: change the\n\
+                  list where it is kept.\n\n\
+                  k.items.push(1)             // not: k.all_items().push(1)",
+        patterns: &["so the change is lost", "so its changes are lost"],
     },
     Code {
         name: "loop-walk",
@@ -557,8 +802,11 @@ static CODES: &[Code] = &[
         patterns: &[
             "parameters differently",
             "would change type from",
+            "would change the names or defaults",
             "would change, but",
             "would go, its trait no longer having it",
+            "would go, its type no longer giving it",
+            "would change the Bytes it is given",
         ],
     },
     Code {
@@ -569,6 +817,7 @@ static CODES: &[Code] = &[
                   let body = await fetch(url)",
         patterns: &[
             "the loop needs `await`",
+            "so it needs `await`",
             "needs `await` before it",
             "nothing after this `await` can suspend",
         ],
@@ -588,11 +837,15 @@ static CODES: &[Code] = &[
         name: "resource-moved",
         title: "a resource used after it moved",
         explain: "A resource has one owner. let, a return, a field or an own parameter moves it, and the old\n\
-                  name cannot be used after that. Lend it (a plain parameter) to keep it.",
+                  name cannot be used after that. Lend it (a plain parameter) to keep it. A resource also\n\
+                  moves out of a field of a record you own, which moves the record: read its other fields\n\
+                  first.\n\n\
+                  let n = used.written; let back = used.buffers",
         patterns: &[
             "was moved on line",
             "is moved inside a loop",
             "is given away to",
+            "so it cannot move it",
             "cannot be moved out of",
             "moved into a place inside itself",
             "a resource is in one place at a time",
@@ -646,18 +899,56 @@ static CODES: &[Code] = &[
         name: "not-exhaustive",
         title: "a match that misses a case",
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
-                  case makes every match on it an error until it handles the new one.",
-        patterns: &["does not cover", "add an arm"],
+                  case makes every match on it an error until it handles the new one. A pattern of a\n\
+                  record or a case names every field, or ends with .. to ignore the rest. let and for\n\
+                  have no other arms, so they take apart only tuples and records.\n\n\
+                  match c { '+' | '-' => \"sign\", _ => \"other\" }",
+        patterns: &[
+            "does not cover",
+            "add an arm",
+            "this pattern leaves out",
+            "ignores nothing",
+            "and no arm has it",
+            "only what always fits",
+        ],
+    },
+    Code {
+        name: "either-pattern",
+        title: "patterns between | that name different things",
+        explain: "a | b fits what either pattern fits, and the code after => cannot tell which it was, so\n\
+                  each names the same things, of the same types. Write _ for what only one has, or give\n\
+                  each an arm of its own.\n\n\
+                  match shape { Circle(n) | Square(n) => n, Rect { w, .. } => w }",
+        patterns: &["of the patterns between |", "in the patterns between |"],
+    },
+    Code {
+        name: "endless-while-let",
+        title: "a while let whose pattern always fits",
+        explain: "while let ends the first time its value does not fit the pattern, so a pattern that fits\n\
+                  every value never ends it. Match a case, or use while true.\n\n\
+                  while let Some(part) = body.read()? { print(part) }",
+        patterns: &["so the while let would never end"],
+    },
+    Code {
+        name: "pattern-always-fits",
+        title: "an if let, a let ... else or an is whose pattern always fits",
+        explain: "if let, let ... else and is are for a pattern that some values do not fit. A name, or a\n\
+                  tuple or a record of names, fits them all: use a plain let, or leave the is out.\n\n\
+                  let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
+        patterns: &["so there is no else to go to", "so this is always true"],
     },
     Code {
         name: "control-flow",
         title: "return, break or continue in the wrong place",
-        explain: "return is for functions, break and continue for loops.",
+        explain: "return is for functions, break and continue for loops. The else of a let ... else\n\
+                  leaves the block by one of them.",
         patterns: &[
             "works only inside a function",
             "outside a function",
             "outside a loop",
             "cannot return early",
+            "the else of this let goes on",
+            "which its else leaves",
         ],
     },
     Code {
@@ -674,16 +965,25 @@ static CODES: &[Code] = &[
     Code {
         name: "auto-trait",
         title: "a type that cannot be compared, ordered or used as a key",
-        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
-                  implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
-                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
-                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
-                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
+                  has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
+                  neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+                  Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
+                  that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  A generic function asks for the one it uses.\n\n\
+                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }\n\n\
+                  Only a class says itself when two are equal, by looking at them (a === b asks whether\n\
+                  they are the same object, of classes only):\n\n\
+                  class Name { text: Str, var uses: Int }\n\
+                  impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }",
         patterns: &[
             "does not implement Eq",
             "does not implement Hash",
             "does not implement Ord",
             "is not implemented by hand",
+            "is only for a class",
+            "so it can only look at them",
+            "the same object of a class",
         ],
     },
     Code {
@@ -726,7 +1026,7 @@ static CODES: &[Code] = &[
         name: "string-units",
         title: "a string length or index without saying bytes or characters",
         explain: "A Str is UTF-8. Say which unit: s.byte_len() or s.char_len(), s.byte_at(i) or\n\
-                  s.char_at(i), s.byte_slice(a, b) or s.substring(a, b).",
+                  s.char_at(i), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b).",
         patterns: &["a string counts in bytes or in characters"],
     },
     Code {
@@ -747,16 +1047,20 @@ static CODES: &[Code] = &[
         name: "undefined",
         title: "a name, type, field or method that does not exist",
         explain: "The name is not defined where it is used (or is spelled differently). Methods are looked\n\
-                  up by the receiver's type: fn Point.norm(self) defines p.norm().",
+                  up by the receiver's type: fn Point.norm(self) defines p.norm(). An enum's case has a dot\n\
+                  before it: .Red where its type is known, Color.Red where it is not.",
         patterns: &[
             "is a method of Iter",
-            "there is no case named",
+            "there is no record named",
             "has no part",
             "is not defined",
+            "_ is no name",
+            "nothing here says which enum",
             "no function named",
             "unknown type",
             "has no method",
             "has no field",
+            "has no case",
             "has no static function",
             "holds no value",
             "unknown",
@@ -777,12 +1081,15 @@ static CODES: &[Code] = &[
             "is a type",
             "is a trait",
             "holds a value",
+            "a pattern looks into records",
+            "is a case, not a record",
             "is not a function",
             "is static",
             "calls the function",
             "is its own",
             "fields are its own",
             "is an enum, not a record",
+            "is an enum: match on it",
             "takes own parameters, so it is only called",
             "Self is the type",
             "first parameter is self",
@@ -794,8 +1101,8 @@ static CODES: &[Code] = &[
         explain: "A value's type is not the one this place needs. The message says which type was expected\n\
                   and which was found; convert with str(x), int(x), float(x) and the like.",
         patterns: &[
+            "cannot index a",
             "cannot match",
-            "cannot order",
             "cannot loop over",
             "but this function returns",
             "give different types",
@@ -804,6 +1111,7 @@ static CODES: &[Code] = &[
             "should return",
             "works on",
             "cannot use",
+            "so it is not a U8",
             "takes ",
             "cannot be compared",
             "cannot take",
@@ -845,11 +1153,12 @@ mod tests {
                 "frozen-list",
             ),
             (
-                "ys would share its list with xs, so changing one would change both",
-                "shared-list",
+                "ys could change the list it is given, but xs never changes: give it a copy: list(xs)",
+                "list-stays",
             ),
             ("x should be Int, not Str", "type-mismatch"),
             ("nope is not defined", "undefined"),
+            (crate::check::UNNAMED, "undefined"),
             (
                 "List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)",
                 "undefined",
@@ -872,12 +1181,24 @@ mod tests {
                 "list-stays",
             ),
             (
-                "xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+                "xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)",
                 "list-lent",
             ),
             (
-                "row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+                "row is an item of a list, so it cannot go where it could change: give a copy: list(row)",
                 "list-lent",
+            ),
+            (
+                "only some of the patterns between | name x: name it in each, or write _ for it",
+                "either-pattern",
+            ),
+            (
+                "x is a different type in the patterns between |, Int and Str: use another name in an arm of its own",
+                "either-pattern",
+            ),
+            (
+                "'é' is more than one byte, so it is not a U8: only an ASCII character can be one",
+                "type-mismatch",
             ),
             (
                 "this match does not cover None: add an arm for it",
@@ -891,6 +1212,18 @@ mod tests {
             (
                 "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
                 "duplicate-code",
+            ),
+            (
+                "parse has a CRAP score of 42.0, and it must be below 30: its complexity is 6, and tests take 0 of the 10 ways it can go: test more of it",
+                "risky-code",
+            ),
+            (
+                "no test calls Todos.add, which other components can call: write a test that does",
+                "untested-export",
+            ),
+            (
+                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function with requires available Clock",
+                "optional-interface",
             ),
             ("anything new", "type"),
         ] {
@@ -922,8 +1255,14 @@ mod tests {
         assert_eq!(d.code, "type");
         assert_eq!(d.show("a.sq"), "a.sq:3:7: type error[type]: say \"hi\"\n\tand go");
         assert_eq!(
-            d.json("a.sq"),
+            d.json("a.sq", None),
             r#"{"file":"a.sq","line":3,"col":7,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
+        );
+        let source = Source::from("fn f() -> Int { var x = 1; x }");
+        let found = check_program(&source);
+        assert_eq!(
+            found[0].json("a.sq", source.fix(&found[0]).as_ref()),
+            r#"{"file":"a.sq","line":1,"col":17,"kind":"type","code":"var-never-changes","message":"x never changes: define it with let x = ...","fix":{"title":"make it a let","edits":[{"line":1,"col":17,"end_line":1,"end_col":20,"text":"let"}]}}"#
         );
         assert_eq!(json_str("\u{1}é"), "\"\\u0001é\"");
         let d = Diagnostic::from_message("type error: line 4: x is never used: use it");

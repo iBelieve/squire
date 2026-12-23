@@ -1,0 +1,163 @@
+# To do
+
+Known limits and bugs that we want to fix later. Each is one line that says what is missing, and why it matters if that is not plain. Delete a line in the pull request that fixes it, and add one in the pull request that leaves something out. Larger plans have their own design docs.
+
+## ext4 in Squire (`lib/ext4`)
+
+- Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
+- Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
+- Finish the fast commits that Linux left in the journal. Such a disk needs `e2fsck` before Squire can write to it.
+- Change files that ext2 or ext3 made, which have no extents. If Linux was removing one when the power failed, the disk needs `e2fsck` before Squire can write to it.
+- Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
+- Make symbolic links. They can only be read.
+- Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them. Linux also miscounts the links of such a folder if it has more than 65,000 folders in it, until `e2fsck` puts that right.
+- Handle names that are not UTF-8. One such name makes its folder unreadable.
+- Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
+
+## FAT in Squire (`lib/fat`)
+
+- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
+- Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
+- Rename in one step. A crash in the middle of it can leave a file with both names.
+- Change part of a file, or add to its end. Files are written whole now.
+- Use the room of long names' parts that belong to no file, which a crash can leave. In a root folder of fixed size (FAT12 and FAT16) they take up slots until another system has checked the disk.
+- Tell more letters' small and large forms apart from different ones. Only those of Western European languages, Greek and Russian count as the same name.
+- Read exFAT, which SD cards and USB sticks larger than 32 GB have.
+- Test with disks that Windows, macOS and the Linux kernel wrote. The tests only use mtools and dosfstools.
+
+## Partitions (`lib/disk`)
+
+- Make and change partition tables, and repair a GPT of which one copy is damaged. They can only be read, and a program is not told that a copy is damaged.
+- Use the second copy of a GPT when the disk cannot read the sectors of the first. Only a first copy that reads but is damaged leads to it.
+- Read extended partitions whose tables use more than one partition and one link, as OS/2 made them, or have leftovers in the other entries. They are an error now.
+- Use disks with sectors other than 512 bytes.
+
+## Disks (`system/disks`)
+
+- Use more than one disk. The machine can have only one driver for them now.
+- Choose between two partitions for Squire's files. With two, neither is used.
+- Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
+
+## The store (`system/store`)
+
+- Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
+- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
+- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
+- Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
+- Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
+- Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
+- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
+
+## SQLite in Squire (`lib/sqlite`)
+
+- Let programs use it: a service that gives each app its own databases, in unversioned files of the store (`Folder.open_unversioned`).
+- Let an app save a snapshot of its database: the service keeps one as a version of an ordinary file, made between two transactions. The database itself has no versions.
+- Keep the journal's place on the disk between transactions, as `PRAGMA journal_mode = PERSIST` does. Its first write gives it one each time, which costs four flushes of the disk more.
+- Make an unversioned file from an ordinary one, such as a database that came over SFTP or a snapshot. `cp` keeps the kind of file, and SFTP only makes ordinary ones.
+- Copy an unversioned file as it was at one moment. `cp` and SFTP read it a part at a time, as on Linux, so what is written meanwhile can be in the copy or not. The store could first save what a write is about to change.
+- `RETURNING`, `UPDATE .. FROM`, `SET` to what a `SELECT` gives, `CREATE TABLE .. AS`, `ALTER TABLE`, `CREATE TEMP`, triggers, `VACUUM`, `PRAGMA` and `INDEXED BY`.
+- Check foreign keys. They are read and kept, as in SQLite, which only checks them after a `PRAGMA`.
+- Write to databases in WAL mode or with `auto_vacuum`. They can only be read.
+- Finish a journal of a transaction over several databases, or of an SQLite before 3.5.8. Both are an error.
+- Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
+- `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
+- Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
+- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them.
+- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
+- Views, virtual tables, and tables with generated columns.
+- The functions for dates, JSON and windows, and `printf` and `random`.
+- Text in UTF-16. Such databases are refused.
+- Read a value larger than 1 MiB, the most that Bytes can hold.
+- Sort, and tell apart for `DISTINCT`, more rows than fit in 16 MiB of memory: about 50,000 small ones. More is an error, unless a `LIMIT` leaves few.
+- Allow expressions of 1000 levels, as SQLite does. It is 200 now.
+- Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
+- Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
+
+## Language
+
+- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
+- Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
+- Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
+- Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
+- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Use contracts, `where` and `invariant` in `lang/parser` and the prelude, once the seed is made from a parser that knows them.
+- Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
+- Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
+- Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
+- Let records with a byte layout have a `where`, which `from_bytes` checks and gives an error for.
+- Know before a program runs whether a literal fits a `where` that calls a function: `let l: Even = 4` has to be `Even(4)` for now. The same for `Port(0)`, which only fails when it runs.
+- Let a pattern say which values of a `where` type it leaves out: `match port { 0 => ...` is an arm that never runs, and no error.
+- Try functions that have contracts with made-up arguments compiled too. `squire test` only does so in the interpreter.
+- Make up functions, Streams and resources as arguments. A function that takes one is not tried with made-up arguments, nor is one that calls another component or changes a global.
+- Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
+- Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
+- Allow `return` and `break` as a match arm without braces.
+- Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
+- Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
+- Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
+- Give Bytes `insert`. Only lists have it.
+- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
+- Use `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
+- Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
+- Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
+- Let a line start with an operator, such as `&&`.
+- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
+- Add an escape for any byte in Bytes literals, such as `b"\x00"`.
+- Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
+- Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
+- Order enums (Options too) and lists with `<`, and sort by them.
+- Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
+- Let a trait require another, so that its default methods can use `==` on `Self`.
+- Let trait methods suspend, and take or make an `Iter`.
+- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Implement traits for generic types that hold a resource, such as `Box<File>`.
+- Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
+- Let a library use WIT interfaces that the package using it allows.
+- Cancel a call to another component that is under way.
+- Read data files with `from_sqd` in the REPL, too. Only files and packages can.
+- Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
+- Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
+- Keep functions that only tests use apart from the program's own. They are part of the component's code now.
+- Add `example` lines, and count one as the test that an export needs.
+- See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
+- See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
+- Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
+- Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
+- When the parser gets its next seed, take `at_end` out of `lang/src/front.rs`. It is there because the seed does not write what a library passes on.
+- Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
+- Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
+- Let the interpreter pass Streams between components. Only compiled ones can.
+- Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
+- Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
+- Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
+
+## System
+
+- Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
+- Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
+- Correct a real-time clock that is wrong. A machine that has one never asks a time server.
+- Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
+- Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
+- Show times in the user's time zone. `ls` shows UTC.
+- Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
+- Drivers: match them to devices at boot. The image build wires them now.
+- Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+- Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
+- Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
+- Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
+- Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
+
+## The shell and SSH
+
+- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
+- Restart the SSH server if it traps. It stays stopped now.
+- Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
+- Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
+- Compile a program that one login runs without holding up the shells of the others.
+- Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
+
+## CI
+
+- Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

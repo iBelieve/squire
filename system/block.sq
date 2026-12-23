@@ -1,0 +1,25 @@
+package squire:block@0.1.0
+
+/// A disk: sectors of 512 bytes, and nothing about what is in them. A block
+/// driver serves a whole one, and the disks component one partition of it.
+///
+/// Every function returns a result with a message as the error. If the
+/// driver traps, the kernel returns an error to the caller, and calls after
+/// that reach the driver the kernel restarted.
+interface BlockDevice {
+    /// How many sectors of 512 bytes the disk has.
+    fn sectors() -> Result<U64, Str>
+
+    /// Whether the disk refuses writes.
+    fn read_only() -> Result<Bool, Str>
+
+    /// `count` sectors from sector `sector`: 1 to 128 (64 KiB).
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, whole sectors (at most 128), at sector `sector`. It may
+    /// sit in the disk's cache until `flush`.
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make every write so far durable.
+    fn flush() -> Result<Nil, Str>
+}

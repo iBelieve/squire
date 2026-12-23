@@ -1,0 +1,27 @@
+// Generated from system/block.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/block.sq and run it again.
+package squire:block@0.1.0;
+
+/// A disk: sectors of 512 bytes, and nothing about what is in them. A block
+/// driver serves a whole one, and the disks component one partition of it.
+///
+/// Every function returns a result with a message as the error. If the
+/// driver traps, the kernel returns an error to the caller, and calls after
+/// that reach the driver the kernel restarted.
+interface block-device {
+  /// How many sectors of 512 bytes the disk has.
+  sectors: func() -> result<u64, string>;
+
+  /// Whether the disk refuses writes.
+  read-only: func() -> result<bool, string>;
+
+  /// `count` sectors from sector `sector`: 1 to 128 (64 KiB).
+  read: func(sector: u64, count: u32) -> result<list<u8>, string>;
+
+  /// Write `data`, whole sectors (at most 128), at sector `sector`. It may
+  /// sit in the disk's cache until `flush`.
+  write: func(sector: u64, data: list<u8>) -> result<_, string>;
+
+  /// Make every write so far durable.
+  flush: func() -> result<_, string>;
+}

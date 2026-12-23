@@ -5,26 +5,34 @@
 //!
 //! - RAM becomes normal, cacheable memory. With the MMU off every access is
 //!   treated as device memory, which is slow on real hardware and faults on
-//!   unaligned accesses, which Wasmtime and its Pulley interpreter make.
+//!   unaligned accesses, which Wasmtime makes.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
+//! - Nothing at address 0: reading through null faults. Cranelift's code
+//!   counts on that to raise some of WebAssembly's traps, such as a call
+//!   through a null function reference, without a check of its own.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
-//!   Wasmtime loads: the compiler component (milestone 7). It is read-only
-//!   while executable ([`make_executable`]), and only data again once
-//!   Wasmtime is done with it ([`make_data`]).
+//!   Wasmtime loads: the compiler component. It is read-only while
+//!   executable ([`make_executable`]), and only data again once Wasmtime is
+//!   done with it ([`make_data`]).
 //!
-//! Guard pages around WebAssembly linear memories come later, with native
-//! code for every component: Pulley and the compiler check every memory
-//! access explicitly.
+//! The upper half of the address space (`TTBR1_EL1`, from [`UPPER`] up) is
+//! for memory whose place matters: WebAssembly's garbage-collected heaps
+//! (`gc_heap.rs`), each in a range of addresses that is mostly unmapped. What
+//! is mapped there comes from the kernel's heap, so it is in the identity
+//! map too.
+//!
+//! Guard pages around WebAssembly linear memories come later: native code
+//! checks every access to those explicitly for now.
 
-use crate::arch::read_sysreg;
-use crate::dtb::Machine;
-use crate::frame::{self, FRAME_SIZE};
+use crate::arch::{read_sysreg, write_sysreg};
+use alloc::alloc::{Layout, alloc_zeroed};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use spin::Mutex;
+use squire_kernel::machine::Machine;
 use squire_kernel::paging::{
     self, AddressSpace, MAIR, PAGE_SIZE, Permissions, Table, TableAllocator, Tlb, VA_BITS,
 };
@@ -43,10 +51,14 @@ unsafe extern "C" {
 }
 
 /// Most translation tables the identity map can need: the root, a level 2
-/// table per GiB of RAM (QEMU gives us one), level 3 tables for the kernel
-/// image, and a level 3 table for each 2 MiB block of the heap that
-/// executable code was loaded into (the native compiler takes about 25).
+/// table per GiB with RAM or devices in it, level 3 tables for the kernel
+/// image and the uneven ends of RAM, and a level 3 table for each 2 MiB
+/// block of the heap that executable code was loaded into (the native
+/// compiler takes about 25).
 const MAX_TABLES: usize = 128;
+
+/// Devices are mapped in blocks of this size, which need no table of pages.
+const DEVICE_BLOCK: usize = 2 << 20;
 
 /// The identity map, once the MMU is on.
 static SPACE: Mutex<Option<AddressSpace<PoolTables>>> = Mutex::new(None);
@@ -95,14 +107,51 @@ unsafe impl TableAllocator for PoolTables {
     }
 }
 
+/// Where the upper half of the address space starts: 512 GiB before the end
+/// of the 64-bit addresses.
+pub const UPPER: usize = usize::MAX << VA_BITS;
+
+/// The upper half, once [`init_upper`] was called. Its addresses here are
+/// from [`UPPER`] on.
+static UPPER_SPACE: Mutex<Option<AddressSpace<HeapTables>>> = Mutex::new(None);
+
+/// Translation tables from the kernel's heap, for the upper half. (They may
+/// be in a heap block that [`protect`] splits: it does not read them, and the
+/// table walker reads them at their physical addresses.)
+struct HeapTables;
+
+// SAFETY: each table is a zeroed allocation of its own, never freed, and is
+// reached at its address in the identity map.
+unsafe impl TableAllocator for HeapTables {
+    fn alloc_table(&mut self) -> Option<usize> {
+        // SAFETY: a table is not of size zero.
+        let table = unsafe { alloc_zeroed(Layout::new::<Table>()) };
+        // It is about to be linked into tables in use, and the walker must
+        // not see it with what was in that memory before.
+        // SAFETY: a barrier only.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        (!table.is_null()).then(|| table.addr())
+    }
+
+    fn table_at(&mut self, pa: usize) -> *mut Table {
+        pa as *mut Table
+    }
+}
+
 // TCR_EL1 fields.
 const TCR_T0SZ: u64 = 64 - VA_BITS as u64;
 const TCR_IRGN0_WBWA: u64 = 0b01 << 8;
 const TCR_ORGN0_WBWA: u64 = 0b01 << 10;
 const TCR_SH0_INNER: u64 = 0b11 << 12;
 const TCR_TG0_4K: u64 = 0b00 << 14;
-/// Disable walks through TTBR1_EL1: there is no upper half.
+const TCR_T1SZ: u64 = (64 - VA_BITS as u64) << 16;
+/// Disable walks through TTBR1_EL1: there is no upper half until
+/// [`init_upper`].
 const TCR_EPD1: u64 = 1 << 23;
+const TCR_IRGN1_WBWA: u64 = 0b01 << 24;
+const TCR_ORGN1_WBWA: u64 = 0b01 << 26;
+const TCR_SH1_INNER: u64 = 0b11 << 28;
+const TCR_TG1_4K: u64 = 0b10 << 30;
 const TCR_IPS_SHIFT: u64 = 32;
 
 // SCTLR_EL1 bits.
@@ -146,9 +195,10 @@ fn invalidate_dcache(range: Range<usize>) {
     }
 }
 
-/// Build the identity map and turn on the MMU and caches. Call once, early,
-/// after the frame allocator is up.
-pub fn init(machine: &Machine) {
+/// Build the identity map, of `framebuffer` too, and turn on the MMU and
+/// caches. Call once, before anything takes a lock or uses other memory than
+/// the kernel's own.
+pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     // SAFETY: only the addresses of these linker symbols are taken.
     let (kernel_start, text_end, rodata_start, rodata_end, data_start, guard, stack, stack_top) = unsafe {
         (
@@ -164,23 +214,41 @@ pub fn init(machine: &Machine) {
     };
     // SAFETY: as above.
     let (exception_stack, kernel_end) = unsafe { (addr(&__exception_stack_bottom), addr(&__kernel_end)) };
-    let ram = machine.ram.start..machine.ram.end & !(FRAME_SIZE - 1);
-    assert!(ram.start.is_multiple_of(FRAME_SIZE) && kernel_start >= ram.start && kernel_end <= ram.end);
+    let ram = machine.ram.as_slice();
+    let kernel_ram = ram
+        .iter()
+        .find(|r| r.start <= kernel_start && kernel_end <= r.end)
+        .expect("the kernel is not in RAM");
 
     let mut space = AddressSpace::new(PoolTables { count: 0 }).expect("no memory for translation tables");
     let regions = [
-        // QEMU's `virt` machine has all its devices below RAM.
-        (0, ram.start, Permissions::DEVICE),
-        (ram.start, kernel_start, Permissions::DATA),
+        (kernel_ram.start, kernel_start, Permissions::DATA),
         (kernel_start, text_end, Permissions::CODE),
         (rodata_start, rodata_end, Permissions::READ_ONLY),
         (data_start, guard, Permissions::DATA),
         // The stack guard pages stay unmapped.
         (stack, stack_top, Permissions::DATA),
         (exception_stack, kernel_end, Permissions::DATA),
-        (kernel_end, ram.end, Permissions::DATA),
+        (kernel_end, kernel_ram.end, Permissions::DATA),
     ];
-    for (start, end, perms) in regions {
+    let other_ram = ram
+        .iter()
+        .filter(|r| *r != kernel_ram)
+        .map(|r| (r.start, r.end, Permissions::DATA));
+    // Only what the kernel has a driver for (or a driver component's part
+    // of one), in whole blocks: what else is there stays unmapped.
+    let devices = machine.device_memory(DEVICE_BLOCK);
+    let devices = devices
+        .as_slice()
+        .iter()
+        .map(|r| (r.start, r.end, Permissions::DEVICE));
+    let framebuffer = framebuffer.map(|r| (r.start, r.end, Permissions::FRAMEBUFFER));
+    for (start, end, perms) in regions
+        .into_iter()
+        .chain(other_ram)
+        .chain(devices)
+        .chain(framebuffer)
+    {
         if let Err(e) = space.map(start, start, end - start, perms) {
             panic!("cannot map {start:#x}..{end:#x}: {e}");
         }
@@ -193,17 +261,22 @@ pub fn init(machine: &Machine) {
         | TCR_ORGN0_WBWA
         | TCR_SH0_INNER
         | TCR_TG0_4K
+        | TCR_T1SZ
         | TCR_EPD1
+        | TCR_IRGN1_WBWA
+        | TCR_ORGN1_WBWA
+        | TCR_SH1_INNER
+        | TCR_TG1_4K
         | (ips << TCR_IPS_SHIFT);
 
     // Everything the kernel wrote so far went straight to memory (the caches
     // are off). Make sure no stale cache line from before the kernel started
     // (the boot loader's, say) can shadow it once the table walker and the
-    // CPU read through the caches: the tables, the kernel's data and stacks
-    // and the frame bitmap. This is what Linux does for its early tables.
+    // CPU read through the caches: the tables, and the kernel's data (boot.s
+    // relocates pointers in the read-only data too) and stacks. This is what
+    // Linux does for its early tables.
     invalidate_dcache(pool_range());
-    invalidate_dcache(data_start..kernel_end);
-    invalidate_dcache(frame::bitmap_range());
+    invalidate_dcache(rodata_start..kernel_end);
     // SAFETY: the tables identity map all of RAM, including this code, its
     // stack and its data, with the permissions they need, and the devices
     // the kernel uses, so execution carries on unchanged once the MMU is on.
@@ -233,15 +306,71 @@ pub fn init(machine: &Machine) {
         );
     }
     *SPACE.lock() = Some(space);
-    println!(
-        "mmu: on, {} MiB of RAM identity mapped, kernel code read-only, {} KiB pages",
-        (ram.end - ram.start) >> 20,
-        paging::PAGE_SIZE >> 10
-    );
 }
 
-/// TLB maintenance on this core, for [`AddressSpace::protect`].
-struct CpuTlb;
+/// Turn on the upper half of the address space, with nothing mapped in it.
+/// Call once, after the heap is up.
+pub fn init_upper() {
+    let space = AddressSpace::new(HeapTables).expect("no memory for translation tables");
+    write_sysreg!(ttbr1_el1, space.root() as u64);
+    // SAFETY: the empty table is complete before the walker can see it, and
+    // the walker sees it before anything uses the upper half. The lower
+    // half, which everything uses, stays as it is.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    write_sysreg!(tcr_el1, read_sysreg!(tcr_el1) & !TCR_EPD1);
+    // SAFETY: as above; dropping TLB entries only costs walks.
+    unsafe { asm!("isb", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) };
+    *UPPER_SPACE.lock() = Some(space);
+}
+
+/// Map the memory at `memory` (an address in the heap) at `va`, in the upper
+/// half, as data. Both addresses and `len` must be page aligned, and nothing
+/// may be mapped there. On an error, nothing is.
+pub fn map_upper(va: usize, memory: usize, len: usize) -> Result<(), paging::MapError> {
+    let mut space = UPPER_SPACE.lock();
+    let space = space.as_mut().expect("mmu::init_upper not called");
+    let start = va.checked_sub(UPPER).ok_or(paging::MapError::OutOfRange)?;
+    for offset in (0..len).step_by(PAGE_SIZE) {
+        if let Err(e) = space.map(start + offset, memory + offset, PAGE_SIZE, Permissions::DATA) {
+            space
+                .unmap(start, offset, &mut CpuTlb { base: UPPER })
+                .expect("these pages were just mapped");
+            return Err(e);
+        }
+    }
+    // No TLB holds an entry for what was not mapped, so the walker only has
+    // to see the new descriptors.
+    // SAFETY: barriers only.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    Ok(())
+}
+
+/// Unmap what [`map_upper`] mapped at `va`. Nothing may use it there any
+/// more; the memory itself is the caller's again.
+pub fn unmap_upper(va: usize, len: usize) -> Result<(), paging::MapError> {
+    let mut space = UPPER_SPACE.lock();
+    let space = space.as_mut().expect("mmu::init_upper not called");
+    let start = va.checked_sub(UPPER).ok_or(paging::MapError::OutOfRange)?;
+    space.unmap(start, len, &mut CpuTlb { base: UPPER })
+}
+
+/// Whether the kernel could write to `va` now, as the MMU sees it.
+pub fn is_writable(va: usize) -> bool {
+    // SAFETY: only asks the MMU to translate the address.
+    unsafe { asm!("at s1e1w, {}", "isb", in(reg) va, options(nostack)) };
+    // PAR_EL1.F: the translation failed.
+    read_sysreg!(par_el1) & 1 == 0
+}
+
+/// TLB maintenance on this core, for an [`AddressSpace`] whose addresses
+/// are from `base` on.
+struct CpuTlb {
+    base: usize,
+}
+
+/// The bits of `tlbi`'s operand that hold the page's address; those above
+/// have other meanings, and an address in the upper half would set them.
+const TLBI_PAGE: u64 = (1 << 44) - 1;
 
 impl Tlb for CpuTlb {
     fn invalidate(&mut self, va: usize) {
@@ -253,7 +382,7 @@ impl Tlb for CpuTlb {
                 "tlbi vaae1is, {page}",
                 "dsb ish",
                 "isb",
-                page = in(reg) (va >> 12) as u64,
+                page = in(reg) ((self.base + va) >> 12) as u64 & TLBI_PAGE,
                 options(nostack),
             )
         };
@@ -284,7 +413,7 @@ fn protect(range: Range<usize>, perms: Permissions) -> Result<(), paging::MapErr
     let mut space = SPACE.lock();
     let space = space.as_mut().expect("mmu::init not called");
     let daif = crate::arch::mask_irqs();
-    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb);
+    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
     crate::arch::restore_irqs(daif);
     result
 }

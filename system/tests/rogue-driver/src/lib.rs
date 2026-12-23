@@ -1,6 +1,6 @@
 //! A virtio driver that misbehaves on purpose, for the end-to-end test
-//! (`system/tests/virtio.graph`): the virtio foundation milestone's "a
-//! driver has no way to point the device at memory it wasn't given".
+//! (`system/tests/virtio.sqd`): it checks that a driver has no way to
+//! point the device at memory it was not given.
 //!
 //! It is a console app with a virtio device linked to it, and its argument
 //! says what to try:

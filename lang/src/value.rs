@@ -1,17 +1,27 @@
 //! Values, and how they print.
 
-use crate::ast::FnDef;
-use crate::interp::Env;
-use crate::package::own_name;
+use crate::ast::{CaseName, FnDef};
+use crate::interp::{Env, Writer};
+use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 /// The longest text a value prints as; longer text ends in `...`.
 pub const MAX_TEXT: usize = 64 * 1024;
+
+/// `text`, cut after `most` bytes (on a character's edge) and ending in
+/// `...` if it is longer.
+pub fn clip(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most));
+        text.push_str("...");
+    }
+    text
+}
 
 /// How deep records and cases print and compare: a record can hold
 /// another of its type (a linked list), so they nest deeper than lists,
@@ -34,7 +44,7 @@ pub enum Value {
     Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
-    Bytes(Rc<RefCell<Vec<u8>>>),
+    Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -48,16 +58,21 @@ pub enum Value {
     /// `let b = a` makes `b` the same object. A resource is one too, but
     /// the checker lets it have only one owner at a time.
     Object(Rc<Object>),
-    /// An enum's case, and the value it holds: `Some(1)`, `None`.
+    /// An enum's case, and what it holds: `Some(1)`, `None`,
+    /// `Rect { width: 1, height: 2 }`.
     Case(Rc<str>, Option<Rc<Held>>),
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
     Iter(Rc<IterCall>),
+    /// What writes a Stream: in the prelude's `Stream`, its only owner.
+    Writer(Rc<Writer>),
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
 /// its arguments until a loop takes them to run it.
 pub struct IterCall {
+    /// The type parameters (as bits) of `f` that stand for resources.
+    pub resources: u64,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
 }
@@ -94,7 +109,8 @@ impl Drop for Tuple {
 /// A list's items, and whether they are resources (known from its type,
 /// so even an empty list of them is moved rather than shared).
 pub struct List {
-    pub items: RefCell<Vec<Value>>,
+    /// Other lists can have the same items: the first to change copies them.
+    pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
     /// How many loops are walking the list: while any is, it cannot
     /// change, so loops need not copy it.
@@ -112,10 +128,25 @@ impl List {
             _ => Err(WALKED.into()),
         }
     }
+
+    /// The items, to change: this list's alone.
+    pub fn change(&self) -> RefMut<'_, Vec<Value>> {
+        let mut items = self.items.borrow_mut();
+        if Rc::get_mut(&mut items).is_none() {
+            *items = Rc::new(copied(&items));
+        }
+        RefMut::map(items, |items| Rc::get_mut(items).expect("just made"))
+    }
+}
+
+/// Copies of a list's items, for another list: an item that is a list
+/// then has two names.
+pub fn copied(items: &[Value]) -> Vec<Value> {
+    items.iter().map(Value::second_name).collect()
 }
 
 impl std::ops::Deref for List {
-    type Target = RefCell<Vec<Value>>;
+    type Target = RefCell<Rc<Vec<Value>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.items
@@ -141,6 +172,9 @@ pub struct Object {
     /// Whether it is a resource's: one owner, and a `drop` that runs when
     /// the owner is done with it.
     pub resource: bool,
+    /// For a generic resource, its type parameters (as bits) that stand
+    /// for resources, for its `drop`.
+    pub resources: u64,
 }
 
 impl Object {
@@ -171,9 +205,13 @@ impl Drop for Object {
     }
 }
 
-/// The value a case holds: `1` in `Some(1)`.
+/// What a case holds: `1` in `Some(1)`, or the fields of `Rect { width:
+/// 1, height: 2 }`, as a record.
 pub struct Held {
     value: Value,
+    /// Whether the value is the case's own named fields (a record no
+    /// program sees), rather than one value.
+    named: bool,
     /// The value's [`Value::resource_ptr`], found once: a case can hold
     /// another of its type (`S(S(S(Z)))`), and walking such a chain each
     /// time made dropping or replacing one in a loop quadratic. What a
@@ -185,7 +223,36 @@ pub struct Held {
 impl Held {
     pub fn new(value: Value) -> Rc<Held> {
         let resource = value.resource_ptr();
-        Rc::new(Held { value, resource })
+        Rc::new(Held {
+            value,
+            named: false,
+            resource,
+        })
+    }
+
+    /// The `fields` of the case `case` of the enum `owner`: a record named
+    /// as the one that stands for them in WIT (`ShapeRect`).
+    pub fn with_fields(case: &CaseName, fields: Fields) -> Rc<Held> {
+        let value = Value::record(case.full().replace('.', "").into(), fields);
+        Held::named(value)
+    }
+
+    /// The fields of a case, already a record.
+    pub fn named(value: Value) -> Rc<Held> {
+        let resource = value.resource_ptr();
+        Rc::new(Held {
+            value,
+            named: true,
+            resource,
+        })
+    }
+
+    /// The case's named fields, if it has them.
+    pub fn fields(&self) -> Option<&Record> {
+        match &self.value {
+            Value::Record(record) if self.named => Some(record),
+            _ => None,
+        }
     }
 
     /// The value held.
@@ -237,8 +304,10 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                 }
             }
             Value::List(list) => {
-                if let Ok(list) = Rc::try_unwrap(list) {
-                    stack.extend(list.items.into_inner());
+                if let Ok(list) = Rc::try_unwrap(list)
+                    && let Ok(items) = Rc::try_unwrap(list.items.into_inner())
+                {
+                    stack.extend(items);
                 }
             }
             _ => {}
@@ -255,6 +324,12 @@ pub struct Closure {
 }
 
 impl Value {
+    /// The record `name` with `fields`, in the order its type defines them.
+    pub fn record(name: Rc<str>, fields: Fields) -> Value {
+        let owns = fields.iter().any(|(_, value)| value.holds_resource());
+        Value::Record(Rc::new(Record { name, fields, owns }))
+    }
+
     /// Whether it is a resource, or holds one: an enum's case
     /// (`Some(log)`), a record, a tuple or a list of them. Something to drop, and
     /// to move rather than copy.
@@ -310,7 +385,82 @@ impl Value {
     }
 
     pub fn bytes(bytes: Vec<u8>) -> Value {
-        Value::Bytes(Rc::new(RefCell::new(bytes)))
+        Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
+    }
+
+    /// Another name for the value. For a list (or Bytes, a Map or a Set)
+    /// that is a list with the same items, and the first of the two to
+    /// change copies them.
+    pub fn second_name(&self) -> Value {
+        match self {
+            Value::List(list) if !list.owns => Value::List(Rc::new(List {
+                items: RefCell::new(list.borrow().clone()),
+                owns: false,
+                walkers: Default::default(),
+            })),
+            Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
+                let fields = object.fields.borrow();
+                Value::Object(Rc::new(Object {
+                    name: object.name.clone(),
+                    fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
+                    resource: object.resource,
+                    resources: object.resources,
+                }))
+            }
+            value => value.clone(),
+        }
+    }
+
+    /// What `take` leaves where it takes the value from: None, or an empty
+    /// list, Bytes, Map or Set.
+    pub fn emptied(&self) -> Value {
+        match self {
+            Value::List(list) => Value::list_of(Vec::new(), list.owns),
+            Value::Bytes(_) => Value::bytes(Vec::new()),
+            // A Map's lists and how many keys it has, or a Set's Map.
+            Value::Object(object) => Value::Object(Rc::new(Object {
+                name: object.name.clone(),
+                fields: RefCell::new(
+                    object
+                        .fields
+                        .borrow()
+                        .iter()
+                        .map(|(f, v)| (f.clone(), v.emptied()))
+                        .collect(),
+                ),
+                resource: false,
+                resources: 0,
+            })),
+            Value::Int(_) => Value::Int(0),
+            _ => Value::Case("Option.None".into(), None),
+        }
+    }
+
+    /// Give a list items of its own, as code is to change one where it is:
+    /// `xs[0].push(1)`.
+    pub fn own_items(&self) {
+        if let Value::List(list) = self
+            && !list.owns
+        {
+            drop(list.change());
+        }
+    }
+
+    /// The length of a list or Bytes that shares its items, so that the
+    /// next change copies them.
+    pub fn shared_len(&self) -> Option<usize> {
+        match self {
+            Value::List(list) => {
+                let items = list.borrow();
+                (Rc::strong_count(&items) > 1).then(|| items.len())
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                (Rc::strong_count(&bytes) > 1).then(|| bytes.len())
+            }
+            _ => None,
+        }
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -320,7 +470,7 @@ impl Value {
     /// A list, of resources if `owns`.
     pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
         Value::List(Rc::new(List {
-            items: RefCell::new(items),
+            items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
         }))
@@ -352,15 +502,7 @@ impl Value {
     pub fn repr(&self) -> String {
         let mut out = String::new();
         self.write_repr(&mut out, 0, 0);
-        if out.len() > MAX_TEXT {
-            let mut end = MAX_TEXT;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
-            out.push_str("...");
-        }
-        out
+        clip(out, MAX_TEXT)
     }
 
     /// `depth` counts every level, `lists` only lists and objects in
@@ -409,24 +551,7 @@ impl Value {
                 out.push(']');
             }
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
-            Value::Record(record) => {
-                if depth > MAX_RECORD_DEPTH {
-                    _ = write!(out, "{} {{ ... }}", own_name(&record.name));
-                    return;
-                }
-                _ = write!(out, "{} {{ ", own_name(&record.name));
-                for (i, (field, value)) in record.fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    _ = write!(out, "{field}: ");
-                    value.write_repr(out, depth + 1, lists);
-                    if out.len() > MAX_TEXT {
-                        return;
-                    }
-                }
-                out.push_str(" }");
-            }
+            Value::Record(record) => write_fields(own_name(&record.name), record, out, depth, lists),
             Value::Tuple(tuple) => {
                 if depth > MAX_RECORD_DEPTH {
                     out.push_str("(...)");
@@ -484,9 +609,12 @@ impl Value {
                 }
                 out.push_str(" }");
             }
-            Value::Case(name, None) => out.push_str(own_name(name)),
+            Value::Case(name, None) => out.push_str(case_name(name)),
             Value::Case(name, Some(value)) => {
-                let name = own_name(name);
+                if let Some(record) = value.fields() {
+                    return write_fields(case_name(name), record, out, depth, lists);
+                }
+                let name = case_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
                     return;
@@ -496,15 +624,31 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
-            Value::Fn(f) => {
-                let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
-                match &f.def.name {
-                    Some(name) => _ = write!(out, "fn {}({})", own_name(name), params.join(", ")),
-                    None => _ = write!(out, "fn({})", params.join(", ")),
-                }
-            }
+            Value::Writer(_) => out.push_str("Writer"),
+            Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
+}
+
+/// Write `name { field: value, ... }`: a record, or a case with named
+/// fields.
+fn write_fields(name: &str, record: &Record, out: &mut String, depth: u32, lists: u32) {
+    if depth > MAX_RECORD_DEPTH {
+        _ = write!(out, "{name} {{ ... }}");
+        return;
+    }
+    _ = write!(out, "{name} {{ ");
+    for (i, (field, value)) in record.fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        _ = write!(out, "{field}: ");
+        value.write_repr(out, depth + 1, lists);
+        if out.len() > MAX_TEXT {
+            return;
+        }
+    }
+    out.push_str(" }");
 }
 
 /// What a `text.rs` function writes into a buffer of `cap` bytes.
@@ -547,12 +691,11 @@ struct Entries {
     values: Rc<List>,
     table: Rc<List>,
     tree: Rc<List>,
-    root: usize,
 }
 
 /// How many places of a Map's table a search looks at, before the tree
-/// (as the prelude's `Map.entry_of` and `Map.place`).
-const MAX_PROBES: usize = 64;
+/// (as the prelude's `Map.search` and `Map.place`).
+const MAX_PROBES: i64 = 64;
 
 impl Entries {
     fn of(object: &Object) -> Option<Entries> {
@@ -578,10 +721,6 @@ impl Entries {
             values: list("values")?,
             table: list("table")?,
             tree: list("tree")?,
-            root: match map.get("root") {
-                Some(Value::Int(root)) => root as usize,
-                _ => return None,
-            },
         })
     }
 
@@ -599,12 +738,18 @@ impl Entries {
 
     /// Whether both have the same keys with the same values, in any
     /// order (the prelude's `Map.same`).
-    fn same(&self, other: &Entries, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
+    fn same<E>(
+        &self,
+        other: &Entries,
+        depth: u32,
+        lists: u32,
+        comparing: &mut Comparing<E>,
+    ) -> Result<bool, Stopped<E>> {
         if self.numbers().count() != other.numbers().count() {
             return Ok(false);
         }
         for i in self.numbers() {
-            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, work)? else {
+            let Some(j) = other.find(&self.keys.borrow()[i], depth, lists, comparing)? else {
                 return Ok(false);
             };
             if !equal_at(
@@ -612,7 +757,7 @@ impl Entries {
                 &other.values.borrow()[j],
                 depth,
                 lists,
-                work,
+                comparing,
             )? {
                 return Ok(false);
             }
@@ -620,42 +765,106 @@ impl Entries {
         Ok(true)
     }
 
-    /// The number of the entry with the key `key`, whose hash is `hash`
-    /// (the prelude's `Map.entry_of`).
-    fn find(
+    /// The number of the entry with the key `key` (the prelude's
+    /// `Map.entry_of`).
+    fn find<E>(
         &self,
         key: &Value,
-        hash: i64,
         depth: u32,
         lists: u32,
-        work: &mut usize,
-    ) -> Result<Option<usize>, String> {
+        comparing: &mut Comparing<E>,
+    ) -> Result<Option<usize>, Stopped<E>> {
         let table = self.table.borrow();
-        let start = hash as usize & (table.len() - 1);
-        for at in start..start + MAX_PROBES {
-            let Value::Int(number @ 1..) = table[at & (table.len() - 1)] else {
+        if table.is_empty() {
+            for i in self.numbers() {
+                if equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
+                    return Ok(Some(i));
+                }
+            }
+            return Ok(None);
+        }
+        let code = hash(key, comparing.work).map_err(|_| Stopped::TooMuch("a key is too big to hash"))?;
+        let code = code & i64::MAX;
+        let mask = table.len() as i64 - 1;
+        let mut at = code & mask;
+        for step in 1..=MAX_PROBES {
+            let number = int_at(&table, at);
+            if number == 0 {
                 return Ok(None);
-            };
+            }
             let i = number as usize - 1;
-            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, work)? {
+            if self.hash(i) == code && equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
                 return Ok(Some(i));
             }
+            at = (at + step) & mask;
         }
-        let mut number = self.root;
+        let tree = self.tree.borrow();
+        let node = |number: usize| int_at(&tree, number as i64);
+        let mut number = node(0) as usize;
         while number != 0 {
             let i = number - 1;
-            let order = order_at(key, &self.keys.borrow()[i], depth, work)?;
-            let Value::Int(node) = self.tree.borrow()[number] else {
-                break;
-            };
+            let order = compare(key, &self.keys.borrow()[i], Floats::Placed, comparing.work);
             number = match order {
-                Ordering::Less => node as usize & 0xfffff,
-                Ordering::Equal => return Ok((self.hash(i) >= 0).then_some(i)),
-                Ordering::Greater => (node >> 20) as usize & 0xfffff,
+                Some(Ordering::Less) => (node(number) & BEFORE) as usize,
+                Some(Ordering::Equal) if self.hash(i) >= 0 => return Ok(Some(i)),
+                _ => (node(number) >> 20 & BEFORE) as usize,
             };
         }
         Ok(None)
     }
+}
+
+/// Item `i` of a Map's list of Ints, or 0 past its end.
+fn int_at(list: &[Value], i: i64) -> i64 {
+    match list.get(i as usize) {
+        Some(Value::Int(n)) => *n,
+        _ => 0,
+    }
+}
+
+/// Put entry `number` in a Map's tree at the end of `path` (the prelude's
+/// `Map.search` and `Map.place`). Compiled programs do it as `$graft` in
+/// rt.wat, which says how the tree stays balanced.
+pub fn graft(tree: &mut [Value], path: i64, number: i64) {
+    let top = int_at(tree, 0);
+    tree[0] = Value::Int(graft_at(tree, top, path, number));
+}
+
+/// A Map's tree node is `before | after << 20 | level << 40`.
+const BEFORE: i64 = 0xfffff;
+const AFTER: i64 = BEFORE << 20;
+
+fn graft_at(tree: &mut [Value], mut top: i64, path: i64, number: i64) -> i64 {
+    if top == 0 {
+        tree[number as usize] = Value::Int(1 << 40);
+        return number;
+    }
+    let mut node = int_at(tree, top);
+    let level = node >> 40;
+    if path & 1 == 0 {
+        let next = graft_at(tree, node & BEFORE, path >> 1, number);
+        node = node & !BEFORE | next;
+        let other = int_at(tree, next);
+        if other >> 40 == level {
+            // The one before it is level with it, so goes on top of it.
+            tree[top as usize] = Value::Int(node & !BEFORE | other >> 20 & BEFORE);
+            node = other & !AFTER | top << 20;
+            top = next;
+        }
+    } else {
+        let next = graft_at(tree, node >> 20 & BEFORE, path >> 1, number);
+        node = node & !AFTER | next << 20;
+    }
+    let next = node >> 20 & BEFORE;
+    let other = int_at(tree, next);
+    if int_at(tree, other >> 20 & BEFORE) >> 40 == level {
+        // Of three level in a row, the middle one goes on top, a level up.
+        tree[top as usize] = Value::Int(node & !AFTER | (other & BEFORE) << 20);
+        tree[next as usize] = Value::Int((other & !BEFORE | top) + (1 << 40));
+        return next;
+    }
+    tree[top as usize] = Value::Int(node);
+    top
 }
 
 /// Mix `part` into the hash `hash`, so that each bit of it changes about
@@ -711,15 +920,19 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
-        // A case's name stands for it.
+        // A case's own name stands for it.
         Value::Case(name, held) => {
-            let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
-            each(&mut held.iter().map(|held| held.value()), hash)?
+            let hash = hash_mix(hash, hash_bytes(0, case_name(name).as_bytes()));
+            match held.as_ref().and_then(|held| held.fields()) {
+                Some(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
+                None => each(&mut held.iter().map(|held| held.value()), hash)?,
+            }
         }
         Value::Float(_)
         | Value::Fn(_)
         | Value::Object(_)
         | Value::Iter(_)
+        | Value::Writer(_)
         | Value::List(_)
         | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());
@@ -727,69 +940,98 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
     })
 }
 
-/// How `a` and `b`, of one type that has `Hash`, are ordered: `Equal`
-/// only if they are equal. A Map orders keys that collide by it; compiled
-/// programs do the same (`compile::helpers::order`). `work` counts what it
-/// looked at.
-pub fn order(a: &Value, b: &Value, work: &mut usize) -> Result<Ordering, String> {
-    order_at(a, b, 0, work)
+/// How [`compare`] orders Floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Floats {
+    /// As numbers, like `<`: NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs
+    /// at the ends.
+    Placed,
 }
 
-fn order_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<Ordering, String> {
+/// Which of two values of one type that has `Ord`, or is a Map's key, comes
+/// first: of records and tuples, by the first field or part that differs.
+/// None if that is a NaN, as [`Floats::Numbers`]. Cases go by name here and
+/// by place in compiled programs: only a Map orders them, and no program
+/// sees how. It adds the values and bytes it looked at
+/// to `work`.
+pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
     *work += 1;
-    if *work > MAX_COMPARE {
-        return Err("these values are too big to compare".into());
-    }
-    if depth > MAX_RECORD_DEPTH {
-        return Err("values nested too deeply to compare".into());
-    }
-    let mut each = |parts: &mut dyn Iterator<Item = (&Value, &Value)>| {
-        for (a, b) in parts {
-            let order = order_at(a, b, depth + 1, work)?;
-            if order.is_ne() {
-                return Ok(order);
+    let mut first = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| {
+        for (a, b) in pairs {
+            match compare(a, b, floats, work) {
+                Some(Ordering::Equal) => {}
+                decided => return decided,
             }
         }
-        Ok::<_, String>(Ordering::Equal)
+        Some(Ordering::Equal)
     };
-    Ok(match (a, b) {
-        (Value::Nil, Value::Nil) => Ordering::Equal,
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        (Value::Int(a), Value::Int(b)) => a.cmp(b),
-        (Value::Sized(width, a), Value::Sized(_, b)) => width.value(*a).cmp(&width.value(*b)),
-        (Value::Char(a), Value::Char(b)) => a.cmp(b),
-        (Value::Str(a), Value::Str(b)) => {
-            *work += a.len().min(b.len()) / 16;
-            a.as_bytes().cmp(b.as_bytes())
-        }
-        (Value::Range(a, b), Value::Range(c, d)) => (a, b).cmp(&(c, d)),
-        (Value::Tuple(a), Value::Tuple(b)) => each(&mut a.parts.iter().zip(b.parts.iter()))?,
-        (Value::Record(a), Value::Record(b)) => each(
-            &mut a
-                .fields
-                .iter()
-                .zip(b.fields.iter())
-                .map(|((_, a), (_, b))| (a, b)),
-        )?,
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Nil, Value::Nil) => Some(Ordering::Equal),
+        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+        (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+        (Value::Range(a, b), Value::Range(c, d)) => Some((a, b).cmp(&(c, d))),
         (Value::Case(a, x), Value::Case(b, y)) => match a.cmp(b) {
-            Ordering::Equal => each(&mut x.iter().zip(y.iter()).map(|(x, y)| (x.value(), y.value())))?,
-            order => order,
+            Ordering::Equal => first(&mut x.iter().zip(y.iter()).map(|(x, y)| (x.value(), y.value()))),
+            order => Some(order),
         },
-        _ => return Err("these values have no order".into()),
-    })
+        (Value::Str(a), Value::Str(b)) => {
+            *work += a.len().min(b.len());
+            Some(a.cmp(b))
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
+        (Value::Record(a), Value::Record(b)) => {
+            first(&mut a.fields.iter().zip(&b.fields).map(|((_, a), (_, b))| (a, b)))
+        }
+        _ => Some(a.int()?.1.cmp(&b.int()?.1)),
+    }
+}
+
+/// How `equal` compares two different objects of a class that says when two
+/// are: with its `impl Eq`. It gets how deep in the values they are.
+pub type ByEq<'a, E> = dyn FnMut(&Rc<Object>, &Rc<Object>, u32) -> Result<bool, E> + 'a;
+
+/// Why two values could not be compared.
+#[derive(Debug, PartialEq)]
+pub enum Stopped<E> {
+    /// They are too big, or nested too deeply.
+    TooMuch(&'static str),
+    /// An `eq` failed.
+    Eq(E),
+}
+
+struct Comparing<'a, E> {
+    /// How many values it looked at.
+    work: &'a mut usize,
+    by_eq: &'a mut ByEq<'a, E>,
 }
 
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
-/// records, cases, Maps and Sets part by part, other objects only to
-/// themselves. `work` counts the values it looked at.
-pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
-    equal_at(a, b, 0, 0, work)
+/// records, cases, Maps and Sets part by part, other objects as `by_eq`
+/// says (one is always equal to itself). `work` counts the values it
+/// looked at.
+pub fn equal<'a, E>(
+    a: &Value,
+    b: &Value,
+    work: &'a mut usize,
+    by_eq: &'a mut ByEq<'a, E>,
+) -> Result<bool, Stopped<E>> {
+    equal_at(a, b, 0, 0, &mut Comparing { work, by_eq })
 }
 
-fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
-    *work += 1;
-    if *work > MAX_COMPARE {
-        return Err("these values are too big to compare".into());
+fn equal_at<E>(
+    a: &Value,
+    b: &Value,
+    depth: u32,
+    lists: u32,
+    comparing: &mut Comparing<E>,
+) -> Result<bool, Stopped<E>> {
+    *comparing.work += 1;
+    if *comparing.work > MAX_COMPARE {
+        return Err(Stopped::TooMuch("these values are too big to compare"));
     }
     Ok(match (a, b) {
         (Value::Nil, Value::Nil) => true,
@@ -801,7 +1043,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             let (a, b) = (a.borrow(), b.borrow());
-            *work += a.len().min(b.len()) / 16;
+            *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
         (Value::Float(a), Value::Float(b)) => a == b,
@@ -814,14 +1056,14 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             if lists > 16 {
-                return Err("lists nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("lists nested too deeply to compare"));
             }
             let (a, b) = (a.borrow(), b.borrow());
             if a.len() != b.len() {
                 return Ok(false);
             }
             for (a, b) in a.iter().zip(b.iter()) {
-                if !equal_at(a, b, depth + 1, lists + 1, work)? {
+                if !equal_at(a, b, depth + 1, lists + 1, comparing)? {
                     return Ok(false);
                 }
             }
@@ -833,22 +1075,22 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             let (Some(a), Some(b)) = (Entries::of(a), Entries::of(b)) else {
-                return Ok(false);
+                return (comparing.by_eq)(a, b, depth).map_err(Stopped::Eq);
             };
             if lists > 16 || depth > MAX_RECORD_DEPTH {
-                return Err("maps nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("maps nested too deeply to compare"));
             }
-            a.same(&b, depth + 1, lists + 1, work)?
+            a.same(&b, depth + 1, lists + 1, comparing)?
         }
         (Value::Record(a), Value::Record(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
             if depth > MAX_RECORD_DEPTH {
-                return Err("records nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("records nested too deeply to compare"));
             }
             for ((_, a), (_, b)) in a.fields.iter().zip(b.fields.iter()) {
-                if !equal_at(a, b, depth + 1, lists, work)? {
+                if !equal_at(a, b, depth + 1, lists, comparing)? {
                     return Ok(false);
                 }
             }
@@ -859,10 +1101,10 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                 return Ok(true);
             }
             if depth > MAX_RECORD_DEPTH {
-                return Err("tuples nested too deeply to compare".into());
+                return Err(Stopped::TooMuch("tuples nested too deeply to compare"));
             }
             for (a, b) in a.parts.iter().zip(b.parts.iter()) {
-                if !equal_at(a, b, depth + 1, lists, work)? {
+                if !equal_at(a, b, depth + 1, lists, comparing)? {
                     return Ok(false);
                 }
             }
@@ -875,9 +1117,11 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
             match (x, y) {
                 (Some(x), Some(y)) => {
                     if depth > MAX_RECORD_DEPTH {
-                        return Err("values nested too deeply to compare".into());
+                        return Err(Stopped::TooMuch("values nested too deeply to compare"));
                     }
-                    equal_at(x.value(), y.value(), depth + 1, lists, work)?
+                    // Named fields are the case's own, no deeper than it.
+                    let inner = if x.named { depth } else { depth + 1 };
+                    equal_at(x.value(), y.value(), inner, lists, comparing)?
                 }
                 _ => true,
             }
@@ -889,6 +1133,11 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether two values without objects are equal.
+    fn same(a: &Value, b: &Value) -> Result<bool, Stopped<()>> {
+        equal(a, b, &mut 0, &mut |_, _, _| Err(()))
+    }
 
     #[test]
     fn values_print_as_source() {
@@ -906,12 +1155,12 @@ mod tests {
             name: "Point".into(),
             fields: Box::new([
                 ("x".into(), Value::Int(1)),
-                ("y".into(), Value::Case("None".into(), None)),
+                ("y".into(), Value::Case("Option.None".into(), None)),
             ]),
             owns: false,
         }));
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
-        let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
+        let some = Value::Case("Option.Some".into(), Some(Held::new(Value::str("a"))));
         assert_eq!(some.display(), r#"Some("a")"#);
         assert_eq!(Value::of_int(Width::S8, -1).unwrap().repr(), "-1");
         assert_eq!(
@@ -927,7 +1176,7 @@ mod tests {
             Value::tuple(vec![Value::str("a"), Value::Nil]),
         ]);
         assert_eq!(tuple.repr(), r#"(1, ("a", nil))"#);
-        assert_eq!(equal(&tuple, &tuple.clone(), &mut 0), Ok(true));
+        assert_eq!(same(&tuple, &tuple.clone()), Ok(true));
     }
 
     /// The tree of a Map whose keys collide holds together, and stays
@@ -964,7 +1213,8 @@ mod tests {
         };
         // Its numbers in order, each checked.
         let mut inside = Vec::new();
-        let mut parts = vec![(map.root, false)];
+        let root = node(0).0;
+        let mut parts = vec![(root, false)];
         while let Some((number, open)) = parts.pop() {
             if number == 0 {
                 continue;
@@ -980,11 +1230,17 @@ mod tests {
             assert!(node(past).2 < level);
             parts.extend([(after, false), (number, true), (before, false)]);
         }
-        assert!(inside.len() >= 650 - MAX_PROBES && node(map.root).2 <= 10);
+        assert!(inside.len() >= 650 - MAX_PROBES as usize && node(root).2 <= 10);
         for pair in inside.windows(2) {
             let keys = map.keys.borrow();
-            let order = order(&keys[pair[0] - 1], &keys[pair[1] - 1], &mut 0);
-            assert_eq!(order, Ok(Ordering::Less));
+            let order = compare(
+                &keys[pair[0] - 1],
+                &keys[pair[1] - 1],
+                Floats::Placed,
+                &mut 0,
+            );
+            // A key put back goes after its removed entry.
+            assert!(order == Some(Ordering::Less) || map.hash(pair[0] - 1) < 0);
         }
     }
 
@@ -992,11 +1248,11 @@ mod tests {
     fn a_list_that_holds_itself_still_prints() {
         let list = Value::list(vec![]);
         let Value::List(items) = &list else { unreachable!() };
-        items.borrow_mut().push(list.clone());
+        items.change().push(list.clone());
         assert!(list.repr().contains("[...]"));
-        assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
+        assert_eq!(same(&list, &list.clone()), Ok(true));
         // Break the cycle so the test does not leak.
-        items.borrow_mut().clear();
+        items.change().clear();
     }
 
     #[test]
@@ -1008,21 +1264,18 @@ mod tests {
 
     #[test]
     fn equality() {
-        assert_eq!(equal(&Value::Int(1), &Value::Float(1.0), &mut 0), Ok(true));
-        assert_eq!(equal(&Value::Int(1), &Value::str("1"), &mut 0), Ok(false));
+        assert_eq!(same(&Value::Int(1), &Value::Float(1.0)), Ok(true));
+        assert_eq!(same(&Value::Int(1), &Value::str("1")), Ok(false));
         let a = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
         let b = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
-        assert_eq!(equal(&a, &b, &mut 0), Ok(true));
+        assert_eq!(same(&a, &b), Ok(true));
         let byte = |n| Value::of_int(Width::U8, n).unwrap();
-        assert_eq!(equal(&byte(1), &byte(1), &mut 0), Ok(true));
-        assert_eq!(equal(&byte(1), &byte(2), &mut 0), Ok(false));
+        assert_eq!(same(&byte(1), &byte(1)), Ok(true));
+        assert_eq!(same(&byte(1), &byte(2)), Ok(false));
         assert_eq!(
-            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2]), &mut 0),
+            same(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2])),
             Ok(true)
         );
-        assert_eq!(
-            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1]), &mut 0),
-            Ok(false)
-        );
+        assert_eq!(same(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1])), Ok(false));
     }
 }

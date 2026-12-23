@@ -1,0 +1,312 @@
+//! The part of the compiler that is written in Squire (`lang/parser`): its
+//! lexer, its parser, and packages. This is how the rest, in Rust, calls it,
+//! and reads what it gives: `lexer.rs` its tokens, `parser.rs` its syntax
+//! tree.
+//!
+//! It is a component. On a computer Wasmtime runs it in this process
+//! (`front/host.rs`); in the language's own component
+//! (`services/language/lang.wasm` and the web REPL) it is an import that the
+//! build joins it to (`front/guest.rs`).
+//!
+//! What compiles it, when the compiler needs it to read any source? A copy
+//! compiled earlier and checked in: the seed (see `front/host.rs`).
+
+#[cfg(target_arch = "wasm32")]
+mod guest;
+#[cfg(not(target_arch = "wasm32"))]
+mod host;
+#[cfg(target_arch = "wasm32")]
+use guest as part;
+#[cfg(not(target_arch = "wasm32"))]
+use host as part;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{component, component_for_browsers};
+
+use crate::lexer::{Pos, SyntaxError};
+use std::rc::Rc;
+
+/// The most source text it takes, in bytes: a Squire string holds no more,
+/// nor does a list (of tokens).
+const LONGEST: usize = (1 << 20) - 1;
+
+/// What it gave for some source: `lang/parser/wire.sq` says how it is
+/// written.
+#[derive(Debug)]
+pub struct Encoded {
+    /// One list, in parts.
+    numbers: Vec<Vec<u32>>,
+    texts: Vec<String>,
+    floats: Vec<f64>,
+}
+
+impl Encoded {
+    fn new(numbers: Vec<Vec<u32>>, texts: Vec<String>, floats: Vec<f64>) -> Encoded {
+        Encoded {
+            numbers,
+            texts,
+            floats,
+        }
+    }
+
+    /// It, to read from the start. `source` is what it was given for (or
+    /// see [`Reader::of_source`]).
+    pub fn reader<'a>(&'a self, source: &'a str) -> Reader<'a> {
+        Reader {
+            source,
+            numbers: self.numbers.iter().flatten(),
+            texts: &self.texts,
+            read: vec![None; self.texts.len()],
+            floats: &self.floats,
+        }
+    }
+}
+
+/// An [`Encoded`] being read.
+pub struct Reader<'a> {
+    source: &'a str,
+    numbers: std::iter::Flatten<std::slice::Iter<'a, Vec<u32>>>,
+    texts: &'a [String],
+    /// Those already read, which share their text.
+    read: Vec<Option<Rc<str>>>,
+    floats: &'a [f64],
+}
+
+/// A file, or the files of a package and of the libraries it uses.
+pub struct Sources<'a> {
+    /// The root first.
+    pub files: Vec<SourceFile<'a>>,
+    /// The program's own package first; none for a file on its own.
+    pub packages: Vec<SourcePackage<'a>>,
+    /// Whether the program's own package is a library.
+    pub library: bool,
+}
+
+pub struct SourceFile<'a> {
+    /// Where it is, as the person knows it.
+    pub path: &'a str,
+    /// Which of the packages it is in.
+    pub package: usize,
+    /// Its path in the module tree, `commands/ls`; empty for the root.
+    pub module: &'a str,
+    /// The number of its first line in the whole program.
+    pub line: u32,
+    pub text: &'a str,
+}
+
+pub struct SourcePackage<'a> {
+    pub name: &'a str,
+    /// What it calls each of its libraries, and which of the packages that
+    /// is.
+    pub libraries: Vec<(&'a str, usize)>,
+}
+
+/// What is wrong with a program: with its syntax, or what its files ask of
+/// each other.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub pos: Pos,
+    pub message: String,
+    pub is_syntax: bool,
+}
+
+impl From<SyntaxError> for Problem {
+    fn from(e: SyntaxError) -> Problem {
+        Problem {
+            pos: e.at(),
+            message: e.message,
+            is_syntax: true,
+        }
+    }
+}
+
+/// The tokens of `source`, whose first line is number `line`.
+pub fn lex(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
+    fits(source, line)?;
+    part::lex(source, line)
+}
+
+/// The code of a program that is no component, whose first line is number
+/// `line`.
+pub fn parse(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
+    fits(source, line)?;
+    part::parse(source, line)
+}
+
+/// What the program in `sources` is, apart from its code.
+pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
+    for file in &sources.files {
+        fits(file.text, file.line)?;
+    }
+    part::outline(sources)
+}
+
+/// Whether `text` is a file that parses: one on its own, or one that others
+/// can use. What it says may be wrong in other ways.
+pub fn parses(text: &str) -> bool {
+    [false, true].into_iter().any(|library| {
+        let package = SourcePackage {
+            name: "",
+            libraries: Vec::new(),
+        };
+        let found = outline(&Sources {
+            files: vec![SourceFile {
+                path: "",
+                package: 0,
+                module: "",
+                line: 1,
+                text,
+            }],
+            packages: library.then_some(package).into_iter().collect(),
+            library,
+        });
+        !found.is_err_and(|problem| problem.is_syntax)
+    })
+}
+
+/// The code of the program in `sources`, once there is an [`outline`] of it:
+/// for its `tests`, with its fakes, or without them. `world` names what its
+/// imports define.
+pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded, Vec<Problem>> {
+    part::program(sources, world, tests)
+}
+
+fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
+    match source.len() > LONGEST {
+        true => Err(SyntaxError {
+            line,
+            col: 1,
+            message: format!("source text can be at most {LONGEST} bytes: split it into files"),
+            incomplete: false,
+        }),
+        false => Ok(()),
+    }
+}
+
+impl<'a> Reader<'a> {
+    pub fn number(&mut self) -> u32 {
+        *self.numbers.next().expect("all that was written is there")
+    }
+
+    /// Whether all that was written has been read.
+    pub fn at_end(&self) -> bool {
+        self.numbers.clone().next().is_none()
+    }
+
+    pub fn flag(&mut self) -> bool {
+        self.number() != 0
+    }
+
+    pub fn u64(&mut self) -> u64 {
+        let low = u64::from(self.number());
+        low | u64::from(self.number()) << 32
+    }
+
+    /// An integer's sign and its size.
+    pub fn integer(&mut self) -> i128 {
+        let negative = self.flag();
+        let size = i128::from(self.u64());
+        if negative { -size } else { size }
+    }
+
+    pub fn char(&mut self) -> char {
+        char::from_u32(self.number()).expect("it was a character")
+    }
+
+    pub fn float(&mut self) -> f64 {
+        let n = self.number();
+        self.floats[n as usize]
+    }
+
+    pub fn text(&mut self) -> Rc<str> {
+        let n = self.number() as usize;
+        self.read[n]
+            .get_or_insert_with(|| self.texts[n].as_str().into())
+            .clone()
+    }
+
+    pub fn pos(&mut self) -> Pos {
+        let line = self.number();
+        Pos::new(line, self.number())
+    }
+
+    /// Read on what was given for `source`.
+    pub fn of_source(&mut self, source: &'a str) {
+        self.source = source;
+    }
+
+    /// A piece of the source, by where it starts and ends.
+    pub fn span(&mut self) -> &'a str {
+        let start = self.number() as usize;
+        &self.source[start..self.number() as usize]
+    }
+
+    pub fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        (0..self.number()).map(|_| item(self)).collect()
+    }
+
+    pub fn optional<T>(&mut self, item: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        self.flag().then(|| item(self))
+    }
+}
+
+/// The functions that make what `squire:parser/syntax` gave, whose generated
+/// types the module `$wire` holds, into this module's types, and back: the
+/// host and the guest generate those types each for itself.
+macro_rules! from_wire {
+    ($wire:ident) => {
+        fn from_wire(
+            given: Result<$wire::Encoded, $wire::SyntaxError>,
+        ) -> Result<super::Encoded, crate::lexer::SyntaxError> {
+            match given {
+                Ok(given) => Ok(encoded(given)),
+                Err(e) => Err(crate::lexer::SyntaxError {
+                    line: e.at.line,
+                    col: e.at.col,
+                    message: e.message,
+                    incomplete: e.incomplete,
+                }),
+            }
+        }
+
+        fn encoded(given: $wire::Encoded) -> super::Encoded {
+            super::Encoded::new(given.numbers, given.texts, given.floats)
+        }
+
+        fn problem(e: $wire::Problem) -> super::Problem {
+            super::Problem {
+                pos: crate::lexer::Pos::new(e.at.line, e.at.col),
+                message: e.message,
+                is_syntax: e.is_syntax,
+            }
+        }
+
+        fn to_wire(sources: &super::Sources) -> $wire::Sources {
+            let number = |n: usize| i64::try_from(n).expect("far fewer packages than that");
+            $wire::Sources {
+                files: (sources.files.iter())
+                    .map(|file| $wire::Source {
+                        path: file.path.into(),
+                        package: number(file.package),
+                        module: file.module.into(),
+                        line: file.line,
+                        text: file.text.into(),
+                    })
+                    .collect(),
+                packages: (sources.packages.iter())
+                    .map(|package| $wire::Package {
+                        name: package.name.into(),
+                        libraries: (package.libraries.iter())
+                            .map(|(name, package)| $wire::Library {
+                                name: (*name).into(),
+                                package: number(*package),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                library: sources.library,
+            }
+        }
+    };
+}
+use from_wire;

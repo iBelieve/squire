@@ -1,0 +1,25 @@
+package squire:ethernet@0.1.0
+
+/// Ethernet frames, as a network driver serves them.
+///
+/// Every function returns a `Result` with a message as the error, so a
+/// caller linked to the driver through the kernel gets an error, not a
+/// trap, if the driver traps.
+interface Link {
+    /// The network card's MAC address: 6 bytes.
+    fn mac() -> Result<Bytes, Str>
+
+    /// Send one Ethernet frame: destination and source address, type and
+    /// payload, without the checksum. 14 to 1514 bytes. Gives whether the
+    /// card took it: if it has no room, try again a little later.
+    fn send(frame: Bytes) -> Result<Bool, Str>
+
+    /// Frames that arrived since the last call, oldest first, without
+    /// waiting for any; if there are many, the next call returns the rest.
+    fn receive() -> Result<List<Bytes>, Str>
+
+    /// Wait until `receive` has a frame, up to `timeout_ns` nanoseconds (at
+    /// most 100 ms). The driver takes other calls meanwhile, but only one of
+    /// these at a time.
+    async fn arrival(timeout_ns: U64) -> Result<Nil, Str>
+}

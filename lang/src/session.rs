@@ -1,10 +1,11 @@
 //! A REPL session: definitions that last from one input to the next.
 
-use crate::ast::{Block, StmtKind};
-use crate::builtins::{BUILTINS, PRELUDE_ONLY};
+use crate::ast::{Block, Expr, StmtKind};
+use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
-use crate::parser::parse;
+use crate::parser::{parse, prelude};
+use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -24,7 +25,7 @@ pub enum Outcome {
 pub struct Session {
     checker: Checker,
     pub(crate) interp: Interp,
-    /// The globals and types the prelude defined.
+    /// The globals, types and traits the prelude defined.
     prelude: BTreeSet<Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
     last_error: Option<(crate::diag::Kind, String)>,
@@ -38,7 +39,7 @@ impl Default for Session {
             prelude: BTreeSet::new(),
             last_error: None,
         };
-        let block = parse(PRELUDE).expect("the prelude parses");
+        let block = prelude();
         let out = session.run(&block, true);
         assert!(
             out.iter().all(|line| !line.contains("error")),
@@ -46,6 +47,7 @@ impl Default for Session {
         );
         session.prelude = session.checker.globals().keys().cloned().collect();
         session.prelude.extend(session.checker.types().keys().cloned());
+        session.prelude.extend(session.checker.traits().keys().cloned());
         session
     }
 }
@@ -56,6 +58,12 @@ const HELP: &[&str] = &[
     "  var n = 0; n = 2; n += 1        a variable, which can change",
     "  fn add(a: Int, b: Int) -> Int { a + b }    a function; its last line is its result",
     "  fn first<T>(xs: List<T>) -> T { xs[0] }    a generic function",
+    "  fn wait(s: Int, tries: Int = 3) { ... }    an optional parameter: wait(5), wait(5, tries: 1)",
+    "  fn copy(from: Str, to: Str) { ... }    two of one type in a row: copy(from: a, to: b)",
+    "  fn mid(a: Int, b: Int) -> Int symmetric(a, b) { ... }    unless they can be swapped: mid(1, 2)",
+    "  fn half(n: Int) -> Int requires n % 2 == 0 ensures result * 2 == n { n / 2 }",
+    "                                  what must be true of a call, and of what it gives;",
+    "                                  ensures c.count > old(c.count) compares with before",
     "  fn(x) { x * 2 }                 a function value",
     "  fn Point.norm(self) -> Int { self.x + self.y }    a method: p.norm()",
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
@@ -69,9 +77,18 @@ const HELP: &[&str] = &[
     "  fn File.drop(self) { ... }        at the end of the owner's block, or drop(f)",
     "  fn close(own f: File) { ... }   own takes a resource (f cannot be used after);",
     "                                  other parameters only lend it for the call",
-    "  take(x.f)   replace(x.f, v)     x.f's value, leaving None there (or putting v)",
+    "  fn wrap<T>(own x: T) -> Option<T> { Some(x) }    a generic function takes one too, if",
+    "                                  its code moves it once or only looks at it",
+    "  take(x.f)   replace(x.f, v)     x.f's value, leaving None or an empty list there (or putting v)",
+    "  var ys = list(xs); ys.push(1)   any name can read a list (or Bytes, Map, Set), and one that",
+    "                                  changes it needs a list of its own: a copy, or take(x.f)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
-    "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  Shape.Circle(1.0)   .Circle(1.0)    a case; its enum can be left out where the type is known",
+    "  match s { .Circle(r) => r * r, .Empty => 0.0 }    must cover every case",
+    "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
+    "  match e { .Num(n) => n, .Add { left, .. } => 0 }    a pattern names fields (records' too);",
+    "                                  x: 0 matches one's value, and .. ignores the rest",
+    "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
     "                                  or return the None or Err",
@@ -79,16 +96,20 @@ const HELP: &[&str] = &[
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
     "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  p.set_bytes(2, q)  p.push_bytes(q)              write Bytes over, or after, others",
+    "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
+    "                                  Head.from_bytes(p, at)?  h.write_to(p, at)  h.to_bytes()  Head.size()",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
-    "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
-    "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
-    "  s.trim()  s.lines()  s.replace(a, b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
+    "  s.byte_len()  s.byte_at(i)  s.byte_slice(start: i, end: j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
+    "  s.char_len()  s.char_at(i)  s.substring(start: i, end: j)  s.find(t)    its characters (walk it)",
+    "  s.trim()  s.lines()  s.replace(from: a, to: b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
     "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
     "  xs.iter().map(f).filter(g).sum()    an Iter: items one at a time, as a loop asks",
     "                                  (iter or rev on lists and ranges, s.chars(); map filter take skip",
     "                                  enumerate zip, then sum count find any all reduce to_list)",
     "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
-    "                                  a function making an Iter yields its items",
+    "                                  a function making an Iter yields its items; a loop owns",
+    "                                  each one, so a resource drops as its round ends",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
     "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
     "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
@@ -101,6 +122,8 @@ const HELP: &[&str] = &[
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
     "  fn f<T: Hash>(x: T)             built-in traits, which a type has if all it holds does:",
     "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
+    "  test \"sums\" { assert_eq([1, 2].iter().sum(), 3) }    a unit test: runs here at once, and in a",
+    "                                  file with squire test (builds leave it out)",
     "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
     "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
@@ -113,7 +136,7 @@ const COMMANDS: &[&str] = &[
     "  :help        this help",
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
-    "  :type EXPR   the type of an expression, without running it",
+    "  :type EXPR   the type of an expression, without running it (of a function: why it is not pure, too)",
     "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
@@ -156,17 +179,27 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = (self.interp.globals.clone(), self.interp.types.clone());
-        let shown = match self.checker.check_program(program) {
+        let saved_values = (
+            self.interp.globals.borrow().clone(),
+            self.interp.types.borrow().clone(),
+        );
+        let mut shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
             Err(e) => return vec![format!("type error: {}", e.message)],
         };
+        // Nobody sees the prelude defined.
+        if !self.prelude.is_empty() {
+            self.add_purity(program, &mut shown);
+        }
         self.interp.start();
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
         for (stmt, shown) in program.stmts.iter().zip(shown) {
-            let result = self.interp.run_top(stmt);
+            let result = match &stmt.kind {
+                StmtKind::Test(_, body) => self.interp.run_test(body).map(|()| Value::Nil),
+                _ => self.interp.run_top(stmt),
+            };
             // A resource made and not kept ends after it is shown.
             let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
@@ -185,31 +218,33 @@ impl Session {
                         .collect();
                     self.interp.print(&lines.join("\n"))
                 }
+                (Ok(_), Shown::Test(name)) => self.interp.print(&format!("test {name:?} passed")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            out.append(self.interp.output.get_mut());
+            out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
                     .globals
-                    .get_mut()
+                    .borrow()
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
-                                != value.resource_ptr()
+                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
-                (self.interp.globals, self.interp.types) = saved_values;
+                let (globals, types) = saved_values;
+                self.interp.globals.replace(globals);
+                self.interp.types.replace(types);
                 self.interp.start();
-                *self.interp.retired.get_mut() = doomed;
+                doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();
-                out.append(self.interp.output.get_mut());
+                out.append(&mut self.interp.output.borrow_mut());
                 if let Err(e) = dropped {
                     out.push(as_error(e));
                 }
@@ -218,7 +253,7 @@ impl Session {
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
-        out.append(self.interp.output.get_mut());
+        out.append(&mut self.interp.output.borrow_mut());
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
@@ -241,18 +276,22 @@ impl Session {
                 .chain(
                     BUILTINS
                         .iter()
-                        .filter(|b| !PRELUDE_ONLY.contains(&b.name))
+                        .filter(|b| !is_internal(b.name))
                         .map(|b| format!("  {}", b.doc)),
                 )
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
+                let mut pass = Pass::new(&self.checker);
                 let mut lines: Vec<String> = self
                     .checker
                     .globals()
                     .iter()
                     .filter(|(name, _)| !self.prelude.contains(*name))
-                    .map(|(name, global)| format!("{name} : {}", global.scheme))
+                    .map(|(name, global)| match global.kind {
+                        Kind::Fn => format!("{name} : {}, {}", global.scheme, pass.function(name).brief()),
+                        _ => format!("{name} : {}", global.scheme),
+                    })
                     .collect();
                 let types = self.checker.types().iter();
                 lines.extend(
@@ -264,11 +303,17 @@ impl Session {
                                 Body::Record(_) if info.class => "class",
                                 Body::Record(_) => "record",
                                 Body::Enum(_) => "enum",
+                                Body::Refined(_) => "type",
                             };
                             format!("{kind} {name}")
                         }),
                 );
-                lines.extend(self.checker.traits().keys().map(|name| format!("trait {name}")));
+                let traits = self.checker.traits().keys();
+                lines.extend(
+                    traits
+                        .filter(|name| !self.prelude.contains(*name))
+                        .map(|name| format!("trait {name}")),
+                );
                 lines.extend(self.checker.impls().map(|info| format!("impl {}", info.title)));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
@@ -285,17 +330,11 @@ impl Session {
                     return info.source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
-                    return match info.source {
-                        Some(source) => source.lines().map(String::from).collect(),
-                        None if arg == "Option" => {
-                            vec!["enum Option<T> { Some(T), None } (built in)".into()]
-                        }
-                        None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
-                    };
+                    return info.source.lines().map(String::from).collect();
                 }
                 match (
                     self.checker.globals().get(arg),
-                    self.interp.globals.get_mut().get(arg),
+                    self.interp.globals.borrow().get(arg),
                 ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
@@ -307,6 +346,15 @@ impl Session {
                     (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
                     (None, _) => vec![format!("{arg} is not defined")],
                 }
+            }
+            "type" if self.is_fn(arg) => {
+                let purity = Pass::new(&self.checker).function(&arg.into());
+                let why = match &purity {
+                    Purity::Not(why) => format!(": it {why}"),
+                    _ => String::new(),
+                };
+                let scheme = &self.checker.globals()[arg].scheme;
+                vec![format!("{scheme}, {}{why}", purity.brief())]
             }
             "type" if !arg.is_empty() => match parse(arg) {
                 Ok(block) => match &block.stmts[..] {
@@ -356,6 +404,33 @@ impl Session {
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
         }
+    }
+
+    /// The type of each function `program` defines or names, with whether it
+    /// is pure: `fn(Int) -> Int, pure`.
+    fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
+        let mut pass = Pass::new(&self.checker);
+        for (stmt, shown) in program.stmts.iter().zip(shown) {
+            let (name, ty) = match (&stmt.kind, shown) {
+                (StmtKind::Fn(_), Shown::Defined(name, ty)) => (&*name, ty),
+                (StmtKind::Expr(expr), Shown::Value(ty)) => match &expr.node {
+                    Expr::Var(name) if self.is_fn(name) => (name, ty),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let purity = pass.function(name);
+            ty.push_str(", ");
+            ty.push_str(purity.brief());
+        }
+    }
+
+    /// Whether the global `name` is a function defined with `fn`.
+    fn is_fn(&self, name: &str) -> bool {
+        self.checker
+            .globals()
+            .get(name)
+            .is_some_and(|global| global.kind == Kind::Fn)
     }
 }
 

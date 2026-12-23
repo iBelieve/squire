@@ -1,7 +1,9 @@
 /// The number `text` writes in digits.
 pub fn digits(text: Str) -> Option<Int> {
-    match text.parse_int() {
-        Ok(n) => Some(n),
-        Err(_) => None,
-    }
+    text.parse_int().ok()
+}
+
+test "digits" {
+    assert_eq(digits("42"), Some(42))
+    assert_eq(digits("4x"), None)
 }

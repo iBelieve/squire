@@ -1,0 +1,199 @@
+package squire:storage@0.1.0
+
+/// Folders and files, as capabilities.
+///
+/// A `Folder` is a folder and everything in it, and nothing else: paths are
+/// relative, names separated by `/`, with no `.` or `..`, so none leads to
+/// its parent. It knows its name for people, never a path. Handing someone a
+/// Folder or a File is granting them that folder or file.
+///
+/// A file keeps every version saved to it: saving adds a version, and an old
+/// one can be read or made the newest again. Contents are checked against
+/// their hash when they are read.
+///
+/// A file can be of any size, so its contents come and go as streams. For
+/// small ones, `read_all` and `write_all` are less work.
+///
+/// Every function returns a result with a message as the error, so a caller
+/// linked to the store through the kernel gets an error, not a trap, if the
+/// store traps. Folders and files from a store that trapped are gone with
+/// it: using one fails.
+interface Files {
+    /// What is in a folder: a file or another folder.
+    record Entry {
+        name: Str,
+        /// When it last changed, in seconds since 1970: a file when a version
+        /// was saved, a folder when a name in it came or went. None if the
+        /// clock did not know the time then. That of an unversioned file can
+        /// be up to a minute before its last change.
+        modified: Option<U64>,
+        /// What the file is like; None for a folder.
+        file: Option<FileInfo>,
+    }
+
+    record FileInfo {
+        /// Its size in bytes.
+        size: U64,
+        /// How many versions it has.
+        versions: U32,
+        /// Whether it has no versions, and changes in place:
+        /// `open_unversioned` opens it to change it.
+        unversioned: Bool,
+    }
+
+    /// One version of a file.
+    record Version {
+        /// From 1, oldest first.
+        number: U32,
+        /// Its size in bytes.
+        size: U64,
+        /// SHA-256 of its contents, in hex.
+        hash: Str,
+    }
+
+    resource Folder
+
+    /// Its name, for people: "Files", "Documents".
+    fn Folder.name(self) -> Result<Str, Str>
+
+    /// What is in it, by name.
+    fn Folder.entries(self) -> Result<List<Entry>, Str>
+
+    /// The folder `path` inside it.
+    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str>
+
+    /// Make the folder `path` inside it (its parent has to exist), and
+    /// return it.
+    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str>
+
+    /// The file `path` inside it, which has to exist, or is made empty if
+    /// `create`. An unversioned one can only be read as a File.
+    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str>
+
+    /// The unversioned file `path` inside it, which has to exist, or is made
+    /// empty if `create`.
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str>
+
+    /// Remove the file, or empty folder, `path`.
+    fn Folder.remove(self, path: Str) -> Result<Nil, Str>
+
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, which goes with its versions, and a folder
+    /// replaces an empty one.
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str>
+
+    /// Save `data` as the newest version of the file `path` inside it, and
+    /// return the version's number, as `File.write` does. If there is no such
+    /// file, it is made, once all of `data` has come.
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str>
+
+    /// Save the newest version of the file `path` as the newest of the file
+    /// `copy_path`, which is made if it is not there, and return the
+    /// version's number. Both are inside it. The contents take no more
+    /// room, however large they are.
+    ///
+    /// The copy of an unversioned file is one too. It takes the place
+    /// of `copy_path` in one step, which can't be a file with versions, and
+    /// the number returned is 0. The file is copied a part at a time: what is
+    /// written to it meanwhile can be in the copy or not.
+    async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
+    resource File
+
+    /// Its name, for people: "note.txt".
+    fn File.name(self) -> Result<Str, Str>
+
+    /// Its newest version's contents. The last part comes once all of them
+    /// were found to match their hash: if they do not, the stream ends with
+    /// an error instead, and what came before it may be wrong. An
+    /// unversioned file has no hash, and what is written to it meanwhile can
+    /// be in what comes or not.
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str>
+
+    /// Its newest version's contents, which can be at most 1 MiB.
+    fn File.read_all(self) -> Result<Bytes, Str>
+
+    /// Save `data` as its newest version, and return its number. There is no
+    /// new version until `data` has ended, and none if it ends with an
+    /// error.
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str>
+
+    /// Save `data`, at most 1 MiB, as its newest version, and return its
+    /// number.
+    fn File.write_all(self, data: Bytes) -> Result<U32, Str>
+
+    /// Its versions, oldest first.
+    fn File.versions(self) -> Result<List<Version>, Str>
+
+    /// The contents of version `number`, as `read` gives them.
+    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str>
+
+    /// Make version `number` the newest again, as a new version, and return
+    /// the new version's number.
+    fn File.revert(self, number: U32) -> Result<U32, Str>
+
+    /// Its labels, such as "private" for the user's content.
+    fn File.labels(self) -> Result<List<Str>, Str>
+
+    /// A file without versions, which changes in place, for a database: one
+    /// that reads and writes small parts of a large file, and that has its
+    /// own way to keep it whole. Nothing checks what is read. As a
+    /// File it can be read and copied, and not saved over.
+    resource UnversionedFile
+
+    /// Its size in bytes.
+    fn UnversionedFile.size(self) -> Result<U64, Str>
+
+    /// `count` bytes from byte `offset` on, at most 1 MiB, or fewer where it
+    /// ends.
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, at most 1 MiB, from byte `offset` on, all in the file.
+    /// Until `flush`, a crash can leave any of it, in sectors of 512 bytes,
+    /// as it was.
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make it `size` bytes long. What it gets more of is zeros, also after a
+    /// crash.
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str>
+
+    /// Return once all that was written will survive a loss of power.
+    fn UnversionedFile.flush(self) -> Result<Nil, Str>
+}
+
+/// The zones: the system's storage, the user's content, and one private
+/// folder per app. Whoever holds this holds all of them, so the graph gives
+/// it only to trusted components (the shell, for now).
+interface Zones {
+    /// The system's own storage.
+    fn system() -> Result<Folder, Str>
+
+    /// The user's content.
+    fn user() -> Result<Folder, Str>
+
+    /// The app `name`'s private storage, made if it has none yet.
+    fn app(name: Str) -> Result<Folder, Str>
+}
+
+/// Compiled components, kept across reboots. The kernel links its compile
+/// cache to this (init's `keep-compiled`); the kernel signs what it puts here
+/// and checks what it gets back, so the store and the block driver can lose
+/// entries but not forge them.
+///
+/// Entries are written and read in parts, so that a big one never keeps the
+/// store's other callers waiting for long.
+interface CompileCache {
+    /// The part from byte `offset` on of the entry for `key` (64 hex digits):
+    /// at most 256 KiB, and empty at its end. None if there is no entry.
+    fn get_part(key: Str, offset: U64) -> Result<Option<Bytes>, Str>
+
+    /// Write `part` at byte `offset` of a new entry for `key`: parts in
+    /// order, starting at 0 (which starts the entry afresh), each at most
+    /// 256 KiB. The entry is not there for `get_part` until `put_done`.
+    fn put_part(key: Str, offset: U64, part: Bytes) -> Result<Nil, Str>
+
+    /// Keep the entry for `key` whose parts were put, `size` bytes, in place
+    /// of what it had.
+    fn put_done(key: Str, size: U64) -> Result<Nil, Str>
+}

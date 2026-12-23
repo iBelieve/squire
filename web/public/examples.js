@@ -24,21 +24,21 @@ export const EXAMPLES = {
     "enum Shape { Circle(Float), Square(Float), Empty }",
     `fn Shape.area(self) -> Float {
   match self {
-    Circle(r) => 3.14159 * r * r,
-    Square(s) => s * s,
-    Empty => 0.0,
+    .Circle(r) => 3.14159 * r * r,
+    .Square(s) => s * s,
+    .Empty => 0.0,
   }
 }`,
-    "[Circle(1.0), Square(2.0), Empty].iter().map(fn(s) { s.area() }).to_list()",
+    "[Shape.Circle(1.0), .Square(2.0), .Empty].iter().map(fn(s) { s.area() }).to_list()",
   ],
 
   errors: [
-    `fn divide(a: Int, b: Int) -> Result<Int, Str> {
-  if b == 0 { Err("cannot divide {a} by zero") } else { Ok(a / b) }
+    `fn divide(total: Int, by: Int) -> Result<Int, Str> {
+  if by == 0 { Err("cannot divide {total} by zero") } else { Ok(total / by) }
 }`,
     `fn average(xs: List<Int>) -> Result<Int, Str> {
   let total = xs.iter().sum()
-  divide(total, xs.len())
+  divide(total, by: xs.len())
 }`,
     `fn report(xs: List<Int>) -> Result<Str, Str> {
   let avg = average(xs)?
@@ -78,25 +78,25 @@ print("the first 12: {fibs(12)}")
 `,
 
   shapes: `// Records become GC structs; an enum becomes a struct with a tag,
-// and a subtype for each case that holds a value.
+// and a subtype for each case that holds something: one value, or fields.
 
 record Point { x: Float, y: Float }
 
 enum Shape {
     Circle(Float),
-    Rect(Point),
+    Rect { corner: Point, width: Float, height: Float },
     Empty,
 }
 
 fn Shape.area(self) -> Float {
     match self {
-        Circle(r) => 3.14159 * r * r,
-        Rect(p) => p.x * p.y,
-        Empty => 0.0,
+        .Circle(r) => 3.14159 * r * r,
+        .Rect { width, height, .. } => width * height,
+        .Empty => 0.0,
     }
 }
 
-let shapes = [Circle(1.0), Rect(Point { x: 2.0, y: 3.0 }), Empty]
+let shapes = [Shape.Circle(1.0), .Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, .Empty]
 for s in shapes {
     print(s.area())
 }

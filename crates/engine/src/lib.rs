@@ -13,23 +13,19 @@
 //! Wasmtime version.
 //!
 //! What the compiler component compiles (init, drivers, services, apps) can
-//! be code of three kinds, its [`Tier`]:
+//! be code of two kinds, its [`Tier`]:
 //!
 //! - [`Tier::Baseline`]: native code from Winch, Wasmtime's single-pass
 //!   compiler. It compiles several times faster than Cranelift, and its
-//!   code runs slower than Cranelift's but far faster than Pulley. This is
-//!   what a component runs as first.
+//!   code runs slower than Cranelift's. This is what a component runs as
+//!   first.
 //! - [`Tier::Optimized`]: native code from Cranelift, Wasmtime's optimizing
 //!   compiler. The kernel recompiles components that start to this in the
 //!   background and swaps it in (the compile cache's tiers). The compiler
-//!   component itself is this too: [`compiler_config`].
-//! - [`Tier::Pulley`]: Pulley bytecode, which Wasmtime's interpreter runs.
-//!   It costs a full Cranelift compile and runs about ten times slower than
-//!   native code; it is there to compare with, and for hosts whose
-//!   architecture the compiler component has no backend for.
+//!   component itself is this too.
 //!
-//! Native code has no guard pages yet (the native code milestone): it checks
-//! the bounds of every memory access.
+//! Native code has no guard pages yet: it checks the bounds of every memory
+//! access.
 //!
 //! Components may use the WebAssembly GC proposal: structs, arrays and
 //! `i31ref`, typed function references, and exceptions, which Wasmtime
@@ -58,21 +54,18 @@ use wasmtime::{Collector, Config};
 /// collector out.
 pub const COLLECTOR: Collector = Collector::Copying;
 
-/// The target of Pulley bytecode.
-pub const PULLEY_TARGET: &str = "pulley64";
-
 /// The kernel's target: what native code for the device is compiled for.
 pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
-/// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
-/// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+/// The tag of Squire's Wasmtime that the workspace pins (`Cargo.toml`). Part
+/// of [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
+/// The tag, not the version: a patch can change what compiled code looks
+/// like (where a GC object's fields are), and Wasmtime would not notice.
+pub const WASMTIME_TAG: &str = "squire-52.0.1";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
-    /// Pulley bytecode, interpreted.
-    Pulley,
     /// Native code from Winch: quick to compile.
     Baseline,
     /// Native code from Cranelift: quick to run.
@@ -83,49 +76,45 @@ impl Tier {
     /// A name for the log.
     pub fn name(self) -> &'static str {
         match self {
-            Tier::Pulley => "Pulley",
             Tier::Baseline => "baseline (Winch)",
             Tier::Optimized => "optimized (Cranelift)",
         }
     }
 
     /// The engine configuration for code of this tier: native code for
-    /// `target`, or for the host if `None`. Pulley ignores the target.
+    /// `target`, or for the host if `None`.
     ///
-    /// Winch's code reports traps by faulting (an undefined instruction
-    /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
-    /// the kernel hands such faults to Wasmtime. Cranelift's code and
-    /// Pulley check for traps and call into Wasmtime instead, and need
-    /// nothing from the kernel.
+    /// Native code reports traps by faulting (signals-based traps): on an
+    /// undefined instruction where a trap is, or, in Cranelift's code, by
+    /// reading through null. The kernel hands such faults to Wasmtime, and
+    /// keeps the page at address 0 unmapped. Winch cannot do without.
+    /// Cranelift could call into Wasmtime for each trap instead, but that
+    /// takes 24 bytes of code for every check, up to a third of a
+    /// component's code.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
-        match self {
-            Tier::Pulley => {
-                config.target(PULLEY_TARGET)?;
-            }
-            Tier::Optimized => {
-                if let Some(target) = target {
-                    config.target(target)?;
-                }
-            }
-            Tier::Baseline => {
-                if let Some(target) = target {
-                    config.target(target)?;
-                }
-                config.signals_based_traps(true);
-                // An engine with a compiler says it compiles with Winch; one
-                // without (the kernel's) says it loads Winch's code. The
-                // second needs Squire's Wasmtime fork (see the root Cargo.toml).
-                #[cfg(feature = "compiler")]
-                config.strategy(wasmtime::Strategy::Winch);
-                config.winch_callable(true);
-            }
+        // Loads and stores of many of a GC array's bytes at once: what a
+        // compiled Squire program copies its `Bytes` and strings with
+        // (`lang/rt/rt.wat`). Only Cranelift compiles them, and only in
+        // Squire's Wasmtime fork. Winch refuses the option, as it refuses
+        // the arrays themselves.
+        config.wasm_multibyte_array_access(self != Tier::Baseline);
+        if let Some(target) = target {
+            config.target(target)?;
+        }
+        if self == Tier::Baseline {
+            // An engine with a compiler says it compiles with Winch; one
+            // without (the kernel's) says it loads Winch's code. The
+            // second needs Squire's Wasmtime fork (see the root Cargo.toml).
+            #[cfg(feature = "compiler")]
+            config.strategy(wasmtime::Strategy::Winch);
+            config.winch_callable(true);
         }
         Ok(config)
     }
 
     /// A summary of what code of this tier, for `target`, depends on
-    /// besides its source: the Wasmtime version, the tier, the target and
+    /// besides its source: the Wasmtime tag, the tier, the target and
     /// the engine configuration. Compile caches key their entries by it
     /// along with the component's own hash, so that a new Wasmtime or a
     /// changed setting (the collector too) never picks up old code.
@@ -139,7 +128,7 @@ impl Tier {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(
                     f,
-                    "wasmtime {WASMTIME_VERSION} {:?} {COLLECTOR:?} {:?}",
+                    "wasmtime {WASMTIME_TAG} {:?} {COLLECTOR:?} {:?}",
                     self.0, self.1
                 )
             }
@@ -148,20 +137,20 @@ impl Tier {
     }
 }
 
-/// The engine configuration for Pulley bytecode: [`Tier::Pulley`].
-pub fn config() -> Config {
-    Tier::Pulley
-        .config(None)
-        .expect("Wasmtime was built without Pulley support")
-}
+/// Bytes of addresses for each store's GC heap: all that its references, of
+/// 32 bits, can name.
+pub const GC_HEAP_RESERVATION: u64 = 4 << 30;
 
-/// The engine configuration that the compiler component itself runs in:
-/// native Cranelift code ([`Tier::Optimized`]) for `target`, or for the
-/// host if `None` (milestone 7: interpreting Cranelift was most of what
-/// compiling on the device cost).
-pub fn compiler_config(target: Option<&str>) -> wasmtime::Result<Config> {
-    Tier::Optimized.config(target)
-}
+/// Bytes of addresses after those that stay unmapped too. An access to a
+/// field adds the field's place in its object to the reference, so it can go
+/// past the reservation; this is far more than any object's fields take.
+/// (An array's elements are checked against its end, which is a 32-bit
+/// address itself.)
+pub const GC_HEAP_GUARD: u64 = 32 << 20;
+
+/// Bytes to allocate beyond what a new linear memory needs, so that it can
+/// grow a little without moving.
+pub const LINEAR_MEMORY_SPARE: u64 = 1 << 20;
 
 /// The settings every tier shares.
 fn shared() -> Config {
@@ -170,7 +159,7 @@ fn shared() -> Config {
     // The timer interrupt bumps the engine's epoch, and compiled code checks
     // it at function entries and loop headers. When it has moved on, the
     // running guest yields to the kernel's scheduler: that is how guests that
-    // never call the kernel still share the CPU (milestone 6).
+    // never call the kernel still share the CPU.
     config.epoch_interruption(true);
 
     // Components may use the component model's async ABI (async functions,
@@ -196,28 +185,27 @@ fn shared() -> Config {
     // without this refuses such a component.
     config.wasm_component_model_implements(true);
 
-    // The kernel gives Wasmtime no virtual memory tricks yet, so linear
-    // memories are plain heap allocations: no address space reservation, no
-    // guard pages, explicit bounds checks, and memories that move when they
-    // grow. Pulley needs explicit bounds checks anyway. Without signals,
-    // Cranelift's native code raises traps by calling into Wasmtime rather
-    // than by faulting (Winch's cannot: see `Tier::config`).
-    config.signals_based_traps(false);
+    // Linear memories are plain heap allocations: no address space
+    // reservation, no guard pages, explicit bounds checks, and memories that
+    // move when they grow.
+    config.signals_based_traps(true);
     config.memory_reservation(0);
     config.memory_guard_size(0);
-    config.memory_reservation_for_growth(1 << 20);
+    config.memory_reservation_for_growth(LINEAR_MEMORY_SPARE);
     config.memory_may_move(true);
     config.memory_init_cow(false);
 
-    // A store's GC heap, the same way: a heap allocation that moves when it
-    // grows, with explicit bounds checks. (Wasmtime would copy the settings
-    // above if none of these were set, but only then.) Like a linear memory,
-    // it grows through the store's resource limiter: the limit on each
-    // memory and the shared budget apply to it too.
+    // A store's GC heap has addresses of its own: as many as its 32-bit
+    // references can name, and a guard after them, of which only what the
+    // heap has grown to is mapped (in the kernel, `gc_heap.rs`). So
+    // compiled code does not check each access against the heap's size: one
+    // past it faults. Those checks took about a third of the time of programs
+    // written in Squire. Like a linear memory, a GC heap grows through the
+    // store's resource limiter: the limit on each memory and the shared
+    // budget apply to it too.
     config.collector(COLLECTOR);
-    config.gc_heap_reservation(0);
-    config.gc_heap_guard_size(0);
-    config.gc_heap_reservation_for_growth(1 << 20);
-    config.gc_heap_may_move(true);
+    config.gc_heap_reservation(GC_HEAP_RESERVATION);
+    config.gc_heap_guard_size(GC_HEAP_GUARD);
+    config.gc_heap_may_move(false);
     config
 }

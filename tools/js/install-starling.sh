@@ -5,7 +5,7 @@
 # target/starling/bin/starling-componentize, where tools/js/build.mjs finds
 # it. starlingmonkey-ng has no releases yet, so this builds it from source
 # (about 6 minutes; SpiderMonkey itself comes prebuilt). It does nothing if
-# that commit is installed already.
+# that commit is installed already. tools/build-image.sh runs it.
 #
 #   tools/js/install-starling.sh
 #
@@ -34,6 +34,7 @@ stamp="$dir/installed-commit"
 if [[ -x "$bin" && "$(cat "$stamp" 2>/dev/null)" == "$STARLING_COMMIT" ]]; then
     exit 0
 fi
+echo "building StarlingMonkey's componentizer for the TypeScript apps (once per pinned commit, about 6 minutes)" >&2
 mkdir -p "$dir/tools"
 export PATH="$dir/tools:$PATH"
 
@@ -50,7 +51,11 @@ os=linux
 
 if [[ -z "${WASI_SDK_PATH:-}" ]]; then
     WASI_SDK_PATH="$dir/wasi-sdk-$WASI_SDK_VERSION.0-$arch-$os"
-    if [[ ! -d "$WASI_SDK_PATH" ]]; then
+    # Whole, or not at all: a CI cache of target/ can bring back a
+    # WASI-SDK without its C++ headers, and the build then falls back to
+    # the system's clang.
+    if [[ ! -x "$WASI_SDK_PATH/bin/clang++" || ! -f "$WASI_SDK_PATH/share/wasi-sysroot/include/wasm32-wasip2/eh/c++/v1/optional" ]]; then
+        rm -rf "$WASI_SDK_PATH"
         echo "downloading WASI-SDK $WASI_SDK_VERSION" >&2
         curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK_VERSION/wasi-sdk-$WASI_SDK_VERSION.0-$arch-$os.tar.gz" |
             tar xz -C "$dir"
@@ -72,6 +77,9 @@ rustup toolchain install "$STARLING_BETA" --profile minimal --target wasm32-wasi
 
 src="$dir/src"
 if [[ ! -d "$src/.git" ]]; then
+    # A checkout without its .git (a CI cache of target/ keeps files, not
+    # repositories) is no use: clone afresh.
+    rm -rf "$src"
     git clone --quiet "$STARLING_REPO" "$src"
 fi
 git -C "$src" fetch --quiet origin "$STARLING_COMMIT"

@@ -56,10 +56,17 @@ fn run() {
             None => print("none"),
         }
     }
+    let (name, back) = Host.flip((Tally(u32(20)), "t"))
+    print("{name}: {back.add(u32(1))}")
     print("run ends")
 }
 
 fn peek(t: Tally) -> U32 {
+    t.add(u32(0))
+}
+
+fn peek_later(t: Tally) -> U32 {
+    await yield_now()
     t.add(u32(0))
 }
 

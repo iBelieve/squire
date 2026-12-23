@@ -25,7 +25,7 @@ fn main() {
         "rt/fmt.rs",
         "rt/text.rs",
         "rt/rt.wat",
-        "rt/rt_sort.wat",
+        "rt/rt_numbers.wat",
         "rt/link.rs",
         "rt/template.rs",
         "../wit/console.wit",

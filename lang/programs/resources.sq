@@ -130,8 +130,8 @@ fn both(a: Int, b: Int) -> Option<Int> {
     let y = half(b)?
     Some(x + y)
 }
-print(both(4, 6))
-print(both(4, 5))
+print(both(a: 4, b: 6))
+print(both(a: 4, b: 5))
 fn takes(own a: File, n: Int) -> Int { n }
 fn try_args(n: Int) -> Option<Int> {
     Some(takes(File { name: "arg" }, half(n)?))
@@ -334,6 +334,62 @@ fn f() {
 }
 f()
 ---
+// A resource moves out of a record or tuple the code owns. That is done
+// with, and what else it holds drops when its scope ends.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Two { a: File, n: Int, b: Option<File> }
+record Nest { two: Two, c: File }
+fn file(n: Str) -> File { File { name: n } }
+fn two(n: Str) -> Two { Two { a: file("{n}.a"), n: 7, b: Some(file("{n}.b")) } }
+fn shut(own f: File) { print("shut {f.name}") }
+fn a_of(own t: Two) -> File { t.a }
+{
+    let t = two("1")
+    let n = t.n
+    let a = t.a
+    print("took {a.name}, {n}")
+}
+print(a_of(two("2")).name)
+{
+    let nest = Nest { two: two("3"), c: file("3.c") }
+    shut(nest.two.a)
+    print("after shut")
+}
+{
+    let pair = (file("4.0"), [file("4.1"), file("4.2")])
+    var rest = pair.1
+    drop(rest.pop())
+    print("popped")
+}
+{
+    let empty = Two { a: file("5.a"), n: 0, b: None }
+    let b = empty.b
+    print(match b { Some(_) => "some", None => "none" })
+}
+{
+    var t = two("6")
+    shut(t.a)
+    t = two("7")
+    print("replaced {t.n}")
+}
+for i in 0..2 {
+    let t = two("loop {i}")
+    shut(t.a)
+}
+fn last(own t: (List<File>, Int)) -> Str {
+    var files = t.0
+    files.pop().name
+}
+print(last(([file("8.0"), file("8.1")], 1)))
+match Some(two("9")) {
+    Some(t) => {
+        let b = t.b
+        print(match b { Some(f) => f.name, None => "none" })
+    }
+    None => {}
+}
+---
 // Moved just before a loop ends, by break or return: once.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
@@ -358,8 +414,163 @@ fn by_return(stop: Int) -> Int {
         }
         i += 1
     }
-    -1
 }
 by_break(1)
 by_break(9)
 print(by_return(2))
+---
+// A move whose type is known only later: still one owner, and what is
+// left still drops.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn look(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "none" } }
+{
+    let t = (None, File { name: "rest" })
+    let x = t.0
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    let plain: Option<Int> = o
+    print(x == plain)
+}
+---
+// Moving a resource out of a record whose fields are kept in another order
+// leaves the rest as it was: the other file still closes.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Entry { on: Bool, size: U8, file: File, at: Int, spare: File, low: S8 }
+fn use_up(own f: File) { print("using {f.name}") }
+{
+    let entry = Entry {
+        on: true, size: 250, file: File { name: "a" }, at: -7, spare: File { name: "b" }, low: -8,
+    }
+    print(entry.on, entry.size, entry.at, entry.low)
+    use_up(entry.file)
+    print("end")
+}
+---
+// A list takes a resource put in it, and drops them in order.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn put() {
+    var files = [File { name: "a" }, File { name: "c" }]
+    files.insert(1, File { name: "b" })
+    let lead = File { name: "first" }
+    files.insert(0, lead)
+    for f in files { print(f.name) }
+    drop(files.pop())
+}
+put()
+fn too_far() {
+    var files = [File { name: "a" }]
+    files.insert(2, File { name: "lost" })
+}
+too_far()
+---
+// Generic functions take resources, if their code moves each once or only
+// looks at it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn give<T>(own x: T) -> T { x }
+fn twice<T>(own x: T) -> T { give(give(x)) }
+fn wrap<T>(own x: T) -> Option<T> { Some(x) }
+fn or_else<T>(own o: Option<T>, own other: T) -> T {
+    match o {
+        Some(x) => x,
+        None => other,
+    }
+}
+fn show<T>(x: T) -> Str { str(x) }
+fn end<T>(own _x: T) -> Nil { print("ending") }
+record Box<T> { held: T, n: Int }
+fn Box<T>.open(own self) -> T { self.held }
+fn Box<T>.look(self) -> Int { self.n }
+resource Guard<T> { held: T }
+fn Guard<T>.drop(self) -> Nil { print("guard of {self.held}") }
+fn go() {
+    let a = twice(File { name: "a" })
+    let b = or_else(wrap(File { name: "b" }), other: File { name: "other" })
+    print(show(b), a.name)
+    end(a)
+    let box = Box { held: File { name: "boxed" }, n: 3 }
+    print(box.look())
+    let out = box.open()
+    print("out {out.name}")
+    let g = Guard { held: File { name: "guarded" } }
+    print(g.held.name)
+}
+go()
+print(twice(3), wrap("s"))
+---
+// A generic resource's drop knows which of its type arguments are
+// resources, so it copies the others' values as any code does.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Pair<A, B> { file: A, n: B }
+fn Pair<A, B>.drop(self) -> Nil {
+    let ns = [self.n]
+    let same = ns
+    print(ns, same)
+    let files: List<A> = []
+    var others: List<B> = []
+    others.push(self.n)
+    print(files.len(), others)
+}
+fn pair<A, B>(own file: A, own n: B) -> Pair<A, B> { Pair { file: file, n: n } }
+{
+    let _made = Pair { file: File { name: "a" }, n: 1 }
+    let _passed = pair(File { name: "b" }, "two")
+    let _plain = pair(3, 4)
+}
+---
+// The methods of Option and Result with a resource: map and and_then lend it
+// to f, and ok_or, ok and map_err move it into what they return.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(name: Str) -> Option<File> { if name == "" { None } else { Some(File { name: name }) } }
+fn go() -> Result<Nil, Str> {
+    print(open("a").map(fn(f) { f.name }), open("").map(fn(f) { f.name }))
+    let b = open("b").ok_or("no b")?
+    let c = open("c").ok_or("no c").map_err(fn(e) { e.byte_len() }).ok()
+    print(b.name, c is Some(_))
+    print(open("d").ok_or("no d").map(fn(f) { f.name }), open("d").and_then(fn(f) { f.name.byte_find("d") }))
+    let kept = open("d").expect("it has a name")
+    print(kept.name)
+    let made = Some("e").map(fn(name) { File { name: name } })
+    print(made is Some(_))
+    let as_error = Some(1).ok_or(File { name: "error" })
+    print(as_error is Ok(_))
+    let _f = open("").ok_or("no f")?
+    Ok(nil)
+}
+print(go())
+---
+// `let _ =` drops values of any types, and keeps resources to the end.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Lock { n: Int }
+fn Lock.drop(self) { print("unlocking {self.n}") }
+let _ = 1
+let _ = "a"
+let _ = File { name: "a" }
+print("between")
+let _ = Lock { n: 1 }
+let zfile = File { name: "z" }
+let _ = [1.5]
+let _ = File { name: "b" }
+let _ = nil
+let _ = Lock { n: 2 }
+let _: Option<Int> = None
+let _ = Some(File { name: "last" })
+print("end")
+---
+let _ = 5
+let _ = -3
+print("alone")

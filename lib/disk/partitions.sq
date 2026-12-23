@@ -1,0 +1,685 @@
+// The table that says which partitions a disk has. Old disks have a master
+// boot record (MBR), with room for four in the disk's first sector. One of
+// them can be an extended partition, which holds any number of others, the
+// logical ones. Newer disks have a GUID partition table (GPT) after that
+// sector, which says the whole disk is taken, for programs that do not know
+// of it, and a second copy of the table at their end. The MBR and the GPT
+// are described in chapter 5 of the UEFI specification.
+//
+// What a table says is not trusted: one that is damaged, or whose
+// partitions overlap or are not on the disk, gives an error.
+use @/crc32/crc32
+use @/disk/{Disk, SECTOR, read_bytes}
+
+/// A partition of a disk.
+pub record Partition {
+    /// Its place in the table, from 1. The logical ones of an MBR count
+    /// from 5.
+    number: Int,
+    /// Its first sector, and how many it has.
+    start: Int,
+    sectors: Int,
+    kind: PartitionKind,
+    /// Its name; "" in an MBR, which has none.
+    name: Str,
+}
+
+/// What a partition is for.
+pub enum PartitionKind {
+    /// A number, in an MBR.
+    Mbr(Int),
+    /// A GUID, in lowercase, such as `SQUIRE`.
+    Gpt(Str),
+}
+
+/// The kind of partition that holds Squire's own storage.
+pub let SQUIRE = "c4b8200c-20dc-4db0-95a6-5f16762073e8"
+
+/// One of the four partitions of an MBR, or of a table like it in an
+/// extended partition.
+record MbrEntry le {
+    /// 0x80 if a PC starts from it, else 0.
+    active: U8 at 0
+    kind: U8 at 4
+    start: U32 at 8
+    sectors: U32 at 12
+}
+
+let MBR_ENTRIES = 446
+let MBR_MAGIC = u16(0xaa55)
+
+/// The kind of the partition that stands for a GPT.
+let PROTECTIVE = 0xee
+
+/// The kinds of an extended partition, which other systems use alike.
+let EXTENDED = [0x05, 0x0f, 0x85]
+
+/// The most tables read of the extended partitions, one for each logical
+/// partition: about as many as Linux reads.
+let MAX_TABLES = 256
+
+/// A GPT's header, in the disk's second sector, and again in its last.
+record Header le {
+    magic: Bytes at 0..8
+    revision: U32 at 8
+    size: U32 at 12
+    /// The checksum of the header, with 0 here.
+    checksum: U32 at 16
+    /// The sector it is in.
+    here: U64 at 24
+    /// The sector that the other copy of the header is in.
+    other: U64 at 32
+    /// The sectors that partitions can have: the first and the last.
+    first: U64 at 40
+    last: U64 at 48
+    /// Where its entries are, how many there are, how large each is, and
+    /// the checksum of them all.
+    entries: U64 at 72
+    count: U32 at 80
+    entry_size: U32 at 84
+    entries_checksum: U32 at 88
+}
+
+let CHECKSUM_AT = 16
+
+/// A GPT's entry for one partition.
+record GptEntry le {
+    /// All zeros if the entry is unused.
+    kind: Bytes at 0..16
+    first: U64 at 32
+    last: U64 at 40
+    /// UTF-16, up to a zero.
+    name: Bytes at 56..128
+}
+
+/// The most bytes that a GPT's entries can take here. They take 16 KiB on
+/// nearly all disks.
+let MAX_ENTRIES = 1048576
+
+/// The partitions of `disk`, in the order of its table. An error if it has
+/// none, or a damaged one. If only the first copy of a GPT is damaged, they
+/// are from the second.
+///
+/// An extended partition of an MBR is listed like the others. The logical
+/// ones inside it come after the first four.
+pub fn partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> {
+    let sectors = disk.sectors()?
+    if sectors < 1 {
+        return Err("the disk is empty")
+    }
+    let first = read_bytes(disk, start: 0, count: SECTOR)?
+    if first.u16_le(510) != MBR_MAGIC {
+        return Err("the disk has no partition table")
+    }
+    if starts_file_system(first) {
+        return Err("the disk has no partition table")
+    }
+    var found = []
+    for i in 0..4 {
+        let entry = mbr_entry(first, i)?
+        if entry.active & 0x7f != 0 {
+            return Err("the disk has no partition table")
+        }
+        if int(entry.kind) == PROTECTIVE {
+            // It takes the whole disk that the table was made for.
+            return gpt(disk, sectors, made_for: min(sectors, int(entry.start) + int(entry.sectors)))
+        }
+        if entry.kind != 0 && entry.sectors != 0 {
+            found.push(Partition {
+                number: i + 1,
+                start: int(entry.start),
+                sectors: int(entry.sectors),
+                kind: .Mbr(int(entry.kind)),
+                name: "",
+            })
+        }
+    }
+    check(found, first: 1, end: sectors)?
+    let inside = logical(disk, found)?
+    Ok(found + inside)
+}
+
+/// Entry `i` of the four of the MBR in `sector`.
+fn mbr_entry(sector: Bytes, i: Int) -> Result<MbrEntry, Str> {
+    MbrEntry.from_bytes(sector, MBR_ENTRIES + i * MbrEntry.size())
+}
+
+/// The logical partitions in the extended ones of `partitions`, which are
+/// on the disk.
+///
+/// An extended partition starts with a table like an MBR. It has up to one
+/// logical partition, whose start counts from the table, and up to one link
+/// to the next table, whose start counts from the extended partition. Each
+/// table can be anywhere in the extended partition, but only once.
+fn logical<D: Disk>(disk: D, partitions: List<Partition>) -> Result<List<Partition>, Str> {
+    var found = []
+    var number = 4
+    var tables = 0
+    for outer in partitions {
+        if !is_extended(outer.kind) {
+            continue
+        }
+        let end = outer.start + outer.sectors
+        // The sectors in use, each part its start and end.
+        var used = []
+        var next = Some(outer.start)
+        while let Some(here) = next {
+            // A table that was there before is a loop.
+            if here >= end || used.contains((here, here + 1)) {
+                return damaged()
+            }
+            if tables == MAX_TABLES {
+                return Err("the disk has too many partitions, or its partition table is damaged")
+            }
+            tables += 1
+            used.push((here, here + 1))
+            let table = read_table(disk, here)?
+            if let Some(one) = table.partition {
+                let start = here + int(one.start)
+                let after = start + int(one.sectors)
+                number += 1
+                if after > end {
+                    return Err("the disk's partition table is damaged: partition {number} is not in the extended one")
+                }
+                used.push((start, after))
+                // One of no kind is not listed, but has its number.
+                if one.kind != 0 {
+                    found.push(Partition {
+                        number: number,
+                        start: start,
+                        sectors: int(one.sectors),
+                        kind: .Mbr(int(one.kind)),
+                        name: "",
+                    })
+                }
+            }
+            next = table.link.map(fn(link) { outer.start + int(link.start) })
+        }
+        check_overlaps(used)?
+    }
+    Ok(found)
+}
+
+fn is_extended(kind: PartitionKind) -> Bool {
+    match kind {
+        .Mbr(number) => EXTENDED.contains(number),
+        .Gpt(_) => false,
+    }
+}
+
+/// What a table in an extended partition says.
+record Table {
+    partition: Option<MbrEntry>,
+    /// The next table: only its start means something.
+    link: Option<MbrEntry>,
+}
+
+/// The table in sector `here` of an extended partition.
+fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str> {
+    let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
+    if sector.u16_le(510) != MBR_MAGIC {
+        return damaged()
+    }
+    var partition = None
+    var link = None
+    for i in 0..4 {
+        let entry = mbr_entry(sector, i)?
+        if entry.sectors == 0 {
+            continue
+        }
+        let links = EXTENDED.contains(int(entry.kind))
+        let taken = if links { link } else { partition }
+        if entry.active & 0x7f != 0 || taken != None {
+            return damaged()
+        }
+        if links {
+            link = Some(entry)
+        } else {
+            partition = Some(entry)
+        }
+    }
+    Ok(Table { partition: partition, link: link })
+}
+
+/// Whether `sector`, a disk's first, starts a FAT, exFAT or NTFS file system
+/// that has the whole disk. It has an MBR's last two bytes too, and what is
+/// where the partitions would be means nothing.
+fn starts_file_system(sector: Bytes) -> Bool {
+    let jumps = sector[0] == 0xe9 || sector[0] == 0xeb && sector[2] == 0x90
+    let size = int(sector.u16_le(11))
+    let has_size = size >= 512 && size <= 4096 && size & (size - 1) == 0
+    jumps && (sector[3..11] == bytes("EXFAT   ") || has_size && sector[13] != 0 && sector[21] >= 0xf0)
+}
+
+/// The header of the copy of `disk`'s GPT whose header is in sector `here`,
+/// or None if it is damaged.
+fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str> {
+    let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
+    let header = Header.from_bytes(sector, 0)?
+    if header.magic != bytes("EFI PART") || int(header.size) < 92 || int(header.size) > SECTOR {
+        return Ok(None)
+    }
+    var summed = sector[0..int(header.size)]
+    summed.set_le(CHECKSUM_AT, u32(0))
+    if crc32(summed) != header.checksum || number(header.here) != here {
+        return Ok(None)
+    }
+    if header.revision >> 16 != 1 {
+        return Err("the disk's partition table is of a version this does not know")
+    }
+    Ok(Some(header))
+}
+
+/// The partitions that the GPT of `disk`, which has `sectors`, lists: its
+/// first copy, or if that is damaged, its second. The table was made for a
+/// disk with `made_for` sectors, which are fewer if it was copied from a
+/// smaller one. What is in the last sector then may be left from an older
+/// table.
+fn gpt<D: Disk>(disk: D, sectors: Int, made_for: Int) -> Result<List<Partition>, Str> {
+    if sectors < 3 {
+        return damaged()
+    }
+    let first = gpt_header(disk, here: 1)?
+    var second = made_for - 1
+    if let Some(header) = first {
+        if let Some(found) = gpt_partitions(disk, sectors, header)? {
+            return Ok(found)
+        }
+        // Only its entries are damaged, and it says where the second copy is.
+        second = number(header.other)
+    }
+    if second < 2 || second >= sectors {
+        return damaged()
+    }
+    let Some(header) = gpt_header(disk, here: second)? else {
+        return damaged()
+    }
+    gpt_partitions(disk, sectors, header)?.ok_or("the disk's partition table is damaged")
+}
+
+/// The partitions that the copy of a GPT with `header` lists, or None if it
+/// is damaged.
+fn gpt_partitions<D: Disk>(disk: D, sectors: Int, header: Header) -> Result<Option<List<Partition>>, Str> {
+    let entry_size = int(header.entry_size)
+    let first = number(header.first)
+    let end = number(header.last) + 1
+    if entry_size < GptEntry.size() || entry_size & (entry_size - 1) != 0 || end > sectors {
+        return Ok(None)
+    }
+    if entry_size > MAX_ENTRIES || int(header.count) > MAX_ENTRIES / entry_size {
+        return Err("the disk's partition table is too large, or damaged")
+    }
+    let size = int(header.count) * entry_size
+    let table_sectors = (size + SECTOR - 1) / SECTOR
+    // The entries are between the header and the partitions: after the first
+    // header, or before the second.
+    let entries = number(header.entries)
+    let here = number(header.here)
+    let (from, to) = if here == 1 { (2, first) } else { (end, here) }
+    if first < 2 || first > sectors || entries < from || entries > to - table_sectors {
+        return Ok(None)
+    }
+    let table = read_bytes(disk, start: entries * SECTOR, count: table_sectors * SECTOR)?[0..size]
+    if crc32(table) != header.entries_checksum {
+        return Ok(None)
+    }
+
+    var found = []
+    for i in 0..int(header.count) {
+        let entry = GptEntry.from_bytes(table, i * entry_size)?
+        if entry.kind == bytes(16) {
+            continue
+        }
+        let start = number(entry.first)
+        found.push(Partition {
+            number: i + 1,
+            start: start,
+            sectors: number(entry.last) + 1 - start,
+            kind: .Gpt(guid(entry.kind)),
+            name: name(entry.name),
+        })
+    }
+    check(found, first, end)?
+    Ok(Some(found))
+}
+
+/// The sector number `n`, or if no disk has as many sectors, one that no
+/// disk has either and that can be added to.
+fn number(n: U64) -> Int {
+    int(min(n, u64(1 << 60)))
+}
+
+/// Fail unless the partitions are in the sectors from `first` up to `end`,
+/// and none of them share any.
+fn check(partitions: List<Partition>, first: Int, end: Int) -> Result<Nil, Str> {
+    for one in partitions {
+        if one.sectors < 1 || one.start < first || one.start + one.sectors > end {
+            return Err("the disk's partition table is damaged: partition {one.number} is not on the disk")
+        }
+    }
+    check_overlaps(partitions.iter().map(fn(one) { (one.start, one.start + one.sectors) }).to_list())
+}
+
+/// Fail if any of `parts`, each its start and end, share a sector.
+fn check_overlaps(parts: List<(Int, Int)>) -> Result<Nil, Str> {
+    var used = 0
+    for (start, end) in parts.sort() {
+        if start < used {
+            return Err("the disk's partition table is damaged: its partitions overlap")
+        }
+        used = end
+    }
+    Ok(nil)
+}
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the disk's partition table is damaged")
+}
+
+/// The GUID in `raw`, as it is written. Its first three parts are numbers,
+/// which have their lowest byte first.
+fn guid(raw: Bytes) -> Str {
+    let numbers = "{raw.u32_le(0).hex()}-{raw.u16_le(4).hex()}-{raw.u16_le(6).hex()}"
+    "{numbers}-{raw[8..10].hex()}-{raw[10..16].hex()}"
+}
+
+/// The text in `raw`, up to its first zero. What is not a character of 16
+/// bits shows as `?`: a name is only to look at.
+fn name(raw: Bytes) -> Str {
+    let out = StrBuilder()
+    for i in 0..raw.len() / 2 {
+        let unit = int(raw.u16_le(i * 2))
+        if unit == 0 {
+            break
+        }
+        out.push_char(if unit >= 0xd800 && unit < 0xe000 { '?' } else { char(unit) })
+    }
+    out.to_str()
+}
+
+test "a GUID's first parts are numbers" {
+    let raw = bytes([
+        u8(0x28), 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+    ])
+    assert_eq(guid(raw), "c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+}
+
+test "partitions cannot overlap or leave the disk" {
+    fn at(start: Int, sectors: Int) -> Partition {
+        Partition { number: 1, start: start, sectors: sectors, kind: .Mbr(12), name: "" }
+    }
+    assert_eq(check([at(start: 50, sectors: 50), at(start: 1, sectors: 49)], first: 1, end: 100), Ok(nil))
+    let overlap = Err("the disk's partition table is damaged: its partitions overlap")
+    assert_eq(check([at(start: 50, sectors: 50), at(start: 1, sectors: 50)], first: 1, end: 100), overlap)
+    assert_eq(check([at(start: 1, sectors: 90), at(start: 5, sectors: 5)], first: 1, end: 100), overlap)
+    let outside = Err("the disk's partition table is damaged: partition 1 is not on the disk")
+    for bad in [at(start: 0, sectors: 5), at(start: 5, sectors: 0), at(start: 99, sectors: 2)] {
+        assert_eq(check([bad], first: 1, end: 100), outside)
+    }
+}
+
+/// A disk in memory.
+class Sectors { data: Bytes }
+
+impl Disk for Sectors {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.data.len() / SECTOR) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        Ok(self.data[sector * SECTOR..(sector + count) * SECTOR])
+    }
+}
+
+/// What `partitions` says about a disk of the sectors in `data`.
+fn listed(data: Bytes) -> Result<List<Partition>, Str> {
+    partitions(Sectors { data: bytes(data) })
+}
+
+/// The first sector of a disk whose MBR has the partitions `parts`, each
+/// its kind, start and size.
+fn mbr(parts: List<(Int, Int, Int)>) -> Bytes {
+    var sector = bytes(SECTOR)
+    for i in 0..parts.len() {
+        let (kind, start, count) = parts[i]
+        let at = MBR_ENTRIES + i * 16
+        sector[at + 4] = u8(kind)
+        sector.set_le(at + 8, u32(start))
+        sector.set_le(at + 12, u32(count))
+    }
+    sector.set_le(510, MBR_MAGIC)
+    sector
+}
+
+test "an MBR lists up to four partitions" {
+    let disk = mbr([(0x0c, 1, 40), (0, 0, 0), (0x83, 41, 59)]) + bytes(99 * SECTOR)
+    assert_eq(listed(disk)?, [
+        Partition { number: 1, start: 1, sectors: 40, kind: .Mbr(0x0c), name: "" },
+        Partition { number: 3, start: 41, sectors: 59, kind: .Mbr(0x83), name: "" },
+    ])
+}
+
+/// A disk of 100 sectors with an extended partition from sector 10 up to 90,
+/// which has the tables `tables`: each its sector and its entries.
+fn extended(tables: List<(Int, List<(Int, Int, Int)>)>) -> Bytes {
+    var disk = mbr([(0x0c, 1, 9), (0x05, 10, 80)]) + bytes(99 * SECTOR)
+    for (at, entries) in tables {
+        disk.set_bytes(at * SECTOR, mbr(entries))
+    }
+    disk
+}
+
+test "logical partitions come after the first four" {
+    // The second table is before the first partition, the third one is empty
+    // but for its link, which comes first, and the last is before them all.
+    let disk = extended([
+        (10, [(0x83, 20, 10), (0x05, 5, 11)]),
+        (15, [(0x82, 1, 14), (0x0f, 40, 1)]),
+        (50, [(0x85, 2, 1)]),
+        (12, [(0, 0, 0), (0x05, 0, 0), (0x07, 50, 28)]),
+    ])
+    let found = listed(disk)?
+    assert_eq(found.iter().map(fn(one) { (one.number, one.start, one.sectors, one.kind) }).to_list(), [
+        (1, 1, 9, .Mbr(0x0c)),
+        (2, 10, 80, .Mbr(0x05)),
+        (5, 30, 10, .Mbr(0x83)),
+        (6, 16, 14, .Mbr(0x82)),
+        (7, 62, 28, .Mbr(0x07)),
+    ])
+    assert_eq(listed(extended([(10, [])]))?.len(), 2)
+    // One of kind 0 has a number too.
+    let unlisted = listed(extended([(10, [(0, 1, 4), (0x05, 5, 1)]), (15, [(0x83, 1, 1)])]))?
+    assert_eq(unlisted.iter().map(fn(one) { one.number }).to_list(), [1, 2, 6])
+}
+
+test "every extended partition is read" {
+    var disk = mbr([(0x05, 10, 20), (0x85, 40, 20)]) + bytes(99 * SECTOR)
+    disk.set_bytes(10 * SECTOR, mbr([(0x83, 1, 19)]))
+    disk.set_bytes(40 * SECTOR, mbr([(0x83, 1, 19)]))
+    let found = listed(disk)?
+    assert_eq(found.iter().map(fn(one) { (one.number, one.start) }).to_list(), [
+        (1, 10), (2, 40), (5, 11), (6, 41),
+    ])
+}
+
+test "damaged tables in an extended partition give an error" {
+    let tables = [
+        // None, one that links to itself, and a longer loop.
+        [],
+        [(10, [(0x05, 0, 1)])],
+        [(10, [(0x83, 1, 1), (0x05, 5, 1)]), (15, [(0x83, 1, 1), (0x05, 7, 1)]), (17, [(0x05, 5, 1)])],
+        // Links to no table, and out of the extended partition.
+        [(10, [(0x05, 5, 1)])],
+        [(10, [(0x05, 80, 1)]), (90, [])],
+        [(10, [(0x05, 0xffff_ffff, 1)])],
+        // Two links, and two partitions.
+        [(10, [(0x05, 5, 1), (0x05, 6, 1)]), (15, []), (16, [])],
+        [(10, [(0x83, 5, 1), (0x83, 6, 1)])],
+    ]
+    for one in tables {
+        assert_eq(listed(extended(one)), damaged())
+    }
+    var active = extended([(10, [(0x83, 1, 1)])])
+    active[10 * SECTOR + MBR_ENTRIES] = u8(1)
+    assert_eq(listed(active), damaged())
+    let outside = Err("the disk's partition table is damaged: partition 5 is not in the extended one")
+    assert_eq(listed(extended([(10, [(0x83, 1, 80)])])), outside)
+    assert_eq(listed(extended([(10, [(0x83, 0xffff_ffff, 0xffff_ffff)])])), outside)
+    let overlap = Err("the disk's partition table is damaged: its partitions overlap")
+    // With its own table, with the next one, and with another partition.
+    assert_eq(listed(extended([(10, [(0x83, 0, 5)])])), overlap)
+    assert_eq(listed(extended([(10, [(0x83, 1, 5), (0x05, 5, 1)]), (15, [])])), overlap)
+    assert_eq(listed(extended([(10, [(0x83, 10, 5), (0x05, 5, 1)]), (15, [(0x83, 9, 1)])])), overlap)
+}
+
+test "the tables in an extended partition have a limit" {
+    fn chain(count: Int) -> Bytes {
+        var disk = mbr([(0x05, 1, count)]) + bytes(count * SECTOR)
+        for i in 1..count + 1 {
+            disk.set_bytes(i * SECTOR, mbr(if i < count { [(0x05, i, 1)] } else { [] }))
+        }
+        disk
+    }
+    assert_eq(listed(chain(MAX_TABLES))?.len(), 1)
+    let many = Err("the disk has too many partitions, or its partition table is damaged")
+    assert_eq(listed(chain(MAX_TABLES + 1)), many)
+}
+
+test "other first sectors are no table" {
+    let none = Err("the disk has no partition table")
+    assert_eq(listed(bytes(0)), Err("the disk is empty"))
+    assert_eq(listed(bytes(SECTOR)), none)
+    var active = mbr([(0x0c, 1, 40)])
+    active[MBR_ENTRIES] = u8(1)
+    assert_eq(listed(active), none)
+    // File systems on the whole disk.
+    var fat = mbr([])
+    fat[0] = u8(0xeb)
+    fat[2] = u8(0x90)
+    fat.set_le(11, u16(512))
+    fat[13] = u8(8)
+    fat[21] = u8(0xf8)
+    assert_eq(listed(fat), none)
+    fat[21] = u8(0)
+    assert_eq(listed(fat), Ok([]))
+    fat.set_bytes(3, bytes("EXFAT   "))
+    assert_eq(listed(fat), none)
+}
+
+/// The size of the disk that `with_gpt` makes, in sectors.
+let SIZE = 40
+
+/// A disk with a GPT of two partitions. `first` changes the header of its
+/// first copy, and `second` that of the second, before their checksums are
+/// put in.
+fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes {
+    var entry = bytes(128)
+    entry.set_bytes(0, bytes([u8(1)]))
+    entry.set_le(32, u64(5))
+    entry.set_le(40, u64(9))
+    var named = bytes(128)
+    named.set_bytes(0, bytes([u8(2)]))
+    named.set_le(32, u64(10))
+    named.set_le(40, u64(19))
+    named.set_le(56, u16(0x48))
+    named.set_le(58, u16(0xd83d))
+    named.set_le(60, u16(0xe9))
+    let entries = entry + bytes(128) + named
+    let header = Header {
+        magic: bytes("EFI PART"),
+        revision: u32(0x1_0000),
+        size: u32(92),
+        checksum: u32(0),
+        here: u64(1),
+        other: u64(SIZE - 1),
+        first: u64(4),
+        last: u64(35),
+        entries: u64(2),
+        count: u32(3),
+        entry_size: u32(128),
+        entries_checksum: crc32(entries),
+    }
+    let last = Header { here: u64(SIZE - 1), other: u64(1), entries: u64(SIZE - 2), ..header }
+    var disk = mbr([(PROTECTIVE, 1, SIZE - 1)]) + bytes((SIZE - 1) * SECTOR)
+    disk.set_bytes(2 * SECTOR, entries)
+    disk.set_bytes((SIZE - 2) * SECTOR, entries)
+    disk.set_bytes(SECTOR, header_sector(await first(header)))
+    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(await second(last)))
+    disk
+}
+
+/// A sector with `header` and its checksum.
+fn header_sector(header: Header) -> Bytes {
+    var sector = bytes(SECTOR)
+    header.write_to(sector, 0)
+    sector.set_le(CHECKSUM_AT, crc32(sector[0..92]))
+    sector
+}
+
+fn same(header: Header) -> Header { header }
+
+test "a GPT lists partitions, with their names" {
+    let found = listed(with_gpt(first: same, second: same))?
+    assert_eq(found.iter().map(fn(one) { (one.number, one.start, one.sectors, one.name) }).to_list(), [
+        (1, 5, 5, ""), (3, 10, 10, "H?é"),
+    ])
+    assert_eq(found[1].kind, .Gpt("00000002-0000-0000-0000-000000000000"))
+}
+
+test "the second copy of a GPT stands in for a damaged first one" {
+    let good = with_gpt(first: same, second: same)
+    let found = listed(good)
+    let changes: List<fn(Header) -> Header> = [
+        fn(h) { Header { magic: bytes("EFI PORT"), ..h } },
+        fn(h) { Header { size: u32(91), ..h } },
+        fn(h) { Header { here: u64(2), ..h } },
+        fn(h) { Header { entry_size: u32(100), ..h } },
+        fn(h) { Header { first: u64(1), ..h } },
+        fn(h) { Header { last: u64(40), ..h } },
+        fn(h) { Header { entries: u64(1), ..h } },
+        fn(h) { Header { entries: u64(39), ..h } },
+        fn(h) { Header { entries_checksum: u32(1), ..h } },
+    ]
+    for change in changes {
+        assert_eq(listed(with_gpt(first: change, second: same)), found)
+        assert_eq(listed(with_gpt(first: same, second: change)), found)
+        assert_eq(listed(with_gpt(first: change, second: change)), damaged())
+    }
+    // Entries and a header that do not have their checksums.
+    for at in [2 * SECTOR, SECTOR + CHECKSUM_AT] {
+        var disk = bytes(good)
+        disk[at] = disk[at] ^ 1
+        assert_eq(listed(disk), found)
+    }
+    assert_eq(listed(good[0..2 * SECTOR]), damaged())
+}
+
+test "the second copy is where the disk ended that the table was made for" {
+    let found = listed(with_gpt(first: same, second: same))
+    // Copied to a larger disk, which has an older table's second copy.
+    var disk = with_gpt(first: same, second: same) + bytes(10 * SECTOR)
+    let older = Header {
+        here: u64(SIZE + 9), other: u64(1), entries: u64(SIZE + 8), count: u32(0), entries_checksum: u32(0),
+        ..Header.from_bytes(disk, SECTOR)?
+    }
+    disk.set_bytes((SIZE + 9) * SECTOR, header_sector(Header { checksum: u32(0), ..older }))
+    disk[2 * SECTOR] = u8(9)
+    assert_eq(listed(disk), found)
+    disk[SECTOR] = u8(9)
+    assert_eq(listed(disk), found)
+    // A size that says nothing, as large disks have: the last sector is it.
+    disk.set_le(MBR_ENTRIES + 12, u32(0xffff_ffff))
+    assert_eq(listed(disk), Ok([]))
+    // It cannot be the first copy, or off the disk.
+    for other in [0, 1, SIZE, 1 << 62] {
+        let lost = with_gpt(first: fn(h) { Header { entries_checksum: u32(1), other: u64(other), ..h } }, second: same)
+        assert_eq(listed(lost), damaged())
+    }
+}
+
+test "a GPT that is not damaged but not known gives an error" {
+    let newer: fn(Header) -> Header = fn(h) { Header { revision: u32(0x2_0000), ..h } }
+    let large: fn(Header) -> Header = fn(h) { Header { count: u32(1_000_000), ..h } }
+    let unknown = Err("the disk's partition table is of a version this does not know")
+    let too_large = Err("the disk's partition table is too large, or damaged")
+    assert_eq(listed(with_gpt(first: newer, second: same)), unknown)
+    assert_eq(listed(with_gpt(first: large, second: same)), too_large)
+}

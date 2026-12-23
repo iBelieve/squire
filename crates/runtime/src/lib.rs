@@ -1,17 +1,14 @@
 //! Runs a Squire boot image on Wasmtime.
 //!
-//! The kernel and `squire-mkimage run` (the same thing on a host, for
-//! debugging) both call [`boot`] and run the task it returns on their
-//! scheduler (`squire-sched`); only printing, the clock and idling differ,
-//! and those come from a [`Platform`].
+//! The kernel calls [`boot`] and runs the task it returns on its scheduler
+//! (`squire-sched`). It gives the runtime a console, a clock and its devices
+//! as a [`Platform`], so that this crate's tests run on a host.
 //!
 //! The boot image holds:
 //!
-//! - The compiler component, compiled on a host, twice:
-//!   [`NATIVE_COMPILER`], native aarch64 code for the kernel, and
-//!   [`PULLEY_COMPILER`], Pulley bytecode, to compare with (milestone 7).
-//!   Whichever the platform picks ([`CompilerCode`]) compiles the rest on
-//!   the device and composes components. Components run as native
+//! - The compiler component ([`COMPILER`]), compiled on a host to native
+//!   aarch64 code. It compiles the rest on the device and composes
+//!   components. Components run as native
 //!   code from Winch first, and from Cranelift once the compiler has
 //!   recompiled them in the background ([`compiler`]). What it compiles is
 //!   kept in a [`cache`] for the rest of the boot.
@@ -21,31 +18,32 @@
 //!   not compile them at every boot ([`precompiled`]).
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
-//!   (`system/boot.graph`) and the components it names, such as
+//!   (`system/boot.sqd`) and the components it names, such as
 //!   `apps/hello.wasm`.
 //!
 //! The runtime compiles init and starts it with two imports: the console,
 //! and `squire:init/kernel` (`wit/init.wit`), which only init gets. Through
 //! it, init compiles components, composes them, starts instances of them
 //! with each import linked to the kernel or to another instance (see
-//! [`squire_link`]), and runs them (milestone 5). Nothing else is started
-//! by the runtime, so what init links is all that any component can do.
+//! [`squire_link`]), and runs them. Nothing else is started by the runtime,
+//! so what init links is all that any component can do.
 //!
-//! Init can also link a driver to a device (milestone 8): the device's
-//! registers and interrupt line, through `squire:hw/device` (see
-//! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
-//! owns, through `squire:virtio/device` (see [`virtio`]). The driver's
-//! import says which device it is for, and gets no other. And it says what happens when an instance traps: the
-//! instance is gone, the call that trapped fails (its caller gets an error
-//! where the function has one), and the instance stays stopped or a fresh
-//! one takes its place, up to [`MAX_RESTARTS`] times a minute.
+//! Init can also link a driver to a device: the device's registers and
+//! interrupt line, through `squire:hw/device` (see [`devices`]), or a virtio
+//! device, whose queues and DMA memory the kernel owns, through
+//! `squire:virtio/device` (see [`virtio`]). The driver's import says which
+//! device it is for, and gets no other. And it says what happens when an
+//! instance traps: the instance is gone, the call that trapped fails (its
+//! caller gets an error where the function has one), and the instance stays
+//! stopped or a fresh one takes its place, up to [`MAX_RESTARTS`] times a
+//! minute.
 //!
-//! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
-//! call into WebAssembly is async: a guest gives the CPU back when it waits
-//! (for a timer, or for a busy component it calls) and when the timer
-//! interrupt advances the engine's epoch, so guests that never wait share
-//! the CPU too. Init can spawn an instance's `run` as a task of its own,
-//! which keeps running after init is done.
+//! All of it runs as tasks on the kernel's scheduler. Every call into
+//! WebAssembly is async: a guest gives the CPU back when it waits (for a
+//! timer, or for a busy component it calls) and when the timer interrupt
+//! advances the engine's epoch, so guests that never wait share the CPU
+//! too. Init can spawn an instance's `run` as a task of its own, which
+//! keeps running after init is done.
 
 #![no_std]
 
@@ -57,12 +55,13 @@ pub mod devices;
 mod init;
 mod instances;
 mod launch;
+mod output;
 pub mod precompiled;
 pub mod shared;
 mod table;
 pub mod virtio;
 
-pub use compiler::{Code, Engines};
+pub use compiler::Engines;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -72,7 +71,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
 use squire_sched::Handle;
-use wasmtime::component::{Accessor, Component, HasSelf, Linker};
+use wasmtime::component::{Accessor, Component, ComponentType, HasSelf, Linker, Lower};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
@@ -96,6 +95,7 @@ mod capabilities {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
@@ -109,7 +109,8 @@ mod capabilities {
             "squire:clock/timer.wait-for": trappable,
             "squire:hw/irq.[method]line.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
-            "squire:virtio/virtqueue.[method]queue.wait-up-to": async | trappable,
+            "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
+            "squire:launch/launcher.[method]instance.output": trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
         },
@@ -140,14 +141,42 @@ pub trait Platform: squire_sched::Clock {
     /// to show each line safely, the ones after the first indented.
     fn report(&self, prefix: &str, text: &str);
 
-    /// Seconds since 1970-01-01 00:00 UTC, from the real-time clock: for
+    /// Seconds since 1970-01-01 00:00 UTC, or 0 if that is not known: for
     /// `squire:clock/wall-clock`.
     fn unix_time(&self) -> u64;
 
-    /// The devices that init can link drivers to. None by default (a host
-    /// has no devices to give).
+    /// It is now `ns` nanoseconds after 1970-01-01 00:00 UTC
+    /// (`squire:clock/set-clock`): [`Platform::unix_time`] counts on from there.
+    fn set_unix_time(&self, ns: u64);
+
+    /// Make `change` once [`compiled_code_is_saved`], for the instance `asker`
+    /// (`squire:power/power`), or say why the machine cannot. By default it
+    /// cannot.
+    fn change_power(&self, _asker: &str, _change: PowerChange) -> Result<(), &'static str> {
+        Err("there is no machine to power off or restart")
+    }
+
+    /// The devices that init can link drivers to. None by default.
     fn devices(&self) -> &'static [&'static devices::Device] {
         &[]
+    }
+}
+
+/// What can happen to the machine's power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerChange {
+    Off,
+    /// Off, and on again.
+    Restart,
+}
+
+impl PowerChange {
+    /// What the log calls making the change.
+    pub fn doing(self) -> &'static str {
+        match self {
+            PowerChange::Off => "powering off",
+            PowerChange::Restart => "restarting",
+        }
     }
 }
 
@@ -157,41 +186,18 @@ macro_rules! log {
 pub(crate) use log;
 
 /// Where the boot image has the compiler component as native aarch64 code.
-pub const NATIVE_COMPILER: &str = "compiler/aarch64.cwasm";
-
-/// Where the boot image has the compiler component as Pulley bytecode.
-pub const PULLEY_COMPILER: &str = "compiler/pulley.cwasm";
+pub const COMPILER: &str = "compiler/aarch64.cwasm";
 
 /// Where the boot image has the key that signs compiled components kept
 /// on disk (see [`cache::seal`]): 32 random bytes, new with every boot
 /// image. Like everything under `compiler/`, no component can read it.
 pub const CACHE_KEY: &str = "compiler/cache.key";
 
-/// The compiler component, compiled, and the engine to run it in.
-pub struct CompilerCode<'a> {
-    /// What the code is, for the log: "native aarch64", say.
-    pub kind: &'a str,
-    /// Wasmtime's output for `engine`: one of the compilers in the boot
-    /// image, say.
-    pub code: &'a [u8],
-    /// An engine for `squire_engine::compiler_config`, or for
-    /// `squire_engine::config` if `code` is Pulley bytecode.
-    pub engine: &'a Engine,
-}
-
 /// One file in the boot image.
 #[derive(Clone, Copy)]
 pub struct File<'a> {
     pub name: &'a str,
     pub data: &'a [u8],
-}
-
-/// How to run the boot image.
-pub struct Options<'a> {
-    /// Arguments for init, after its name.
-    pub args: &'a [&'a str],
-    /// What components are compiled to.
-    pub code: Code,
 }
 
 /// The console interface, which the kernel provides.
@@ -206,8 +212,18 @@ pub const TIMER: &str = "squire:clock/timer@0.1.0";
 /// The wall clock interface, which the kernel provides.
 pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 
+/// The interface that sets the wall clock, which the kernel provides.
+pub const SET_CLOCK: &str = "squire:clock/set-clock@0.1.0";
+
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+
+/// The power interface, which the kernel provides.
+pub const POWER: &str = "squire:power/power@0.1.0";
+
+/// What a component can ask about its own links (`wit/link.wit`): the kernel
+/// gives it to each one that imports it.
+pub const LINK: &str = "squire:link/optional@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
 pub const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -279,66 +295,65 @@ pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
 }
 
-/// Tasks at work in the background: the background compiler, optimizing
-/// what started, and the task that keeps compiled code on disk.
-static BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
+/// Tasks that are writing compiled code to disk.
+static SAVE_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether no work is left in the background: nothing waits to be
-/// optimized or to go to disk. The kernel waits for this before it powers
-/// off (its power button), so that the next boot finds on disk what this
-/// one compiled.
-pub fn background_idle() -> bool {
-    BACKGROUND_TASKS.load(Ordering::Acquire) == 0
+/// Whether no compiled code waits to go to disk. The kernel waits for this
+/// before it powers off, so that the next boot finds on disk what this one
+/// compiled. It does not wait for the background compiler: code that is not
+/// optimized yet works too, and the next boot can optimize it.
+pub fn compiled_code_is_saved() -> bool {
+    SAVE_TASKS.load(Ordering::Acquire) == 0
 }
 
-/// A background task, counted in [`background_idle`] from when it is made,
-/// before the task is spawned, until it is dropped, when the task ends.
-pub(crate) struct BackgroundTask(());
+/// A task that writes compiled code to disk, counted in
+/// [`compiled_code_is_saved`] from when it is made, before the task is
+/// spawned, until it is dropped, when the task ends.
+pub(crate) struct SaveTask(());
 
-impl BackgroundTask {
-    pub(crate) fn start() -> BackgroundTask {
-        BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
-        BackgroundTask(())
+impl SaveTask {
+    pub(crate) fn start() -> SaveTask {
+        SAVE_TASKS.fetch_add(1, Ordering::AcqRel);
+        SaveTask(())
     }
 }
 
-impl Drop for BackgroundTask {
+impl Drop for SaveTask {
     fn drop(&mut self) {
-        BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel);
+        SAVE_TASKS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Load the boot image `files`, for a task that has `compiler` compile init
-/// and runs it with `options.args` after its name, on `scheduler`. Init
+/// Load the boot image `files`, for a task that has its compiler compile
+/// init and runs it with `args` after its name, on `scheduler`. Init
 /// failing or trapping is reported, and the instances it spawned keep
 /// running; only a broken boot image, or a compiler or init that will not
-/// start, is an error. Components are compiled to code of `options.code`
-/// and run in `engines`.
+/// start, is an error. Components run in `engines`.
 ///
 /// # Safety
 ///
-/// `compiler.code` is loaded as Wasmtime output for `compiler.engine`,
-/// which Wasmtime cannot fully check: it must have been made by
-/// `tools/mkimage` with this Wasmtime version and that engine's
-/// configuration. So are the components precompiled in the boot image
-/// ([`precompiled`]), for `engines.optimized`. The boot image is as
-/// trusted as the kernel.
+/// The compiler ([`COMPILER`]) and the components precompiled in the boot
+/// image ([`precompiled`]) are loaded as Wasmtime output for
+/// `engines.optimized`, which Wasmtime cannot fully check: they must have
+/// been made by `tools/mkimage` with this Wasmtime version and that
+/// engine's configuration. The boot image is as trusted as the kernel.
 pub unsafe fn boot(
     engines: Engines,
-    compiler: CompilerCode<'_>,
     platform: &'static dyn Platform,
     scheduler: Handle,
     files: &[File<'_>],
-    options: &Options<'_>,
+    args: &[&str],
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let start = platform.now_ns();
+    let Some(compiler_file) = files.iter().find(|f| f.name == COMPILER) else {
+        bail!("the boot image has no {COMPILER}");
+    };
     // SAFETY: the caller vouches for the compiler's code (see above).
-    let compiler_component = unsafe { Component::deserialize(compiler.engine, compiler.code)? };
+    let compiler = unsafe { Component::deserialize(&engines.optimized, compiler_file.data)? };
     log!(
         platform,
-        "wasm: loaded the compiler component ({} KiB of {} code) in {} ms",
-        compiler.code.len() >> 10,
-        compiler.kind,
+        "wasm: loaded the compiler component ({} KiB of native aarch64 code) in {} ms",
+        compiler_file.data.len() >> 10,
         (platform.now_ns() - start) / 1_000_000
     );
 
@@ -355,17 +370,12 @@ pub unsafe fn boot(
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
     let modules = shared::Modules::new(all_files);
     // SAFETY: the caller vouches for the boot image (see above).
-    let precompiled =
-        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
-    let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
-    let code = options.code;
-    let compiler_engine = compiler.engine.clone();
+    let precompiled = unsafe { precompiled::Precompiled::load(&engines, platform, all_files, &modules) };
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
     Ok(async move {
         let compiler = compiler::Compiler::start(
             engines,
-            code,
-            &compiler_engine,
-            compiler_component,
+            compiler,
             platform,
             scheduler.clone(),
             compiler::FromImage {
@@ -402,8 +412,13 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
+    /// Its optional imports, and why each was not there as it started, if it
+    /// was not.
+    optional: Vec<(String, Option<Missing>)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
+    /// Where the lines it prints go, if not to the console.
+    output: Option<Arc<output::Output>>,
 }
 
 /// The most `wait-for` calls one instance can have in progress at once.
@@ -423,7 +438,9 @@ impl Guest {
             scheduler: scheduler.clone(),
             timers: Arc::default(),
             stop: Arc::default(),
+            optional: Vec::new(),
             launcher: None,
+            output: None,
         }
     }
 
@@ -446,7 +463,10 @@ impl Guest {
 
 impl console::squire::console::console::Host for Guest {
     fn print(&mut self, line: String) {
-        self.platform.guest_line(&self.name, &line);
+        match &self.output {
+            Some(output) => output.print(line),
+            None => self.platform.guest_line(&self.name, &line),
+        }
     }
 }
 
@@ -461,6 +481,31 @@ impl capabilities::squire::clock::timer::Host for Guest {}
 impl capabilities::squire::clock::wall_clock::Host for Guest {
     fn now(&mut self) -> Result<u64> {
         Ok(self.platform.unix_time())
+    }
+}
+
+impl capabilities::squire::clock::set_clock::Host for Guest {
+    fn set(&mut self, ns: u64) -> Result<()> {
+        self.platform.set_unix_time(ns);
+        Ok(())
+    }
+}
+
+impl capabilities::squire::power::power::Host for Guest {
+    fn off(&mut self) -> Result<Result<(), String>> {
+        Ok(self.change_power(PowerChange::Off))
+    }
+
+    fn restart(&mut self) -> Result<Result<(), String>> {
+        Ok(self.change_power(PowerChange::Restart))
+    }
+}
+
+impl Guest {
+    fn change_power(&self, change: PowerChange) -> Result<(), String> {
+        self.platform
+            .change_power(&self.name, change)
+            .map_err(String::from)
     }
 }
 
@@ -493,14 +538,16 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
 /// implementation of it in `linker`. An error if the kernel does not provide
 /// it, or only with a device.
 fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
-    use capabilities::squire::{clock, launch};
+    use capabilities::squire::{clock, launch, power};
     let linker = &mut linker.instance(name)?;
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         CLOCK => clock::clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        SET_CLOCK => clock::set_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
@@ -509,24 +556,56 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
     }
 }
 
-/// Link the import `name` to `device`, which is in `slot` of the guest's, in
-/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
-/// device provides.
+/// Why an optional import is not there, as `wit/link.wit` has it.
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower)]
+#[component(variant)]
+enum Missing {
+    #[component(name = "no-provider")]
+    NoProvider,
+    #[component(name = "unsupported")]
+    Unsupported(String),
+    #[component(name = "failed")]
+    Failed(String),
+}
+
+impl Guest {
+    /// Why its import `name` is not there, if it is not.
+    fn missing(&self, name: &str) -> Option<&Missing> {
+        let import = self.optional.iter().find(|(import, _)| *import == name);
+        import.and_then(|(_, missing)| missing.as_ref())
+    }
+}
+
+/// Link [`LINK`] in `linker`.
+fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
+    type Store<'a> = wasmtime::StoreContextMut<'a, Guest>;
+    let mut link = linker.instance(LINK)?;
+    link.func_wrap("is-available", |store: Store<'_>, (name,): (String,)| {
+        Ok((store.data().missing(&name).is_none(),))
+    })?;
+    link.func_wrap(
+        "why-missing",
+        |store: Store<'_>, (name,): (String,)| match store.data().missing(&name) {
+            Some(why) => Ok((why.clone(),)),
+            None => bail!("{name} is not missing"),
+        },
+    )
+}
+
+/// Link the import `name`, of `interface`, to the device in `slot` of the
+/// guest's, in `linker`: `squire:hw/device` or `squire:virtio/device`.
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
-    device: &devices::Device,
+    interface: &str,
     slot: devices::Slot,
 ) -> Result<()> {
     use capabilities::named_imports::squire::{hw, virtio};
     let linker = &mut linker.instance(name)?;
-    match device.kind {
-        devices::Kind::Registers { .. } => {
-            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
-        devices::Kind::Virtio { .. } => {
-            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
+    match interface {
+        DEVICE => hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        VIRTIO_DEVICE => virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 
@@ -725,7 +804,7 @@ mod tests {
         use wasmtime::{Engine, Instance, Module, Store};
 
         let budget = Budget::new(1 << 30);
-        let engine = Engine::new(&squire_engine::config()).unwrap();
+        let engine = Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         // Keeps 64 KiB arrays alive until allocating traps.
         let module = Module::new(
             &engine,

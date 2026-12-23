@@ -15,7 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # Not RUSTFLAGS, which would replace the flags in .cargo/config.toml.
+  CARGO_BUILD_WARNINGS: deny
   RUSTDOCFLAGS: -D warnings
 
 jobs:
@@ -34,6 +35,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - name: clippy (kernel, aarch64)
         working-directory: kernel
         run: cargo clippy --all-features -- -D warnings
@@ -41,38 +45,96 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy-wasm -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
+  # The tests of the host tools and of the apps' crates, split over a few
+  # runners: each builds all of them and runs its share. Master's ruleset
+  # requires each part by its name.
   test:
-    name: unit tests
+    name: unit tests (${{ matrix.part }} of 3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The parts build the same, so they share a cache: the first saves
+          # it.
+          save-if: ${{ github.ref == 'refs/heads/master' && matrix.part == 1 }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master' && matrix.part == 1
+        run: tools/prune-target.sh mark
+      # cargo-nextest runs every crate's tests at once, rather than one
+      # test binary after another: the language's and the store's slowest
+      # tests take most of a minute each, and ran one after the other. It
+      # also splits them into parts.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Install mtools and dosfstools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools
+      - name: Install SQLite for the tests
+        # Its answers change from version to version.
+        run: python3 -m pip install --user --break-system-packages apsw==3.55.0.0
+      - name: Keep the tests' disks in memory
+        # They write thousands of disk images to this folder for the tools
+        # that check them, and mostly waited for the runner's disk.
+        run: |
+          mkdir -p target/tmp
+          sudo mount -t tmpfs -o size=8g,mode=1777 tmpfs target/tmp
+      - name: host tools and apps
+        # The tests of disks and file systems check them with e2fsprogs and
+        # fdisk (on the runner), mtools and dosfstools, and those of
+        # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
+        # with Linux, through sudo.
+        env:
+          SQUIRE_REQUIRE_JUDGES: 1
+        run: >
+          cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
+          --partition slice:${{ matrix.part }}/3
+      - name: doc tests
+        # nextest does not run them.
+        if: matrix.part == 1
+        run: cargo test --doc --workspace --exclude squire-kernel
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master' && matrix.part == 1
+        run: |
+          sudo umount target/tmp
+          tools/prune-target.sh prune
+
+  test-squire:
+    name: unit tests (kernel and Squire code)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - name: kernel library
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
-      # cargo-nextest runs every crate's tests at once, rather than one
-      # test binary after another: the language's and the store's slowest
-      # tests take minutes each, and ran one after the other.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: host tools and apps
-        # The store's tests check its disks with e2fsprogs (on the runner).
-        env:
-          SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter
-      - name: doc tests
-        # nextest does not run them.
-        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter
+      - name: Squire code
+        # Its `test` blocks, each interpreted and compiled.
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
   miri:
     name: unit tests under Miri
@@ -110,10 +172,13 @@ jobs:
     name: web REPL
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -133,11 +198,14 @@ jobs:
       # For .github/workflows/deploy-web.yml.
       - name: Upload the site
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: web-repl
           path: web/public
           if-no-files-found: error
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
   qemu:
     name: boot in QEMU (${{ matrix.profile }})
@@ -151,7 +219,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          sudo apt-get install -y --no-install-recommends qemu-system-arm mtools
           qemu-system-aarch64 --version
       - uses: Swatinem/rust-cache@v2
         with:
@@ -161,11 +229,14 @@ jobs:
           # push master's out of the repository's 10 GB.
           key: ${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       # StarlingMonkey's componentizer, for the TypeScript apps: built from
       # source (starlingmonkey-ng has no releases yet), once per pinned
       # commit, which is in the script.
       - name: Cache StarlingMonkey
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             target/starling/bin
@@ -180,10 +251,10 @@ jobs:
       # minute or more of the boot image's build). Both profiles build the
       # same boot image; only the release job on master saves it. Keyed by
       # Cargo.lock too: mkimage's key names Wasmtime's version, which stays
-      # the same across the fork's tags (squire-51.0.1-2, -3), whose code
+      # the same across the fork's tags (squire-52.0.1, -2), whose code
       # can differ.
       - name: Restore precompiled code
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: |
             target/squire/*.cwasm
@@ -197,9 +268,30 @@ jobs:
           # Linux mounts the disk after the first boot too (sudo works here).
           SQUIRE_TEST_MOUNT: 1
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
+      # The same kernel and boot image on a Raspberry Pi 4. The release
+      # kernel is enough: what differs from the `virt` machine is small.
+      - name: Cache the Raspberry Pi 4 emulator
+        if: matrix.profile == 'release'
+        id: pi-qemu
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/pi/qemu-system-aarch64
+            target/pi/installed
+          key: pi-qemu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/install-pi-qemu.sh') }}
+      - name: Install what building the emulator needs
+        if: matrix.profile == 'release' && steps.pi-qemu.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends ninja-build python3-venv pkg-config \
+            flex bison libglib2.0-dev libpixman-1-dev libfdt-dev
+      - name: Boot test (Raspberry Pi 4)
+        if: matrix.profile == 'release'
+        env:
+          SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log.pi
+        run: tools/pi-test.sh
       - name: Save precompiled code
         if: matrix.profile == 'release' && github.ref == 'refs/heads/master'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: |
             target/squire/*.cwasm
@@ -214,4 +306,11 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/serial.log.second
+            ${{ runner.temp }}/serial.log.pi
+            ${{ runner.temp }}/serial.log.demos
+            ${{ runner.temp }}/serial.log.tests
+            ${{ runner.temp }}/serial.log.bare
           if-no-files-found: ignore
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune

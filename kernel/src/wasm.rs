@@ -1,38 +1,32 @@
-//! The WebAssembly runtime: Wasmtime, running native code (and Pulley
-//! bytecode, to compare with).
+//! The WebAssembly runtime: Wasmtime, running native code.
 //!
 //! Little is compiled on a host: the compiler itself, and init and the
-//! services that every boot starts, such as the block driver, the store
-//! and the shell (`squire_runtime::precompiled`). At boot the kernel loads the
+//! services that every boot starts, such as the block driver, the store and
+//! the shell (`squire_runtime::precompiled`). At boot the kernel loads the
 //! compiler component, which the boot image carries already compiled to
-//! native aarch64 code (and to Pulley, to compare with: `compiler=pulley`
-//! on the command line), and starts init, which compiles, links and runs
-//! everything else as its composition graph says, compiled on the device. That is the `squire-runtime` crate
-//! (`crates/runtime`), which `squire-mkimage run` shares; this module gives
+//! native aarch64 code, and starts init, which compiles, links and runs
+//! everything else as its composition graph says, compiled on the device.
+//! That is the `squire-runtime` crate (`crates/runtime`); this module gives
 //! Wasmtime what it needs from the kernel, and the runtime and the
 //! scheduler (`squire-sched`) their console and clock.
 //!
 //! There is an engine per tier of code (`squire_engine::Tier`): baseline
-//! code from Winch, which components run first; optimized code from
+//! code from Winch, which components run first, and optimized code from
 //! Cranelift, which the compiler component itself is and which components
-//! run once the compiler has recompiled them in the background; and Pulley
-//! bytecode (`code=pulley`, and `compiler=pulley`). Which tiers components
-//! get is `code=` on the command line (`squire_runtime::Code`), tiered by
-//! default.
+//! run once the compiler has recompiled them in the background.
 //!
 //! Native code needs memory it can execute: Wasmtime copies code into the
 //! heap, and [`CodeMemory`] has the MMU make those pages read-only and
 //! executable, and plain data again when Wasmtime is done with them.
 //!
-//! Traps: Cranelift's code (with signals-based traps off) and Pulley check
-//! for them and call into Wasmtime to raise them. Winch's code faults
-//! instead (an undefined instruction where the trap is), and Wasmtime
-//! expects a signal handler to hand it such faults: [`redirect_fault`] does
-//! that from the exception handler.
+//! Traps: native code raises them by faulting (an undefined instruction
+//! where the trap is, or a read through null, whose page `mmu` leaves
+//! unmapped), and Wasmtime expects a signal handler to hand it such faults:
+//! [`redirect_fault`] does that from the exception handler.
 
 use crate::exceptions::TrapFrame;
+use crate::gc_heap::Memories;
 use crate::{arch, mmu, timer};
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -44,26 +38,19 @@ use squire_engine::{DEVICE_TARGET, Tier};
 use squire_kernel::bootimage::BootImage;
 use squire_kernel::console::Untrusted;
 use squire_kernel::paging::PAGE_SIZE;
-use squire_runtime::{
-    Code, CompilerCode, Engines, File, NATIVE_COMPILER, Options, PULLEY_COMPILER, Platform,
-};
+use squire_runtime::{Engines, File, Platform, PowerChange};
 use squire_sched::{Clock, Handle};
-use wasmtime::{CustomCodeMemory, Engine, Result, bail, format_err};
+use wasmtime::{CustomCodeMemory, Engine, Result, format_err};
 
 /// The engines, one per tier of code. The timer interrupt bumps their
 /// epochs.
-static ENGINES: Once<[Engine; 3]> = Once::new();
-
-/// Where each engine is in [`ENGINES`].
-const PULLEY: usize = 0;
-const BASELINE: usize = 1;
-const OPTIMIZED: usize = 2;
+static ENGINES: Once<Engines> = Once::new();
 
 // Wasmtime's platform interface for `no_std` embedders (declared in
 // wasmtime's `runtime/vm/sys/custom/capi.rs`; the C header is
-// `wasmtime-platform.h`). Without virtual memory it needs thread-local
-// storage (slot 0 for the runtime and slot 1 for component-model async
-// state), and for signals-based traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
+// `wasmtime-platform.h`). It needs thread-local storage (slot 0 for the
+// runtime and slot 1 for component-model async state), and for signals-based
+// traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
 // never from an interrupt handler, so plain globals will do. (Tasks switch
 // only where Wasmtime suspends a fiber, and Wasmtime saves and restores
 // both slots there.)
@@ -87,7 +74,7 @@ type TrapHandler = extern "C" fn(pc: usize, fp: usize, has_faulting_addr: bool, 
 static TRAP_HANDLER: Once<TrapHandler> = Once::new();
 
 /// Wasmtime gives the kernel its trap handler, once an engine with
-/// signals-based traps (the baseline one) is created.
+/// signals-based traps (those for native code) is created.
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_init_traps(handler: TrapHandler) -> i32 {
     TRAP_HANDLER.call_once(|| handler);
@@ -125,9 +112,8 @@ impl CustomCodeMemory for CodeMemory {
 pub fn init() {
     let engine = |tier: Tier| {
         let config = tier.config(Some(DEVICE_TARGET)).map(|mut config| {
-            if tier != Tier::Pulley {
-                config.with_custom_code_memory(Some(Arc::new(CodeMemory)));
-            }
+            config.with_custom_code_memory(Some(Arc::new(CodeMemory)));
+            config.with_host_memory(Arc::new(Memories));
             config
         });
         match config.and_then(|c| Engine::new(&c)) {
@@ -138,15 +124,19 @@ pub fn init() {
             ),
         }
     };
-    ENGINES.call_once(|| [Tier::Pulley, Tier::Baseline, Tier::Optimized].map(engine));
-    println!("wasm: Wasmtime engines ready: Pulley, and {DEVICE_TARGET} from Winch and from Cranelift");
+    ENGINES.call_once(|| Engines {
+        baseline: engine(Tier::Baseline),
+        optimized: engine(Tier::Optimized),
+    });
+    println!("wasm: Wasmtime engines ready: {DEVICE_TARGET} from Winch and from Cranelift");
 }
 
 /// Called from the timer interrupt: advance the epochs, so running guests
 /// reach their deadlines. Only touches atomic counters.
 pub fn tick() {
-    for engine in ENGINES.get().into_iter().flatten() {
-        engine.increment_epoch();
+    if let Some(engines) = ENGINES.get() {
+        engines.baseline.increment_epoch();
+        engines.optimized.increment_epoch();
     }
 }
 
@@ -162,7 +152,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel (`frame`): an undefined instruction, or a data abort at
 /// `fault_address` if there is one. If it was in native code that
 /// Wasmtime loaded, have the exception return to Wasmtime's trap handler
-/// rather than to the faulting instruction, and return true: Winch's code
+/// rather than to the faulting instruction, and return true: native code
 /// raises traps this way (signals-based traps).
 ///
 /// The handler cannot run in the exception handler: it does not return,
@@ -170,7 +160,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel normally does (on SP_EL0, with the interrupt masks it had). So
 /// the exception returns to [`wasm_fault`], with the fault in its
 /// arguments, on a stack of its own: below the faulting code's stack
-/// pointer could be Winch's frames, which Wasmtime reads to find where the
+/// pointer could be the code's frames, which Wasmtime reads to find where the
 /// trap happened.
 pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool {
     if TRAP_HANDLER.get().is_none() {
@@ -206,7 +196,11 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
 /// returns if it was not (a bug in the compiler or in Wasmtime).
 extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting_addr: usize) -> ! {
     let handler = TRAP_HANDLER.get().expect("only redirected with a handler");
-    handler(pc, fp, has_faulting_addr, faulting_addr);
+    // Wasmtime looks for the address in the store's linear memories, and
+    // panics if it is in none. It does not know of GC heaps, so it is not
+    // told of an address there: then the trap at `pc` is all that it reports.
+    let known_to_wasmtime = has_faulting_addr && faulting_addr < mmu::UPPER;
+    handler(pc, fp, known_to_wasmtime, faulting_addr);
     match has_faulting_addr {
         true => {
             panic!("WebAssembly code at {pc:#x} accessed {faulting_addr:#x}, and Wasmtime has no trap there")
@@ -255,7 +249,24 @@ impl Platform for Kernel {
     }
 
     fn unix_time(&self) -> u64 {
-        crate::rtc::unix_time()
+        crate::rtc::unix_time(self.now_ns())
+    }
+
+    fn set_unix_time(&self, ns: u64) {
+        crate::rtc::set(ns, self.now_ns());
+    }
+
+    fn change_power(&self, asker: &str, change: PowerChange) -> Result<(), &'static str> {
+        if !crate::power::available() {
+            return Err("the kernel cannot power this machine off or restart it");
+        }
+        crate::power::request(change);
+        println!(
+            "{}: {} once compiled code is saved",
+            Untrusted(asker),
+            change.doing()
+        );
+        Ok(())
     }
 
     fn devices(&self) -> &'static [&'static squire_runtime::devices::Device] {
@@ -264,26 +275,15 @@ impl Platform for Kernel {
 }
 
 /// The task that compiles init from the boot image and runs it, with `args`
-/// after its name, on `scheduler`. The compiler is the native one, or the
-/// Pulley one if `compiler` says `pulley`; components are compiled as
-/// `code` says (`squire_runtime::Code`: tiered unless it says `optimized`
-/// or `pulley`). Whatever fails or traps after that is reported on the
-/// console; only a broken boot image, compiler or init is an error.
+/// after its name, on `scheduler`. Whatever fails or traps after that is
+/// reported on the console; only a broken boot image, compiler or init is
+/// an error.
 pub fn boot(
     image: BootImage<'_>,
-    compiler: Option<&str>,
-    code: Option<&str>,
     args: &[&str],
     scheduler: Handle,
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let engines = ENGINES.get().expect("wasm::init not called");
-    let code = match code {
-        None => Code::Tiered,
-        Some(name) => match Code::parse(name) {
-            Some(code) => code,
-            None => bail!("code={name}: components are tiered, optimized or pulley code"),
-        },
-    };
     let files = image
         .files()
         .map(|file| {
@@ -294,29 +294,9 @@ pub fn boot(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(wasmtime::Error::msg)?;
-    let (path, kind, compiler_engine) = match compiler {
-        None | Some("native") => (NATIVE_COMPILER, "native aarch64", &engines[OPTIMIZED]),
-        Some("pulley") => (PULLEY_COMPILER, "Pulley", &engines[PULLEY]),
-        Some(other) => bail!("compiler={other}: the compiler is native or pulley"),
-    };
-    let Some(compiler_file) = files.iter().find(|f| f.name == path) else {
-        bail!("the boot image has no {path}");
-    };
-    let compiler = CompilerCode {
-        kind,
-        code: compiler_file.data,
-        engine: compiler_engine,
-    };
-    let options = Options { args, code };
-    let engines = Engines {
-        pulley: engines[PULLEY].clone(),
-        baseline: engines[BASELINE].clone(),
-        optimized: engines[OPTIMIZED].clone(),
-        target: DEVICE_TARGET.to_string(),
-    };
     // SAFETY: the boot image is as trusted as the kernel itself, and its
-    // compilers and precompiled components were precompiled by
+    // compiler and precompiled components were precompiled by
     // `tools/mkimage` with the same Wasmtime version and configurations as
     // these engines.
-    unsafe { squire_runtime::boot(engines, compiler, &Kernel, scheduler, &files, &options) }
+    unsafe { squire_runtime::boot(engines.clone(), &Kernel, scheduler, &files, args) }
 }

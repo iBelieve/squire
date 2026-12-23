@@ -1,0 +1,283 @@
+use @/checksum/{crc32c, file_seed}
+
+/// What a file is.
+pub enum Kind {
+    File,
+    Folder,
+    /// A symbolic link: `Volume.link_target` says where to.
+    Link,
+    /// A device, pipe or socket, which means nothing outside the system
+    /// that made it.
+    Special,
+}
+
+/// A file, folder or link, by whatever names folders give it.
+pub record Inode {
+    number: Int,
+    kind: Kind,
+    /// Who may do what: the nine bits `ls -l` shows, and setuid, setgid and
+    /// sticky above them.
+    mode: Int,
+    owner: Int,
+    group: Int,
+    /// How many folder entries lead to it.
+    links: Int,
+    size: Int,
+    /// When its contents last changed, in seconds since 1970.
+    modified: Int,
+    /// Where its contents are: the root of its extents (extents.sq), or a
+    /// short link's target.
+    map: Bytes,
+    /// Whether `map` is that root.
+    has_extents: Bool,
+    /// Its extended attributes: those that fit in the inode, and the block
+    /// with the others, or 0.
+    attributes: Bytes,
+    attribute_block: Int,
+    /// What the checksums of its blocks go on from, on a disk that has them
+    /// (checksum.sq).
+    seed: U32,
+} where number > 0 && size >= 0 && attribute_block >= 0
+
+pub fn Inode.is_folder(self) -> Bool {
+    self.kind == .Folder
+}
+
+/// Whether it has contents that are found in another way than by extents, as
+/// files of ext2 and ext3 have.
+pub fn Inode.is_old(self) -> Bool {
+    !self.has_extents && (self.kind == .File || self.kind == .Folder || self.size >= self.map.len())
+}
+
+/// The part of an inode on the disk that all of them have: the fields this
+/// uses.
+pub record Base le {
+    mode: U16 at 0x0
+    owner_low: U16 at 0x2
+    size_low: U32 at 0x4
+    /// Seconds since 1970, of which Times has two more bits.
+    accessed: S32 at 0x8
+    changed: S32 at 0xc
+    modified: S32 at 0x10
+    group_low: U16 at 0x18
+    links: U16 at 0x1a
+    /// How many sectors of the disk it has.
+    sectors_low: U32 at 0x1c
+    flags: U32 at 0x20
+    map: Bytes at 0x28..0x64
+    attribute_block_low: U32 at 0x68
+    size_high: U32 at 0x6c
+    sectors_high: U16 at 0x74
+    attribute_block_high: U16 at 0x76
+    owner_high: U16 at 0x78
+    group_high: U16 at 0x7a
+}
+
+/// The size of that part.
+pub let BASE = 128
+
+/// Fields that follow it in an inode that says it has them: the times' bits
+/// that do not fit in Base, and when it was made.
+pub record Times le {
+    changed: U32 at 0x84
+    modified: U32 at 0x88
+    accessed: U32 at 0x8c
+    made_low: S32 at 0x90
+    made: U32 at 0x94
+}
+
+/// How many bytes of fields a new inode has after its base: those above and
+/// the few after them that the disk layout has.
+let EXTRA = 32
+
+/// The most blocks a file can have: extents count them in 32 bits.
+let MAX_BLOCKS = 1 << 32
+
+let HAS_EXTENTS = u32(0x80000)
+
+/// Flags of a file nobody may change, or only add to; of a folder with an
+/// index; and of one whose sectors are counted in blocks.
+let FIXED = u32(0x10 | 0x20)
+pub let INDEXED = u32(0x1000)
+pub let IN_BLOCKS = u32(0x40000)
+
+/// What `mode` starts with, for each kind.
+let FILE = 0x8000
+let FOLDER = 0x4000
+
+/// Where the low and the high half of an inode's checksum are, and what
+/// tells it from others that had its number.
+let SUM_LOW = 0x7c
+let SUM_HIGH = 0x82
+let GENERATION = 0x64
+
+/// What the checksums of the inode that `raw` holds, and of its blocks, go
+/// on from.
+fn seed_of(seed: U32, number: Int, raw: Bytes) -> U32 {
+    file_seed(seed, number, generation: raw.u32_le(GENERATION))
+}
+
+/// `raw`, inode `number`, with its checksum, on a file system whose checksums
+/// go on from `seed`.
+pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes {
+    // An inode has the high half only if its fields go that far.
+    let has_high = raw.len() > BASE && BASE + int(raw.u16_le(BASE)) >= SUM_HIGH + 2
+    raw.set_le(SUM_LOW, u16(0))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(0))
+    }
+    let sum = crc32c(seed_of(seed, number, raw), raw)
+    raw.set_le(SUM_LOW, u16(sum & 0xffff))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(sum >> 16))
+    }
+    raw
+}
+
+/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
+/// and, if it has them, checksums that go on from `seed`. Only one that is
+/// `nameless` can have no links.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None, nameless: Bool = false) -> Result<Inode, Str> {
+    let base = Base.from_bytes(raw, 0)?
+    let mode = int(base.mode)
+    if base.links == 0 && !nameless || mode == 0 {
+        return Err("the file system is damaged: inode {number} is used, but is free")
+    }
+    let size = u64(base.size_low) | u64(base.size_high) << 32
+    // Inodes larger than the base say how much of the rest is fields.
+    let fields = if raw.len() > BASE { BASE + int(raw.u16_le(BASE)) } else { BASE }
+    if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
+        return Err("the file system is damaged: inode {number} makes no sense")
+    }
+    // One that says it has no fields was made before there were any: its
+    // attributes, too, only start after those it will get (`stamp`).
+    let attributes = if fields == BASE { min(BASE + EXTRA, raw.len()) } else { fields }
+    // Two bits of the extra field at 0x88 carry the seconds past 2038.
+    let later = if fields >= 0x8c { int(raw.u32_le(0x88) & 3) << 32 } else { 0 }
+    Ok(Inode {
+        number: number,
+        kind: match mode >> 12 {
+            0x8 => .File,
+            0x4 => .Folder,
+            0xa => .Link,
+            _ => .Special,
+        },
+        mode: mode & 0xfff,
+        owner: int(base.owner_low) | int(base.owner_high) << 16,
+        group: int(base.group_low) | int(base.group_high) << 16,
+        links: int(base.links),
+        size: int(size),
+        modified: int(base.modified) + later,
+        map: base.map,
+        has_extents: base.flags & HAS_EXTENTS != 0,
+        attributes: raw[attributes..raw.len()],
+        attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
+        seed: match seed {
+            Some(start) => seed_of(start, number, raw),
+            None => 0,
+        },
+    })
+}
+
+/// The bytes of a new, empty file or folder, `size` of them, made at `now`,
+/// with the extents `map`.
+pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
+    requires size >= BASE && map.len() == 60
+    ensures Ok(raw) => raw.len() == size
+{
+    var raw = bytes(size)
+    Base {
+        mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
+        // A folder has an entry for itself too.
+        links: if folder { 2 } else { 1 },
+        accessed: low_time(clamped(seconds: now, size)),
+        flags: HAS_EXTENTS,
+        map: map,
+        ..Base.from_bytes(raw, 0)?
+    }.write_to(raw, 0)
+    if size >= BASE + EXTRA {
+        raw.set_le(BASE, u16(EXTRA))
+        let time = clamped(seconds: now, size)
+        let high = high_time(time)
+        let made = Times { changed: high, modified: high, accessed: high, made_low: low_time(time), made: high }
+        made.write_to(raw, 0)
+    }
+    stamp(raw, now, true)
+}
+
+/// `raw`, an inode, changed at `now`: its contents too, or only what else is
+/// known of it.
+pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str>
+    requires raw.len() >= BASE
+    ensures Ok(new) => new.len() == old(raw.len())
+{
+    if raw.len() >= BASE + EXTRA && raw.u16_le(BASE) == 0 {
+        raw.set_bytes(BASE, bytes(EXTRA))
+        raw.set_le(BASE, u16(EXTRA))
+    }
+    let has_times = raw.len() > BASE && BASE + int(raw.u16_le(BASE)) >= Times.size()
+    let time = clamped(seconds: now, size: if has_times { raw.len() } else { BASE })
+    let base = Base.from_bytes(raw, 0)?
+    let modified = if contents { low_time(time) } else { base.modified }
+    Base { changed: low_time(time), modified: modified, ..base }.write_to(raw, 0)
+    if has_times {
+        let times = Times.from_bytes(raw, 0)?
+        let high = if contents { high_time(time) } else { times.modified }
+        Times { changed: high_time(time), modified: high, ..times }.write_to(raw, 0)
+    }
+    Ok(raw)
+}
+
+/// The time nearest to `seconds` that an inode of `size` bytes can have: 32
+/// bits, and two more in Times, if it has room for them.
+fn clamped(seconds: Int, size: Int) -> Int {
+    let end = if size > BASE { (1 << 34) - (1 << 31) } else { 1 << 31 }
+    max(-(1 << 31), min(seconds, end - 1))
+}
+
+/// The 32 bits of a time that are in Base, and the two after them, which
+/// are in Times.
+fn low_time(seconds: Int) -> S32 {
+    u32(seconds & 0xffff_ffff).signed()
+}
+
+fn high_time(seconds: Int) -> U32 {
+    u32((seconds - int(low_time(seconds))) >> 32 & 3)
+}
+
+/// Fail unless the file with these fields may change, and in ways this
+/// knows.
+pub fn Base.check_changeable(self) -> Result<Nil, Str> {
+    if self.flags & FIXED != 0 {
+        return Err("the file is marked as one that does not change")
+    }
+    if self.flags & IN_BLOCKS != 0 {
+        return Err("the file is too large to change")
+    }
+    Ok(nil)
+}
+
+test "times go on after 2038, and before 1970" {
+    let raw = new_inode(false, mode: 0x1a4, now: 5_000_000_000, size: 256, bytes(60))?
+    let file = Inode.parse(12, raw, 4096)?
+    assert_eq(file.modified, 5_000_000_000)
+    assert_eq(file.kind, .File)
+    assert_eq(file.mode, 0x1a4)
+    let older = Inode.parse(12, stamp(bytes(raw), -5, true)?, 4096)?
+    assert_eq(older.modified, -5)
+    // One that is not about the contents.
+    assert_eq(Inode.parse(12, stamp(bytes(raw), 7, false)?, 4096)?.modified, 5_000_000_000)
+    // An inode with no room for more has 32 bits.
+    let small = new_inode(true, mode: 0, now: 1_000_000_000, size: 128, bytes(60))?
+    assert_eq(Inode.parse(2, small, 4096)?.modified, 1_000_000_000)
+    assert_eq(Inode.parse(2, stamp(bytes(small), 2_200_000_000, true)?, 4096)?.modified, 0x7fff_ffff)
+}
+
+test "an inode from before there were more fields gets them as it changes" {
+    var old = new_inode(false, mode: 0x1a4, now: 5, size: 256, bytes(60))?
+    old.set_bytes(BASE, bytes(128))
+    assert_eq(Inode.parse(12, old, 4096)?.attributes.len(), 256 - BASE - EXTRA)
+    let new = Inode.parse(12, stamp(old, 5_000_000_000, true)?, 4096)?
+    assert_eq(new.modified, 5_000_000_000)
+    assert_eq(new.attributes.len(), 256 - BASE - EXTRA)
+}

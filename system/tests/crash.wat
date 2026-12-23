@@ -1,11 +1,11 @@
 ;; A component that traps on purpose, in baseline (Winch) code: the test of
 ;; how the kernel handles a fault in Winch's code. Winch's code raises a
-;; trap by faulting (an undefined instruction where the trap is), unlike
-;; Cranelift's, which calls into Wasmtime: the kernel's exception handler
-;; has to hand the fault to Wasmtime (kernel/src/wasm.rs, redirect_fault),
-;; which turns it into the trap the instruction raised. tools/qemu-test.sh
-;; puts it in the boot image as system/tests/crash.wasm (tools/mkimage
-;; assembles `.wat` files) and system/tests/crash.graph runs it.
+;; trap by faulting (an undefined instruction where the trap is), and the
+;; kernel's exception handler has to hand the fault to Wasmtime
+;; (kernel/src/wasm.rs, redirect_fault), which turns it into the trap the
+;; instruction raised. tools/qemu-test.sh puts it in the boot image as
+;; system/tests/crash.wasm (tools/mkimage assembles `.wat` files) and
+;; system/tests/crash.sqd runs it.
 ;;
 ;; `run` prints what it is about to do, then traps, by how many arguments it
 ;; has after its name: none, `unreachable`; one, a load past the end of its

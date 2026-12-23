@@ -1,0 +1,6 @@
+schema squire:time/config/Config
+
+// The time servers that a machine without a clock of its own asks
+// (components/time). The NTP Pool's names, pool.ntp.org, are not for this: a
+// system that asks it by default needs names of its own from the pool.
+server "time.cloudflare.com"

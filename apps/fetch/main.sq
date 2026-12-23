@@ -1,0 +1,238 @@
+// fetch: get an `https` URL, or post to one, and print the response.
+//
+// A console app: all it can reach of the network is HTTP, which init's
+// graph links it to, and through it only the hosts it was granted. It never
+// sees an address, a connection or a key.
+//
+//     run fetch https://example.com/
+//     run fetch https://example.com/one https://example.com/two
+//     run fetch --stream https://example.com/events
+//     run fetch --post {} --header Content-Type:application/json https://example.com/
+use squire:net/Http
+use terminal/text_lines
+
+// The lines it prints, and how much of each.
+let MAX_LINES = 40
+let WIDTH = 120
+
+// The most of an unfinished line that `--stream` holds back.
+let MAX_REST = 16 * 1024
+
+// The most requests at once: the HTTP service takes 8 from an app.
+let AT_ONCE = 8
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let asked = read_args(args)?
+    if asked.requests.len() == 1 {
+        return await show(asked.requests[0], asked.stream, "")
+    }
+    var failed = 0
+    var at = 0
+    while at < asked.requests.len() {
+        let next = min(at + AT_ONCE, asked.requests.len())
+        // Each prints as it is ready.
+        let shown = await at_once(asked.requests[at..next].iter().map(fn(request) {
+            fn() { await show_or_say(request, asked.stream) }
+        }).to_list())
+        failed += shown.iter().filter(fn(ok) { !ok }).count()
+        at = next
+    }
+    if failed > 0 {
+        return Err("{failed} of {asked.requests.len()} requests failed")
+    }
+    Ok(nil)
+}
+
+/// `show` for one of several: print what went wrong, and return whether
+/// nothing did.
+fn show_or_say(request: Request, stream: Bool) -> Bool {
+    match await show(request, stream, "{request.url}: ") {
+        Ok(_) => true,
+        Err(why) => {
+            print("{request.url}: {why}")
+            false
+        }
+    }
+}
+
+/// Make `request`, and print the response, after `title`.
+fn show(request: Request, stream: Bool, title: Str) -> Result<Nil, Str> {
+    if stream {
+        return await show_stream(request, title)
+    }
+    let response = await Http.send(request)?
+    let cut = if response.truncated { ", cut short" } else { "" }
+    print("{title}{response.status} {response.reason} ({response.body.len()} bytes{cut})")
+    let lines = text_lines(response.body, WIDTH)
+    for line in lines.iter().take(MAX_LINES) {
+        print(line)
+    }
+    if lines.len() > MAX_LINES {
+        print("({lines.len() - MAX_LINES} more lines)")
+    }
+    Ok(nil)
+}
+
+/// Print the response to `request` while it comes.
+fn show_stream(request: Request, title: Str) -> Result<Nil, Str> {
+    let response = await Http.stream(request)?
+    let head = response.head
+    print("{title}{head.status} {head.reason}")
+    var parts = 0
+    var size = 0
+    // The start of a line whose end is still to come.
+    var rest = bytes(0)
+    for await part? in response.body {
+        parts += 1
+        size += part.len()
+        let text = rest + part
+        let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
+        show_text(text[0..end])
+        rest = text[end..text.len()]
+    }
+    show_text(rest)
+    print("({size} bytes in {parts} parts)")
+    Ok(nil)
+}
+
+fn show_text(text: Bytes) {
+    for line in text_lines(text, WIDTH) {
+        print(line)
+    }
+}
+
+/// Where the last whole line of `text` ends.
+fn lines_end(text: Bytes) -> Int {
+    var end = text.len()
+    while end > 0 && text[end - 1] != 10 {
+        end -= 1
+    }
+    end
+}
+
+test "a line is whole once its end came" {
+    for (text, end) in [("", 0), ("a", 0), ("a\n", 2), ("a\nbc", 2), ("a\n\nb", 3)] {
+        assert_eq(lines_end(bytes(text)), end)
+    }
+}
+
+/// What the words `args` ask for.
+record Asked {
+    /// One for each URL.
+    requests: List<Request>,
+    /// Whether to print the responses while they come.
+    stream: Bool,
+}
+
+fn read_args(args: List<Str>) -> Result<Asked, Str> {
+    let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL..."
+    var method = Method.Get
+    var body = bytes(0)
+    var headers: List<(Str, Str)> = []
+    var urls: List<Str> = []
+    var stream = false
+    var at = 1
+    while at < args.len() {
+        let word = args[at]
+        at += 1
+        if !word.starts_with("--") {
+            urls.push(word)
+            continue
+        }
+        if word == "--stream" {
+            stream = true
+            continue
+        }
+        let value = args.get(at).ok_or("{word} needs a value: {usage}")?
+        at += 1
+        match word {
+            "--post" => {
+                method = .Post
+                body = bytes(value)
+            }
+            "--header" => {
+                let colon = value.byte_find(":").ok_or("{value} is no header: {usage}")?
+                let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
+                headers.push((value.byte_slice(start: 0, end: colon), rest.trim()))
+            }
+            _ => return Err(usage)
+        }
+    }
+    if urls.len() == 0 {
+        return Err(usage)
+    }
+    let requests = urls.iter().map(fn(url) {
+        Request { method: method, url: url, headers: headers, body: body }
+    }).to_list()
+    Ok(Asked { requests: requests, stream: stream })
+}
+
+// A service that takes as many requests at once as the real one.
+fake Http {
+    var under_way = 0
+    var asked = 0
+
+    fn send(request: Request) -> Result<Response, Str> {
+        if under_way == 8 { return Err("too many") }
+        under_way += 1
+        asked += 1
+        await yield_now()
+        under_way -= 1
+        if request.url.starts_with("bad") { return Err("no answer") }
+        let body = if request.url.ends_with("/long") { bytes((0..50).iter().map(fn(i) { "line {i}" }).to_list().join("\n")) } else { request.body }
+        Ok(Response { status: u16(200), reason: "OK", headers: request.headers, body: body, truncated: false })
+    }
+
+    fn stream(request: Request) -> Result<Incoming, Str> {
+        await yield_now()
+        asked += 1
+        let step = if request.body.len() > 100 { 10_000 } else { 5 }
+        Ok(Incoming { head: Head { status: u16(200), reason: "OK", headers: [] }, body: Http.parts(bytes(request.body), step) })
+    }
+
+    /// `data`, `step` bytes at a time.
+    fn parts(own data: Bytes, step: Int) -> Stream<Bytes, Str> {
+        var at = 0
+        while at < data.len() {
+            await yield_now()
+            yield data[at..min(at + step, data.len())]
+            at += step
+        }
+    }
+}
+
+test "many URLs are asked for a few at a time" {
+    let urls = (0..20).iter().map(fn(i) { "https://{i}.test/" }).to_list()
+    assert_eq(await run(["fetch"] + urls), Ok(nil))
+    assert_eq(asked, 20)
+}
+
+test "one that fails does not stop the others" {
+    assert_eq(await run(["fetch", "bad 1", "https://a.test/", "bad 2"]), Err("2 of 3 requests failed"))
+    assert_eq(asked, 3)
+    assert_eq(await run(["fetch", "bad 1"]), Err("no answer"))
+}
+
+test "a long response is cut" {
+    assert_eq(await run(["fetch", "https://a.test/long"]), Ok(nil))
+}
+
+test "a response is printed while it comes" {
+    assert_eq(await run(["fetch", "--stream", "--post", "one\ntwo and three\n", "https://a.test/"]), Ok(nil))
+    // A line too long to wait for the end of.
+    assert_eq(await run(["fetch", "--stream", "--post", (0..5000).iter().map(fn(_) { "long" }).to_list().join(""), "https://a.test/"]), Ok(nil))
+    assert_eq(asked, 2)
+}
+
+test "its words say what to ask for" {
+    let read = read_args(["fetch", "--stream", "--post", "{{}}", "--header", "Accept: text/html", "https://a.test/"])?
+    assert(read.stream, "it should stream")
+    let request = read.requests[0]
+    assert_eq(request.method, .Post)
+    assert_eq(request.url, "https://a.test/")
+    assert_eq(request.headers, [("Accept", "text/html")])
+    assert_eq(request.body, bytes("{{}}"))
+    for bad in [["fetch"], ["fetch", "--post"], ["fetch", "--header", "none", "url"], ["fetch", "--what", "x", "url"]] {
+        assert(read_args(bad) is Err(_), "{bad} should be refused")
+    }
+}

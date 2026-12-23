@@ -1,0 +1,642 @@
+// Changing the trees of tables and indexes. A page that gets too full, or
+// too empty, shares its cells with the pages next to it, which can make
+// one more of them or one less: then the page above changes too. The root
+// always stays where it is.
+use @/btree/{Cell, Cursor, MAX_DEPTH, Page, read_cell, tree_page}
+use @/file/{File, Memory, damaged}
+use @/node/{Extent, size_of, size_of_all, varint_of}
+use @/pages/Pages
+use @/record/{Record, row_of}
+use @/value/{Collation, Value}
+
+/// How the entries of an index are in order.
+pub class Order {
+    collations: List<Collation>,
+    descending: List<Bool>,
+}
+
+impl Eq for Order {
+    fn eq(self, other: Order) -> Bool {
+        self.collations == other.collations && self.descending == other.descending
+    }
+}
+
+/// Less than 0 if the record in `cell` comes before one that starts with
+/// `key`, 0 if it starts with it too, or else more.
+pub fn Order.compare(self, cell: Cell, key: List<Value>) -> Result<Int, Str> {
+    let entry = Record.parse(cell, most: key.len())?
+    if entry.len() < key.len() {
+        return damaged("an index's entry has too few values")
+    }
+    for (i, value) in key.iter().enumerate() {
+        let order = entry.value(i)?.compare(value, self.collations[i])
+        if order != 0 {
+            return Ok(if self.descending[i] { -order } else { order })
+        }
+    }
+    Ok(0)
+}
+
+/// What to look for in a tree.
+pub enum Wanted {
+    Rowid(Int),
+    /// The first values of an index's entry.
+    Key(List<Value>),
+}
+
+/// A page, and which of its cells or children.
+record Place { number: Int, i: Int }
+
+/// Where something is in a tree, or would go: the pages from the root to
+/// it. Only good until the tree changes.
+pub class Found {
+    var path: List<Place>,
+    /// Whether it is there.
+    exact: Bool,
+}
+
+/// Whether both are of the same place, and something is there.
+pub fn Found.is_at(self, other: Found) -> Bool {
+    self.exact && other.exact && self.path == other.path
+}
+
+/// A tree, to change it. It is a table's if it has no order.
+pub class Tree<F: File> {
+    pages: Pages<F>,
+    root: Int,
+    order: Option<Order>,
+}
+
+pub fn Tree<F>.find(self, wanted: Wanted) -> Result<Found, Str> {
+    var path = []
+    var number = self.root
+    for _ in 0..MAX_DEPTH {
+        let page = tree_page(self.pages, number, self.order is None)?
+        let (i, exact) = self.search(page, wanted)?
+        path.push(Place { number, i })
+        // Above the leaves, a table's tree has only rowids.
+        if page.leaf || exact && !page.table {
+            return Ok(Found { path, exact })
+        }
+        number = page.child(i)?
+    }
+    damaged("the pages of a table or an index go in a circle")
+}
+
+/// The first cell of `page` that is `wanted` or after it, and whether it is.
+fn Tree<F>.search(self, page: Page, wanted: Wanted) -> Result<(Int, Bool), Str> {
+    match (wanted, self.order) {
+        (.Rowid(n), None) => {
+            let i = page.first_from(n)?
+            Ok((i, i < page.count && page.rowid(i)? == n))
+        }
+        (.Key(key), Some(order)) => {
+            var low = 0
+            var high = page.count
+            var exact = false
+            while low < high {
+                let middle = (low + high) / 2
+                let by = order.compare(read_cell(self.pages, page, middle)?, key)?
+                if by < 0 {
+                    low = middle + 1
+                } else {
+                    high = middle
+                    exact = by == 0
+                }
+            }
+            Ok((low, exact))
+        }
+        _ => damaged("a table's tree is taken for an index's, or the other way around"),
+    }
+}
+
+/// Put `cursor` after what is found.
+pub fn Tree<F>.go_after(self, cursor: Cursor<F>, wanted: Wanted) -> Result<Nil, Str> {
+    let found = self.find(wanted)?
+    cursor.go_after(found.path.iter().map(fn(place) { (place.number, place.i) }).to_list(), found.exact)
+}
+
+/// The cell that was found.
+pub fn Tree<F>.cell_at(self, found: Found) -> Result<Cell, Str> {
+    let place = found.path[found.path.len() - 1]
+    read_cell(self.pages, self.pages.page(place.number)?, place.i)
+}
+
+/// The greatest rowid there is, or None in an empty table.
+pub fn Tree<F>.greatest(self) -> Result<Option<Int>, Str> {
+    var number = self.root
+    for _ in 0..MAX_DEPTH {
+        let page = tree_page(self.pages, number, true)?
+        if page.leaf {
+            return Ok(if page.count == 0 { None } else { Some(page.rowid(page.count - 1)?) })
+        }
+        number = page.last
+    }
+    damaged("a table's pages go in a circle")
+}
+
+/// Put a row or an entry where `found` says it goes. The rowid does not
+/// matter for an index.
+pub fn Tree<F>.insert(self, found: Found, rowid: Int, payload: Bytes) -> Result<Nil, Str> {
+    let cell = self.new_cell(rowid, payload)?
+    let place = found.path[found.path.len() - 1]
+    let page = self.writable(place.number)?
+    if page.room() >= size_of(cell) {
+        page.insert_cell(place.i, cell)
+        return Ok(nil)
+    }
+    if self.is_end(found.path)? {
+        return self.append(found, page, cell)
+    }
+    var cells = page.all_cells(self.pages.usable)?
+    cells.insert(place.i, cell)
+    self.spread(found, cells, page.last)
+}
+
+/// Page `number`, packed, to change it.
+fn Tree<F>.writable(self, number: Int) -> Result<Page, Str> {
+    let page = self.pages.change(number)?
+    page.check(self.pages.usable)?
+    page.pack(self.pages.usable)?
+    Ok(page)
+}
+
+/// Whether `path` is to the end of a table that has more than one page.
+fn Tree<F>.is_end(self, path: List<Place>) -> Result<Bool, Str> {
+    if self.order is Some(_) || path.len() < 2 {
+        return Ok(false)
+    }
+    for place in path {
+        if place.i != self.pages.page(place.number)?.count {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Put `cell` at the end of a table, on a new page after `full`. Tables grow
+/// there most of the time, and so their pages stay full.
+fn Tree<F>.append(self, found: Found, full: Page, cell: Bytes) -> Result<Nil, Str> {
+    let next = self.pages.allocate()?
+    next.clear(table: true, leaf: true, self.pages.usable)
+    next.insert_cell(0, cell)
+    let divider = above(full.number, varint_of(full.rowid(full.count - 1)?))
+    let _ = found.path.pop()
+    let place = found.path[found.path.len() - 1]
+    let parent = self.writable(place.number)?
+    if parent.room() >= size_of(divider) {
+        parent.insert_cell(place.i, divider)
+        parent.set_child(i: parent.count, number: next.number)
+        return Ok(nil)
+    }
+    var cells = parent.all_cells(self.pages.usable)?
+    cells.push(divider)
+    self.spread(found, cells, next.number)
+}
+
+/// A cell above the leaves: the page before it, and the rest of it.
+fn above(child: Int, rest: Bytes) -> Bytes {
+    var cell = bytes(4)
+    cell.set_be(0, u32(child))
+    cell.push_bytes(rest)
+    cell
+}
+
+/// The cell of a leaf with `payload`. What does not fit in it goes to other
+/// pages.
+fn Tree<F>.new_cell(self, rowid: Int, payload: Bytes) -> Result<Bytes, Str> {
+    var cell = varint_of(payload.len())
+    if self.order is None {
+        cell.push_bytes(varint_of(rowid))
+    }
+    let extent = Extent.of(cell, at: 0, self.order is None, self.pages.usable)?
+    cell.push_bytes(payload[0..extent.here])
+    if extent.here < payload.len() {
+        var number = bytes(4)
+        number.set_be(0, u32(self.chain(payload, extent.here)?))
+        cell.push_bytes(number)
+    }
+    Ok(cell)
+}
+
+/// Put `payload` from byte `start` on on pages of its own, each with the
+/// number of the next. Gives the first.
+fn Tree<F>.chain(self, payload: Bytes, start: Int) -> Result<Int, Str> {
+    let most = self.pages.usable - 4
+    var page = self.pages.allocate()?
+    let first = page.number
+    var at = start
+    while true {
+        let end = min(at + most, payload.len())
+        page.raw.set_bytes(4, payload[at..end])
+        if end == payload.len() {
+            return Ok(first)
+        }
+        let next = self.pages.allocate()?
+        page.raw.set_be(0, u32(next.number))
+        page = next
+        at = end
+    }
+}
+
+/// Nothing uses the pages with the rest of the record of `cell` any more.
+/// The record starts at byte `at` of it.
+fn Tree<F>.release_chain(self, cell: Bytes, at: Int) -> Result<Nil, Str> {
+    let extent = Extent.of(cell, at, self.order is None, self.pages.usable)?
+    var left = extent.size - extent.here
+    if left == 0 {
+        return Ok(nil)
+    }
+    var number = int(cell.u32_be(extent.end))
+    while left > 0 {
+        let next = int(self.pages.read(number)?.u32_be(0))
+        self.pages.release(number)?
+        number = next
+        left -= self.pages.usable - 4
+    }
+    Ok(nil)
+}
+
+/// Remove what was found, which is there. `wanted` is what it was found by.
+pub fn Tree<F>.remove(self, found: Found, wanted: Wanted) -> Result<Nil, Str> {
+    let place = found.path[found.path.len() - 1]
+    let page = self.writable(place.number)?
+    let cell = page.cell(i: place.i, usable: self.pages.usable)?
+    if page.leaf {
+        self.release_chain(cell, at: 0)?
+        return self.take_out(found, page)
+    }
+    // The entry before it is in a leaf, and takes its place.
+    let path = self.path_before(found.path, page.child(place.i)?)?
+    let leaf = self.writable(path[path.len() - 1].number)?
+    if leaf.count == 0 {
+        return damaged("a page of an index is empty")
+    }
+    let before = leaf.cell(i: leaf.count - 1, usable: self.pages.usable)?
+    self.take_out(Found { path: list(path), exact: true }, leaf)?
+    // That may have moved it.
+    self.replace_cell(self.find(wanted)?, before)?
+    self.release_chain(cell, at: 4)
+}
+
+/// Where the last entry below `child` is, a page of an index that comes after
+/// `path`.
+fn Tree<F>.path_before(self, path: List<Place>, child: Int) -> Result<List<Place>, Str> {
+    var all = list(path)
+    var number = child
+    while true {
+        let below = tree_page(self.pages, number, false)?
+        all.push(Place { number, i: if below.leaf { below.count - 1 } else { below.count } })
+        if below.leaf {
+            return Ok(all)
+        }
+        if all.len() > MAX_DEPTH {
+            return damaged("an index's pages go in a circle")
+        }
+        number = below.last
+    }
+}
+
+/// Take the last cell of `found` out of its page, `page`, a leaf.
+fn Tree<F>.take_out(self, found: Found, page: Page) -> Result<Nil, Str> {
+    let i = found.path[found.path.len() - 1].i
+    page.remove_cell(i, usable: self.pages.usable)?
+    // SQLite takes a page for too empty from there on, too.
+    if found.path.len() == 1 || page.room() * 3 <= self.pages.usable * 2 {
+        return Ok(nil)
+    }
+    self.spread(found, page.all_cells(self.pages.usable)?, 0)
+}
+
+/// Put another row or entry where `found` is, one that belongs there too.
+pub fn Tree<F>.replace(self, found: Found, rowid: Int, payload: Bytes) -> Result<Nil, Str> {
+    let cell = self.new_cell(rowid, payload)?
+    let place = found.path[found.path.len() - 1]
+    let page = self.writable(place.number)?
+    let old = page.cell(i: place.i, usable: self.pages.usable)?
+    // A root can stop to be a leaf.
+    let start = if page.leaf { 0 } else { 4 }
+    let room = page.room() + size_of(old) - size_of(cell)
+    if page.leaf && room >= 0 && (found.path.len() == 1 || room * 3 <= self.pages.usable * 2) {
+        page.remove_cell(i: place.i, usable: self.pages.usable)?
+        page.insert_cell(place.i, cell)
+    } else {
+        self.replace_cell(found, cell)?
+    }
+    self.release_chain(old, at: start)
+}
+
+/// Put a row where that of `new` belongs, in place of the one of `old`.
+pub fn Tree<F>.put(self, old: Wanted, new: Wanted, rowid: Int, payload: Bytes) -> Result<Nil, Str> {
+    let place = self.find(old)?
+    if place.is_at(self.find(new)?) {
+        return self.replace(place, rowid, payload)
+    }
+    self.remove(place, old)?
+    self.insert(self.find(new)?, rowid, payload)
+}
+
+/// Put the leaf's cell `cell` in the place of the entry that was found.
+fn Tree<F>.replace_cell(self, found: Found, cell: Bytes) -> Result<Nil, Str> {
+    if !found.exact {
+        return damaged("an index is not in order")
+    }
+    let place = found.path[found.path.len() - 1]
+    let page = self.writable(place.number)?
+    var cells = page.all_cells(self.pages.usable)?
+    cells[place.i] = if page.leaf { bytes(cell) } else { above(page.child(place.i)?, cell) }
+    self.spread(found, cells, page.last)
+}
+
+/// Make `own_cells`, and the child `own_last` after them, what the last page
+/// of `found` has, though they may not fit.
+fn Tree<F>.spread(self, found: Found, own own_cells: List<Bytes>, own_last: Int) -> Result<Nil, Str> {
+    var cells = own_cells
+    var last = own_last
+    let usable = self.pages.usable
+    while true {
+        let level = found.path.len() - 1
+        let page = self.writable(found.path[level].number)?
+        let size = size_of_all(cells)
+        let fits = size <= page.space(usable)
+        if level == 0 && fits {
+            page.fill(cells, last: last, usable)
+            return if page.leaf || page.count > 0 { Ok(nil) } else { self.pull_up(page) }
+        }
+        if level > 0 && fits && (page.space(usable) - size) * 3 <= usable * 2 {
+            page.fill(cells, last: last, usable)
+            return Ok(nil)
+        }
+        if level == 0 {
+            // What the root had goes to a page below it.
+            let child = self.pages.allocate()?
+            child.clear(table: page.table, leaf: page.leaf, usable)
+            page.clear(table: page.table, leaf: false, usable)
+            page.set_child(i: 0, number: child.number)
+            found.path[0] = Place { number: page.number, i: 0 }
+            found.path.push(Place { number: child.number, i: 0 })
+            continue
+        }
+        let (above, after) = self.share(found.path[level - 1], page, cells, last)?
+        cells = list(above)
+        last = after
+        let _ = found.path.pop()
+    }
+}
+
+/// The root has only one child left: the root becomes that.
+fn Tree<F>.pull_up(self, root: Page) -> Result<Nil, Str> {
+    let usable = self.pages.usable
+    let child = tree_page(self.pages, root.last, root.table)?
+    let cells = child.all_cells(usable)?
+    // The first page has less room than others.
+    if size_of_all(cells) > usable - root.start() - (child.cells - child.start()) {
+        return Ok(nil)
+    }
+    let last = child.last
+    root.clear(table: child.table, leaf: child.leaf, usable)
+    root.fill(cells, last: last, usable)
+    self.pages.release(child.number)
+}
+
+/// Share `cells`, those of `page` with the child `last` after them, with up
+/// to two pages next to it. Gives what the page above has then: the one of
+/// `place`, which says where in it `page` is.
+fn Tree<F>.share(self, place: Place, page: Page, cells: List<Bytes>, last: Int) -> Result<(List<Bytes>, Int), Str> {
+    let usable = self.pages.usable
+    let parent = self.writable(place.number)?
+    let from = max(0, min(place.i - 1, parent.count - 2))
+    let to = min(parent.count, from + 2)
+
+    var all: List<Bytes> = []
+    var numbers = []
+    var after = 0
+    for c in from..to + 1 {
+        let number = parent.child(c)?
+        let other = tree_page(self.pages, number, page.table)?
+        if other.leaf != page.leaf || numbers.contains(number) {
+            return damaged("the leaves of a table or an index are not all as deep")
+        }
+        // What is between two pages is of one of them now. A table has only
+        // the rowid there, which its leaf has too.
+        if c > from && !(page.table && page.leaf) {
+            let divider = parent.cell(i: c - 1, usable)?
+            let rest = divider[4..divider.len()]
+            all.push(if page.leaf { rest } else { above(after, rest) })
+        }
+        let is_own = number == page.number
+        let its = if is_own { list(cells) } else { other.all_cells(usable)? }
+        for cell in its {
+            all.push(cell)
+        }
+        after = if is_own { last } else { other.last }
+        numbers.push(number)
+    }
+
+    var before = []
+    for i in 0..from {
+        before.push(parent.cell(i, usable)?)
+    }
+    let (filled, final) = self.fill_pages(numbers, page, all, after, before)?
+    var above_all = list(filled)
+    if to == parent.count {
+        return Ok((above_all, final))
+    }
+    for i in to..parent.count {
+        let cell = parent.cell(i, usable)?
+        above_all.push(if i == to { above(final, cell[4..cell.len()]) } else { cell })
+    }
+    Ok((above_all, parent.last))
+}
+
+/// Put `all` on pages like `page`: those of `there`, or more or fewer.
+/// `after` is the child after the last. Adds what the page above has then to
+/// `above_all`, but for the last page, whose number it gives.
+fn Tree<F>.fill_pages(self, there: List<Int>, page: Page, all: List<Bytes>, after: Int, own above_all: List<Bytes>) -> Result<(List<Bytes>, Int), Str> {
+    let usable = self.pages.usable
+    let sizes = all.iter().map(size_of).to_list()
+    let ends = ends_of(sizes, most: usable - if page.leaf { 8 } else { 12 }, between: !(page.table && page.leaf))
+    var numbers = there.sort()
+    while numbers.len() > ends.len() {
+        self.pages.release(numbers.pop())?
+    }
+    while numbers.len() < ends.len() {
+        numbers.push(self.pages.allocate()?.number)
+    }
+    var start = 0
+    for (i, end) in ends.iter().enumerate() {
+        let number = numbers[i]
+        let part = self.pages.blank(number)?
+        part.clear(table: page.table, leaf: page.leaf, usable)
+        let own_cells = all[start..end]
+        if i == ends.len() - 1 {
+            part.fill(own_cells, last: after, usable)
+            break
+        }
+        if page.table && page.leaf {
+            part.fill(own_cells, last: 0, usable)
+            above_all.push(above(number, varint_of(part.rowid(part.count - 1)?)))
+            start = end
+        } else if page.leaf {
+            part.fill(own_cells, last: 0, usable)
+            above_all.push(above(number, all[end]))
+            start = end + 1
+        } else {
+            let divider = bytes(all[end])
+            part.fill(own_cells, last: int(divider.u32_be(0)), usable)
+            above_all.push(above(number, divider[4..divider.len()]))
+            start = end + 1
+        }
+    }
+    Ok((above_all, numbers[ends.len() - 1]))
+}
+
+/// Where to split cells of these sizes into pages that have at most `most`
+/// bytes of them. Gives where each page's end. If `between`, the cell there
+/// is on neither page but on the one above.
+fn ends_of(sizes: List<Int>, most: Int, between: Bool) -> List<Int> {
+    let gap = if between { 1 } else { 0 }
+    // Fill each page, from the first on.
+    var ends = []
+    var filled = [0]
+    for (i, size) in sizes.iter().enumerate() {
+        let page = filled.len() - 1
+        if filled[page] + size <= most || filled[page] == 0 && !between {
+            filled[page] += size
+        } else {
+            ends.push(i)
+            filled.push(if between { 0 } else { size })
+        }
+    }
+    ends.push(sizes.len())
+    // Then move cells from each page to the next while that makes them more
+    // alike, from the last on.
+    var page = ends.len() - 1
+    while page > 0 {
+        page -= 1
+        let start = if page == 0 { 0 } else { ends[page - 1] + gap }
+        while ends[page] - start > 1 {
+            let out = sizes[ends[page] - 1]
+            let into = if between { sizes[ends[page]] } else { out }
+            let next = filled[page + 1] + into
+            if filled[page + 1] > 0 && (next > most || next > filled[page] - out) {
+                break
+            }
+            filled[page + 1] = next
+            filled[page] -= out
+            ends[page] -= 1
+        }
+    }
+    ends
+}
+
+/// Take all out of the tree. Only its root stays. Gives how many rows or
+/// entries there were.
+pub fn Tree<F>.clear(self) -> Result<Int, Str> {
+    let table = self.order is None
+    // A page is in one tree, and there once.
+    var left = self.pages.count
+    var below = [self.root]
+    var count = 0
+    while below.len() > 0 {
+        left -= 1
+        if left < 0 {
+            return damaged("the pages of a table or an index go in a circle")
+        }
+        let number = below.pop()
+        let page = tree_page(self.pages, number, table)?
+        for i in 0..page.count {
+            if !page.leaf {
+                below.push(page.child(i)?)
+            }
+            if page.leaf || !table {
+                count += 1
+                self.release_chain(page.cell(i, usable: self.pages.usable)?, at: if page.leaf { 0 } else { 4 })?
+            }
+        }
+        if !page.leaf {
+            below.push(page.last)
+        }
+        if number != self.root {
+            self.pages.release(number)?
+        }
+        self.pages.settle()?
+    }
+    let root = self.pages.blank(self.root)?
+    root.clear(table: table, leaf: true, self.pages.usable)
+    Ok(count)
+}
+
+/// Remove the tree with its root.
+pub fn Tree<F>.remove_all(self) -> Result<Nil, Str> {
+    let _ = self.clear()?
+    self.pages.release(self.root)
+}
+
+/// Make an empty tree, and give its root.
+pub fn new_tree<F: File>(pages: Pages<F>, table: Bool) -> Result<Int, Str> {
+    let root = pages.allocate()?
+    root.clear(table: table, leaf: true, pages.usable)
+    Ok(root.number)
+}
+
+test "cells are shared by pages" {
+    // A page has at least one cell, also when a cell takes a whole page.
+    assert_eq(ends_of([100, 100, 100], 100, between: false), [1, 2, 3])
+    assert_eq(ends_of([100, 1, 1], 100, between: false), [1, 3])
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10, 10], 50, between: false), [4, 7])
+    // The cell between two pages is on neither.
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10], 50, between: true), [3, 6])
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10, 10], 50, between: true), [3, 7])
+    assert_eq(ends_of([10], 50, between: true), [1])
+}
+
+/// All entries of `tree`, in the order they are in it, each by its number.
+fn numbers_in(tree: Tree<Memory>) -> Result<List<Int>, Str> {
+    let cursor = Cursor.open(tree.pages, tree.root, tree.order is None)?
+    var all = []
+    while let Some(cell) = cursor.next()? {
+        all.push(match Record.parse(cell, most: 1)?.value(0)? {
+            .Integer(n) => n,
+            _ => -1,
+        })
+    }
+    Ok(all)
+}
+
+test "trees grow and shrink" {
+    let pages = Pages.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    pages.make_first()?
+    let by_number = Order { collations: [.Binary], descending: [false] }
+    for order in [None, Some(by_number)] {
+        let tree = Tree { pages, root: new_tree(pages, order is None)?, order }
+        let wanted = fn(n: Int) { if order is None { Wanted.Rowid(n) } else { Wanted.Key([.Integer(n)]) } }
+        let count = 160
+        var left = Set()
+        // In an order that jumps around, and rows of up to three pages.
+        for i in 0..count {
+            let n = i * 271 % count
+            let found = tree.find(wanted(n))?
+            assert(!found.exact, "{n} is there already")
+            let size = if n % 50 == 0 { 9000 } else { n % 16 * 60 }
+            tree.insert(found, rowid: n, row_of([.Integer(n), .Blob(bytes(size))], 4)?)?
+            left.insert(n)
+        }
+        assert_eq(numbers_in(tree)?, list(0..count))
+        for i in 0..count {
+            let n = i * 433 % count
+            let found = tree.find(wanted(n))?
+            assert(found.exact, "{n} is there")
+            tree.remove(found, wanted(n))?
+            let _ = left.remove(n)
+            if i % 40 == 20 {
+                assert_eq(numbers_in(tree)?, left.iter().to_list().sort())
+            }
+        }
+        assert_eq(numbers_in(tree)?, [])
+        tree.remove_all()?
+        // All but the first page are free again.
+        assert_eq(int(pages.header()?.free_count), pages.count - 1)
+    }
+    pages.commit()?
+}

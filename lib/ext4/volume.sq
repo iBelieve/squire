@@ -1,0 +1,230 @@
+use @/attributes/{Attribute, in_block, in_inode}
+use @/blocks/Blocks
+use @/directory/{Entry, entries, inode_of, without_tail}
+use @/extents/{Run, find_run}
+use @/inode/{Inode, sealed}
+use @/journal/Journal
+use @/superblock/Superblock
+use disk/Disk
+
+/// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
+pub let MAX_READ = 1048576
+
+/// The most names `Volume.list` lists.
+let MAX_ENTRIES = 1000000
+
+/// The root folder's inode.
+pub let ROOT = 2
+
+/// The file system on a disk.
+pub class Volume<D: Disk> {
+    superblock: Superblock,
+    blocks: Blocks<D>,
+    /// None if it is only read.
+    journal: Option<Journal>,
+    /// The first error in the transaction under way, which so cannot be
+    /// committed.
+    var failed: Option<Str>,
+    /// The time that what changes gets, in seconds since 1970.
+    var now: Int,
+}
+
+/// The file system on `disk`, to read it, or why it cannot be read.
+pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
+    Ok(volume(disk, Superblock.read(disk, false)?, None))
+}
+
+pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
+    let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks, seed: superblock.seed)
+    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
+}
+
+/// Its name; often it has none ("").
+pub fn Volume<D>.label(self) -> Str {
+    self.superblock.label
+}
+
+/// The 16 bytes that tell it from any other.
+pub fn Volume<D>.uuid(self) -> Bytes {
+    self.superblock.uuid
+}
+
+/// Its root folder.
+pub fn Volume<D>.root(self) -> Result<Inode, Str> {
+    let root = self.inode(ROOT)?
+    if root.kind != .Folder {
+        return Err("the file system is damaged: its root is not a folder")
+    }
+    Ok(root)
+}
+
+/// The inode a folder's entry is for.
+pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
+    let layout = self.superblock
+    if number < 1 || number > layout.inodes {
+        return Err("the file system is damaged: it has no inode {number}")
+    }
+    Inode.parse(number, self.raw_inode(number)?, layout.block_size, seed: layout.seed)
+}
+
+/// The bytes of inode `number`, one of the disk's.
+pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str> {
+    let (block, at) = self.place_of(number)?
+    let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
+    if let Some(seed) = self.superblock.seed {
+        if sealed(bytes(raw), number, seed) != raw {
+            return Err("the file system is damaged: inode {number} is not as it was written")
+        }
+    }
+    Ok(raw)
+}
+
+/// The block with inode `number`, one of the disk's, and where in it.
+pub fn Volume<D>.place_of(self, number: Int) -> Result<(Int, Int), Str>
+    requires number >= 1 && number <= self.superblock.inodes
+{
+    let layout = self.superblock
+    let (group, index) = self.group_of(number)
+    let offset = index * layout.inode_size
+    Ok((self.group(group)?.inode_table + offset / layout.block_size, offset % layout.block_size))
+}
+
+/// What is at `path`, names with `/` between, from the root folder; None if
+/// nothing is. It does not follow links.
+pub fn Volume<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
+    var here = self.root()?
+    for name in path.split("/") {
+        if name == "" {
+            continue
+        }
+        if here.kind != .Folder {
+            return Ok(None)
+        }
+        let Some(inode) = self.lookup(here, name)? else { return Ok(None) }
+        here = inode
+    }
+    Ok(Some(here))
+}
+
+/// What `folder` calls `name`.
+pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>, Str> {
+    let wanted = bytes(name)
+    var next = 0
+    while let Some((i, block)) = self.folder_block(folder, next)? {
+        if let Some(number) = inode_of(block, name: wanted)? {
+            return Ok(Some(self.inode(number)?))
+        }
+        next = i + 1
+    }
+    Ok(None)
+}
+
+/// What is in `folder`, other than `.` and `..`, in the disk's order: at
+/// most a million names. An error if one is not UTF-8.
+pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
+    var all = []
+    var next = 0
+    while let Some((i, block)) = self.folder_block(folder, next)? {
+        for entry in entries(block)? {
+            all.push(entry)
+        }
+        next = i + 1
+        if all.len() > MAX_ENTRIES {
+            return Err("a folder has more than {MAX_ENTRIES} names, which is too many to list")
+        }
+    }
+    Ok(all)
+}
+
+/// The first block of `folder` from its block `from` on that is not a hole,
+/// without its checksum, and its number in the folder.
+pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(Int, Bytes)>, Str>
+    requires from >= 0
+{
+    if folder.kind != .Folder {
+        return Err("inode {folder.number} is not a folder")
+    }
+    var i = from
+    while i < self.blocks_of(folder) {
+        let run = self.run(folder, i)?
+        if let Some(at) = run.start {
+            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
+            return Ok(Some((i, if self.superblock.seed == None { block } else { without_tail(block)? })))
+        }
+        i += run.count
+    }
+    Ok(None)
+}
+
+/// How many blocks the contents of `file` take, holes included.
+pub fn Volume<D>.blocks_of(self, file: Inode) -> Int {
+    (file.size + self.superblock.block_size - 1) / self.superblock.block_size
+}
+
+pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
+    if !file.has_extents {
+        return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
+    }
+    find_run(self.blocks, file.map, file.seed, block, end: self.blocks_of(file))
+}
+
+/// The `count` bytes from byte `start` of `file`, or fewer where it ends:
+/// at most `MAX_READ`.
+pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes, Str>
+    ensures Ok(data) => data.len() <= count
+{
+    if start < 0 || count < 0 || count > MAX_READ {
+        return Err("a read is of 0 to {MAX_READ} bytes of a file, not {count} from {start}")
+    }
+    let size = self.superblock.block_size
+    let length = min(count, max(0, file.size - start))
+    var data = bytes(0)
+    while data.len() < length {
+        let at = start + data.len()
+        let missing = length - data.len()
+        let run = self.run(file, at / size)?
+        // Of this run: some of the first block may be before `at`.
+        let skipped = at % size
+        // The whole blocks read for it have to fit in Bytes.
+        let taken = min(missing, min(run.count * size, MAX_READ) - skipped)
+        data.push_bytes(match run.start {
+            Some(from) => {
+                let read = self.blocks.read(start: from, count: (skipped + taken + size - 1) / size)?
+                if skipped == 0 && read.len() == taken { read } else { read[skipped..skipped + taken] }
+            }
+            None => bytes(taken),
+        })
+    }
+    Ok(data)
+}
+
+/// Where the link `link` leads: a path, from its own folder unless it
+/// starts with `/`.
+pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
+    if link.kind != .Link {
+        return Err("inode {link.number} is not a link")
+    }
+    let target = if link.has_extents {
+        self.read(link, start: 0, count: min(link.size, self.superblock.block_size))?
+    } else if link.size < link.map.len() {
+        // A short one is where the extents would be.
+        link.map[0..link.size]
+    } else {
+        return Err("the file system is damaged: a link makes no sense")
+    }
+    match target.utf8() {
+        Some(path) => Ok(path),
+        None => Err("a link leads to a name that is not UTF-8: {target.hex()}"),
+    }
+}
+
+/// The extended attributes of `file`.
+pub fn Volume<D>.attributes(self, file: Inode) -> Result<List<Attribute>, Str> {
+    var all = in_inode(file.attributes)?
+    if file.attribute_block != 0 {
+        for attribute in in_block(self.blocks.block(file.attribute_block, .Attributes)?)? {
+            all.push(attribute)
+        }
+    }
+    Ok(all)
+}

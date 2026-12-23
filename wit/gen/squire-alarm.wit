@@ -1,0 +1,16 @@
+// Generated from system/tests/alarm.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/tests/alarm.sq and run it again.
+package squire:alarm@0.1.0;
+
+/// Rings after a while. Every function returns a result, so that a caller
+/// gets an error, not a trap of its own, if the service traps.
+interface alarm {
+  /// Wait `ms` milliseconds. Gives how many calls are still waiting then.
+  ring-in: async func(name: string, ms: u32) -> result<u32, string>;
+
+  /// How many calls of `ring_in` are waiting.
+  asleep: func() -> result<u32, string>;
+
+  /// Fail if any call is waiting, and so end them all.
+  smash: func() -> result<u32, string>;
+}

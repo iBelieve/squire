@@ -22,8 +22,8 @@ enum Chain<T> { Link(Node<T>), End }
 record Node<T> { head: T, tail: Chain<T> }
 fn Chain<T>.len(self) -> Int {
     match self {
-        Link(n) => 1 + n.tail.len(),
-        End => 0,
+        .Link(n) => 1 + n.tail.len(),
+        .End => 0,
     }
 }
 fn Chain<T>.to_list(self) -> List<T> {
@@ -32,19 +32,19 @@ fn Chain<T>.to_list(self) -> List<T> {
     var going = true
     while going {
         match at {
-            Link(n) => {
+            .Link(n) => {
                 out.push(n.head)
                 at = n.tail
             }
-            End => { going = false }
+            .End => { going = false }
         }
     }
     out
 }
-let c = Link(Node { head: 1, tail: Link(Node { head: 2, tail: End }) })
+let c = Chain.Link(Node { head: 1, tail: .Link(Node { head: 2, tail: .End }) })
 print(c.len())
 print(c.to_list())
-let s: Chain<Str> = End
+let s: Chain<Str> = .End
 print(s.len())
 ---
 // A generic class: a cell that can change.
@@ -58,7 +58,7 @@ print(cell.value)
 record Stack<T> { items: List<T> }
 fn Stack<T>.new() -> Stack<T> { Stack { items: [] } }
 fn Stack<T>.push(self, item: T) -> Stack<T> {
-    var items = self.items.slice(0, self.items.len())
+    var items = self.items.slice(start: 0, end: self.items.len())
     items.push(item)
     Stack { items: items }
 }
@@ -78,12 +78,12 @@ print(twice(Box { value: Box { value: 8 } }))
 ---
 // Equality and matching look inside.
 enum Maybe<T> { Just(T), Nothing }
-let x = Just([1, 2])
-print(x == Just([1, 2]))
-print(x == Nothing)
+let x = Maybe.Just([1, 2])
+print(x == Maybe.Just([1, 2]))
+print(x == Maybe.Nothing)
 match x {
-    Just(xs) => print(xs.len()),
-    Nothing => print("none"),
+    Maybe.Just(xs) => print(xs.len()),
+    .Nothing => print("none"),
 }
 ---
 // A generic resource holds what it is given, and drops it.
@@ -111,8 +111,8 @@ fn Table<K, V>.get(self, key: K) -> Option<V> {
     None
 }
 fn Table<K, V>.with(self, key: K, value: V) -> Table<K, V> {
-    var keys = self.keys.slice(0, self.keys.len())
-    var values = self.values.slice(0, self.values.len())
+    var keys = self.keys.slice(start: 0, end: self.keys.len())
+    var values = self.values.slice(start: 0, end: self.values.len())
     keys.push(key)
     values.push(value)
     Table { keys: keys, values: values }
@@ -133,11 +133,11 @@ let ada = Person { name: "Ada", groups: [] }
 let g = Group { members: [ada], owner: Some(ada) }
 let alan = Person { name: "Alan", groups: [g] }
 print(alan.groups[0].members[0].name)
-let t: Tree<Str> = Sizes(Leaf(3))
+let t: Tree<Str> = .Sizes(.Leaf(3))
 match t {
-    Leaf(s) => print(s),
-    Sizes(inner) => match inner {
-        Leaf(n) => print(n + 1),
-        Sizes(_) => print("deeper"),
+    .Leaf(s) => print(s),
+    .Sizes(inner) => match inner {
+        .Leaf(n) => print(n + 1),
+        .Sizes(_) => print("deeper"),
     },
 }

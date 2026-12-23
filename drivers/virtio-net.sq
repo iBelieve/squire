@@ -1,0 +1,321 @@
+// The virtio network driver, written in Squire: an ordinary untrusted
+// component, like the entropy driver.
+//
+// All it gets from the kernel is the console to log on and a virtio
+// network card, which init's graph links to it (`device <- kernel
+// virtio-net`; its `use` line says the import is for `virtio:net`, and the
+// kernel links nothing else). As with every virtio driver, the kernel owns
+// the card's queues and the memory it reads and writes: the driver hands it
+// buffers by handle, and never sees an address. With that it serves
+// `squire:ethernet/link` (system/ethernet.sq): Ethernet frames in and out,
+// for the network stack (components/netstack).
+//
+// The card has a receive queue, which the driver keeps full of empty
+// buffers for the card to fill, and a transmit queue, which takes a buffer
+// per frame. Every frame, both ways, starts with a virtio-net header. The
+// driver asks for no offloads, so the header it sends is all zeros.
+//
+// It sets the card up as it starts: its top-level code runs before anyone
+// can call it (wit/lifecycle.wit), and a `?` that gets an error there fails
+// the start.
+package squire:virtio-net@0.1.0
+use squire:virtio/Device for "virtio:net"
+use squire:virtio/Dma
+
+// Feature bit: the card has a MAC address in its configuration.
+let F_MAC = u64(1) << 5
+
+// Each queue's size, and how many buffers the driver gives each.
+let QUEUE_SIZE = 16
+
+// The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
+// bytes, since virtio 1.0 always has `num_buffers`.
+let HEADER = 12
+
+// The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
+let MAX_FRAME = 1514
+
+// The smallest: an Ethernet header.
+let MIN_FRAME = 14
+
+// A buffer holds a header and the largest frame.
+let BUFFER = u32(HEADER + MAX_FRAME)
+
+// The longest `arrival` waits, whatever it is asked.
+let MAX_WAIT_NS = u64(100_000_000)
+
+// The card's queues: queue 0 receives, queue 1 transmits.
+var queues = start()?
+let transmitting = queues.pop()
+let receiving = queues.pop()
+
+let mac_address = read_mac()
+
+// Transmit buffers allocated so far, at most `QUEUE_SIZE`: the card has
+// them, or is done with them and they wait in its queue for `free_buffer`.
+var allocated = 0
+
+// Frames that `arrival` took from the card, for the next `receive`.
+var held: List<Bytes> = []
+
+// Whether an `arrival` is waiting.
+var is_waiting = false
+
+for _ in 0..QUEUE_SIZE {
+    give_for_receiving(Dma.allocate(BUFFER)?)
+}
+print("virtio-net driver ready: MAC {mac_text()}, queues of {QUEUE_SIZE}")
+
+provide squire:ethernet/Link {
+    fn mac() -> Result<Bytes, Str> {
+        Ok(mac_address)
+    }
+
+    fn send(frame: Bytes) -> Result<Bool, Str> {
+        let size = frame.len()
+        if size < MIN_FRAME || size > MAX_FRAME {
+            return Err("a frame is {MIN_FRAME} to {MAX_FRAME} bytes, not {size}")
+        }
+        match free_buffer()? {
+            Some(buffer) => {
+                // The kernel made the buffer all zeros and nothing writes
+                // its first bytes, so the header is there already.
+                buffer.write(u32(HEADER), frame)
+                let _ = transmitting.submit([Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn receive() -> Result<List<Bytes>, Str> {
+        Ok(take(held) + arrived())
+    }
+
+    fn arrival(timeout_ns: U64) -> Result<Nil, Str> {
+        // The kernel takes one wait at a time. There is another only if a
+        // caller went while it waited, and then not for long.
+        if !is_waiting && held.len() == 0 {
+            is_waiting = true
+            let first = await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
+            is_waiting = false
+            match first {
+                Some(used) => { held = held + frame_in(used) }
+                None => {}
+            }
+        }
+        Ok(nil)
+    }
+}
+
+// Start the card, with a receive and a transmit queue.
+fn start() -> Result<List<Queue>, Str> {
+    if Device.features() & F_MAC == u64(0) {
+        return Err("the network card has no MAC address")
+    }
+    Device.start(F_MAC, [u16(QUEUE_SIZE), u16(QUEUE_SIZE)])
+}
+
+// The card's MAC address: the first 6 bytes of its configuration.
+fn read_mac() -> Bytes
+    ensures result.len() == 6
+{
+    var address = bytes(0)
+    for i in 0..6 {
+        address.push(u8(Device.read_config(u32(i), u8(1))))
+    }
+    address
+}
+
+fn mac_text() -> Str {
+    list(mac_address).iter().map(fn(b) { b.hex() }).to_list().join(":")
+}
+
+// A buffer to send a frame in: one the card is done with, or a new one, or
+// none if the card has all there may be.
+fn free_buffer() -> Result<Option<Buffer>, Str>
+    ensures allocated <= QUEUE_SIZE
+{
+    if let Some(used) = transmitting.poll() {
+        return Ok(Some(buffer_of(used)))
+    }
+    if allocated == QUEUE_SIZE {
+        return Ok(None)
+    }
+    let buffer = Dma.allocate(BUFFER)?
+    allocated += 1
+    Ok(Some(buffer))
+}
+
+// The buffer of a chain: the driver submits them one buffer long.
+fn buffer_of(own used: Used) -> Buffer
+    requires used.buffers.len() == 1
+{
+    var buffers = used.buffers
+    buffers.pop()
+}
+
+// The frames that have arrived, oldest first, without waiting: at most a
+// queue of them, since the card can fill a buffer again as soon as it gets
+// it back, and a flood of frames would keep a call here for good.
+fn arrived() -> List<Bytes> {
+    var frames = []
+    for used in filled().take(QUEUE_SIZE) {
+        frames = frames + frame_in(used)
+    }
+    frames
+}
+
+// The receive buffers the card has filled, as long as there are any.
+fn filled() -> Iter<Used> {
+    while let Some(used) = receiving.poll() {
+        yield used
+    }
+}
+
+// The frame in a receive buffer the card filled, if it holds one, and the
+// buffer back on the queue.
+fn frame_in(own used: Used) -> List<Bytes> {
+    let size = int(used.written) - HEADER
+    let buffer = buffer_of(used)
+    let frames = if size >= MIN_FRAME && size <= MAX_FRAME {
+        [buffer.read(offset: u32(HEADER), len: u32(size))]
+    } else {
+        []
+    }
+    give_for_receiving(buffer)
+    frames
+}
+
+// Hand `buffer` to the card to receive a frame into.
+fn give_for_receiving(own buffer: Buffer) {
+    let _ = receiving.submit([Part { buffer: buffer, len: BUFFER, device_writes: true }])
+}
+
+// A card that sends each frame at once, if it `works`, and receives those in
+// `incoming`, each with its header.
+fake Device {
+    var offers = u64(1) << 5
+    var works = true
+    var incoming: List<Bytes> = []
+    var sent: List<Bytes> = []
+    var longest_wait = u64(0)
+
+    resource Queue { var chains: List<List<Part>> }
+
+    fn features() -> U64 { offers }
+
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+        assert_eq(queue_sizes.len(), 2)
+        Ok([Queue { chains: [] }, Queue { chains: [] }])
+    }
+
+    fn read_config(offset: U32, _width: U8) -> U32 { offset + 0x10 }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chains.push(chain)
+        u32(1)
+    }
+
+    fn Queue.poll(self) -> Option<Used> {
+        if self.chains.len() == 0 {
+            return None
+        }
+        let writes = self.chains[0][0].device_writes
+        if (writes && incoming.len() == 0) || (!writes && !works) {
+            return None
+        }
+        var chain = self.chains.pop()
+        let part = chain.pop()
+        var written = 0
+        if writes {
+            let frame = bytes(incoming[0])
+            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            part.buffer.bytes.set_bytes(0, frame)
+            written = frame.len()
+        } else {
+            sent.push(part.buffer.bytes[0..int(part.len)])
+        }
+        Some(Used { token: u32(1), written: u32(written), buffers: [part.buffer] })
+    }
+
+    fn Queue.wait_up_to(self, timeout_ns: U64) -> Option<Used> {
+        longest_wait = max(longest_wait, timeout_ns)
+        await yield_now()
+        self.poll()
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+
+    fn Buffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+}
+
+/// What the card writes for a frame of `size` bytes, each of them `byte`.
+fn with_header(byte: Int, size: Int) -> Bytes {
+    bytes(HEADER) + bytes(list(bytes(size)).iter().map(fn(_) { u8(byte) }).to_list())
+}
+
+fn give_buffers(count: Int) -> Result<Nil, Str> {
+    for _ in 0..count {
+        give_for_receiving(Dma.allocate(BUFFER)?)
+    }
+    Ok(nil)
+}
+
+test "the card's address is in its configuration" {
+    assert_eq(Link.mac()?.hex(), "101112131415")
+    assert_eq(mac_text(), "10:11:12:13:14:15")
+    offers = 0
+    match start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "the network card has no MAC address"),
+    }
+}
+
+test "a frame is sent behind an empty header" {
+    let frame = with_header(byte: 7, size: 60)[HEADER..HEADER + 60]
+    assert(Link.send(frame)?, "there was no room")
+    assert(Link.send(frame)?, "there was no room")
+    // The card has the first by now.
+    assert_eq(sent, [bytes(HEADER) + frame])
+    for size in [13, 1515] {
+        assert_eq(Link.send(bytes(size)), Err("a frame is 14 to 1514 bytes, not {size}"))
+    }
+}
+
+test "a card that is behind takes no more than its queue" {
+    works = false
+    for _ in 0..QUEUE_SIZE {
+        assert(Link.send(bytes(60))?, "there was no room")
+    }
+    assert(!Link.send(bytes(60))?, "there was room")
+    works = true
+    assert(Link.send(bytes(60))?, "there was no room")
+}
+
+test "frames are received in order, but for those that are none" {
+    give_buffers(3)?
+    incoming = [with_header(byte: 1, size: 60), with_header(byte: 2, size: 5), with_header(byte: 3, size: 1514), with_header(byte: 4, size: 14)]
+    let frames = Link.receive()?
+    assert_eq(frames.iter().map(fn(f) { (f[0], f.len()) }).to_list(), [(u8(1), 60), (u8(3), 1514), (u8(4), 14)])
+    assert_eq(Link.receive()?, [])
+}
+
+test "arrival waits for a frame, and keeps it for receive" {
+    give_buffers(2)?
+    await Link.arrival(5)?
+    assert_eq(Link.receive()?, [])
+    incoming = [with_header(byte: 1, size: 60)]
+    // Only one of them waits, and not for as long as it was asked to.
+    let _ = await at_once([fn() { await Link.arrival(1_000_000_000) }, fn() { await Link.arrival(6) }])
+    assert_eq(longest_wait, MAX_WAIT_NS)
+    // There is one for `receive` already.
+    await Link.arrival(1)?
+    assert_eq(Link.receive()?.len(), 1)
+}

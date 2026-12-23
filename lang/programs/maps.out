@@ -66,6 +66,22 @@ Map { "x": Map { 1: 'a', 2: 'b' } } b
 5 b z 1.5
 ['a', 'b', 'c'] a b
 ---
+[Error { at: Place { line: 1, column: 9 }, text: "a" }, Error { at: Place { line: 1, column: 9 }, text: "b" }, Error { at: Place { line: 1, column: 10 }, text: "a" }, Error { at: Place { line: 3, column: 1 }, text: "c" }]
+[Error { at: Place { line: 1, column: 9 }, text: "b" }, Error { at: Place { line: 1, column: 9 }, text: "a" }, Error { at: Place { line: 1, column: 10 }, text: "a" }, Error { at: Place { line: 3, column: 1 }, text: "c" }]
+[Error { at: Place { line: 1, column: 10 }, text: "a" }, Error { at: Place { line: 1, column: 9 }, text: "a" }, Error { at: Place { line: 1, column: 9 }, text: "b" }, Error { at: Place { line: 3, column: 1 }, text: "c" }]
+[1, 1, 1, 3]
+true false true true false
+true true false false (1, "a") (1, "b") [(1, "a"), (1, "b"), (1, "b")] false false true true (1, 2) (2, 1) [(1, 2), (1, 2), (2, 1)] false true false true (1, 'x') (1, 'x') [(1, 'x'), (1, 'x'), (1, 'x')]
+false false true true Range2 { low: 1, high: 2 } Range2 { low: 1, high: 18446744073709551615 } [Range2 { low: 1, high: 2 }, Range2 { low: 1, high: 2 }, Range2 { low: 1, high: 18446744073709551615 }]
+true true false false (-1, 200) (1, 100) [(-1, 200), (1, 100), (1, 100)] false false true true ((1, 1), "y") ((1, 2), "x") [((1, 1), "y"), ((1, 1), "y"), ((1, 2), "x")]
+false false false false false false false false true true false false (NaN, 1)
+false false true true (-0.0, 1) (0.0, 2) [(-0.0, 1), (-0.0, 1), (0.0, 2)] [(-1.5, 3), (-0.0, 2), (0.0, 1)] [-0.0, 0.0, 2.5]
+["c", "a", "a", "b"]
+["c", "a", "a", "b"]
+[9, 10, 9, 1]
+[] [(1, 2)] []
+true [(0, 0, 0), (0, 646, 31), (0, 283, 62), (0, 929, 93), (0, 566, 124), (0, 203, 155), (0, 849, 186), (0, 486, 217), (0, 123, 248), (0, 769, 279), (0, 406, 310), (0, 43, 341), (0, 689, 372), (0, 326, 403), (0, 972, 434), (0, 609, 465), (0, 246, 496), (0, 892, 527), (0, 529, 558), (0, 166, 589), (0, 812, 620), (0, 449, 651), (0, 86, 682), (0, 732, 713), (0, 369, 744), (0, 6, 775), (0, 652, 806), (0, 289, 837), (0, 935, 868), (0, 572, 899), (0, 209, 930), (0, 855, 961), (0, 492, 992), (1, 905, 20), (1, 542, 51), (1, 179, 82), (1, 825, 113), (1, 462, 144), (1, 99, 175), (1, 745, 206)]
+---
 Int 90 64 6508
 (Int, Int) 90 64 6508
 U64 90 64 6508

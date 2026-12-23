@@ -13,7 +13,17 @@ pub fn Point.plus(self, other: Point) -> Point {
     Point { x: self.x + other.x, y: self.y + other.y }
 }
 
-pub fn half_way(a: Point, b: Point) -> Point {
+pub fn half_way(a: Point, b: Point) -> Point symmetric(a, b) {
     let sum = a.plus(b)
     Point { x: sum.x / 2, y: sum.y / 2 }
+}
+
+/// A point as other programs store it.
+pub record Stored be {
+    x: S32 at 0
+    y: S32 at 4
+}
+
+test "half way between two points" {
+    assert_eq(half_way(Point.at(x: 0, y: 2), Point.at(x: 4, y: 8)), Point.at(x: 2, y: 5))
 }

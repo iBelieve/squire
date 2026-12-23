@@ -1,0 +1,103 @@
+// The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
+// the parser (parser.sq) and packages (package.sq). The rest (lang/src) calls
+// it as a component: see lang/src/front.rs, and tools/seed.sh for how it is
+// compiled when there is no compiler yet.
+use @/lexer/lex as lex_source
+use @/package/{code_only, parsed}
+use @/wire/Writer
+
+provide Syntax {
+    use @/lexer/{Pos, SyntaxError}
+    use @/package/{Library, Package, Problem, Source, Sources}
+
+    /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+    ///
+    /// It is not types of its own because a compiler reads the parser's
+    /// source with the parser from before a change to it (the seed): new
+    /// syntax must not change what the two agree on.
+    record Encoded {
+        /// All of the numbers are one list, in parts because a list holds
+        /// only so many.
+        numbers: List<List<U32>>,
+        /// Names and strings, which the numbers count from 0.
+        texts: List<Str>,
+        floats: List<Float>,
+    }
+
+    /// The tokens of `source`, whose first line is number `line`.
+    fn lex(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
+        let writer = Writer.new()
+        writer.tokens(lex_source(source, line)?)
+        Ok(finished(writer))
+    }
+
+    /// The code of a program that is no component, like what a REPL is given,
+    /// whose first line is number `line`.
+    fn parse(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
+        let writer = Writer.new()
+        writer.stmts(code_only(source, line)?)
+        Ok(finished(writer))
+    }
+
+    /// What a program is, apart from its code.
+    fn outline(sources: Sources) -> Result<Encoded, Problem> {
+        let program = parsed(sources)?
+        let (kind, uses) = program.kind()?
+        let writer = Writer.new()
+        writer.outline(program, kind, uses)
+        Ok(finished(writer))
+    }
+
+    /// A program's code, with each name replaced by what it means: for its
+    /// tests, with its fakes, or without them. `world` names what its imports
+    /// define, once that is known.
+    fn program(sources: Sources, world: List<Str>, tests: Bool) -> Result<Encoded, List<Problem>> {
+        let files = parsed(sources).map_err(fn(e) { [e] })?
+        let writer = Writer.new()
+        writer.program(files.program(Set.from(world.iter()), tests)?)
+        Ok(finished(writer))
+    }
+}
+
+fn finished(writer: Writer) -> Encoded {
+    let (numbers, texts, floats) = writer.finish()
+    Encoded { numbers, texts, floats }
+}
+
+test "tokens and trees are sent as numbers" {
+    // How many there are; for each its line, its column, its bytes and what
+    // it is: a name with its text, an operator, an integer in halves.
+    let Encoded { numbers, texts, .. } = Syntax.lex("a+5", 3).map_err(fn(e) { e.message })?
+    assert_eq(numbers, [[4, 3, 1, 0, 1, 6, 0, 3, 2, 1, 2, 0, 3, 3, 2, 3, 1, 5, 0, 3, 4, 3, 3, 8]])
+    assert_eq(texts, ["a"])
+    // One statement on line 3 to its end there, not public, a value: the text
+    // of a variable.
+    let tree = Syntax.parse("a", 3).map_err(fn(e) { e.message })?
+    assert_eq((tree.numbers, tree.texts), ([[1, 3, 1, 3, 0, 0, 3, 1, 7, 0]], ["a"]))
+}
+
+test "what is wrong is sent with its place" {
+    assert_eq(
+        Syntax.lex("\"a", 1),
+        Err(SyntaxError { at: Pos { line: 1, col: 1 }, message: "this string has no closing quote", incomplete: false }),
+    )
+    assert_eq(
+        Syntax.parse("(", 7),
+        Err(SyntaxError { at: Pos { line: 7, col: 2 }, message: "expected an expression, found the end of the input", incomplete: true }),
+    )
+}
+
+test "a program is sent as what it is, and then as its code" {
+    let file = Source { path: "a.sq", package: 0, module: "", line: 1, text: "use a:b/C\nlet x = C.f()\n" }
+    let sources = Sources { files: [file], packages: [], library: false }
+    let outline = Syntax.outline(sources).map_err(fn(e) { e.message })?
+    // It uses interfaces (3), and its file defines x.
+    assert_eq((outline.numbers[0][0], outline.texts), (3, ["a:b", "C", "f", "x"]))
+    let program = Syntax.program(sources, ["C"], tests: false).map_err(fn(all) { all[0].message })?
+    assert_eq(program.texts, ["x", "C", "f"])
+    let wrong = Sources { files: [Source { text: "use a:b/C\nuse @/x/y\n", ..file }], packages: [], library: false }
+    match Syntax.outline(wrong) {
+        Ok(_) => assert(false, "it is in no package"),
+        Err(e) => assert_eq((e.at.line, e.is_syntax), (2, false)),
+    }
+}

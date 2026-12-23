@@ -1,0 +1,169 @@
+// Parameters with a default are optional, and a call gives them by name.
+fn greet(name: Str, greeting: Str = "hello", marks: Int = 1, loud: Bool = false) -> Str {
+    var text = "{greeting} {name}"
+    for _i in 0..marks { text = text + "!" }
+    if loud { "<{text}>" } else { text }
+}
+print(greet("ann"))
+print(greet("ann", greeting: "bye"))
+print(greet("ann", marks: 3))
+print(greet("ann", greeting: "hey", loud: true))
+
+// Any argument can be named, and a variable of the parameter's name names it.
+let name = "carl"
+let loud = true
+print(greet(name: "dee", marks: 2), greet(name, loud), greet(name, marks: 0, loud: loud))
+fn all_optional(a: Int = 1, b: Int = 2) -> Int { a * 10 + b }
+print(all_optional(), all_optional(b: 5), all_optional(a: 7), all_optional(a: 3, b: 4))
+---
+// Neighbours of one type are named, unless they are symmetric.
+fn copy(from: Str, to: Str, times: Int) -> Str { "{from} to {to} x{times}" }
+let to = "disk"
+print(copy(from: "a", to: "b", 2), copy(from: "a", to, 3))
+fn larger(a: Int, b: Int) -> Int symmetric(a, b) { if a > b { a } else { b } }
+print(larger(1, 2), larger(a: 4, b: 2))
+fn between(low: Float, high: Float, x: Float, y: Float) -> Bool
+symmetric(x, y) {
+    low <= x && x < high && low <= y && y < high
+}
+print(between(low: 0.0, high: 1.0, x: 0.5, 0.25), between(low: 0.0, high: 1.0, x: 0.5, 2.0))
+let xs = [1, 2, 3, 4]
+print(xs.slice(start: 1, end: 3), "héllo".substring(start: 1, end: 3), "abcd".byte_slice(start: 2, end: 4))
+print("a-b-c".replace(from: "-", to: "+"))
+---
+// Arguments run in the order they are written, which is the parameters'.
+fn say(n: Int) -> Int {
+    print("say {n}")
+    n
+}
+fn show(a: Int, b: Str, c: Int = 10, d: Int = 20, e: Int = 30) { print(a, b, c, d, e) }
+show(say(1), "{say(2)}", d: say(3))
+show(a: say(1), b: "x", c: say(2), e: say(3))
+---
+// Methods, static functions and constructors have them too.
+record Point { x: Int, y: Int }
+fn Point.moved(self, right: Int = 0, down: Int = 0) -> Point {
+    Point { x: self.x + right, y: self.y + down }
+}
+fn Point.at(x: Int, y: Int = 0) -> Point { Point { x, y } }
+let p = Point.at(3)
+print(p, Point.at(1, y: 2), p.moved(), p.moved(down: 1), p.moved(right: 1).moved(right: 2, down: 5))
+
+class Log { var lines: List<Str>, prefix: Str }
+fn Log.new(prefix: Str = "> ", lines: List<Str> = []) -> Log { Log { lines: list(lines), prefix } }
+fn Log.add(self, line: Str, times: Int = 1) {
+    for _i in 0..times { self.lines.push(self.prefix + line) }
+}
+let log = Log()
+log.add("one")
+log.add("two", times: 2)
+// Each call gets a list of its own.
+let other = Log(prefix: "- ")
+other.add("three")
+print(log.lines, other.lines, Log.new().lines)
+
+resource Conn { id: Int }
+fn Conn.new(id: Int = 7) -> Conn { Conn { id } }
+fn Conn.drop(self) { print("closed {self.id}") }
+fn Conn.send(self, text: Str, urgent: Bool = false) -> Str { "{self.id}: {text} {urgent}" }
+fn finish(own c: Conn, why: Str = "done") { print("{why} {c.id}") }
+fn talk() {
+    let c = Conn()
+    print(c.send("hi"), c.send("hi", urgent: true))
+    finish(c)
+    finish(Conn(id: 8), why: "enough")
+}
+talk()
+---
+// A trait's declaration gives the defaults, whoever implements it.
+trait Draw {
+    fn draw(self, size: Int = 2, fill: Str = "*") -> Str
+    fn twice(self, fill: Str = "o") -> Str { self.draw(fill) + self.draw(size: 1) }
+    fn join(self, left: Str, right: Str) -> Str symmetric(left, right) { left + self.draw() + right }
+}
+record Line { n: Int }
+record Dot { c: Str }
+impl Draw for Line {
+    fn draw(self, size: Int, fill: Str) -> Str {
+        var out = ""
+        for _i in 0..size * self.n { out = out + fill }
+        out
+    }
+}
+impl Draw for Dot {
+    fn draw(self, size: Int, fill: Str) -> Str { "{self.c}{size}{fill}" }
+    fn twice(self, fill: Str) -> Str { "both {fill}" }
+}
+fn both<T: Draw>(x: T) -> Str { x.draw() + " " + x.draw(size: 3) + " " + x.twice(fill: "-") + " " + x.join("(", ")") }
+print(Line { n: 2 }.draw(), Line { n: 1 }.draw(fill: "#"), Line { n: 1 }.twice())
+print(Dot { c: "." }.draw(size: 9), Dot { c: "." }.twice())
+print(both(Line { n: 1 }))
+print(both(Dot { c: "," }))
+---
+// Generic functions, nested ones, and defaults of many kinds.
+enum Mode { Fast, Slow(Int) }
+record Options { depth: Int = 3, tags: List<Str> = ["a"] }
+fn with_all<T>(
+    x: T,
+    more: List<T> = [],
+    last: Option<T> = None,
+    mode: Mode = .Slow(2),
+    options: Options = Options { depth: 4 },
+    pair: (Int, Float) = (1, -2.5),
+    small: U8 = 200,
+    mark: Char = '{',
+    text: Str = "a \"b\" {{c}}",
+) -> Str {
+    "{x} {more} {last} {mode} {options} {pair} {small} {mark} {text}"
+}
+print(with_all(1))
+print(with_all("x", more: ["y"], mode: .Fast, small: 3))
+print(with_all(1.5, last: Some(2.5), options: Options {}))
+fn outer(n: Int) -> Int {
+    fn inner(k: Int, step: Int = 2) -> Int { if k <= 0 { n } else { inner(k - step, step: step) + 1 } }
+    inner(4) * 100 + inner(4, step: 1)
+}
+print(outer(5))
+fn collect<T>(x: T, own into: List<T> = []) -> List<T> {
+    into.push(x)
+    into
+}
+print(collect(1), collect(2), collect(3, into: [9]))
+// As a value, a function takes every argument, and has no names for them.
+let f = all
+fn all(a: Int, b: Int = 1) -> Int { a - b }
+print(f(5, 3), [1, 2].iter().map(fn(x) { all(x) }).to_list())
+---
+// Functions that make iterators, and ones that suspend.
+fn count(from: Int = 0, by: Int = 1, times: Int = 3) -> Iter<Int> {
+    for i in 0..times { yield from + i * by }
+}
+fn first(it: Iter<Int>, limit: Int = 2) -> Iter<Int> {
+    var left = limit
+    for await x in it {
+        if left == 0 { break }
+        left -= 1
+        yield x
+    }
+}
+print(count().to_list(), count(by: 10).to_list(), count(from: 5, times: 2).to_list())
+print(first(count(times: 9)).to_list(), first(count(times: 9), limit: 4).map(fn(x) { x * 2 }).to_list())
+for x in count(from: 8) { print(x) }
+fn sleepy(turns: Int = 2, note: Str = "z") -> Str {
+    for _i in 0..turns { await yield_now() }
+    note
+}
+fn pause() -> Int { await yield_now(); 4 }
+print(await sleepy(), await sleepy(turns: await pause(), note: "woke"), await sleepy(note: "short"))
+print(await at_once([fn() { await sleepy() }, fn() { await sleepy(note: "b") }]))
+---
+// `xs[a..b]` is short for a slice: a list of its own.
+let xs = [1, 2, 3, 4]
+var part = xs[1..3]
+part.push(9)
+print(part, xs, xs[0..0], xs[xs.len() - 1..xs.len()], xs[1..4][1], bytes("abcd")[1..3].utf8())
+print([[1], [2, 3]][1..2][0].len(), "a b c".split(" ")[1..3].join("+"))
+var bs = bytes("abcd")
+bs[0] = bs[1..4][2]
+print(bs.utf8())
+print(xs[3..1])

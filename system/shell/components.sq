@@ -1,0 +1,411 @@
+// The commands that make, start and stop components: `run`, `spawn`,
+// `stop`, `ps` and `squire build`.
+//
+// What the shell starts gets only some of the shell's own capabilities: the
+// console, the clock and entropy, if it imports them (`links_for`). Nothing
+// else: no storage, no serial port, no launcher.
+use squire:clock/Clock
+use optional squire:lang/Compiler
+use squire:launch/Launcher
+use @/args/one
+use @/files/{last_name, name_of}
+use @/place/Place
+use terminal/{cut, pad_end}
+
+// The interfaces the shell passes on to what it starts, when they import
+// them.
+let GIVES = ["squire:console/console@0.1.0", "squire:clock/clock@0.1.0", "squire:random/entropy@0.1.0"]
+
+// The longest name of an instance, but for the number after it.
+let MAX_NAME = 48
+
+// The most characters of a component's error `run` prints, and of a line it
+// printed.
+let MAX_ERROR = 1000
+let MAX_LINE = 4000
+
+// How long to wait for a program's next line, in nanoseconds.
+let MAX_WAIT = u64(1_000_000_000)
+
+/// A program that `run` started, whose console the shell has.
+pub resource Program {
+    instance: Instance,
+    name: Str,
+    var is_interrupted: Bool,
+}
+
+/// How a program ended.
+pub record End {
+    line: Str,
+    is_failure: Bool,
+}
+
+/// Start the component in a file, and its `run`: the program, and the line to
+/// print.
+pub fn run(place: Place, args: List<Str>) -> Result<(Program, Str), Str> {
+    let (instance, name, line) = start(place, args, true)?
+    instance.spawn(argv(name, args))?
+    Ok((Program { instance: instance, name: name, is_interrupted: false }, line))
+}
+
+/// Stop it.
+pub fn Program.interrupt(self) {
+    self.is_interrupted = true
+    self.instance.stop()
+}
+
+/// The lines it printed since the last call, after waiting for some, and how
+/// it ended once there are no more.
+pub fn Program.lines(self) -> (List<Str>, Option<End>) {
+    let name = self.name
+    let end = self.instance.done()
+    let lines = await self.instance.output(MAX_WAIT)
+    let shown = lines.iter().map(fn(line) { program_line(name: name, line: line) }).to_list()
+    match end {
+        Some(result) => {
+            // Its last lines first.
+            if lines.len() > 0 { (shown, None) } else { ([], Some(end_of(name, result, self.is_interrupted))) }
+        }
+        None => (shown, None),
+    }
+}
+
+// A line the program `name` printed, as the console shows it.
+fn program_line(name: Str, line: Str) -> Str {
+    "[{name}] {cut(line, MAX_LINE)}"
+}
+
+// How the `run` of the instance `name` ended. Its error is its own words:
+// they are cut, and cannot start a line that looks like the shell's.
+fn end_of(name: Str, end: Result<Nil, Str>, is_interrupted: Bool) -> End {
+    match end {
+        Ok(_) => End { line: "{name} finished", is_failure: false },
+        Err(e) => {
+            let line = if is_interrupted { "stopped {name}" } else { "{name} failed: {cut(e, MAX_ERROR)}" }
+            End { line: line, is_failure: true }
+        }
+    }
+}
+
+/// Start the component in a file, and leave its `run` in the background. It
+/// needs no handle to go on.
+pub fn spawn(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let (instance, name, line) = start(place, args, false)?
+    instance.spawn(argv(name, args))?
+    // What it prints goes to the console: say there whose it is.
+    print("spawned {name}")
+    Ok([line, "{name} runs in the background: stop {name} stops it"])
+}
+
+// Compile the component in the file `args` names, and start it: the
+// instance, its name, and the line to print. What it prints is for the
+// shell if `is_captured`, or else for the console.
+fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, Str, Str), Str> {
+    if args.len() == 0 {
+        return Err("give it a component's file")
+    }
+    let file = place.open_file(args[0], false)?
+    let wasm = file.read_all()?
+    let before = Clock.now()
+    let file_name = name_of(file, args[0])
+    let component = Component.compile(file_name, wasm)?
+    let links = links_for(component.imports())?
+    let name = instance_name(file_name, Launcher.instances().iter().map(fn(i) { i.name }).to_list())
+    let instance = Instance.start(name, component, links, is_captured)?
+    let given = if links.len() == 0 { "no links" } else { links.iter().map(fn(l) { short(l) }).to_list().join(", ") }
+    Ok((instance, name, "started {name} in {ms_since(before)} ms ({given})"))
+}
+
+// The arguments of the instance `name`'s `run`: its name, then what follows
+// the file in `args`.
+fn argv(name: Str, args: List<Str>) -> List<Str> {
+    [name] + args[1..args.len()]
+}
+
+/// Stop an instance that this shell started, or another that the same
+/// component serves: a login over SSH can stop what an earlier one spawned.
+pub fn stop(args: List<Str>) -> Result<List<Str>, Str> {
+    let name = one(args, "takes an instance's name")?
+    if Launcher.stop(name) {
+        Ok(["stopping {name}: it stops at the next timer tick it runs in"])
+    } else {
+        Err("no {name} that still runs was started here")
+    }
+}
+
+pub fn ps() -> List<Str> {
+    [ps_line(name: "NAME", component: "COMPONENT", notes: "")] + Launcher.instances().iter().map(fn(i) {
+        var notes = []
+        if i.spawned {
+            notes.push("running")
+        }
+        if i.mine {
+            notes.push("started here")
+        }
+        ps_line(name: i.name, component: i.component, notes: notes.join(", "))
+    }).to_list()
+}
+
+fn ps_line(name: Str, component: Str, notes: Str) -> Str {
+    "{pad_end(name, 24)} {pad_end(component, 16)} {notes}"
+}
+
+/// `squire build`: compile the Squire program in a file to a component, and
+/// save that as another. `args` starts with `build`.
+pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args[0] != "build" || args.len() < 2 || args.len() > 3 {
+        return Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
+    }
+    if !available Compiler {
+        return Err("no Squire compiler: {Compiler.why_missing().message()}")
+    }
+    let source = args[1]
+    let out = args.get(2).unwrap_or(wasm_name(source))
+    match place.open_file(source, false)?.read_all()?.utf8() {
+        Some(text) => {
+            let before = Clock.now()
+            let wasm = Compiler.build(text)?
+            let ms = ms_since(before)
+            let file = place.open_file(out, true)?
+            let version = file.write_all(wasm)?
+            let kib = (wasm.len() + 1023) / 1024
+            Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
+        }
+        None => Err("{source} is not UTF-8 text"),
+    }
+}
+
+fn ms_since(before: U64) -> U64 {
+    (Clock.now() - before) / u64(1_000_000)
+}
+
+// The links to give a component with `imports`, by the names it gives
+// them: every import of one of the interfaces in `GIVES`. An error names
+// what else it wants, and cannot do without. The interface decides,
+// whatever the component calls it.
+fn links_for(imports: List<ComponentImport>) -> Result<List<Str>, Str> {
+    let others = imports.iter().filter(fn(i) { !i.optional && !GIVES.contains(i.interface) })
+    let wants = others.map(fn(i) { short(i.interface) }).to_list()
+    if wants.len() > 0 {
+        return Err("it wants {wants.join(", ")}, and the shell gives only the console, the clock and entropy")
+    }
+    Ok(imports.iter().filter(fn(i) { GIVES.contains(i.interface) }).map(fn(i) { i.name }).to_list())
+}
+
+// `console` for `squire:console/console@0.1.0`.
+fn short(name: Str) -> Str {
+    last_name(name).split("@")[0]
+}
+
+// `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
+// build` saves the component, unless told.
+fn wasm_name(source: Str) -> Str {
+    "{without(name: source, ending: ".sq")}.wasm"
+}
+
+// A name for an instance of the component in `file`, not among `taken`:
+// `hello` for `hello.wasm`, or `hello-2` and so on.
+fn instance_name(file: Str, taken: List<Str>) -> Str
+    ensures !taken.contains(result)
+{
+    let plain = without(name: file, ending: ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
+    let base = if plain.len() == 0 { "component" } else { plain.join("") }
+    var name = base
+    var n = 1
+    while taken.contains(name) {
+        n += 1
+        name = "{base}-{n}"
+    }
+    name
+}
+
+fn without(name: Str, ending: Str) -> Str {
+    if name.ends_with(ending) { name.byte_slice(start: 0, end: name.byte_len() - ending.byte_len()) } else { name }
+}
+
+fn plain_char(c: Char) -> Char {
+    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }
+}
+
+let CONSOLE = "squire:console/console@0.1.0"
+let ZONES = "squire:storage/zones@0.1.0"
+
+fn import(name: Str, wants: Str) -> ComponentImport {
+    ComponentImport { name: name, interface: wants, optional: false }
+}
+
+test "a component gets the console, the clock and entropy" {
+    assert_eq(links_for([]), Ok([]))
+    assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE)]), Ok([CONSOLE]))
+    // Whatever it calls them: the interface decides.
+    assert_eq(links_for([import(name: "dice", wants: "squire:random/entropy@0.1.0")]), Ok(["dice"]))
+}
+
+test "a component that wants anything else is refused" {
+    let why = "and the shell gives only the console, the clock and entropy"
+    assert_eq(links_for([import(name: "console", wants: ZONES)]), Err("it wants zones, {why}"))
+    let port = "squire:serial/port@0.1.0"
+    let greedy = [import(name: CONSOLE, wants: CONSOLE), import(name: ZONES, wants: ZONES), import(name: port, wants: port)]
+    assert_eq(links_for(greedy), Err("it wants zones, port, {why}"))
+}
+
+test "a component starts without what it can do without" {
+    let zones = ComponentImport { name: ZONES, interface: ZONES, optional: true }
+    assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE), zones]), Ok([CONSOLE]))
+    let entropy = "squire:random/entropy@0.1.0"
+    assert_eq(links_for([ComponentImport { name: entropy, interface: entropy, optional: true }]), Ok([entropy]))
+}
+
+test "an instance's name is free and plain" {
+    let taken = ["hello", "hello-2"]
+    assert_eq(instance_name("hello.wasm", []), "hello")
+    assert_eq(instance_name("hello.wasm", taken), "hello-3")
+    assert_eq(instance_name("my app!.wasm", []), "my_app_")
+    assert_eq(instance_name(".wasm", []), "component")
+    let long = (0..60).iter().map(fn(_) { "é" }).to_list().join("")
+    assert_eq(instance_name(long, []).byte_len(), MAX_NAME)
+}
+
+test "a build is saved next to its source" {
+    assert_eq([wasm_name("fib.sq"), wasm_name("dir/notes")], ["fib.wasm", "dir/notes.wasm"])
+}
+
+test "a component's error stays on its line, and is cut" {
+    assert_eq(end_of("a", Ok(nil), false), End { line: "a finished", is_failure: false })
+    assert_eq(end_of("a", Err("x\r\nFiles> ls"), false).line, "a failed: x??Files> ls")
+    assert_eq(end_of("a", Err("trapped"), true).line, "stopped a")
+    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { 'x' }).to_list()).utf8().ok_or("not text")?
+    assert_eq(end_of("a", Err(long), false).line.byte_len(), "a failed: ".byte_len() + MAX_ERROR)
+}
+
+test "what follows the file goes to the component, after its name" {
+    assert_eq(argv("hello-2", ["hello.wasm", "a", "b"]), ["hello-2", "a", "b"])
+}
+
+test "commands about components say how they are used" {
+    let place = Place()
+    match run(place, []) {
+        Ok(_) => assert(false, "it ran nothing"),
+        Err(e) => assert_eq(e, "give it a component's file"),
+    }
+    assert_eq(stop([]), Err("takes an instance's name"))
+    let usage = Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
+    for args in [["build"], ["make", "a.sq"], ["build", "a.sq", "b.wasm", "c"]] {
+        assert_eq(build(place, args), usage)
+    }
+}
+
+// Components are texts: the word `wants:NAME` is an import, and each other
+// word a line the component prints.
+fake Launcher {
+    var started: List<InstanceInfo> = []
+
+    resource Component { name: Str, words: List<Str> }
+
+    // It is done once its lines were taken, or when it is stopped.
+    resource Instance { name: Str, lines: List<Str>, var is_done: Bool, var is_stopped: Bool }
+
+    fn Component.compile(name: Str, wasm: Bytes) -> Result<Component, Str> {
+        match wasm.utf8() {
+            Some(text) => Ok(Component { name: name, words: text.split(" ") }),
+            None => Err("not a component"),
+        }
+    }
+
+    fn Component.imports(self) -> List<ComponentImport> {
+        self.words.iter().filter(fn(word) { word.starts_with("wants:") }).map(fn(word) {
+            let name = word.byte_slice(start: 6, end: word.byte_len())
+            import(name: name, wants: name)
+        }).to_list()
+    }
+
+    fn Instance.start(name: Str, component: Component, _links: List<Str>, _captured: Bool) -> Result<Instance, Str> {
+        started.push(InstanceInfo { name: name, component: component.name, spawned: false, mine: true })
+        let lines = component.words.iter().filter(fn(word) { !word.starts_with("wants:") }).to_list()
+        Ok(Instance { name: name, lines: lines, is_done: false, is_stopped: false })
+    }
+
+    fn Instance.spawn(self, args: List<Str>) -> Result<Nil, Str> {
+        assert_eq(args[0], self.name)
+        let name = self.name
+        started = started.iter().map(fn(i) { InstanceInfo { spawned: i.spawned || i.name == name, ..i } }).to_list()
+        Ok(nil)
+    }
+
+    fn Instance.done(self) -> Option<Result<Nil, Str>> {
+        if self.is_stopped { Some(Err("stopped")) } else if self.is_done { Some(Ok(nil)) } else { None }
+    }
+
+    fn Instance.output(self, _timeout_ns: U64) -> List<Str> {
+        await yield_now()
+        if replace(self.is_done, true) || self.is_stopped { [] } else { list(self.lines) }
+    }
+
+    fn Instance.stop(self) { self.is_stopped = true }
+
+    fn instances() -> List<InstanceInfo> { list(started) }
+
+    fn stop(name: Str) -> Bool { started.iter().any(fn(i) { i.name == name }) }
+}
+
+fake Compiler {
+    fn build(source: Str) -> Result<Bytes, Str> {
+        if source == "" { Err("no code") } else { Ok(bytes("wants:{CONSOLE} {source}")) }
+    }
+}
+
+// A place with a component `hi.wasm`, and `greedy.wasm`, which wants too
+// much.
+fn place_with_components() -> Result<Place, Str> {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    let _ = place.open_file("hi.wasm", true)?.write_all(bytes("wants:{CONSOLE} one two"))?
+    let _ = place.open_file("greedy.wasm", true)?.write_all(bytes("wants:{ZONES}"))?
+    Ok(place)
+}
+
+test "a program runs until it is done" {
+    let place = place_with_components()?
+    let (program, line) = run(place, ["hi.wasm", "a"])?
+    assert_eq(line, "started hi in 0 ms (console)")
+    assert_eq(await program.lines(), (["[hi] one", "[hi] two"], None))
+    assert_eq(await program.lines(), ([], Some(End { line: "hi finished", is_failure: false })))
+    let (other, _) = run(place, ["hi.wasm"])?
+    other.interrupt()
+    assert_eq(await other.lines(), ([], Some(End { line: "stopped hi-2", is_failure: true })))
+}
+
+test "spawned ones are listed, and can be stopped" {
+    let place = place_with_components()?
+    let _ = place.open_file("plain.wasm", true)?.write_all(bytes("x"))?
+    assert_eq(spawn(place, ["plain.wasm"])?, ["started plain in 0 ms (no links)", "plain runs in the background: stop plain stops it"])
+    assert_eq(ps()[1], "plain                    plain.wasm       running, started here")
+    assert_eq(stop(["plain"])?, ["stopping plain: it stops at the next timer tick it runs in"])
+    assert_eq(stop(["other"]), Err("no other that still runs was started here"))
+}
+
+test "what cannot start says why" {
+    let place = place_with_components()?
+    let _ = place.open_file("bad.wasm", true)?.write_all(bytes([u8(0xff)]))?
+    assert_eq(spawn(place, ["none.wasm"]), Err("no file none.wasm"))
+    assert_eq(spawn(place, ["bad.wasm"]), Err("not a component"))
+    assert_eq(spawn(place, ["greedy.wasm"]), Err("it wants zones, and the shell gives only the console, the clock and entropy"))
+}
+
+test "a program is built, and then runs" {
+    let place = place_with_components()?
+    let _ = place.open_file("a.sq", true)?.write_all(bytes("code"))?
+    assert_eq(build(place, ["build", "a.sq"])?, ["built a.wasm version 1 (1 KiB) in 0 ms: run a.wasm runs it"])
+    assert_eq(build(place, ["build", "a.sq", "b.wasm"])?, ["built b.wasm version 1 (1 KiB) in 0 ms: run b.wasm runs it"])
+    let (program, _) = run(place, ["b.wasm"])?
+    assert_eq(await program.lines(), (["[b] code"], None))
+}
+
+test "what is not a program is not built" {
+    let place = place_with_components()?
+    let _ = place.open_file("empty.sq", true)?.write_all(bytes(""))?
+    let _ = place.open_file("bad.sq", true)?.write_all(bytes([u8(0xff)]))?
+    assert_eq(build(place, ["build", "empty.sq"]), Err("no code"))
+    assert_eq(build(place, ["build", "bad.sq"]), Err("bad.sq is not UTF-8 text"))
+    assert_eq(build(place, ["build", "none.sq"]), Err("no file none.sq"))
+}

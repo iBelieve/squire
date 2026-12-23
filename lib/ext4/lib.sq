@@ -1,0 +1,34 @@
+// The ext4 file system, written in Squire from the description of its disk
+// layout (https://docs.kernel.org/filesystems/ext4/).
+//
+// A library cannot reach a disk, so the program hands it one, as a type of
+// its own with a `Disk` impl:
+//
+//     let volume = Volume.open(MyDisk { .. })?
+//     match volume.find("/docs/note.txt")? {
+//         Some(file) => volume.read(file, 0, file.size)?,
+//         None => ..,
+//     }
+//
+// To change what is on the disk, open it to write. Changes are only in
+// memory until `commit`, and a crash leaves all of a commit's or none:
+//
+//     let volume = Volume.open_to_write(MyDisk { .. })?
+//     volume.set_time(now)
+//     let file = volume.create(volume.root()?, "note.txt")?
+//     let _ = volume.write(file, 0, bytes("hello"))?
+//     volume.commit()?
+//
+// It reads disks with the features `mke2fs -t ext4` gives them, and those
+// Squire's own disks have (crates/store/src/lib.rs), and refuses others
+// (superblock.sq). On disks with checksums, it checks those of all it reads,
+// but files' contents, which have none (checksum.sq). What is on a disk is
+// not trusted: a damaged one gives errors, and never stops the program.
+//
+// A program's own tests can have a small disk in memory: `formatted(.Plain)`.
+pub use disk/Disk
+pub use @/volume/{Volume, MAX_READ}
+pub use @/inode/{Inode, Kind}
+pub use @/directory/Entry
+pub use @/attributes/Attribute
+pub use @/memory/{Format, Memory, formatted}

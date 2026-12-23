@@ -1,0 +1,341 @@
+// Expressions that are ready to be worked out for a row: names are columns,
+// and comparisons know how to compare.
+use @/functions/Function
+use @/number/LEAST
+use @/parser/Binary
+use @/record/Record
+use @/schema/Table
+use @/value/{Affinity, Collation, Value, joined, real, truth}
+
+/// How two values compare: what each is turned into first, and how text
+/// does.
+pub record Rule {
+    left: Affinity,
+    right: Affinity,
+    collation: Collation,
+}
+
+pub enum Code {
+    Constant(Value),
+    /// A column of the table, by its number.
+    Column(Int),
+    Rowid,
+    /// A column of the row that an INSERT could not add.
+    Other(Int),
+    /// What an aggregate of the query gave.
+    Aggregate(Int),
+    Not(Code),
+    Negate(Code),
+    Invert(Code),
+    And { left: Code, right: Code },
+    Or { left: Code, right: Code },
+    /// Arithmetic, or `||`.
+    Math { op: Binary, left: Code, right: Code },
+    Compare { op: Binary, left: Code, right: Code, rule: Rule },
+    Between { of: Code, low: Code, high: Code, low_rule: Rule, high_rule: Rule },
+    In { of: Code, items: List<Code>, rule: Rule },
+    /// IS TRUE, or IS FALSE if `wanted` is false; and IS NOT if `negated`.
+    Truth { of: Code, wanted: Bool, negated: Bool },
+    /// Without a base, the rules are for nothing.
+    Case { base: Option<Code>, arms: List<Arm>, other: Code },
+    /// The first that is not NULL.
+    Coalesce(List<Code>),
+    Cast { of: Code, affinity: Affinity },
+    Call { function: Function, arguments: List<Code>, collation: Collation },
+}
+
+pub record Arm { test: Code, rule: Rule, then: Code }
+
+/// The row an expression is worked out for.
+pub class Row {
+    table: Table,
+    record: Record,
+    /// Its values by the numbers of the columns, if it is not in the table
+    /// yet: the record has only its rowid then.
+    values: Option<List<Value>>,
+    /// The row that an INSERT could not add, and its rowid after the rest.
+    other: List<Value>,
+    /// What the query's aggregates gave.
+    aggregates: List<Value>,
+    /// Whether there is one. If not, every column of it is NULL.
+    exists: Bool,
+}
+
+pub fn Row.rowid(self) -> Value {
+    if self.exists { .Integer(self.record.rowid()) } else { .Null }
+}
+
+/// The row of `table` in `record`.
+pub fn Row.new(table: Table, from: Record) -> Row {
+    Row { table: table, record: from, values: None, other: [], aggregates: [], exists: true }
+}
+
+/// Column `i`'s value.
+pub fn Row.column(self, i: Int) -> Result<Value, Str> {
+    if let Some(values) = self.values {
+        return Ok(values[i])
+    }
+    if self.table.rowid_column == Some(i) {
+        return Ok(self.rowid())
+    }
+    if !self.exists {
+        return Ok(.Null)
+    }
+    let column = self.table.columns[i]
+    if column.place >= self.record.len() {
+        // The row is from before the table had the column.
+        return Ok(column.default)
+    }
+    let value = self.record.value(column.place)?
+    match value {
+        // Integers take less room, so a REAL column has them where it can.
+        .Integer(n) if column.affinity == .Real => Ok(.Real(float(n))),
+        _ => Ok(value),
+    }
+}
+
+/// What the expression is for `row`.
+pub fn Code.of(self, row: Row) -> Result<Value, Str> {
+    match self {
+        .Constant(value) => Ok(value),
+        .Column(i) => row.column(i),
+        .Rowid => Ok(row.rowid()),
+        .Other(i) => Ok(row.other[i]),
+        .Aggregate(i) => Ok(row.aggregates[i]),
+        .Math { op, left, right } => math(op, left: left.of(row)?, right: right.of(row)?),
+        .Compare { op, left, right, rule } => Ok(compare(op, left: left.of(row)?, right: right.of(row)?, rule)),
+        .And { left, right } => either(false, left: left, right: right, row),
+        .Or { left, right } => either(true, left: left, right: right, row),
+        .Not(of) => Ok(match of.of(row)?.is_true() {
+            Some(b) => truth(!b),
+            None => .Null,
+        }),
+        .Negate(of) => Ok(match of.of(row)?.number() {
+            .Integer(n) if n == LEAST => .Real(-float(n)),
+            .Integer(n) => .Integer(-n),
+            // Not `-x`: SQLite makes 0.0 of 0.0.
+            .Real(x) => .Real(0.0 - x),
+            _ => .Null,
+        }),
+        .Invert(of) => {
+            let value = of.of(row)?
+            Ok(if value.is_null() { .Null } else { .Integer(-1 - value.as_int()) })
+        }
+        .Between { of, low, high, low_rule, high_rule } => {
+            let value = of.of(row)?
+            Ok(both(
+                compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true(),
+                compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true(),
+            ))
+        }
+        .In { of, items, rule } => is_in(of.of(row)?, items, rule, row),
+        .Truth { of, wanted, negated } => Ok(truth((of.of(row)?.is_true() == Some(wanted)) != negated)),
+        .Case { base, arms, other } => fitting(base, arms, other: other, row),
+        .Coalesce(codes) => first_there(codes, row),
+        .Cast { of, affinity } => of.of(row)?.cast(affinity),
+        .Call { function, arguments, collation } => {
+            var values = []
+            for argument in arguments {
+                values.push(argument.of(row)?)
+            }
+            function.call(values, collation)
+        }
+    }
+}
+
+/// Whether `a` and `b` are true.
+fn both(a: Option<Bool>, b: Option<Bool>) -> Value symmetric(a, b) {
+    if a == Some(false) || b == Some(false) {
+        truth(false)
+    } else if a == None || b == None {
+        .Null
+    } else {
+        truth(true)
+    }
+}
+
+/// What a CASE gives.
+fn fitting(base: Option<Code>, arms: List<Arm>, other: Code, row: Row) -> Result<Value, Str> {
+    let value = match base {
+        Some(code) => Some(code.of(row)?),
+        None => None,
+    }
+    for arm in arms {
+        let fits = match value {
+            Some(v) => compare(.Equal, left: v, right: arm.test.of(row)?, arm.rule).is_true() == Some(true),
+            None => arm.test.holds(row, false)?,
+        }
+        if fits {
+            return arm.then.of(row)
+        }
+    }
+    other.of(row)
+}
+
+/// The first of `codes` that is not NULL.
+fn first_there(codes: List<Code>, row: Row) -> Result<Value, Str> {
+    for code in codes {
+        let value = code.of(row)?
+        if !value.is_null() {
+            return Ok(value)
+        }
+    }
+    Ok(.Null)
+}
+
+/// Whether the expression is true for `row`, or `unknown` if it is NULL. As
+/// in SQLite, this is where only what is needed is worked out, so that an
+/// error in the rest does not matter.
+pub fn Code.holds(self, row: Row, unknown: Bool) -> Result<Bool, Str> {
+    match self {
+        .And { left, right } => Ok(left.holds(row, unknown)? && right.holds(row, unknown)?),
+        .Or { left, right } => Ok(left.holds(row, unknown)? || right.holds(row, unknown)?),
+        .Not(of) => Ok(!of.holds(row, !unknown)?),
+        .Truth { of, wanted, negated } => Ok(of.holds(row, !wanted)? == (wanted != negated)),
+        .Between { of, low, high, low_rule, high_rule } => {
+            let value = of.of(row)?
+            let above = compare(.GreaterEqual, left: value, right: low.of(row)?, low_rule).is_true()
+            if !above.unwrap_or(unknown) {
+                return Ok(false)
+            }
+            Ok(compare(.LessEqual, left: value, right: high.of(row)?, high_rule).is_true().unwrap_or(unknown))
+        }
+        _ => Ok(self.of(row)?.is_true().unwrap_or(unknown)),
+    }
+}
+
+/// `deciding` if one of `left` and `right` is, whatever the other is.
+fn either(deciding: Bool, left: Code, right: Code, row: Row) -> Result<Value, Str> {
+    let first = left.of(row)?.is_true()
+    let second = right.of(row)?.is_true()
+    Ok(if first == Some(deciding) || second == Some(deciding) {
+        truth(deciding)
+    } else if first == None || second == None {
+        .Null
+    } else {
+        truth(!deciding)
+    })
+}
+
+fn is_in(value: Value, items: List<Code>, rule: Rule, row: Row) -> Result<Value, Str> {
+    // Nothing is in an empty list, not even NULL.
+    var unknown = false
+    for item in items {
+        match compare(.Equal, left: value, right: item.of(row)?, rule).is_true() {
+            Some(true) => { return Ok(truth(true)) }
+            Some(false) => {}
+            None => { unknown = true }
+        }
+    }
+    Ok(if unknown { .Null } else { truth(false) })
+}
+
+fn compare(op: Binary, left: Value, right: Value, rule: Rule) -> Value {
+    if left.is_null() || right.is_null() {
+        let same = left.is_null() && right.is_null()
+        return match op {
+            .Is => truth(same),
+            .IsNot => truth(!same),
+            _ => .Null,
+        }
+    }
+    let order = left.with_affinity(rule.left).compare(right.with_affinity(rule.right), rule.collation)
+    truth(match op {
+        .Unequal | .IsNot => order != 0,
+        .Less => order < 0,
+        .LessEqual => order <= 0,
+        .Greater => order > 0,
+        .GreaterEqual => order >= 0,
+        _ => order == 0,
+    })
+}
+
+/// Arithmetic: with integers if both are, unless the result is too big for
+/// one.
+fn math(op: Binary, left: Value, right: Value) -> Result<Value, Str> {
+    if left.is_null() || right.is_null() {
+        return Ok(.Null)
+    }
+    if op == .Join {
+        return Ok(.Text(joined(s: left.not_null_text()?, more: right.not_null_text()?)?))
+    }
+    let a = left.number()
+    let b = right.number()
+    let (n, m) = (left.as_int(), right.as_int())
+    match op {
+        .BitAnd => { return Ok(.Integer(n & m)) }
+        .BitOr => { return Ok(.Integer(n | m)) }
+        .Left => { return Ok(.Integer(shift(a: n, by: m))) }
+        .Right => { return Ok(.Integer(shift(a: n, by: if m == LEAST { 64 } else { -m }))) }
+        .Remainder => {
+            if m == 0 {
+                return Ok(.Null)
+            }
+            // The least integer by -1 would be too big.
+            let rest = if m == -1 { 0 } else { n % m }
+            return Ok(match (a, b) {
+                (.Integer(_), .Integer(_)) => .Integer(rest),
+                _ => .Real(float(rest)),
+            })
+        }
+        _ => {}
+    }
+    if let (.Integer(_), .Integer(_)) = (a, b) {
+        if op == .Divide && m == 0 {
+            return Ok(.Null)
+        }
+        if let Some(result) = whole(op, a: n, b: m) {
+            return Ok(.Integer(result))
+        }
+    }
+    let (x, y) = (a.as_float(), b.as_float())
+    Ok(match op {
+        .Add => real(x + y),
+        .Subtract => real(x - y),
+        .Multiply => real(x * y),
+        _ => if y == 0.0 { .Null } else { real(x / y) },
+    })
+}
+
+/// `a` shifted to the left by `by` bits, or to the right if that is less
+/// than 0.
+fn shift(a: Int, by: Int) -> Int {
+    if by >= 64 {
+        0
+    } else if by >= 0 {
+        a << by
+    } else if by > -64 {
+        a >> -by
+    } else if a < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// The result as an Int, if it is not too big.
+fn whole(op: Binary, a: Int, b: Int) -> Option<Int> {
+    match op {
+        .Add => {
+            let sum = a.wrapping_add(b)
+            // It has a sign that neither had.
+            if (a ^ sum) & (b ^ sum) < 0 { None } else { Some(sum) }
+        }
+        .Subtract => {
+            let rest = a.wrapping_sub(b)
+            if (a ^ b) & (a ^ rest) < 0 { None } else { Some(rest) }
+        }
+        .Multiply => {
+            if a == 0 || b == 0 {
+                return Some(0)
+            }
+            if a == -1 || b == -1 {
+                let other = if a == -1 { b } else { a }
+                return if other == LEAST { None } else { Some(-other) }
+            }
+            let product = a.wrapping_mul(b)
+            if product / b == a { Some(product) } else { None }
+        }
+        _ => if a == LEAST && b == -1 { None } else { Some(a / b) },
+    }
+}

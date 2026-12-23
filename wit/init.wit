@@ -6,7 +6,7 @@ package squire:init@0.1.0;
 /// got through a link that init made.
 interface kernel {
   /// The text of the file `path` in the boot image, such as
-  /// `system/boot.graph`.
+  /// `system/boot.sqd`.
   read: func(path: string) -> result<string, string>;
 
   /// A component, compiled on the device.
@@ -18,36 +18,45 @@ interface kernel {
     /// itself.
     load: static func(path: string) -> result<component, string>;
 
-    /// Fuse `plugs` into `socket`: one new component holding an instance
-    /// of each, with every import of `socket` that a plug exports wired to
-    /// that export (fused links, milestone 4). Calls across those links run
-    /// no kernel code, but the parts share one fate: a trap in one ends all
-    /// of them. Each instance of the result has its own plug instances.
-    compose: static func(socket: borrow<component>, plugs: list<borrow<component>>) -> result<component, string>;
+    /// Fuse `plugs` into `socket`: one new component holding an instance of
+    /// each, with every import of `socket` that a plug exports wired to
+    /// that export (fused links). Calls across those links run no kernel
+    /// code, but the parts share one fate: a trap in one ends all of them.
+    /// Each instance of the result has its own plug instances.
+    compose: static func(socket: borrow<component>, plugs: list<component>) -> result<component, string>;
 
     /// Its imports, by name: an interface's full name, such as
     /// `squire:console/console@0.1.0`, or the name the component gave the
     /// import, such as `tablet`. This compiles it, if it was not
     /// yet: an error is the compiler's.
     imports: func() -> result<list<string>, string>;
+
+    /// Another handle to the same component, to hand to `compose`, which
+    /// takes its plugs' handles. An error if there are too many.
+    share: func() -> result<component, string>;
   }
 
   /// Who provides an import.
   variant provider {
     /// The kernel itself. It provides the interfaces in the `capabilities`
     /// world below, except the devices.
-    kernel,
+    built-in,
     /// The kernel, with the device of this name, such as `uart`: for a
-    /// driver's `squire:hw/device` import (milestone 8), or its
-    /// `squire:virtio/device` import for a virtio device such as
-    /// `virtio-rng`. The import has to say it is for that device, by one of
-    /// its IDs (see `squire:virtio/device`). A device has one driver at a time: an instance holds
-    /// it from its start until it is gone.
+    /// driver's `squire:hw/device` import, or its `squire:virtio/device`
+    /// import for a virtio device such as `virtio-rng`. The import has to say
+    /// it is for that device, by one of its IDs (see `squire:virtio/device`).
+    /// A device has one driver at a time: an instance holds it from its start
+    /// until it is gone. If the machine has no such device, the instance is
+    /// `absent`.
     device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
-    /// one, each through a kernel link of its own.
-    %instance(borrow<instance>),
+    /// one, each through a kernel link of its own. The new
+    /// instance takes the handle (see `instance.share`).
+    export-of(instance),
+    /// Nothing: the component runs without it. Only for an import that is
+    /// optional, which the component says in its `squire:optional` section.
+    nothing,
   }
 
   /// One import of a new instance, and who provides it.
@@ -58,10 +67,10 @@ interface kernel {
   }
 
   /// What the kernel does when an instance traps: the planning doc's
-  /// supervisor decision (milestone 8). Either way, the instance is gone,
-  /// and the call that trapped fails: the call's caller gets an error if
-  /// the function returns a `result` whose error is a `string` or nothing,
-  /// and traps too otherwise.
+  /// supervisor decision. Either way, the instance is gone, and the call
+  /// that trapped fails: the call's caller gets an error if the function
+  /// returns a `result` whose error is a `string` or nothing, and traps too
+  /// otherwise.
   enum on-trap {
     /// Leave it stopped: calls to it fail from then on.
     stop,
@@ -71,7 +80,22 @@ interface kernel {
     restart,
   }
 
-  /// A running instance of a component, in a store of its own.
+  /// What became of an instance that `instance.start` was asked for.
+  variant started {
+    running,
+    /// It cannot run on this machine as it is, for this reason: the machine
+    /// lacks its device, or it needs a provider that is absent itself (by
+    /// an import that is not optional).
+    absent(string),
+    /// It should be running, and is not, for this reason: its
+    /// `squire:lifecycle/lifecycle` `start` failed, or it trapped.
+    failed(string),
+  }
+
+  /// An instance of a component, in a store of its own, or the place of one
+  /// that is not there. Others can be linked to it either way: a call to an
+  /// empty place fails as one to an instance that trapped does (see
+  /// `on-trap`), saying what is missing.
   resource instance {
     /// Start an instance of `component` called `name` (the console labels
     /// its lines with it). `links` says who provides each of its imports.
@@ -79,11 +103,12 @@ interface kernel {
     /// was not given. A spawned instance cannot provide links (see
     /// `spawn`), and a name stays taken while an instance with it is alive,
     /// spawned ones included. If the component exports
-    /// `squire:lifecycle/lifecycle`, its `start` runs first: its error is
-    /// this call's. `on-trap` says what happens if it traps; a restarted
+    /// `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
+    /// whether it runs now; an error is for a component that does not
+    /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
     /// instance runs that `start` again (if it fails, the instance stays
     /// stopped) and serves calls, but does not `run` again.
-    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
+    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
@@ -101,15 +126,20 @@ interface kernel {
     /// instance that has callers linked to it cannot be spawned. An error
     /// then, if it is spawned already, or if it is not an app.
     spawn: func(args: list<string>) -> result<_, string>;
+
+    /// Another handle to the same instance, to link others to it. The
+    /// instance stops once every handle to it is gone and nothing is linked
+    /// to it, unless it was spawned. An error if there are too many.
+    share: func() -> result<instance, string>;
   }
 
   /// Keep compiled components in `cache`'s `squire:storage/compile-cache`
-  /// export from now on (the storage milestone): the kernel looks there
-  /// for what its compile cache in memory does not have, and puts there
-  /// what it compiles, so that a reboot skips compiling. Entries are
-  /// signed with a key in the boot image, which no component sees: one the
-  /// kernel cannot check is ignored, and compiled again. An error if it
-  /// does not export that, or the boot image has no key.
+  /// export from now on: the kernel looks there for what its compile cache
+  /// in memory does not have, and puts there what it compiles, so that a
+  /// reboot skips compiling. Entries are signed with a key in the boot
+  /// image, which no component sees: one the kernel cannot check is
+  /// ignored, and compiled again. An error if it does not export that, or
+  /// the boot image has no key.
   keep-compiled: func(cache: borrow<instance>) -> result<_, string>;
 }
 
@@ -128,7 +158,9 @@ world capabilities {
   import squire:clock/clock@0.1.0;
   import squire:clock/timer@0.1.0;
   import squire:clock/wall-clock@0.1.0;
+  import squire:clock/set-clock@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
   import squire:launch/launcher@0.1.0;
+  import squire:power/power@0.1.0;
 }

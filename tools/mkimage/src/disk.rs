@@ -1,67 +1,86 @@
-//! `squire-mkimage disk`: a fresh Squire disk image, an ext4 file system
-//! (made by `mke2fs` from e2fsprogs, with the options the store expects)
-//! with Squire's store on it and files put in its zones by the store's own
-//! code, as the device would write them.
+//! `squire-mkimage disk`: a fresh Squire disk image, with one partition: an
+//! ext4 file system (made by `mke2fs` from e2fsprogs, with the options the
+//! store expects) with files put in its zones by the store itself, which
+//! runs here as it does on the device.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use squire_store::{Disk, SECTOR_SIZE, Store, Zone, layout::MKE2FS_ARGS};
+use crate::gpt;
+use squire_store::{Disk, MKE2FS_ARGS, Program, SECTOR_SIZE, Store, Zone};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-/// How big disks are, in MiB, unless `--size` says otherwise. The file is
-/// sparse, so the space the host gives it is what is written.
+/// How big Squire's partition is, in MiB, unless `--size` says otherwise. The
+/// file is sparse, so the space the host gives it is what is written.
 pub const DEFAULT_MIB: u64 = 256;
 
-/// A disk image file, for the store.
-struct FileDisk(fs::File, u64);
+/// Squire's partition of a disk image file, for the store.
+struct FileDisk {
+    file: fs::File,
+    /// Where the partition starts and how long it is, in bytes.
+    start: u64,
+    size: u64,
+}
+
+impl FileDisk {
+    /// Go to `sector` of the partition, to read or write `len` bytes there.
+    fn seek(&mut self, sector: u64, len: usize) -> Result<(), String> {
+        let at = sector * SECTOR_SIZE as u64;
+        if at + len as u64 > self.size {
+            return Err("past the end of the partition".into());
+        }
+        self.file
+            .seek(SeekFrom::Start(self.start + at))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
 
 impl Disk for FileDisk {
     fn sectors(&self) -> u64 {
-        self.1 / SECTOR_SIZE as u64
+        self.size / SECTOR_SIZE as u64
     }
 
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), String> {
-        self.0
-            .seek(SeekFrom::Start(sector * SECTOR_SIZE as u64))
-            .map_err(|e| e.to_string())?;
-        self.0.read_exact(buf).map_err(|e| e.to_string())
+        self.seek(sector, buf.len())?;
+        self.file.read_exact(buf).map_err(|e| e.to_string())
     }
 
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
-        self.0
-            .seek(SeekFrom::Start(sector * SECTOR_SIZE as u64))
-            .map_err(|e| e.to_string())?;
-        self.0.write_all(data).map_err(|e| e.to_string())
+        self.seek(sector, data.len())?;
+        self.file.write_all(data).map_err(|e| e.to_string())
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.0.sync_data().map_err(|e| e.to_string())
+        self.file.sync_data().map_err(|e| e.to_string())
     }
 }
 
 /// Where a file goes: `user/PATH`, `system/PATH` or `apps/NAME/PATH`.
-pub fn parse_place(path: &str) -> Result<(Zone, &str)> {
+pub fn parse_place(path: &str) -> Result<(Zone<'_>, &str)> {
     let place = match path.split_once('/') {
         Some(("user", rest)) => (Zone::User, rest),
         Some(("system", rest)) => (Zone::System, rest),
-        Some(("apps", rest)) if let Some((app, rest)) = rest.split_once('/') => (Zone::App(app.into()), rest),
+        Some(("apps", rest)) if let Some((app, rest)) = rest.split_once('/') => (Zone::App(app), rest),
         _ => bail!("{path} is not user/PATH, system/PATH or apps/NAME/PATH"),
     };
     Ok(place)
 }
 
-/// Make the disk image `out`, `mib` MiB, with each of `files` (contents)
-/// at its place.
-pub fn build(out: &Path, mib: u64, files: &[(String, Vec<u8>)]) -> Result<()> {
+/// Make the disk image `out`, with a partition of `mib` MiB for Squire, and each of `files` (contents)
+/// at its place, by `store`, the store's WebAssembly.
+pub fn build(out: &Path, mib: u64, store: &[u8], files: &[(String, Vec<u8>)]) -> Result<()> {
     let tmp = out.with_extension("img.tmp");
-    let _ = fs::remove_file(&tmp);
+    let partition = gpt::write(&fs::File::create(&tmp)?, mib)?;
     let mke2fs = find("mke2fs").context("mke2fs not found: install e2fsprogs")?;
     let status = Command::new(&mke2fs)
         .args(MKE2FS_ARGS)
+        .arg("-E")
+        .arg(format!("offset={}", partition.start))
         .arg(&tmp)
         .arg(format!("{mib}M"))
         .status()
@@ -70,24 +89,33 @@ pub fn build(out: &Path, mib: u64, files: &[(String, Vec<u8>)]) -> Result<()> {
         bail!("{} failed: {status}", mke2fs.display());
     }
     let file = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
-    let size = file.metadata()?.len();
-    let mut store = Store::open(Box::new(FileDisk(file, size))).map_err(|e| Error::msg(e.0))?;
+    let clock = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs())
+    };
+    let mut store = Store::on(
+        &Program::new(store)?,
+        Box::new(FileDisk {
+            file,
+            start: partition.start,
+            size: partition.end - partition.start,
+        }),
+        Box::new(clock),
+    )?;
     for (path, data) in files {
         let (zone, path) = parse_place(path)?;
-        let zone = store.zone(zone).map_err(|e| Error::msg(e.0))?;
         // Make the folders on the way.
-        let mut folder = zone.clone();
-        let names: Vec<&str> = path.split('/').collect();
-        for name in &names[..names.len() - 1] {
-            folder = folder.join(name).map_err(|e| Error::msg(e.0))?;
-            if store.kind(&folder).map_err(|e| Error::msg(e.0))?.is_none() {
-                store.create_folder(&folder).map_err(|e| Error::msg(e.0))?;
+        for (i, _) in path.match_indices('/') {
+            if store.entries(zone, &path[..i]).is_err() {
+                store
+                    .create_folder(zone, &path[..i])
+                    .map_err(|e| Error::msg(format!("making the folder {}: {e}", &path[..i])))?;
             }
         }
-        let place = zone.join(path).map_err(|e| Error::msg(e.0))?;
         store
-            .write(&place, data)
-            .map_err(|e| Error::msg(format!("writing {path}: {}", e.0)))?;
+            .write(zone, path, data)
+            .map_err(|e| Error::msg(format!("writing {path}: {e}")))?;
     }
     drop(store);
     fs::rename(&tmp, out)?;
@@ -125,7 +153,7 @@ mod tests {
         assert_eq!(parse_place("system/x").unwrap(), (Zone::System, "x"));
         assert_eq!(
             parse_place("apps/notes/a/b").unwrap(),
-            (Zone::App("notes".into()), "a/b")
+            (Zone::App("notes"), "a/b")
         );
         for bad in ["user", "apps/notes", "other/x"] {
             assert!(parse_place(bad).is_err(), "{bad}");

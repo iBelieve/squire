@@ -1,0 +1,117 @@
+the origin on the y axis
+on the x axis at 3 at 3, 4
+l spans 8
+5
+---
+Rect { width: 2.0, height: 1.5, filled: true } Circle(1.0) Empty
+Rect { width: 2.0, height: 1.5, filled: true } 1
+3.0 12.0 0.0
+true false
+true
+false false true
+false
+true false
+---
+(0 + 1 * x) is x
+Binary { op: Add, left: Num(0), right: Binary { op: Mul, left: Num(1), right: Name { text: "x", line: 7 } } }
+Num(42)
+true false
+4157
+---
+Pair { first: "a", second: 1 }
+4 Node { left: Node { left: Node { left: Leaf, value: 1, right: Leaf }, value: 2, right: Leaf }, value: 5, right: Node { left: Leaf, value: 8, right: Leaf } }
+3 [1, 2] 1.5
+43
+---
+close a
+have b
+close b
+after the match
+copy 3 from in to out
+close out
+close in
+ran
+idle
+ran
+close x
+nine to y
+close y
+close q
+close p
+skipped
+one
+end of the block
+close two
+close one
+close kept
+None
+---
+Move { x: 1, y: 2 }
+3
+---
+Some(10) None Some(30)
+-2542551306092569651 false 7824424530014728171
+---
+Point { x: 1, y: 2 } 3 4
+7 [3] in
+3 in
+8
+2
+30
+0 l 1
+10
+20
+2
+41
+4
+---
+closed a.log
+closed a.from
+3 to a.to
+closed a.to
+closed b.to
+b.from b.log
+closed b.log
+closed b.from
+looks at c.from
+3
+end of the block
+closed c.log
+closed c.to
+closed c.from
+sees d.to
+closed d.log
+closed d.to
+closed d.from
+closed e.log
+closed e.to
+kept e.from
+closed e.from
+---
+13
+---
+Small { flag: false, a: -128, big: -1, b: 0, name: "least", c: -32768, letter: '\0', d: 0, nothing: nil, e: -2147483648, f: 0, ratio: -0.5, g: 0 }
+Small { flag: true, a: 127, big: 1, b: 255, name: "most", c: 32767, letter: 'é', d: 65535, nothing: nil, e: 2147483647, f: 4294967295, ratio: 0.5, g: 18446744073709551615 }
+true false false
+-1 255 32767 1 2147483647 4294967295 18446744073709551615
+false true
+matched -1 32767 é
+---
+Counters { on: false, tiny: 155, total: 255, low: -31000, last: Some(55) }
+155 7 -31000 -5
+error: U8 overflow in +
+---
+two hundred Byte(200)
+byte 255 Byte(255)
+signed -128 Signed(-128)
+true -300 -9000000000 x 254 Both { on: true, at: -300, wide: -9000000000, text: "x", last: 254 }
+255 -1 -2147483648 Pair((255, -1, -2147483648))
+true false true
+a Map { (1, -1, true): "a", (1, -1, false): "b" }
+---
+None Some(None) Some(Some(Red)) Some(Some(Green)) true false
+Ok(true) Err('n') true Some(false) Some(nil) Some('é')
+a: 3
+b: 4
+a: 7
+b: 10

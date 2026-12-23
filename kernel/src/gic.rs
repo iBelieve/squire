@@ -1,10 +1,15 @@
-//! GICv2 interrupt controller, as found on QEMU's `virt` machine with
-//! `gic-version=2`.
+//! GICv2 interrupt controller, as on QEMU's `virt` machine with
+//! `gic-version=2` and on the Raspberry Pi 4 (a GIC-400). The device tree
+//! says where it is.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use squire_kernel::machine::Gic;
 
-const GICD_BASE: usize = 0x0800_0000;
-const GICC_BASE: usize = 0x0801_0000;
+/// The distributor's registers, and the CPU interface's: set by [`init`],
+/// before any interrupt can arrive.
+static GICD_BASE: AtomicUsize = AtomicUsize::new(0);
+static GICC_BASE: AtomicUsize = AtomicUsize::new(0);
 
 // Distributor registers.
 const GICD_CTLR: usize = 0x000;
@@ -29,14 +34,16 @@ const SPURIOUS: u32 = 1020;
 const DEFAULT_PRIORITY: u8 = 0xa0;
 
 fn gicd(offset: usize) -> *mut u32 {
-    (GICD_BASE + offset) as *mut u32
+    (GICD_BASE.load(Ordering::Relaxed) + offset) as *mut u32
 }
 
 fn gicc(offset: usize) -> *mut u32 {
-    (GICC_BASE + offset) as *mut u32
+    (GICC_BASE.load(Ordering::Relaxed) + offset) as *mut u32
 }
 
-pub fn init() {
+pub fn init(gic: &Gic) {
+    GICD_BASE.store(gic.distributor.start, Ordering::Relaxed);
+    GICC_BASE.store(gic.cpu_interface.start, Ordering::Relaxed);
     // SAFETY: these are the GIC's MMIO registers, and nothing else touches
     // the GIC while it is being set up (IRQs are masked).
     unsafe {
@@ -59,11 +66,11 @@ pub fn enable(intid: u32) {
     // ITARGETSR are byte-accessible. Each write is one register, so an
     // interrupt handler that masks a line meanwhile cannot tear it.
     unsafe {
-        let priority = (GICD_BASE + GICD_IPRIORITYR + intid as usize) as *mut u8;
+        let priority = gicd(GICD_IPRIORITYR + intid as usize).cast::<u8>();
         write_volatile(priority, DEFAULT_PRIORITY);
         if intid >= FIRST_SPI {
             // Shared interrupts go nowhere until given a core: core 0.
-            let target = (GICD_BASE + GICD_ITARGETSR + intid as usize) as *mut u8;
+            let target = gicd(GICD_ITARGETSR + intid as usize).cast::<u8>();
             write_volatile(target, 1);
         }
         write_volatile(

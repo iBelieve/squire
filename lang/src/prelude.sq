@@ -1,6 +1,30 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
+// A value that may be missing, and one that may be an error. Every file
+// knows the prelude's enums, so their cases need no dot: Some(1), not
+// .Some(1). (The parser has a list of them: BARE in lang/parser/parser.sq.)
+
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+
+// a == b, for objects of a class: a class has Eq when an impl says when two
+// are equal. An object always equals itself, so eq only gets two different
+// ones, and it only looks at them. Every other type has Eq when all that it
+// holds does. a === b asks whether both are the same object of a class.
+
+trait Eq { fn eq(self, other: Self) -> Bool }
+
+// Tests.
+
+// In a test: stop with an error showing both unless got == want.
+// Which is which matters only to the error.
+fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {
+    // In a list, a Str shows its quotes.
+    let shown = "got {[got]}, want {[want]}"
+    assert(got == want, shown)
+}
+
 // Lists.
 
 fn List<T: Eq>.contains(self, item: T) -> Bool {
@@ -26,6 +50,41 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// A copy in the order of what key gives for each item, like
+// people.sort_by(fn(p) { (p.city, p.age) }). Items with equal keys keep
+// their order.
+fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
+    var places = []
+    for x in self {
+        places.push((await key(x), places.len()))
+    }
+    var out = []
+    for (_, i) in places.sort() {
+        out.push(self[i])
+    }
+    out
+}
+
+// Bools as sort keys: what is true comes first, or what is false. Like
+// files.sort_by(fn(f) { (f.is_folder.sort_true_first(), f.name) }).
+fn Bool.sort_true_first(self) -> Int {
+    if self { 0 } else { 1 }
+}
+
+fn Bool.sort_false_first(self) -> Int {
+    if self { 1 } else { 0 }
+}
+
+// The first item, or None if there are none.
+fn List<T>.first(self) -> Option<T> {
+    self.get(0)
+}
+
+// The last item, or None if there are none.
+fn List<T>.last(self) -> Option<T> {
+    self.get(self.len() - 1)
+}
+
 // Iterators: an Iter makes its items one at a time, as a loop asks for
 // them, so a chain like xs.iter().map(f).filter(g).sum() makes no lists
 // on the way (compiled, it is one loop). An Iter is used once, where it
@@ -46,6 +105,25 @@ fn Range.iter(self) -> Iter<Int> {
 fn Str.chars(self) -> Iter<Char> {
     for c in self {
         yield c
+    }
+}
+
+fn Bytes.iter(self) -> Iter<U8> {
+    for b in self {
+        yield b
+    }
+}
+
+// The bytes n at a time, each chunk new Bytes; the last has what is left.
+fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
+    assert(n > 0, "chunks of {n}: ask for at least 1")
+    // As iter does, go through the bytes as they are now.
+    let all = bytes(self)
+    var at = 0
+    while at < all.len() {
+        let end = if n < all.len() - at { at + n } else { all.len() }
+        yield all[at..end]
+        at = end
     }
 }
 
@@ -105,6 +183,22 @@ fn Iter<T>.skip(self, n: Int) -> Iter<T> {
         } else {
             yield x
         }
+    }
+}
+
+// The items n at a time, as lists; the last has what is left.
+fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> {
+    assert(n > 0, "chunks of {n}: ask for at least 1")
+    var chunk = []
+    for await x in self {
+        chunk.push(x)
+        if chunk.len() == n {
+            yield chunk
+            chunk = []
+        }
+    }
+    if chunk.len() > 0 {
+        yield chunk
     }
 }
 
@@ -193,37 +287,40 @@ fn Iter<T>.to_list(self) -> List<T> {
 // Maps and sets. Both keep the order things went in, so a program does
 // the same each time it runs. A key's type needs Hash, which a type has
 // when everything it holds does (Floats, functions, classes and lists do not).
-// Like a list, one that can change is held by a var, and moves when it
-// gets a second name: m.copy() makes another. m[key] is the value of a
+// Like a list, one that can change is held by a var, any name may read
+// it, and m.copy() makes another to change. m[key] is the value of a
 // key that is there, and m[key] = value puts one in.
 
 class Map<K: Hash, V> {
     // Entry i, in the order they went in, is keys[i] with values[i].
-    // hashes[i] is the key's hash, or -1 once the entry is removed: its
-    // key and value go when rebuild next packs the entries.
+    // hashes[i] is the key's hash, 0 if that is not worked out yet, or -1
+    // once the entry is removed: its key and value go when rebuild next
+    // packs the entries.
     var hashes: List<Int>
     var keys: List<K>
     var values: List<V>
     // Where each entry is, by hash: the entry's number plus one at its
-    // hash's place, or at the first free place (0) after it. Its length
-    // is a power of two, or 0 while the map has never held anything.
+    // hash's place, or at the first free place (0) on the way from there,
+    // in longer and longer steps. Its length is a power of two, or 0 while
+    // there are 8 entries at most: then a search just looks at each.
     // A search looks at 64 places at most: whoever picks the keys can
     // pick many with one hash, and each search would go through them all.
     var table: List<Int>
-    // The entries that found no free place that near, as a balanced
+    // The entries that found none of their places free, as a balanced
     // binary tree by key (an AA tree), so finding one takes few steps
-    // whatever the keys are. tree[number] is the entry's node (see node),
-    // or 0 if it is not in the tree. A removed entry's node stays, until
-    // its key is put back or rebuild makes the tree again.
+    // whatever the keys are. tree[0] is the number of the entry on top.
+    // tree[number] is an entry's node: the numbers of the entries on top of
+    // the part before it and of the part after it, or 0, which each fit 20
+    // bits; and above those its level, which keeps the tree balanced (see
+    // __graft). A removed entry's node stays, and the same key put back
+    // goes after it.
     var tree: List<Int>
-    // The number of the tree's top entry, or 0.
-    var root: Int
     // How many entries are not removed.
     var count: Int
 }
 
 fn Map<K, V>.new() -> Map<K, V> {
-    Map { hashes: [], keys: [], values: [], table: [], tree: [], root: 0, count: 0 }
+    Map { hashes: [], keys: [], values: [], table: [], tree: [], count: 0 }
 }
 
 // A map of (key, value) pairs, like Map.from(names.iter().zip(ages)). Of
@@ -240,36 +337,61 @@ fn Map<K, V>.len(self) -> Int {
     self.count
 }
 
-// The number of the key's entry, or -1 if it has none.
+// What hashes holds for the key when it goes in: only a table needs its
+// hash.
+fn Map<K, V>.code(self, key: K) -> Int {
+    if self.table.len() == 0 { 0 } else { key.hash() & 9223372036854775807 }
+}
+
+// The number of the key's entry, or below 0 if it has none.
 fn Map<K, V>.entry_of(self, key: K) -> Int {
-    if self.count == 0 {
+    self.search(key, self.code(key))
+}
+
+// The same, for a key with this code. If it has no entry and there is a
+// table, -1 minus where to put one (see place): the number of a free place
+// in the table; or, above 20 bits, 1 more than the way to a place in the
+// tree: a bit for each step, 1 if it goes to the part after, the first step
+// lowest.
+fn Map<K, V>.search(self, key: K, code: Int) -> Int {
+    if self.table.len() == 0 {
+        for i in 0..self.hashes.len() {
+            if self.hashes[i] >= 0 && self.keys[i] == key {
+                return i
+            }
+        }
         return -1
     }
-    let code = key.hash() & 9223372036854775807
     let mask = self.table.len() - 1
     var at = code & mask
-    let end = at + 64
-    while at < end {
-        let i = self.table[at & mask] - 1
+    for step in 1..65 {
+        let i = self.table[at] - 1
         if i < 0 {
-            return -1
+            return -1 - at
         }
         if self.hashes[i] == code && self.keys[i] == key {
             return i
         }
-        at += 1
+        at = (at + step) & mask
     }
-    // Every place near is taken, so it can be in the tree.
-    var number = self.root
+    // All its places are taken, so it can be in the tree.
+    var number = if self.tree.len() == 0 { 0 } else { self.tree[0] }
+    var path = 0x100000
+    var step = path
     while number != 0 {
-        let order = key.key_order(self.keys[number - 1])
-        if order == 0 {
-            return if self.hashes[number - 1] >= 0 { number - 1 } else { -1 }
+        let order = key.__key_order(self.keys[number - 1])
+        if order == 0 && self.hashes[number - 1] >= 0 {
+            return number - 1
         }
-        let node = self.tree[number]
-        number = if order < 0 { node & 0xfffff } else { node >> 20 & 0xfffff }
+        number = self.tree[number]
+        if order >= 0 {
+            path += step
+            number = number >> 20
+        }
+        number = number & 0xfffff
+        step += step
     }
-    -1
+    -1 - path
 }
 
 fn Map<K, V>.contains_key(self, key: K) -> Bool {
@@ -293,7 +415,8 @@ fn Map<K, V>.at(self, key: K) -> V {
 // Give the key this value: a new key goes last, and one already there
 // keeps its place. m[key] = value does this.
 fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
-    let i = self.entry_of(key)
+    let code = self.code(key)
+    let i = self.search(key, code)
     if i >= 0 {
         self.values[i] = value
         return
@@ -301,7 +424,6 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     if self.count >= 600000 {
         assert(false, "a Map can hold at most 600000 keys")
     }
-    let code = key.hash() & 9223372036854775807
     // The hashes first: if a loop is walking the map this fails, with
     // nothing changed yet.
     self.hashes.push(code)
@@ -309,10 +431,11 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     self.values.push(value)
     self.count += 1
     // At least a quarter of the table stays free, so searches are short.
-    if self.hashes.len() * 4 > self.table.len() * 3 {
+    let size = self.table.len()
+    if self.hashes.len() > (if size == 0 { 8 } else { size / 4 * 3 }) {
         self.rebuild()
-    } else {
-        self.place(code, self.hashes.len())
+    } else if size > 0 {
+        self.place(number: self.hashes.len(), missing: i)
     }
 }
 
@@ -339,78 +462,17 @@ fn Map<K, V>.clear(self) -> Nil {
     self.rebuild()
 }
 
-// Put the entry numbered number (from 1) in the table, or in the tree if
-// the places near its hash's are taken.
-fn Map<K, V>.place(self, code: Int, number: Int) -> Nil {
-    let mask = self.table.len() - 1
-    var at = code & mask
-    let end = at + 64
-    while at < end {
-        if self.table[at & mask] == 0 {
-            self.table[at & mask] = number
-            return
-        }
-        at += 1
+// Put the entry numbered number (from 1) where search did not find it.
+fn Map<K, V>.place(self, number: Int, missing: Int) -> Nil {
+    let place = -1 - missing
+    if place < 0x100000 {
+        self.table[place] = number
+        return
     }
     while self.tree.len() <= number {
         self.tree.push(0)
     }
-    self.root = self.graft(self.root, number)
-}
-
-// A tree node: the numbers of the entries on top of the part before it
-// and of the part after it, or 0, which each fit 20 bits; and its level.
-// Levels keep the tree balanced: a node is one level above the one before
-// it, and above or level with the one after it, but never level with two
-// in a row. Nothing (0) has level 0.
-fn Map<K, V>.node(self, number: Int, before: Int, after: Int, level: Int) -> Nil {
-    self.tree[number] = before | after << 20 | level << 40
-}
-
-// Put the entry numbered number in the part of the tree with the entry
-// top on top: the number of the one on top now.
-fn Map<K, V>.graft(self, top: Int, number: Int) -> Int {
-    if top == 0 {
-        self.node(number, 0, 0, 1)
-        return number
-    }
-    let node = self.tree[top]
-    var before = node & 0xfffff
-    var after = node >> 20 & 0xfffff
-    let level = node >> 40
-    let order = self.keys[number - 1].key_order(self.keys[top - 1])
-    if order == 0 {
-        // The key was removed, and is back: its new entry takes the place.
-        self.tree[number] = node
-        self.tree[top] = 0
-        return number
-    }
-    if order < 0 {
-        before = self.graft(before, number)
-    } else {
-        after = self.graft(after, number)
-    }
-    // One before it that is level with it goes on top of it.
-    var on_top = top
-    let left = self.tree[before]
-    if left >> 40 == level {
-        self.node(top, left >> 20 & 0xfffff, after, level)
-        self.node(before, left & 0xfffff, top, level)
-        on_top = before
-    } else {
-        self.node(top, before, after, level)
-    }
-    // Of three level in a row, the middle one goes on top, a level up.
-    let first = self.tree[on_top]
-    let middle = first >> 20 & 0xfffff
-    let second = self.tree[middle]
-    let last = second >> 20 & 0xfffff
-    if self.tree[last] >> 40 == level {
-        self.node(on_top, first & 0xfffff, second & 0xfffff, level)
-        self.node(middle, on_top, last, level + 1)
-        on_top = middle
-    }
-    on_top
+    __graft(self.tree, (place >> 20) - 1, number)
 }
 
 // Drop the removed entries, and make the table again, big enough for as
@@ -431,16 +493,25 @@ fn Map<K, V>.rebuild(self) -> Nil {
         self.keys = keys
         self.values = values
     }
+    self.table = []
+    self.tree = []
+    if self.count <= 8 {
+        return
+    }
     var table = [0, 0, 0, 0, 0, 0, 0, 0]
     // A list holds at most 1048576 items.
     while table.len() < self.count * 2 && table.len() < 1048576 {
         table = table + table
     }
     self.table = table
-    self.tree = []
-    self.root = 0
     for i in 0..self.hashes.len() {
-        self.place(self.hashes[i], i + 1)
+        let key = self.keys[i]
+        var code = self.hashes[i]
+        if code == 0 {
+            code = self.code(key)
+            self.hashes[i] = code
+        }
+        self.place(number: i + 1, missing: self.search(key, code))
     }
 }
 
@@ -451,7 +522,6 @@ fn Map<K, V>.copy(self) -> Map<K, V> {
         values: list(self.values),
         table: list(self.table),
         tree: list(self.tree),
-        root: self.root,
         count: self.count,
     }
 }
@@ -587,12 +657,138 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
     self.iter().all(fn(x) { other.contains(x) })
 }
 
-// Option.
+// Streams: values that arrive over time, from another task or another
+// component. A function whose result is a Stream writes it with yield,
+// and runs as the Stream is read: each yield waits until the reader asks
+// for more. It ends when its code does, or with an error: Err(e)?, or any
+// other ? that returns one. Dropping a Stream early ends its writer at
+// the yield where it waits.
+//
+//     for await part in stream {
+//         show(part?)
+//     }
+
+resource Stream<T, E> {
+    writer: Writer
+    var ended: Bool
+}
+
+// The next item, once there is one, or the error the Stream ended with.
+// None once it ended.
+fn Stream<T, E>.next(self) -> Option<Result<T, E>> {
+    if self.ended {
+        return None
+    }
+    if await __written(self.writer) {
+        return Some(Ok(__item(self.writer)))
+    }
+    self.ended = true
+    match __outcome(self.writer) {
+        Ok(_) => None
+        Err(error) => Some(Err(error))
+    }
+}
+
+fn Stream<T, E>.drop(self) -> Nil {
+    if !self.ended {
+        self.ended = true
+        __stop(self.writer)
+    }
+}
+
+// Option. Without a value, ok_or gives an error to return with ?, and
+// unwrap_or another value, for where that one is right and hides nothing.
 
 fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value
         None => default
+    }
+}
+
+// The value changed by f, if there is one.
+fn Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U> {
+    match self {
+        Some(value) => Some(await f(value))
+        None => None
+    }
+}
+
+// What f makes of the value, if there is one, where f may give None too.
+fn Option<T>.and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+    match self {
+        Some(value) => await f(value)
+        None => None
+    }
+}
+
+// The value, or this error if there is none:
+//
+//     let port = ports.get(name).ok_or("no port for {name}")?
+fn Option<T>.ok_or<E>(own self, own error: E) -> Result<T, E> {
+    match self {
+        Some(value) => Ok(value)
+        None => Err(error)
+    }
+}
+
+// The value, which must be there: without one the program stops, saying
+// why. Only for a None that would be a bug in the program itself:
+//
+//     let text = digits.utf8().expect("digits are UTF-8")
+fn Option<T>.expect(own self, why: Str) -> T {
+    match self {
+        Some(value) => value
+        None => while true {
+            assert(false, why)
+        }
+    }
+}
+
+// Result.
+
+// The value, which must be there: with an error the program stops, saying
+// why and what the error is. As Option.expect, only for a bug.
+fn Result<T, E>.expect(own self, why: Str) -> T {
+    match self {
+        Ok(value) => value
+        Err(error) => while true {
+            assert(false, "{why}: {error}")
+        }
+    }
+}
+
+// The value, if there is one, without the error.
+fn Result<T, E>.ok(own self) -> Option<T> {
+    match self {
+        Ok(value) => Some(value)
+        Err(_) => None
+    }
+}
+
+// The result with its value, if it has one, changed by f.
+fn Result<T, E>.map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+    match self {
+        Ok(value) => Ok(await f(value))
+        Err(error) => Err(error)
+    }
+}
+
+// The result with its error, if it has one, changed by f:
+//
+//     let n = text.parse_int().map_err(fn(e) { "line {line}: {e}" })?
+fn Result<T, E>.map_err<F>(own self, f: fn(E) -> F) -> Result<T, F> {
+    match self {
+        Ok(value) => Ok(value)
+        Err(error) => Err(await f(error))
+    }
+}
+
+// What f makes of the value, if there is one, where f may fail too.
+fn Result<T, E>.and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+    match self {
+        Ok(value) => await f(value)
+        Err(error) => Err(error)
     }
 }
 
@@ -643,11 +839,11 @@ fn Char.to_ascii_lowercase(self) -> Char {
 // Bytes, as ASCII: for code that reads text a byte at a time.
 
 fn U8.is_ascii_digit(self) -> Bool {
-    self >= u8('0') && self <= u8('9')
+    self >= '0' && self <= '9'
 }
 
 fn U8.is_ascii_alphabetic(self) -> Bool {
-    (self >= u8('a') && self <= u8('z')) || (self >= u8('A') && self <= u8('Z'))
+    (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z')
 }
 
 fn U8.is_ascii_alphanumeric(self) -> Bool {
@@ -655,7 +851,7 @@ fn U8.is_ascii_alphanumeric(self) -> Bool {
 }
 
 fn U8.is_ascii_whitespace(self) -> Bool {
-    self == u8(' ') || self == u8('\t') || self == u8('\n') || self == u8('\r') || self == 12
+    self == ' ' || self == '\t' || self == '\n' || self == '\r' || self == 12
 }
 
 // How many bytes the character takes in UTF-8: 1 to 4.
@@ -694,11 +890,7 @@ fn StrBuilder.byte_len(self) -> Int {
 }
 
 fn StrBuilder.to_str(self) -> Str {
-    // Only strings went in, so the bytes are UTF-8.
-    match self.bytes.utf8() {
-        Some(s) => s
-        None => ""
-    }
+    self.bytes.utf8().expect("only strings went in")
 }
 
 // Strings. A string's methods say what they count: byte_len, byte_at,
@@ -751,17 +943,11 @@ fn Str.byte_find(self, part: Str) -> Option<Int> {
 // Where part first starts in the string, in characters: for substring
 // and char_at.
 fn Str.find(self, part: Str) -> Option<Int> {
-    match self.byte_find(part) {
-        Some(at) => Some(self.byte_slice(0, at).char_len())
-        None => None
-    }
+    self.byte_find(part).map(fn(at) { self.byte_slice(start: 0, end: at).char_len() })
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    match self.byte_find(part) {
-        Some(_) => true
-        None => false
-    }
+    self.byte_find(part) is Some(_)
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.
@@ -773,7 +959,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
     while !done {
         match self.byte_find_from(from, at) {
             Some(found) => {
-                out.push(self.byte_slice(at, found))
+                out.push(self.byte_slice(start: at, end: found))
                 out.push(to)
                 at = found + from.byte_len()
             }
@@ -782,7 +968,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
             }
         }
     }
-    out.push(self.byte_slice(at, self.byte_len()))
+    out.push(self.byte_slice(start: at, end: self.byte_len()))
     out.to_str()
 }
 
@@ -793,7 +979,7 @@ fn Str.trim_start(self) -> Str {
     while start < self.byte_len() && self.byte_at(start).is_ascii_whitespace() {
         start += 1
     }
-    self.byte_slice(start, self.byte_len())
+    self.byte_slice(start: start, end: self.byte_len())
 }
 
 // The string without ASCII whitespace at its end.
@@ -802,7 +988,7 @@ fn Str.trim_end(self) -> Str {
     while end > 0 && self.byte_at(end - 1).is_ascii_whitespace() {
         end -= 1
     }
-    self.byte_slice(0, end)
+    self.byte_slice(start: 0, end: end)
 }
 
 // The string without ASCII whitespace at either end.
@@ -817,22 +1003,22 @@ fn Str.lines(self) -> List<Str> {
     var start = 0
     var i = 0
     while i < self.byte_len() {
-        if self.byte_at(i) == u8('\n') {
+        if self.byte_at(i) == '\n' {
             var end = i
-            if end > start && self.byte_at(end - 1) == u8('\r') {
+            if end > start && self.byte_at(end - 1) == '\r' {
                 end -= 1
             }
-            out.push(self.byte_slice(start, end))
+            out.push(self.byte_slice(start: start, end: end))
             start = i + 1
         }
         i += 1
     }
     if start < self.byte_len() {
         var end = self.byte_len()
-        if self.byte_at(end - 1) == u8('\r') {
+        if self.byte_at(end - 1) == '\r' {
             end -= 1
         }
-        out.push(self.byte_slice(start, end))
+        out.push(self.byte_slice(start: start, end: end))
     }
     out
 }
@@ -843,8 +1029,8 @@ fn Str.parse_int(self) -> Result<Int, Str> {
     let bad = Err("\"{self}\" is not an Int")
     var i = 0
     var negative = false
-    if self.byte_len() > 0 && (self.byte_at(0) == u8('-') || self.byte_at(0) == u8('+')) {
-        negative = self.byte_at(0) == u8('-')
+    if self.byte_len() > 0 && (self.byte_at(0) == '-' || self.byte_at(0) == '+') {
+        negative = self.byte_at(0) == '-'
         i = 1
     }
     if i == self.byte_len() {
@@ -856,10 +1042,10 @@ fn Str.parse_int(self) -> Result<Int, Str> {
     let smallest = -9223372036854775807 - 1
     while i < self.byte_len() {
         let b = self.byte_at(i)
-        if b < u8('0') || b > u8('9') {
+        if b < '0' || b > '9' {
             return bad
         }
-        let digit = int(b - u8('0'))
+        let digit = int(b - '0')
         if n < (smallest + digit) / 10 {
             return bad
         }

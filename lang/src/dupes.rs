@@ -21,7 +21,9 @@
 //! `squire health` lists the shorter repeats too, so a file's distance
 //! to the limit shows before it is reached.
 
-use crate::ast::{At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk};
+use crate::ast::{
+    Args, At, Block, Expr, FnDef, Maker, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk,
+};
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use std::collections::{HashMap, HashSet};
@@ -336,7 +338,7 @@ impl CodeLines {
 fn is_definition(kind: &StmtKind) -> bool {
     matches!(
         kind,
-        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_)
+        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..)
     )
 }
 
@@ -350,19 +352,20 @@ fn blocks(program: &Block) -> Vec<&Block> {
 
 fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a FnDef>) {
     let mut defs: Vec<&'a FnDef> = Vec::new();
-    walk(block, false, &mut |node| match node {
+    walk(block, false, &mut |node, _| match node {
         Node::Stmt(StmtKind::Fn(def)) | Node::Expr(Expr::Fn(def)) => defs.push(def),
         Node::Stmt(StmtKind::Impl(imp)) => defs.extend(imp.methods.iter().map(|m| &**m)),
         Node::Stmt(StmtKind::Trait(t)) => {
             defs.extend(t.methods.iter().filter(|m| m.default).map(|m| &*m.def))
         }
-        Node::Expr(Expr::Block(inner)) => out.push(inner),
+        Node::Expr(Expr::Block(inner) | Expr::Body(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
-        Node::Expr(Expr::While(_, body)) => out.push(body),
-        Node::Expr(Expr::For(_, _, body)) => out.push(body),
+        Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
+        Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
-    for def in defs {
+    // Those that check a type's rules are not the program's own code.
+    for def in defs.into_iter().filter(|def| !def.is_check()) {
         fns.push(def);
         out.push(&def.body);
         walk_blocks(&def.body, out, fns);
@@ -418,18 +421,24 @@ impl Names {
             for param in &def.params {
                 locals.insert(param.name.clone());
             }
-            walk(&def.body, false, &mut |node| match node {
+            walk(&def.body, false, &mut |node, _| match node {
                 Node::Stmt(StmtKind::Let(name, ..)) => {
                     locals.insert(name.clone());
                 }
                 Node::Stmt(StmtKind::Unpack(pattern, _)) => {
                     locals.extend(pattern.names().into_iter().cloned())
                 }
+                Node::Stmt(StmtKind::LetElse(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned())
+                }
                 Node::Stmt(StmtKind::Fn(def)) => locals.extend(def.name.clone()),
                 Node::Expr(Expr::For(name, ..)) => {
                     locals.insert(name.clone());
                 }
-                Node::Expr(Expr::Match(_, arms)) => {
+                Node::Expr(Expr::WhileLet(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned());
+                }
+                Node::Expr(Expr::Match(_, arms, _)) => {
                     for arm in arms {
                         locals.extend(arm.pattern.names().into_iter().cloned());
                     }
@@ -522,6 +531,10 @@ impl Items<'_> {
             self.label(format!("param own={}", param.own));
             self.bind(&param.name);
             self.ty(&param.ty);
+            if let Some(default) = &param.default {
+                self.label("default");
+                self.expr(default);
+            }
         }
         self.ty(&def.ret);
         self.block(&def.body);
@@ -539,6 +552,12 @@ impl Items<'_> {
                 self.label("unpack");
                 self.pattern(pattern);
                 self.expr(value);
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.label("let else");
+                self.expr(value);
+                self.block(otherwise);
+                self.pattern(pattern);
             }
             StmtKind::Type(def) => self.label(format!("type {}", def.name)),
             StmtKind::Trait(def) => self.label(format!("trait {}", def.name)),
@@ -578,6 +597,11 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Contract(contract) => {
+                self.label(format!("contract {}", contract.ensures));
+                self.expr(&contract.condition);
+            }
+            StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
                 self.expr(expr);
@@ -592,17 +616,28 @@ impl Items<'_> {
         }
     }
 
+    fn args(&mut self, args: &Args) {
+        for name in args.names.iter().flatten() {
+            self.label(format!("name {}", name.node));
+        }
+        self.exprs("args", &args.given);
+    }
+
     fn expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Nil => self.label("nil"),
             Expr::Bool(b) => self.literal("Bool", b.to_string()),
             Expr::Int(n, width) => self.literal(format!("{:?}", width.get()), n.to_string()),
             Expr::Float(x) => self.literal("Float", format!("{x:?}")),
-            Expr::Char(c) => self.literal("Char", format!("{c:?}")),
+            Expr::Char(c, byte) => {
+                let ty = if byte.get() { "U8" } else { "Char" };
+                self.literal(ty, format!("{c:?}"))
+            }
             Expr::Str(s) => self.literal("Str", format!("{s:?}")),
             Expr::List(items, _) => self.exprs("list", items),
             Expr::Tuple(items) => self.exprs("tuple", items),
             Expr::Var(name) => self.name(name),
+            Expr::Case(case) => self.label(format!("case {}", case.full())),
             Expr::Unary(op, e) => {
                 self.label(format!("unary {op:?}"));
                 self.expr(e);
@@ -653,14 +688,14 @@ impl Items<'_> {
                         self.expr(callee);
                     }
                 }
-                self.exprs("args", args);
+                self.args(args);
             }
             Expr::Method(base, name, args, callee) => {
                 self.label(format!("method {name} {:?}", callee.borrow()));
                 self.expr(base);
-                self.exprs("args", args);
+                self.args(args);
             }
-            Expr::Block(block) => self.block(block),
+            Expr::Block(block) | Expr::Body(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
                 self.label(format!("if {}", otherwise.is_some()));
                 self.expr(cond);
@@ -674,7 +709,13 @@ impl Items<'_> {
                 self.expr(cond);
                 self.block(body);
             }
-            Expr::For(name, iter, body) => {
+            Expr::WhileLet(pattern, value, body) => {
+                self.label("while let");
+                self.expr(value);
+                self.pattern(pattern);
+                self.block(body);
+            }
+            Expr::For(name, iter, body, _) => {
                 self.label("for");
                 self.bind(name);
                 self.expr(iter);
@@ -690,7 +731,8 @@ impl Items<'_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, _) => {
+                let name = made(name);
                 self.label(format!("record {name} {} {}", fields.len(), base.is_some()));
                 for (field, value) in fields {
                     self.label(format!("field {field}"));
@@ -700,11 +742,15 @@ impl Items<'_> {
                     self.expr(base);
                 }
             }
-            Expr::Match(scrutinee, arms) => {
-                self.label(format!("match {}", arms.len()));
+            Expr::Match(scrutinee, arms, form) => {
+                self.label(format!("{form:?} {}", arms.len()));
                 self.expr(scrutinee);
                 for arm in arms {
                     self.pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.label("guard");
+                        self.expr(guard);
+                    }
                     self.expr(&arm.body);
                 }
             }
@@ -720,12 +766,21 @@ impl Items<'_> {
             }
             Pattern::Int(n) => self.literal("pattern Int", n.to_string()),
             Pattern::Char(c) => self.literal("pattern Char", format!("{c:?}")),
+            Pattern::Range(range) => self.literal("pattern range", range.to_string()),
             Pattern::Str(s) => self.literal("pattern Str", format!("{s:?}")),
             Pattern::Bool(b) => self.literal("pattern Bool", b.to_string()),
             Pattern::Case(case, inner) => {
-                self.label(format!("case {case} {}", inner.is_some()));
+                self.label(format!("case pattern {} {}", case.full(), inner.is_some()));
                 if let Some(inner) = inner {
                     self.pattern(inner);
+                }
+            }
+            Pattern::Fields(p) => {
+                let name = made(&p.name);
+                self.label(format!("fields pattern {name} {} {}", p.fields.len(), p.rest));
+                for (field, pattern) in &p.fields {
+                    self.label(format!("field {field}"));
+                    self.pattern(pattern);
                 }
             }
             Pattern::Tuple(parts) => {
@@ -734,7 +789,21 @@ impl Items<'_> {
                     self.pattern(part);
                 }
             }
+            Pattern::Or(either) => {
+                self.label(format!("either pattern {}", either.len()));
+                for pattern in either {
+                    self.pattern(pattern);
+                }
+            }
         }
+    }
+}
+
+/// The label of what a `Name { ... }` makes, or takes apart.
+fn made(name: &Maker) -> String {
+    match name {
+        Maker::Record(name) => name.to_string(),
+        Maker::Case(case) => format!("case {}", case.full()),
     }
 }
 
@@ -743,7 +812,6 @@ mod tests {
     use super::*;
     use crate::check::Checker;
     use crate::diag::check_program;
-    use crate::parser::parse;
     use crate::session::PRELUDE;
 
     /// The errors in `source`: their lines and messages.
@@ -999,6 +1067,33 @@ print(a([1]) + b([2]) + c([3]))
     }
 
     #[test]
+    fn long_rules_of_two_types_are_no_repeat() {
+        let of = |name: &str, base: &str, parts: [&str; 5]| {
+            format!(
+                "type {name} = {base}\n    where {}\n",
+                parts.join(" &&\n        ")
+            )
+        };
+        let low = of(
+            "Low",
+            "Int",
+            ["self > 0", "self < 90", "self != 7", "self != 8", "self != 9"],
+        );
+        let word = of(
+            "Word",
+            "Str",
+            [
+                "self.byte_len() > 0",
+                "!self.contains(\" \")",
+                "self.char_len() < 9",
+                "self != \"a\"",
+                "!self.starts_with(\"-\")",
+            ],
+        );
+        assert_eq!(errors(&format!("{low}{word}")).len(), 0);
+    }
+
+    #[test]
     fn todos_do_not_stop_the_check() {
         let source = SUMS.replace(
             "print(total",
@@ -1010,7 +1105,7 @@ print(a([1]) + b([2]) + c([3]))
 
     #[test]
     fn the_prelude_has_no_repeats() {
-        let prelude = parse(PRELUDE).expect("the prelude parses");
+        let prelude = crate::parser::prelude();
         Checker::default()
             .check_program(&prelude)
             .expect("the prelude checks");

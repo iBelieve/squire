@@ -1,0 +1,457 @@
+use @/checksum/{NOTHING, crc32c}
+use @/orphans/PRESENT
+use disk/{Disk, SECTOR, read_bytes}
+
+/// What the superblock says of how the file system is laid out.
+pub record Superblock {
+    /// A block's size in bytes, and how many there are.
+    block_size: Int,
+    blocks: Int,
+    /// The first block group's first block: 1 with blocks of 1 KiB, else 0.
+    first_block: Int,
+    blocks_per_group: Int,
+    inodes: Int,
+    inodes_per_group: Int,
+    inode_size: Int,
+    /// The size of a block group's descriptor.
+    descriptor_size: Int,
+    uuid: Bytes,
+    label: Str,
+    /// The journal's inode: 0 if there is none on this disk. And whether it may
+    /// have changes to replay.
+    journal: Int,
+    recovers: Bool,
+    /// Whether it was found to have errors.
+    has_errors: Bool,
+    /// The first inode on the list of those to remove or cut (orphans.sq), or
+    /// 0; and the file that lists others, if it has any.
+    orphans: Int,
+    orphan_file: Option<Int>,
+    /// Whether files can have 2 TiB or more on the disk.
+    huge_files: Bool,
+    /// What the checksums go on from (checksum.sq), if it has any.
+    seed: Option<U32>,
+    /// Whether it has the checksum it should, if it has any.
+    sound: Bool,
+    /// How many groups after each other keep their maps and inodes together.
+    groups_together: Int,
+    /// How many blocks after the descriptors are for those of more groups.
+    spare_blocks: Int,
+    /// Which groups start with a copy of the superblock and descriptors.
+    copies: Copies,
+}
+
+/// Groups: all of them; the first, the second, and those whose number is a
+/// power of 3, 5 or 7; or the first and these two (0 for none).
+pub enum Copies {
+    InAll,
+    InPowers,
+    InTwo { a: Int, b: Int },
+}
+
+/// Where the superblock is, and its size, in bytes.
+pub let START = 1024
+pub let SIZE = 1024
+
+/// The superblock on the disk: the fields this uses.
+record OnDisk le {
+    inodes: U32 at 0x0
+    blocks_low: U32 at 0x4
+    first_block: U32 at 0x14
+    /// The block size is 1 KiB shifted by this.
+    block_shift: U32 at 0x18
+    blocks_per_group: U32 at 0x20
+    inodes_per_group: U32 at 0x28
+    magic: U16 at 0x38
+    /// What was last known of the file system: whether it had errors.
+    state: U16 at 0x3a
+    /// 0 in the first ext2 version, which has none of the fields below.
+    revision: U32 at 0x4c
+    inode_size: U16 at 0x58
+    /// The features a program can ignore, those it has to know to read the
+    /// disk, and those it has to know to write to it.
+    compat: U32 at 0x5c
+    incompat: U32 at 0x60
+    read_only: U32 at 0x64
+    uuid: Bytes at 0x68..0x78
+    label: Bytes at 0x78..0x88
+    spare_blocks: U16 at 0xce
+    journal: U32 at 0xe0
+    /// The first of the files to remove or cut (orphans.sq).
+    orphans: U32 at 0xe8
+    /// These two count only with the feature WIDE.
+    descriptor_size: U16 at 0xfe
+    blocks_high: U32 at 0x150
+    /// How many groups are together is 1 shifted by this.
+    group_shift: U8 at 0x174
+    /// Which checksum it has: there is only one.
+    checksum_type: U8 at 0x175
+    copy_a: U32 at 0x24c
+    copy_b: U32 at 0x250
+    /// Counts only with the feature CHECKSUM_SEED.
+    seed: U32 at 0x270
+    /// Counts only with the feature PRESENT.
+    orphan_file: U32 at 0x280
+    checksum: U32 at 0x3fc
+}
+
+/// Where its checksum is, which is of all before it.
+let SUM_AT = 0x3fc
+let CRC32C = u8(1)
+
+let MAGIC = u16(0xef53)
+
+/// Features a program has to know to read the disk ("incompat"): those this
+/// one needs or can read, then the names of those it cannot. Others only
+/// matter for writing, or can be ignored.
+let FILE_TYPES = u32(0x2)
+let EXTENTS = u32(0x40)
+let WIDE = u32(0x80)
+let FLEXIBLE_GROUPS = u32(0x200)
+let CHECKSUM_SEED = u32(0x2000)
+let LARGE_FOLDERS = u32(0x4000)
+let KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
+
+let REFUSED = [
+    (u32(0x1), "compression"),
+    (u32(0x4), "changes in its journal that are not replayed"),
+    (u32(0x8), "only a journal, for another disk"),
+    (u32(0x10), "meta block groups"),
+    (u32(0x100), "protection against several mounts"),
+    (u32(0x400), "attributes in inodes of their own"),
+    (u32(0x1000), "data in folder entries"),
+    (u32(0x8000), "files inside inodes"),
+    (u32(0x10000), "encryption"),
+]
+
+/// What a journal that is not replayed sets in `incompat`.
+let RECOVER = u32(0x4)
+
+/// Features in `compat`: a journal, and copies of the superblock in only two
+/// groups.
+let JOURNAL = u32(0x4)
+let TWO_COPIES = u32(0x200)
+
+/// Features one has to know to write to the disk ("ro_compat"): copies of
+/// the superblock in some groups only, files of 2 GiB and more, files of
+/// 2 TiB and more, folders of any number of folders, larger inodes,
+/// checksums (checksum.sq), and a file with something in it that lists files
+/// to remove (orphans.sq).
+let FEW_COPIES = u32(0x1)
+let LARGE_FILES = u32(0x2)
+let HUGE_FILES = u32(0x8)
+let CHECKSUMS = u32(0x400)
+let WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS | PRESENT
+
+/// The state of a file system found to have errors.
+let ERRORS = u16(0x2)
+
+/// The superblock of the file system on `disk`, or why this cannot read it,
+/// or write to it if it is to be `written`. One that is may have changes in
+/// its journal.
+pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, Str> {
+    let size = disk.sectors()? * SECTOR
+    if size < START + SIZE {
+        return Err("the disk is too small to have a file system")
+    }
+    let all = read_bytes(disk, start: START, count: SIZE)?
+    let raw = OnDisk.from_bytes(all, 0)?
+    if raw.magic != MAGIC {
+        return Err("the disk has no ext4 file system")
+    }
+    if raw.revision == 0 {
+        return Err("the file system is of the first ext2 version, which has no features")
+    }
+    let has_checksums = raw.read_only & CHECKSUMS != 0
+    if has_checksums {
+        if raw.checksum_type != CRC32C {
+            return Err("the file system has checksums of an unknown kind")
+        }
+    }
+    let sound = !has_checksums || is_sound(all)
+    // A crash can leave half of the superblock that a commit was writing, and
+    // then the journal has all of it (Journal.open).
+    if !sound && !(written && raw.incompat & RECOVER != 0) {
+        return damaged_superblock()
+    }
+    check_features(if written { raw.incompat & !RECOVER } else { raw.incompat })?
+    if written {
+        raw.check_writable()?
+    }
+
+    if raw.block_shift > 5 {
+        return Err("the file system's blocks are larger than 32 KiB")
+    }
+    let block_size = 1024 << raw.block_shift
+    let wide = raw.incompat & WIDE != 0
+    let superblock = Superblock {
+        block_size: block_size,
+        blocks: int(raw.blocks_low) + if wide { int(raw.blocks_high) << 32 } else { 0 },
+        first_block: int(raw.first_block),
+        blocks_per_group: int(raw.blocks_per_group),
+        inodes: int(raw.inodes),
+        inodes_per_group: int(raw.inodes_per_group),
+        inode_size: int(raw.inode_size),
+        descriptor_size: if wide { int(raw.descriptor_size) } else { 32 },
+        uuid: raw.uuid,
+        label: label(raw.label),
+        journal: int(raw.journal),
+        recovers: raw.incompat & RECOVER != 0,
+        has_errors: raw.state & ERRORS != 0,
+        orphans: int(raw.orphans),
+        orphan_file: raw.orphan_list(),
+        huge_files: raw.read_only & HUGE_FILES != 0,
+        seed: if !has_checksums {
+            None
+        } else if raw.incompat & CHECKSUM_SEED != 0 {
+            Some(raw.seed)
+        } else {
+            Some(crc32c(NOTHING, raw.uuid))
+        },
+        sound: sound,
+        groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
+        spare_blocks: int(raw.spare_blocks),
+        copies: raw.copies(),
+    }
+    superblock.check(size)?
+    Ok(superblock)
+}
+
+/// The orphan file, if there can be something in it.
+fn OnDisk.orphan_list(self) -> Option<Int> {
+    if self.read_only & PRESENT != 0 { Some(int(self.orphan_file)) } else { None }
+}
+
+fn OnDisk.copies(self) -> Copies {
+    if self.compat & TWO_COPIES != 0 {
+        .InTwo { a: int(self.copy_a), b: int(self.copy_b) }
+    } else if self.read_only & FEW_COPIES != 0 {
+        .InPowers
+    } else {
+        .InAll
+    }
+}
+
+fn OnDisk.check_writable(self) -> Result<Nil, Str> {
+    if self.compat & JOURNAL == 0 || self.journal == 0 {
+        return Err("the file system has no journal, so a crash could damage it: it cannot be written to")
+    }
+    let unknown = self.read_only & !WRITES
+    if unknown != 0 {
+        return Err("the file system has features that cannot be written yet ({unknown.hex()})")
+    }
+    if self.read_only & LARGE_FILES == 0 {
+        return Err("the file system is not made for files of 2 GiB, so it cannot be written to")
+    }
+    // What the journal has to replay can still change this.
+    if self.incompat & RECOVER == 0 && self.state & ERRORS != 0 {
+        return has_errors()
+    }
+    Ok(nil)
+}
+
+/// The checksum of the superblock that `raw` has from byte `at` on.
+fn own_sum(raw: Bytes, at: Int) -> U32 {
+    crc32c(NOTHING, raw[at..at + SUM_AT])
+}
+
+/// Whether the superblock `raw` has its checksum, or would if it said the
+/// opposite of whether the journal has changes. That takes half of what is
+/// written, and a crash can come between the two.
+fn is_sound(raw: Bytes) -> Bool {
+    let sum = raw.u32_le(SUM_AT)
+    let recovers = raw.u32_le(0x60) & RECOVER != 0
+    sum == own_sum(raw, 0) || recovering(bytes(raw), 0, !recovers).u32_le(SUM_AT) == sum
+}
+
+/// Say in `raw`, which has a superblock from byte `at` on, whether the
+/// journal has changes to replay. All that goes to the disk comes through
+/// here, so this gives it its checksum too.
+pub fn recovering(own raw: Bytes, at: Int, yes: Bool) -> Bytes {
+    let features = raw.u32_le(at + 0x60)
+    raw.set_le(at + 0x60, if yes { features | RECOVER } else { features & !RECOVER })
+    if raw.u32_le(at + 0x64) & CHECKSUMS != 0 {
+        raw.set_le(at + SUM_AT, own_sum(raw, at))
+    }
+    raw
+}
+
+fn check_features(features: U32) -> Result<Nil, Str> {
+    let refused = REFUSED.iter().filter(fn(f) { features & f.0 != 0 }).map(fn(f) { f.1 }).to_list()
+    if refused.len() > 0 {
+        return Err("the file system has {refused.join(", ")}, which cannot be read yet")
+    }
+    let unknown = features & !KNOWN
+    if unknown != 0 {
+        return Err("the file system has unknown features ({unknown.hex()})")
+    }
+    if features & FILE_TYPES == 0 || features & EXTENTS == 0 {
+        return Err("the file system is older than ext4: its files have no extents, or its folders no types")
+    }
+    Ok(nil)
+}
+
+/// Fail unless the sizes and counts fit each other and a disk of
+/// `disk_size` bytes, so that all that is worked out from them is on it.
+fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
+    let first_block = if self.block_size == 1024 { 1 } else { 0 }
+    let most_per_group = self.block_size * 8
+    let sizes_fit = is_power_of_2(self.inode_size) && self.inode_size >= 128 &&
+        self.inode_size <= self.block_size && is_power_of_2(self.descriptor_size) &&
+        self.descriptor_size >= 32 && self.descriptor_size <= self.block_size
+    let counts_fit = self.first_block == first_block && self.blocks > first_block &&
+        in_group(count: self.blocks_per_group, most: most_per_group) &&
+        in_group(count: self.inodes_per_group, most: most_per_group)
+    if !sizes_fit || !counts_fit {
+        return damaged_superblock()
+    }
+    // First, as the sums below are only sure to fit for a disk there can be.
+    if self.blocks > disk_size / self.block_size {
+        return Err("the file system is larger than its disk")
+    }
+    if self.inodes != self.groups() * self.inodes_per_group {
+        return damaged_superblock()
+    }
+    Ok(nil)
+}
+
+pub fn has_errors<T>() -> Result<T, Str> {
+    Err("the file system has errors to repair, with e2fsck, before it can be written to")
+}
+
+pub fn damaged_superblock<T>() -> Result<T, Str> {
+    Err("the file system's superblock is damaged")
+}
+
+/// The block that has the superblock, and where in it.
+pub fn Superblock.place(self) -> (Int, Int) {
+    (START / self.block_size, START % self.block_size)
+}
+
+/// How many block groups there are: the last may be smaller.
+pub fn Superblock.groups(self) -> Int {
+    (self.blocks - self.first_block + self.blocks_per_group - 1) / self.blocks_per_group
+}
+
+/// Whether group `number` starts with a copy of the superblock and the
+/// descriptors (in the first, they are no copies).
+pub fn Superblock.has_copy(self, number: Int) -> Bool {
+    match self.copies {
+        .InAll => true,
+        .InPowers => number <= 1 || [3, 5, 7].iter().any(fn(base) { is_power(n: number, base: base) }),
+        .InTwo { a, b } => number == 0 || number == a || number == b,
+    }
+}
+
+fn is_power(n: Int, base: Int) -> Bool {
+    var left = n
+    while left % base == 0 {
+        left /= base
+    }
+    left == 1
+}
+
+fn in_group(count: Int, most: Int) -> Bool {
+    count > 0 && count <= most
+}
+
+fn is_power_of_2(n: Int) -> Bool {
+    n > 0 && n & (n - 1) == 0
+}
+
+/// The text in `field`, up to its first zero byte: none if it is not text.
+fn label(field: Bytes) -> Str {
+    var end = 0
+    while end < field.len() && field[end] != 0 {
+        end += 1
+    }
+    field[0..end].utf8().unwrap_or("")
+}
+
+test "features this cannot read are named" {
+    assert_eq(check_features(KNOWN), Ok(nil))
+    assert_eq(
+        check_features(KNOWN | 0x4 | 0x10000),
+        Err("the file system has changes in its journal that are not replayed, encryption, which cannot be read yet"),
+    )
+    assert_eq(check_features(KNOWN | 0x8000_0000), Err("the file system has unknown features (80000000)"))
+    assert_eq(
+        check_features(FILE_TYPES),
+        Err("the file system is older than ext4: its files have no extents, or its folders no types"),
+    )
+}
+
+/// The superblock of a disk with two groups.
+fn small() -> Superblock {
+    Superblock {
+        block_size: 1024,
+        blocks: 9000,
+        first_block: 1,
+        blocks_per_group: 8192,
+        inodes: 256,
+        inodes_per_group: 128,
+        inode_size: 256,
+        descriptor_size: 32,
+        uuid: bytes(16),
+        label: "",
+        journal: 8,
+        recovers: false,
+        has_errors: false,
+        orphans: 0,
+        orphan_file: None,
+        huge_files: true,
+        seed: None,
+        sound: true,
+        groups_together: 1,
+        spare_blocks: 0,
+        copies: .InAll,
+    }
+}
+
+test "a superblock whose numbers do not fit is refused" {
+    let good = small()
+    let disk = 9000 * 1024
+    assert_eq(good.groups(), 2)
+    assert_eq(good.check(disk), Ok(nil))
+    assert_eq(good.check(disk - 1), Err("the file system is larger than its disk"))
+    for bad in [
+        Superblock { inodes: 255, ..good },
+        Superblock { inode_size: 200, ..good },
+        Superblock { descriptor_size: 16, ..good },
+        Superblock { first_block: 0, ..good },
+        Superblock { blocks_per_group: 0, ..good },
+        Superblock { inodes_per_group: 8193, ..good },
+    ] {
+        assert_eq(bad.check(disk), damaged_superblock())
+    }
+}
+
+test "groups with a copy of the superblock" {
+    assert_eq((1..130).iter().filter(fn(n) { is_power(n: n, base: 3) || is_power(n: n, base: 5) }).to_list(), [1, 3, 5, 9, 25, 27, 81, 125])
+    let with_copy = fn(copies: Copies) {
+        let layout = Superblock { copies, ..small() }
+        (0..10).iter().filter(fn(n) { layout.has_copy(n) }).to_list()
+    }
+    assert_eq(with_copy(.InAll).len(), 10)
+    assert_eq(with_copy(.InPowers), [0, 1, 3, 5, 7, 9])
+    assert_eq(with_copy(.InTwo { a: 1, b: 8 }), [0, 1, 8])
+}
+
+test "a label ends at its first zero" {
+    assert_eq(label(bytes("squire") + bytes(10)), "squire")
+    assert_eq(label(bytes("sixteen letters!")), "sixteen letters!")
+    assert_eq(label(bytes([u8(0xff)])), "")
+}
+
+test "features that have to be known to write are refused" {
+    let good = OnDisk { compat: JOURNAL, journal: 8, read_only: LARGE_FILES, incompat: 0, state: 1, ..OnDisk.from_bytes(bytes(SIZE), 0)? }
+    assert_eq(good.check_writable(), Ok(nil))
+    for bad in [
+        OnDisk { journal: 0, ..good },
+        OnDisk { read_only: LARGE_FILES | 0x4, ..good },
+        OnDisk { read_only: 0, ..good },
+        OnDisk { state: ERRORS, ..good },
+    ] {
+        assert(bad.check_writable() is Err(_), "it could be written to")
+    }
+}

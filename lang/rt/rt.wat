@@ -8,7 +8,7 @@
 ;; Sized integers are i64s holding their value (a U64 its bits).
 ;; A list is a struct of its length and a GC array with room for more; the
 ;; lists of Str, Int and Float are defined here because the runtime makes
-;; them (split, ranges, sorting), and the compiler uses these types for them.
+;; them (split, ranges), and the compiler uses these types for them.
 ;;
 ;; Errors a program can hit at run time (an index out of range, an Int
 ;; overflowing) throw $fail with the message the interpreter would give.
@@ -24,18 +24,24 @@
   (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int))) (field $walkers (mut i32))))
   (type $arr_float (array (mut f64)))
   (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float))) (field $walkers (mut i32))))
-  ;; A Char is its code point.
-  (type $arr_char (array (mut i32)))
-  (type $list_char (struct (field $len (mut i32)) (field $items (mut (ref null $arr_char))) (field $walkers (mut i32))))
+  ;; Lists of small integers hold them at their own size, signed or not;
+  ;; a U8's or S8's array is $bytes. A Char is its code point.
+  (type $list_8 (struct (field $len (mut i32)) (field $items (mut (ref null $bytes))) (field $walkers (mut i32))))
+  (type $arr_16 (array (mut i16)))
+  (type $list_16 (struct (field $len (mut i32)) (field $items (mut (ref null $arr_16))) (field $walkers (mut i32))))
+  (type $arr_32 (array (mut i32)))
+  (type $list_32 (struct (field $len (mut i32)) (field $items (mut (ref null $arr_32))) (field $walkers (mut i32))))
   (type $range (struct (field $start i64) (field $end i64)))
   ;; A list: its length, an array with room for more, and how many loops
   ;; are walking it (while any is, it cannot change).
-  ;; Bytes: like a list, its length and an array with room for more.
-  (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
+  ;; Bytes: like a list, its length and an array with room for more; and
+  ;; whether other Bytes may have the same array.
+  (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes))) (field $shared (mut i32))))
   ;; What a program owes a drop to later: a resource (or a value holding
-  ;; one) and the function that drops it. Kept in lists the compiler makes.
+  ;; one), the function that drops it, and how many calls of async exports
+  ;; had begun by then ($opened). Kept in lists the compiler makes.
   (type $drop_fn (func (param anyref)))
-  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
+  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn)) (field $opened i64)))
   (type $owed_list (array (mut (ref null $owed))))
   ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
   ;; `at_once` starts. Each keeps the frames of its functions while it is
@@ -60,9 +66,63 @@
     (field $failed (mut (ref null $bytes)))
     ;; Its fields replaced ($owed_deferred), while another task runs.
     (field $owed (mut (ref null $owed_list)))
-    (field $owed_len (mut i32))))
+    (field $owed_len (mut i32))
+    ;; As it waits for a call of the host's: what the call uses of linear
+    ;; memory (a region, see `fmt.rs`), where its result goes too.
+    (field $memory (mut i32))
+    ;; As it waited for a read or write of a stream: how that went.
+    (field $copied (mut i32))
+    ;; Whether it did not start yet, though it is in the run queue ($spawn).
+    (field $fresh (mut i32))))
+  (type $tasks (array (mut (ref null $task))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
+  ;; One run of `main` as tasks: a program's, or a call of an async export.
+  ;; A component can have many calls open at once, each with its own tasks.
+  (type $call (struct
+    (field $main (ref $main_fn))
+    ;; The task running `main`, and the run queue.
+    (field $program (ref $task))
+    (field $head (mut (ref null $task)))
+    (field $tail (mut (ref null $task)))
+    ;; An export's: in the run queue from when it first suspends, where the
+    ;; host and the component's other calls get their turn ($go_on).
+    (field $turn (mut (ref null $task)))
+    ;; The waitable set of its calls to the host that are under way (0: not
+    ;; made yet), and how many there are.
+    (field $set (mut i32))
+    (field $under_way (mut i32))
+    ;; An export's arguments, for its glue to drop those lent to it.
+    (field $args (ref null $frames))
+    ;; Whether its result is given, and how many streams that it gave away
+    ;; are still written ($spawn): it is done once none is.
+    (field $done (mut i32))
+    (field $spawned (mut i32))
+    ;; Its number: how many had begun ($opened), it included.
+    (field $number i64)))
+  ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
+  ;; until it is done, and what that was passed.
+  (type $writer (struct
+    (field $run (mut funcref))
+    (field $args (mut anyref))
+    ;; What it gave last: an item (a number in a box), or as it ended, its
+    ;; Result.
+    (field $given (mut anyref))
+    ;; Whether its reader left: then it returns where it yielded.
+    (field $stopped (mut i32))
+    ;; Whether it started, and whether it suspended to yield an item.
+    (field $started (mut i32))
+    (field $yielded (mut i32))
+    ;; Its frames and its fields replaced, while its code does not run: it
+    ;; has the running task's place for them as it does.
+    (field $frames (mut (ref null $frames)))
+    (field $n (mut i32))
+    (field $owed (mut (ref null $owed_list)))
+    (field $owed_len (mut i32))
+    ;; Whether a task reads it: from when it asks for an item until it has it.
+    (field $reading (mut i32))))
+  (type $writer_fn (func (param (ref null $writer))))
+  (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
   (type $run (func (param i32 i32) (result i32)))
@@ -82,16 +142,20 @@
   (import "fmt" "sq_parse_float" (func $sq_parse_float (param i32 i32 i32) (result i32)))
   (import "fmt" "sq_fmod" (func $fmod (param f64 f64) (result f64)))
   (import "fmt" "cabi_realloc" (func $cabi_realloc (param i32 i32 i32 i32) (result i32)))
-  (import "fmt" "sq_heap_mark" (func $heap_mark (result i32)))
-  (import "fmt" "sq_heap_release" (func $heap_release (param i32)))
+  (import "fmt" "sq_free" (func $free (param i32 i32)))
+  (import "fmt" "sq_region" (func $region (result i32)))
+  (import "fmt" "sq_alloc" (func $alloc (param i32) (result i32)))
+  (import "fmt" "sq_region_end" (func $region_end (param i32) (result i32)))
+  (import "fmt" "sq_region_free" (func $region_free (param i32)))
 
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
 
   ;; What the program owes a drop to later (`src/compile/helpers.rs`,
   ;; `Owed`): each list and its length. Fields a call replaced (the running
-  ;; task's: each task keeps its own), globals a `let` replaced, and what
-  ;; a drop has left to drop; and the first failure of that drop.
+  ;; task's: each task keeps its own), what globals held before, with
+  ;; fields replaced while other calls wait, and what a drop has left to
+  ;; drop; and the first failure of that drop.
   (global $owed_deferred (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_deferred_len (mut i32) (i32.const 0))
   (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
@@ -105,6 +169,7 @@
   (data $d_not_code_point " is not a character's code point")
   (data $d_char "char: ")
   (data $d_push_str "push_str")
+  (data $d_push_bytes "push_bytes")
   (data $d_byte "byte ")
   (data $d_byte_at "byte_at")
   (data $d_byte_slice "byte_slice")
@@ -113,6 +178,8 @@
   (data $d_char_at "char_at")
   (data $d_inside " is inside a character")
   (data $d_overflow "Int overflow")
+  (data $d_reading "this Stream is being read")
+  (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
@@ -151,10 +218,36 @@
 
   ;; Strings and linear memory.
 
+  ;; WebAssembly has no instruction that copies between an array and linear
+  ;; memory, so these two loop. They load and store the array's bytes 16 at a
+  ;; time (the multibyte-array-access proposal, which Squire's Wasmtime fork
+  ;; compiles). What is left over is one more load and store, of the last 16
+  ;; bytes or, in a short copy, of the first and the last 8: they may overlap
+  ;; bytes already copied. Only a copy of less than 8 goes byte by byte.
+
   ;; A string of the `len` bytes at `ptr`.
   (func $from_mem (param $ptr i32) (param $len i32) (result (ref null $bytes))
-    (local $s (ref null $bytes)) (local $i i32)
+    (local $s (ref null $bytes)) (local $i i32) (local $last i32)
     (local.set $s (array.new_default $bytes (local.get $len)))
+    (if (i32.ge_u (local.get $len) (i32.const 16))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 16)))
+        (loop $next
+          (v128.store (type $bytes) align=1 (local.get $s) (local.get $i)
+            (v128.load align=1 (i32.add (local.get $ptr) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 16)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (v128.store (type $bytes) align=1 (local.get $s) (local.get $last)
+          (v128.load align=1 (i32.add (local.get $ptr) (local.get $last))))
+        (return (local.get $s))))
+    (if (i32.ge_u (local.get $len) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 8)))
+        (i64.store (type $bytes) align=1 (local.get $s) (i32.const 0)
+          (i64.load align=1 (local.get $ptr)))
+        (i64.store (type $bytes) align=1 (local.get $s) (local.get $last)
+          (i64.load align=1 (i32.add (local.get $ptr) (local.get $last))))
+        (return (local.get $s))))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -166,8 +259,30 @@
 
   ;; Copy the bytes of `s` to `ptr`.
   (func $to_mem (param $s (ref null $bytes)) (param $ptr i32)
-    (local $i i32) (local $len i32)
-    (local.set $len (array.len (local.get $s)))
+    (call $start_to_mem (local.get $s) (array.len (local.get $s)) (local.get $ptr)))
+
+  ;; Copy the first `len` bytes of `s` to `ptr`.
+  (func $start_to_mem (param $s (ref null $bytes)) (param $len i32) (param $ptr i32)
+    (local $i i32) (local $last i32)
+    (if (i32.ge_u (local.get $len) (i32.const 16))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 16)))
+        (loop $next
+          (v128.store align=1 (i32.add (local.get $ptr) (local.get $i))
+            (v128.load (type $bytes) align=1 (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 16)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (v128.store align=1 (i32.add (local.get $ptr) (local.get $last))
+          (v128.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+        (return)))
+    (if (i32.ge_u (local.get $len) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 8)))
+        (i64.store align=1 (local.get $ptr)
+          (i64.load (type $bytes) align=1 (local.get $s) (i32.const 0)))
+        (i64.store align=1 (i32.add (local.get $ptr) (local.get $last))
+          (i64.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+        (return)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -220,38 +335,39 @@
     (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
 ;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
-  ;; glue copies between GC values and linear memory. Memory a call takes
-  ;; is released when the call ends (`heap_mark`, `heap_release`): nothing
-  ;; a program keeps lives there.
+  ;; glue copies between GC values and linear memory. Nothing a program
+  ;; keeps lives there: what the glue makes for a call is a region, freed
+  ;; when the call is over, and what the host hands over (allocated with
+  ;; `cabi_realloc`) is freed as it is copied into a GC value.
 
-  ;; `size` bytes of memory, aligned to `align`.
-  (func $alloc (param $size i32) (param $align i32) (result i32)
-    (call $cabi_realloc (i32.const 0) (i32.const 0) (local.get $align) (local.get $size)))
+  ;; Where the result of the export call that last returned is, for its
+  ;; post-return to free: a region.
+  (global $returned (mut i32) (i32.const 0))
+  (func $post_return
+    (call $region_free (global.get $returned))
+    (global.set $returned (i32.const 0)))
+
+  ;; A string the host handed over, its memory then free.
+  (func $str_given (param $ptr i32) (param $len i32) (result (ref null $bytes))
+    (call $from_mem (local.get $ptr) (local.get $len))
+    (call $free (local.get $ptr) (local.get $len)))
 
   ;; A copy of `s` in memory, for its address (its length is its own).
   (func $str_to_mem (param $s (ref null $bytes)) (result i32)
     (local $ptr i32)
-    (local.set $ptr (call $alloc (array.len (local.get $s)) (i32.const 1)))
+    (local.set $ptr (call $alloc (array.len (local.get $s))))
     (call $to_mem (local.get $s) (local.get $ptr))
     (local.get $ptr))
 
-  ;; Bytes of the `len` bytes at `ptr`.
-  (func $bytes_from_mem (param $ptr i32) (param $len i32) (result (ref null $buf))
-    (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len))))
+  ;; Bytes the host handed over, as `$str_given`.
+  (func $bytes_given (param $ptr i32) (param $len i32) (result (ref null $buf))
+    (struct.new $buf (local.get $len) (call $str_given (local.get $ptr) (local.get $len)) (i32.const 0)))
 
   ;; A copy of `b` in memory, for its address (its length is its own).
   (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
-    (local $ptr i32) (local $i i32) (local $len i32) (local $items (ref null $bytes))
-    (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $items (struct.get $buf $items (local.get $b)))
-    (local.set $ptr (call $alloc (local.get $len) (i32.const 1)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (i32.store8 (i32.add (local.get $ptr) (local.get $i))
-          (array.get_u $bytes (local.get $items) (local.get $i)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
+    (local $ptr i32)
+    (local.set $ptr (call $alloc (struct.get $buf $len (local.get $b))))
+    (call $start_to_mem (struct.get $buf $items (local.get $b)) (struct.get $buf $len (local.get $b)) (local.get $ptr))
     (local.get $ptr))
 
   ;; A WIT `char` lifted: `c`, if it is a character; or fail, as the
@@ -359,6 +475,11 @@
     (if (i32.eq (local.get $what) (i32.const 1))
       (then (throw $fail (array.new_data $bytes $d_walked (i32.const 6) (i32.const 49)))))
     (throw $fail (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))
+
+  ;; "{who}: the list cannot change while a loop walks it".
+  (func $fail_walked_in (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat (local.get $who) (array.new_data $bytes $d_walked (i32.const 9) (i32.const 46)))))
 
   (func $fail_pop
     (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
@@ -482,26 +603,38 @@
 
   ;; Whether `a` and `b` hold the same bytes.
   (func $str_eq (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result i32)
-    (local $i i32) (local $len i32)
     (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
-    (local.set $len (array.len (local.get $a)))
-    (if (i32.ne (local.get $len) (array.len (local.get $b))) (then (return (i32.const 0))))
+    (if (i32.ne (array.len (local.get $a)) (array.len (local.get $b))) (then (return (i32.const 0))))
+    (call $same_at (local.get $a) (i32.const 0) (local.get $b)))
+
+  ;; Whether `s` holds the bytes of `part` at byte `at`, where it has room
+  ;; for them: 8 bytes at a time, the last 8 perhaps some of them again.
+  (func $same_at (param $s (ref null $bytes)) (param $at i32) (param $part (ref null $bytes)) (result i32)
+    (local $i i32) (local $len i32) (local $last i32)
+    (local.set $len (array.len (local.get $part)))
+    (if (i32.ge_u (local.get $len) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 8)))
+        (loop $next
+          (if (i64.ne
+                (i64.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $at) (local.get $i)))
+                (i64.load (type $bytes) align=1 (local.get $part) (local.get $i)))
+            (then (return (i32.const 0))))
+          (local.set $i (i32.add (local.get $i) (i32.const 8)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (return (i64.eq
+          (i64.load (type $bytes) align=1 (local.get $s) (i32.add (local.get $at) (local.get $last)))
+          (i64.load (type $bytes) align=1 (local.get $part) (local.get $last))))))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
         (if (i32.ne
-              (array.get_u $bytes (local.get $a) (local.get $i))
-              (array.get_u $bytes (local.get $b) (local.get $i)))
+              (array.get_u $bytes (local.get $s) (i32.add (local.get $at) (local.get $i)))
+              (array.get_u $bytes (local.get $part) (local.get $i)))
           (then (return (i32.const 0))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
     (i32.const 1))
-
-  ;; -1, 0 or 1 as `a` is below, equal to or above `b`.
-  (func $int_cmp (param $a i64) (param $b i64) (result i32)
-    (i32.sub
-      (i64.gt_s (local.get $a) (local.get $b))
-      (i64.lt_s (local.get $a) (local.get $b))))
 
   ;; -1, 0 or 1 as `a` sorts before, with or after `b`: byte by byte, as
   ;; Rust compares strings.
@@ -557,23 +690,20 @@
         (br $next)))
     (local.get $i))
 
-  ;; "{who}: index 5 is out of range (the length is 2)", unless `i` is
-  ;; within `len`.
-  (func $check_index_in (param $i i64) (param $len i64) (param $who (ref null $bytes))
-    (if (i64.ge_u (local.get $i) (local.get $len))
-      (then
-        (throw $fail
+  ;; "{who}: index 5 is out of range (the length is 2)".
+  (func $fail_index_in (param $i i64) (param $len i64) (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat
+        (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+        (call $concat
           (call $concat
-            (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
             (call $concat
-              (call $concat
-                (call $concat
-                  (array.new_data $bytes $d_index (i32.const 0) (i32.const 6))
-                  (call $int_to_str (local.get $i)))
-                (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
-              (call $concat
-                (call $int_to_str (local.get $len))
-                (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))))))
+              (array.new_data $bytes $d_index (i32.const 0) (i32.const 6))
+              (call $int_to_str (local.get $i)))
+            (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
+          (call $concat
+            (call $int_to_str (local.get $len))
+            (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))))
 
   ;; The bytes from `start` to `end` of `s`.
   (func $substr (param $s (ref null $bytes)) (param $start i32) (param $end i32) (result (ref null $bytes))
@@ -583,68 +713,88 @@
       (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
     (local.get $out))
 
-  ;; `s.byte_at(i)`.
-  (func $str_byte_at (param $s (ref null $bytes)) (param $i i64) (result i64)
-    (call $check_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s)))
-      (array.new_data $bytes $d_byte_at (i32.const 0) (i32.const 7)))
-    (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.wrap_i64 (local.get $i)))))
+  ;; `s.byte_at(i)` with no byte `i`. (The compiler reads the byte in
+  ;; place: `builtins::byte_at`.)
+  (func $fail_byte_at (param $s (ref null $bytes)) (param $i i64)
+    (call $fail_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s)))
+      (array.new_data $bytes $d_byte_at (i32.const 0) (i32.const 7))))
+
+  ;; What can fail below makes the text of its failure only once it has
+  ;; failed: these run for every character of what a program reads.
 
   ;; `s.char_at(i)`: character `i`.
   (func $str_char_at (param $s (ref null $bytes)) (param $i i64) (result i32)
-    (call $check_index_in (local.get $i) (call $char_len (local.get $s))
-      (array.new_data $bytes $d_char_at (i32.const 0) (i32.const 7)))
+    (local $len i64)
+    (local.set $len (call $char_len (local.get $s)))
+    (if (i64.ge_u (local.get $i) (local.get $len))
+      (then (call $fail_index_in (local.get $i) (local.get $len)
+        (array.new_data $bytes $d_char_at (i32.const 0) (i32.const 7)))))
     (i32.shr_u
       (call $decode (local.get $s) (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $i))))
       (i32.const 3)))
 
   ;; `s.char_at_byte(i)`: the character that starts at byte `i`.
   (func $str_char_at_byte (param $s (ref null $bytes)) (param $i i64) (result i32)
-    (local $who (ref null $bytes))
-    (local.set $who (array.new_data $bytes $d_char_at_byte (i32.const 0) (i32.const 12)))
-    (call $check_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s))) (local.get $who))
-    (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $i)) (local.get $who))
+    (local $byte i32)
+    (if (i64.ge_u (local.get $i) (i64.extend_i32_u (array.len (local.get $s))))
+      (then (call $fail_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s)))
+        (array.new_data $bytes $d_char_at_byte (i32.const 0) (i32.const 12)))))
+    (local.set $byte (array.get_u $bytes (local.get $s) (i32.wrap_i64 (local.get $i))))
+    (if (i32.lt_u (local.get $byte) (i32.const 0x80))
+      (then (return (local.get $byte))))
+    (if (i32.lt_u (local.get $byte) (i32.const 0xc0))
+      (then (call $fail_inside (i32.wrap_i64 (local.get $i))
+        (array.new_data $bytes $d_char_at_byte (i32.const 0) (i32.const 12)))))
     (i32.shr_u (call $decode (local.get $s) (i32.wrap_i64 (local.get $i))) (i32.const 3)))
 
-  ;; Fail unless `start..end` is within `0..len`, as `who`.
-  (func $check_within (param $start i64) (param $end i64) (param $len i64) (param $who (ref null $bytes))
-    (if (i32.or
-          (i64.lt_s (local.get $start) (i64.const 0))
-          (i32.or
-            (i64.gt_s (local.get $start) (local.get $end))
-            (i64.gt_s (local.get $end) (local.get $len))))
-      (then (call $fail_slice_in (local.get $who) (local.get $start) (local.get $end) (local.get $len)))))
+  ;; Whether `start..end` is not within `0..len`.
+  (func $not_within (param $start i64) (param $end i64) (param $len i64) (result i32)
+    ;; Unsigned, so a negative start is past every end that fits.
+    (i32.or
+      (i64.gt_u (local.get $start) (local.get $end))
+      (i64.gt_u (local.get $end) (local.get $len))))
 
-  ;; "{who}: byte 2 is inside a character" if byte `at` of `s` is a
-  ;; continuation byte (10xxxxxx). Its end is not.
-  (func $check_at_char (param $s (ref null $bytes)) (param $at i32) (param $who (ref null $bytes))
+  ;; Whether byte `at` of `s` is inside a character: a continuation byte
+  ;; (10xxxxxx). Its end is not.
+  (func $inside_char (param $s (ref null $bytes)) (param $at i32) (result i32)
     (if (i32.ge_u (local.get $at) (array.len (local.get $s)))
-      (then (return)))
-    (if (i32.eq
-          (i32.and (array.get_u $bytes (local.get $s) (local.get $at)) (i32.const 0xc0))
-          (i32.const 0x80))
-      (then
-        (throw $fail
-          (call $concat
-            (call $concat
-              (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-              (call $concat (array.new_data $bytes $d_byte (i32.const 0) (i32.const 5))
-                (call $int_to_str (i64.extend_i32_u (local.get $at)))))
-            (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))))
+      (then (return (i32.const 0))))
+    (i32.eq
+      (i32.and (array.get_u $bytes (local.get $s) (local.get $at)) (i32.const 0xc0))
+      (i32.const 0x80)))
+
+  ;; "{who}: byte 2 is inside a character".
+  (func $fail_inside (param $at i32) (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat
+        (call $concat
+          (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+          (call $concat (array.new_data $bytes $d_byte (i32.const 0) (i32.const 5))
+            (call $int_to_str (i64.extend_i32_u (local.get $at)))))
+        (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))
 
   ;; `s.byte_slice(start, end)`, which must not cut a character.
   (func $str_byte_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
-    (local $who (ref null $bytes))
-    (local.set $who (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))
-    (call $check_within (local.get $start) (local.get $end)
-      (i64.extend_i32_u (array.len (local.get $s))) (local.get $who))
-    (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $start)) (local.get $who))
-    (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $end)) (local.get $who))
+    (local $len i64)
+    (local.set $len (i64.extend_i32_u (array.len (local.get $s))))
+    (if (call $not_within (local.get $start) (local.get $end) (local.get $len))
+      (then (call $fail_slice_in (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10))
+        (local.get $start) (local.get $end) (local.get $len))))
+    (if (call $inside_char (local.get $s) (i32.wrap_i64 (local.get $start)))
+      (then (call $fail_inside (i32.wrap_i64 (local.get $start))
+        (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))))
+    (if (call $inside_char (local.get $s) (i32.wrap_i64 (local.get $end)))
+      (then (call $fail_inside (i32.wrap_i64 (local.get $end))
+        (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))))
     (call $substr (local.get $s) (i32.wrap_i64 (local.get $start)) (i32.wrap_i64 (local.get $end))))
 
   ;; `s.substring(start, end)`, in characters.
   (func $str_substring (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
-    (call $check_within (local.get $start) (local.get $end) (call $char_len (local.get $s))
-      (array.new_data $bytes $d_substring (i32.const 0) (i32.const 9)))
+    (local $len i64)
+    (local.set $len (call $char_len (local.get $s)))
+    (if (call $not_within (local.get $start) (local.get $end) (local.get $len))
+      (then (call $fail_slice_in (array.new_data $bytes $d_substring (i32.const 0) (i32.const 9))
+        (local.get $start) (local.get $end) (local.get $len))))
     (call $substr (local.get $s)
       (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $start)))
       (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $end)))))
@@ -692,36 +842,26 @@
     (i32.or (i32.shl (local.get $c) (i32.const 3)) (local.get $n)))
 
   ;; `list(s)`: its characters.
-  (func $chars (param $s (ref null $bytes)) (result (ref null $list_char))
-    (local $out (ref null $arr_char)) (local $n i32) (local $at i32) (local $len i32) (local $d i32)
+  (func $chars (param $s (ref null $bytes)) (result (ref null $list_32))
+    (local $out (ref null $arr_32)) (local $n i32) (local $at i32) (local $len i32) (local $d i32)
     (local.set $len (array.len (local.get $s)))
     ;; No more characters than bytes.
-    (local.set $out (array.new_default $arr_char (local.get $len)))
+    (local.set $out (array.new_default $arr_32 (local.get $len)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $at) (local.get $len)))
         (local.set $d (call $decode (local.get $s) (local.get $at)))
-        (array.set $arr_char (local.get $out) (local.get $n) (i32.shr_u (local.get $d) (i32.const 3)))
+        (array.set $arr_32 (local.get $out) (local.get $n) (i32.shr_u (local.get $d) (i32.const 3)))
         (local.set $n (i32.add (local.get $n) (i32.const 1)))
         (local.set $at (i32.add (local.get $at) (i32.and (local.get $d) (i32.const 7))))
         (br $next)))
-    (struct.new $list_char (local.get $n) (local.get $out) (i32.const 0)))
+    (struct.new $list_32 (local.get $n) (local.get $out) (i32.const 0)))
 
   ;; Whether `s` holds `sep` at byte `at`.
   (func $holds_at (param $s (ref null $bytes)) (param $at i32) (param $sep (ref null $bytes)) (result i32)
-    (local $i i32)
     (if (i32.gt_u (i32.add (local.get $at) (array.len (local.get $sep))) (array.len (local.get $s)))
       (then (return (i32.const 0))))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $sep))))
-        (if (i32.ne
-              (array.get_u $bytes (local.get $s) (i32.add (local.get $at) (local.get $i)))
-              (array.get_u $bytes (local.get $sep) (local.get $i)))
-          (then (return (i32.const 0))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
-    (i32.const 1))
+    (call $same_at (local.get $s) (local.get $at) (local.get $sep)))
 
   ;; `s.split(sep)`, as Rust's `str::split` does it.
   (func $split (param $s (ref null $bytes)) (param $sep (ref null $bytes)) (result (ref null $list_str))
@@ -819,6 +959,27 @@
       (i32.add (local.get $ptr) (local.get $len))
       (call $sq_debug_str (local.get $ptr) (local.get $len) (i32.add (local.get $ptr) (local.get $len)))))
 
+  ;; `text` as a contract's failure shows it: cut after 200 bytes (on a
+  ;; character's edge) and ending in "..." if it is longer (MAX_SHOWN in
+  ;; lang/src/ast.rs).
+  (func $clip (param $text (ref null $bytes)) (result (ref null $bytes))
+    (local $end i32) (local $part (ref null $bytes))
+    (if (i32.le_u (array.len (local.get $text)) (i32.const 200))
+      (then (return (local.get $text))))
+    (local.set $end (i32.const 200))
+    (loop $back
+      (if (i32.eq
+            (i32.and (array.get_u $bytes (local.get $text) (local.get $end)) (i32.const 0xc0))
+            (i32.const 0x80))
+        (then
+          (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+          (br $back))))
+    (local.set $part (array.new_default $bytes (local.get $end)))
+    (array.copy $bytes $bytes
+      (local.get $part) (i32.const 0) (local.get $text) (i32.const 0) (local.get $end))
+    (call $concat (local.get $part)
+      (array.new_fixed $bytes 3 (i32.const 46) (i32.const 46) (i32.const 46))))
+
   ;; A Char as source text: quoted, with escapes.
   (func $debug_char (param $c i32) (result (ref null $bytes))
     (local $ptr i32)
@@ -862,7 +1023,9 @@
   ;; `int(x)` for a Float: rounded toward zero.
   (func $float_to_int (param $x f64) (result i64)
     (local $ptr i32)
-    (if (i32.eqz (f64.lt (f64.abs (local.get $x)) (f64.const 9.2e18)))
+    (if (i32.eqz (i32.and
+          (f64.ge (local.get $x) (f64.const -9223372036854775808))
+          (f64.lt (local.get $x) (f64.const 9223372036854775808))))
       (then
         (local.set $ptr (call $scratch (i32.const 336)))
         (throw $fail
@@ -875,6 +1038,76 @@
     (i64.trunc_f64_s (local.get $x)))
 
   ;; Lists the runtime makes.
+
+  ;; Put entry `number` in a Map's tree (`Map.search` in the prelude), at
+  ;; the end of `path`, in the part with entry `top` on top, whose nodes are
+  ;; in `t`: the entry on top of that part now. The interpreter's is
+  ;; `value::graft`.
+  ;;
+  ;; It is an AA tree: a node is one level above the one before it, and
+  ;; above or level with the one after it, but never level with two in a
+  ;; row. Nothing (0) has level 0.
+  (func $graft_at (param $t (ref null $arr_int)) (param $top i32) (param $path i64) (param $number i32) (result i32)
+    (local $node i64) (local $level i64) (local $next i32) (local $other i64)
+    (if (i32.eqz (local.get $top))
+      (then
+        (array.set $arr_int (local.get $t) (local.get $number) (i64.const 0x10000000000))
+        (return (local.get $number))))
+    (local.set $node (array.get $arr_int (local.get $t) (local.get $top)))
+    (local.set $level (i64.shr_u (local.get $node) (i64.const 40)))
+    (if (i64.eqz (i64.and (local.get $path) (i64.const 1)))
+      (then
+        (local.set $next (call $graft_at (local.get $t)
+          (i32.and (i32.wrap_i64 (local.get $node)) (i32.const 0xfffff))
+          (i64.shr_u (local.get $path) (i64.const 1)) (local.get $number)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0x100000)) (i64.extend_i32_u (local.get $next))))
+        (local.set $other (array.get $arr_int (local.get $t) (local.get $next)))
+        (if (i64.eq (i64.shr_u (local.get $other) (i64.const 40)) (local.get $level))
+          (then
+            ;; The one before it is level with it, so goes on top of it.
+            (array.set $arr_int (local.get $t) (local.get $top) (i64.or
+              (i64.and (local.get $node) (i64.const -0x100000))
+              (i64.and (i64.shr_u (local.get $other) (i64.const 20)) (i64.const 0xfffff))))
+            (local.set $node (i64.or
+              (i64.and (local.get $other) (i64.const -0xfffff00001))
+              (i64.shl (i64.extend_i32_u (local.get $top)) (i64.const 20))))
+            (local.set $top (local.get $next)))))
+      (else
+        (local.set $next (call $graft_at (local.get $t)
+          (i32.and (i32.wrap_i64 (i64.shr_u (local.get $node) (i64.const 20))) (i32.const 0xfffff))
+          (i64.shr_u (local.get $path) (i64.const 1)) (local.get $number)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0xfffff00001))
+          (i64.shl (i64.extend_i32_u (local.get $next)) (i64.const 20))))))
+    (local.set $next
+      (i32.and (i32.wrap_i64 (i64.shr_u (local.get $node) (i64.const 20))) (i32.const 0xfffff)))
+    (local.set $other (array.get $arr_int (local.get $t) (local.get $next)))
+    (if (i64.eq (local.get $level) (i64.shr_u
+          (array.get $arr_int (local.get $t)
+            (i32.and (i32.wrap_i64 (i64.shr_u (local.get $other) (i64.const 20))) (i32.const 0xfffff)))
+          (i64.const 40)))
+      (then
+        ;; Of three level in a row, the middle one goes on top, a level up.
+        (array.set $arr_int (local.get $t) (local.get $next) (i64.add
+          (i64.or (i64.and (local.get $other) (i64.const -0x100000)) (i64.extend_i32_u (local.get $top)))
+          (i64.const 0x10000000000)))
+        (local.set $node (i64.or
+          (i64.and (local.get $node) (i64.const -0xfffff00001))
+          (i64.shl (i64.and (local.get $other) (i64.const 0xfffff)) (i64.const 20))))
+        (array.set $arr_int (local.get $t) (local.get $top) (local.get $node))
+        (return (local.get $next))))
+    (array.set $arr_int (local.get $t) (local.get $top) (local.get $node))
+    (local.get $top))
+
+  ;; `__graft(tree, path, number)`.
+  (func $graft (param $tree (ref null $list_int)) (param $path i64) (param $number i64)
+    (local $t (ref null $arr_int))
+    (local.set $t (struct.get $list_int $items (local.get $tree)))
+    (array.set $arr_int (local.get $t) (i32.const 0) (i64.extend_i32_u
+      (call $graft_at (local.get $t)
+        (i32.wrap_i64 (array.get $arr_int (local.get $t) (i32.const 0)))
+        (local.get $path) (i32.wrap_i64 (local.get $number))))))
 
   ;; `list(start..end)`.
   (func $range_list (param $start i64) (param $end i64) (result (ref null $list_int))
@@ -921,25 +1154,50 @@
 
   ;; Bytes `len` long, all zeros.
   (func $buf_new (param $len i32) (result (ref null $buf))
-    (struct.new $buf (local.get $len) (array.new_default $bytes (local.get $len))))
+    (struct.new $buf (local.get $len) (array.new_default $bytes (local.get $len)) (i32.const 0)))
+
+  ;; A second name for `b`: Bytes of its own on the same array. Both know
+  ;; it, and the first to change copies the array.
+  (func $buf_share (param $b (ref null $buf)) (result (ref null $buf))
+    (call $buf_hold (local.get $b))
+    (struct.new $buf (struct.get $buf $len (local.get $b)) (struct.get $buf $items (local.get $b)) (i32.const 1)))
+
+  ;; Something else has `b` too, in a value with two names.
+  (func $buf_hold (param $b (ref null $buf))
+    (struct.set $buf $shared (local.get $b) (i32.const 1)))
+
+  ;; `b`, out of a value that may have two names: shared if it has.
+  (func $buf_out (param $b (ref null $buf)) (result (ref null $buf))
+    (if (result (ref null $buf)) (struct.get $buf $shared (local.get $b))
+      (then (call $buf_share (local.get $b)))
+      (else (local.get $b))))
+
+  ;; Copy the array of `b`, which is shared, as `b` is about to change.
+  (func $buf_own (param $b (ref null $buf))
+    (local $new (ref null $bytes)) (local $len i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $new (array.new_default $bytes (local.get $len)))
+    (array.copy $bytes $bytes (local.get $new) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $len))
+    (struct.set $buf $items (local.get $b) (local.get $new))
+    (struct.set $buf $shared (local.get $b) (i32.const 0)))
 
   ;; `bytes(n)`: n zeros.
   (func $bytes_zeros (param $n i64) (result (ref null $buf))
-    (local $who (ref null $bytes))
-    ;; "bytes", from " bytes".
-    (local.set $who (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5)))
     (if (i64.lt_s (local.get $n) (i64.const 0))
       (then
         (throw $fail
           (call $concat
             (call $concat
               (call $concat
-                (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+                ;; "bytes", from " bytes".
+                (call $concat (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5))
+                  (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
                 (array.new_data $bytes $d_make (i32.const 0) (i32.const 12)))
               (call $int_to_str (local.get $n)))
             (array.new_data $bytes $d_bytes (i32.const 0) (i32.const 6))))))
     (if (i64.gt_s (local.get $n) (i64.const 1048576))
-      (then (call $fail_too_long_in (local.get $who))))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5)))))
     (call $buf_new (i32.wrap_i64 (local.get $n))))
 
   ;; `bytes(s)`: a string's UTF-8.
@@ -958,56 +1216,31 @@
       (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
     (local.get $out))
 
-  ;; `bytes(xs)` for a List<U8> (held as Ints).
-  (func $bytes_of_list (param $list (ref null $list_int)) (result (ref null $buf))
-    (local $out (ref null $buf)) (local $i i32) (local $len i32)
-    (local.set $len (struct.get $list_int $len (local.get $list)))
+  ;; `bytes(xs)` for a List<U8>.
+  (func $bytes_of_list (param $list (ref null $list_8)) (result (ref null $buf))
+    (local $out (ref null $buf)) (local $len i32)
+    (local.set $len (struct.get $list_8 $len (local.get $list)))
     (local.set $out (call $buf_new (local.get $len)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (array.set $bytes (struct.get $buf $items (local.get $out)) (local.get $i)
-          (i32.wrap_i64 (array.get $arr_int (struct.get $list_int $items (local.get $list)) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (struct.get $list_8 $items (local.get $list)) (i32.const 0) (local.get $len))
+    (local.get $out))
+
+  ;; A copy of the bytes, as an array of just their length.
+  (func $bytes_items (param $b (ref null $buf)) (result (ref null $bytes))
+    (local $out (ref null $bytes))
+    (local.set $out (array.new_default $bytes (struct.get $buf $len (local.get $b))))
+    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
     (local.get $out))
 
   ;; `list(b)`: a List<U8>.
-  (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_int))
-    (local $items (ref null $arr_int)) (local $i i32) (local $len i32)
-    (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $items (array.new_default $arr_int (local.get $len)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (array.set $arr_int (local.get $items) (local.get $i)
-          (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
-    (struct.new $list_int (local.get $len) (local.get $items) (i32.const 0)))
-
-  ;; Fail unless `0 <= i < b.len()`.
-  (func $bytes_check (param $b (ref null $buf)) (param $i i64)
-    (if (i32.or
-          (i64.lt_s (local.get $i) (i64.const 0))
-          (i64.ge_s (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
-      (then (call $fail_index (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))))
-
-  ;; `b[i]`.
-  (func $bytes_get (param $b (ref null $buf)) (param $i i64) (result i64)
-    (call $bytes_check (local.get $b) (local.get $i))
-    (i64.extend_i32_u
-      (array.get_u $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i)))))
-
-  ;; `b[i] = x`.
-  (func $bytes_set (param $b (ref null $buf)) (param $i i64) (param $x i64)
-    (call $bytes_check (local.get $b) (local.get $i))
-    (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i))
-      (i32.wrap_i64 (local.get $x))))
+  (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_8))
+    (struct.new $list_8 (struct.get $buf $len (local.get $b)) (call $bytes_items (local.get $b)) (i32.const 0)))
 
   ;; `b.push(x)`: in place, growing the array when it is full.
   (func $bytes_push (param $b (ref null $buf)) (param $x i64)
     (local $len i32) (local $grown (ref null $bytes))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
     (if (i32.ge_u (local.get $len) (i32.const 1048576))
       (then (call $fail_too_long (i32.const 0))))
@@ -1024,15 +1257,26 @@
     (array.set $bytes (struct.get $buf $items (local.get $b)) (local.get $len) (i32.wrap_i64 (local.get $x)))
     (struct.set $buf $len (local.get $b) (i32.add (local.get $len) (i32.const 1))))
 
-  ;; `b.push_str(s)`: the bytes of `s` added to `b`, growing it to at
-  ;; least twice its length when it is full.
+  ;; `b.push_str(s)`.
   (func $bytes_push_str (param $b (ref null $buf)) (param $s (ref null $bytes))
-    (local $len i32) (local $n i32) (local $need i32) (local $grown (ref null $bytes))
+    (if (call $bytes_append (local.get $b) (local.get $s) (array.len (local.get $s)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))))
+
+  ;; `b.push_bytes(more)`. `more` can be `b`.
+  (func $bytes_push_bytes (param $b (ref null $buf)) (param $more (ref null $buf))
+    (if (call $bytes_append (local.get $b)
+          (struct.get $buf $items (local.get $more)) (struct.get $buf $len (local.get $more)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_bytes (i32.const 0) (i32.const 10))))))
+
+  ;; Add the first `n` bytes of `s` to `b`, growing it to at least twice
+  ;; its length when it is full: 1 if it would be too long.
+  (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (local $len i32) (local $need i32) (local $grown (ref null $bytes))
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $n (array.len (local.get $s)))
     (local.set $need (i32.add (local.get $len) (local.get $n)))
     (if (i32.gt_u (local.get $need) (i32.const 1048576))
-      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8)))))
+      (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $need) (array.len (struct.get $buf $items (local.get $b))))
       (then
         (local.set $grown (array.new_default $bytes
@@ -1045,7 +1289,8 @@
         (struct.set $buf $items (local.get $b) (local.get $grown))))
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $b)) (local.get $len)
       (local.get $s) (i32.const 0) (local.get $n))
-    (struct.set $buf $len (local.get $b) (local.get $need)))
+    (struct.set $buf $len (local.get $b) (local.get $need))
+    (i32.const 0))
 
   ;; `b.pop()`.
   (func $bytes_pop (param $b (ref null $buf)) (result i64)
@@ -1174,68 +1419,38 @@
       (then (return (ref.null $bytes))))
     (local.get $s))
 
-  ;; Where in `b` the `size` bytes at `at` start, failing as `who` if they
-  ;; are not all there: "u16_be: 2 bytes at 7 are not within the 8 there are".
-  (func $bytes_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes)) (result i32)
-    (local $len i64)
-    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
-    (if (i32.or
-          (i32.or
-            (i64.lt_s (local.get $at) (i64.const 0))
-            (i64.gt_s (local.get $at) (local.get $len)))
-          (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
-      (then
-        (throw $fail
+  ;; Fail as `who`, which was to read or write the `size` bytes at `at` in
+  ;; `b`: "u16_be: 2 bytes at 7 are not within the 8 there are".
+  (func $fail_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat
+        (call $concat
           (call $concat
             (call $concat
               (call $concat
                 (call $concat
-                  (call $concat
-                    (call $concat
-                      (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-                      (call $int_to_str (i64.extend_i32_u (local.get $size))))
-                    (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
-                  (call $int_to_str (local.get $at)))
-                (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
-              (call $int_to_str (local.get $len)))
-            (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10))))))
-    (i32.wrap_i64 (local.get $at)))
+                  (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+                  (call $int_to_str (i64.extend_i32_u (local.get $size))))
+                (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
+              (call $int_to_str (local.get $at)))
+            (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
+          (call $int_to_str (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
+        (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10)))))
 
-  ;; `b.u16_be(at)` and the like: the `size` bytes at `at`, big-endian
-  ;; (`big`) or little-endian.
-  (func $bytes_read (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $who (ref null $bytes)) (result i64)
-    (local $start i32) (local $k i32) (local $n i64) (local $byte i64)
-    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
-        (local.set $byte (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b))
-          (i32.add (local.get $start) (local.get $k)))))
-        (if (local.get $big)
-          (then (local.set $n (i64.or (i64.shl (local.get $n) (i64.const 8)) (local.get $byte))))
-          (else (local.set $n (i64.or (local.get $n)
-            (i64.shl (local.get $byte) (i64.extend_i32_u (i32.mul (local.get $k) (i32.const 8))))))))
-        (local.set $k (i32.add (local.get $k) (i32.const 1)))
-        (br $next)))
-    (local.get $n))
-
-  ;; `b.set_be(at, x)` and `set_le`: the low `size` bytes of `bits`.
-  (func $bytes_write (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $bits i64) (param $who (ref null $bytes))
-    (local $start i32) (local $k i32) (local $shift i32)
-    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
-        (local.set $shift (i32.mul (i32.const 8)
-          (select
-            (i32.sub (i32.sub (local.get $size) (i32.const 1)) (local.get $k))
-            (local.get $k)
-            (local.get $big))))
-        (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.add (local.get $start) (local.get $k))
-          (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.extend_i32_u (local.get $shift)))))
-        (local.set $k (i32.add (local.get $k) (i32.const 1)))
-        (br $next)))
-    )
+  ;; `b.set_bytes(at, from)`. `from` can be `b`.
+  (func $bytes_set_bytes (param $b (ref null $buf)) (param $at i64) (param $from (ref null $buf)) (param $who (ref null $bytes))
+    (local $size i32) (local $len i64)
+    (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
+    (local.set $size (struct.get $buf $len (local.get $from)))
+    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
+    (if (i32.or
+          (i64.lt_s (local.get $at) (i64.const 0))
+          (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
+      (then (call $fail_place (local.get $b) (local.get $at) (local.get $size) (local.get $who))))
+    (array.copy $bytes $bytes
+      (struct.get $buf $items (local.get $b))
+      (i32.wrap_i64 (local.get $at))
+      (struct.get $buf $items (local.get $from)) (i32.const 0) (struct.get $buf $len (local.get $from))))
 
 
   ;; Tasks. A function that can suspend runs in one of three modes:
@@ -1245,10 +1460,10 @@
   ;; and goes straight to the call it suspended in, which rewinds too,
   ;; until the place that suspended sees mode 2 and goes on running.
   (global $mode (mut i32) (i32.const 0))
-  ;; The running task, and the run queue.
+  ;; The running task, and the call it is part of. While none runs, the
+  ;; last that did.
   (global $current (mut (ref null $task)) (ref.null $task))
-  (global $head (mut (ref null $task)) (ref.null $task))
-  (global $tail (mut (ref null $task)) (ref.null $task))
+  (global $call (mut (ref null $call)) (ref.null $call))
   ;; Which part of `main` runs (see `Compiler::main`).
   (global $main_part (mut i32) (i32.const 0))
   ;; 1 while a task that will never run again (`dead`) rewinds: the place
@@ -1262,12 +1477,14 @@
       (ref.null $frames) (i32.const 0) (ref.null $task)
       (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
       (i32.const 0) (ref.null any) (ref.null $bytes)
-      (ref.null $owed_list) (i32.const 0)))
+      (ref.null $owed_list) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
 
   ;; Make `task` the running one: the one running keeps its owed list.
   (func $switch_to (param $task (ref null $task))
-    (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
-    (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))
+    (if (i32.eqz (ref.is_null (global.get $current)))
+      (then
+        (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
+        (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))))
     (global.set $owed_deferred (struct.get $task $owed (local.get $task)))
     (global.set $owed_deferred_len (struct.get $task $owed_len (local.get $task)))
     (global.set $current (local.get $task)))
@@ -1300,19 +1517,23 @@
     (local.get $frame))
 
   (func $enqueue (param $t (ref null $task))
+    (local $c (ref null $call))
+    (local.set $c (global.get $call))
     (struct.set $task $next (local.get $t) (ref.null $task))
-    (if (ref.is_null (global.get $tail))
-      (then (global.set $head (local.get $t)))
-      (else (struct.set $task $next (global.get $tail) (local.get $t))))
-    (global.set $tail (local.get $t)))
+    (if (ref.is_null (struct.get $call $tail (local.get $c)))
+      (then (struct.set $call $head (local.get $c) (local.get $t)))
+      (else (struct.set $task $next (struct.get $call $tail (local.get $c)) (local.get $t))))
+    (struct.set $call $tail (local.get $c) (local.get $t)))
 
   (func $dequeue (result (ref null $task))
-    (local $t (ref null $task))
-    (local.set $t (global.get $head))
+    (local $c (ref null $call)) (local $t (ref null $task))
+    (local.set $c (global.get $call))
+    (local.set $t (struct.get $call $head (local.get $c)))
     (if (i32.eqz (ref.is_null (local.get $t)))
       (then
-        (global.set $head (struct.get $task $next (local.get $t)))
-        (if (ref.is_null (global.get $head)) (then (global.set $tail (ref.null $task))))
+        (struct.set $call $head (local.get $c) (struct.get $task $next (local.get $t)))
+        (if (ref.is_null (struct.get $call $head (local.get $c)))
+          (then (struct.set $call $tail (local.get $c) (ref.null $task))))
         (struct.set $task $next (local.get $t) (ref.null $task))))
     (local.get $t))
 
@@ -1352,56 +1573,135 @@
       (then (call $enqueue (local.get $p)))))
 
   ;; A task `at_once` started failed with `message`: the rest end, and
-  ;; the task waiting for them fails with it.
+  ;; the task waiting for them fails with it, before any other task runs.
   (func $child_failed (param $t (ref null $task)) (param $message (ref null $bytes))
     (local $p (ref null $task))
     (local.set $p (struct.get $task $parent (local.get $t)))
     (if (ref.is_null (struct.get $task $failed (local.get $p)))
       (then
         (struct.set $task $failed (local.get $p) (local.get $message))
-        (call $enqueue (local.get $p)))))
+        (struct.set $task $next (local.get $p) (struct.get $call $head (global.get $call)))
+        (struct.set $call $head (global.get $call) (local.get $p))
+        (if (ref.is_null (struct.get $call $tail (global.get $call)))
+          (then (struct.set $call $tail (global.get $call) (local.get $p)))))))
 
-  ;; Run `main` as the program's task, then, while any task is suspended,
-  ;; the tasks queued, in turn, until `main` is done.
+  ;; Run `main` as tasks, to the end: a program.
   (func $run_program (param $main (ref null $main_fn))
-    (local $program (ref null $task)) (local $t (ref null $task)) (local $message (ref null $bytes))
-    (global.set $mode (i32.const 0))
-    (global.set $head (ref.null $task))
-    (global.set $tail (ref.null $task))
     (global.set $main_part (i32.const 0))
-    (local.set $program (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
-    (global.set $current (local.get $program))
-    (call_ref $main_fn (local.get $main))
-    (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+    (call $new_call (local.get $main) (ref.null $frames))
+    ;; Nothing outside gets turns: it is done.
+    (drop (call $begin)))
+
+  ;; A call that runs `main`, as the one running.
+  (func $new_call (param $main (ref null $main_fn)) (param $args (ref null $frames))
+    (global.set $call (struct.new $call
+      (ref.as_non_null (local.get $main))
+      (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func))
+      (ref.null $task) (ref.null $task) (ref.null $task)
+      (i32.const 0) (i32.const 0)
+      (local.get $args)
+      (i32.const 0) (i32.const 0)
+      (global.get $opened))))
+
+  ;; A task of the running call's that runs `run` with `f`, once the running
+  ;; one waits. Nobody waits for it but the end of the call, which it fails
+  ;; if it does.
+  (func $spawn (param $f anyref) (param $run funcref)
+    (local $t (ref null $task)) (local $c (ref null $call))
+    (local.set $c (global.get $call))
+    (local.set $t (call $task_new (ref.null $task) (i32.const 0) (local.get $f) (local.get $run)))
+    (struct.set $task $fresh (local.get $t) (i32.const 1))
+    (struct.set $call $spawned (local.get $c)
+      (i32.add (struct.get $call $spawned (local.get $c)) (i32.const 1)))
+    (call $enqueue (local.get $t)))
+
+  ;; The task that runs, which $spawn made, is done.
+  (func $spawned_done
+    (struct.set $call $spawned (global.get $call)
+      (i32.sub (struct.get $call $spawned (global.get $call)) (i32.const 1))))
+
+  ;; Go on with a call whose result is given, as $go_on: until what it
+  ;; spawned is done.
+  (func $go_on_spawned (result i32)
+    (local $c (ref null $call)) (local $t (ref null $task))
+    (local.set $c (global.get $call))
+    (struct.set $call $done (local.get $c) (i32.const 1))
+    (if (i32.eqz (struct.get $call $spawned (local.get $c))) (then (return (i32.const 0))))
+    ;; The others' turn may be in the queue already.
+    (local.set $t (struct.get $call $head (local.get $c)))
+    (block $queued
+      (loop $look
+        (if (ref.is_null (local.get $t))
+          (then
+            (call $enqueue (struct.get $call $turn (local.get $c)))
+            (br $queued)))
+        (br_if $queued (ref.eq (local.get $t) (struct.get $call $turn (local.get $c))))
+        (local.set $t (struct.get $task $next (local.get $t)))
+        (br $look)))
+    (call $turn_over (call $go_on)))
+
+  ;; Run the new call's `main` until its task first suspends, then as
+  ;; $go_on.
+  (func $begin (result i32)
+    (local $c (ref null $call))
+    (local.set $c (global.get $call))
+    (global.set $mode (i32.const 0))
+    (call $switch_to (struct.get $call $program (local.get $c)))
+    (call_ref $main_fn (struct.get $call $main (local.get $c)))
+    (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.is_null (struct.get $call $turn (local.get $c))))
+      (then (call $enqueue (struct.get $call $turn (local.get $c)))))
+    (call $go_on))
+
+  ;; While any of the running call's tasks is suspended, run the ones
+  ;; queued, in turn, until its `main` is done (0), or it is the turn of
+  ;; the others: then, what the component model is to do before the call
+  ;; goes on ($resume), as an async export returns it: go on soon (1), or
+  ;; once a call of the set above the lowest 4 bits is done (2).
+  (func $go_on (result i32)
+    (local $c (ref null $call)) (local $t (ref null $task)) (local $message (ref null $bytes))
+    (local.set $c (global.get $call))
     (loop $next
       (global.set $mode (i32.const 0))
-      (loop $find
-        (local.set $t (call $dequeue))
-        (if (ref.is_null (local.get $t))
-          (then (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49)))))
-        (if (call $dead (local.get $t))
-          (then
-            ;; It ends here: it rewinds and fails where it suspended.
-            (call $switch_to (local.get $t))
-            (global.set $mode (i32.const 2))
-            (global.set $cancel (i32.const 1))
-            (block $ended
-              (block $cancelled (result (ref null $bytes))
-                (try_table (catch $fail $cancelled)
-                  (call_ref $task_fn (local.get $t)
-                    (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
-                (br $ended))
-              (drop))
-            (global.set $cancel (i32.const 0))
-            (global.set $mode (i32.const 0))
-            (br $find))))
-      (call $switch_to (local.get $t))
-      (global.set $mode (i32.const 2))
-      (if (ref.eq (local.get $t) (local.get $program))
+      (local.set $t (call $dequeue))
+      (if (ref.is_null (local.get $t)) (then (call $stuck)))
+      (if (ref.eq (local.get $t) (struct.get $call $turn (local.get $c)))
         (then
-          (call_ref $main_fn (local.get $main))
-          (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+          (if (i32.eqz (ref.is_null (struct.get $call $head (local.get $c))))
+            (then (return (i32.const 1))))
+          (if (i32.eqz (struct.get $call $under_way (local.get $c))) (then (call $stuck)))
+          (return (i32.or (i32.const 2)
+            (i32.shl (struct.get $call $set (local.get $c)) (i32.const 4))))))
+      (call $switch_to (local.get $t))
+      (if (struct.get $task $fresh (local.get $t))
+        (then (struct.set $task $fresh (local.get $t) (i32.const 0)))
+        (else (global.set $mode (i32.const 2))))
+      (if (call $dead (local.get $t))
+        (then
+          ;; It ends here: it rewinds and fails where it suspended.
+          (global.set $cancel (i32.const 1))
+          (block $ended
+            (block $cancelled (result (ref null $bytes))
+              (try_table (catch $fail $cancelled)
+                (call_ref $task_fn (local.get $t)
+                  (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
+              (br $ended))
+            (drop))
+          (global.set $cancel (i32.const 0))
           (br $next)))
+      (if (ref.eq (local.get $t) (struct.get $call $program (local.get $c)))
+        (then
+          (call_ref $main_fn (struct.get $call $main (local.get $c)))
+          (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
+          (br $next)))
+      ;; One that $spawn made: if it is the last, the call may be done.
+      (if (ref.is_null (struct.get $task $parent (local.get $t)))
+        (then
+          (call_ref $task_fn (local.get $t)
+            (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t))))
+          (br_if $next (struct.get $call $spawned (local.get $c)))
+          (br_if $next (i32.eqz (struct.get $call $done (local.get $c))))
+          (return (i32.const 0))))
       ;; A task `at_once` started: it ends done, suspended or failed.
       (block $failed (result (ref null $bytes))
         (try_table (catch $fail $failed)
@@ -1410,7 +1710,288 @@
         (br $next))
       (local.set $message)
       (call $child_failed (local.get $t) (local.get $message))
-      (br $next)))
+      (br $next))
+    (unreachable))
 
-  ;; @sorts: build.rs puts the sort functions here, from rt_sort.wat.
+  (func $stuck
+    (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49))))
+
+  ;; Streams that Squire functions write. A writer's code runs as its
+  ;; Stream is read, in the task that reads it. It suspends to yield an
+  ;; item, and only it unwinds: its reader goes on. When it waits for
+  ;; something else, its reader waits with it, and both unwind.
+  (func $writer_new (param $run funcref) (param $args anyref) (result (ref null $writer))
+    (struct.new $writer (local.get $run) (local.get $args) (ref.null any)
+      (i32.const 0) (i32.const 0) (i32.const 0)
+      (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)
+      (i32.const 0)))
+
+  ;; Exchange what the writer and the running task keep: as its code
+  ;; starts to run, and again as it stops.
+  (func $swap_writer (param $w (ref null $writer))
+    (local $t (ref null $task)) (local $frames (ref null $frames)) (local $n i32)
+    (local $owed (ref null $owed_list))
+    (local.set $t (global.get $current))
+    (local.set $frames (struct.get $writer $frames (local.get $w)))
+    (local.set $n (struct.get $writer $n (local.get $w)))
+    (struct.set $writer $frames (local.get $w) (struct.get $task $frames (local.get $t)))
+    (struct.set $writer $n (local.get $w) (struct.get $task $n (local.get $t)))
+    (struct.set $task $frames (local.get $t) (local.get $frames))
+    (struct.set $task $n (local.get $t) (local.get $n))
+    (local.set $owed (struct.get $writer $owed (local.get $w)))
+    (local.set $n (struct.get $writer $owed_len (local.get $w)))
+    (struct.set $writer $owed (local.get $w) (global.get $owed_deferred))
+    (struct.set $writer $owed_len (local.get $w) (global.get $owed_deferred_len))
+    (global.set $owed_deferred (local.get $owed))
+    (global.set $owed_deferred_len (local.get $n)))
+
+  ;; Run the writer until it yields an item (1) or is done (0). If it
+  ;; waits, the running task suspends.
+  (func $written (param $w (ref null $writer)) (result i32)
+    (local $message (ref null $bytes))
+    ;; Resuming (mode 2), it was waiting, and resumes too; else it starts,
+    ;; or resumes where it yielded. Meanwhile neither another task nor its
+    ;; own code can read it.
+    (if (i32.ne (global.get $mode) (i32.const 2))
+      (then
+        (if (struct.get $writer $reading (local.get $w))
+          (then (throw $fail (array.new_data $bytes $d_reading (i32.const 0) (i32.const 25)))))
+        (if (ref.is_null (struct.get $writer $run (local.get $w)))
+          (then (throw $fail (array.new_data $bytes $d_writer_failed (i32.const 0) (i32.const 27)))))
+        (struct.set $writer $reading (local.get $w) (i32.const 1))))
+    (if (struct.get $writer $started (local.get $w))
+      (then (global.set $mode (i32.const 2)))
+      (else (struct.set $writer $started (local.get $w) (i32.const 1))))
+    (struct.set $writer $yielded (local.get $w) (i32.const 0))
+    (call $swap_writer (local.get $w))
+    (block $ran
+      (block $failed (result (ref null $bytes))
+        (try_table (catch $fail $failed)
+          (call_ref $writer_fn (local.get $w)
+            (ref.cast (ref $writer_fn) (struct.get $writer $run (local.get $w)))))
+        (br $ran))
+      (local.set $message)
+      (call $swap_writer (local.get $w))
+      (struct.set $writer $reading (local.get $w) (i32.const 0))
+      (struct.set $writer $run (local.get $w) (ref.null func))
+      (throw $fail (local.get $message)))
+    (call $swap_writer (local.get $w))
+    (if (global.get $mode)
+      (then
+        (if (struct.get $writer $yielded (local.get $w))
+          (then
+            (struct.set $writer $reading (local.get $w) (i32.const 0))
+            (global.set $mode (i32.const 0))))
+        (return (struct.get $writer $yielded (local.get $w)))))
+    (struct.set $writer $reading (local.get $w) (i32.const 0))
+    (struct.set $writer $run (local.get $w) (ref.null func))
+    (struct.set $writer $args (local.get $w) (ref.null any))
+    (i32.const 0))
+
+  ;; `yield item`, in the writer's code: it suspends, for its reader to
+  ;; take the item, and goes on when that asks for more.
+  (func $give (param $w (ref null $writer)) (param $item anyref)
+    (if (i32.eq (global.get $mode) (i32.const 2))
+      (then (call $resumed) (return)))
+    (struct.set $writer $given (local.get $w) (local.get $item))
+    (struct.set $writer $yielded (local.get $w) (i32.const 1))
+    (global.set $mode (i32.const 1)))
+
+  ;; What the writer gave last.
+  (func $given (param $w (ref null $writer)) (result anyref)
+    (local $given anyref)
+    (local.set $given (struct.get $writer $given (local.get $w)))
+    (struct.set $writer $given (local.get $w) (ref.null any))
+    (local.get $given))
+
+  ;; End the writer, whose reader left: its code returns where it yielded,
+  ;; or as it starts.
+  (func $stop_writer (param $w (ref null $writer))
+    (if (ref.is_null (struct.get $writer $run (local.get $w))) (then (return)))
+    (struct.set $writer $stopped (local.get $w) (i32.const 1))
+    (drop (call $written (local.get $w))))
+
+  ;; Calls of async exports, and waiting for the host. A call of an async
+  ;; import that is not done at once is a subtask, whose handle joins the
+  ;; waitable set of the export's call it is part of, and the Squire task
+  ;; that made it waits, as the call's others run. Each time all of those
+  ;; had a turn, the export's call returns to the component model ($go_on),
+  ;; and the component's other calls run. It is called back ($resume) with
+  ;; what is done: at once if it has tasks that can run, else once one of
+  ;; its calls to the host is done.
+
+  ;; The component model's functions for this: stand-ins, which
+  ;; `src/compile/link.rs` makes imports in a file with async functions
+  ;; (no other calls them).
+  (func $waitable_set_new (result i32) (unreachable))
+  (func $waitable_set_poll (param i32 i32) (result i32) (unreachable))
+  (func $waitable_set_drop (param i32) (unreachable))
+  (func $waitable_join (param i32 i32) (unreachable))
+  (func $subtask_drop (param i32) (unreachable))
+  ;; A number the component model keeps for each call of an async export.
+  (func $context_get (result i32) (unreachable))
+  (func $context_set (param i32) (unreachable))
+
+  ;; The calls of async exports that are not done, each where its context
+  ;; says, how many of them wait for their turn (all but the running one),
+  ;; and how many ever began.
+  (global $open_calls (mut (ref null $open_calls)) (ref.null $open_calls))
+  (global $waiting (mut i32) (i32.const 0))
+  (global $opened (mut i64) (i64.const 0))
+  ;; Where an event is written (0: no room made yet), and the task waiting
+  ;; for each call of the host's that is under way, by its handle (a small
+  ;; number: an index in the component's table of handles).
+  (global $event (mut i32) (i32.const 0))
+  (global $callers (mut (ref null $tasks)) (ref.null $tasks))
+
+  ;; Begin a call of an async export that runs `main`: as $go_on.
+  (func $open_call (param $main (ref null $main_fn)) (param $args (ref null $frames)) (result i32)
+    (local $i i32) (local $n i32) (local $bigger (ref null $open_calls))
+    (global.set $opened (i64.add (global.get $opened) (i64.const 1)))
+    (call $new_call (local.get $main) (local.get $args))
+    (struct.set $call $turn (global.get $call)
+      (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
+    (if (ref.is_null (global.get $open_calls))
+      (then (global.set $open_calls (array.new_default $open_calls (i32.const 4)))))
+    ;; The first free place, in an array twice as big if there is none.
+    (local.set $n (array.len (global.get $open_calls)))
+    (block $free
+      (loop $look
+        (br_if $free (ref.is_null (array.get $open_calls (global.get $open_calls) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $look (i32.lt_u (local.get $i) (local.get $n))))
+      (local.set $bigger (array.new_default $open_calls (i32.mul (local.get $n) (i32.const 2))))
+      (array.copy $open_calls $open_calls (local.get $bigger) (i32.const 0)
+        (global.get $open_calls) (i32.const 0) (local.get $n))
+      (global.set $open_calls (local.get $bigger)))
+    (array.set $open_calls (global.get $open_calls) (local.get $i) (global.get $call))
+    (call $context_set (local.get $i))
+    (call $turn_over (call $begin)))
+
+  ;; The running call's turn is over with `next` ($go_on): unless it is
+  ;; done, it waits for its next.
+  (func $turn_over (param $next i32) (result i32)
+    (if (local.get $next)
+      (then (global.set $waiting (i32.add (global.get $waiting) (i32.const 1)))))
+    (local.get $next))
+
+  ;; Go on with a call of an async export, which the component model calls
+  ;; back with an event: none (0) as it goes on soon, or (1) that the
+  ;; subtask `handle` is in `state`, or (2 to 5) that a read or write of the
+  ;; stream or future `handle` went as `state` says.
+  (func $resume (param $event i32) (param $handle i32) (param $state i32) (result i32)
+    (local $c (ref null $call))
+    (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
+    (global.set $call (local.get $c))
+    (global.set $waiting (i32.sub (global.get $waiting) (i32.const 1)))
+    ;; It did not wait: maybe a call is done all the same.
+    (if (i32.eqz (local.get $event))
+      (then (if (struct.get $call $under_way (local.get $c))
+        (then
+          (local.set $event
+            (call $waitable_set_poll (struct.get $call $set (local.get $c)) (global.get $event)))
+          (local.set $handle (i32.load (global.get $event)))
+          (local.set $state (i32.load offset=4 (global.get $event)))))))
+    ;; A subtask returned (its other events say that it started).
+    (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
+      (then
+        (call $subtask_drop (local.get $handle))
+        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
+        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+        (struct.set $call $under_way (local.get $c)
+          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+    (if (i32.ge_u (local.get $event) (i32.const 2))
+      (then
+        (call $waitable_join (local.get $handle) (i32.const 0))
+        (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
+          (local.get $state))
+        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
+        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+        (struct.set $call $under_way (local.get $c)
+          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+    (call $enqueue (struct.get $call $turn (local.get $c)))
+    (call $turn_over (call $go_on)))
+
+  ;; The running call of an async export is done.
+  (func $close_call
+    (if (struct.get $call $set (global.get $call))
+      (then (call $waitable_set_drop (struct.get $call $set (global.get $call)))))
+    (array.set $open_calls (global.get $open_calls) (call $context_get) (ref.null $call))
+    (global.set $call (ref.null $call)))
+
+  ;; As a call ends: how many of $owed_retired, from the first, no call that
+  ;; waits can be lending. Each was replaced before all of those began.
+  (func $unlent (result i32)
+    (local $i i32) (local $n i32) (local $first i64) (local $c (ref null $call))
+    (if (i32.eqz (global.get $waiting)) (then (return (global.get $owed_retired_len))))
+    (local.set $first (i64.const 0x7fffffffffffffff))
+    (loop $look
+      (local.set $c (array.get $open_calls (global.get $open_calls) (local.get $i)))
+      (if (i32.eqz (ref.is_null (local.get $c)))
+        (then (if (i64.lt_s (struct.get $call $number (local.get $c)) (local.get $first))
+          (then (local.set $first (struct.get $call $number (local.get $c)))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $look (i32.lt_u (local.get $i) (array.len (global.get $open_calls)))))
+    (block $lent
+      (loop $next
+        (br_if $lent (i32.ge_u (local.get $n) (global.get $owed_retired_len)))
+        (br_if $lent (i64.ge_s
+          (struct.get $owed $opened (array.get $owed_list (global.get $owed_retired) (local.get $n)))
+          (local.get $first)))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $next)))
+    (local.get $n))
+
+  ;; The running task made a call that is not done: `status` holds its
+  ;; handle, above its 4-bit state, and `memory` is what it uses. The task
+  ;; suspends until the call is done.
+  (func $wait_host (param $status i32) (param $memory i32)
+    (local $c (ref null $call)) (local $handle i32) (local $bigger (ref null $tasks))
+    (local.set $c (global.get $call))
+    (local.set $handle (i32.shr_u (local.get $status) (i32.const 4)))
+    (struct.set $task $memory (global.get $current) (local.get $memory))
+    (if (i32.eqz (global.get $event))
+      (then
+        (global.set $event (call $cabi_realloc (i32.const 0) (i32.const 0) (i32.const 4) (i32.const 8)))
+        (global.set $callers (array.new_default $tasks (i32.const 8)))))
+    (if (i32.eqz (struct.get $call $set (local.get $c)))
+      (then (struct.set $call $set (local.get $c) (call $waitable_set_new))))
+    (call $waitable_join (local.get $handle) (struct.get $call $set (local.get $c)))
+    (if (i32.ge_u (local.get $handle) (array.len (global.get $callers)))
+      (then
+        (local.set $bigger (array.new_default $tasks (i32.mul (local.get $handle) (i32.const 2))))
+        (array.copy $tasks $tasks (local.get $bigger) (i32.const 0)
+          (global.get $callers) (i32.const 0) (array.len (global.get $callers)))
+        (global.set $callers (local.get $bigger))))
+    (array.set $tasks (global.get $callers) (local.get $handle) (global.get $current))
+    (struct.set $call $under_way (local.get $c)
+      (i32.add (struct.get $call $under_way (local.get $c)) (i32.const 1)))
+    (global.set $mode (i32.const 1)))
+
+  ;; Reading and writing the component model's streams
+  ;; (`src/compile/wit_stream.rs`). How the last read or write went: how many
+  ;; bytes it copied, above 4 bits that are not 0 if the other end is gone.
+  (global $copied (mut i32) (i32.const 0))
+
+  ;; A read or write of `handle`, with `memory`, gave `status`: either how it
+  ;; went, or (-1) that it is not done. Then the running task suspends.
+  (func $copying (param $status i32) (param $handle i32) (param $memory i32)
+    (global.set $copied (local.get $status))
+    (if (i32.eq (local.get $status) (i32.const -1))
+      (then (call $wait_host (i32.shl (local.get $handle) (i32.const 4)) (local.get $memory)))))
+
+  ;; The running task resumes, its read or write done: what that used of
+  ;; linear memory.
+  (func $copy_resumed (result i32)
+    (call $resumed)
+    (global.set $copied (struct.get $task $copied (global.get $current)))
+    (struct.get $task $memory (global.get $current)))
+
+  ;; The bytes that a read copied to `ptr`.
+  (func $part_read (param $ptr i32) (result (ref null $buf))
+    (local $len i32)
+    (local.set $len (i32.shr_u (global.get $copied) (i32.const 4)))
+    (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len)) (i32.const 0)))
+
+  ;; @numbers: build.rs puts the functions of rt_numbers.wat here.
 )

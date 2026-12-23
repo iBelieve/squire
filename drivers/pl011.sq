@@ -49,8 +49,8 @@ let CRASH = u8(0x1c)
 // The UART, with its receive interrupts turned on.
 let registers = Device.mmio()
 let interrupt = Device.interrupt()
-registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
-registers.write32(IMSC, RXIM | RTIM)
+registers.write32(offset: ICR, value: RXIM | RTIM | ERRORS_IM)
+registers.write32(offset: IMSC, value: RXIM | RTIM)
 print("PL011 driver ready")
 
 provide squire:serial/Port {
@@ -68,15 +68,9 @@ provide squire:serial/Port {
     /// console, so it waits for room in the FIFO for each byte, and sends
     /// each `write32_each` in one go, without other output in between.
     fn write(bytes: Bytes) -> Result<Nil, Str> {
-        var values: List<U32> = []
-        for byte in bytes {
-            values.push(u32(byte))
-            if values.len() == MAX_EACH {
-                registers.write32_each(DR, values)
-                values = []
-            }
+        for values in bytes.iter().map(u32).chunks(MAX_EACH) {
+            registers.write32_each(DR, values)
         }
-        registers.write32_each(DR, values)
         Ok(nil)
     }
 }
@@ -85,7 +79,7 @@ provide squire:serial/Port {
 fn received() -> Bytes {
     // Clear the interrupt before emptying the FIFO: a byte that comes
     // after that raises it again, so it cannot sit unseen.
-    registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
+    registers.write32(offset: ICR, value: RXIM | RTIM | ERRORS_IM)
     var out = bytes(0)
     while registers.read32(FR) & FR_RXFE == 0 {
         let data = registers.read32(DR)
@@ -96,4 +90,55 @@ fn received() -> Bytes {
         }
     }
     out
+}
+
+// A UART whose line has bytes on it: `arrived` in its FIFO, and `later` once
+// the driver waits for an interrupt.
+fake Device {
+    var arrived: List<U32> = []
+    var later: List<U32> = []
+    var sent: List<U32> = []
+
+    resource Registers {}
+
+    resource Line {}
+
+    fn mmio() -> Registers { Registers {} }
+
+    fn interrupt() -> Line { Line {} }
+
+    fn Registers.read32(self, offset: U32) -> U32 {
+        if offset == FR {
+            return if arrived.len() == 0 { FR_RXFE } else { 0 }
+        }
+        assert_eq(offset, DR)
+        let data = arrived[0]
+        arrived = arrived[1..arrived.len()]
+        data
+    }
+
+    fn Registers.write32(self, _offset: U32, _value: U32) {}
+
+    fn Registers.write32_each(self, offset: U32, values: List<U32>) {
+        assert_eq(offset, DR)
+        sent = sent + values
+    }
+
+    fn Line.wait(self) { arrived = take(later) }
+}
+
+test "a read gives what is there, without the bytes that came with an error" {
+    arrived = [u32('a'), u32(0x100) | u32('b'), u32('c')]
+    assert_eq(Port.read()?, bytes("ac"))
+}
+
+test "a read waits for something to be typed" {
+    later = [u32('x')]
+    assert_eq(Port.read()?, bytes("x"))
+}
+
+test "all that is written is sent" {
+    let text = bytes(MAX_EACH) + bytes("end")
+    Port.write(text)?
+    assert_eq(sent, text.iter().map(u32).to_list())
 }

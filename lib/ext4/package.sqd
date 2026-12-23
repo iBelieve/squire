@@ -1,0 +1,4 @@
+// The ext4 file system, read from any disk: see lib.sq.
+package: "squire:ext4@0.1.0"
+
+library disk { path: "../disk" }

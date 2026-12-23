@@ -1,0 +1,127 @@
+// The composition graph: what init starts, and how it wires it.
+//
+// A graph is a data file whose first line is `schema squire:init-service/graph/Graph`:
+//
+//     instance ping {
+//         component: "apps/ping.wasm"
+//         link console { from: .Kernel }
+//         link pong { from: .Instance("pong") }
+//         run { arg "10" }
+//     }
+//
+// Init starts the instances in order, and does each one's runs before it
+// starts the next. An instance can only be linked to one that is above it,
+// so the graph has no cycles.
+
+/// What a graph holds.
+pub record Graph {
+    instance: List<Setup> = []
+}
+
+/// An instance to start.
+pub record Setup {
+    /// What the graph and the kernel call it.
+    name: Str
+    /// The boot image file its component is in.
+    component: Str
+    /// The files of components fused into that one, for the imports it leaves
+    /// open: calls between them do not go through the kernel.
+    plug: List<Str> = []
+    /// Whether a fresh instance, linked the same way, takes its place when it
+    /// traps. Without this, one that traps stays stopped.
+    restart: Bool = false
+    /// Whether the kernel keeps what it compiles from then on in the
+    /// instance's compile cache (a store's), and looks there first, so that
+    /// the next boot need not compile it.
+    keep_compiled: Bool = false
+    /// Its links, one for each of its imports: nothing more, nothing less.
+    link: List<Wire> = []
+    /// The calls of its `run` export, once it has started. An instance that
+    /// did not start is not run.
+    run: List<Run> = []
+}
+
+/// One import of an instance and who provides it.
+pub record Wire {
+    /// The interface: its full name, `squire:console/console@0.1.0`, or just
+    /// its own, `console`, if that is clear.
+    name: Str
+    from: From
+}
+
+/// Who provides an import.
+pub enum From {
+    Kernel,
+    /// The kernel, with the device of this name: a driver gets its registers
+    /// and interrupt, or its queues. If the machine has no such device, the
+    /// instance is left out, and so is each that needs it.
+    Device(Str),
+    /// The instance of this name.
+    Instance(Str),
+    /// Nobody, for an import it can do without: `use optional` in Squire,
+    /// `squire_optional::imports!` in Rust. One from an instance that was left
+    /// out is not there for it either.
+    Nothing,
+}
+
+/// A call of an instance's `run` export.
+pub record Run {
+    /// The arguments after the instance's name, which is the first.
+    arg: List<Str> = []
+    /// A boot image file whose text is the last argument. This is for what
+    /// only some images configure, like the keys that may log in over SSH: if
+    /// the image has no such file, the instance does not run, and that is not
+    /// a failure.
+    config: Option<Str> = None
+    /// Whether it runs in a task of its own, alongside what comes after and
+    /// for as long as it likes. Otherwise init waits for it to return.
+    background: Bool = false
+}
+
+/// The link, for init's log.
+pub fn Wire.text(self) -> Str {
+    match self.from {
+        .Kernel => "{self.name} <- kernel",
+        .Device(device) => "{self.name} <- kernel {device}",
+        .Instance(name) => "{self.name} <- {name}",
+        .Nothing => "{self.name} <- nothing",
+    }
+}
+
+/// The full name of the import this links, among a component's `imports`:
+/// the same full name, or the only one whose interface is called that
+/// (`console` for `squire:console/console@0.1.0`).
+pub fn Wire.find_import(self, imports: List<Str>) -> Result<Str, Str> {
+    if imports.contains(self.name) {
+        return Ok(self.name)
+    }
+    let matches = imports.iter().filter(fn(name) { interface_name(name) == self.name }).to_list()
+    match matches.len() {
+        0 => Err("it does not import {self.name}"),
+        1 => Ok(matches[0]),
+        _ => Err("{self.name} could be {matches[0]} or {matches[1]}: use the full name"),
+    }
+}
+
+// `console` for `squire:console/console@0.1.0`.
+fn interface_name(import_name: Str) -> Str {
+    let parts = import_name.split("/")
+    parts[parts.len() - 1].split("@")[0]
+}
+
+test "imports resolve by full or short name" {
+    let pong = "squire:ping/pong@0.1.0"
+    let imports = ["squire:console/console@0.1.0", pong, "other:ping/pong"]
+    let find = fn(name) { Wire { name, from: .Kernel }.find_import(imports) }
+    assert_eq(find("console"), Ok(imports[0]))
+    assert_eq(find(pong), Ok(pong))
+    assert_eq(find("pong"), Err("pong could be {pong} or other:ping/pong: use the full name"))
+    assert_eq(find("clock"), Err("it does not import clock"))
+}
+
+test "a file of another schema is no graph" {
+    match Graph.from_sqd("schema acme:backup/Settings\n") {
+        Ok(_) => assert(false, "it was read"),
+        Err(e) => assert_eq(e, "line 1: this file says it is a acme:backup/Settings, and is read as a squire:init-service/graph/Graph"),
+    }
+}
