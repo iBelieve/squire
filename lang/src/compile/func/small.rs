@@ -49,6 +49,9 @@ pub(in crate::compile) struct Small {
     late: bool,
     /// Whether each parameter is used in one place at most.
     once: Vec<bool>,
+    /// Whether the first thing it does is hand its parameters to a call, as
+    /// `push` does: nothing can be seen before that.
+    direct: Vec<bool>,
 }
 
 /// The functions being compiled in place, and the locals they use.
@@ -143,6 +146,10 @@ impl FnGen {
             if small.once[i]
                 && let Some(parts) = self.text_parts(c, arg, &mut locals)?
             {
+                let later = &args[i + 1..];
+                if !small.direct[i] || !later.iter().all(|arg| self.is_quiet(c, arg)) {
+                    self.check_length(c, &parts)?;
+                }
                 scope.push((param.name.clone(), Binding::Text(parts.into())));
                 continue;
             }
@@ -208,19 +215,14 @@ impl FnGen {
             Expr::Str(_) => true,
             Expr::Interp(pieces) => pieces.iter().all(|piece| match piece {
                 Piece::Text(_) => true,
-                Piece::Code(e) => {
-                    let ty = self.ty(e);
-                    let shows =
-                        ty.width().is_some() || matches!(ty, Ty::Str | Ty::Bool | Ty::Char | Ty::Float);
-                    shows && self.only_reads(c, e)
-                }
+                Piece::Code(e) => self.is_quiet(c, e),
             }),
             _ => false,
         }
     }
 
     /// Whether `e` only reads what is there for sure.
-    fn only_reads(&self, c: &Compiler, e: &Expr) -> bool {
+    pub(super) fn only_reads(&self, c: &Compiler, e: &Expr) -> bool {
         match e {
             Expr::Str(_) | Expr::Int(..) | Expr::Bool(_) | Expr::Char(..) | Expr::Float(_) => true,
             // A global may have no value yet.
@@ -290,6 +292,7 @@ impl Size {
         Some(Small {
             late,
             once: uses.iter().map(|&n| n <= 1).collect(),
+            direct: (def.params.iter()).map(|p| handed_on(def, &p.name)).collect(),
             size: s.size,
             leaves: s.leaves,
             types: s.types,
@@ -479,6 +482,29 @@ impl Size {
             _ => self.add(2),
         }
     }
+}
+
+/// Whether the first thing `def` does is call something with its parameter
+/// `name`, and other parameters and their fields.
+fn handed_on(def: &FnDef, name: &str) -> bool {
+    // Reading a global can fail, or run code.
+    fn plain(def: &FnDef, e: &At<Expr>) -> bool {
+        match &e.node {
+            Expr::Var(name) => def.params.iter().any(|p| p.name == *name),
+            Expr::Field(of, _) => plain(def, of),
+            _ => false,
+        }
+    }
+    let Some(StmtKind::Expr(call)) = def.body.stmts.first().map(|stmt| &stmt.kind) else {
+        return false;
+    };
+    let args: Vec<&At<Expr>> = match &call.node {
+        Expr::Method(receiver, _, args, _) => std::iter::once(&**receiver).chain(args.all()).collect(),
+        Expr::Call(_, args, _) => args.all(),
+        _ => return false,
+    };
+    args.iter().all(|arg| plain(def, arg))
+        && (args.iter()).any(|arg| matches!(&arg.node, Expr::Var(v) if **v == *name))
 }
 
 /// Whether `body` is just `assert(false, why)`: in a `while true`, code that

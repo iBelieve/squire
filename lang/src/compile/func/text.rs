@@ -11,7 +11,8 @@
 //!
 //! What a program can see is the same as if the string was made first: it
 //! fails with the same message if that would be too long ($fail_added in
-//! `rt.wat`).
+//! `rt.wat`), and before anything else runs that could be seen
+//! ([`check_length`](FnGen::check_length)).
 
 use super::*;
 use crate::interp::MAX_LEN;
@@ -93,10 +94,7 @@ impl FnGen {
                     unreachable!("a name for parts")
                 };
                 for part in of.iter() {
-                    match part {
-                        Part::Text(s) => add_text(parts, s),
-                        part => parts.push(part.clone()),
-                    }
+                    add_part(parts, part.clone());
                 }
             }
             Expr::Call(_, args, _) => {
@@ -129,13 +127,86 @@ impl FnGen {
         parts: &mut Vec<Part>,
         locals: &mut Vec<u32>,
     ) -> Gen {
+        // This string's own: if it is itself a piece of a longer one, that
+        // one's length counts only once this is whole.
+        let mut own = Vec::new();
         for piece in pieces {
             note(|| coverage::piece(piece).into());
             match piece {
-                Piece::Text(s) => add_text(parts, s),
-                Piece::Code(e) => self.add_shown(c, e, parts, locals)?,
+                Piece::Text(s) => add_text(&mut own, s),
+                Piece::Code(e) => {
+                    if !self.is_quiet(c, e) {
+                        self.check_length(c, &own)?;
+                    }
+                    self.add_shown(c, e, &mut own, locals)?;
+                }
             }
         }
+        for part in own {
+            add_part(parts, part);
+        }
+        Ok(())
+    }
+
+    /// Whether nobody can tell when `e` is evaluated and shown.
+    pub(super) fn is_quiet(&self, c: &Compiler, e: &At<Expr>) -> bool {
+        let ty = self.ty(e);
+        let simple = ty.width().is_some() || matches!(ty, Ty::Str | Ty::Bool | Ty::Char | Ty::Float);
+        simple && self.only_reads(c, e)
+    }
+
+    /// Fail if a string of `parts` would be too long: before something else
+    /// runs that a program can see, as making the string first would. Most
+    /// strings need no check, or only the sum of a few lengths.
+    pub(super) fn check_length(&mut self, c: &mut Compiler, parts: &[Part]) -> Gen {
+        // What the parts that are no strings add at most.
+        let mut others = 0;
+        let mut exact = true;
+        let mut strings = 0;
+        for part in parts {
+            match part {
+                Part::Text(s) => others += s.len(),
+                Part::Value(_, Ty::Str) | Part::Slice { .. } => strings += 1,
+                Part::Value(..) => {
+                    others += 32;
+                    exact = false;
+                }
+            }
+        }
+        // One string is never too long by itself.
+        if others + strings * MAX_LEN <= MAX_LEN {
+            return Ok(());
+        }
+        self.emit(I::I32Const(others as i32));
+        for part in parts {
+            match part {
+                Part::Value(value, Ty::Str) => {
+                    self.get(value);
+                    self.emit(I::ArrayLen);
+                }
+                Part::Slice { start, end, .. } => {
+                    self.get(end);
+                    self.wrap();
+                    self.get(start);
+                    self.wrap();
+                    self.emit(I::I32Sub);
+                }
+                _ => continue,
+            }
+            self.emit(I::I32Add);
+        }
+        self.emit(I::I32Const(MAX_LEN as i32));
+        self.emit(I::I32GtU);
+        self.open(I::If(BlockType::Empty));
+        if exact {
+            self.emit(I::I32Const(2));
+            self.emit(I::Call(rt::func::fail_too_long));
+        } else {
+            // Making it tells.
+            self.make_text(c, parts)?;
+            self.emit(I::Drop);
+        }
+        self.close();
         Ok(())
     }
 
@@ -356,6 +427,14 @@ fn add_text(parts: &mut Vec<Part>, s: &str) {
         _ if s.is_empty() => {}
         Some(Part::Text(before)) => before.push_str(s),
         _ => parts.push(Part::Text(s.to_string())),
+    }
+}
+
+/// Add `part` to `parts`.
+fn add_part(parts: &mut Vec<Part>, part: Part) {
+    match part {
+        Part::Text(s) => add_text(parts, &s),
+        part => parts.push(part),
     }
 }
 
