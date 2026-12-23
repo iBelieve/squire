@@ -2947,12 +2947,17 @@ impl Checker {
             (None, Some(Ty::Named(name, _))) => name.clone(),
             (None, None | Some(Ty::Var(_))) => {
                 let has = |body: &Body| matches!(body, Body::Enum(cases) if cases.iter().any(|(c, _)| *c == case.name));
-                let owner = self.types.iter().find(|(_, info)| has(&info.body));
-                let owner = owner.map_or("Kind", |(name, _)| own_name(name));
-                return Err(format!(
-                    "nothing here says which enum {case} is a case of: write {owner}.{}",
-                    case.name
-                ));
+                let owners = self.types.iter().filter(|(_, info)| has(&info.body));
+                let named: Vec<String> = owners
+                    .map(|(name, _)| format!("{}.{}", own_name(name), case.name))
+                    .collect();
+                return Err(match named.is_empty() {
+                    true => format!("{case} is not defined: no enum has a case {}", case.name),
+                    false => format!(
+                        "nothing here says which enum {case} is a case of: write {}",
+                        named.join(" or ")
+                    ),
+                });
             }
             (None, Some(ty)) => {
                 return Err(format!(
@@ -4576,7 +4581,9 @@ impl Checker {
     /// apart. Parameters and a loop's variable go in a scope not pushed
     /// yet (`fresh` true): every scope there is now is around them.
     fn not_shadowing(&self, name: &str, fresh: bool) -> Checked<()> {
-        if is_ignored(name) {
+        // (A name no program can write is the parser's, as for the item of a
+        // loop that takes it apart: its uses are where it is defined.)
+        if is_ignored(name) || name.starts_with('(') {
             return Ok(());
         }
         let outer = match (self.scopes.len(), fresh) {

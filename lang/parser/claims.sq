@@ -22,14 +22,14 @@
 // result
 // ```
 use @/lexer/Pos
-use @/tree/{Expr, FieldValue, Named, Stmt}
+use @/tree/{Expr, FieldValue, Name, Needed, Stmt}
 
 /// The name that an `ensures` has for what the function gives.
 pub let RESULT = "result"
 
 pub record Claims {
     /// The interfaces it requires.
-    needs: List<Named>,
+    needs: List<Needed>,
     requires: List<Stmt>,
     /// The values that `old(...)`s name, from when it is called.
     olds: List<Stmt>,
@@ -42,8 +42,8 @@ pub fn Claims.around(self, own body: List<Stmt>, at: Pos, end: U32) -> List<Stmt
         return joined([self.requires, body])
     }
     let value = Expr { at, kind: .Body(body) }
-    let run = Stmt { at, end, public: false, kind: .Let { name: RESULT, ty: None, value, mutable: false } }
-    let gives = Stmt { at, end: at.line, public: false, kind: .Expr(Expr { at, kind: .Var(RESULT) }) }
+    let run = Stmt { at, end, public: false, kind: .Let { name: Name.of(RESULT), ty: None, value, mutable: false } }
+    let gives = Stmt { at, end: at.line, public: false, kind: .Expr(Expr { at, kind: .Var(Name.of(RESULT)) }) }
     joined([self.requires, self.olds, [run], self.ensures, [gives]])
 }
 
@@ -59,7 +59,7 @@ fn joined(parts: List<List<Stmt>>) -> List<Stmt> {
 
 /// The interfaces that `condition` asks for, if it is only that: `available
 /// Clock && available Rng`.
-pub fn interfaces(condition: Expr) -> Option<List<Named>> {
+pub fn interfaces(condition: Expr) -> Option<List<Needed>> {
     match condition.kind {
         .Available(name) => Some([name]),
         .Binary { op: .And, left, right } => {
@@ -77,7 +77,7 @@ pub fn interfaces(condition: Expr) -> Option<List<Named>> {
 /// does.
 pub fn mixed_in(condition: Expr) -> Option<Str> {
     match condition.kind {
-        .Available(asked) => Some(asked.name),
+        .Available(asked) => Some(asked.name.text),
         .Binary { op: .And, left, right } => match mixed_in(left) {
             None => mixed_in(right),
             found => found,
@@ -146,7 +146,7 @@ fn Shown.look(self, expr: Expr) {
 /// either.
 fn path(expr: Expr) -> Option<Str> {
     match expr.kind {
-        .Var(name) => if is_type(expr) { None } else { Some(name) },
+        .Var(name) => if is_type(expr) { None } else { Some(name.text) },
         .Field { base, name } => Some("{path(base)?}.{name}"),
         .Method { base, name: "len", args } if args.len() == 0 => Some("{path(base)?}.len()"),
         _ => None,
@@ -155,5 +155,5 @@ fn path(expr: Expr) -> Option<Str> {
 
 /// Whether it is a type's name, as in `Point.new()`.
 fn is_type(expr: Expr) -> Bool {
-    match expr.kind { .Var(name) => char(name.byte_at(0)).is_ascii_uppercase(), _ => false }
+    match expr.kind { .Var(name) => char(name.text.byte_at(0)).is_ascii_uppercase(), _ => false }
 }

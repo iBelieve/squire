@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The seed: the lexer and the parser (lang/parser), compiled. They are written
-# in Squire, so building the compiler takes compiled ones, which are checked
-# in (lang/parser/seed.wasm). A change to them does not need a new seed: the
-# compiler compiles them with the seed's (lang/src/front/host.rs). Make a new
-# one before their source uses something in the language that the seed cannot
-# read, or together with a change to how they write what they give
-# (lang/parser/wire.sq). One that is up to date also saves the compiler the
-# time to compile them each time it starts.
+# The seed: the part of the compiler that is written in Squire (lang/parser: the
+# lexer, the parser and packages), compiled. Building the compiler takes a
+# compiled one, which is checked in (lang/parser/seed.wasm). A change to that
+# part does not need a new seed: the compiler compiles it with the seed
+# (lang/src/front/host.rs). Make a new one before its source uses something in
+# the language that the seed cannot read, or together with a change to how it
+# writes what it gives (lang/parser/wire.sq) or to its interface. One that is
+# up to date also saves the compiler the time to compile it as it starts.
 #
 #   tools/seed.sh [COMMIT]   Make the seed with the compiler of COMMIT, one on
 #                            master (by default, the last one this branch has),
