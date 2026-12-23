@@ -273,3 +273,9 @@ test "a let of data fixed before the program runs is a const" {
         assert_eq(const_errors(text), ("nothing", "nothing"))
     }
 }
+
+test "a program calls each function with a comptime type parameter" {
+    let uncalled = "fn f<comptime T>(_x: T) -> Int {{ 1 }}"
+    assert_eq(first_wrong([("", uncalled)]), "1:1: nothing calls f, and its code is checked for each type that it is called with: call it, or remove it")
+    assert_eq(first_wrong([("", "{uncalled}\nprint(f(1))")]), "nothing")
+}

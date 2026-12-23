@@ -7007,3 +7007,25 @@ fn deep_comparisons_fit_the_stack() {
         .unwrap();
     thread.join().unwrap();
 }
+
+/// A function with a comptime type parameter has its copies made in the input
+/// that calls it, which can come after the one that defines it.
+#[test]
+fn comptime_functions_at_the_prompt() {
+    assert_eq!(
+        eval(&["fn name_of<comptime T>(_x: T) -> Str { T.name }", "name_of(1)"]),
+        ["\"Int\" : Str"]
+    );
+    assert_eq!(
+        eval(&["fn two<comptime T>(_x: T) -> Str { T.name }; two(1.5)"]),
+        ["two : fn<T>(T) -> Str", "\"Float\" : Str"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn three<comptime T>(_x: T) -> Str { T.name }",
+            "fn three(x: Int) -> Int { x }",
+            "three(2)"
+        ]),
+        ["2 : Int"]
+    );
+}

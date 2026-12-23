@@ -12,7 +12,8 @@ use @/known/TraitInfo
 
 /// An input, and what was defined before it.
 pub class Input {
-    program: List<Stmt>,
+    /// And the copies made of functions with comptime type parameters, after it.
+    var program: List<Stmt>,
     known: Known,
     pinned: Set<Str>,
     gives: Map<User, Set<TypeParam>>,
@@ -35,6 +36,7 @@ pub fn Checker.fork(self) -> Checker {
     other.pinned = self.pinned.copy()
     other.gives = self.gives.copy()
     other.consts = self.consts.copy()
+    other.comptime.fns = self.comptime.fns.copy()
     other
 }
 
@@ -95,6 +97,10 @@ fn Checker.globals_of(self, kind: StmtKind) -> List<Str> {
 
 fn Checker.note_defined(self, input: Input) {
     for stmt in input.program {
+        // Only its copies are code.
+        if stmt.is_comptime_fn() {
+            continue
+        }
         for name in self.globals_of(stmt.kind) {
             input.defined.insert(name)
         }

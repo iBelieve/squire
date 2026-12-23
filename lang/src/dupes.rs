@@ -364,8 +364,12 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
         _ => {}
     });
-    // Those that check a type's rules are not the program's own code.
-    for def in defs.into_iter().filter(|def| !def.is_check()) {
+    // Those that check a type's rules are not the program's own code, nor are the
+    // copies of a function with a comptime type parameter: their code is its.
+    for def in defs
+        .into_iter()
+        .filter(|def| !def.is_check() && !def.is_comptime_copy())
+    {
         fns.push(def);
         out.push(&def.body);
         walk_blocks(&def.body, out, fns);

@@ -1,0 +1,42 @@
+// Tests of functions with comptime type parameters (comptime.sq): their copies, and
+// what is wrong with them.
+use @/checks/all_answer
+use @/comptime/{depth, without_modules}
+use @/types/Ty
+
+test "functions with comptime type parameters" {
+    all_answer([
+        ("record P {{ x: Int, y: Int }}\nenum Shape {{ Dot, Square(Int), Box {{ w: Int }} }}\nfn every<comptime T>(value: T, others: List<T>) -> Int requires others.len() < 100 {{\n    let (a, b) = (1, [2, -3])\n    let Some(c) = b.first() else {{ return 0 }}\n    var n = a + c + b[0]\n    fn twice(k: Int) -> Int {{ k * 2 }}\n    let shape = Shape.Square(2)\n    let made = Shape.Box {{ w: 1 }}\n    n += match shape {{\n        .Square(s) | .Box {{ w: s }} => s,\n        .Dot => 0,\n    }}\n    if let .Box {{ w: _ }} = made {{ n += 1 }}\n    let pair: (Int, fn(Int) -> Int) = (1, twice)\n    let p = P {{ x: 1, y: 2 }}\n    let q = P {{ x: 3, ..p }}\n    n += pair.0 + q.x + {{ 1 }}\n    if !(n > 0) {{ return 0 }} else if n == 1 {{ n = 2 }}\n    while n > 100 {{ n -= 1; break }}\n    var rest = list(others)\n    while let Some(_last) = rest.first() {{ n += 1; rest = [] }}\n    for i in 0..2 {{ n += i; continue }}\n    comptime for f in T.fields {{ n += value.field(f) + f.name.byte_len() }}\n    let shown = \"{{T.name}} {{n}}\"\n    let mine: T = value\n    let all: List<T> = [mine]\n    n + shown.byte_len() + all.len() + twice(1)\n}}\nprint(every(P {{ x: 1, y: 2 }}, others: []))", "record P; enum Shape; every: fn<T>(T, List<T>) -> Int"),
+        ("fn wrap<comptime T>(value: T) -> Option<T> {{ Some(value) }}\nfn known(n: Int) -> Result<Int, Str> {{ if n > 0 {{ Ok(n) }} else {{ Err(\"none\") }} }}\nfn first<comptime T>(values: List<T>) -> Result<T, Str> {{\n    let found = known(values.len())?\n    Ok(values[found - 1])\n}}\nprint(wrap(1), wrap(\"a\"), first([1.5]), first([(1, 'c')]))", "wrap: fn<T>(T) -> Option<T>; known: fn(Int) -> Result<Int, Str>; first: fn<T>(List<T>) -> Result<T, Str>"),
+        ("fn named<comptime T>(_value: T) -> Str {{ T.name }}\nprint(named(fn(x: Int) -> Bool {{ x > 0 }}), named((1, \"a\")), named([[1]]), named(nil))", "named: fn<T>(T) -> Str"),
+        ("fn f<comptime T>(_x: T) -> Int {{ 1 }}\nprint(1)", "f: fn<T>(T) -> Int"),
+        ("fn f<comptime T>(_x: T) -> Int {{ 1 }}\nlet g = f", "2:9: f has a copy for each type that it is called with, so code can only call it: write fn(x) {{ f(x) }} for a function that does"),
+        ("fn f<comptime T>(_x: T) -> Int {{ 1 }}\nprint([1].iter().map(f).to_list())", "2:22: f has a copy for each type that it is called with, so code can only call it: write fn(x) {{ f(x) }} for a function that does"),
+        ("fn f<comptime T>(_x: T) -> Int {{ let t = T; 1 }}\nprint(f(1))", "1:42: T is a type: what code can use of it is T.name, and T.fields in a comptime for"),
+        ("record P {{ x: Int }}\nfn f<comptime T>(_x: T) -> Int {{\n    comptime for g in T.fields {{ print(g) }}\n    1\n}}\nprint(f(P {{ x: 1 }}))", "3:40: g is a field, as comptime for gives it: use g.name, or x.field(g) for the field of x"),
+        ("record P {{ x: Int }}\nfn f<comptime T>(_x: T) -> Int {{\n    comptime for g in T.fields {{ print(g.size) }}\n    1\n}}\nprint(f(P {{ x: 1 }}))", "3:42: a field that comptime for gives has g.name, not g.size"),
+        ("fn f<comptime T>(_x: T) -> Int {{ T.size }}\nprint(f(1))", "1:36: a type gives T.name, and T.fields in a comptime for, not T.size"),
+        ("fn f<comptime T>(_x: T) -> Int {{ T.fields.len() }}\nprint(f(1))", "1:36: T.fields are for a comptime for: comptime for f in T.fields {{ ... }}"),
+        ("fn f<comptime T>(_x: T) -> Int {{\n    comptime for g in [1, 2] {{ print(g) }}\n    1\n}}\nprint(f(1))", "2:23: a comptime for goes over the fields of a comptime type parameter: comptime for f in T.fields {{ ... }}"),
+        ("fn f<comptime T>(_x: T) -> Int {{\n    comptime for g in U.fields {{ print(g) }}\n    1\n}}\nprint(f(1))", "2:25: a comptime for goes over the fields of a comptime type parameter: comptime for f in T.fields {{ ... }}"),
+        ("enum E {{ A, B }}\nfn f<comptime T>(_x: T) -> Int {{\n    comptime for g in T.fields {{ print(g.name) }}\n    1\n}}\nprint(f(E.A))", "3:25: T is E here, which has no fields: only a record's or a class's are known (not yet an enum's cases)"),
+        ("fn f<comptime T>(_x: T) -> Int {{\n    comptime for g in T.fields {{ print(g.name) }}\n    1\n}}\nprint(f(1))", "2:25: T is Int here, which has no fields: only a record's or a class's are known"),
+        ("fn f(x: Int) -> Int {{\n    comptime for g in T.fields {{ print(g.name) }}\n    x\n}}\nprint(f(1))", "2:14: a comptime for goes over the fields of a comptime type parameter, in its function: fn show<comptime T>(x: T) {{ comptime for f in T.fields {{ ... }} }}"),
+        ("fn f<comptime T>(_x: T) -> Int {{ 1 }}\nfn g<U>(u: U) -> U {{\n    let _ = f(u)\n    u\n}}\nprint(g(1))", "3:13: f has a copy for each type that T is, and here T is a type parameter of the function that calls it: make that one comptime too"),
+        ("fn f<comptime T>(_x: List<T>) -> Int {{ 1 }}\nprint(f([]))", "2:7: f has a copy for each type that T is, and here what T is is not known: give the argument a type"),
+        ("record P {{ n: Int, s: Str }}\nfn total<comptime T>(value: T) -> Int {{\n    var sum = 0\n    comptime for f in T.fields {{ sum += value.field(f) }}\n    sum\n}}\nprint(total(P {{ n: 1, s: \"a\" }}))", "4:34: cannot use + on Int and Str: str(x) makes a string (in total for P)"),
+        ("fn grow<comptime T>(value: T, n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ grow((value, 1), n: n - 1) }} }}\nprint(grow(1, n: 3))", "1:71: grow has a copy for each type that T is, and here T is more than 12 types deep: does grow call itself with a larger type each time?"),
+        ("record P {{ x: Int }}\nfn f<comptime T>(value: T) -> Int {{ value.field(1) }}\nprint(f(P {{ x: 1 }}))", "2:43: P has no method field: fn P.field(self) defines one (in f for P)"),
+        ("record Empty {{}}\nfn f<comptime T>(value: T) -> Int {{\n    var n = 0\n    comptime for g in T.fields {{ n += value.field(g) }}\n    1\n}}\nprint(f(Empty {{}}))", "record Empty; f: fn<T>(T) -> Int"),
+    ])
+}
+
+test "names without their modules" {
+    assert_eq(without_modules("geometry/Point<a/b/Line, Int>"), "Point<Line, Int>")
+    assert_eq(without_modules("(Int, fn(geometry/Point) -> Str)"), "(Int, fn(Point) -> Str)")
+}
+
+test "how deep a type is" {
+    assert_eq(depth(Ty.List(.Tuple([.Str, .Bool]))), 3)
+    assert_eq(depth(Ty.Str), 1)
+}
