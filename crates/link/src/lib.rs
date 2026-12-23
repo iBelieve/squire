@@ -679,25 +679,8 @@ impl<U: Send + 'static> Drop for Links<U> {
         // The store goes, maybe in the middle of what it writes. (The data
         // goes first, and if it is a callee's, that said more already.)
         self.streams.fail("its writer was stopped");
-        let mut resources: Vec<Vec<Held>> = self.providers.iter().map(|_| Vec::new()).collect();
-        for held in self.handles.drain() {
-            resources[held.provider.0].push(held);
-        }
-        for (provider, resources) in self.providers.iter().zip(resources) {
-            if resources.is_empty() {
-                continue;
-            }
-            let callee = provider.callee.clone();
-            let cleanup = Cleanup::new(&self.cleanups);
-            let scheduler = self.scheduler.clone();
-            self.scheduler.spawn(async move {
-                for held in resources {
-                    drop_resource(&callee, &scheduler, held).await;
-                }
-                drop(callee);
-                drop(cleanup);
-            });
-        }
+        let left = self.handles.drain().collect();
+        self.drop_all(left);
     }
 }
 
@@ -1293,11 +1276,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     })?;
     // A resource of another callee has the same type, if both serve it, but
     // this one never made it.
-    let strangers = caller.with(|mut store| get(store.data_mut()).strangers(provider_id, &stand_ins))?;
-    if let Some(given_up) = strangers {
-        for (callee, held) in given_up {
-            drop_resource(&callee, &scheduler, held).await;
-        }
+    if caller.with(|mut store| get(store.data_mut()).strangers(provider_id, &stand_ins))? {
         return fail(
             error,
             results,
@@ -1428,7 +1407,32 @@ struct Returned {
     passing: Vec<Passing>,
 }
 
-impl<U: Send> Links<U> {
+impl<U: Send + 'static> Links<U> {
+    /// Drop `resources`, taken from the caller's handles, in their callees: a
+    /// task for each callee, so that it is done even if the caller is stopped
+    /// while a callee is busy.
+    fn drop_all(&self, resources: Vec<Held>) {
+        let mut by_provider: Vec<Vec<Held>> = self.providers.iter().map(|_| Vec::new()).collect();
+        for held in resources {
+            by_provider[held.provider.0].push(held);
+        }
+        for (provider, resources) in self.providers.iter().zip(by_provider) {
+            if resources.is_empty() {
+                continue;
+            }
+            let callee = provider.callee.clone();
+            let cleanup = Cleanup::new(&self.cleanups);
+            let scheduler = self.scheduler.clone();
+            self.scheduler.spawn(async move {
+                for held in resources {
+                    drop_resource(&callee, &scheduler, held).await;
+                }
+                drop(callee);
+                drop(cleanup);
+            });
+        }
+    }
+
     /// What the caller's handle `stand_in` stands in for.
     fn held(&self, stand_in: &ResourceDynamic) -> Result<Held> {
         let held = self.handles.get(stand_in.rep());
@@ -1437,24 +1441,20 @@ impl<U: Send> Links<U> {
     }
 
     /// Whether any of `stand_ins` is for a resource of another callee than
-    /// `provider`: then, all that the caller gave up, taken from its handles.
-    #[allow(clippy::type_complexity)]
-    fn strangers(
-        &mut self,
-        provider: ProviderId,
-        stand_ins: &[ResourceDynamic],
-    ) -> Result<Option<Vec<(Arc<Callee<U>>, Held)>>> {
+    /// `provider`: then, all that the caller gave up is dropped.
+    fn strangers(&mut self, provider: ProviderId, stand_ins: &[ResourceDynamic]) -> Result<bool> {
         let mut all = Vec::with_capacity(stand_ins.len());
         for stand_in in stand_ins {
             all.push(self.held(stand_in)?);
         }
         if all.iter().all(|held| held.provider == provider) {
-            return Ok(None);
+            return Ok(false);
         }
         let given_up = stand_ins.iter().filter(|stand_in| stand_in.owned());
         let given_up = given_up.filter_map(|stand_in| self.handles.take(stand_in.rep()));
-        let callee = |held: &Held| self.providers[held.provider.0].callee.clone();
-        Ok(Some(given_up.map(|held| (callee(&held), held)).collect()))
+        let given_up = given_up.collect();
+        self.drop_all(given_up);
+        Ok(true)
     }
 
     /// Put the callee's resources in `params` for the `stand_ins` there, in

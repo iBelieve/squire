@@ -527,6 +527,8 @@ test "a file's first lines" {
         ("pub use http/{{Url, get as fetch,\n post}}", "http Url get fetch post"),
         ("use optional/thing/make", "optional thing make"),
         ("use every/thing/make", "every thing make"),
+        ("use every:thing/Foo", "every:thing Foo"),
+        ("use optional optional:thing/Foo", "optional:thing Foo"),
         ("package a:b@1.2.3\nuse a:c/D // a comment\nuse e/f\nfn g() {{}}", "a:b 1.2.3 a:c D e f g"),
         ("let world = 5", "world"),
     ])

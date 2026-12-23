@@ -3035,6 +3035,19 @@ fn a_package_file_is_checked() {
 /// What a file's `use` lines can get wrong, each with a message that
 /// says what to do.
 #[test]
+fn every_provider_can_have_any_result() {
+    let (resolve, packages) = world_wit();
+    let source = "use every test:abi/Shelf\nuse every test:abi/Books\n\
+        fn run(_args: List<Str>) -> Result<Nil, Str> {\n    \
+        for shelf in Shelf.providers() {\n        \
+        assert(shelf.check() is Ok(_))\n        assert(shelf.size() is Ok(_))\n        \
+        shelf.clear()?\n        assert(shelf.first().pages > 0)\n    }\n    \
+        assert(Books.providers().len() > 0)\n    Ok(nil)\n}\n";
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+#[test]
 fn use_lines_are_checked() {
     let (resolve, packages) = world_wit();
     let run = "fn run(_args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
@@ -3090,6 +3103,10 @@ fn use_lines_are_checked() {
         (
             "use every test:abi/Typed\n",
             "line 1: use every test:abi/Typed: it has a type Typed of its own",
+        ),
+        (
+            "use every test:abi/Shelf\nuse test:abi/Books\n",
+            "line 2: test:abi/Books comes from each provider of test:abi/Shelf (line 1), which has types from it, so nothing says whose count to call: `use every test:abi/Books` too",
         ),
         (
             "use test:abi/{Host, Waiter} for \"x\"\n",

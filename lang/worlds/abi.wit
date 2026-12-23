@@ -167,6 +167,25 @@ interface typed {
   get: func() -> typed;
 }
 
+/// One whose types `shelf` has, with a function of its own.
+interface books {
+  record book {
+    pages: u32,
+  }
+
+  count: func() -> u32;
+}
+
+/// One that can have several, with every kind of result.
+interface shelf {
+  use books.{book};
+
+  first: func() -> book;
+  check: func() -> result;
+  size: func() -> result<u32>;
+  clear: func() -> result<_, string>;
+}
+
 /// Resources a file makes and drops (`drops.sq`).
 world drops {
   import console;

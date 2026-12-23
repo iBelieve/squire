@@ -238,18 +238,19 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
         .Kernel => Ok(.BuiltIn),
         .Device(device) => Ok(.Device(device)),
         .Nothing => Ok(.Nothing),
-        .Instance(name) => Ok(.ExportOf(self.share(name)?)),
+        .Instance(name) => Ok(.ExportOf(self.places[self.place(name)?].instance.share()?)),
         .Every(names) => {
             var each = []
-            for name in names { each.push(self.share(name)?) }
+            for name in names {
+                match self.place(name) {
+                    Ok(at) => each.push(self.places[at].instance.share()?),
+                    // The others do, or none, as if it was left out.
+                    Err(why) => print("{link.name} does without one: {why}"),
+                }
+            }
             Ok(.Every(each))
         }
     }
-}
-
-// Another handle to the instance called `name`.
-fn System.share(self, name: Str) -> Result<Instance, Str> {
-    self.places[self.place(name)?].instance.share()
 }
 
 // Where the instance called `name` is in `places`: if it is not, the graph
@@ -414,9 +415,10 @@ test "an import can have every provider there is" {
     Kernel.follow([
         "instance x {{ component: \"a.wasm\" }}",
         "instance gone {{ component: \"a.wasm\" }}",
+        "instance none {{ component: \"missing\" }}",
         "instance user {{",
         "    component: \"a.wasm\"",
-        "    link device {{ from: .Every([\"x\", \"gone\"]) }}",
+        "    link device {{ from: .Every([\"x\", \"none\", \"gone\"]) }}",
         "    link console {{ from: .Every([]) }}",
         "}}",
     ])?

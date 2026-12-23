@@ -502,9 +502,9 @@ fn Parser.names_interface(self) -> Bool {
 }
 
 /// Whether `word`, which says how a `use` line uses an interface, is next, and
-/// not a library's name.
+/// not a library's name or the start of a package's.
 fn Parser.is_before_use(self, word: Str) -> Bool {
-    self.is_word(word) && self.ahead(1) != .Slash
+    self.is_word(word) && self.ahead(1) != .Slash && self.ahead(1) != .Colon
 }
 
 /// The rest of the line `package squire:todo@0.1.0`, which starts at `at`.

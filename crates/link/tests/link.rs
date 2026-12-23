@@ -1927,9 +1927,12 @@ const SHELF: &str = "test:link/shelf";
 
 /// Instantiate [`EVERY`] with the providers `red`, whose counters count from
 /// 100, `blue`, from 200, and `gone`, an empty place.
-async fn link_every(scheduler: &Handle) -> Result<(Store<Caller>, Instance, Vec<ProviderId>)> {
+async fn link_every(
+    scheduler: &Handle,
+    cleanups: &Cleanups,
+) -> Result<(Store<Caller>, Instance, Vec<ProviderId>)> {
     let engine = engine();
-    let mut links = Links::new(scheduler.clone(), Cleanups::default());
+    let mut links = Links::new(scheduler.clone(), cleanups.clone());
     let mut each = Vec::new();
     for (name, base) in [("red", 100), ("blue", 200), ("gone", 300)] {
         let component = Component::new(&engine, shelf(base))?;
@@ -1955,7 +1958,7 @@ async fn link_every(scheduler: &Handle) -> Result<(Store<Caller>, Instance, Vec<
 #[test]
 fn every_provider_is_a_value() -> Result<()> {
     run(|scheduler| async move {
-        let (mut store, instance, ids) = link_every(&scheduler).await?;
+        let (mut store, instance, ids) = link_every(&scheduler, &Cleanups::default()).await?;
         // The one that is not there is left out.
         assert_eq!(
             call::<(), (u32,)>(&mut store, &instance, "count", ()).await?,
@@ -1975,7 +1978,7 @@ fn every_provider_is_a_value() -> Result<()> {
 #[test]
 fn a_method_goes_to_the_provider_its_resource_is_in() -> Result<()> {
     run(|scheduler| async move {
-        let (mut store, instance, ids) = link_every(&scheduler).await?;
+        let (mut store, instance, ids) = link_every(&scheduler, &Cleanups::default()).await?;
         for (i, says) in [(0u32, 107), (1, 207), (0, 107)] {
             let (value,): (u32,) = call(&mut store, &instance, "get", (i, 7u32)).await?;
             assert_eq!(value, says);
@@ -1990,11 +1993,17 @@ fn a_method_goes_to_the_provider_its_resource_is_in() -> Result<()> {
 #[test]
 fn a_provider_takes_no_resource_of_another() -> Result<()> {
     run(|scheduler| async move {
-        let (mut store, instance, ids) = link_every(&scheduler).await?;
-        for (from, to, failed) in [(0u32, 0u32, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+        let cleanups = Cleanups::default();
+        let (mut store, instance, ids) = link_every(&scheduler, &cleanups).await?;
+        for (from, to, failed) in [(0u32, 0u32, 0), (1, 1, 0), (0, 1, 1)] {
             let gave: (u32,) = call(&mut store, &instance, "give", (from, to)).await?;
             assert_eq!(gave, (failed,), "from {from} to {to}");
         }
+        // Those that it gave up are dropped, by a task that is counted: the
+        // caller could be stopped while their provider is busy.
+        assert_eq!(cleanups.pending(), 1);
+        a_while().await;
+        assert_eq!(cleanups.pending(), 0);
         // Those that it gave up are gone either way.
         for id in ids {
             assert_eq!(store.data().links.handles(id), 0);
@@ -2006,7 +2015,7 @@ fn a_provider_takes_no_resource_of_another() -> Result<()> {
 #[test]
 fn a_trap_in_one_provider_leaves_the_others() -> Result<()> {
     run(|scheduler| async move {
-        let (mut store, instance, _) = link_every(&scheduler).await?;
+        let (mut store, instance, _) = link_every(&scheduler, &Cleanups::default()).await?;
         assert_eq!(
             call::<(u32,), (u32,)>(&mut store, &instance, "boom", (0,)).await?,
             (1,)

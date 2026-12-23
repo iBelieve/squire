@@ -531,6 +531,26 @@ fn file_world(
             ));
         }
     }
+    // An interface that one with every provider has types from comes from all
+    // those providers, and nothing says whose its functions would be.
+    for &(every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
+        let types_from = with_deps(resolve, [iface].into_iter());
+        for &(one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
+            let mut functions = resolve.interfaces[other].functions.values();
+            let own =
+                functions.find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)));
+            if let Some(own) = own.filter(|_| types_from.contains(&other)) {
+                return Err(format!(
+                    "line {}: {1} comes from each provider of {2} (line {3}), which has types from it, so nothing says whose {4} to call: `use every {1}` too",
+                    one.line,
+                    one.path(name),
+                    every.path(every_name),
+                    every.line,
+                    own.name
+                ));
+            }
+        }
+    }
     // Each import of an interface has resources of its own, which one
     // Squire type cannot tell apart. (WIT may have added an import too: of
     // an interface whose types another one uses.)
@@ -616,7 +636,6 @@ fn every(resolve: &Resolve, iface: InterfaceId, path: &str, name: &str) -> Resul
 /// `ty` as WIT text, in an interface that uses the types with a name.
 fn type_text(resolve: &Resolve, ty: &Type) -> Result<String, String> {
     let text = |ty: &Type| type_text(resolve, ty);
-    let or_none = |ty: &Option<Type>| ty.as_ref().map_or(Ok("_".to_string()), text);
     Ok(match ty {
         Type::Bool => "bool".into(),
         Type::U8 => "u8".into(),
@@ -641,7 +660,12 @@ fn type_text(resolve: &Resolve, ty: &Type) -> Result<String, String> {
                 TypeDefKind::Type(ty) => text(ty)?,
                 TypeDefKind::Option(ty) => format!("option<{}>", text(ty)?),
                 TypeDefKind::List(ty) => format!("list<{}>", text(ty)?),
-                TypeDefKind::Result(r) => format!("result<{}, {}>", or_none(&r.ok)?, or_none(&r.err)?),
+                TypeDefKind::Result(r) => match (&r.ok, &r.err) {
+                    (None, None) => "result".into(),
+                    (Some(ok), None) => format!("result<{}>", text(ok)?),
+                    (None, Some(err)) => format!("result<_, {}>", text(err)?),
+                    (Some(ok), Some(err)) => format!("result<{}, {}>", text(ok)?, text(err)?),
+                },
                 TypeDefKind::Tuple(t) => {
                     let parts = t.types.iter().map(text).collect::<Result<Vec<_>, _>>()?;
                     format!("tuple<{}>", parts.join(", "))
