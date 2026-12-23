@@ -2736,6 +2736,14 @@ fn a_package_file_is_checked() {
             "line 4: an interface is a contract, so R.f has no body here",
         ),
         (
+            "interface Points {\n    fn f(n: Int) -> Int ensures result > n\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
+            "interface Points {\n    fn f(n: Int) -> Int\n        requires n > 0\n}\n",
+            "line 3: Points.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it",
+        ),
+        (
             "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
             "line 4: R.drop is not the contract's",
         ),
