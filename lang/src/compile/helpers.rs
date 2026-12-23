@@ -1421,6 +1421,30 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.close();
                 put(c, f, "])");
             }
+            Ty::U8x16 | Ty::Mask16 => {
+                // u8x16([0x01, ...]), or mask16(01...), the first byte's first.
+                let mask = *ty == Ty::Mask16;
+                put(c, f, if mask { "mask16(" } else { "u8x16([" });
+                for lane in 0..16 {
+                    if lane > 0 && !mask {
+                        put(c, f, ", ");
+                    }
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::I8x16ExtractLaneU(lane));
+                    if mask {
+                        let bytes = reference(rt::ty::bytes);
+                        f.open(I::If(BlockType::Result(bytes)));
+                        f.text(c, "1");
+                        f.emit(I::Else);
+                        f.text(c, "0");
+                        f.close();
+                    } else {
+                        f.emit(I::Call(rt::func::byte_text));
+                    }
+                    f.emit(I::Call(out));
+                }
+                put(c, f, if mask { ")" } else { "])" });
+            }
             Ty::Bool => {
                 let bytes = reference(rt::ty::bytes);
                 f.emit(I::LocalGet(0));

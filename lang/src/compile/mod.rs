@@ -1209,6 +1209,7 @@ impl<'a> Compiler<'a> {
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
+            Ty::U8x16 | Ty::Mask16 => ValType::V128,
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
@@ -1529,6 +1530,7 @@ pub fn zero(val: ValType) -> ConstExpr {
         ValType::I32 => ConstExpr::i32_const(0),
         ValType::I64 => ConstExpr::i64_const(0),
         ValType::F64 => ConstExpr::f64_const(0.0.into()),
+        ValType::V128 => ConstExpr::v128_const(0),
         ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
         _ => unreachable!(),
     }

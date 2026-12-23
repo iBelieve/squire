@@ -99,6 +99,13 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// Whether nothing else can be called `name`: it is a built-in's, and not a
+/// method that only a `U8x16` or a `Mask16` has (`only_on` in
+/// `lang/parser/builtins.sq`).
+pub fn is_taken(name: &str) -> bool {
+    find(name).is_some() && !["equals", "less_than", "any_set", "before_first"].contains(&name)
+}
+
 /// Whether the built-in `name` is one only the prelude calls.
 pub fn is_internal(name: &str) -> bool {
     name.starts_with("__")
@@ -1017,6 +1024,67 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::Nil)
         },
     },
+    Builtin {
+        name: "u8x16_at",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::u8x16_at,
+        doc: "s.u8x16_at(i) -> U8x16   the 16 bytes from byte i on of s, a string or Bytes",
+        run: |_, args| {
+            let sixteen = |bytes: &[u8]| {
+                let at = place(bytes, &args[1], 16)?;
+                Ok(Value::U8x16(Rc::new(bytes[at].try_into().expect("16 bytes"))))
+            };
+            match &args[0] {
+                Value::Str(s) => sixteen(s.as_bytes()),
+                Value::Bytes(bytes) => sixteen(&bytes.borrow()),
+                _ => Err("bad argument".into()),
+            }
+        },
+    },
+    Builtin {
+        name: "equals",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::equals,
+        doc: "v.equals(b) -> Mask16   which of the 16 bytes v are the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte == than),
+    },
+    Builtin {
+        name: "less_than",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::less_than,
+        doc: "v.less_than(b) -> Mask16   which of the 16 bytes v are less than the U8 b",
+        run: |_, args| mask(&args, |byte, than| byte < than),
+    },
+    Builtin {
+        name: "any_set",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::any_set,
+        doc: "m.any_set() -> Bool   whether the Mask16 m holds for any byte",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Bool(*bits != 0)),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "before_first",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::before_first,
+        doc: "m.before_first() -> Int   how many bytes come before the first that the Mask16 m holds for: 16 if there is none",
+        run: |_, args| match &args[0] {
+            Value::Mask16(bits) => Ok(Value::Int(bits.trailing_zeros().into())),
+            _ => Err("bad argument".into()),
+        },
+    },
 ];
 /// The first Float above every Int.
 const TWO_TO_63: f64 = 9223372036854775808.0;
@@ -1087,6 +1155,15 @@ fn place(bytes: &[u8], at: &Value, size: usize) -> Result<std::ops::Range<usize>
             bytes.len()
         )),
     }
+}
+
+/// For which of 16 bytes `holds` says so, given each and the byte to compare it with.
+fn mask(args: &[Value], holds: fn(u8, u8) -> bool) -> Result<Value, String> {
+    let (Value::U8x16(bytes), Value::Sized(Width::U8, than)) = (&args[0], &args[1]) else {
+        return Err("bad arguments".into());
+    };
+    let set = |(i, byte): (usize, &u8)| u16::from(holds(*byte, *than as u8)) << i;
+    Ok(Value::Mask16(bytes.iter().enumerate().map(set).sum()))
 }
 
 /// Read a `width` out of Bytes: big-endian or little-endian.
