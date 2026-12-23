@@ -479,7 +479,7 @@ impl Files for Store {
             return Err("a file cannot move to another zone".into());
         }
         self.folder(&from[..1])?
-            .rename(&from[1..].join("/"), &to[1..].join("/"))
+            .rename(&from[1..].join("/"), &to[1..].join("/"), false)
     }
 }
 
