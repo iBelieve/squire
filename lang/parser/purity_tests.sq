@@ -6,20 +6,20 @@ use @/purity/{Pure, Purity}
 
 /// As much of the prelude as these programs need.
 let PRELUDE = [
-    "enum Option<T> {{ Some(T), None }}",
-    "enum Result<T, E> {{ Ok(T), Err(E) }}",
-    "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
-    "fn List<T>.iter(self) -> Iter<T> {{ for x in self {{ yield x }} }}",
-    "fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {{ for await x in self {{ yield await f(x) }} }}",
-    "fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {{ for await x in self {{ if await keep(x) {{ yield x }} }} }}",
-    "fn Iter<T>.count(self) -> Int {{ var n = 0; for await _ in self {{ n += 1 }}; n }}",
-    "resource Stream<T, E> {{ writer: Writer, var ended: Bool }}",
-    "fn Stream<T, E>.next(self) -> Option<Result<T, E>> {{ if self.ended {{ return None  }}; if await __written(self.writer) {{ return Some(Ok(__item(self.writer))) }}; self.ended = true; match __outcome(self.writer) {{ Ok(_) => None, Err(error) => Some(Err(error)) }} }}",
-    "fn Stream<T, E>.drop(self) -> Nil {{ if !self.ended {{ self.ended = true; __stop(self.writer) }} }}",
-    "class StrBuilder {{ var bytes: Bytes }}",
-    "fn StrBuilder.new() -> StrBuilder {{ StrBuilder {{ bytes: bytes(0) }} }}",
-    "fn StrBuilder.push(self, s: Str) {{ self.bytes.push_str(s) }}",
-    "fn StrBuilder.to_str(self) -> Str {{ let Some(s) = self.bytes.utf8() else {{ return \"\" }}; s }}",
+    r"enum Option<T> { Some(T), None }",
+    r"enum Result<T, E> { Ok(T), Err(E) }",
+    r"trait Eq { fn eq(self, other: Self) -> Bool }",
+    r"fn List<T>.iter(self) -> Iter<T> { for x in self { yield x } }",
+    r"fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> { for await x in self { yield await f(x) } }",
+    r"fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> { for await x in self { if await keep(x) { yield x } } }",
+    r"fn Iter<T>.count(self) -> Int { var n = 0; for await _ in self { n += 1 }; n }",
+    r"resource Stream<T, E> { writer: Writer, var ended: Bool }",
+    r"fn Stream<T, E>.next(self) -> Option<Result<T, E>> { if self.ended { return None  }; if await __written(self.writer) { return Some(Ok(__item(self.writer))) }; self.ended = true; match __outcome(self.writer) { Ok(_) => None, Err(error) => Some(Err(error)) } }",
+    r"fn Stream<T, E>.drop(self) -> Nil { if !self.ended { self.ended = true; __stop(self.writer) } }",
+    r"class StrBuilder { var bytes: Bytes }",
+    r"fn StrBuilder.new() -> StrBuilder { StrBuilder { bytes: bytes(0) } }",
+    r"fn StrBuilder.push(self, s: Str) { self.bytes.push_str(s) }",
+    r#"fn StrBuilder.to_str(self) -> Str { let Some(s) = self.bytes.utf8() else { return "" }; s }"#,
 ]
 
 /// A class whose method changes its object.
@@ -64,119 +64,120 @@ fn check(shared: Str, cases: List<(Str, Str)>) -> Result<Nil, Str> {
 
 test "code that works out its result is pure" {
     check("", [
-        ("fn f(a: Int) -> Int {{ if a < 2 {{ -a }} else {{ f(a - 1) * 2 }} }}", "is pure"),
-        ("var n = 0\nfn f() -> Int {{ n }}", "is pure"),
-        ("fn f(n: Int) -> List<Int> {{ var out = []; for i in 0..n {{ out.push(i) }}; out }}", "is pure"),
-        ("fn f(s: Str) -> Str {{ let b = StrBuilder(); b.push(s); b.push(\"{{s}}!\"); b.to_str() }}", "is pure"),
-        ("fn f(xs: List<Int>) -> Int {{ xs.iter().map(fn(x) {{ x * 2 }}).filter(fn(x) {{ !(x > 2) }}).count() }}", "is pure"),
-        ("fn f(xs: List<Int>) -> Int {{ var n = 0; let add = fn(x) {{ n += x }}; for x in xs {{ add(x) }}; n }}", "is pure"),
-        ("fn f(b: Bytes) -> Bytes {{ var c = bytes(b); c[0] = 1; c }}", "is pure"),
-        ("fn f(own xs: List<Int>) -> List<Int> {{ xs.push(1); let _ = xs.pop(); xs }}", "is pure"),
-        ("fn f() -> Int {{ let _g = fn(x: Int) {{ print(x); 1 }}; 2 }}", "is pure"),
-        ("fn f(a: Option<Int>) -> Option<Int> {{ let n = a?; let Some(m) = a else {{ return None }}; Some(n + m) }}", "is pure"),
-        ("fn f(n: Int) -> Int {{ fn g(a: Int) -> Int {{ if a > 0 {{ h(a - 1) }} else {{ 0 }} }}; fn h(b: Int) -> Int {{ g(b) }}; g(n) }}", "is pure"),
-        ("fn f(n: Int) -> List<Int> {{ at_once([fn() {{ n }}, fn() {{ 2 }}]) }}", "is pure"),
-        ("fn f(xs: List<Int>) -> List<Int> {{ var i = 0; while i < 3 {{ i += 1 }}; xs[0..i] + xs }}", "is pure"),
+        (r"fn f(a: Int) -> Int { if a < 2 { -a } else { f(a - 1) * 2 } }", "is pure"),
+        (r"var n = 0; fn f() -> Int { n }", "is pure"),
+        (r"fn f(n: Int) -> List<Int> { var out = []; for i in 0..n { out.push(i) }; out }", "is pure"),
+        (r#"fn f(s: Str) -> Str { let b = StrBuilder(); b.push(s); b.push("{s}!"); b.to_str() }"#, "is pure"),
+        (r"fn f(xs: List<Int>) -> Int { xs.iter().map(fn(x) { x * 2 }).filter(fn(x) { !(x > 2) }).count() }", "is pure"),
+        (r"fn f(xs: List<Int>) -> Int { var n = 0; let add = fn(x) { n += x }; for x in xs { add(x) }; n }", "is pure"),
+        (r"fn f(b: Bytes) -> Bytes { var c = bytes(b); c[0] = 1; c }", "is pure"),
+        (r"fn f(own xs: List<Int>) -> List<Int> { xs.push(1); let _ = xs.pop(); xs }", "is pure"),
+        (r"fn f() -> Int { let _g = fn(x: Int) { print(x); 1 }; 2 }", "is pure"),
+        (r"fn f(a: Option<Int>) -> Option<Int> { let n = a?; let Some(m) = a else { return None }; Some(n + m) }", "is pure"),
+        (r"fn f(n: Int) -> Int { fn g(a: Int) -> Int { if a > 0 { h(a - 1) } else { 0 } }; fn h(b: Int) -> Int { g(b) }; g(n) }", "is pure"),
+        (r"enum Side { Left, Right }; fn f(s: Side) -> Int { s.index() + Side.cases().len() }", "is pure"),
+        (r"fn f(n: Int) -> List<Int> { at_once([fn() { n }, fn() { 2 }]) }", "is pure"),
+        (r"fn f(xs: List<Int>) -> List<Int> { var i = 0; while i < 3 { i += 1 }; xs[0..i] + xs }", "is pure"),
     ])?
 }
 
 test "code that does more is not" {
     check("", [
-        ("fn f() -> Nil {{ print(1) }}", "prints"),
-        ("fn a() -> Nil {{ print(1) }}\nfn b() -> Nil {{ a() }}\nfn f() -> Int {{ b(); 1 }}", "calls b, which calls a, which prints"),
-        ("fn a() -> Nil {{ print(1) }}\nfn b() -> Nil {{ a() }}\nfn c() -> Nil {{ b() }}\nfn d() -> Nil {{ c() }}\nfn f() -> Nil {{ d() }}", "calls d, which calls c, which calls a, which prints"),
-        ("var n = 0\nfn f() -> Nil {{ n += 1 }}", "changes n"),
-        ("var xs = [1]\nfn f() -> Nil {{ xs.push(1) }}", "changes xs"),
-        ("var xs = [1]\nfn f() -> Nil {{ xs[0] = 1 }}", "changes xs"),
-        ("fn f() -> Nil {{ await yield_now() }}", "lets other tasks run"),
-        ("fn f(xs: List<Int>) -> Int {{ xs.iter().map(print).count() }}", "calls a function, which prints"),
-        ("fn f() -> List<Nil> {{ at_once([fn() {{ print(1) }}]) }}", "prints"),
-        ("let g = fn() {{ 1 }}\nfn f() -> Int {{ g() }}", "calls g, which could do anything"),
+        (r"fn f() -> Nil { print(1) }", "prints"),
+        (r"fn a() -> Nil { print(1) }; fn b() -> Nil { a() }; fn f() -> Int { b(); 1 }", "calls b, which calls a, which prints"),
+        (r"fn a() -> Nil { print(1) }; fn b() -> Nil { a() }; fn c() -> Nil { b() }; fn d() -> Nil { c() }; fn f() -> Nil { d() }", "calls d, which calls c, which calls a, which prints"),
+        (r"var n = 0; fn f() -> Nil { n += 1 }", "changes n"),
+        (r"var xs = [1]; fn f() -> Nil { xs.push(1) }", "changes xs"),
+        (r"var xs = [1]; fn f() -> Nil { xs[0] = 1 }", "changes xs"),
+        (r"fn f() -> Nil { await yield_now() }", "lets other tasks run"),
+        (r"fn f(xs: List<Int>) -> Int { xs.iter().map(print).count() }", "calls a function, which prints"),
+        (r"fn f() -> List<Nil> { at_once([fn() { print(1) }]) }", "prints"),
+        (r"let g = fn() { 1 }; fn f() -> Int { g() }", "calls g, which could do anything"),
     ])?
 }
 
 test "changes to what it is given count" {
     check(COUNTER, [
-        ("fn f(c: Counter) -> Nil {{ c.n = 1 }}", "changes c"),
-        ("fn f(c: Counter) -> Int {{ c.bump() }}", "calls Counter.bump, which changes self"),
-        ("fn f() -> Int {{ let c = Counter {{ n: 0 }}; c.bump() }}", "is pure"),
-        ("fn f(cs: List<Counter>) -> Nil {{ for c in cs {{ let _ = c.bump() }} }}", "calls Counter.bump, which changes self"),
-        ("fn f(c: Counter) -> Nil {{ var cs = []; cs.push(c); cs[0].n = 2 }}", "changes cs"),
-        ("record Pair {{ a: Counter, b: Int }}\nfn f(c: Counter) -> Nil {{ let p = Pair {{ a: c, b: 1 }}; p.a.n = 2 }}", "changes p"),
-        ("record Pair {{ a: Counter, b: Int }}\nfn f(c: Counter) -> Nil {{ let p = Pair {{ a: c, b: 1 }}; let q = Pair {{ b: 2, ..p }}; q.a.n = 2 }}", "changes q"),
-        ("record Pair {{ b: Int, a: Counter = Counter {{ n: 0 }} }}\nfn f() -> Nil {{ let p = Pair {{ b: 1 }}; p.a.n = 2 }}", "is pure"),
-        ("fn id(c: Counter) -> Counter {{ c }}\nfn f(c: Counter) -> Nil {{ id(c).n = 1 }}", "changes something it did not make"),
-        ("fn f(c: Counter) -> Nil {{ let g = fn() {{ c.n += 1 }}; g() }}", "changes c"),
-        ("fn f(c: Counter) -> Int {{ let cs = [Counter {{ n: c.n }}]; cs[0].n = 2; cs[0].n }}", "is pure"),
-        ("fn id(c: Counter) -> Counter ensures result.n == old(c.n) {{ if c.n > 0 {{ return c }}; Counter {{ n: c.n }} }}\nfn f(c: Counter) -> Nil {{ id(c).n = 1 }}", "changes something it did not make"),
-        ("fn put(var_of: Counter, own cs: List<Counter>) -> List<Counter> {{ cs.push(var_of); cs }}\nfn f(c: Counter) -> Nil {{ put(c, [])[0].n = 1 }}", "changes something it did not make"),
-        ("fn f(a: Option<Counter>) -> Nil {{ match a {{ Some(c) if c.n > 1 => {{ c.n = 1 }}, _ => {{}} }} }}", "changes c"),
-        ("fn f(a: Result<Counter, Counter>) -> Nil {{ match a {{ Ok(c) | Err(c) => {{ c.n = 1 }} }} }}", "changes c"),
-        ("fn f(a: (Int, Counter)) -> Nil {{ let (_, c) = a; c.n = 1 }}", "changes c"),
-        ("record P {{ c: Counter }}\nfn f(p: P) -> Nil {{ let P {{ c }} = p; c.n = 1 }}", "changes c"),
-        ("enum E {{ A {{ c: Counter }}, B }}\nfn f(e: E) -> Nil {{ if let .A {{ c }} = e {{ c.n = 1 }} }}", "changes c"),
-        ("fn f(c: Counter) -> Int {{ replace(c.n, 3) }}", "changes c"),
-        ("fn f(c: Counter) -> Int {{ var d = c; let _ = replace(d, Counter {{ n: 2 }}); d.bump() }}", "calls Counter.bump, which changes self"),
-        ("class L {{ var xs: List<Int> }}\nfn f(l: L) -> List<Int> {{ take(l.xs) }}", "changes l"),
-        ("class L {{ var xs: List<Int> }}\nfn L.add(self) -> Nil {{ self.xs.push(1) }}\nfn f() -> Int {{ let l = L {{ xs: [] }}; l.add(); l.xs.len() }}", "is pure"),
-        ("class L {{ var xs: List<Int> }}\nfn L.add(self) -> Nil {{ self.xs.push(1) }}\nfn f(l: L) -> Nil {{ l.add() }}", "calls L.add, which changes self"),
-        ("class L {{ var c: Counter }}\nfn L.set(self, c: Counter) -> Nil {{ self.c = c }}\nfn f(c: Counter) -> Nil {{ let l = L {{ c: Counter {{ n: 0 }} }}; l.set(c); l.c.n = 2 }}", "changes l"),
+        (r"fn f(c: Counter) -> Nil { c.n = 1 }", "changes c"),
+        (r"fn f(c: Counter) -> Int { c.bump() }", "calls Counter.bump, which changes self"),
+        (r"fn f() -> Int { let c = Counter { n: 0 }; c.bump() }", "is pure"),
+        (r"fn f(cs: List<Counter>) -> Nil { for c in cs { let _ = c.bump() } }", "calls Counter.bump, which changes self"),
+        (r"fn f(c: Counter) -> Nil { var cs = []; cs.push(c); cs[0].n = 2 }", "changes cs"),
+        (r"record Pair { a: Counter, b: Int }; fn f(c: Counter) -> Nil { let p = Pair { a: c, b: 1 }; p.a.n = 2 }", "changes p"),
+        (r"record Pair { a: Counter, b: Int }; fn f(c: Counter) -> Nil { let p = Pair { a: c, b: 1 }; let q = Pair { b: 2, ..p }; q.a.n = 2 }", "changes q"),
+        (r"record Pair { b: Int, a: Counter = Counter { n: 0 } }; fn f() -> Nil { let p = Pair { b: 1 }; p.a.n = 2 }", "is pure"),
+        (r"fn id(c: Counter) -> Counter { c }; fn f(c: Counter) -> Nil { id(c).n = 1 }", "changes something it did not make"),
+        (r"fn f(c: Counter) -> Nil { let g = fn() { c.n += 1 }; g() }", "changes c"),
+        (r"fn f(c: Counter) -> Int { let cs = [Counter { n: c.n }]; cs[0].n = 2; cs[0].n }", "is pure"),
+        (r"fn id(c: Counter) -> Counter ensures result.n == old(c.n) { if c.n > 0 { return c }; Counter { n: c.n } }; fn f(c: Counter) -> Nil { id(c).n = 1 }", "changes something it did not make"),
+        (r"fn put(var_of: Counter, own cs: List<Counter>) -> List<Counter> { cs.push(var_of); cs }; fn f(c: Counter) -> Nil { put(c, [])[0].n = 1 }", "changes something it did not make"),
+        (r"fn f(a: Option<Counter>) -> Nil { match a { Some(c) if c.n > 1 => { c.n = 1 }, _ => {} } }", "changes c"),
+        (r"fn f(a: Result<Counter, Counter>) -> Nil { match a { Ok(c) | Err(c) => { c.n = 1 } } }", "changes c"),
+        (r"fn f(a: (Int, Counter)) -> Nil { let (_, c) = a; c.n = 1 }", "changes c"),
+        (r"record P { c: Counter }; fn f(p: P) -> Nil { let P { c } = p; c.n = 1 }", "changes c"),
+        (r"enum E { A { c: Counter }, B }; fn f(e: E) -> Nil { if let .A { c } = e { c.n = 1 } }", "changes c"),
+        (r"fn f(c: Counter) -> Int { replace(c.n, 3) }", "changes c"),
+        (r"fn f(c: Counter) -> Int { var d = c; let _ = replace(d, Counter { n: 2 }); d.bump() }", "calls Counter.bump, which changes self"),
+        (r"class L { var xs: List<Int> }; fn f(l: L) -> List<Int> { take(l.xs) }", "changes l"),
+        (r"class L { var xs: List<Int> }; fn L.add(self) -> Nil { self.xs.push(1) }; fn f() -> Int { let l = L { xs: [] }; l.add(); l.xs.len() }", "is pure"),
+        (r"class L { var xs: List<Int> }; fn L.add(self) -> Nil { self.xs.push(1) }; fn f(l: L) -> Nil { l.add() }", "calls L.add, which changes self"),
+        (r"class L { var c: Counter }; fn L.set(self, c: Counter) -> Nil { self.c = c }; fn f(c: Counter) -> Nil { let l = L { c: Counter { n: 0 } }; l.set(c); l.c.n = 2 }", "changes l"),
     ])?
 }
 
 test "functions it is passed decide" {
     check(COUNTER, [
-        ("fn f(g: fn(Int) -> Int) -> Int {{ await g(1) }}", "is pure if its arguments are"),
-        ("fn a(g: fn(Int) -> Int) -> Int {{ await g(1) }}\nfn f() -> Int {{ a(fn(x) {{ x + 1 }}) }}", "is pure"),
-        ("fn a(g: fn(Int) -> Int) -> Int {{ await g(1) }}\nfn f() -> Int {{ a(fn(x) {{ print(x); x }}) }}", "prints"),
-        ("fn a(g: fn(Int) -> Int) -> Int {{ await g(1) }}\nfn b(x: Int) -> Int {{ print(x); x }}\nfn f() -> Int {{ a(b) }}", "calls b, which prints"),
-        ("fn mk(g: fn() -> Nil) -> fn() -> Nil {{ fn() {{ await g() }} }}\nfn f(g: fn() -> Nil) -> Nil {{ await mk(g)() }}", "is pure if its arguments are"),
-        ("fn make() -> fn() -> Nil {{ fn() {{ print(1) }} }}\nfn run(m: fn() -> fn() -> Nil) -> Nil {{ let g = await m(); await g() }}\nfn f() -> Nil {{ run(make) }}", "calls a function, which prints"),
-        ("class Button {{ var press: fn() -> Nil }}\nfn Button.click(self) -> Nil {{ let g = self.press; g() }}\nfn f() -> Nil {{ let b = Button {{ press: fn() {{ }} }}; b.press = fn() {{ print(1) }}; b.click() }}", "prints"),
-        ("fn mk(a: Counter) -> fn() -> Counter {{ fn() {{ a }} }}\nfn f(a: Counter) -> Nil {{ mk(a)().n = 1 }}", "changes something it did not make"),
-        ("fn f(i: Iter<Int>) -> Int {{ await i.count() }}", "is pure if its arguments are"),
-        ("fn f(xs: List<Int>, g: fn(Int) -> Int) -> Int {{ await xs.iter().map(g).count() }}", "is pure if its arguments are"),
+        (r"fn f(g: fn(Int) -> Int) -> Int { await g(1) }", "is pure if its arguments are"),
+        (r"fn a(g: fn(Int) -> Int) -> Int { await g(1) }; fn f() -> Int { a(fn(x) { x + 1 }) }", "is pure"),
+        (r"fn a(g: fn(Int) -> Int) -> Int { await g(1) }; fn f() -> Int { a(fn(x) { print(x); x }) }", "prints"),
+        (r"fn a(g: fn(Int) -> Int) -> Int { await g(1) }; fn b(x: Int) -> Int { print(x); x }; fn f() -> Int { a(b) }", "calls b, which prints"),
+        (r"fn mk(g: fn() -> Nil) -> fn() -> Nil { fn() { await g() } }; fn f(g: fn() -> Nil) -> Nil { await mk(g)() }", "is pure if its arguments are"),
+        (r"fn make() -> fn() -> Nil { fn() { print(1) } }; fn run(m: fn() -> fn() -> Nil) -> Nil { let g = await m(); await g() }; fn f() -> Nil { run(make) }", "calls a function, which prints"),
+        (r"class Button { var press: fn() -> Nil }; fn Button.click(self) -> Nil { let g = self.press; g() }; fn f() -> Nil { let b = Button { press: fn() { } }; b.press = fn() { print(1) }; b.click() }", "prints"),
+        (r"fn mk(a: Counter) -> fn() -> Counter { fn() { a } }; fn f(a: Counter) -> Nil { mk(a)().n = 1 }", "changes something it did not make"),
+        (r"fn f(i: Iter<Int>) -> Int { await i.count() }", "is pure if its arguments are"),
+        (r"fn f(xs: List<Int>, g: fn(Int) -> Int) -> Int { await xs.iter().map(g).count() }", "is pure if its arguments are"),
     ])?
 }
 
 test "streams, traits and drops count" {
     check(COUNTER, [
-        ("fn f(n: Int) -> Stream<Int, Str> {{ for i in 0..n {{ yield i }} }}", "is pure"),
-        ("fn f() -> Stream<Int, Str> {{ print(1); yield 1 }}", "prints"),
-        ("fn f(s: Stream<Int, Str>) -> Nil {{ while let Some(_) = await s.next() {{ }} }}", "calls Stream.next, which runs what writes the Stream"),
-        ("fn count(n: Int) -> Stream<Int, Str> {{ for i in 0..n {{ yield i }} }}\nfn f() -> Int {{ var n = 0; for await _ in count(3) {{ n += 1 }}; n }}", "calls Stream.drop, which ends what writes the Stream"),
+        (r"fn f(n: Int) -> Stream<Int, Str> { for i in 0..n { yield i } }", "is pure"),
+        (r"fn f() -> Stream<Int, Str> { print(1); yield 1 }", "prints"),
+        (r"fn f(s: Stream<Int, Str>) -> Nil { while let Some(_) = await s.next() { } }", "calls Stream.next, which runs what writes the Stream"),
+        (r"fn count(n: Int) -> Stream<Int, Str> { for i in 0..n { yield i } }; fn f() -> Int { var n = 0; for await _ in count(3) { n += 1 }; n }", "calls Stream.drop, which ends what writes the Stream"),
         ("trait Shout {{ fn shout(self) -> Int\n fn twice(self) -> Int {{ self.shout() * 2 }} }}\nrecord A {{ x: Int }}\nimpl Shout for A {{ fn shout(self) -> Int {{ self.x }} }}\nfn f<T: Shout>(x: T) -> Int {{ x.twice() }}", "is pure"),
         ("trait Shout {{ fn shout(self) -> Int\n fn twice(self) -> Int {{ self.shout() * 2 }} }}\nrecord A {{ x: Int }}\nimpl Shout for A {{ fn shout(self) -> Int {{ print(1); 1 }} }}\nfn f<T: Shout>(x: T) -> Int {{ x.twice() }}", "calls A.twice, which calls A.shout, which prints"),
-        ("trait Runner {{ fn go(self) -> Nil }}\nrecord B {{ press: fn() -> Nil }}\nimpl Runner for B {{ fn go(self) -> Nil {{ let g = self.press; g() }} }}\nfn f<T: Runner>(x: T) -> Nil {{ x.go() }}", "is pure if its arguments are"),
-        ("fn f<T>(own x: T) -> Nil {{ drop(x) }}", "is pure if its arguments are"),
-        ("fn eat<T>(own x: T) -> Nil {{ drop(x) }}\nfn f(n: Int) -> Nil {{ eat(n) }}", "is pure"),
-        ("resource R {{ n: Int }}\nfn R.drop(self) {{ print(self.n) }}\nfn f(own a: R) -> Int {{ a.n }}", "calls R.drop, which prints"),
-        ("resource R {{ n: Int }}\nfn R.drop(self) {{ print(self.n) }}\nfn f(a: R) -> Int {{ a.n }}", "is pure"),
-        ("resource R {{ n: Int }}\nfn R.drop(self) {{ print(self.n) }}\nfn f() -> Int {{ let a = R {{ n: 1 }}; a.n }}", "calls R.drop, which prints"),
+        (r"trait Runner { fn go(self) -> Nil }; record B { press: fn() -> Nil }; impl Runner for B { fn go(self) -> Nil { let g = self.press; g() } }; fn f<T: Runner>(x: T) -> Nil { x.go() }", "is pure if its arguments are"),
+        (r"fn f<T>(own x: T) -> Nil { drop(x) }", "is pure if its arguments are"),
+        (r"fn eat<T>(own x: T) -> Nil { drop(x) }; fn f(n: Int) -> Nil { eat(n) }", "is pure"),
+        (r"resource R { n: Int }; fn R.drop(self) { print(self.n) }; fn f(own a: R) -> Int { a.n }", "calls R.drop, which prints"),
+        (r"resource R { n: Int }; fn R.drop(self) { print(self.n) }; fn f(a: R) -> Int { a.n }", "is pure"),
+        (r"resource R { n: Int }; fn R.drop(self) { print(self.n) }; fn f() -> Int { let a = R { n: 1 }; a.n }", "calls R.drop, which prints"),
     ])?
 }
 
 test "contracts only look" {
     check(COUNTER, [
-        ("fn noisy(n: Int) -> Bool {{ print(n); true }}\nfn f(n: Int) requires n > 0 && noisy(n) {{ print(n) }}", "4: a contract only looks at values, but that of f calls noisy, which prints"),
-        ("fn f(c: Counter) ensures old(c.bump()) > 0 {{ print(1) }}", "3: a contract only looks at values, but old(c.bump()) calls Counter.bump, which changes self"),
-        ("trait T {{ fn t(self) -> Int }}\nimpl T for Counter {{ fn t(self) -> Int ensures self.bump() == result {{ 1 }} }}", "4: a contract only looks at values, but that of Counter.t calls Counter.bump, which changes self"),
+        (r"fn noisy(n: Int) -> Bool { print(n); true }; fn f(n: Int) requires n > 0 && noisy(n) { print(n) }", "3: a contract only looks at values, but that of f calls noisy, which prints"),
+        (r"fn f(c: Counter) ensures old(c.bump()) > 0 { print(1) }", "3: a contract only looks at values, but old(c.bump()) calls Counter.bump, which changes self"),
+        (r"trait T { fn t(self) -> Int }; impl T for Counter { fn t(self) -> Int ensures self.bump() == result { 1 } }", "3: a contract only looks at values, but that of Counter.t calls Counter.bump, which changes self"),
         ("trait T {{ fn t(self) -> Int\n fn u(self, c: Counter) -> Int ensures c.bump() == result {{ 1 }} }}", "4: a contract only looks at values, but that of T.u calls Counter.bump, which changes self"),
-        ("fn f(c: Counter) requires (Counter {{ n: c.n }}).bump() > 0 {{ }}", "is pure"),
-        ("class Name {{ text: Str, var uses: Int }}\nimpl Eq for Name {{ fn eq(self, other: Name) -> Bool {{ print(1); self.text == other.text }} }}", "4: Name.eq says whether two values are equal, so it can only look at them, but it prints"),
-        ("class C {{ var n: Int, invariant n > 0 }}\nfn C.items(self) -> Iter<Int> {{ self.n = 0; yield 1 }}", "4: C.items makes an Iter, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"),
-        ("class C {{ var n: Int, invariant n > 0 }}\nfn C.items(self) -> Stream<Int, Str> {{ self.n = 0; yield 1 }}", "4: C.items writes a Stream, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"),
-        ("record Outer {{ inner: Counter }} where inner.n > 0", "3: Outer needs inner.n > 0 cannot be kept: inner holds an object (Counter) that can change with nothing to check this"),
-        ("class C {{ inner: List<(Int, Counter)>, invariant self.count() > 0 }}\nfn C.count(self) -> Int {{ self.inner.len() }}", "3: C needs self.count() > 0 cannot be kept: inner holds an object (Counter) that can change with nothing to check this"),
-        ("class Fixed {{ n: Int }}\nclass C {{ fixed: Fixed, inner: Counter, var n: Int, invariant n > fixed.n }}\nfn f(c: C) -> Int {{ c.n }}", "is pure"),
+        (r"fn f(c: Counter) requires (Counter { n: c.n }).bump() > 0 { }", "is pure"),
+        (r"class Name { text: Str, var uses: Int }; impl Eq for Name { fn eq(self, other: Name) -> Bool { print(1); self.text == other.text } }", "3: Name.eq says whether two values are equal, so it can only look at them, but it prints"),
+        (r"class C { var n: Int, invariant n > 0 }; fn C.items(self) -> Iter<Int> { self.n = 0; yield 1 }", "3: C.items makes an Iter, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"),
+        (r"class C { var n: Int, invariant n > 0 }; fn C.items(self) -> Stream<Int, Str> { self.n = 0; yield 1 }", "3: C.items writes a Stream, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"),
+        (r"record Outer { inner: Counter } where inner.n > 0", "3: Outer needs inner.n > 0 cannot be kept: inner holds an object (Counter) that can change with nothing to check this"),
+        (r"class C { inner: List<(Int, Counter)>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.inner.len() }", "3: C needs self.count() > 0 cannot be kept: inner holds an object (Counter) that can change with nothing to check this"),
+        (r"class Fixed { n: Int }; class C { fixed: Fixed, inner: Counter, var n: Int, invariant n > fixed.n }; fn f(c: C) -> Int { c.n }", "is pure"),
     ])?
 }
 
 test "what an earlier input relies on cannot come to do more" {
     let session = begun()?
     let run = fn(source: Str) { match session.code(source, 1, None) { Ok(_) => "fine", Err(e) => why(e) } }
-    assert_eq(run("fn small(n: Int) -> Bool {{ n < 9 }}"), "fine")
-    assert_eq(run("fn pick(n: Int) -> Int requires small(n) {{ n }}"), "fine")
+    assert_eq(run(r"fn small(n: Int) -> Bool { n < 9 }"), "fine")
+    assert_eq(run(r"fn pick(n: Int) -> Int requires small(n) { n }"), "fine")
     assert_eq(text(session.is_pure("pick")), "is pure")
     let noisy = "1\nfn small(n: Int) -> Bool {{ print(n); n < 9 }}"
     assert_eq(run(noisy), "2: a contract only looks at values, but that of pick calls small, which prints")
@@ -184,13 +185,13 @@ test "what an earlier input relies on cannot come to do more" {
     assert_eq(text(session.is_pure("small")), "is pure")
     assert_eq(run("class Name {{ text: Str }}\nfn key(n: Name) -> Str {{ n.text }}\nimpl Eq for Name {{ fn eq(self, other: Name) -> Bool {{ key(self) == key(other) }} }}"), "fine")
     assert_eq(
-        run("fn key(n: Name) -> Str {{ print(1); n.text }}"),
+        run(r"fn key(n: Name) -> Str { print(1); n.text }"),
         "1: Name.eq says whether two values are equal, so it can only look at them, but it calls key, which prints",
     )
     // An impl can take the trait's code in place of its own.
     assert_eq(run("trait T {{ fn t(self) -> Int {{ 1 }} }}\nimpl T for Name {{ fn t(self) -> Int {{ print(1); 2 }} }}"), "fine")
     assert_eq(text(session.is_pure("Name.t")), "prints")
-    assert_eq(run("impl T for Name {{ }}"), "fine")
+    assert_eq(run(r"impl T for Name { }"), "fine")
     assert_eq(text(session.is_pure("Name.t")), "is pure")
     assert_eq(run("trait T {{ fn t(self) -> Int {{ print(1); 1 }} }}\nimpl T for Name {{ }}"), "fine")
     assert_eq(text(session.is_pure("Name.t")), "prints")

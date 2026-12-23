@@ -1059,6 +1059,12 @@ fn Walk.method(self, expr: Expr, base: Expr, name: Str, args: List<Arg>, node: I
             let given = self.args(expr, args, receiver: Some(base))
             any_of(self.pass.of_traits(method).iter().map(fn(f) { self.call(node, f, given) }).to_list())
         }
+        // A new list, of plain values.
+        Some(.Cases(_)) => self.made(node, which: VALUE, NOTHING),
+        Some(.CaseIndex) => {
+            let _ = self.expr(base)
+            NOTHING
+        }
         _ => self.call_builtin(expr, name, Some(base), self.args(expr, args, receiver: Some(base)), node),
     }
 }

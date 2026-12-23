@@ -31,7 +31,7 @@
 //!
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
-//! Squire.
+//! Squire. A raw string is Squire's too: `r"\d{4}"`.
 //!
 //! A Squire program reads one with `Service.from_sqd(text)`
 //! ([`crate::sqd`]), and this module reads those the tools need.
@@ -183,10 +183,11 @@ pub fn schema_line(text: &str) -> Result<Option<(String, String, Pos)>, Diagnost
     let Some(name) = line.strip_prefix("schema ").map(str::trim_start) else {
         return Ok(None);
     };
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.contains(':') {
+    let name = name.split("//").next().unwrap_or(name).trim();
+    // Nor is a raw string a name, though it starts with a letter.
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.contains(':') || name.contains('"') {
         return Ok(None);
     }
-    let name = name.split("//").next().unwrap_or(name).trim();
     match name.split_once('/') {
         Some((package, path)) if !path.is_empty() && !name.contains([' ', '@']) => {
             Ok(Some((package.into(), path.into(), pos)))
@@ -348,7 +349,9 @@ impl Parser<'_> {
         let rest = &self.code[start..];
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         let name = &rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())];
-        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        // A raw string (`r"..."`) starts with a letter too.
+        let raw = matches!(self.peek(), Tok::Str(_));
+        if raw || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
             return None;
         }
         self.at += 1;
