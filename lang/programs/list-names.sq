@@ -613,3 +613,64 @@ const pairs = [(2, "b"), (1, "a")]
 var again = pairs.sort()
 again.push((0, "z"))
 print(pairs, again)
+---
+// The items of a list, n times over.
+class Grid {
+    var rows: List<List<Int>>
+}
+record Cell { mark: Str, at: Option<Int> }
+fn filled<T>(item: T, n: Int) -> List<T> {
+    [item].repeat(n)
+}
+for n in 0..9 {
+    print(n, [n].repeat(n))
+}
+print([1, 2, 3].repeat(1), [1, 2, 3].repeat(5))
+print(["a", "b"].repeat(3), [true].repeat(2), [1.5].repeat(3), ['c'].repeat(2), [u8(7)].repeat(4))
+print([Cell { mark: "x", at: Some(1) }].repeat(2), filled((1, "one"), 3), filled(bytes("ab"), 2))
+let places: List<Option<Int>> = [None].repeat(3)
+let few = 3
+let small: List<U8> = [200].repeat(few)
+let wide: List<S16> = [-5].repeat(2)
+var zeros = [0].repeat(few)
+zeros.push(4)
+zeros[1] = 2
+print(small, wide, zeros, [false].repeat(2), [0.0].repeat(2), [7].repeat(0), [[1]].repeat(0))
+fn later(n: Int) -> Int {
+    await yield_now()
+    n
+}
+print([await later(6)].repeat(2), [6].repeat(await later(2)), [nil].repeat(2))
+let nothing: List<Str> = []
+print(places, nothing.repeat(1_000_000_000_000), [1].repeat(1_000).len())
+// The list itself stays, and each list in it is one of its own.
+let one = [[0, 0]]
+var rows = one.repeat(3)
+rows[1][0] = 5
+rows[2].push(6)
+print(one, rows)
+var blocks = [bytes(2)].repeat(2)
+blocks[0][1] = 7
+blocks[1].push(8)
+print(blocks)
+let grid = Grid { rows: [[0].repeat(3)].repeat(3) }
+for i in 0..3 {
+    grid.rows[i][i] = i + 1
+}
+print(grid.rows)
+// Objects of a class are not copied.
+let shared = [grid].repeat(2)
+shared[0].rows.pop()
+print(shared[1].rows.len(), shared[0] === shared[1])
+---
+print([1].repeat(-1))
+---
+let n = 0 - 2
+print([[1]].repeat(n))
+---
+let n = 1 << 40
+print([1, 2].repeat(n).len())
+---
+print([1].repeat(1 << 21).len())
+---
+print([1].repeat(1_048_576).len())

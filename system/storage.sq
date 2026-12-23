@@ -56,6 +56,16 @@ interface Files {
         time: U64,
     }
 
+    /// A file that was deleted, or replaced by one that moved.
+    record Deleted {
+        /// Where it was, from the folder that was asked.
+        path: Str,
+        /// When it was deleted, in seconds since 1970; None if the clock did
+        /// not know.
+        time: Option<U64>,
+        file: FileInfo,
+    }
+
     resource Folder
 
     /// Its name, for people: "Files", "Documents".
@@ -80,8 +90,7 @@ interface Files {
     fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str>
 
     /// Remove the file, or empty folder, `path`. A file and its versions stay
-    /// on the disk for 30 days, though nothing shows them yet, unless the disk
-    /// is full.
+    /// on the disk for 30 days, for `restore`, unless the disk is full.
     fn Folder.remove(self, path: Str) -> Result<Nil, Str>
 
     /// Move the file or folder `old_path` to `new_path`, both inside it.
@@ -106,6 +115,15 @@ interface Files {
     /// The file is copied a part at a time: what is written to it meanwhile
     /// can be in the copy or not.
     async fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
+    /// The files deleted from inside it that can be restored, the last one
+    /// deleted first.
+    fn Folder.deleted(self) -> Result<List<Deleted>, Str>
+
+    /// Bring back the file that was deleted from `path` last, with its
+    /// versions, where nothing can be now. The folders it was in are made
+    /// again if they are gone.
+    fn Folder.restore(self, path: Str) -> Result<File, Str>
 
     resource File
 
