@@ -120,6 +120,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     }
     self.settle_literals()?
     self.solve_effects()?
+    self.copies_of_before_wait()?
     self.iters_do_not_recurse(input.program)?
     self.check_awaits()?
     self.check_given(input.program)?
