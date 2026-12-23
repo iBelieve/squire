@@ -2127,6 +2127,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "lang",
+ "rustix",
  "squire-engine",
  "wasmtime",
 ]

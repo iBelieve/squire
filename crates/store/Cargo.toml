@@ -15,5 +15,9 @@ wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-cop
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false }
 
+# Those of lib/ext4 use disks with Linux's own driver, too.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints.rust]
 unsafe_code = "forbid"
