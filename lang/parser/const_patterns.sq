@@ -120,11 +120,14 @@ pub fn Checker.check_const(self, name: Name, ty: Ty) -> Result<Nil, Str> {
     if !self.consts.contains(name.means) || self.local(name.means) is Some(_) {
         return Err(self.no_const(name))
     }
+    if self.redefined.contains(name.means) {
+        return Err("{text} is defined again further down, so this match cannot tell which of its values to fit: define it before this")
+    }
     let of = self.variable(name.means)?
     if !self.unify(self.base(ty), self.base(of)) {
         return Err("the pattern {text} is a const of type {self.shown(of)}, but this matches a {self.shown(ty)}")
     }
-    self.uses.insert(value_of(name.means))
+    self.use_global(value_of(name.means))
     if self.with_values(.Const(name)) == Pattern.Any {
         return Err("a match has to know what {text} is before the program runs, so a const in a pattern is a number, a character, a Str or a Bool, worked out with no function and no shift: {condition(text)}")
     }

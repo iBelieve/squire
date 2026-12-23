@@ -962,6 +962,7 @@ static CODES: &[Code] = &[
             "a name with a capital is a const",
             "so a const in a pattern is",
             "is a type, not a const",
+            "which of its values to fit",
         ],
     },
     Code {

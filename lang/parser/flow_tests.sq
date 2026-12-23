@@ -249,5 +249,20 @@ test "a const that a match knows keeps its value" {
             ("const A = 2", "1:1: A would have another value, but f uses it: redefine it too, in the same input"),
             ("const A = 2\nfn f(n: Int) -> Bool {{ n is A }}", "A: Int; f: fn(Int) -> Bool"),
         ],
+        [
+            ("const A = 1", "A: Int"),
+            ("1 is A", "Bool"),
+            ("let b = 1 is A", "b: Bool"),
+            ("fn f(n: Int) -> Bool {{ n is A }}\nconst A = 2", "1:29: A is defined again further down, so this match cannot tell which of its values to fit: define it before this"),
+            ("2 is A\nlet A = 2", "1:6: A is defined again further down, so this match cannot tell which of its values to fit: define it before this"),
+            ("const A = 2", "A: Int"),
+            ("2 is A", "Bool"),
+        ],
+        [
+            ("const A = 1", "A: Int"),
+            ("resource File {{ fd: Int }}", "resource File"),
+            ("fn keep<T>(own t: T, n: Int) -> T {{ if n is A {{ return t }}; t }}", "keep: fn<T>(T, Int) -> T"),
+            ("fn f(own a: File) -> File {{ keep(a, 1) }}", "f: fn(File) -> File"),
+        ],
     ])
 }

@@ -106,6 +106,14 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.todo_types = []
     self.removed = Set()
     self.user = .Now
+    self.redefined = Set()
+    for stmt in program {
+        for name in stmt.kind.defined() {
+            if self.consts.contains(name) {
+                self.redefined.insert(name)
+            }
+        }
+    }
     self.at = match program.get(0) { Some(stmt) => stmt.at, None => Pos { line: 1, col: 1 } }
     self.forget_input()
 }
@@ -187,6 +195,9 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     let result = self.top_kind(input, i, stmt)
     self.in_const = false
     let gave = result?
+    for name in stmt.kind.defined() {
+        let _ = self.redefined.remove(name)
+    }
     if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
         if let Some(global) = self.known.globals.get(name.means) {
             global.value = self.fixed_value(value)
