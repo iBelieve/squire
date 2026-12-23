@@ -202,6 +202,9 @@ pub enum Form {
     /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
     /// after the `else`.
     IfLetElse,
+    /// `value is pattern`: an arm for the pattern that gives true, and a `_`
+    /// arm that gives false. It only looks at the value.
+    Is,
 }
 
 /// Values for a record's fields, by name.
