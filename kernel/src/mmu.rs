@@ -8,16 +8,26 @@
 //!   unaligned accesses, which Wasmtime makes.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
+//! - Nothing at address 0: reading through null faults. Cranelift's code
+//!   counts on that to raise some of WebAssembly's traps, such as a call
+//!   through a null function reference, without a check of its own.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
 //!   Wasmtime loads: the compiler component. It is read-only while
 //!   executable ([`make_executable`]), and only data again once Wasmtime is
 //!   done with it ([`make_data`]).
 //!
+//! The upper half of the address space (`TTBR1_EL1`, from [`UPPER`] up) is
+//! for memory whose place matters: WebAssembly's garbage-collected heaps
+//! (`gc_heap.rs`), each in a range of addresses that is mostly unmapped. What
+//! is mapped there comes from the kernel's heap, so it is in the identity
+//! map too.
+//!
 //! Guard pages around WebAssembly linear memories come later: native code
-//! checks every memory access explicitly for now.
+//! checks every access to those explicitly for now.
 
-use crate::arch::read_sysreg;
+use crate::arch::{read_sysreg, write_sysreg};
+use alloc::alloc::{Layout, alloc_zeroed};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::Range;
@@ -97,14 +107,51 @@ unsafe impl TableAllocator for PoolTables {
     }
 }
 
+/// Where the upper half of the address space starts: 512 GiB before the end
+/// of the 64-bit addresses.
+pub const UPPER: usize = usize::MAX << VA_BITS;
+
+/// The upper half, once [`init_upper`] was called. Its addresses here are
+/// from [`UPPER`] on.
+static UPPER_SPACE: Mutex<Option<AddressSpace<HeapTables>>> = Mutex::new(None);
+
+/// Translation tables from the kernel's heap, for the upper half. (They may
+/// be in a heap block that [`protect`] splits: it does not read them, and the
+/// table walker reads them at their physical addresses.)
+struct HeapTables;
+
+// SAFETY: each table is a zeroed allocation of its own, never freed, and is
+// reached at its address in the identity map.
+unsafe impl TableAllocator for HeapTables {
+    fn alloc_table(&mut self) -> Option<usize> {
+        // SAFETY: a table is not of size zero.
+        let table = unsafe { alloc_zeroed(Layout::new::<Table>()) };
+        // It is about to be linked into tables in use, and the walker must
+        // not see it with what was in that memory before.
+        // SAFETY: a barrier only.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        (!table.is_null()).then(|| table.addr())
+    }
+
+    fn table_at(&mut self, pa: usize) -> *mut Table {
+        pa as *mut Table
+    }
+}
+
 // TCR_EL1 fields.
 const TCR_T0SZ: u64 = 64 - VA_BITS as u64;
 const TCR_IRGN0_WBWA: u64 = 0b01 << 8;
 const TCR_ORGN0_WBWA: u64 = 0b01 << 10;
 const TCR_SH0_INNER: u64 = 0b11 << 12;
 const TCR_TG0_4K: u64 = 0b00 << 14;
-/// Disable walks through TTBR1_EL1: there is no upper half.
+const TCR_T1SZ: u64 = (64 - VA_BITS as u64) << 16;
+/// Disable walks through TTBR1_EL1: there is no upper half until
+/// [`init_upper`].
 const TCR_EPD1: u64 = 1 << 23;
+const TCR_IRGN1_WBWA: u64 = 0b01 << 24;
+const TCR_ORGN1_WBWA: u64 = 0b01 << 26;
+const TCR_SH1_INNER: u64 = 0b11 << 28;
+const TCR_TG1_4K: u64 = 0b10 << 30;
 const TCR_IPS_SHIFT: u64 = 32;
 
 // SCTLR_EL1 bits.
@@ -214,7 +261,12 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
         | TCR_ORGN0_WBWA
         | TCR_SH0_INNER
         | TCR_TG0_4K
+        | TCR_T1SZ
         | TCR_EPD1
+        | TCR_IRGN1_WBWA
+        | TCR_ORGN1_WBWA
+        | TCR_SH1_INNER
+        | TCR_TG1_4K
         | (ips << TCR_IPS_SHIFT);
 
     // Everything the kernel wrote so far went straight to memory (the caches
@@ -256,8 +308,69 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     *SPACE.lock() = Some(space);
 }
 
-/// TLB maintenance on this core, for [`AddressSpace::protect`].
-struct CpuTlb;
+/// Turn on the upper half of the address space, with nothing mapped in it.
+/// Call once, after the heap is up.
+pub fn init_upper() {
+    let space = AddressSpace::new(HeapTables).expect("no memory for translation tables");
+    write_sysreg!(ttbr1_el1, space.root() as u64);
+    // SAFETY: the empty table is complete before the walker can see it, and
+    // the walker sees it before anything uses the upper half. The lower
+    // half, which everything uses, stays as it is.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    write_sysreg!(tcr_el1, read_sysreg!(tcr_el1) & !TCR_EPD1);
+    // SAFETY: as above; dropping TLB entries only costs walks.
+    unsafe { asm!("isb", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) };
+    *UPPER_SPACE.lock() = Some(space);
+}
+
+/// Map the memory at `memory` (an address in the heap) at `va`, in the upper
+/// half, as data. Both addresses and `len` must be page aligned, and nothing
+/// may be mapped there. On an error, nothing is.
+pub fn map_upper(va: usize, memory: usize, len: usize) -> Result<(), paging::MapError> {
+    let mut space = UPPER_SPACE.lock();
+    let space = space.as_mut().expect("mmu::init_upper not called");
+    let start = va.checked_sub(UPPER).ok_or(paging::MapError::OutOfRange)?;
+    for offset in (0..len).step_by(PAGE_SIZE) {
+        if let Err(e) = space.map(start + offset, memory + offset, PAGE_SIZE, Permissions::DATA) {
+            space
+                .unmap(start, offset, &mut CpuTlb { base: UPPER })
+                .expect("these pages were just mapped");
+            return Err(e);
+        }
+    }
+    // No TLB holds an entry for what was not mapped, so the walker only has
+    // to see the new descriptors.
+    // SAFETY: barriers only.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    Ok(())
+}
+
+/// Unmap what [`map_upper`] mapped at `va`. Nothing may use it there any
+/// more; the memory itself is the caller's again.
+pub fn unmap_upper(va: usize, len: usize) -> Result<(), paging::MapError> {
+    let mut space = UPPER_SPACE.lock();
+    let space = space.as_mut().expect("mmu::init_upper not called");
+    let start = va.checked_sub(UPPER).ok_or(paging::MapError::OutOfRange)?;
+    space.unmap(start, len, &mut CpuTlb { base: UPPER })
+}
+
+/// Whether the kernel could write to `va` now, as the MMU sees it.
+pub fn is_writable(va: usize) -> bool {
+    // SAFETY: only asks the MMU to translate the address.
+    unsafe { asm!("at s1e1w, {}", "isb", in(reg) va, options(nostack)) };
+    // PAR_EL1.F: the translation failed.
+    read_sysreg!(par_el1) & 1 == 0
+}
+
+/// TLB maintenance on this core, for an [`AddressSpace`] whose addresses
+/// are from `base` on.
+struct CpuTlb {
+    base: usize,
+}
+
+/// The bits of `tlbi`'s operand that hold the page's address; those above
+/// have other meanings, and an address in the upper half would set them.
+const TLBI_PAGE: u64 = (1 << 44) - 1;
 
 impl Tlb for CpuTlb {
     fn invalidate(&mut self, va: usize) {
@@ -269,7 +382,7 @@ impl Tlb for CpuTlb {
                 "tlbi vaae1is, {page}",
                 "dsb ish",
                 "isb",
-                page = in(reg) (va >> 12) as u64,
+                page = in(reg) ((self.base + va) >> 12) as u64 & TLBI_PAGE,
                 options(nostack),
             )
         };
@@ -300,7 +413,7 @@ fn protect(range: Range<usize>, perms: Permissions) -> Result<(), paging::MapErr
     let mut space = SPACE.lock();
     let space = space.as_mut().expect("mmu::init not called");
     let daif = crate::arch::mask_irqs();
-    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb);
+    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
     crate::arch::restore_irqs(daif);
     result
 }

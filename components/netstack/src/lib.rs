@@ -18,7 +18,8 @@
 //! call.
 //!
 //! The stack has no notion of who may reach what: that is egress's job
-//! (`components/egress`), and egress is all that init links `sockets` to.
+//! (`components/egress`), and egress is all that init links `sockets` to,
+//! besides what asks time servers for the time (`components/time`).
 //! What gets `listen`, `system/init.sqd` says.
 
 mod net;

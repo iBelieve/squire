@@ -19,13 +19,13 @@
 //! heap, and [`CodeMemory`] has the MMU make those pages read-only and
 //! executable, and plain data again when Wasmtime is done with them.
 //!
-//! Traps: Cranelift's code (with signals-based traps off) checks for them
-//! and calls into Wasmtime to raise them. Winch's code faults
-//! instead (an undefined instruction where the trap is), and Wasmtime
-//! expects a signal handler to hand it such faults: [`redirect_fault`] does
-//! that from the exception handler.
+//! Traps: native code raises them by faulting (an undefined instruction
+//! where the trap is, or a read through null, whose page `mmu` leaves
+//! unmapped), and Wasmtime expects a signal handler to hand it such faults:
+//! [`redirect_fault`] does that from the exception handler.
 
 use crate::exceptions::TrapFrame;
+use crate::gc_heap::Memories;
 use crate::{arch, mmu, timer};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -48,9 +48,9 @@ static ENGINES: Once<Engines> = Once::new();
 
 // Wasmtime's platform interface for `no_std` embedders (declared in
 // wasmtime's `runtime/vm/sys/custom/capi.rs`; the C header is
-// `wasmtime-platform.h`). Without virtual memory it needs thread-local
-// storage (slot 0 for the runtime and slot 1 for component-model async
-// state), and for signals-based traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
+// `wasmtime-platform.h`). It needs thread-local storage (slot 0 for the
+// runtime and slot 1 for component-model async state), and for signals-based
+// traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
 // never from an interrupt handler, so plain globals will do. (Tasks switch
 // only where Wasmtime suspends a fiber, and Wasmtime saves and restores
 // both slots there.)
@@ -74,7 +74,7 @@ type TrapHandler = extern "C" fn(pc: usize, fp: usize, has_faulting_addr: bool, 
 static TRAP_HANDLER: Once<TrapHandler> = Once::new();
 
 /// Wasmtime gives the kernel its trap handler, once an engine with
-/// signals-based traps (the baseline one) is created.
+/// signals-based traps (those for native code) is created.
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_init_traps(handler: TrapHandler) -> i32 {
     TRAP_HANDLER.call_once(|| handler);
@@ -113,6 +113,7 @@ pub fn init() {
     let engine = |tier: Tier| {
         let config = tier.config(Some(DEVICE_TARGET)).map(|mut config| {
             config.with_custom_code_memory(Some(Arc::new(CodeMemory)));
+            config.with_host_memory(Arc::new(Memories));
             config
         });
         match config.and_then(|c| Engine::new(&c)) {
@@ -151,7 +152,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel (`frame`): an undefined instruction, or a data abort at
 /// `fault_address` if there is one. If it was in native code that
 /// Wasmtime loaded, have the exception return to Wasmtime's trap handler
-/// rather than to the faulting instruction, and return true: Winch's code
+/// rather than to the faulting instruction, and return true: native code
 /// raises traps this way (signals-based traps).
 ///
 /// The handler cannot run in the exception handler: it does not return,
@@ -159,7 +160,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel normally does (on SP_EL0, with the interrupt masks it had). So
 /// the exception returns to [`wasm_fault`], with the fault in its
 /// arguments, on a stack of its own: below the faulting code's stack
-/// pointer could be Winch's frames, which Wasmtime reads to find where the
+/// pointer could be the code's frames, which Wasmtime reads to find where the
 /// trap happened.
 pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool {
     if TRAP_HANDLER.get().is_none() {
@@ -195,7 +196,11 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
 /// returns if it was not (a bug in the compiler or in Wasmtime).
 extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting_addr: usize) -> ! {
     let handler = TRAP_HANDLER.get().expect("only redirected with a handler");
-    handler(pc, fp, has_faulting_addr, faulting_addr);
+    // Wasmtime looks for the address in the store's linear memories, and
+    // panics if it is in none. It does not know of GC heaps, so it is not
+    // told of an address there: then the trap at `pc` is all that it reports.
+    let known_to_wasmtime = has_faulting_addr && faulting_addr < mmu::UPPER;
+    handler(pc, fp, known_to_wasmtime, faulting_addr);
     match has_faulting_addr {
         true => {
             panic!("WebAssembly code at {pc:#x} accessed {faulting_addr:#x}, and Wasmtime has no trap there")
@@ -244,7 +249,11 @@ impl Platform for Kernel {
     }
 
     fn unix_time(&self) -> u64 {
-        crate::rtc::unix_time()
+        crate::rtc::unix_time(self.now_ns())
+    }
+
+    fn set_unix_time(&self, ns: u64) {
+        crate::rtc::set(ns, self.now_ns());
     }
 
     fn change_power(&self, asker: &str, change: PowerChange) -> Result<(), &'static str> {

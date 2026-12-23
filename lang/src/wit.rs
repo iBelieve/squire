@@ -982,7 +982,8 @@ pub fn describe_as(
                     let iface = &resolve.interfaces[*id];
                     let name = match key {
                         WorldKey::Name(name) => name.clone(),
-                        WorldKey::Interface(_) => match aliases.get(id) {
+                        // A file can use what it serves, by another name.
+                        WorldKey::Interface(_) => match aliases.get(id).filter(|_| imports) {
                             Some(alias) => alias.clone(),
                             None => iface.name.clone().ok_or("an anonymous interface")?,
                         },
@@ -997,10 +998,20 @@ pub fn describe_as(
                 && let Some(id) = iface_id
                 && exported_interfaces.contains(&id)
             {
-                return Err(format!(
-                    "the world imports and exports {}: Squire cannot tell their resources apart yet",
-                    interface.as_deref().unwrap_or("an interface")
-                ));
+                let iface = &resolve.interfaces[id];
+                let used_as = interface.as_deref().map(type_name);
+                let shown = used_as.as_deref().unwrap_or("an interface");
+                let is_resource = |t: &TypeId| matches!(resolve.types[*t].kind, TypeDefKind::Resource);
+                if iface.types.values().any(is_resource) {
+                    return Err(format!(
+                        "the world imports and exports {shown}: Squire cannot tell their resources apart yet"
+                    ));
+                }
+                if used_as == iface.name.as_deref().map(type_name) {
+                    return Err(format!(
+                        "the world imports and exports {shown}: give the one it uses another name, as in `use .. as Other`"
+                    ));
+                }
             }
             let module = match item {
                 WorldItem::Interface { .. } => resolve.name_world_key(key),

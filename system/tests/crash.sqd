@@ -24,3 +24,47 @@ instance divide {
     link console { from: .Kernel }
     run { arg by, arg zero }
 }
+
+// The same in Cranelift's code (system/tests/crash-gc.wat), and the traps
+// it raises by reading through null, or that need GC types.
+instance "gc-unreachable" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run
+}
+
+instance "gc-memory" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one }
+}
+
+instance "gc-divide" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two }
+}
+
+instance "gc-null-struct" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three }
+}
+
+instance "gc-null-call" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four }
+}
+
+instance "gc-empty-entry" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four, arg five }
+}
+
+instance "gc-recursion" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four, arg five, arg six }
+}

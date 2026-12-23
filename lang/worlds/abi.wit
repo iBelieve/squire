@@ -148,6 +148,11 @@ interface swapper {
   swap: func();
 }
 
+/// One that a file both uses and serves.
+interface relay {
+  echo-char: func(c: char) -> char;
+}
+
 /// Resources a file makes and drops (`drops.sq`).
 world drops {
   import console;
