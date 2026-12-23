@@ -24,7 +24,7 @@ let TABLE = 4
 let TABLE_SIZE = INODES * INODE / BLOCK
 
 /// The blocks of the root folder and of the journal, and those after them.
-let ROOT_AT = 1 + TABLE + TABLE_SIZE
+pub let ROOT_AT = 1 + TABLE + TABLE_SIZE
 pub let JOURNAL_AT = ROOT_AT + 1
 pub let JOURNAL_SIZE = 80
 let USED = JOURNAL_AT + JOURNAL_SIZE
