@@ -68,7 +68,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## JSON in Squire (`lib/json`)
 
 - Use it: nothing in the system does yet. Programs that call web APIs are first.
-- Stop a hostile text from using more memory than an app has. 780 KB of `{}` needs over 64 MiB as a value, which stops the program. A limit on how many values a text may hold would give an error instead.
 - Read a value as a program's own record, and write a record as JSON, as `from_sqd` does for data files. Fields are looked up one at a time now.
 - Read and write text over 1 MiB, the most that a Str can hold, in parts as it comes.
 - Read and write faster. 800 KB takes about 18 ms to read and 20 ms to write, four to five times what Python's own JSON (in C) takes.

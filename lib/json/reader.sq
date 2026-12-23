@@ -6,17 +6,30 @@ use @/writer/needs_escape
 /// takes stack, so without a limit a short text could stop the program.
 let MAX_NESTING = 64
 
+/// How many values a text may hold, those in others included, where an object
+/// counts as two. A value takes far more memory than its text: a `{}` some 300
+/// bytes, and as much again while memory is cleaned up. With this many, any
+/// text fits in the 64 MiB that an app has.
+let MAX_VALUES = 100_000
+
 class Reader {
     text: Str,
     end: Int,
     var at: Int,
     var nesting: Int,
+    /// How many more values there may be.
+    var left: Int,
 }
 
 /// The value that `text` is, all of it. An error starts with where it is:
 /// `line 1, column 5: expected a value, found '}'`.
 pub fn Json.parse(text: Str) -> Result<Json, Str> {
-    let reader = Reader { text, end: text.byte_len(), at: 0, nesting: 0 }
+    read(text, MAX_VALUES)
+}
+
+/// The value that `text` is, of at most `values` values.
+fn read(text: Str, values: Int) -> Result<Json, Str> {
+    let reader = Reader { text, end: text.byte_len(), at: 0, nesting: 0, left: values }
     reader.skip()
     let value = reader.value()?
     reader.skip()
@@ -67,6 +80,10 @@ fn Reader.expected(self, wanted: Str) -> Str {
 }
 
 fn Reader.value(self) -> Result<Json, Str> {
+    self.left -= if self.peek() == '{' { 2 } else { 1 }
+    if self.left < 0 {
+        return Err(self.error(self.at, "this has too many values to read"))
+    }
     match self.peek() {
         '"' => Ok(.Str(self.string()?)),
         '{' => self.object(),
@@ -415,4 +432,11 @@ test "only so many lists in each other" {
     // Next to each other there may be more.
     let wide = "[{(0..100).iter().map(fn(_) { "[],{{}}" }).to_list().join(",")}]"
     assert_eq(Json.parse(wide)?.to_str(), wide)
+}
+
+test "only so many values" {
+    let text = "[1, {{\"a\": null}}, []]"
+    assert_eq(read(text, 6), Json.parse(text))
+    assert_eq(read(text, 5), Err("line 1, column 18: this has too many values to read"))
+    assert_eq(read(text, 3), Err("line 1, column 5: this has too many values to read"))
 }

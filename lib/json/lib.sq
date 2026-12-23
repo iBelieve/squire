@@ -21,4 +21,7 @@
 //   the last, so two programs could read one text as different things.
 // - Half a surrogate pair (`"\ud800"` alone) is an error: no Str can hold it.
 // - A number too big for a Float (`1e999`) is an error, and no infinity.
+//
+// So is a text with more than 64 lists and objects in each other, or more
+// than 100,000 values (an object counts as two), which could take all of a program's stack or memory.
 pub use @/value/{Finite, Json}
