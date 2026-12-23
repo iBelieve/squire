@@ -127,6 +127,8 @@ pub class Journal {
     /// replayed, nobody knows what is on the disk.
     var broken: Bool,
     invariant first > 0 && first < places.len()
+    // The smallest block of ext4.
+    invariant log.len() >= 1024
 }
 
 /// The journal in the blocks `places`, after finishing what a crash left in

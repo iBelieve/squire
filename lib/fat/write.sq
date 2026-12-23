@@ -357,7 +357,9 @@ fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot, leaving: Option<I
 
 /// The first of `count` free slots before slot `end`, all in one sector, so
 /// that they change in one step.
-fn gap(slots: Slots, end: Int, count: Int) -> Option<Int> {
+fn gap(slots: Slots, end: Int, count: Int) -> Option<Int>
+    requires count > 0 && end <= slots.count()
+{
     let per_sector = SECTOR / SLOT
     var free = 0
     for i in 0..end {

@@ -196,7 +196,7 @@ fn concat(values: List<Value>, separator: Str) -> Result<Value, Str> {
     for value in values {
         if let Some(text) = value.as_text()? {
             all = Some(match all {
-                Some(before) => joined(joined(before, separator)?, text)?,
+                Some(before) => joined(s: joined(s: before, more: separator)?, more: text)?,
                 None => text,
             })
         }
@@ -217,7 +217,7 @@ fn quote(value: Value) -> Result<Value, Str> {
         .Null => Ok(.Text("NULL")),
         .Text(s) => {
             let .Text(quoted) = replaced(s: seen(s), from: "'", to: "''")? else { return Ok(.Null) }
-            Ok(.Text(joined(joined("'", quoted)?, "'")?))
+            Ok(.Text(joined(s: joined(s: "'", more: quoted)?, more: "'")?))
         }
         .Blob(b) => {
             if b.len() > MAX_SIZE / 2 - 2 {

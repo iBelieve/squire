@@ -36,7 +36,7 @@ pub fn real(x: Float) -> Value {
 }
 
 /// The text `s` followed by `more`.
-pub fn joined(s: Str, more: Str) -> Result<Str, Str> symmetric(s, more) {
+pub fn joined(s: Str, more: Str) -> Result<Str, Str> {
     if s.byte_len() + more.byte_len() > MAX_SIZE {
         return too_big()
     }
@@ -265,7 +265,7 @@ fn Value.rank(self) -> Int {
     }
 }
 
-fn order<T: Ord>(a: T, b: T) -> Int symmetric(a, b) {
+fn order<T: Ord>(a: T, b: T) -> Int {
     if a < b { -1 } else if a > b { 1 } else { 0 }
 }
 
@@ -273,26 +273,26 @@ fn order<T: Ord>(a: T, b: T) -> Int symmetric(a, b) {
 /// they are equal, or else more. NULL is equal to itself here.
 pub fn Value.compare(self, other: Value, collation: Collation) -> Int {
     match (self, other) {
-        (.Integer(a), .Integer(b)) => order(a, b),
-        (.Real(a), .Real(b)) => order(a, b),
+        (.Integer(a), .Integer(b)) => order(a: a, b: b),
+        (.Real(a), .Real(b)) => order(a: a, b: b),
         (.Integer(a), .Real(b)) => compare_mixed(a, b),
         (.Real(a), .Integer(b)) => -compare_mixed(b, a),
         (.Text(a), .Text(b)) => {
-            let by = order(collation.key(a), collation.key(b))
-            if by == 0 && collation == .NoCase { order(a.byte_len(), b.byte_len()) } else { by }
+            let by = order(a: collation.key(a), b: collation.key(b))
+            if by == 0 && collation == .NoCase { order(a: a.byte_len(), b: b.byte_len()) } else { by }
         }
-        (.Blob(a), .Blob(b)) => compare_bytes(a, b),
-        _ => order(self.rank(), other.rank()),
+        (.Blob(a), .Blob(b)) => compare_bytes(a: a, b: b),
+        _ => order(a: self.rank(), b: other.rank()),
     }
 }
 
-fn compare_bytes(a: Bytes, b: Bytes) -> Int symmetric(a, b) {
+fn compare_bytes(a: Bytes, b: Bytes) -> Int {
     for i in 0..min(a.len(), b.len()) {
         if a[i] != b[i] {
-            return order(a[i], b[i])
+            return order(a: a[i], b: b[i])
         }
     }
-    order(a.len(), b.len())
+    order(a: a.len(), b: b.len())
 }
 
 /// What stands for `s` where text is compared byte by byte. If it is the same
@@ -401,8 +401,8 @@ pub fn key_of(values: List<Value>, collations: List<Collation>) -> Result<Str, S
                 Some(n) => "i{n}",
                 None => "r{x}",
             },
-            .Text(s) if collations[i] == .NoCase => joined("t{s.byte_len()}:", collations[i].key(s))?,
-            .Text(s) => joined("t", collations[i].key(s))?,
+            .Text(s) if collations[i] == .NoCase => joined(s: "t{s.byte_len()}:", more: collations[i].key(s))?,
+            .Text(s) => joined(s: "t", more: collations[i].key(s))?,
             .Blob(b) if b.len() > MAX_SIZE / 2 - 1 => { return too_big() }
             .Blob(b) => "b{b.hex()}",
         }
@@ -424,7 +424,7 @@ test "the order of values" {
     ]
     for i in 0..ordered.len() {
         for j in 0..ordered.len() {
-            assert_eq(ordered[i].compare(ordered[j], .Binary), order(i, j))
+            assert_eq(ordered[i].compare(ordered[j], .Binary), order(a: i, b: j))
         }
     }
     assert_eq(Value.Text("aB").compare(.Text("Ab"), .NoCase), 0)

@@ -674,7 +674,7 @@ impl Interp {
     }
 
     /// A global's value.
-    fn global(&self, name: &str) -> Option<Value> {
+    pub fn global(&self, name: &str) -> Option<Value> {
         self.globals.borrow().get(name).cloned()
     }
 
@@ -866,6 +866,17 @@ impl Interp {
         self.line.set(body.pos.line);
         self.settle_top(self.drive(async { self.expr(body, &None).await }))
             .map(|_| ())
+    }
+
+    /// Call the global function `name` by itself, with steps of its own.
+    pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value, Box<Error>> {
+        self.start();
+        self.settle_top(self.drive(self.call_method(name, args)))
+    }
+
+    /// How many steps the code run last took.
+    pub fn steps_taken(&self) -> u64 {
+        self.steps.get()
     }
 
     /// End a top-level statement that gave `result`.

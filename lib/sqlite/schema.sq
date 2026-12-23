@@ -38,7 +38,7 @@ let SCHEMA = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, ro
 /// The table called `name`.
 pub fn find_table<F: File>(pages: Pages<F>, name: Str) -> Result<Table, Str> {
     if same_name(name, "sqlite_schema") || same_name(name, "sqlite_master") {
-        return parse_table(SCHEMA, name: name, root: 1)
+        return parse_table(sql: SCHEMA, name: name, root: 1)
     }
     let missing = Err("no such table: {name}")
     // An empty file does not even have the first page.
@@ -70,7 +70,7 @@ pub fn find_table<F: File>(pages: Pages<F>, name: Str) -> Result<Table, Str> {
 
 /// What the CREATE TABLE statement `sql` says of the table `name`, which is
 /// in the tree with the root `root`.
-fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> symmetric(sql, name) {
+fn parse_table(sql: Str, name: Str, root: Int) -> Result<Table, Str> {
     let parser = Parser(sql)?
     parser.expect_word("CREATE")?
     if parser.word("VIRTUAL") {
@@ -362,7 +362,7 @@ test "which column is the rowid" {
         ("b, a INTEGER, PRIMARY KEY(a DESC)", Some(1)),
         ("a INTEGER, b, PRIMARY KEY(a, b)", None),
     ] {
-        assert_eq(parse_table("CREATE TABLE t({columns})", name: "t", root: 2)?.rowid_column, number)
+        assert_eq(parse_table(sql: "CREATE TABLE t({columns})", name: "t", root: 2)?.rowid_column, number)
     }
 }
 

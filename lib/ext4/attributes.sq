@@ -181,7 +181,7 @@ fn block_area(all: List<Attribute>, size: Int) -> Bytes {
 /// `size` bytes with the entries of `all` from byte `first` on, and their
 /// values from the end down. They have to fit.
 fn area(all: List<Attribute>, first: Int, size: Int) -> Bytes
-    requires first + entries_size(all) + 4 <= size
+    requires first >= 0 && first + entries_size(all) + 4 <= size
 {
     var made = bytes(size)
     var at = first

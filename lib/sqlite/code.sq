@@ -227,7 +227,7 @@ fn math(op: Binary, left: Value, right: Value) -> Result<Value, Str> {
         return Ok(.Null)
     }
     if op == .Join {
-        return Ok(.Text(joined(left.as_text()?.unwrap_or(""), right.as_text()?.unwrap_or(""))?))
+        return Ok(.Text(joined(s: left.as_text()?.unwrap_or(""), more: right.as_text()?.unwrap_or(""))?))
     }
     let a = left.number()
     let b = right.number()
