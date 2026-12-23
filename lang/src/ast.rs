@@ -38,6 +38,9 @@ pub struct Note {
     pub share: Share,
     /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
     pub changes: bool,
+    /// Whether it is the list of a `let` name that never goes on to
+    /// anything that keeps it (other than a call the name is lent to).
+    pub only_read: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -818,6 +821,10 @@ pub struct Stmt {
     /// Whether it is marked `pub`: other files can use what it defines
     /// ([`crate::package`]).
     pub public: bool,
+    /// Whether it runs as the program is built: a `const`, which is a
+    /// [`StmtKind::Let`], or a `comptime assert`, a [`StmtKind::Expr`]
+    /// ([`crate::comptime`]).
+    pub comptime: bool,
     pub kind: StmtKind,
 }
 

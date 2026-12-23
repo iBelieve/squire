@@ -95,7 +95,7 @@ pub fn inode_of(block: Bytes, name: Bytes) -> Result<Option<Int>, Str> {
 }
 
 /// The longest name, in bytes.
-let MAX_NAME = 255
+const MAX_NAME = 255
 
 /// Fail unless `name` can be a file's or a folder's.
 pub fn check_name(name: Str) -> Result<Nil, Str> {
@@ -114,11 +114,11 @@ pub fn check_name(name: Str) -> Result<Nil, Str> {
 // without it.
 
 /// The size of the smallest block.
-let LEAST = 1024
+const LEAST = 1024
 
 /// The size of that entry, and what stands for its kind.
-pub let TAIL = 12
-let TAIL_KIND = u8(0xde)
+pub const TAIL = 12
+const TAIL_KIND = u8(0xde)
 
 /// Whether `block` ends so. A block of an index does not: it has a checksum
 /// elsewhere.
@@ -173,7 +173,7 @@ record IndexCount le {
 
 /// The size of a pair, and of the end of an index, which is after its room
 /// and has the checksum in its second half.
-let PAIR = 8
+const PAIR = 8
 
 /// Whether `block`, a folder's, has the checksum it should, which goes on
 /// from `seed`.

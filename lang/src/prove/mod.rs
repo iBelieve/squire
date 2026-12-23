@@ -214,7 +214,8 @@ pub fn prove(
             found.add(walk::function(&program, &broken, name, def));
         }
         for (at, stmt) in blocks.iter().flat_map(|block| &block.stmts).enumerate() {
-            if !matches!(stmt.kind, StmtKind::Test(..)) {
+            // What the build works out is checked then.
+            if !stmt.comptime && !matches!(stmt.kind, StmtKind::Test(..)) {
                 found.add(walk::top(&program, &broken, at, stmt));
             }
         }
@@ -251,7 +252,7 @@ pub fn prove(
         for stmt in block
             .stmts
             .iter()
-            .filter(|stmt| !matches!(stmt.kind, StmtKind::Fn(_)))
+            .filter(|stmt| !stmt.comptime && !matches!(stmt.kind, StmtKind::Fn(_)))
         {
             let mut nodes = Vec::new();
             walk_stmt(stmt, true, &mut |node, at| {

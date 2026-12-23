@@ -57,6 +57,8 @@ let BUILTINS = [
     Builtin { name: "slice", is_method: true, usage: "xs.slice(start: a, end: b)", rule: .By(part_of) },
     Builtin { name: "assert", is_method: false, usage: "assert(ok: Bool, why: Str)", rule: .Fixed { takes: [("the condition", .Bool), ("the message", .Str)], gives: .Nil } },
     Builtin { name: "todo", is_method: false, usage: "todo()", rule: .By(not_written) },
+    Builtin { name: "embed_bytes", is_method: false, usage: "embed_bytes(path)", rule: .By(embeds_bytes) },
+    Builtin { name: "embed_text", is_method: false, usage: "embed_text(path)", rule: .By(embeds_text) },
     Builtin { name: "yield_now", is_method: false, usage: "yield_now()", rule: .By(yields_now) },
     Builtin { name: "at_once", is_method: false, usage: "at_once(fs)", rule: .By(runs_at_once) },
     Builtin { name: "__written", is_method: false, usage: "__written(w)", rule: .By(writer_runs) },
@@ -89,6 +91,11 @@ let BUILTINS = [
     Builtin { name: "set_be", is_method: true, usage: "b.set_be(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_le", is_method: true, usage: "b.set_le(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_bytes", is_method: true, usage: "b.set_bytes(at, from)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("where to write", INT), ("the Bytes to write", .Bytes)], gives: .Nil } },
+    Builtin { name: "u8x16_at", is_method: true, usage: "s.u8x16_at(i)", rule: .By(sixteen_at) },
+    Builtin { name: "equals", is_method: true, usage: "v.equals(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
+    Builtin { name: "less_than", is_method: true, usage: "v.less_than(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
+    Builtin { name: "any_set", is_method: true, usage: "m.any_set()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: .Bool } },
+    Builtin { name: "before_first", is_method: true, usage: "m.before_first()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: INT } },
 ]
 
 pub fn builtin(name: Str) -> Option<Builtin> { BUILTINS.iter().find(fn(b) { b.name == name }) }
@@ -115,9 +122,18 @@ pub fn Builtin.item(self) -> Option<Int> { match self.name { "push" => Some(1), 
 pub fn Builtin.arity_as_value(self) -> Option<Int> {
     match self.name {
         _ if self.is_method || self.is_internal() => None,
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
         "min" | "max" => Some(2),
         _ => Some(1),
+    }
+}
+
+/// The type that it is a method of, where that is only sixteen bytes or a mask of them: anything else can have
+/// a method of its name, and be called that.
+pub fn Builtin.only_on(self) -> Option<Str> {
+    match self.rule {
+        .Fixed { takes, .. } if self.is_method && takes[0].1 is .U8x16 | .Mask16 => takes[0].1.key(),
+        _ => None,
     }
 }
 
@@ -283,6 +299,23 @@ fn part_of(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     }
 }
 
+fn embeds_bytes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_bytes", made: .Bytes) }
+
+fn embeds_text(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_text", made: .Str) }
+
+/// The rule of `embed_bytes` and `embed_text`, named `name`, which give a `made`: a
+/// file is read as the program is built, so only a const can.
+fn embeds(checker: Checker, args: List<Ty>, name: Str, made: Ty) -> Result<Ty, Str> {
+    if !checker.in_const {
+        return Err("{name} reads a file as the program is built, so it goes in a const: const DATA = {name}(\"data.bin\")")
+    }
+    if args.len() != 1 {
+        return Err("takes the file's path, not {args.len()} arguments")
+    }
+    checker.want(found: args[0], expected: .Str, "the path")?
+    Ok(made)
+}
+
 fn not_written(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     if args.len() > 1 {
         return Err("takes a note or nothing, not {args.len()} arguments")
@@ -408,6 +441,15 @@ fn writes_number(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     Ok(.Nil)
 }
 
+fn sixteen_at(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 2)?
+    checker.want(found: args[1], expected: INT, "where to read")?
+    match checker.resolve(args[0]) {
+        .Str | .Bytes => Ok(.U8x16),
+        ty => Err("takes a Str or Bytes, not {checker.shown(ty)}"),
+    }
+}
+
 /// What the built-in function `name` gives for `args`, or why it cannot.
 fn taken(checker: Checker, name: Str, args: List<Ty>) -> Str {
     let Some(found) = builtin(name) else { return "there is no {name}" }
@@ -460,6 +502,14 @@ test "built-in functions of numbers" {
 test "built-in functions that make Bytes" {
     let made = [Ty.Str, .Bytes, .List(.Integer(.U8)), INT, .Float].iter().map(fn(ty) { given("bytes", [ty]) }).to_list()
     assert_eq(made, ["Bytes", "Bytes", "Bytes", "Bytes", "takes an Int, a List<U8>, a Str or Bytes, not Float"])
+}
+
+test "built-in functions of sixteen bytes" {
+    assert_eq((given("u8x16_at", [.Str, INT]), given("u8x16_at", [.Bytes, INT])), ("U8x16", "U8x16"))
+    assert_eq(given("u8x16_at", [.List(.Integer(.U8)), INT]), "takes a Str or Bytes, not List<U8>")
+    assert_eq((given("equals", [.U8x16, .Integer(.U8)]), given("less_than", [.U8x16, .Integer(.U8)])), ("Mask16", "Mask16"))
+    assert_eq(given("equals", [.U8x16, INT]), "the byte to compare with should be U8, not Int")
+    assert_eq((given("any_set", [.Mask16]), given("before_first", [.Mask16])), ("Bool", "Int"))
 }
 
 test "built-in functions that wait" {

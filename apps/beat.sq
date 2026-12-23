@@ -11,7 +11,7 @@
 
 use squire:clock/Timer
 
-let millisecond: U64 = 1000000
+const millisecond: U64 = 1000000
 
 // Print `what` and a count `times` times, waiting `period` nanoseconds
 // before each.

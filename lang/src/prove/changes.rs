@@ -155,8 +155,6 @@ pub struct Program<'a> {
     /// ends.
     pub any_time: Changes,
     pub nothing: Changes,
-    /// What each top-level `let` is.
-    pub lets: HashMap<Rc<str>, &'a At<Expr>>,
     /// Where each global gets its value: by the place of its statement.
     defined: HashMap<Rc<str>, usize>,
     /// The types whose rules read a global variable: they can stop being
@@ -185,14 +183,6 @@ impl<'a> Program<'a> {
             by_name: HashMap::default(),
             any_time: Changes::default(),
             nothing: Changes::default(),
-            lets: blocks
-                .iter()
-                .flat_map(|block| &block.stmts)
-                .filter_map(|stmt| match &stmt.kind {
-                    StmtKind::Let(name, _, value, crate::ast::Mutable(false)) => Some((name.clone(), value)),
-                    _ => None,
-                })
-                .collect(),
             unsteady: BTreeSet::new(),
             defined: HashMap::default(),
             runs: HashMap::default(),
@@ -489,6 +479,10 @@ impl<'a> Program<'a> {
         made: &BTreeMap<Rc<str>, Doing>,
     ) {
         for (i, stmt) in blocks.iter().flat_map(|block| &block.stmts).enumerate() {
+            // It ran as the program was built.
+            if stmt.comptime {
+                continue;
+            }
             let mut does = Doing::default();
             match &stmt.kind {
                 StmtKind::Type(_)
@@ -544,9 +538,9 @@ impl<'a> Program<'a> {
     }
 
     /// Whether the global `name` is sure to have its value while the
-    /// statement at the place `during`, or a later one, runs.
+    /// statement at the place `during`, or a later one, runs: a `const` is.
     pub fn has_value(&self, name: &str, during: usize) -> bool {
-        self.defined.get(name).is_some_and(|at| *at < during)
+        self.checker.built.contains_key(name) || self.defined.get(name).is_some_and(|at| *at < during)
     }
 
     /// The first statement at the top level that the function `name` can run

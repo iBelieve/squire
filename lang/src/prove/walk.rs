@@ -29,6 +29,7 @@ use crate::builtins::{self, Does};
 use crate::check::{Body, Kind, TypeInfo, is_self, map_types};
 use crate::purity::filled;
 use crate::types::{Eff, Ty, Width};
+use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -2197,14 +2198,8 @@ impl Walk<'_, '_> {
             Kind::Let => match self.lets.get(name) {
                 Some(val) => val.clone(),
                 None => {
-                    let val = match self
-                        .program
-                        .lets
-                        .get(name)
-                        .copied()
-                        .and_then(|e| self.constant(e, 0))
-                    {
-                        Some(val) => val,
+                    let val = match self.program.checker.built.get(name) {
+                        Some(value) => self.constant(value, &own),
                         None => self.any(&own),
                     };
                     self.lets.insert(name.clone(), val.clone());
@@ -2227,55 +2222,32 @@ impl Walk<'_, '_> {
         Ok(val)
     }
 
-    /// The value of `e`, of a top-level `let`, if the code says it.
-    fn constant(&mut self, e: &At<Expr>, depth: u32) -> Option<Val> {
-        if depth > 8 {
-            return None;
+    /// The value of a `const`, a `ty`: what the build worked out.
+    fn constant(&mut self, value: &Value, ty: &Ty) -> Val {
+        if let Some((_, n)) = value.int() {
+            return Val::Int(Sum::number(n));
         }
-        let fits = |n: i128, width: Width| {
-            let fits = (width.min()..=width.max()).contains(&n);
-            fits.then(|| Val::Int(Sum::number(n)))
-        };
-        let number = |walk: &mut Self, e: &At<Expr>| match walk.constant(e, depth + 1)? {
-            Val::Int(sum) => sum.known(),
-            _ => None,
-        };
-        Some(match &e.node {
-            Expr::Int(n, _) => Val::Int(Sum::number(*n)),
-            Expr::Char(c, _) => Val::Int(Sum::number(u32::from(*c).into())),
-            Expr::Str(text) => self.literal(text),
-            Expr::Var(name) => {
-                let e = self.program.lets.get(name).copied()?;
-                self.constant(e, depth + 1)?
+        match value {
+            Value::Char(c) => Val::Int(Sum::number(u32::from(*c).into())),
+            Value::Bool(yes) => Val::Bool(Rc::new(if *yes { Fact::True } else { Fact::False })),
+            Value::Str(text) => self.literal(text),
+            Value::Bytes(bytes) => {
+                let len = bytes.borrow().len();
+                self.new_list(ty, Some(Sum::number(len as i128)))
             }
-            Expr::Binary(op, a, b) => {
-                let width = self.ty(a).width()?;
-                let (a, b) = (number(self, a)?, number(self, b)?);
-                let n = match op {
-                    BinOp::Add => a.checked_add(b)?,
-                    BinOp::Sub => a.checked_sub(b)?,
-                    BinOp::Mul => a.checked_mul(b)?,
-                    BinOp::Div => a.checked_div(b)?,
-                    BinOp::Shl => a.checked_mul(1 << u32::try_from(b).ok().filter(|b| *b < 63)?)?,
-                    _ => return None,
-                };
-                fits(n, width)?
+            Value::List(list) => {
+                let len = list.items.borrow().len();
+                self.new_list(ty, Some(Sum::number(len as i128)))
             }
-            // `u8(4)`.
-            Expr::Call(callee, args, _) => {
-                let Expr::Var(name) = &callee.node else {
-                    return None;
-                };
-                let width = self.ty(e).width()?;
-                let [arg] = &args.given[..] else { return None };
-                if **name != *width.name().to_lowercase() {
-                    return None;
-                }
-                fits(number(self, arg)?, width)?
+            Value::Record(record) => {
+                let fields = record.fields.iter().map(|(name, value)| {
+                    let ty = self.field_type(ty, name).unwrap_or(Ty::Nil);
+                    (name.clone(), self.constant(value, &ty))
+                });
+                Val::Record(Rc::new(fields.collect()), ty.clone())
             }
-            Expr::List(items, _) => self.new_list(&self.ty(e), Some(Sum::number(items.len() as i128))),
-            _ => return None,
-        })
+            _ => self.any(ty),
+        }
     }
 
     fn index(&mut self, s: &mut State, base: &At<Expr>, index: &At<Expr>) -> Go<Val> {

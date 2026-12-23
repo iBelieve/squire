@@ -3,14 +3,14 @@
 use @/versions/{Saved, Version}
 
 /// How many of the newest versions stay, whenever they were saved.
-pub let NEWEST = 20
+pub const NEWEST = 20
 
 /// A day, in seconds. Days start at midnight UTC.
-let DAY = 24 * 60 * 60
+const DAY = 24 * 60 * 60
 
 /// The most versions one change drops, so that it fits in the disk's
 /// journal. The next change drops more.
-pub let MOST_DROPPED = 500
+pub const MOST_DROPPED = 500
 
 /// `versions`, oldest first, as those that stay and those to drop.
 pub fn sorted_out(versions: List<Version>) -> (List<Version>, List<Version>) {

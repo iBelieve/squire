@@ -10,7 +10,7 @@ pub record Attribute {
     value: Bytes,
 }
 
-let MAGIC = u32(0xea020000)
+const MAGIC = u32(0xea020000)
 
 /// An entry on the disk: the rest of its name follows.
 record Head le {
@@ -25,11 +25,11 @@ record Head le {
 }
 
 /// The header of a block of attributes, and of those in an inode.
-let BLOCK_HEADER = 32
-let INODE_HEADER = 4
+const BLOCK_HEADER = 32
+const INODE_HEADER = 4
 
 /// What a name starts with is a number on the disk.
-let PREFIXES = [
+const PREFIXES = [
     "",
     "user.",
     "system.posix_acl_access",
@@ -100,7 +100,7 @@ record BlockHeader le {
 }
 
 /// Where in a block of attributes its checksum is.
-pub let SUM_AT = 16
+pub const SUM_AT = 16
 
 /// The checksum of `block`, the attributes in the disk's block `number`, on
 /// a file system whose checksums go on from `seed`.

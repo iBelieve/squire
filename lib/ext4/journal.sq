@@ -48,16 +48,16 @@ record Features be {
 
 /// Those of `incompat` that can be replayed: blocks not to be replayed,
 /// block numbers of 64 bits, and checksums, for which tags are larger.
-let REVOKES = u32(0x1)
-let WIDE = u32(0x2)
-let CHECKSUMS = u32(0x10)
+const REVOKES = u32(0x1)
+const WIDE = u32(0x2)
+const CHECKSUMS = u32(0x10)
 
 /// Which checksum its first block says it has, where that has its own, and
 /// how many bytes of it that is of.
-let CHECKSUM_TYPE_AT = 0x50
-let CRC32C = u8(4)
-let LOG_SUM_AT = 0xfc
-let LOG_SIZE = 1024
+const CHECKSUM_TYPE_AT = 0x50
+const CRC32C = u8(4)
+const LOG_SUM_AT = 0xfc
+const LOG_SIZE = 1024
 
 /// Where a block that follows belongs.
 record Tag be {
@@ -76,40 +76,40 @@ record LargeTag be {
 }
 
 /// What a block of tags has after a Tag, if its numbers have 64 bits.
-let HIGH_SIZE = 4
+const HIGH_SIZE = 4
 
-let MAGIC = u32(0xc03b3998)
+const MAGIC = u32(0xc03b3998)
 
 /// Kinds of blocks: one of tags, the end of a transaction, the two versions of
 /// the first block, of which only the second has features, and one of blocks
 /// that are not to be replayed from its transaction or those before.
-let TAGS = u32(1)
-let END = u32(2)
-let LOG_1 = u32(3)
-let LOG_2 = u32(4)
-let REVOKED = u32(5)
+const TAGS = u32(1)
+const END = u32(2)
+const LOG_1 = u32(3)
+const LOG_2 = u32(4)
+const REVOKED = u32(5)
 
 /// Where the end of a transaction has its checksum. Blocks of tags, and of
 /// blocks not to be replayed, have it in their last 4 bytes.
-let END_SUM_AT = 16
+const END_SUM_AT = 16
 
 /// The most different blocks not to be replayed: more would not fit in a Map.
-let MAX_REVOKED = 500_000
+const MAX_REVOKED = 500_000
 
 /// Where the numbers of blocks not to be replayed start: before them is how
 /// many bytes the block has with them.
-let REVOKED_AT = 16
+const REVOKED_AT = 16
 
 /// A tag's flags. A block that starts as the journal's own do has zeros
 /// there in the journal, and is ESCAPED. A tag that is not SAME has the 16
 /// bytes of a UUID after it.
-let ESCAPED = u16(1)
-let SAME = u16(2)
-let LAST = u16(8)
-let UUID_SIZE = 16
+const ESCAPED = u16(1)
+const SAME = u16(2)
+const LAST = u16(8)
+const UUID_SIZE = 16
 
 /// The most blocks a journal has: more would not fit in a Map.
-pub let MAX_JOURNAL = 500_000
+pub const MAX_JOURNAL = 500_000
 
 pub class Journal {
     /// Where each of its blocks is on the disk.
@@ -395,7 +395,7 @@ fn Journal.put_back<D: Disk>(self, blocks: Blocks<D>, found: Ended) -> Result<Ni
     Ok(nil)
 }
 
-let NO_FEATURES = Features { compat: 0, incompat: 0, read_only: 0 }
+const NO_FEATURES = Features { compat: 0, incompat: 0, read_only: 0 }
 
 /// How a journal's blocks are written.
 record Form {

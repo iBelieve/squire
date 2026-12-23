@@ -6,7 +6,7 @@ use disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
 pub type BlockNumber = Int where self >= 0
 
 /// How many blocks a Blocks keeps.
-let KEPT = 512
+const KEPT = 512
 
 /// A disk in blocks. It keeps the last few blocks of the file system's own
 /// structures it read: finding files reads the same ones again and again.

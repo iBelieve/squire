@@ -23,26 +23,26 @@ use squire:virtio/Device for "virtio:net"
 use squire:virtio/Dma
 
 // Feature bit: the card has a MAC address in its configuration.
-let F_MAC = u64(1) << 5
+const F_MAC = u64(1) << 5
 
 // Each queue's size, and how many buffers the driver gives each.
-let QUEUE_SIZE = 16
+const QUEUE_SIZE = 16
 
 // The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
 // bytes, since virtio 1.0 always has `num_buffers`.
-let HEADER = 12
+const HEADER = 12
 
 // The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
-let MAX_FRAME = 1514
+const MAX_FRAME = 1514
 
 // The smallest: an Ethernet header.
-let MIN_FRAME = 14
+const MIN_FRAME = 14
 
 // A buffer holds a header and the largest frame.
-let BUFFER = u32(HEADER + MAX_FRAME)
+const BUFFER = u32(HEADER + MAX_FRAME)
 
 // The longest `arrival` waits, whatever it is asked.
-let MAX_WAIT_NS = u64(100_000_000)
+const MAX_WAIT_NS = u64(100_000_000)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
 var queues = start()?

@@ -21,10 +21,10 @@ record Narrow le {
 }
 
 /// The error of a change that needs more blocks than are free.
-pub let FULL = "the disk is full"
+pub const FULL = "the disk is full"
 
 /// Where a descriptor's own checksum is.
-let SUM_AT = 0x1e
+const SUM_AT = 0x1e
 
 record Wide le {
     block_map: U32 at 0x20
@@ -38,7 +38,7 @@ record Wide le {
     inode_map_sum: U16 at 0x3a
 }
 
-let NO_WIDE = Wide {
+const NO_WIDE = Wide {
     block_map: 0,
     inode_map: 0,
     inode_table: 0,
@@ -52,8 +52,8 @@ let NO_WIDE = Wide {
 
 /// The flags of a group whose map of inodes, or of blocks, is not written yet,
 /// as nothing was taken there. `mke2fs` leaves most groups so.
-let NO_INODE_MAP = u16(0x1)
-let NO_BLOCK_MAP = u16(0x2)
+const NO_INODE_MAP = u16(0x1)
+const NO_BLOCK_MAP = u16(0x2)
 
 /// What is free on all of the disk, in the superblock.
 record Free le {
@@ -63,7 +63,7 @@ record Free le {
 
 /// Where the superblock's count of free blocks goes on, on disks whose
 /// descriptors are wide.
-let FREE_BLOCKS_HIGH = 0x158
+const FREE_BLOCKS_HIGH = 0x158
 
 pub record Group {
     block_map: Int,

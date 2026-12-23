@@ -17,9 +17,9 @@ fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
         .code(source, 1, None)
         .map_err(|refusal| refusal.message())?
         .block;
-    Ok(crate::compile::proofs(&checker, &[prelude.block, program], &[])
-        .all()
-        .to_vec())
+    let blocks = [prelude.block, program];
+    crate::comptime::build(&mut checker, &[&blocks[0], &blocks[1]], None).map_err(|e| e.to_string())?;
+    Ok(crate::compile::proofs(&checker, &blocks, &[]).all().to_vec())
 }
 
 /// Fail unless the checks of `source` are `proved` and `checked`.
@@ -380,7 +380,7 @@ fn a_rule_that_reads_a_variable() {
 fn a_value_that_is_not_there_yet() {
     // Its contract fails to be worked out: MOST has no value yet.
     fails(
-        "let FIRST = g()\nlet MOST = 3\n\
+        "let FIRST = g()\nlet MOST = max(3, 2)\n\
          fn g() -> Int ensures result <= MOST || result > MOST { 1 }\nprint(FIRST)",
         "MOST has no value yet",
     );
@@ -830,6 +830,24 @@ fn a_rule_that_reads_an_object() {
 }
 
 #[test]
+fn what_a_const_is() {
+    // Worked out as the program is built, so it is known, and there before
+    // any code runs.
+    finds(
+        "record Sizes { page: Int, name: Str }\n\
+         fn below(n: Int, end: Int) -> Int requires n >= 0 && n < end { n }\n\
+         print(f(3))\n\
+         fn half(n: Int) -> Int requires n > 1 { n / 2 }\n\
+         const LIST = (0..half(16)).iter().to_list()\n\
+         const SIZES = Sizes { page: 1 << 12, name: \"pages\" }\n\
+         fn f(n: Int) -> Int { below(n: n & 7, end: LIST.len()) + below(n: 4095, end: SIZES.page) + below(n: 4, end: SIZES.name.byte_len()) }\n\
+         comptime assert(half(LIST.len()) == 4, \"half\")",
+        &["below requires n >= 0 && n < end"],
+        &[],
+    );
+}
+
+#[test]
 fn a_long_range() {
     fails(
         "fn short(n: Int) -> Int requires n < 9_000_000_000_000 { n }\nfn f(r: Range) -> Int { short(r.len()) }\n\
@@ -840,7 +858,7 @@ fn a_long_range() {
 
 #[test]
 fn a_rule_that_runs_before_a_global_is_there() {
-    let most = "let MOST = 3\nfn g() -> Int ensures result <= MOST || result > MOST { 1 }\n";
+    let most = "let MOST = max(3, 2)\nfn g() -> Int ensures result <= MOST || result > MOST { 1 }\n";
     let there = "MOST has no value yet";
     for (first, then) in [
         (
@@ -1243,7 +1261,7 @@ impl Writer {
         ]);
         let steps = on(&mut writer, &["bag.n", "cell.n", "k", "bag.n"]);
         let mut out = format!(
-            "let TEN = 10\n\
+            "const TEN = 10\n\
              type Small = Int where {small}\n\
              record Span {{ from: Int, to: Int }} where {span}\n\
              class Bag {{ var items: List<Int>, var n: Int }}\n\

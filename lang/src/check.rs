@@ -358,6 +358,9 @@ pub struct Checker {
     todos: Vec<Pos>,
     /// Whether each import of the world waits.
     pub(crate) host_async: Vec<bool>,
+    /// The values of the program's `const`s, once [`crate::comptime::build`]
+    /// worked them out.
+    pub built: Rc<crate::comptime::Constants>,
 }
 
 /// An input that is right.
@@ -408,6 +411,7 @@ impl Checker {
             before: Rc::default(),
             todos: Vec::new(),
             host_async: Vec::new(),
+            built: Rc::default(),
         };
         let prelude = checker.keep(Ok(prelude), &[PRELUDE]);
         let prelude = prelude.unwrap_or_else(|e| no_prelude(&e));
@@ -483,6 +487,7 @@ impl Checker {
             .expect("no reader has them any more")
             .add_code(&checked.block);
         let right = self.contracts_are_pure(&checked.block, changed);
+        let right = right.and_then(|()| self.consts_are_pure(&checked.block));
         let right = right.and_then(|()| self.eqs_are_pure(&checked.block));
         match right.and_then(|()| self.note_keepers(&checked.block)) {
             Ok(()) => Ok(checked),
@@ -521,6 +526,31 @@ impl Checker {
                     "{class}.{EQ} says whether two values are equal, so it can only look at them, but it {why}"
                 ),
             ));
+        }
+        Ok(())
+    }
+
+    /// Fail if a `const` or a `comptime assert` in `program` is not pure: it
+    /// is worked out as the program is built ([`crate::comptime`]). The
+    /// checker saw that it reads only other consts, and holds only data.
+    fn consts_are_pure(&self, program: &Block) -> Result<(), Problem> {
+        let mut pass = Pass::new(self);
+        for stmt in program.stmts.iter().filter(|s| s.comptime) {
+            let (what, expr) = match &stmt.kind {
+                StmtKind::Let(name, _, value, _) => {
+                    (format!("const {}", crate::package::own_name(name)), value)
+                }
+                StmtKind::Expr(call) => ("comptime assert".to_string(), call),
+                _ => continue,
+            };
+            if let Err(why) = pass.must_be_pure(&[], expr) {
+                return Err(wrong(
+                    why.pos,
+                    format!(
+                        "{what} is worked out as the program is built, so it only works with values, but {why}"
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -721,7 +751,7 @@ impl Checker {
     }
 }
 
-fn wrong(pos: Pos, message: String) -> Problem {
+pub(crate) fn wrong(pos: Pos, message: String) -> Problem {
     Problem {
         pos,
         message,
@@ -780,6 +810,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Int => "Int",
         Ty::Sized(width) => width.name(),
         Ty::Bytes => "Bytes",
+        Ty::U8x16 => "U8x16",
+        Ty::Mask16 => "Mask16",
         Ty::Float => "Float",
         Ty::Char => "Char",
         Ty::Str => "Str",

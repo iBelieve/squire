@@ -18,13 +18,13 @@ use @/volume/{Volume, named, volume}
 use disk/{Disk, SECTOR}
 
 /// The largest file.
-let MAX_SIZE = 0xffff_ffff
+const MAX_SIZE = 0xffff_ffff
 
 /// What a slot has in place of a short name until it is entered.
-let NO_NAME = bytes("           ")
+const NO_NAME = bytes("           ")
 
 /// How many bytes of a new file are written at a time: whole clusters.
-let CHUNK = 65536
+const CHUNK = 65536
 
 /// The file system on `disk`, to read it and write to it. Or why it cannot
 /// be written to: `open` may still read it.

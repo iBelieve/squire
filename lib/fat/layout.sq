@@ -70,27 +70,27 @@ record Boot32 le {
     label: Bytes at 71..82
 }
 
-let MAGIC = u16(0xaa55)
+const MAGIC = u16(0xaa55)
 
 /// The largest cluster, in bytes. The specification has 32 KiB, but Windows
 /// makes these too.
-let MAX_CLUSTER = 65536
+const MAX_CLUSTER = 65536
 
 /// The largest root folder that is not a file: as large as any folder.
-let MAX_ROOT = 65536
+const MAX_ROOT = 65536
 
 /// With this many clusters, FAT12 becomes FAT16, and FAT16 FAT32.
-let MANY = 4085
-let MOST = 65525
-let MOST_32 = 0x0fff_fff5
+const MANY = 4085
+const MOST = 65525
+const MOST_32 = 0x0fff_fff5
 
-let DAMAGED = "the file system's first sector is damaged"
+const DAMAGED = "the file system's first sector is damaged"
 
 /// How large a volume's sectors can be.
-let SECTOR_SIZES = [512, 1024, 2048, 4096]
+const SECTOR_SIZES = [512, 1024, 2048, 4096]
 
 /// Where FAT12 has the state in the first sector: its table has none.
-pub let STATE_AT = 37
+pub const STATE_AT = 37
 
 /// How the volume on `disk` is laid out, or why it cannot be read.
 pub fn Layout.read<D: Disk>(disk: Sectors<D>, disk_sectors: Int) -> Result<Layout, Str> {

@@ -40,24 +40,24 @@ pub record Header be {
     version: U32 at 96
 }
 
-pub let HEADER = 100
-pub let SCHEMA_FORMAT = 4
+pub const HEADER = 100
+pub const SCHEMA_FORMAT = 4
 
 /// The version of SQLite that this does the same as.
-let VERSION = 3_055_000
+const VERSION = 3_055_000
 
 /// A new database's pages have this size.
-let NEW_SIZE = 4096
+const NEW_SIZE = 4096
 
 /// The most pages that are kept, and the most bytes of them.
-let KEPT = 256
-let KEPT_BYTES = 4194304
+const KEPT = 256
+const KEPT_BYTES = 4194304
 
 /// The most bytes of changed pages in memory, unless a test wants less.
-let CHANGED_BYTES = 4194304
+const CHANGED_BYTES = 4194304
 
 /// The most bytes that savepoints keep to go back to.
-let SAVED_BYTES = 4194304
+const SAVED_BYTES = 4194304
 
 /// What a page had at a savepoint.
 enum Before {

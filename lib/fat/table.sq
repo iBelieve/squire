@@ -9,10 +9,10 @@ use disk/{Disk, SECTOR}
 /// The table is read and kept in pages of this many sectors. All of FAT12's
 /// table fits in one, so that no entry of 12 bits crosses from one to the
 /// next.
-let PAGE = 24
+const PAGE = 24
 
 /// How many pages are kept, other than changed ones.
-let KEPT = 32
+const KEPT = 32
 
 pub class Table<D: Disk> {
     disk: Sectors<D>,
@@ -36,8 +36,8 @@ record Info le {
     next: U32 at 492
 }
 
-let INFO_MAGIC = u32(0x4161_5252)
-let INFO_MORE_MAGIC = u32(0x6141_7272)
+const INFO_MAGIC = u32(0x4161_5252)
+const INFO_MORE_MAGIC = u32(0x6141_7272)
 
 pub fn Table<D>.open(disk: Sectors<D>, layout: Layout) -> Result<Table<D>, Str>
     ensures Ok(table) => table.layout.last == layout.last
