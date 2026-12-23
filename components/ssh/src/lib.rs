@@ -30,6 +30,7 @@ wit_bindgen::generate!({
           include squire:console/app@0.1.0;
           import squire:clock/clock@0.1.0;
           import squire:clock/timer@0.1.0;
+          import squire:clock/wall-clock@0.1.0;
           import squire:random/entropy@0.1.0;
           import squire:net/listen@0.1.0;
           import squire:shells/shells@0.1.0;
@@ -54,7 +55,7 @@ use futures::future::{join, join3};
 use keys::Config;
 use session::{Request, Session};
 use sftp::{Entry, Files, Reading, Saving, Sftp};
-use squire::clock::{clock, timer};
+use squire::clock::{clock, timer, wall_clock};
 use squire::console::console::print;
 use squire::net::listen::{Accepted, Listener, tcp_listen};
 use squire::shells::shells::{self, Doing, Shell, Shown};
@@ -503,10 +504,15 @@ impl Files for Store {
     type Reading = Incoming;
     type Saving = Outgoing;
 
+    fn now(&self) -> u64 {
+        wall_clock::now()
+    }
+
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String> {
         let entries = self.folder(path)?.entries()?.into_iter().map(|entry| Entry {
             name: entry.name,
             size: entry.file.map(|file| file.size),
+            modified: entry.modified,
         });
         Ok(entries.collect())
     }
