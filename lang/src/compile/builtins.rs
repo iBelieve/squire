@@ -13,7 +13,7 @@ use super::ints;
 use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
-use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, HeapType, Instruction as I, MemArg, MemArgTarget, ValType};
 
 type Gen = Result<(), String>;
 
@@ -500,12 +500,135 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     Ok(())
 }
 
-/// A read of a `width` at a place in Bytes, as the built-in `who`.
-fn read(f: &mut FnGen, c: &mut Compiler, width: Width, big: bool, who: &str) -> Gen {
-    f.emit(I::I32Const(width.bits() as i32 / 8));
-    f.emit(I::I32Const(i32::from(big)));
+/// Take the place in Bytes on the stack, and check that `size` bytes are
+/// there: if not, fail as the built-in `who`. Then push the array and the
+/// index they start at.
+fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str) {
+    let (b, at) = (f.scratch(reference(rt::ty::buf), 0), f.scratch(ValType::I64, 0));
+    f.emit(I::LocalSet(at));
+    f.emit(I::LocalSet(b));
+    // Before the start, or with too little after it.
+    f.emit(I::LocalGet(at));
+    f.emit(I::I64Const(0));
+    f.emit(I::I64LtS);
+    f.emit(I::LocalGet(b));
+    f.emit(I::StructGet {
+        struct_type_index: rt::ty::buf,
+        field_index: 0,
+    });
+    f.emit(I::I64ExtendI32U);
+    f.emit(I::LocalGet(at));
+    f.emit(I::I64Sub);
+    f.emit(I::I64Const(i64::from(size)));
+    f.emit(I::I64LtS);
+    f.emit(I::I32Or);
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::LocalGet(b));
+    f.emit(I::LocalGet(at));
+    f.emit(I::I32Const(size as i32));
     f.text(c, who);
-    f.emit(I::Call(rt::func::bytes_read));
+    f.emit(I::Call(rt::func::fail_place));
+    f.close();
+    f.emit(I::LocalGet(b));
+    f.emit(I::StructGet {
+        struct_type_index: rt::ty::buf,
+        field_index: 1,
+    });
+    f.emit(I::LocalGet(at));
+    f.emit(I::I32WrapI64);
+}
+
+/// An access of several of a byte array's bytes at once.
+fn many() -> MemArg {
+    MemArg {
+        offset: 0,
+        align: 0,
+        ordering: None,
+        target: MemArgTarget::Array(rt::ty::bytes),
+    }
+}
+
+/// Turn the order of the bytes of the i32 in local `x` (its low 2, for
+/// `size` 2) around, and push it.
+fn swap_32(f: &mut FnGen, x: u32, size: u32) {
+    if size == 2 {
+        f.emit(I::LocalGet(x));
+        f.emit(I::I32Const(8));
+        f.emit(I::I32Shl);
+        f.emit(I::I32Const(0xff00));
+        f.emit(I::I32And);
+        f.emit(I::LocalGet(x));
+        f.emit(I::I32Const(8));
+        f.emit(I::I32ShrU);
+        f.emit(I::I32Const(0xff));
+        f.emit(I::I32And);
+        f.emit(I::I32Or);
+        return;
+    }
+    // Every other byte moves up by one, and the rest down.
+    f.emit(I::LocalGet(x));
+    f.emit(I::I32Const(8));
+    f.emit(I::I32Rotl);
+    f.emit(I::I32Const(0x00ff_00ff));
+    f.emit(I::I32And);
+    f.emit(I::LocalGet(x));
+    f.emit(I::I32Const(8));
+    f.emit(I::I32Rotr);
+    f.emit(I::I32Const(0xff00_ff00_u32 as i32));
+    f.emit(I::I32And);
+    f.emit(I::I32Or);
+}
+
+/// [`swap_32`] for the 8 bytes of the i64 in local `x`, which it changes.
+fn swap_64(f: &mut FnGen, x: u32) {
+    // Pairs of bytes in each half, then the bytes of each pair.
+    for (by, mask) in [(16, 0x0000_ffff_0000_ffff_u64), (8, 0x00ff_00ff_00ff_00ff)] {
+        f.emit(I::LocalGet(x));
+        f.emit(I::I64Const(by));
+        f.emit(I::I64ShrU);
+        f.emit(I::I64Const(mask as i64));
+        f.emit(I::I64And);
+        f.emit(I::LocalGet(x));
+        f.emit(I::I64Const(mask as i64));
+        f.emit(I::I64And);
+        f.emit(I::I64Const(by));
+        f.emit(I::I64Shl);
+        f.emit(I::I64Or);
+        f.emit(I::LocalSet(x));
+    }
+    f.emit(I::LocalGet(x));
+    f.emit(I::I64Const(32));
+    f.emit(I::I64Rotl);
+}
+
+/// A read of a `width` (`U16`, `U32` or `U64`) at a place in Bytes, as the
+/// built-in `who`.
+fn read(f: &mut FnGen, c: &mut Compiler, width: Width, big: bool, who: &str) -> Gen {
+    let size = width.bits() / 8;
+    place(f, c, size, who);
+    match size {
+        8 => {
+            f.emit(I::I64Load(many()));
+            if big {
+                let x = f.scratch(ValType::I64, 0);
+                f.emit(I::LocalSet(x));
+                swap_64(f, x);
+            }
+        }
+        _ => {
+            f.emit(if size == 2 {
+                I::I32Load16U(many())
+            } else {
+                I::I32Load(many())
+            });
+            if big {
+                let x = f.scratch(ValType::I32, 0);
+                f.emit(I::LocalSet(x));
+                swap_32(f, x, size);
+            }
+            f.emit(I::I64ExtendI32U);
+        }
+    }
     Ok(())
 }
 
@@ -535,14 +658,31 @@ pub fn u64_le(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 
 /// A write of an integer into Bytes, in as many bytes as its type has.
 fn write(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], big: bool, who: &str) -> Gen {
-    let width = width(who, tys, &tys[2])?;
-    let x = f.local(ValType::I64);
+    let size = width(who, tys, &tys[2])?.bits() / 8;
+    let x = f.scratch(ValType::I64, 1);
     f.emit(I::LocalSet(x));
-    f.emit(I::I32Const(width.bits() as i32 / 8));
-    f.emit(I::I32Const(i32::from(big)));
-    f.emit(I::LocalGet(x));
-    f.text(c, who);
-    f.emit(I::Call(rt::func::bytes_write));
+    place(f, c, size, who);
+    if size == 8 {
+        if big {
+            swap_64(f, x);
+        } else {
+            f.emit(I::LocalGet(x));
+        }
+        f.emit(I::I64Store(many()));
+    } else {
+        f.emit(I::LocalGet(x));
+        f.emit(I::I32WrapI64);
+        if big && size > 1 {
+            let x = f.scratch(ValType::I32, 0);
+            f.emit(I::LocalSet(x));
+            swap_32(f, x, size);
+        }
+        f.emit(match size {
+            1 => I::ArraySet(rt::ty::bytes),
+            2 => I::I32Store16(many()),
+            _ => I::I32Store(many()),
+        });
+    }
     f.emit(I::I32Const(0));
     Ok(())
 }
