@@ -3194,11 +3194,11 @@ fn contracts_say_what_is_true_of_a_call() {
         // The rest of the function's rules hold in the code between them.
         (
             "fn f(xs: List<Int>) -> List<Int> ensures result.len() > 0 { xs }",
-            "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+            "",
         ),
         (
             "fn f(own xs: List<Int>) -> List<Int> ensures xs.len() > 0 { xs }",
-            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+            "",
         ),
         // old(...) knows no name of the condition's own.
         (

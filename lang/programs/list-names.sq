@@ -576,6 +576,7 @@ fn Shelf.add(self, x: Int) -> List<Int>
 }
 fn grown(own xs: List<Int>) -> List<Int>
     ensures result.len() == old(xs.len()) + 1
+    ensures xs == result
 {
     xs.push(1)
     xs
