@@ -341,7 +341,7 @@ shell_typist() {
     printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
     wait_for_line "impl Hi for P" || return 0
     printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.hi() }).to_list().join(", ") }\r'
-    wait_for_line "his : fn<T: Hi>(List<T>) -> Str, pure" || return 0
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are" || return 0
     printf 'his(ps)\r'
     wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf 'class C { var n: Int }\r'
@@ -685,7 +685,7 @@ expected_shell=(
     "error: U8 overflow in +"
     "trait Hi"
     "impl Hi for P"
-    "his : fn<T: Hi>(List<T>) -> Str, pure"
+    "his : fn<T: Hi>(List<T>) -> Str, pure if its arguments are"
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
