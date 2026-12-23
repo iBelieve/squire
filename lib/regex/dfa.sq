@@ -7,9 +7,9 @@ use @/syntax/parse
 /// The row of the table for the state that finds nothing more.
 let DEAD = 1
 
-/// How many entries a table can have, but for its last row. When it is full it
-/// starts again.
-let MAX_TABLE = 100_000
+/// How many numbers a table and its states can hold together, but for the last
+/// state. When it is full it starts again.
+let MAX_KEPT = 300_000
 
 /// How many bytes are looked for at once: with more, one is soon there.
 let MAX_NEEDLES = 6
@@ -37,7 +37,9 @@ pub class Dfa {
     /// The rows to start at, one for each side before the text, or 0 if it is
     /// not known yet.
     var firsts: List<Int>,
-    /// How many entries the table can have, as MAX_TABLE.
+    /// How many steps are in all the states.
+    var kept: Int,
+    /// How many numbers there can be, as MAX_KEPT.
     limit: Int,
     /// A row that most bytes lead back to: only `needles`, and those that are
     /// not ASCII, do not. It is the one after DEAD, or DEAD if there is none.
@@ -45,7 +47,7 @@ pub class Dfa {
     var needles: List<U8>,
 }
 
-pub fn Dfa.new(program: Program) -> Dfa { dfa_with(program, MAX_TABLE) }
+pub fn Dfa.new(program: Program) -> Dfa { dfa_with(program, MAX_KEPT) }
 
 fn dfa_with(program: Program, limit: Int) -> Dfa {
     // The bytes that something changes at.
@@ -74,7 +76,7 @@ fn dfa_with(program: Program, limit: Int) -> Dfa {
         }
         classes.push(u8(examples.len() - 1))
     }
-    let dfa = Dfa { walker: Walker(program), classes, examples, width: examples.len() + 1, table: [], states: [], rows: Map(), firsts: [], limit, home: DEAD, needles: [] }
+    let dfa = Dfa { walker: Walker(program), classes, examples, width: examples.len() + 1, table: [], states: [], rows: Map(), firsts: [], kept: 0, limit, home: DEAD, needles: [] }
     dfa.clear()
     if !program.backwards {
         dfa.find_home()
@@ -122,6 +124,7 @@ fn Dfa.clear(self) {
     // Rows start at 1, so that each is more than 0.
     self.table = [0]
     self.states = []
+    self.kept = 0
     self.rows = Map()
     self.firsts = [0].repeat(Side.cases().len())
     let _ = self.row_of(State { steps: [], before: .Other })
@@ -151,6 +154,7 @@ fn Dfa.row_of(self, state: State) -> Int {
     for _ in 0..self.width {
         self.table.push(0)
     }
+    self.kept += state.steps.len()
     self.states.push(state)
     self.rows[name] = row
     row
@@ -211,7 +215,7 @@ fn Dfa.fill(self, row: Int, column: Int) -> Int
             .Both { .. } | .At { .. } | .Note { .. } => {}
         }
     }
-    let full = self.table.len() > self.limit
+    let full = self.table.len() + self.kept > self.limit
     if full {
         self.clear()
     }
@@ -312,7 +316,7 @@ test "any text that fits is enough" {
 
 test "a table that is full starts again" {
     // Which of the last 8 characters were an a makes 256 states.
-    let dfa = dfa_with(compile(parse(r"a[ab]{7}c")?.node, backwards: false)?, limit: 200)
+    let dfa = dfa_with(compile(parse(r"a[ab]{7}c")?.node, backwards: false)?, limit: 400)
     let text = StrBuilder()
     var number = 1
     for _ in 0..2000 {
@@ -321,5 +325,5 @@ test "a table that is full starts again" {
     }
     text.push("abbbbbbbc")
     assert_eq(dfa.end_of(text.to_str(), from: 0, any: false), Some(2009))
-    assert(dfa.table.len() <= 200 + dfa.width, "it is not larger than it can be")
+    assert(dfa.table.len() + dfa.kept <= 400 + dfa.width + 9, "it is not larger than it can be")
 }

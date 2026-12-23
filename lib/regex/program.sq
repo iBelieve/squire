@@ -53,6 +53,10 @@ fn fits(steps: List<Step>, slots: Int, step: Step) -> Bool {
 /// it. Twice as many are all numbers of characters, which dfa.sq needs.
 let MAX_STEPS = 20_000
 
+/// The most numbers that the places of the groups can take, if a text is at
+/// all the steps at once.
+let MAX_PLACES = 1_000_000
+
 class Builder {
     var steps: List<Step>,
     /// Steps to go past one byte that are there already.
@@ -71,8 +75,12 @@ pub fn compile(node: Node, backwards: Bool) -> Result<Program, Str> {
         builder.add(.Repeat { of: .Set(all_but([])), least: 0, most: None, greedy: false }, start)?
     }
     let steps = list(builder.steps)
+    let slots = 2 * last_group(node) + 2
+    if !backwards && steps.len() * slots > MAX_PLACES {
+        return Err("the pattern is too large: it has too many groups")
+    }
     let has_places = steps.iter().any(fn(step) { step is .At { .. } })
-    Ok(Program { steps, start, search, has_places, slots: 2 * last_group(node) + 2, backwards })
+    Ok(Program { steps, start, search, has_places, slots, backwards })
 }
 
 /// Whether `node` can only fit at the start of the text.
@@ -130,6 +138,8 @@ fn Builder.add(self, node: Node, next: Int) -> Result<Int, Str> {
                     ways.push(self.way(sequence, next))
                 }
             }
+            // They are one step, but take room too.
+            self.work += ways.len()
             self.step(.Byte(ways))
         }
         .Place(place) => self.step(.At { place, next }),
@@ -322,6 +332,11 @@ pub fn Walker.walk(self, threads: List<Thread>, before: Side, after: Side, at: I
 test "how large a pattern can be" {
     // This one adds no steps.
     assert_eq(compile(parse(r"(?:(?:){9999}){9999}")?.node, backwards: false), Err("the pattern is too large"))
+    // This one has few steps, but each is large.
+    let wide = (0..200).iter().map(fn(n) { str(char(0x80 + 2 * n)) }).to_list().join("")
+    assert_eq(compile(parse("[{wide}]{{200}}")?.node, backwards: false), Err("the pattern is too large"))
+    let groups = ["(a?)"].repeat(500).join("")
+    assert_eq(compile(parse(groups)?.node, backwards: false), Err("the pattern is too large: it has too many groups"))
     assert(compile(parse(r"a{1000}")?.node, backwards: true) is Ok(_), "a thousand is fine")
 }
 

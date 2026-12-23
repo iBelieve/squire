@@ -113,7 +113,7 @@ fn text(rng: &mut Rng) -> String {
 fn pattern(rng: &mut Rng, depth: usize) -> String {
     if depth == 0 {
         // The empty one is first.
-        let parts = r" a a b b ab é 日 . [ab] [^a] [a-c1é] [^b日] \d \w \W \s \S [\d_-] [^\w\n] [[:upper:]]";
+        let parts = r" a a b b ab é 日 . [ab] [^a] [a-c1é] [^b日] \d \w \W \s \S [\d_-] [^\w\n] [[:upper:]] [[:^lower:]]";
         let others = r" ^ $ \b \B \A \z (?i)a (?m) (?s). [^\x00-\u{ff}]";
         let all: Vec<_> = parts.split(' ').chain(others.split(' ')).collect();
         return pick(rng, &all).to_string();
@@ -180,8 +180,7 @@ fn random_patterns_find_what_they_do_in_rust() {
 /// takes them for.
 #[test]
 fn whatever_is_taken_means_the_same_in_rust() {
-    let parts =
-        r"a b ( ) ( ) [ ] | * + ? { } {2} , 1 - ^ $ . \ : (? i (?<a> < = & ~ [: [:digit:] é / # x41 d w b z";
+    let parts = r"a b ( ) ( ) [ ] | * + ? { } {2} , 1 - ^ $ . \ : (? i (?<a> < = & ~ [: [:digit:] é / # ! [+- x41 d w b z";
     let parts: Vec<_> = parts.split(' ').chain([" "]).collect();
     let taken = in_parallel(
         |rng| {
@@ -244,4 +243,14 @@ fn patterns_by_hand() {
         cases.extend(patterns.iter().map(|p| (p.to_string(), text.clone())));
     }
     compare(&cases, false);
+}
+
+/// Almost every byte leads to a new state here, each with a thousand steps or
+/// more, and the program has only as much memory as an app.
+#[test]
+fn many_large_states_fit_in_memory() {
+    let mut rng = Rng(1);
+    let mut text: String = (0..8000).map(|_| pick(&mut rng, &["a", "b"])).collect();
+    text.push('c');
+    compare(&[("[ab]*a[ab]{3000}c".into(), text)], false);
 }

@@ -357,9 +357,15 @@ fn Parser.class(self) -> Result<List<Span>, Str> {
         let low = self.member()?
         if self.peek() == Some('-') && self.text.get(self.at + 1) != Some(']') {
             self.at += 1
+            // `[+--]` is no range up to `-`: elsewhere it means + but no -.
+            if self.peek() == Some('-') {
+                return Err(no_operator('-'))
+            }
             spans.push(span_of(low: low, high: self.member()?)?)
         } else {
-            spans = spans + low
+            for span in low {
+                spans.push(span)
+            }
         }
     }
     // In any case first: `(?i)[^a]` is no A either.
@@ -379,6 +385,9 @@ fn span_of(low: List<Span>, high: List<Span>) -> Result<Span, Str> {
     Ok(Span { low: ends[0].low, high: ends[1].low })
 }
 
+/// The error for `&&`, `~~` and `--`, `c` being the character.
+fn no_operator(c: Char) -> Str { "{c}{c} is not supported. For the character {c} itself, write \\{c}" }
+
 /// The next character or kind of characters in a class.
 fn Parser.member(self) -> Result<List<Span>, Str> {
     if self.skip("[:") {
@@ -390,7 +399,7 @@ fn Parser.member(self) -> Result<List<Span>, Str> {
         c => {
             // Some languages subtract classes and such with these.
             if (c == '&' || c == '~' || c == '-') && self.peek() == Some(c) {
-                return Err("{c}{c} is not supported. For the character {c} itself, write \\{c}")
+                return Err(no_operator(c))
             }
             Ok([one(c)])
         }
@@ -407,7 +416,9 @@ fn Parser.named_class(self) -> Result<List<Span>, Str> {
         ("word", "09AZ__az"), ("xdigit", "09AFaf"),
     ] {
         if self.skip("{name}:]") {
-            let spans = ranges.chars().chunks(2).map(fn(ends) { from_to(low: ends[0], high: ends[1]) }).to_list()
+            let given = ranges.chars().chunks(2).map(fn(ends) { from_to(low: ends[0], high: ends[1]) }).to_list()
+            // In any case first, as for all of the class.
+            let spans = if self.flags.any_case { any_case(given) } else { given }
             return Ok(if inverted { all_but(spans) } else { spans })
         }
     }
@@ -439,6 +450,7 @@ test "patterns that are wrong say why" {
         (r"[a-\d]", 6, "from one character to another"),
         ("[a[b]]", 4, "a class in a class"),
         ("[a&&b]", 4, "&& is not supported"),
+        ("[+--]", 4, "-- is not supported"),
         ("[[:nope:]]", 4, "no class has this name"),
         (r"\", 2, r"the pattern ends in a \"),
         (r"\1", 3, "a group found before"),
@@ -476,6 +488,7 @@ test "sets" {
         (r"[^]\x01-\u{10FFFF}]", [Span { low: 0, high: 0 }]),
         (r"[[:lower:]\d]", [digits, lower]),
         ("[^[:^digit:]]", [digits]),
+        ("(?i)[^[:^lower:]]", [from_to(low: 'A', high: 'Z'), lower]),
         ("(?i)k", [one('K'), one('k')]),
         (r"(?i:[^\x00-JL-\x{10ffff}])", []),
         ("(?s).", all_but([])),
