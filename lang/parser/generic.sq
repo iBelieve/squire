@@ -41,7 +41,7 @@ pub fn Checker.note_instances(self, name: Str, args: List<Ty>, how: Use) {
     for (param, ty) in args.iter().enumerate() {
         // A trait's method is lent what its first is the type of.
         if param > 0 || how != .Trait {
-            self.instances.push(Instance { of: TypeParam { function: name, param }, ty, at: self.at, how, user: self.user_now() })
+            self.instances.push(Instance { of: TypeParam { function: name, param, is_lent: false }, ty, at: self.at, how, user: self.user_now() })
         }
     }
 }
@@ -54,6 +54,12 @@ pub fn Checker.check_instances(self) -> Result<Nil, Str> {
         if self.is_affine(ty) {
             self.at = at
             return Err(copied_resource(name))
+        }
+    }
+    for mix in replace(self.unsure_mixes, []) {
+        if self.is_affine(mix.lent) && self.is_affine(mix.given) {
+            self.at = mix.at
+            return Err(mix.problem)
         }
     }
     for ty in replace(self.class_args, []) {
@@ -107,15 +113,18 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
     for stmt in program {
         let .Fn(def) = stmt.kind else { continue }
         let Some(global) = self.known.globals.get(def.title()) else { continue }
-        global.moves = (0..global.scheme.params.len()).iter().map(fn(param) { trial.moves(def, global.scheme.ty, param) }).to_list()
+        let ty = global.scheme.ty
+        let params = 0..global.scheme.params.len()
+        global.moves = params.iter().map(fn(param) { trial.moves(def, ty, param, is_lent: false) }).to_list()
+        global.lends = if ty.uses_iter() { params.iter().map(fn(param) { trial.moves(def, ty, param, is_lent: true) }).to_list() } else { [] }
     }
     for one in self.given {
         let refused = if one.how == .Call { self.refusal(one.of) } else { Some(not_called(one.of.function, one.how)) }
         let Some(why) = refused else { continue }
         self.at = one.at
         let f = one.of.function
-        let instead = if f == "List.iter" || f == "List.rev" { ": loop over the list itself, which lends each" } else { "" }
-        return Err("{f} cannot take a resource ({self.shown(one.ty)}): {why}{instead}")
+        let lent = if one.of.is_lent { " that it is only lent" } else { "" }
+        return Err("{f} cannot take a resource{lent} ({self.shown(one.ty)}): {why}")
     }
     Ok(nil)
 }
@@ -138,10 +147,11 @@ fn Checker.trial(self) -> Checker {
 }
 
 /// What the type parameter `param` of the generic function `def`, of type `ty`, asks of others to stand for a resource, or why it cannot:
-/// its code is checked again with that a resource.
-fn Checker.moves(self, def: Function, ty: Ty, param: Int) -> Result<List<Ask>, Str> {
+/// its code is checked again with that a resource, which it is only lent if `is_lent`.
+fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Result<List<Ask>, Str> {
     self.forget_input()
     self.resource_param = Some(param)
+    self.is_param_lent = is_lent
     self.at = def.at
     if let Err(why) = self.takes_resource(def, ty) {
         return Err(self.why_at(self.at, why))
@@ -190,7 +200,7 @@ pub fn Checker.refusal_from(self, given: TypeParam, seen: Seen) -> Option<Str> {
     }
     // A resource's drop that is not defined takes anything.
     let global = self.known.globals.get(given.function)?
-    match global.moves.get(given.param) {
+    match (if given.is_lent { global.lends } else { global.moves }).get(given.param) {
         Some(Ok(asks)) => {
             for ask in asks {
                 if self.refusal_from(ask.given, seen) is Some(_) {

@@ -344,6 +344,9 @@ shell_typist() {
     wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    # The longest expression the parser takes, in brackets, fits the stack.
+    printf '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]].len()\r'
+    wait_for_line "1 : Int" || return 0
     # A small address book: a record, an Option instead of nil, a match.
     printf 'record P { name: Str, mail: Option<Str> }\r'
     wait_for_line "record P" || return 0
@@ -725,6 +728,7 @@ expected_shell=(
     "type error: argument 1 of fib should be Int, not Str"
     "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "1 : Int"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'

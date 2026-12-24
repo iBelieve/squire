@@ -363,7 +363,7 @@ pub fn properties(suite: &Suite) -> Vec<Property> {
         };
         let own = defs
             .into_iter()
-            .filter(|def| suite.source().is_own(def.pos.line) && !def.is_check());
+            .filter(|def| suite.source().is_own(def.pos.line) && !def.is_check() && !def.is_comptime_copy());
         found.extend(own.filter_map(|def| property(checker, def)));
     }
     found.sort_by_key(|property| (property.def.pos.line, property.def.pos.col));

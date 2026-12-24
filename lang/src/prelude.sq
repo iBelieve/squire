@@ -300,8 +300,10 @@ fn Iter<T>.to_list(self) -> List<T> {
 
 // Maps and sets. Both keep the order things went in, so a program does
 // the same each time it runs. A key's type needs Hash, which a type has
-// when everything it holds does (Floats, functions, classes and lists do not).
-// Like a list, one that can change is held by a var, any name may read
+// when everything it holds does (Floats, functions, classes and Maps do
+// not). A list that is a key never changes in the map: whoever changes the
+// list it was made with gets a copy.
+// Like a list, a map that can change is held by a var, any name may read
 // it, and m.copy() makes another to change. m[key] is the value of a
 // key that is there, and m[key] = value puts one in.
 
@@ -428,7 +430,7 @@ fn Map<K, V>.at(self, key: K) -> V {
 
 // Give the key this value: a new key goes last, and one already there
 // keeps its place. m[key] = value does this.
-fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
+fn Map<K, V>.insert(self, key: K, own value: V) -> Nil {
     var code = self.code(key)
     let i = self.search(key, code)
     if i >= 0 {
@@ -616,7 +618,7 @@ fn Set<T>.contains(self, item: T) -> Bool {
 }
 
 // Put the item in, last, unless it is there already.
-fn Set<T>.insert(self, own item: T) -> Nil {
+fn Set<T>.insert(self, item: T) -> Nil {
     self.map.insert(item, nil)
 }
 

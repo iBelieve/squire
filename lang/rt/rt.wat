@@ -1593,6 +1593,41 @@
         (br $next)))
     (call $hash_mix (local.get $h) (i64.extend_i32_u (array.len (local.get $s)))))
 
+  ;; The same for Bytes.
+  (func $hash_buf (param $h i64) (param $b (ref null $buf)) (result i64)
+    (local $i i32) (local $len i32) (local $items (ref null $bytes))
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $items (struct.get $buf $items (local.get $b)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $h
+          (i64.mul
+            (i64.xor (local.get $h)
+              (i64.extend_i32_u (array.get_u $bytes (local.get $items) (local.get $i))))
+            (i64.const 0x100000001b3)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (call $hash_mix (local.get $h) (i64.extend_i32_u (local.get $len))))
+
+  ;; An order for Bytes that are a Map's keys: below 0, 0 or above 0 as `a`
+  ;; comes before, with or after `b`. The shorter comes first.
+  (func $buf_cmp (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
+    (local $i i32) (local $len i32) (local $order i32)
+    (local.set $len (struct.get $buf $len (local.get $a)))
+    (local.set $order (i32.sub (local.get $len) (struct.get $buf $len (local.get $b))))
+    (block $done
+      (loop $next
+        (br_if $done (local.get $order))
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $order
+          (i32.sub
+            (array.get_u $bytes (struct.get $buf $items (local.get $a)) (local.get $i))
+            (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $order))
+
   ;; `a == b`: the same bytes.
   (func $bytes_eq (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
     (local $i i32) (local $len i32)
